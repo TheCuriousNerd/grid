@@ -34,7 +34,7 @@ npm >= 9.0.0
 ### Installation
 
 ```bash
-git clone https://github.com/[username]/grid.git
+git clone https://github.com/thecuriousnerd/grid.git
 cd grid
 npm install
 ```
