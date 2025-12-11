@@ -1,5 +1,6 @@
 import { SpaceManager } from './SpaceManager.js';
 import { HomeSpace } from './default/home.js';
+import { VoidSpace } from './default/void.js';
 
 export default {
     async onLoad(grid) {
@@ -10,6 +11,7 @@ export default {
 
         // Register default spaces
         this.manager.register('home', HomeSpace);
+        this.manager.register('void', VoidSpace);
 
         // Bind API
         this.api.load = this.api.load.bind(this);
