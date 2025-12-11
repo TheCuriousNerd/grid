@@ -5,6 +5,8 @@ import CoreEntities from '../modules/core/entities/index.js';
 import CoreUI from '../modules/core/ui/index.js';
 import CoreSpaces from '../modules/core/spaces/index.js';
 import CoreStorage from '../modules/core/storage/index.js';
+import CoreUsers from '../modules/core/users/index.js';
+import CoreAudio from '../modules/core/audio/index.js';
 import { CubeEntity } from '../modules/core/entities/default/CubeEntity.js';
 
 export class Engine {
@@ -17,9 +19,11 @@ export class Engine {
         console.log('Initializing Grid Engine...');
 
         // Load Core Modules
-        await this.modules.loadModule('core.storage', CoreStorage); // Load early for preferences
+        await this.modules.loadModule('core.storage', CoreStorage);
+        await this.modules.loadModule('core.users', CoreUsers);
         await this.modules.loadModule('core.input', CoreInput);
         await this.modules.loadModule('core.scene', CoreScene);
+        await this.modules.loadModule('core.audio', CoreAudio);
         await this.modules.loadModule('core.ui', CoreUI);
         const entitiesModule = await this.modules.loadModule('core.entities', CoreEntities);
         const spacesModule = await this.modules.loadModule('core.spaces', CoreSpaces);
@@ -35,20 +39,25 @@ export class Engine {
             await spacesModule.api.load('home');
         }
 
-        // Show welcome message
+        // Initialize UI
         const ui = this.modules.get('core.ui');
         const storage = this.modules.get('core.storage');
+        const users = this.modules.get('core.users');
 
         if (ui) {
-            ui.api.showNotification('Welcome to Grid OS v0.1');
+            let welcomeMsg = 'Welcome to Grid OS';
+            if (users) {
+                const profile = users.api.getCurrentUser();
+                if (profile && profile.name) {
+                    welcomeMsg = `Welcome, ${profile.name}`;
+                }
+            }
+            ui.api.showNotification(welcomeMsg);
 
-            // Storage Test
             if (storage) {
                 const lastRun = storage.api.get('lastRun');
                 if (lastRun) {
                     ui.api.showNotification(`Last login: ${new Date(lastRun).toLocaleTimeString()}`, 5000);
-                } else {
-                    ui.api.showNotification('First run detected', 5000);
                 }
                 storage.api.set('lastRun', Date.now());
             }
