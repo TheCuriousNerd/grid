@@ -12,6 +12,13 @@ export default {
         this.api.showNotification = this.api.showNotification.bind(this);
         this.api.addElement = this.api.addElement.bind(this);
         this.api.removeElement = this.api.removeElement.bind(this);
+
+        // Listen to events
+        if (grid.modules.on) {
+            grid.modules.on('space:loaded', (data) => {
+                this.api.showNotification(`Entered Space: ${data.name}`);
+            });
+        }
     },
 
     api: {

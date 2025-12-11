@@ -36,11 +36,11 @@ export class SpaceManager {
         // 3. Update state
         this.currentSpaceId = id;
 
-        // 4. Notify UI (optional)
-        const uiModule = this.grid.modules.get('core.ui');
-        if (uiModule) {
-            uiModule.api.showNotification(`Entered Space: ${definition.name || id}`);
-        }
+        // 4. Notify via Event Bus
+        this.grid.modules.emit('space:loaded', {
+            id: id,
+            name: definition.name || id
+        });
 
         return true;
     }
