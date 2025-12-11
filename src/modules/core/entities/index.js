@@ -77,6 +77,13 @@ export default {
                 entity.onDestroy();
                 this.entities.delete(id);
             }
+        },
+
+        clear() {
+            for (const id of this.entities.keys()) {
+                this.remove(id);
+            }
+            console.log('All entities cleared');
         }
     }
 };

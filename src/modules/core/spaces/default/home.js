@@ -1,0 +1,27 @@
+export const HomeSpace = {
+    name: "Home",
+    entities: [
+        {
+            type: "core:cube",
+            data: {
+                position: { x: 0, y: 0, z: 0 },
+                rotation: { x: 0, y: 0, z: 0 },
+                color: 0x00ff00
+            }
+        },
+        {
+            type: "core:cube",
+            data: {
+                position: { x: 3, y: 1, z: 0 },
+                color: 0xff0000
+            }
+        },
+        {
+            type: "core:cube",
+            data: {
+                position: { x: -3, y: 1, z: 0 },
+                color: 0x0000ff
+            }
+        }
+    ]
+};

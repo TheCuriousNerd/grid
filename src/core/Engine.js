@@ -3,6 +3,7 @@ import CoreScene from '../modules/core/scene/index.js';
 import CoreInput from '../modules/core/input/index.js';
 import CoreEntities from '../modules/core/entities/index.js';
 import CoreUI from '../modules/core/ui/index.js';
+import CoreSpaces from '../modules/core/spaces/index.js';
 import { CubeEntity } from '../modules/core/entities/default/CubeEntity.js';
 
 export class Engine {
@@ -19,16 +20,17 @@ export class Engine {
         await this.modules.loadModule('core.scene', CoreScene);
         await this.modules.loadModule('core.ui', CoreUI);
         const entitiesModule = await this.modules.loadModule('core.entities', CoreEntities);
+        const spacesModule = await this.modules.loadModule('core.spaces', CoreSpaces);
 
         // Register default types
         if (entitiesModule && entitiesModule.api) {
             entitiesModule.api.registerType('core:cube', CubeEntity);
+        }
 
-            console.log('Spawning test cube...');
-            await entitiesModule.api.spawn('core:cube', {
-                position: { x: 0, y: 0, z: 0 },
-                color: 0x00ffff
-            });
+        // Load Home Space
+        if (spacesModule && spacesModule.api) {
+            console.log('Loading Home Space...');
+            await spacesModule.api.load('home');
         }
 
         // Show welcome message
