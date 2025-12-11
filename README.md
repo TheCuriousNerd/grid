@@ -15,18 +15,18 @@ Grid reimagines computing as a spatial experience. Instead of windows trapped on
 
 ```
 ┌────────────────────────────────────────────────────────────────┐
-│                         Your Grid Space                         │
-│                                                                  │
+│                         Your Grid Space                        │
+│                                                                │
 │    ┌─────────┐      ┌─────────┐      ┌─────────┐               │
 │    │ Desktop │      │  3D     │      │  App    │               │
 │    │ (Linux) │      │ Model   │      │ (Web)   │               │
 │    └─────────┘      └─────────┘      └─────────┘               │
-│                                                                  │
-│         ┌─────────┐            ┌─────────┐                      │
-│         │ Desktop │            │  Files  │                      │
-│         │ (Win)   │            │  .pdf   │                      │
-│         └─────────┘            └─────────┘                      │
-│                                                                  │
+│                                                                │
+│         ┌─────────┐            ┌─────────┐                     │
+│         │ Desktop │            │  Files  │                     │
+│         │ (Win)   │            │  .pdf   │                     │
+│         └─────────┘            └─────────┘                     │
+│                                                                │
 │    ◉ You        ◉ Friend 1        ◉ Friend 2                   │
 └────────────────────────────────────────────────────────────────┘
 ```
@@ -99,18 +99,18 @@ Grid follows a fully modular architecture. Core functionality like scene renderi
 
 ```
 ┌─────────────────────────────────────────────────────────────┐
-│                      Grid Runtime                            │
+│                      Grid Runtime                           │
 │  ┌────────────────────────────────────────────────────────┐ │
-│  │                  Module Manager                         │ │
+│  │                  Module Manager                        │ │
 │  └────────────────────────────────────────────────────────┘ │
-│       │           │           │           │           │      │
+│       │           │           │           │           │     │
 │  ┌────▼───┐  ┌────▼───┐  ┌────▼───┐  ┌────▼───┐  ┌────▼───┐ │
 │  │ Scene  │  │Entities│  │ Input  │  │Network │  │Desktops│ │
 │  │ Module │  │ Module │  │ Module │  │ Module │  │ Module │ │
 │  └────────┘  └────────┘  └────────┘  └────────┘  └────────┘ │
-│       ▲           ▲           ▲           ▲           ▲      │
-│       └───────────┴───────────┴───────────┴───────────┘      │
-│                    User & Third-Party Modules                │
+│       ▲           ▲           ▲           ▲           ▲     │
+│       └───────────┴───────────┴───────────┴───────────┘     │
+│                    User & Third-Party Modules               │
 │  ┌────────┐  ┌────────┐  ┌────────┐  ┌────────┐             │
 │  │Physics │  │ Audio  │  │Widgets │  │  ...   │             │
 │  └────────┘  └────────┘  └────────┘  └────────┘             │
@@ -131,7 +131,7 @@ Grid integrates with RustDesk to stream and control remote computers as entities
 
 ```
 ┌──────────────────────────────────────────────────┐
-│                   Grid Space                      │
+│                   Grid Space                     │
 │  ┌─────────┐  ┌─────────┐  ┌─────────┐           │
 │  │Desktop 1│  │Desktop 2│  │Desktop 3│           │
 │  │ (local) │  │  (LAN)  │  │(remote) │           │
