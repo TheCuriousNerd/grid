@@ -1,26 +1,51 @@
 # Grid
 
-A local-first 3D spatial environment where users navigate, place, and interact with apps, models, desktops, and files in space. Built for desktop (Electron), browser, and WebXR.
+A local-first 3D spatial environment where you navigate, place, and interact with apps, models, desktops, and files in space. Built for desktop (Electron), browser, and WebXR.
 
-## Overview
+---
 
-Grid reimagines computing as a spatial experience. Instead of windows trapped on a flat screen, your applications, files, and tools exist in a navigable 3D space. Connect with others on your local network or online to share and collaborate in real-time.
+## What is Grid?
 
-### Key Features
+Grid reimagines computing as a spatial experience. Instead of windows trapped on a flat screen, your applications, files, and tools exist in a navigable 3D space you control.
 
-- **Spatial Computing**: Place and arrange apps, 3D models, virtual desktops, and files anywhere in 3D space
-- **Universal Access**: Run in Electron (desktop), web browser, or WebXR headsets from a single codebase
-- **Local-First**: Your environment lives on your machine. No cloud dependency, no latency, full ownership
-- **Multiplayer**: Host your space for others or join spaces shared on your network or online
-- **Interactive Programs**: Run and interact with applications directly within the 3D environment
+- **Place anything in space** — Apps, 3D models, remote desktops, files, or custom objects
+- **Connect with others** — Host your space or join others on your local network or online
+- **Extend everything** — The entire system is modular; swap out core components or add new ones
+- **Own your data** — Local-first architecture means your space lives on your machine
+
+```
+┌────────────────────────────────────────────────────────────────┐
+│                         Your Grid Space                         │
+│                                                                  │
+│    ┌─────────┐      ┌─────────┐      ┌─────────┐               │
+│    │ Desktop │      │  3D     │      │  App    │               │
+│    │ (Linux) │      │ Model   │      │ (Web)   │               │
+│    └─────────┘      └─────────┘      └─────────┘               │
+│                                                                  │
+│         ┌─────────┐            ┌─────────┐                      │
+│         │ Desktop │            │  Files  │                      │
+│         │ (Win)   │            │  .pdf   │                      │
+│         └─────────┘            └─────────┘                      │
+│                                                                  │
+│    ◉ You        ◉ Friend 1        ◉ Friend 2                   │
+└────────────────────────────────────────────────────────────────┘
+```
+
+---
 
 ## Tech Stack
 
-- **Runtime**: Node.js
-- **3D Engine**: Three.js
-- **Desktop**: Electron
-- **XR**: WebXR API
-- **Networking**: [TBD - see Architecture]
+| Component | Technology |
+|-----------|------------|
+| Runtime | Node.js |
+| 3D Engine | Three.js |
+| Desktop | Electron |
+| XR | WebXR API |
+| Remote Desktop | RustDesk |
+| Sync | CRDTs (Yjs) |
+| Networking | WebRTC, mDNS |
+
+---
 
 ## Getting Started
 
@@ -30,6 +55,9 @@ Grid reimagines computing as a spatial experience. Instead of windows trapped on
 node >= 18.0.0
 npm >= 9.0.0
 ```
+
+For remote desktop streaming:
+- [RustDesk](https://rustdesk.com/) installed on machines you want to access
 
 ### Installation
 
@@ -45,49 +73,90 @@ npm install
 # Development (browser)
 npm run dev
 
-# Desktop app
+# Desktop app (Electron)
 npm run electron
 
 # Build for production
 npm run build
 ```
 
+---
+
 ## Architecture
 
 ### Core Concepts
 
-**Space**: The 3D environment containing all placed objects. Each user has a personal space that can be shared.
+| Concept | Description |
+|---------|-------------|
+| **Space** | A 3D environment containing entities. You have a personal space that can be shared. |
+| **Entity** | Anything placed in space — apps, models, files, desktops. Has position, rotation, scale, behavior. |
+| **Module** | A unit of functionality. Everything in Grid is a module, including core features. |
+| **Portal** | A connection point to another space (local network or online). |
 
-**Entity**: Anything placed in the space—apps, models, files, desktops, or custom objects. Entities have position, rotation, scale, and behavior.
+### Everything is a Module
 
-**Portal**: A connection point to another space, either local (network) or remote (online).
-
-### Directory Structure
+Grid follows a fully modular architecture. Core functionality like scene rendering, entity management, and even the module manager itself are implemented as modules that can be replaced or extended.
 
 ```
-grid/
-├── src/
-│   ├── core/           # Core engine, scene management
-│   ├── entities/       # Entity types (app, model, desktop, file)
-│   ├── networking/     # P2P, sync, discovery
-│   ├── input/          # Mouse, keyboard, XR controllers
-│   ├── ui/             # Spatial UI components
-│   └── platforms/      # Platform-specific code (electron, web, xr)
-├── public/             # Static assets
-├── electron/           # Electron main process
-└── shared/             # Shared types and utilities
+┌─────────────────────────────────────────────────────────────┐
+│                      Grid Runtime                            │
+│  ┌────────────────────────────────────────────────────────┐ │
+│  │                  Module Manager                         │ │
+│  └────────────────────────────────────────────────────────┘ │
+│       │           │           │           │           │      │
+│  ┌────▼───┐  ┌────▼───┐  ┌────▼───┐  ┌────▼───┐  ┌────▼───┐ │
+│  │ Scene  │  │Entities│  │ Input  │  │Network │  │Desktops│ │
+│  │ Module │  │ Module │  │ Module │  │ Module │  │ Module │ │
+│  └────────┘  └────────┘  └────────┘  └────────┘  └────────┘ │
+│       ▲           ▲           ▲           ▲           ▲      │
+│       └───────────┴───────────┴───────────┴───────────┘      │
+│                    User & Third-Party Modules                │
+│  ┌────────┐  ┌────────┐  ┌────────┐  ┌────────┐             │
+│  │Physics │  │ Audio  │  │Widgets │  │  ...   │             │
+│  └────────┘  └────────┘  └────────┘  └────────┘             │
+└─────────────────────────────────────────────────────────────┘
 ```
 
-### Local-First & Sync
+Modules can:
+- Register new entity types
+- Expose APIs for other modules
+- Replace core modules with alternatives
+- Declare dependencies on other modules
 
-Grid uses a local-first architecture where your space is the source of truth. When connecting to others:
+See [MODULE_SYSTEM.md](./docs/MODULE_SYSTEM.md) for the full specification.
 
-1. **Discovery**: Find available spaces via mDNS (local) or signaling server (online)
-2. **Connection**: Establish peer-to-peer WebRTC connections
-3. **Sync**: Replicate state using CRDTs for conflict-free collaboration
-4. **Presence**: Share cursor/avatar positions in real-time
+### Remote Desktops via RustDesk
 
-### Platform Abstraction
+Grid integrates with RustDesk to stream and control remote computers as entities in your space.
+
+```
+┌──────────────────────────────────────────────────┐
+│                   Grid Space                      │
+│  ┌─────────┐  ┌─────────┐  ┌─────────┐           │
+│  │Desktop 1│  │Desktop 2│  │Desktop 3│           │
+│  │ (local) │  │  (LAN)  │  │(remote) │           │
+│  └────┬────┘  └────┬────┘  └────┬────┘           │
+└───────┼────────────┼────────────┼────────────────┘
+        │            │            │
+        ▼            ▼            ▼
+   ┌─────────────────────────────────┐
+   │      RustDesk Protocol          │
+   │  (P2P, NAT traversal, relay)    │
+   └─────────────────────────────────┘
+```
+
+Each desktop entity renders the remote screen as a texture, forwards input, and can be shared with other users in your space.
+
+### Local-First & Multiplayer
+
+Your space is the source of truth. When connecting with others:
+
+1. **Discovery** — Find spaces via mDNS (local) or signaling server (online)
+2. **Connection** — Peer-to-peer WebRTC connections
+3. **Sync** — CRDT-based state replication for conflict-free collaboration
+4. **Presence** — Real-time cursor/avatar positions
+
+### Platform Support
 
 ```
 ┌─────────────────────────────────────────┐
@@ -98,26 +167,95 @@ Grid uses a local-first architecture where your space is the source of truth. Wh
 └─────────────┴─────────────┴─────────────┘
 ```
 
-Each platform adapter handles input, rendering context, and platform-specific APIs while sharing the core logic.
+Each adapter handles platform-specific input, rendering context, and APIs while sharing the core logic.
+
+---
+
+## Project Structure
+
+```
+grid/
+├── src/
+│   ├── core/           # Core runtime, module loader
+│   ├── modules/        # Built-in modules
+│   │   ├── scene/      # Three.js scene management
+│   │   ├── entities/   # Entity system
+│   │   ├── input/      # Input handling (mouse, keyboard, XR)
+│   │   ├── network/    # P2P, WebRTC, sync
+│   │   ├── desktops/   # RustDesk integration
+│   │   ├── ui/         # Spatial and overlay UI
+│   │   └── ...
+│   └── platforms/      # Platform adapters (electron, web, xr)
+├── modules/            # User-installed modules
+├── public/             # Static assets
+├── electron/           # Electron main process
+├── docs/               # Documentation
+│   ├── MODULE_SYSTEM.md
+│   └── PERMISSIONS.md
+└── shared/             # Shared types and utilities
+```
+
+---
 
 ## Roadmap
 
+### Phase 1: Foundation
 - [ ] Core 3D navigation and camera controls
-- [ ] Entity placement and manipulation
+- [ ] Entity system with placement and manipulation
+- [ ] Module loader and permission system
 - [ ] File entity (drag files into space)
-- [ ] Desktop/window entity (screen capture)
-- [ ] App entity (iframe-based web apps)
-- [ ] Local network discovery and connection
-- [ ] Multi-user presence and sync
+- [ ] Persistent spaces (save/load)
+
+### Phase 2: Desktop Integration
+- [ ] RustDesk integration for remote desktops
+- [ ] Multi-desktop management
+- [ ] Input forwarding (keyboard, mouse)
+- [ ] Clipboard sync between desktops
+
+### Phase 3: Multiplayer
+- [ ] Local network discovery (mDNS)
+- [ ] WebRTC peer connections
+- [ ] CRDT state sync
+- [ ] Multi-user presence and avatars
+- [ ] Screen sharing via RustDesk
+
+### Phase 4: Extensibility
+- [ ] Module API (entities, UI, events)
+- [ ] Permission request flow
+- [ ] In-space module sharing
+- [ ] Module registry/discovery
+
+### Phase 5: XR & Beyond
 - [ ] WebXR controller support
-- [ ] Online space sharing
+- [ ] Hand tracking
 - [ ] 3D model import (.glb, .gltf)
 - [ ] Spatial audio
-- [ ] Persistent spaces (save/load)
+- [ ] Portal navigation between spaces
+- [ ] Online space federation
+
+---
+
+## Documentation
+
+| Document | Description |
+|----------|-------------|
+| [MODULE_SYSTEM.md](./docs/MODULE_SYSTEM.md) | Module architecture, dependencies, core replacement |
+| [PERMISSIONS.md](./docs/PERMISSIONS.md) | Complete permission reference (100+ permissions) |
+| [EXTENSION_API.md](./docs/EXTENSION_API.md) | API reference for module developers |
+
+---
 
 ## Contributing
 
-Contributions welcome. Please open an issue to discuss major changes before submitting a PR.
+Contributions welcome. Please open an issue to discuss significant changes before submitting a PR.
+
+Areas where help is needed:
+- WebXR testing and controller mappings
+- RustDesk protocol integration
+- CRDT sync optimization
+- Documentation and examples
+
+---
 
 ## License
 
