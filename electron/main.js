@@ -2,7 +2,12 @@ import { app, BrowserWindow } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
+import { startServer } from '../server/server.js';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// Start backend
+startServer(312);
 
 const createWindow = () => {
     const win = new BrowserWindow({

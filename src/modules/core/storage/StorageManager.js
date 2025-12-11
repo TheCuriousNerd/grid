@@ -1,11 +1,15 @@
 export class StorageManager {
     constructor(namespace = 'grid') {
         this.namespace = namespace;
+        // Default to localhost:312 for dev, or relative /api if strictly served
+        this.apiBase = 'http://localhost:312/api/storage';
     }
 
     _getKey(key) {
         return `${this.namespace}:${key}`;
     }
+
+    // --- Preference Storage (localStorage) ---
 
     set(key, value) {
         try {
@@ -44,5 +48,42 @@ export class StorageManager {
         }
 
         keysToRemove.forEach(key => localStorage.removeItem(key));
+    }
+
+    // --- File Storage (Server API) ---
+
+    async saveFile(filename, content) {
+        try {
+            const response = await fetch(`${this.apiBase}/save`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ filename, content })
+            });
+            return await response.json();
+        } catch (e) {
+            console.error('File save error:', e);
+            return { error: e.message };
+        }
+    }
+
+    async readFile(filename) {
+        try {
+            const response = await fetch(`${this.apiBase}/load/${filename}`);
+            if (!response.ok) throw new Error('File not found');
+            return await response.json();
+        } catch (e) {
+            console.error('File read error:', e);
+            return null;
+        }
+    }
+
+    async listFiles() {
+        try {
+            const response = await fetch(`${this.apiBase}/list`);
+            return await response.json();
+        } catch (e) {
+            console.error('File list error:', e);
+            return [];
+        }
     }
 }

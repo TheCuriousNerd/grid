@@ -7,6 +7,7 @@ import CoreSpaces from '../modules/core/spaces/index.js';
 import CoreStorage from '../modules/core/storage/index.js';
 import CoreUsers from '../modules/core/users/index.js';
 import CoreAudio from '../modules/core/audio/index.js';
+import CoreAssets from '../modules/core/assets/index.js';
 import { CubeEntity } from '../modules/core/entities/default/CubeEntity.js';
 
 export class Engine {
@@ -24,6 +25,7 @@ export class Engine {
         await this.modules.loadModule('core.input', CoreInput);
         await this.modules.loadModule('core.scene', CoreScene);
         await this.modules.loadModule('core.audio', CoreAudio);
+        await this.modules.loadModule('core.assets', CoreAssets);
         await this.modules.loadModule('core.ui', CoreUI);
         const entitiesModule = await this.modules.loadModule('core.entities', CoreEntities);
         const spacesModule = await this.modules.loadModule('core.spaces', CoreSpaces);
