@@ -1,0 +1,49 @@
+import { StorageManager } from './StorageManager.js';
+
+export default {
+    async onLoad(grid) {
+        this.grid = grid;
+        console.log('core.storage loading...');
+
+        this.manager = new StorageManager('grid');
+
+        // Bind API
+        this.api.set = this.api.set.bind(this);
+        this.api.get = this.api.get.bind(this);
+        this.api.remove = this.api.remove.bind(this);
+        this.api.clear = this.api.clear.bind(this);
+        this.api.saveFile = this.api.saveFile.bind(this);
+        this.api.readFile = this.api.readFile.bind(this);
+        this.api.listFiles = this.api.listFiles.bind(this);
+    },
+
+    api: {
+        set(key, value) {
+            return this.manager.set(key, value);
+        },
+
+        get(key, defaultValue) {
+            return this.manager.get(key, defaultValue);
+        },
+
+        remove(key) {
+            this.manager.remove(key);
+        },
+
+        clear() {
+            this.manager.clear();
+        },
+
+        async saveFile(filename, content) {
+            return await this.manager.saveFile(filename, content);
+        },
+
+        async readFile(filename) {
+            return await this.manager.readFile(filename);
+        },
+
+        async listFiles() {
+            return await this.manager.listFiles();
+        }
+    }
+};

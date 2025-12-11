@@ -1,84 +1,81 @@
-import * as THREE from 'three';
-import { InputController } from '../input/InputController.js';
+import { ModuleManager } from './ModuleManager.js';
+import CoreScene from '../modules/core/scene/index.js';
+import CoreInput from '../modules/core/input/index.js';
+import CoreEntities from '../modules/core/entities/index.js';
+import CoreUI from '../modules/core/ui/index.js';
+import CoreSpaces from '../modules/core/spaces/index.js';
+import CoreStorage from '../modules/core/storage/index.js';
+import CoreUsers from '../modules/core/users/index.js';
+import CoreAudio from '../modules/core/audio/index.js';
+import CoreAssets from '../modules/core/assets/index.js';
+import { CubeEntity } from '../modules/core/entities/default/CubeEntity.js';
 
 export class Engine {
     constructor() {
-        this.scene = new THREE.Scene();
-        this.camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
-        this.renderer = new THREE.WebGLRenderer({ antialias: true });
-        this.input = new InputController();
-        this.moveSpeed = 0.1;
-
+        this.modules = new ModuleManager(this);
         this.init();
     }
 
-    init() {
-        this.renderer.setSize(window.innerWidth, window.innerHeight);
-        this.renderer.setPixelRatio(window.devicePixelRatio);
-        document.body.appendChild(this.renderer.domElement);
+    async init() {
+        console.log('Initializing Grid Engine...');
 
-        // Basic setup
-        this.scene.background = new THREE.Color(0x111111);
+        // Load Core Modules
+        await this.modules.loadModule('core.storage', CoreStorage);
+        await this.modules.loadModule('core.users', CoreUsers);
+        await this.modules.loadModule('core.input', CoreInput);
+        await this.modules.loadModule('core.scene', CoreScene);
+        await this.modules.loadModule('core.audio', CoreAudio);
+        await this.modules.loadModule('core.assets', CoreAssets);
+        await this.modules.loadModule('core.ui', CoreUI);
+        const entitiesModule = await this.modules.loadModule('core.entities', CoreEntities);
+        const spacesModule = await this.modules.loadModule('core.spaces', CoreSpaces);
 
-        // Grid Helper
-        const gridHelper = new THREE.GridHelper(100, 100, 0x444444, 0x222222);
-        this.scene.add(gridHelper);
+        // Register default types
+        if (entitiesModule && entitiesModule.api) {
+            entitiesModule.api.registerType('core:cube', CubeEntity);
+        }
 
-        // Camera position
-        this.camera.position.set(0, 5, 10);
-        this.camera.lookAt(0, 0, 0);
+        // Load Home Space
+        if (spacesModule && spacesModule.api) {
+            console.log('Loading Home Space...');
+            await spacesModule.api.load('home');
+        }
 
-        // Resize handler
-        window.addEventListener('resize', this.onWindowResize.bind(this));
+        // Initialize UI
+        const ui = this.modules.get('core.ui');
+        const storage = this.modules.get('core.storage');
+        const users = this.modules.get('core.users');
 
-        // Start loop
+        if (ui) {
+            let welcomeMsg = 'Welcome to Grid OS';
+            if (users) {
+                const profile = users.api.getCurrentUser();
+                if (profile && profile.name) {
+                    welcomeMsg = `Welcome, ${profile.name}`;
+                }
+            }
+            ui.api.showNotification(welcomeMsg);
+
+            if (storage) {
+                const lastRun = storage.api.get('lastRun');
+                if (lastRun) {
+                    ui.api.showNotification(`Last login: ${new Date(lastRun).toLocaleTimeString()}`, 5000);
+                }
+                storage.api.set('lastRun', Date.now());
+            }
+
+            ui.api.showNotification('System Initialized', 3000);
+        }
+
+        // Start Loop
         this.animate();
-    }
-
-    onWindowResize() {
-        this.camera.aspect = window.innerWidth / window.innerHeight;
-        this.camera.updateProjectionMatrix();
-        this.renderer.setSize(window.innerWidth, window.innerHeight);
     }
 
     animate() {
         requestAnimationFrame(this.animate.bind(this));
 
-        this.handleInput();
+        const deltaTime = 0.016;
 
-        this.renderer.render(this.scene, this.camera);
-    }
-
-    handleInput() {
-        const { forward, backward, left, right, up, down, rotateLeft, rotateRight } = this.input.keys;
-        const speed = this.moveSpeed;
-        const rotateSpeed = 0.02;
-
-        // Get camera directions
-        const direction = new THREE.Vector3();
-        this.camera.getWorldDirection(direction);
-        direction.y = 0;
-        direction.normalize();
-
-        const rightVec = new THREE.Vector3();
-        rightVec.crossVectors(direction, this.camera.up).normalize();
-
-        if (forward) this.camera.position.addScaledVector(direction, speed);
-        if (backward) this.camera.position.addScaledVector(direction, -speed);
-        if (left) this.camera.position.addScaledVector(rightVec, -speed);
-        if (right) this.camera.position.addScaledVector(rightVec, speed);
-        if (up) this.camera.position.y += speed;
-        if (down) this.camera.position.y -= speed;
-
-        if (rotateLeft) this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), rotateSpeed);
-        if (rotateRight) this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), -rotateSpeed);
-
-        // Mouse Look
-        const mouseDelta = this.input.getMouseDelta();
-        if (mouseDelta.x !== 0 || mouseDelta.y !== 0) {
-            const lookSpeed = 0.002;
-            this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), -mouseDelta.x * lookSpeed);
-            this.camera.rotateX(-mouseDelta.y * lookSpeed);
-        }
+        this.modules.update(deltaTime);
     }
 }
