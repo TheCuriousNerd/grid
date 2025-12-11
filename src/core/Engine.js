@@ -1,84 +1,37 @@
-import * as THREE from 'three';
-import { InputController } from '../input/InputController.js';
+import { ModuleManager } from './ModuleManager.js';
+import CoreScene from '../modules/core/scene/index.js';
+import CoreInput from '../modules/core/input/index.js';
 
 export class Engine {
     constructor() {
-        this.scene = new THREE.Scene();
-        this.camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
-        this.renderer = new THREE.WebGLRenderer({ antialias: true });
-        this.input = new InputController();
-        this.moveSpeed = 0.1;
+        this.modules = new ModuleManager(this); // Pass Engine or just 'this' as grid context?
+        // Actually, ModuleManager expects 'grid' object. 
+        // In this architecture, 'Engine' instance IS the 'grid' root object usually, 
+        // or we expose a wrapper. Let's pass 'this' and ensure 'this' has what we need.
+
+        // We expose the module manager on the grid object
+        this.modules = new ModuleManager(this);
 
         this.init();
     }
 
-    init() {
-        this.renderer.setSize(window.innerWidth, window.innerHeight);
-        this.renderer.setPixelRatio(window.devicePixelRatio);
-        document.body.appendChild(this.renderer.domElement);
+    async init() {
+        console.log('Initializing Grid Engine...');
 
-        // Basic setup
-        this.scene.background = new THREE.Color(0x111111);
+        // Load Core Modules
+        // Note: functionality that was in Engine is now in these modules
+        await this.modules.loadModule('core.input', CoreInput);
+        await this.modules.loadModule('core.scene', CoreScene);
 
-        // Grid Helper
-        const gridHelper = new THREE.GridHelper(100, 100, 0x444444, 0x222222);
-        this.scene.add(gridHelper);
-
-        // Camera position
-        this.camera.position.set(0, 5, 10);
-        this.camera.lookAt(0, 0, 0);
-
-        // Resize handler
-        window.addEventListener('resize', this.onWindowResize.bind(this));
-
-        // Start loop
+        // Start Loop
         this.animate();
-    }
-
-    onWindowResize() {
-        this.camera.aspect = window.innerWidth / window.innerHeight;
-        this.camera.updateProjectionMatrix();
-        this.renderer.setSize(window.innerWidth, window.innerHeight);
     }
 
     animate() {
         requestAnimationFrame(this.animate.bind(this));
 
-        this.handleInput();
+        const deltaTime = 0.016; // Fixed step for now, or calculate real delta
 
-        this.renderer.render(this.scene, this.camera);
-    }
-
-    handleInput() {
-        const { forward, backward, left, right, up, down, rotateLeft, rotateRight } = this.input.keys;
-        const speed = this.moveSpeed;
-        const rotateSpeed = 0.02;
-
-        // Get camera directions
-        const direction = new THREE.Vector3();
-        this.camera.getWorldDirection(direction);
-        direction.y = 0;
-        direction.normalize();
-
-        const rightVec = new THREE.Vector3();
-        rightVec.crossVectors(direction, this.camera.up).normalize();
-
-        if (forward) this.camera.position.addScaledVector(direction, speed);
-        if (backward) this.camera.position.addScaledVector(direction, -speed);
-        if (left) this.camera.position.addScaledVector(rightVec, -speed);
-        if (right) this.camera.position.addScaledVector(rightVec, speed);
-        if (up) this.camera.position.y += speed;
-        if (down) this.camera.position.y -= speed;
-
-        if (rotateLeft) this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), rotateSpeed);
-        if (rotateRight) this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), -rotateSpeed);
-
-        // Mouse Look
-        const mouseDelta = this.input.getMouseDelta();
-        if (mouseDelta.x !== 0 || mouseDelta.y !== 0) {
-            const lookSpeed = 0.002;
-            this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), -mouseDelta.x * lookSpeed);
-            this.camera.rotateX(-mouseDelta.y * lookSpeed);
-        }
+        this.modules.update(deltaTime);
     }
 }
