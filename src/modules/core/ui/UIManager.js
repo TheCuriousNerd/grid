@@ -1,0 +1,77 @@
+export class UIManager {
+    constructor() {
+        this.root = null;
+        this.notifications = null;
+    }
+
+    init() {
+        // Create root container
+        this.root = document.createElement('div');
+        this.root.id = 'ui-root';
+        this.root.style.position = 'absolute';
+        this.root.style.top = '0';
+        this.root.style.left = '0';
+        this.root.style.width = '100%';
+        this.root.style.height = '100%';
+        this.root.style.pointerEvents = 'none'; // Passthrough
+        this.root.style.display = 'flex';
+        this.root.style.flexDirection = 'column';
+        this.root.style.zIndex = '1000';
+
+        // Notifications area
+        this.notifications = document.createElement('div');
+        this.notifications.id = 'ui-notifications';
+        this.notifications.style.position = 'absolute';
+        this.notifications.style.top = '20px';
+        this.notifications.style.right = '20px';
+        this.notifications.style.display = 'flex';
+        this.notifications.style.flexDirection = 'column';
+        this.notifications.style.alignItems = 'flex-end';
+        this.notifications.style.gap = '10px';
+
+        this.root.appendChild(this.notifications);
+        document.body.appendChild(this.root);
+    }
+
+    addElement(element) {
+        element.style.pointerEvents = 'auto'; // Make interactive
+        this.root.appendChild(element);
+    }
+
+    removeElement(element) {
+        if (this.root.contains(element)) {
+            this.root.removeChild(element);
+        }
+    }
+
+    showNotification(text, duration = 3000) {
+        const note = document.createElement('div');
+        note.textContent = text;
+        note.style.background = 'rgba(0, 0, 0, 0.8)';
+        note.style.color = 'white';
+        note.style.padding = '10px 20px';
+        note.style.borderRadius = '5px';
+        note.style.fontFamily = 'monospace';
+        note.style.border = '1px solid #444';
+        note.style.pointerEvents = 'auto';
+        note.style.opacity = '0';
+        note.style.transition = 'opacity 0.3s';
+
+        this.notifications.appendChild(note);
+
+        // Fade in
+        requestAnimationFrame(() => {
+            note.style.opacity = '1';
+        });
+
+        // Fade out and remove
+        setTimeout(() => {
+            note.style.opacity = '0';
+            setTimeout(() => {
+                if (this.notifications.contains(note)) {
+                    this.notifications.removeChild(note);
+                }
+            }, 300);
+        }, duration);
+    }
+}
