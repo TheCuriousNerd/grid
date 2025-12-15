@@ -6,7 +6,10 @@ export class NetworkManager {
         this.panel = null;
         this.listContainer = null;
         this.visible = false;
-        this.peers = [];
+
+        this.ws = null;
+        this.clientId = null;
+        this.peers = []; // Array of { id, name, status, etc }
 
         this.onKeyDown = this.onKeyDown.bind(this);
     }
@@ -15,24 +18,91 @@ export class NetworkManager {
         this.ui = this.grid.modules.get('core.ui');
         this.users = this.grid.modules.get('core.users');
 
-        this._seedPeers();
+        this._connect();
         this._createPanel();
 
         window.addEventListener('keydown', this.onKeyDown);
     }
 
-    _seedPeers() {
-        const currentUser = this.users?.api?.getCurrentUser?.();
-        const templates = [
-            { id: 'atlas', name: 'Atlas', status: 'Online' },
-            { id: 'nova', name: 'Nova', status: 'Online' },
-            { id: 'zenith', name: 'Zenith', status: 'Idle' },
-            { id: 'axiom', name: 'Axiom', status: 'Busy' }
-        ];
+    _connect() {
+        // TODO: Make host configurable
+        this.ws = new WebSocket('ws://localhost:312');
 
-        this.peers = templates
-            .filter(peer => peer.id !== currentUser?.id)
-            .map(peer => ({ ...peer, latency: this._randomLatency(), lastPing: null }));
+        this.ws.onopen = () => {
+            console.log('Connected to Grid Network');
+            this._identify();
+        };
+
+        this.ws.onmessage = (event) => {
+            try {
+                const msg = JSON.parse(event.data);
+                this._handleMessage(msg);
+            } catch (err) {
+                console.error('Network error:', err);
+            }
+        };
+
+        this.ws.onclose = () => {
+            console.log('Disconnected from Grid Network');
+            this.peers = [];
+            this._renderPeerList();
+            // Simple reconnect logic could go here
+            setTimeout(() => this._connect(), 5000);
+        };
+    }
+
+    _identify() {
+        const currentUser = this.users?.api?.getCurrentUser?.() || { name: 'Unknown', status: 'Online' };
+        this.send({
+            type: 'identify',
+            payload: currentUser
+        });
+    }
+
+    send(msg) {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this.ws.send(JSON.stringify(msg));
+        }
+    }
+
+    _handleMessage(msg) {
+        console.log('Network Message Received:', msg);
+        const ui = this.ui?.api;
+
+        switch (msg.type) {
+            case 'welcome':
+                this.clientId = msg.payload.id;
+                this.peers = msg.payload.peers;
+                this._renderPeerList();
+                if (ui?.showNotification) ui.showNotification('Joined Network');
+                break;
+
+            case 'peer-joined':
+                // Check if already exists to avoid dupes (though server shouldn't send dupes)
+                if (!this.peers.find(p => p.id === msg.payload.id)) {
+                    this.peers.push(msg.payload);
+                    this._renderPeerList();
+                    if (ui?.showNotification) ui.showNotification(`${msg.payload.name} joined`);
+                }
+                break;
+
+            case 'peer-left':
+                const peer = this.peers.find(p => p.id === msg.payload.id);
+                this.peers = this.peers.filter(p => p.id !== msg.payload.id);
+                this._renderPeerList();
+                if (peer && ui?.showNotification) ui.showNotification(`${peer.name} left`);
+                break;
+
+            case 'ping':
+                if (ui?.showNotification) {
+                    // Try to find name, otherwise use ID
+                    const sender = this.peers.find(p => p.id === msg.from);
+                    const name = sender ? sender.name : 'Unknown';
+                    ui.showNotification(`Ping from ${name}!`);
+                    console.log('Showing notification for ping');
+                }
+                break;
+        }
     }
 
     _createPanel() {
@@ -122,12 +192,12 @@ export class NetworkManager {
             info.style.gap = '2px';
 
             const name = document.createElement('div');
-            name.textContent = peer.name;
+            name.textContent = peer.name || 'Unknown';
             name.style.fontWeight = 'bold';
             name.style.color = '#fff';
 
             const meta = document.createElement('div');
-            meta.textContent = `${peer.status} · ${peer.latency}ms`;
+            meta.textContent = peer.status || 'Online';
             meta.style.fontSize = '12px';
             meta.style.color = '#9ad';
 
@@ -137,16 +207,6 @@ export class NetworkManager {
             const actions = document.createElement('div');
             actions.style.display = 'flex';
             actions.style.gap = '6px';
-
-            const connectBtn = document.createElement('button');
-            connectBtn.textContent = 'Connect';
-            connectBtn.style.padding = '6px 10px';
-            connectBtn.style.background = '#1e88e5';
-            connectBtn.style.border = '1px solid #0d47a1';
-            connectBtn.style.color = '#fff';
-            connectBtn.style.borderRadius = '4px';
-            connectBtn.style.cursor = 'pointer';
-            connectBtn.onclick = () => this._connectToPeer(peer);
 
             const pingBtn = document.createElement('button');
             pingBtn.textContent = 'Ping';
@@ -158,7 +218,6 @@ export class NetworkManager {
             pingBtn.style.cursor = 'pointer';
             pingBtn.onclick = () => this._pingPeer(peer);
 
-            actions.appendChild(connectBtn);
             actions.appendChild(pingBtn);
 
             row.appendChild(info);
@@ -168,33 +227,16 @@ export class NetworkManager {
         }
     }
 
-    _connectToPeer(peer) {
-        const ui = this.ui?.api;
-        if (ui?.showNotification) {
-            ui.showNotification(`Connecting to ${peer.name}...`);
-            setTimeout(() => {
-                peer.status = 'Connected';
-                ui.showNotification(`Connected to ${peer.name}`);
-                this._renderPeerList();
-            }, 400);
-        }
-    }
-
     _pingPeer(peer) {
+        this.send({
+            type: 'ping',
+            targetId: peer.id
+        });
+
         const ui = this.ui?.api;
-        const latency = this._randomLatency();
-        peer.latency = latency;
-        peer.lastPing = Date.now();
-
         if (ui?.showNotification) {
-            ui.showNotification(`Ping to ${peer.name}: ${latency}ms`, 2000);
+            ui.showNotification(`Ping sent to ${peer.name}`);
         }
-
-        this._renderPeerList();
-    }
-
-    _randomLatency() {
-        return Math.floor(Math.random() * 80) + 20; // 20-99ms
     }
 
     onKeyDown(event) {
