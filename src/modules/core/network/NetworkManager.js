@@ -24,9 +24,14 @@ export class NetworkManager {
         window.addEventListener('keydown', this.onKeyDown);
     }
 
+
     _connect() {
+        const params = new URLSearchParams(window.location.search);
+        const port = params.get('serverPort') || 312;
+
         // TODO: Make host configurable
-        this.ws = new WebSocket('ws://localhost:312');
+        this.ws = new WebSocket(`ws://localhost:${port}`);
+
 
         this.ws.onopen = () => {
             console.log('Connected to Grid Network');
@@ -94,13 +99,14 @@ export class NetworkManager {
                 break;
 
             case 'ping':
+                // Try to find name, otherwise use ID
+                const sender = this.peers.find(p => p.id === msg.from);
+                const name = sender ? sender.name : 'Unknown';
+
                 if (ui?.showNotification) {
-                    // Try to find name, otherwise use ID
-                    const sender = this.peers.find(p => p.id === msg.from);
-                    const name = sender ? sender.name : 'Unknown';
                     ui.showNotification(`Ping from ${name}!`);
-                    console.log('Showing notification for ping');
                 }
+                console.log(`[Network] Ping received from ${name} (${msg.from})`);
                 break;
         }
     }
@@ -108,58 +114,224 @@ export class NetworkManager {
     _createPanel() {
         if (!this.ui?.api) return;
 
+        this._injectStyles();
+
         this.panel = document.createElement('div');
         this.panel.id = 'network-panel';
-        this.panel.style.position = 'absolute';
-        this.panel.style.top = '20px';
-        this.panel.style.left = '20px';
-        this.panel.style.width = '340px';
-        this.panel.style.background = 'rgba(0, 0, 0, 0.8)';
-        this.panel.style.border = '1px solid #444';
-        this.panel.style.borderRadius = '8px';
-        this.panel.style.padding = '12px';
-        this.panel.style.display = 'none';
-        this.panel.style.flexDirection = 'column';
-        this.panel.style.gap = '10px';
-        this.panel.style.color = '#e0e0e0';
-        this.panel.style.fontFamily = 'monospace';
-        this.panel.style.pointerEvents = 'auto';
-        this.panel.style.zIndex = '1200';
+        this.panel.className = 'grid-network-panel';
 
+        // Hide by default
+        this.panel.style.display = 'none';
+
+        // Header Section
         const header = document.createElement('div');
-        header.style.display = 'flex';
-        header.style.justifyContent = 'space-between';
-        header.style.alignItems = 'center';
+        header.className = 'gn-header';
+
+        const titleGroup = document.createElement('div');
+        titleGroup.style.display = 'flex';
+        titleGroup.style.alignItems = 'center';
+        titleGroup.style.gap = '8px';
+
+        const icon = document.createElement('div');
+        icon.className = 'gn-status-dot';
 
         const title = document.createElement('div');
-        title.textContent = 'Networking';
-        title.style.fontWeight = 'bold';
-        title.style.fontSize = '16px';
+        title.textContent = 'Grid Network';
+        title.className = 'gn-title';
 
-        const hint = document.createElement('div');
-        hint.textContent = 'Press N to close';
-        hint.style.fontSize = '12px';
-        hint.style.color = '#aaa';
+        titleGroup.appendChild(icon);
+        titleGroup.appendChild(title);
 
-        header.appendChild(title);
-        header.appendChild(hint);
+        const closeHint = document.createElement('div');
+        closeHint.textContent = 'N';
+        closeHint.className = 'gn-key-hint';
+
+        header.appendChild(titleGroup);
+        header.appendChild(closeHint);
+
+        // Content Section
+        const content = document.createElement('div');
+        content.className = 'gn-content';
 
         const description = document.createElement('div');
-        description.textContent = 'Discover nearby Grid users. Connect or send quick pings.';
-        description.style.fontSize = '12px';
-        description.style.color = '#ccc';
+        description.textContent = 'Nearby peers on your local network.';
+        description.className = 'gn-description';
 
         this.listContainer = document.createElement('div');
-        this.listContainer.style.display = 'flex';
-        this.listContainer.style.flexDirection = 'column';
-        this.listContainer.style.gap = '8px';
+        this.listContainer.className = 'gn-peer-list';
+
+        content.appendChild(description);
+        content.appendChild(this.listContainer);
 
         this.panel.appendChild(header);
-        this.panel.appendChild(description);
-        this.panel.appendChild(this.listContainer);
+        this.panel.appendChild(content);
 
         this.ui.api.addElement(this.panel);
         this._renderPeerList();
+    }
+
+    _injectStyles() {
+        if (document.getElementById('grid-network-styles')) return;
+
+        const style = document.createElement('style');
+        style.id = 'grid-network-styles';
+        style.textContent = `
+            @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap');
+
+            .grid-network-panel {
+                position: absolute;
+                top: 24px;
+                left: 24px;
+                width: 360px;
+                background: rgba(18, 18, 24, 0.75);
+                backdrop-filter: blur(20px) saturate(180%);
+                -webkit-backdrop-filter: blur(20px) saturate(180%);
+                border: 1px solid rgba(255, 255, 255, 0.1);
+                border-radius: 16px;
+                box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+                font-family: 'Inter', sans-serif;
+                color: #fff;
+                overflow: hidden;
+                opacity: 0;
+                transform: translateY(-10px) scale(0.98);
+                transition: opacity 0.3s cubic-bezier(0.4, 0, 0.2, 1), 
+                            transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+                z-index: 9999;
+                pointer-events: auto;
+            }
+
+            .grid-network-panel.visible {
+                opacity: 1;
+                transform: translateY(0) scale(1);
+            }
+
+            .gn-header {
+                padding: 16px 20px;
+                background: rgba(255, 255, 255, 0.03);
+                border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+            }
+
+            .gn-status-dot {
+                width: 8px;
+                height: 8px;
+                background: #00e676; /* Green for online */
+                border-radius: 50%;
+                box-shadow: 0 0 8px rgba(0, 230, 118, 0.4);
+            }
+
+            .gn-title {
+                font-weight: 600;
+                font-size: 14px;
+                letter-spacing: 0.5px;
+                color: rgba(255, 255, 255, 0.9);
+            }
+
+            .gn-key-hint {
+                font-size: 10px;
+                font-weight: 700;
+                background: rgba(255, 255, 255, 0.1);
+                padding: 2px 6px;
+                border-radius: 4px;
+                color: rgba(255, 255, 255, 0.5);
+                border: 1px solid rgba(255, 255, 255, 0.05);
+            }
+
+            .gn-content {
+                padding: 16px;
+            }
+
+            .gn-description {
+                font-size: 12px;
+                color: rgba(255, 255, 255, 0.4);
+                margin-bottom: 12px;
+            }
+
+            .gn-peer-list {
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                min-height: 40px;
+            }
+
+            .gn-peer-item {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                padding: 12px;
+                background: rgba(255, 255, 255, 0.03);
+                border: 1px solid rgba(255, 255, 255, 0.05);
+                border-radius: 12px;
+                transition: all 0.2s ease;
+                animation: gn-slide-in 0.3s cubic-bezier(0.2, 0.8, 0.2, 1) forwards;
+            }
+
+            .gn-peer-item:hover {
+                background: rgba(255, 255, 255, 0.08);
+                border-color: rgba(255, 255, 255, 0.15);
+                transform: translateX(4px);
+            }
+
+            .gn-peer-info {
+                display: flex;
+                flex-direction: column;
+                gap: 2px;
+            }
+
+            .gn-peer-name {
+                font-weight: 500;
+                font-size: 13px;
+                color: #fff;
+            }
+
+            .gn-peer-machine {
+                font-size: 10px;
+                color: rgba(255, 255, 255, 0.4);
+                font-family: 'Monaco', monospace;
+            }
+
+            .gn-ping-btn {
+                background: rgba(99, 102, 241, 0.1);
+                color: #818cf8;
+                border: 1px solid rgba(99, 102, 241, 0.2);
+                padding: 6px 12px;
+                border-radius: 8px;
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+                transition: all 0.2s ease;
+            }
+
+            .gn-ping-btn:hover {
+                background: rgba(99, 102, 241, 0.25);
+                color: #a5b4fc;
+                transform: scale(1.05);
+                box-shadow: 0 0 12px rgba(99, 102, 241, 0.2);
+            }
+
+            .gn-ping-btn:active {
+                transform: scale(0.95);
+            }
+
+            .gn-empty-state {
+                text-align: center;
+                padding: 20px;
+                color: rgba(255, 255, 255, 0.2);
+                font-size: 12px;
+                font-style: italic;
+                background: rgba(255, 255, 255, 0.01);
+                border-radius: 8px;
+                border: 1px dashed rgba(255, 255, 255, 0.05);
+            }
+
+            @keyframes gn-slide-in {
+                from { opacity: 0; transform: translateY(10px); }
+                to { opacity: 1; transform: translateY(0); }
+            }
+        `;
+        document.head.appendChild(style);
     }
 
     _renderPeerList() {
@@ -169,54 +341,43 @@ export class NetworkManager {
 
         if (!this.peers.length) {
             const empty = document.createElement('div');
-            empty.textContent = 'No other users detected on the network.';
-            empty.style.color = '#aaa';
-            empty.style.fontSize = '12px';
+            empty.className = 'gn-empty-state';
+            empty.textContent = 'Scanning for devices...';
             this.listContainer.appendChild(empty);
             return;
         }
 
         for (const peer of this.peers) {
             const row = document.createElement('div');
-            row.style.display = 'flex';
-            row.style.alignItems = 'center';
-            row.style.justifyContent = 'space-between';
-            row.style.padding = '8px';
-            row.style.background = 'rgba(255, 255, 255, 0.04)';
-            row.style.border = '1px solid #333';
-            row.style.borderRadius = '6px';
+            row.className = 'gn-peer-item';
 
             const info = document.createElement('div');
-            info.style.display = 'flex';
-            info.style.flexDirection = 'column';
-            info.style.gap = '2px';
+            info.className = 'gn-peer-info';
 
             const name = document.createElement('div');
-            name.textContent = peer.name || 'Unknown';
-            name.style.fontWeight = 'bold';
-            name.style.color = '#fff';
-
-            const meta = document.createElement('div');
-            meta.textContent = peer.status || 'Online';
-            meta.style.fontSize = '12px';
-            meta.style.color = '#9ad';
+            name.textContent = peer.name || 'Unknown User';
+            name.className = 'gn-peer-name';
 
             info.appendChild(name);
-            info.appendChild(meta);
+
+            // Location Indicator
+            if (peer.machineId) {
+                const location = document.createElement('div');
+                location.className = 'gn-peer-machine';
+                // TODO: Add " (This Machine)" if matches self
+                location.textContent = `ID: ${peer.machineId.substr(0, 6)}`;
+                info.appendChild(location);
+            }
 
             const actions = document.createElement('div');
-            actions.style.display = 'flex';
-            actions.style.gap = '6px';
 
             const pingBtn = document.createElement('button');
             pingBtn.textContent = 'Ping';
-            pingBtn.style.padding = '6px 10px';
-            pingBtn.style.background = '#26a69a';
-            pingBtn.style.border = '1px solid #00695c';
-            pingBtn.style.color = '#fff';
-            pingBtn.style.borderRadius = '4px';
-            pingBtn.style.cursor = 'pointer';
-            pingBtn.onclick = () => this._pingPeer(peer);
+            pingBtn.className = 'gn-ping-btn';
+            pingBtn.onclick = (e) => {
+                e.stopPropagation(); // Prevent row click
+                this._pingPeer(peer);
+            };
 
             actions.appendChild(pingBtn);
 
@@ -226,6 +387,7 @@ export class NetworkManager {
             this.listContainer.appendChild(row);
         }
     }
+
 
     _pingPeer(peer) {
         this.send({
@@ -237,6 +399,7 @@ export class NetworkManager {
         if (ui?.showNotification) {
             ui.showNotification(`Ping sent to ${peer.name}`);
         }
+        console.log(`[Network] Ping sent to ${peer.name} (${peer.id})`);
     }
 
     onKeyDown(event) {
@@ -250,10 +413,20 @@ export class NetworkManager {
         if (!this.panel) return;
 
         this.visible = !this.visible;
-        this.panel.style.display = this.visible ? 'flex' : 'none';
 
         if (this.visible) {
+            this.panel.style.display = 'block'; // Ensure block before fading in
+            // Small delay to allow display change to register before opacity transition
+            requestAnimationFrame(() => {
+                this.panel.classList.add('visible');
+            });
             this._renderPeerList();
+        } else {
+            this.panel.classList.remove('visible');
+            // Wait for transition to finish before display: none
+            setTimeout(() => {
+                if (!this.visible) this.panel.style.display = 'none';
+            }, 300);
         }
     }
 }

@@ -1,21 +1,36 @@
 import express from 'express';
+import http from 'http';
 import cors from 'cors';
 import bodyParser from 'body-parser';
 import fs from 'fs';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer } from 'ws';
+import os from 'os'; // Added for os.tmpdir()
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DATA_DIR = path.join(process.cwd(), 'grid_data');
 
-// Ensure data dir exists
-if (!fs.existsSync(DATA_DIR)) {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-}
 
-export function startServer(port = 312) {
+export function startServer(preferredPort = 312, customDataDir = null) {
     const app = express();
+
+    // Determine data directory
+    const DATA_DIR = customDataDir || path.join(process.cwd(), 'grid_data');
+
+    // Ensure data dir exists
+    if (!fs.existsSync(DATA_DIR)) {
+        try {
+            fs.mkdirSync(DATA_DIR, { recursive: true });
+        } catch (e) {
+            console.error(`Failed to create data directory at ${DATA_DIR}:`, e);
+            // Fallback to temp dir if cwd fails (e.g. read-only fs)
+            if (!customDataDir) {
+                const fallback = path.join(os.tmpdir(), 'grid_data');
+                console.log(`Falling back to ${fallback}`);
+                fs.mkdirSync(fallback, { recursive: true });
+            }
+        }
+    }
 
     app.use(cors());
     app.use(bodyParser.json({ limit: '50mb' }));
@@ -31,9 +46,6 @@ export function startServer(port = 312) {
 
         const safeName = path.basename(filename);
         const filePath = path.join(DATA_DIR, safeName);
-
-        // TODO: Handle binary buffers if needed (req.body might be different)
-        // For now assuming JSON/String content
 
         try {
             fs.writeFileSync(filePath, typeof content === 'object' ? JSON.stringify(content, null, 2) : content);
@@ -54,10 +66,6 @@ export function startServer(port = 312) {
         }
 
         try {
-            // Determine logic based on extension or just send file
-            // res.sendFile(filePath); // Simple way
-
-            // Or read and return JSON
             const content = fs.readFileSync(filePath, 'utf-8');
             try {
                 res.json(JSON.parse(content));
@@ -78,30 +86,74 @@ export function startServer(port = 312) {
         }
     });
 
-
-
     // WebSocket Server
     const wss = new WebSocketServer({ noServer: true });
     const clients = new Map();
 
-    const server = app.listen(port, () => {
-        console.log(`Grid Server running on port ${port}`);
-        console.log(`Storage backend: ${DATA_DIR}`);
-    });
-
-    server.on('upgrade', (request, socket, head) => {
-        wss.handleUpgrade(request, socket, head, (ws) => {
-            wss.emit('connection', ws, request);
-        });
-    });
-
-    server.on('error', (e) => {
-        if (e.code === 'EADDRINUSE') {
-            console.log(`Port ${port} is already in use. Assuming server is running.`);
+    // Machine ID Persistence
+    let machineId;
+    const MACHINE_ID_FILE = path.join(DATA_DIR, '.machine_id');
+    try {
+        if (fs.existsSync(MACHINE_ID_FILE)) {
+            machineId = fs.readFileSync(MACHINE_ID_FILE, 'utf-8').trim();
         } else {
-            console.error('Server error:', e);
+            machineId = Date.now().toString(36) + Math.random().toString(36).substr(2);
+            fs.writeFileSync(MACHINE_ID_FILE, machineId);
         }
-    });
+    } catch (e) {
+        machineId = 'temp-' + Date.now();
+    }
+    console.log(`Machine ID: ${machineId}`);
+
+    let p2pManager;
+
+    const tryListen = (port) => {
+        return new Promise((resolve, reject) => {
+            const server = http.createServer(app);
+
+            server.on('error', (e) => {
+                if (e.code === 'EADDRINUSE') {
+                    console.log(`Port ${port} in use, trying ${port + 1}...`);
+                    server.close();
+                    resolve(tryListen(port + 1));
+                } else {
+                    reject(e);
+                }
+            });
+
+            server.on('upgrade', (request, socket, head) => {
+                const isP2P = request.headers['x-grid-p2p'] === 'true';
+
+                wss.handleUpgrade(request, socket, head, (ws) => {
+                    if (isP2P && p2pManager) {
+                        p2pManager.handleConnection(ws, request);
+                    } else {
+                        wss.emit('connection', ws, request);
+                    }
+                });
+            });
+
+            server.listen(port, () => {
+                console.log(`Grid Server running on port ${port}`);
+                console.log(`Storage backend: ${DATA_DIR}`);
+
+                // Start P2P Manager once port is confirmed
+                import('./p2p.js').then(({ P2PManager }) => {
+                    p2pManager = new P2PManager(machineId, port, DATA_DIR);
+
+                    p2pManager.on('message', (msg, info) => {
+                        // Received message from the Mesh
+                        // Broadcast to LOCAL clients only
+                        connectionBroadcast(msg, null, true);
+                    });
+
+                    p2pManager.start();
+                });
+
+                resolve({ server, port });
+            });
+        });
+    };
 
     wss.on('connection', (ws) => {
         const clientId = Date.now().toString(36) + Math.random().toString(36).substr(2);
@@ -114,17 +166,15 @@ export function startServer(port = 312) {
                 const msg = JSON.parse(data);
 
                 if (msg.type === 'identify') {
-                    // Store client info
                     clients.set(ws, {
                         id: clientId,
                         user: msg.payload,
                         ws
                     });
 
-                    // Send welcome packet with own ID and peer list
                     const peerList = Array.from(clients.values())
-                        .filter(c => c.ws !== ws) // Exclude self from list (optional, but usually helpful to know others)
-                        .map(c => ({ id: c.id, ...c.user }));
+                        .filter(c => c.ws !== ws)
+                        .map(c => ({ ...c.user, id: c.id }));
 
                     ws.send(JSON.stringify({
                         type: 'welcome',
@@ -135,15 +185,12 @@ export function startServer(port = 312) {
                     }));
 
                     // Broadcast to others that a new peer joined
-                    broadcast({
+                    // This is a local event, so we broadcast to mesh too.
+                    connectionBroadcast({
                         type: 'peer-joined',
                         payload: { id: clientId, ...msg.payload }
-                    }, ws); // Exclude sender
+                    }, ws, false);
                 } else if (msg.type === 'ping') {
-                    // Forward ping to specific target if intended, or broadcast (mock behavior was random latency)
-                    // For now, let's assume pings are directed or just ignored by server if not handled
-                    // But to match previous "Ping" UI feature which seemed local, we'll implement a real ping relay.
-
                     if (msg.targetId) {
                         const target = Array.from(clients.values()).find(c => c.id === msg.targetId);
                         if (target) {
@@ -163,15 +210,14 @@ export function startServer(port = 312) {
             const client = clients.get(ws);
             if (client) {
                 clients.delete(ws);
-                broadcast({
+                connectionBroadcast({
                     type: 'peer-left',
                     payload: { id: client.id }
-                });
+                }, null, false);
             }
         });
     });
 
-    // Keep-alive interval
     const interval = setInterval(() => {
         wss.clients.forEach((ws) => {
             if (ws.isAlive === false) return ws.terminate();
@@ -184,19 +230,39 @@ export function startServer(port = 312) {
         clearInterval(interval);
     });
 
-    function broadcast(msg, excludeWs) {
+
+
+
+    // Wrap broadcast to handle mesh syncing more intentionally
+    const connectionBroadcast = (msg, sourceWs = null, fromMesh = false) => {
         const data = JSON.stringify(msg);
+
+        // 1. Send to local clients
         wss.clients.forEach((client) => {
-            if (client !== excludeWs && client.readyState === 1) {
+            if (client !== sourceWs && client.readyState === 1) {
                 client.send(data);
             }
         });
-    }
 
-    return app;
+        // 2. Send to Mesh (if not already from mesh)
+        if (p2pManager && !fromMesh) {
+            p2pManager.broadcastToMesh(msg);
+        }
+    };
+
+    // Replace the old broadcast function with this new logic reference (or update calls)
+    // For minimal diff, let's just use a new name and update calls.
+    const broadcast = (msg, sourceWs) => connectionBroadcast(msg, sourceWs, false);
+
+    return tryListen(preferredPort);
 }
 
 // Auto-start if run directly
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
-    startServer(312);
+    startServer(312).then(({ port }) => {
+        console.log(`Server started successfully on port ${port}`);
+    }).catch(err => {
+        console.error('Failed to start server:', err);
+    });
 }
+

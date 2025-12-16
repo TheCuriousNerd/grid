@@ -3,16 +3,23 @@
     "private": true,
     "version": "0.0.0",
     "type": "module",
+    "main": "electron/main.js",
+    "description": "Grid OS",
+    "author": "User",
     "scripts": {
         "dev": "vite",
         "build": "vite build",
         "preview": "vite preview",
-        "electron": "concurrently -k \"vite\" \"wait-on tcp:5173 && electron electron/main.js\""
+        "electron": "concurrently -k \"vite\" \"wait-on tcp:5173 && electron electron/main.js\"",
+        "build:mac": "vite build && electron-builder --mac",
+        "build:win": "vite build && electron-builder --win --ia32",
+        "build:all": "npm run build:mac && npm run build:win"
     },
     "devDependencies": {
         "@types/ws": "^8.18.1",
         "concurrently": "^9.2.1",
         "electron": "^28.0.0",
+        "electron-builder": "^26.0.12",
         "vite": "^5.0.0",
         "wait-on": "^9.0.3"
     },
@@ -22,5 +29,30 @@
         "express": "^5.2.1",
         "three": "^0.160.0",
         "ws": "^8.18.3"
+    },
+    "build": {
+        "appId": "com.grid.app",
+        "directories": {
+            "output": "dist-electron"
+        },
+        "files": [
+            "dist/**/*",
+            "electron/**/*",
+            "server/**/*",
+            "package.json"
+        ],
+        "mac": {
+            "target": "dmg"
+        },
+        "win": {
+            "target": [
+                {
+                    "target": "portable",
+                    "arch": [
+                        "ia32"
+                    ]
+                }
+            ]
+        }
     }
 }

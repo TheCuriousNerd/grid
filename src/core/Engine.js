@@ -9,6 +9,7 @@ import CoreUsers from '../modules/core/users/index.js';
 import CoreNetwork from '../modules/core/network/index.js';
 import CoreAudio from '../modules/core/audio/index.js';
 import CoreAssets from '../modules/core/assets/index.js';
+import CoreConsole from '../modules/core/console/index.js';
 import { CubeEntity } from '../modules/core/entities/default/CubeEntity.js';
 
 export class Engine {
@@ -22,6 +23,7 @@ export class Engine {
 
         // Load Core Modules
         await this.modules.loadModule('core.storage', CoreStorage);
+        await this.modules.loadModule('core.console', CoreConsole); // Load early to capture logs
         await this.modules.loadModule('core.users', CoreUsers);
         await this.modules.loadModule('core.input', CoreInput);
         await this.modules.loadModule('core.scene', CoreScene);
