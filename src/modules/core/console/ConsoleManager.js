@@ -66,6 +66,38 @@ export class ConsoleManager {
             boxSizing: 'border-box'
         });
 
+        // Close Button (X)
+        const closeButton = document.createElement('button');
+        closeButton.textContent = '×';
+        closeButton.id = 'debug-console-close';
+        Object.assign(closeButton.style, {
+            position: 'absolute',
+            top: '5px',
+            right: '10px',
+            background: 'rgba(255, 255, 255, 0.1)',
+            border: '1px solid rgba(255, 255, 255, 0.2)',
+            borderRadius: '4px',
+            color: '#aaa',
+            fontSize: '18px',
+            width: '26px',
+            height: '26px',
+            cursor: 'pointer',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'center',
+            lineHeight: '1',
+            zIndex: '100000'
+        });
+        closeButton.addEventListener('mouseenter', () => {
+            closeButton.style.background = 'rgba(255, 80, 80, 0.3)';
+            closeButton.style.color = '#fff';
+        });
+        closeButton.addEventListener('mouseleave', () => {
+            closeButton.style.background = 'rgba(255, 255, 255, 0.1)';
+            closeButton.style.color = '#aaa';
+        });
+        closeButton.addEventListener('click', () => this.hide());
+
         // Log Output Area
         this.output = document.createElement('div');
         this.output.id = 'debug-console-output';
@@ -73,6 +105,7 @@ export class ConsoleManager {
             flex: '1',
             overflowY: 'auto',
             padding: '10px',
+            paddingRight: '40px', // Make room for close button
             whiteSpace: 'pre-wrap',
             wordBreak: 'break-all'
         });
@@ -106,6 +139,7 @@ export class ConsoleManager {
         inputContainer.appendChild(prompt);
         inputContainer.appendChild(this.input);
 
+        this.container.appendChild(closeButton);
         this.container.appendChild(this.output);
         this.container.appendChild(inputContainer);
 
@@ -141,12 +175,32 @@ export class ConsoleManager {
     }
 
     toggle() {
-        this.visible = !this.visible;
-        this.container.style.display = this.visible ? 'flex' : 'none';
         if (this.visible) {
+            // Only close if the input field is not focused
+            // This allows users to type backticks in the console
+            if (document.activeElement !== this.input) {
+                this.hide();
+            }
+        } else {
+            this.show();
+        }
+    }
+
+    show() {
+        this.visible = true;
+        this.container.style.display = 'flex';
+        // Use setTimeout to focus after the backtick keypress completes
+        // This prevents the ` character from being typed into the input
+        setTimeout(() => {
+            this.input.value = this.input.value.replace(/`/g, '');
             this.input.focus();
             this._scrollToBottom();
-        }
+        }, 10);
+    }
+
+    hide() {
+        this.visible = false;
+        this.container.style.display = 'none';
     }
 
 
