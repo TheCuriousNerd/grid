@@ -47,6 +47,11 @@ export class InputController {
         this.bindings.delete(code);
     }
 
+    getBindings() {
+        // Return as array of { key, action } objects
+        return Array.from(this.bindings.entries()).map(([key, action]) => ({ key, action }));
+    }
+
     on(action, callback) {
         if (!this.listeners.has(action)) {
             this.listeners.set(action, new Set());

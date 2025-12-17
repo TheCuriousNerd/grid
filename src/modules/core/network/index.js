@@ -8,12 +8,73 @@ export default {
         this.manager = new NetworkManager(grid);
         await this.manager.init();
 
+        // Bind all API methods
         this.api.toggle = this.api.toggle.bind(this);
+        this.api.getPeers = this.api.getPeers.bind(this);
+        this.api.getConnectionStatus = this.api.getConnectionStatus.bind(this);
+        this.api.pingPeer = this.api.pingPeer.bind(this);
+        this.api.getDiscoverable = this.api.getDiscoverable.bind(this);
+        this.api.setDiscoverable = this.api.setDiscoverable.bind(this);
+        this.api.getClientId = this.api.getClientId.bind(this);
+        this.api.on = this.api.on.bind(this);
+        this.api.off = this.api.off.bind(this);
+        this.api.sendMessage = this.api.sendMessage.bind(this);
+        this.api.broadcast = this.api.broadcast.bind(this);
     },
 
     api: {
         toggle() {
             this.manager.toggle();
+        },
+
+        getPeers() {
+            return this.manager.peers || [];
+        },
+
+        getConnectionStatus() {
+            if (!this.manager.ws) return 'disconnected';
+            switch (this.manager.ws.readyState) {
+                case WebSocket.CONNECTING: return 'connecting';
+                case WebSocket.OPEN: return 'connected';
+                case WebSocket.CLOSING: return 'closing';
+                case WebSocket.CLOSED: return 'disconnected';
+                default: return 'unknown';
+            }
+        },
+
+        pingPeer(peerId) {
+            const peer = this.manager.peers.find(p => p.id === peerId);
+            if (peer) {
+                this.manager._pingPeer(peer);
+            }
+        },
+
+        getDiscoverable() {
+            return this.manager.discoverable;
+        },
+
+        setDiscoverable(value) {
+            this.manager.setDiscoverable(value);
+        },
+
+        getClientId() {
+            return this.manager.clientId;
+        },
+
+        on(event, callback) {
+            this.manager.on(event, callback);
+        },
+
+        off(event, callback) {
+            this.manager.off(event, callback);
+        },
+
+        sendMessage(peerId, data) {
+            this.manager.sendMessage(peerId, data);
+        },
+
+        broadcast(data) {
+            this.manager.broadcast(data);
         }
     }
 };

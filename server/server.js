@@ -169,11 +169,13 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                     clients.set(ws, {
                         id: clientId,
                         user: msg.payload,
+                        discoverable: true, // Default to discoverable
                         ws
                     });
 
+                    // Get peer list (only discoverable peers)
                     const peerList = Array.from(clients.values())
-                        .filter(c => c.ws !== ws)
+                        .filter(c => c.ws !== ws && c.discoverable !== false)
                         .map(c => ({ ...c.user, id: c.id }));
 
                     ws.send(JSON.stringify({
@@ -184,12 +186,36 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                         }
                     }));
 
-                    // Broadcast to others that a new peer joined
-                    // This is a local event, so we broadcast to mesh too.
-                    connectionBroadcast({
-                        type: 'peer-joined',
-                        payload: { id: clientId, ...msg.payload }
-                    }, ws, false);
+                    // Broadcast to others that a new peer joined (only if discoverable)
+                    const client = clients.get(ws);
+                    if (client.discoverable !== false) {
+                        connectionBroadcast({
+                            type: 'peer-joined',
+                            payload: { id: clientId, ...msg.payload }
+                        }, ws, false);
+                    }
+                } else if (msg.type === 'visibility') {
+                    // Handle discoverability toggle
+                    const client = clients.get(ws);
+                    if (client) {
+                        const wasDiscoverable = client.discoverable;
+                        client.discoverable = msg.payload.discoverable;
+                        console.log(`Client ${clientId} discoverability: ${client.discoverable}`);
+
+                        if (wasDiscoverable && !client.discoverable) {
+                            // Going invisible - notify others that we "left"
+                            connectionBroadcast({
+                                type: 'peer-left',
+                                payload: { id: client.id }
+                            }, ws, false);
+                        } else if (!wasDiscoverable && client.discoverable) {
+                            // Becoming visible - notify others that we "joined"
+                            connectionBroadcast({
+                                type: 'peer-joined',
+                                payload: { id: client.id, ...client.user }
+                            }, ws, false);
+                        }
+                    }
                 } else if (msg.type === 'ping') {
                     if (msg.targetId) {
                         const target = Array.from(clients.values()).find(c => c.id === msg.targetId);
@@ -200,6 +226,25 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                             }));
                         }
                     }
+                } else if (msg.type === 'direct-message') {
+                    // Send message to specific peer
+                    if (msg.targetId) {
+                        const target = Array.from(clients.values()).find(c => c.id === msg.targetId);
+                        if (target) {
+                            target.ws.send(JSON.stringify({
+                                type: 'direct-message',
+                                from: clientId,
+                                data: msg.data
+                            }));
+                        }
+                    }
+                } else if (msg.type === 'broadcast') {
+                    // Send message to all peers
+                    connectionBroadcast({
+                        type: 'broadcast',
+                        from: clientId,
+                        data: msg.data
+                    }, ws, false);
                 }
             } catch (e) {
                 console.error('Failed to parse message:', e);
@@ -210,10 +255,13 @@ export function startServer(preferredPort = 312, customDataDir = null) {
             const client = clients.get(ws);
             if (client) {
                 clients.delete(ws);
-                connectionBroadcast({
-                    type: 'peer-left',
-                    payload: { id: client.id }
-                }, null, false);
+                // Only broadcast peer-left if they were discoverable
+                if (client.discoverable !== false) {
+                    connectionBroadcast({
+                        type: 'peer-left',
+                        payload: { id: client.id }
+                    }, null, false);
+                }
             }
         });
     });
