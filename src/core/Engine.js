@@ -6,8 +6,10 @@ import CoreUI from '../modules/core/ui/index.js';
 import CoreSpaces from '../modules/core/spaces/index.js';
 import CoreStorage from '../modules/core/storage/index.js';
 import CoreUsers from '../modules/core/users/index.js';
+import CoreNetwork from '../modules/core/network/index.js';
 import CoreAudio from '../modules/core/audio/index.js';
 import CoreAssets from '../modules/core/assets/index.js';
+import CoreConsole from '../modules/core/console/index.js';
 import { CubeEntity } from '../modules/core/entities/default/CubeEntity.js';
 
 export class Engine {
@@ -21,12 +23,21 @@ export class Engine {
 
         // Load Core Modules
         await this.modules.loadModule('core.storage', CoreStorage);
+        await this.modules.loadModule('core.console', CoreConsole); // Load early to capture logs
         await this.modules.loadModule('core.users', CoreUsers);
         await this.modules.loadModule('core.input', CoreInput);
+
+        // Setup Console Input (now that input is loaded)
+        const consoleModule = this.modules.get('core.console');
+        if (consoleModule && consoleModule.api.setupInput) {
+            consoleModule.api.setupInput();
+        }
+
         await this.modules.loadModule('core.scene', CoreScene);
         await this.modules.loadModule('core.audio', CoreAudio);
         await this.modules.loadModule('core.assets', CoreAssets);
         await this.modules.loadModule('core.ui', CoreUI);
+        await this.modules.loadModule('core.network', CoreNetwork);
         const entitiesModule = await this.modules.loadModule('core.entities', CoreEntities);
         const spacesModule = await this.modules.loadModule('core.spaces', CoreSpaces);
 
