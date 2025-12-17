@@ -16,6 +16,11 @@ export default {
         // Bind API
         this.api.load = this.api.load.bind(this);
         this.api.register = this.api.register.bind(this);
+        this.api.getSpaces = this.api.getSpaces.bind(this);
+        this.api.getLayers = this.api.getLayers.bind(this);
+        this.api.getActiveLayer = this.api.getActiveLayer.bind(this);
+        this.api.switchLayer = this.api.switchLayer.bind(this);
+        this.api.unloadLayer = this.api.unloadLayer.bind(this);
     },
 
     api: {

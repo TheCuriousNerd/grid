@@ -13,6 +13,7 @@ export default {
         this.api.unbind = this.api.unbind.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
+        this.api.getBindings = this.api.getBindings.bind(this);
     },
 
     // Keep direct methods for backward compatibility
@@ -48,6 +49,10 @@ export default {
 
         off(action, callback) {
             this.controller.off(action, callback);
+        },
+
+        getBindings() {
+            return this.controller.getBindings();
         }
     }
 };

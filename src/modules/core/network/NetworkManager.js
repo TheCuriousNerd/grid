@@ -10,6 +10,10 @@ export class NetworkManager {
         this.ws = null;
         this.clientId = null;
         this.peers = []; // Array of { id, name, status, etc }
+        this.discoverable = true; // Whether this client is discoverable by others
+
+        // Event listeners for network events
+        this.eventListeners = new Map(); // event -> Set<callback>
 
         this.onKeyDown = this.onKeyDown.bind(this);
     }
@@ -20,6 +24,7 @@ export class NetworkManager {
 
         this._connect();
         this._createPanel();
+
 
         window.addEventListener('keydown', this.onKeyDown);
     }
@@ -80,6 +85,7 @@ export class NetworkManager {
                 this.peers = msg.payload.peers;
                 this._renderPeerList();
                 if (ui?.showNotification) ui.showNotification('Joined Network');
+                this._emit('connected', { clientId: this.clientId, peers: this.peers });
                 break;
 
             case 'peer-joined':
@@ -88,6 +94,7 @@ export class NetworkManager {
                     this.peers.push(msg.payload);
                     this._renderPeerList();
                     if (ui?.showNotification) ui.showNotification(`${msg.payload.name} joined`);
+                    this._emit('peer-joined', msg.payload);
                 }
                 break;
 
@@ -96,6 +103,7 @@ export class NetworkManager {
                 this.peers = this.peers.filter(p => p.id !== msg.payload.id);
                 this._renderPeerList();
                 if (peer && ui?.showNotification) ui.showNotification(`${peer.name} left`);
+                this._emit('peer-left', peer || msg.payload);
                 break;
 
             case 'ping':
@@ -107,8 +115,63 @@ export class NetworkManager {
                     ui.showNotification(`Ping from ${name}!`);
                 }
                 console.log(`[Network] Ping received from ${name} (${msg.from})`);
+                this._emit('ping', { from: msg.from, name });
+                break;
+
+            case 'direct-message':
+                // Handle direct messages from peers
+                this._emit('message', { from: msg.from, data: msg.data });
+                break;
+
+            case 'broadcast':
+                // Handle broadcast messages from peers
+                this._emit('broadcast', { from: msg.from, data: msg.data });
                 break;
         }
+    }
+
+    // Event emitter methods
+    _emit(event, data) {
+        const listeners = this.eventListeners.get(event);
+        if (listeners) {
+            listeners.forEach(cb => {
+                try {
+                    cb(data);
+                } catch (e) {
+                    console.error(`[Network] Error in ${event} listener:`, e);
+                }
+            });
+        }
+    }
+
+    on(event, callback) {
+        if (!this.eventListeners.has(event)) {
+            this.eventListeners.set(event, new Set());
+        }
+        this.eventListeners.get(event).add(callback);
+    }
+
+    off(event, callback) {
+        const listeners = this.eventListeners.get(event);
+        if (listeners) {
+            listeners.delete(callback);
+        }
+    }
+
+    // Messaging methods
+    sendMessage(peerId, data) {
+        this.send({
+            type: 'direct-message',
+            targetId: peerId,
+            data: data
+        });
+    }
+
+    broadcast(data) {
+        this.send({
+            type: 'broadcast',
+            data: data
+        });
     }
 
     _createPanel() {
@@ -407,6 +470,16 @@ export class NetworkManager {
             event.preventDefault();
             this.toggle();
         }
+    }
+
+    setDiscoverable(value) {
+        this.discoverable = value;
+        // Notify server of visibility change
+        this.send({
+            type: 'visibility',
+            payload: { discoverable: value }
+        });
+        console.log(`Network discoverability set to: ${value}`);
     }
 
     toggle() {

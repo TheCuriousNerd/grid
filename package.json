@@ -42,7 +42,8 @@
             "package.json"
         ],
         "mac": {
-            "target": "dmg"
+            "target": "dmg",
+            "icon": "logo.png"
         },
         "win": {
             "target": [
@@ -52,7 +53,8 @@
                         "ia32"
                     ]
                 }
-            ]
+            ],
+            "icon": "logo.png"
         }
     }
 }

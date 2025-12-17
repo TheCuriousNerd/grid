@@ -61,6 +61,7 @@ export class MainMenu {
         const items = [
             { id: 'spaces', label: 'Spaces & Layers', icon: 'layers' },
             { id: 'network', label: 'Network', icon: 'wifi' },
+            { id: 'keybinds', label: 'Keybinds', icon: 'keyboard' },
             { id: 'modules', label: 'Module Manager', icon: 'extension' }
         ];
 
@@ -121,6 +122,11 @@ export class MainMenu {
                 title.textContent = 'Network';
                 this.contentArea.appendChild(title);
                 this.renderNetworkContent();
+                break;
+            case 'keybinds':
+                title.textContent = 'Keybinds';
+                this.contentArea.appendChild(title);
+                this.renderKeybindsContent();
                 break;
             case 'modules':
                 title.textContent = 'Module Manager';
@@ -216,21 +222,151 @@ export class MainMenu {
     }
 
     renderNetworkContent() {
+        const net = this.grid.modules.get('core.network');
+
+        if (!net || !net.api) {
+            this.contentArea.innerHTML = '<p class="mm-error">Network module not available</p>';
+            return;
+        }
+
+        const status = net.api.getConnectionStatus();
+        const peers = net.api.getPeers();
+        const discoverable = net.api.getDiscoverable();
+
+        // Connection Status
+        const statusPanel = document.createElement('div');
+        statusPanel.className = 'mm-panel';
+
+        const statusColor = status === 'connected' ? '#00e676' :
+            status === 'connecting' ? '#ffb300' : '#ff5252';
+
+        statusPanel.innerHTML = `
+            <div class="mm-network-status">
+                <div class="mm-status-indicator" style="background: ${statusColor}; box-shadow: 0 0 8px ${statusColor}40;"></div>
+                <span class="mm-status-text">${status.charAt(0).toUpperCase() + status.slice(1)}</span>
+            </div>
+            <p class="mm-desc">Local network peer discovery and communication.</p>
+            <div class="mm-toggle-row">
+                <span>Discoverable</span>
+                <label class="mm-toggle">
+                    <input type="checkbox" id="discoverable-toggle" ${discoverable ? 'checked' : ''}>
+                    <span class="mm-toggle-slider"></span>
+                </label>
+            </div>
+        `;
+        this.contentArea.appendChild(statusPanel);
+
+        // Add event listener for toggle
+        const toggle = statusPanel.querySelector('#discoverable-toggle');
+        toggle.onchange = () => {
+            net.api.setDiscoverable(toggle.checked);
+        };
+
+        // Peer List
+        const peerSection = document.createElement('div');
+        peerSection.className = 'mm-section';
+
+        const peerHeader = document.createElement('h3');
+        peerHeader.textContent = `Peers (${peers.length})`;
+        peerHeader.className = 'mm-subsection-title';
+        peerSection.appendChild(peerHeader);
+
+        const peerList = document.createElement('div');
+        peerList.className = 'mm-list';
+
+        if (peers.length === 0) {
+            peerList.innerHTML = '<div class="mm-empty">No peers discovered yet...</div>';
+        } else {
+            peers.forEach(peer => {
+                const row = document.createElement('div');
+                row.className = 'mm-list-item';
+                row.innerHTML = `
+                    <div class="mm-peer-info">
+                        <strong>${peer.name || 'Unknown'}</strong>
+                        ${peer.machineId ? `<span class="mm-peer-id">ID: ${peer.machineId.substr(0, 8)}</span>` : ''}
+                    </div>
+                `;
+
+                const pingBtn = document.createElement('button');
+                pingBtn.textContent = 'Ping';
+                pingBtn.className = 'mm-btn';
+                pingBtn.onclick = () => {
+                    net.api.pingPeer(peer.id);
+                };
+                row.appendChild(pingBtn);
+
+                peerList.appendChild(row);
+            });
+        }
+
+        peerSection.appendChild(peerList);
+        this.contentArea.appendChild(peerSection);
+    }
+
+    renderKeybindsContent() {
+        const input = this.grid.modules.get('core.input');
+
+        if (!input || !input.api || !input.api.getBindings) {
+            this.contentArea.innerHTML = '<p class="mm-error">Input module not available</p>';
+            return;
+        }
+
+        const bindings = input.api.getBindings();
+
         const desc = document.createElement('p');
-        desc.textContent = 'Manage network connections and discovery.';
+        desc.className = 'mm-desc';
+        desc.textContent = 'All registered keyboard shortcuts in the application.';
         this.contentArea.appendChild(desc);
 
-        const btn = document.createElement('button');
-        btn.className = 'mm-btn primary';
-        btn.textContent = 'Open Network Panel';
-        btn.onclick = () => {
-            const net = this.grid.modules.get('core.network');
-            if (net && net.api && net.api.toggle) {
-                net.api.toggle();
-                this.toggle(); // Close menu
-            }
+        const list = document.createElement('div');
+        list.className = 'mm-list';
+
+        if (bindings.length === 0) {
+            list.innerHTML = '<div class="mm-empty">No keybindings registered</div>';
+        } else {
+            // Group by action type for cleaner display
+            bindings.forEach(({ key, action }) => {
+                const row = document.createElement('div');
+                row.className = 'mm-list-item mm-keybind-item';
+
+                // Format key name for display (e.g., KeyW -> W, Backquote -> `)
+                const displayKey = this._formatKeyName(key);
+
+                row.innerHTML = `
+                    <span class="mm-keybind-key">${displayKey}</span>
+                    <span class="mm-keybind-action">${action}</span>
+                `;
+                list.appendChild(row);
+            });
+        }
+
+        this.contentArea.appendChild(list);
+    }
+
+    _formatKeyName(keyCode) {
+        // Convert key codes to readable names
+        const keyMap = {
+            'Backquote': '`',
+            'Escape': 'ESC',
+            'Space': 'SPACE',
+            'Enter': 'ENTER',
+            'Tab': 'TAB',
+            'ShiftLeft': 'L-SHIFT',
+            'ShiftRight': 'R-SHIFT',
+            'ControlLeft': 'L-CTRL',
+            'ControlRight': 'R-CTRL',
+            'AltLeft': 'L-ALT',
+            'AltRight': 'R-ALT',
+            'ArrowUp': '↑',
+            'ArrowDown': '↓',
+            'ArrowLeft': '←',
+            'ArrowRight': '→'
         };
-        this.contentArea.appendChild(btn);
+
+        if (keyMap[keyCode]) return keyMap[keyCode];
+        if (keyCode.startsWith('Key')) return keyCode.slice(3);
+        if (keyCode.startsWith('Digit')) return keyCode.slice(5);
+        return keyCode;
     }
 
     renderModulesContent() {
@@ -403,6 +539,123 @@ export class MainMenu {
                 color: #ffcccc;
             }
             button.danger:hover { background: rgba(200, 50, 50, 0.4); }
+
+            .mm-network-status {
+                display: flex;
+                align-items: center;
+                gap: 12px;
+                margin-bottom: 12px;
+            }
+            .mm-status-indicator {
+                width: 10px;
+                height: 10px;
+                border-radius: 50%;
+            }
+            .mm-status-text {
+                font-weight: 600;
+                font-size: 14px;
+            }
+            .mm-desc {
+                color: rgba(255,255,255,0.5);
+                font-size: 13px;
+                margin: 0;
+            }
+            .mm-section {
+                margin-top: 24px;
+            }
+            .mm-subsection-title {
+                font-size: 12px;
+                text-transform: uppercase;
+                letter-spacing: 1px;
+                color: rgba(255,255,255,0.4);
+                margin: 0 0 12px 0;
+            }
+            .mm-peer-info {
+                display: flex;
+                flex-direction: column;
+                gap: 2px;
+            }
+            .mm-peer-id {
+                font-size: 11px;
+                color: rgba(255,255,255,0.4);
+                font-family: monospace;
+            }
+            .mm-empty {
+                text-align: center;
+                padding: 24px;
+                color: rgba(255,255,255,0.3);
+                font-style: italic;
+                background: rgba(255,255,255,0.02);
+                border-radius: 8px;
+                border: 1px dashed rgba(255,255,255,0.1);
+            }
+            .mm-error {
+                color: #ff6b6b;
+            }
+            .mm-keybind-item {
+                display: flex;
+                align-items: center;
+                gap: 16px;
+            }
+            .mm-keybind-key {
+                background: rgba(255,255,255,0.1);
+                border: 1px solid rgba(255,255,255,0.2);
+                padding: 6px 12px;
+                border-radius: 6px;
+                font-family: monospace;
+                font-weight: 600;
+                font-size: 13px;
+                min-width: 60px;
+                text-align: center;
+            }
+            .mm-keybind-action {
+                color: rgba(255,255,255,0.7);
+                font-size: 14px;
+            }
+            .mm-toggle-row {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                margin-top: 16px;
+                padding-top: 16px;
+                border-top: 1px solid rgba(255,255,255,0.1);
+            }
+            .mm-toggle {
+                position: relative;
+                display: inline-block;
+                width: 44px;
+                height: 24px;
+            }
+            .mm-toggle input {
+                opacity: 0;
+                width: 0;
+                height: 0;
+            }
+            .mm-toggle-slider {
+                position: absolute;
+                cursor: pointer;
+                top: 0; left: 0; right: 0; bottom: 0;
+                background: rgba(255,255,255,0.1);
+                border-radius: 24px;
+                transition: 0.3s;
+            }
+            .mm-toggle-slider:before {
+                position: absolute;
+                content: "";
+                height: 18px;
+                width: 18px;
+                left: 3px;
+                bottom: 3px;
+                background: #fff;
+                border-radius: 50%;
+                transition: 0.3s;
+            }
+            .mm-toggle input:checked + .mm-toggle-slider {
+                background: #6366f1;
+            }
+            .mm-toggle input:checked + .mm-toggle-slider:before {
+                transform: translateX(20px);
+            }
         `;
         document.head.appendChild(style);
     }
