@@ -45,6 +45,7 @@ export class UIManager {
     }
 
     showNotification(text, duration = 3000) {
+        console.log('UIManager: showNotification called', text);
         const note = document.createElement('div');
         note.textContent = text;
         note.style.background = 'rgba(0, 0, 0, 0.8)';

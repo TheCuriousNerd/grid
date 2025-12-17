@@ -1,4 +1,6 @@
 import { UIManager } from './UIManager.js';
+import { MainMenu } from './MainMenu.js';
+import { SpaceMap } from './SpaceMap.js';
 
 export default {
     async onLoad(grid) {
@@ -7,6 +9,12 @@ export default {
 
         this.manager = new UIManager();
         this.manager.init();
+
+        this.mainMenu = new MainMenu(grid);
+        this.mainMenu.init();
+
+        this.spaceMap = new SpaceMap(grid);
+        this.spaceMap.init();
 
         // Bind API
         this.api.showNotification = this.api.showNotification.bind(this);

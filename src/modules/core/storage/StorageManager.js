@@ -1,8 +1,12 @@
 export class StorageManager {
     constructor(namespace = 'grid') {
         this.namespace = namespace;
+
+        const params = new URLSearchParams(window.location.search);
+        const port = params.get('serverPort') || 312;
+
         // Default to localhost:312 for dev, or relative /api if strictly served
-        this.apiBase = 'http://localhost:312/api/storage';
+        this.apiBase = `http://localhost:${port}/api/storage`;
     }
 
     _getKey(key) {
