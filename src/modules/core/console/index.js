@@ -11,6 +11,7 @@ export default {
         // Bind API
         this.api.log = this.manager.log.bind(this.manager);
         this.api.registerCommand = this.manager.registerCommand.bind(this.manager);
+        this.api.setupInput = this.manager.setupInput.bind(this.manager);
     },
 
     api: {
@@ -20,6 +21,10 @@ export default {
 
         registerCommand(name, callback, help) {
             this.manager.registerCommand(name, callback, help);
+        },
+
+        setupInput() {
+            this.manager.setupInput();
         }
     }
 };

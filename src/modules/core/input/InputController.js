@@ -11,8 +11,24 @@ export class InputController {
             rotateRight: false,
         };
 
+        // Keybindings: code -> action (e.g., 'KeyW' -> 'moveForward')
+        this.bindings = new Map();
+
+        // Listeners: action -> Set of callbacks
+        this.listeners = new Map();
+
         this.isRightMouseDown = false;
         this.mouseDelta = { x: 0, y: 0 };
+
+        // Default bindings (Movement)
+        this.bind('KeyW', 'forward');
+        this.bind('KeyS', 'backward');
+        this.bind('KeyA', 'left');
+        this.bind('KeyD', 'right');
+        this.bind('Space', 'up');
+        this.bind('KeyZ', 'down');
+        this.bind('KeyQ', 'rotateLeft');
+        this.bind('KeyE', 'rotateRight');
 
         window.addEventListener('keydown', (e) => this.onKeyDown(e));
         window.addEventListener('keyup', (e) => this.onKeyUp(e));
@@ -21,6 +37,27 @@ export class InputController {
         window.addEventListener('mouseup', (e) => this.onMouseUp(e));
         window.addEventListener('mousemove', (e) => this.onMouseMove(e));
         window.addEventListener('contextmenu', (e) => e.preventDefault());
+    }
+
+    bind(code, action) {
+        this.bindings.set(code, action);
+    }
+
+    unbind(code) {
+        this.bindings.delete(code);
+    }
+
+    on(action, callback) {
+        if (!this.listeners.has(action)) {
+            this.listeners.set(action, new Set());
+        }
+        this.listeners.get(action).add(callback);
+    }
+
+    off(action, callback) {
+        if (this.listeners.has(action)) {
+            this.listeners.get(action).delete(callback);
+        }
     }
 
     onMouseDown(event) {
@@ -49,28 +86,35 @@ export class InputController {
     }
 
     onKeyDown(event) {
-        switch (event.code) {
-            case 'KeyW': this.keys.forward = true; break;
-            case 'KeyS': this.keys.backward = true; break;
-            case 'KeyA': this.keys.left = true; break;
-            case 'KeyD': this.keys.right = true; break;
-            case 'Space': this.keys.up = true; break;
-            case 'KeyZ': this.keys.down = true; break;
-            case 'KeyQ': this.keys.rotateLeft = true; break;
-            case 'KeyE': this.keys.rotateRight = true; break;
+        // console.log('InputController: KeyDown', event.code); 
+        const action = this.bindings.get(event.code);
+        if (action) {
+            console.log(`InputController: Triggering action '${action}' for key '${event.code}'`);
+            // Update state if it's a known movement key
+            if (action in this.keys) {
+                this.keys[action] = true;
+            }
+
+            // Trigger listeners
+            const callbacks = this.listeners.get(action);
+            if (callbacks) {
+                console.log(`InputController: Found ${callbacks.size} listeners for '${action}'`);
+                callbacks.forEach(cb => cb(event));
+            } else {
+                console.warn(`InputController: No listeners for action '${action}'`);
+            }
+        } else {
+            // console.log(`InputController: No binding for '${event.code}'`);
         }
     }
 
     onKeyUp(event) {
-        switch (event.code) {
-            case 'KeyW': this.keys.forward = false; break;
-            case 'KeyS': this.keys.backward = false; break;
-            case 'KeyA': this.keys.left = false; break;
-            case 'KeyD': this.keys.right = false; break;
-            case 'Space': this.keys.up = false; break;
-            case 'KeyZ': this.keys.down = false; break;
-            case 'KeyQ': this.keys.rotateLeft = false; break;
-            case 'KeyE': this.keys.rotateRight = false; break;
+        const action = this.bindings.get(event.code);
+        if (action) {
+            // Update state if it's a known movement key
+            if (action in this.keys) {
+                this.keys[action] = false;
+            }
         }
     }
 }

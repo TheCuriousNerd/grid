@@ -1,4 +1,5 @@
 import { UIManager } from './UIManager.js';
+import { MainMenu } from './MainMenu.js';
 
 export default {
     async onLoad(grid) {
@@ -7,6 +8,9 @@ export default {
 
         this.manager = new UIManager();
         this.manager.init();
+
+        this.mainMenu = new MainMenu(grid);
+        this.mainMenu.init();
 
         // Bind API
         this.api.showNotification = this.api.showNotification.bind(this);

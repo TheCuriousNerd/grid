@@ -26,6 +26,13 @@ export class Engine {
         await this.modules.loadModule('core.console', CoreConsole); // Load early to capture logs
         await this.modules.loadModule('core.users', CoreUsers);
         await this.modules.loadModule('core.input', CoreInput);
+
+        // Setup Console Input (now that input is loaded)
+        const consoleModule = this.modules.get('core.console');
+        if (consoleModule && consoleModule.api.setupInput) {
+            consoleModule.api.setupInput();
+        }
+
         await this.modules.loadModule('core.scene', CoreScene);
         await this.modules.loadModule('core.audio', CoreAudio);
         await this.modules.loadModule('core.assets', CoreAssets);

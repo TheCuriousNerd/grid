@@ -19,12 +19,32 @@ export default {
     },
 
     api: {
-        async load(id) {
-            return await this.manager.load(id);
+        async load(id, layer = 0) {
+            return await this.manager.load(id, layer);
         },
 
         register(id, definition) {
             this.manager.register(id, definition);
+        },
+
+        getSpaces() {
+            return Array.from(this.manager.spaces.keys());
+        },
+
+        getLayers() {
+            return new Map(this.manager.layers);
+        },
+
+        getActiveLayer() {
+            return this.manager.activeLayer;
+        },
+
+        switchLayer(layerId) {
+            this.manager.switchLayer(layerId);
+        },
+
+        unloadLayer(layerId) {
+            this.manager.unloadLayer(layerId);
         }
     }
 };
