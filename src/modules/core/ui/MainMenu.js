@@ -1,0 +1,409 @@
+export class MainMenu {
+    constructor(grid) {
+        this.grid = grid;
+        this.ui = null;
+        this.visible = false;
+
+        // UI Elements
+        this.container = null;
+        this.contentArea = null;
+        this.activeTab = 'spaces'; // spaces, network, modules
+    }
+
+    init() {
+        this.ui = this.grid.modules.get('core.ui');
+        this.setupInput();
+        this.createInterface();
+        this.injectStyles();
+    }
+
+    setupInput() {
+        const input = this.grid.modules.get('core.input');
+        if (input && input.api) {
+            // Unbind existing ESC if any (Console uses it? No, Console uses ` now)
+            // But we should check collisions.
+            input.api.bind('Escape', 'toggleMainMenu');
+            input.api.on('toggleMainMenu', () => this.toggle());
+        }
+    }
+
+    toggle() {
+        this.visible = !this.visible;
+        if (this.container) {
+            if (this.visible) {
+                this.container.classList.add('visible');
+                this.renderContent();
+            } else {
+                this.container.classList.remove('visible');
+            }
+        }
+    }
+
+    createInterface() {
+        if (this.container) return;
+
+        this.container = document.createElement('div');
+        this.container.id = 'main-menu';
+        this.container.className = 'grid-main-menu';
+
+        // Sidebar
+        const sidebar = document.createElement('div');
+        sidebar.className = 'mm-sidebar';
+
+        const logo = document.createElement('div');
+        logo.className = 'mm-logo';
+        logo.textContent = 'GRID OS';
+        sidebar.appendChild(logo);
+
+        const nav = document.createElement('nav');
+        nav.className = 'mm-nav';
+
+        const items = [
+            { id: 'spaces', label: 'Spaces & Layers', icon: 'layers' },
+            { id: 'network', label: 'Network', icon: 'wifi' },
+            { id: 'modules', label: 'Module Manager', icon: 'extension' }
+        ];
+
+        items.forEach(item => {
+            const btn = document.createElement('button');
+            btn.className = 'mm-nav-item';
+            btn.textContent = item.label;
+            btn.onclick = () => this.switchTab(item.id);
+            if (item.id === this.activeTab) btn.classList.add('active');
+            nav.appendChild(btn);
+        });
+
+        sidebar.appendChild(nav);
+
+        // Content Area
+        this.contentArea = document.createElement('div');
+        this.contentArea.className = 'mm-content';
+
+        this.container.appendChild(sidebar);
+        this.container.appendChild(this.contentArea);
+
+        document.body.appendChild(this.container);
+    }
+
+    switchTab(tabId) {
+        this.activeTab = tabId;
+
+        // Update Nav
+        const buttons = this.container.querySelectorAll('.mm-nav-item');
+        buttons.forEach(btn => {
+            if (btn.textContent.toLowerCase().includes(tabId.split('&')[0].trim().toLowerCase())) { // Rough match
+                btn.classList.add('active');
+            } else {
+                btn.classList.remove('active');
+            }
+        });
+
+        // Fix for precise matching if labels change
+        // lazy fix: reset all, find by text
+
+        // Re-render
+        this.renderContent();
+    }
+
+    renderContent() {
+        this.contentArea.innerHTML = '';
+
+        const title = document.createElement('h2');
+        title.className = 'mm-section-title';
+
+        switch (this.activeTab) {
+            case 'spaces':
+                title.textContent = 'Spaces & Layers';
+                this.contentArea.appendChild(title);
+                this.renderSpacesContent();
+                break;
+            case 'network':
+                title.textContent = 'Network';
+                this.contentArea.appendChild(title);
+                this.renderNetworkContent();
+                break;
+            case 'modules':
+                title.textContent = 'Module Manager';
+                this.contentArea.appendChild(title);
+                this.renderModulesContent();
+                break;
+        }
+    }
+
+    renderSpacesContent() {
+        const spacesModule = this.grid.modules.get('core.spaces');
+        if (!spacesModule) return;
+
+        const layers = spacesModule.api.getLayers();
+        const activeLayer = spacesModule.api.getActiveLayer();
+        const allSpaces = spacesModule.api.getSpaces();
+
+        // Active Layer Controls
+        const layerControls = document.createElement('div');
+        layerControls.className = 'mm-panel';
+
+        const subHeader = document.createElement('h3');
+        subHeader.textContent = `Active Layer: ${activeLayer}`;
+        layerControls.appendChild(subHeader);
+
+        // Layer List
+        const layerList = document.createElement('div');
+        layerList.className = 'mm-list';
+
+        // Pre-populate slots 0-4 for demo
+        for (let i = 0; i < 5; i++) {
+            const row = document.createElement('div');
+            row.className = `mm-list-item ${i === activeLayer ? 'active' : ''}`;
+
+            const info = document.createElement('div');
+            const loadedSpace = layers.get(i);
+            info.innerHTML = `<strong>Layer ${i}</strong>: ${loadedSpace || 'Empty'}`;
+
+            const actions = document.createElement('div');
+            actions.className = 'mm-actions';
+
+            // Switch Button
+            const switchBtn = document.createElement('button');
+            switchBtn.textContent = 'Switch To';
+            switchBtn.disabled = (i === activeLayer);
+            switchBtn.onclick = () => {
+                spacesModule.api.switchLayer(i);
+                this.renderContent(); // Refresh
+            };
+            actions.appendChild(switchBtn);
+
+            // Load Space Dropdown/Button
+            const loadSelect = document.createElement('select');
+            const placeholder = document.createElement('option');
+            placeholder.textContent = 'Load Space...';
+            loadSelect.appendChild(placeholder);
+
+            allSpaces.forEach(spaceId => {
+                const opt = document.createElement('option');
+                opt.value = spaceId;
+                opt.textContent = spaceId;
+                loadSelect.appendChild(opt);
+            });
+
+            loadSelect.onchange = async (e) => {
+                const spaceId = e.target.value;
+                if (spaceId) {
+                    await spacesModule.api.load(spaceId, i);
+                    this.renderContent();
+                }
+            };
+            actions.appendChild(loadSelect);
+
+            // Clear Button
+            if (loadedSpace) {
+                const clearBtn = document.createElement('button');
+                clearBtn.textContent = 'Clear';
+                clearBtn.className = 'danger';
+                clearBtn.onclick = async () => {
+                    await spacesModule.api.unloadLayer(i);
+                    this.renderContent();
+                };
+                actions.appendChild(clearBtn);
+            }
+
+            row.appendChild(info);
+            row.appendChild(actions);
+            layerList.appendChild(row);
+        }
+
+        layerControls.appendChild(layerList);
+        this.contentArea.appendChild(layerControls);
+    }
+
+    renderNetworkContent() {
+        const desc = document.createElement('p');
+        desc.textContent = 'Manage network connections and discovery.';
+        this.contentArea.appendChild(desc);
+
+        const btn = document.createElement('button');
+        btn.className = 'mm-btn primary';
+        btn.textContent = 'Open Network Panel';
+        btn.onclick = () => {
+            const net = this.grid.modules.get('core.network');
+            if (net && net.api && net.api.toggle) {
+                net.api.toggle();
+                this.toggle(); // Close menu
+            }
+        };
+        this.contentArea.appendChild(btn);
+    }
+
+    renderModulesContent() {
+        const list = document.createElement('div');
+        list.className = 'mm-list';
+
+        // Cannot easily iterate modules map from here unless exposed
+        // But ModuleManager is at this.grid.modules
+        // We can try to access internal map if allowed, or just list core ones we know
+
+        // this.grid.modules.modules is the Map
+        if (this.grid.modules.modules) {
+            this.grid.modules.modules.forEach((mod, id) => {
+                const row = document.createElement('div');
+                row.className = 'mm-list-item';
+                row.innerHTML = `<strong>${id}</strong> <span class="badge">Loaded</span>`;
+                list.appendChild(row);
+            });
+        }
+
+        this.contentArea.appendChild(list);
+    }
+
+    injectStyles() {
+        if (document.getElementById('grid-menu-styles')) return;
+
+        const style = document.createElement('style');
+        style.id = 'grid-menu-styles';
+        style.textContent = `
+            .grid-main-menu {
+                position: absolute;
+                top: 0; left: 0; width: 100%; height: 100%;
+                background: rgba(10, 10, 12, 0.95);
+                backdrop-filter: blur(20px);
+                z-index: 10000;
+                display: flex;
+                opacity: 0;
+                pointer-events: none;
+                transition: opacity 0.2s;
+                color: #fff;
+                font-family: 'Inter', system-ui, sans-serif;
+            }
+            .grid-main-menu.visible {
+                opacity: 1;
+                pointer-events: auto;
+            }
+
+            .mm-sidebar {
+                width: 250px;
+                background: rgba(255,255,255,0.03);
+                border-right: 1px solid rgba(255,255,255,0.1);
+                padding: 20px;
+                display: flex;
+                flex-direction: column;
+                gap: 20px;
+            }
+
+            .mm-logo {
+                font-size: 20px;
+                font-weight: 800;
+                letter-spacing: 2px;
+                color: #fff;
+                margin-bottom: 20px;
+                padding-bottom: 20px;
+                border-bottom: 1px solid rgba(255,255,255,0.1);
+            }
+
+            .mm-nav {
+                display: flex;
+                flex-direction: column;
+                gap: 5px;
+            }
+
+            .mm-nav-item {
+                background: transparent;
+                border: none;
+                color: rgba(255,255,255,0.6);
+                text-align: left;
+                padding: 12px;
+                border-radius: 8px;
+                cursor: pointer;
+                transition: all 0.2s;
+                font-weight: 500;
+            }
+            .mm-nav-item:hover {
+                background: rgba(255,255,255,0.05);
+                color: #fff;
+            }
+            .mm-nav-item.active {
+                background: #6366f1;
+                color: #fff;
+            }
+
+            .mm-content {
+                flex: 1;
+                padding: 40px;
+                overflow-y: auto;
+            }
+
+            .mm-section-title {
+                font-size: 24px;
+                margin-bottom: 30px;
+                font-weight: 300;
+                border-bottom: 1px solid rgba(255,255,255,0.1);
+                padding-bottom: 10px;
+            }
+
+            .mm-panel {
+                background: rgba(255,255,255,0.02);
+                border: 1px solid rgba(255,255,255,0.05);
+                border-radius: 12px;
+                padding: 20px;
+            }
+
+            .mm-list {
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+                margin-top: 20px;
+            }
+
+            .mm-list-item {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                padding: 15px;
+                background: rgba(0,0,0,0.3);
+                border-radius: 8px;
+                border: 1px solid transparent;
+            }
+            .mm-list-item.active {
+                border-color: #6366f1;
+                background: rgba(99, 102, 241, 0.1);
+            }
+
+            .mm-actions {
+                display: flex;
+                gap: 10px;
+                align-items: center;
+            }
+
+            .badge {
+                padding: 4px 8px;
+                background: rgba(0,255,100,0.2);
+                color: #0f0;
+                border-radius: 4px;
+                font-size: 11px;
+            }
+
+            button, select {
+                background: rgba(255,255,255,0.1);
+                border: 1px solid rgba(255,255,255,0.2);
+                color: #fff;
+                padding: 6px 12px;
+                border-radius: 6px;
+                cursor: pointer;
+            }
+            button:hover { background: rgba(255,255,255,0.2); }
+            button:disabled { opacity: 0.5; cursor: not-allowed; }
+            
+            button.primary {
+                background: #6366f1;
+                border-color: #6366f1;
+            }
+            button.primary:hover { background: #4f46e5; }
+
+            button.danger {
+                background: rgba(200, 50, 50, 0.2);
+                border-color: rgba(200, 50, 50, 0.4);
+                color: #ffcccc;
+            }
+            button.danger:hover { background: rgba(200, 50, 50, 0.4); }
+        `;
+        document.head.appendChild(style);
+    }
+}

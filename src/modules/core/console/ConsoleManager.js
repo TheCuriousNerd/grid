@@ -14,7 +14,7 @@ export class ConsoleManager {
         this.maxLines = 500;
 
         // Bindings
-        this.onKeyDown = this.onKeyDown.bind(this);
+
         this.interceptConsole = this.interceptConsole.bind(this);
     }
 
@@ -25,9 +25,24 @@ export class ConsoleManager {
         this._registerDefaultCommands();
         this.interceptConsole();
 
-        window.addEventListener('keydown', this.onKeyDown);
+        console.log('Debug Console initialized. Press ` (Backquote) to toggle.');
+    }
 
-        console.log('Debug Console initialized. Press ESC to toggle.');
+    setupInput() {
+        if (!this.grid || !this.grid.modules) {
+            console.error('ConsoleManager: Critical - Grid or Modules not found!');
+            return;
+        }
+
+        const input = this.grid.modules.get('core.input');
+        if (input && input.api) {
+            input.api.bind('Backquote', 'toggleConsole');
+            input.api.on('toggleConsole', () => this.toggle());
+            console.log('Console keybound to `');
+        } else {
+            console.warn('ConsoleManager: core.input not found during setupInput');
+            console.log('Available modules:', Array.from(this.grid.modules.modules.keys()));
+        }
     }
 
     _createInterface() {
@@ -134,11 +149,7 @@ export class ConsoleManager {
         }
     }
 
-    onKeyDown(e) {
-        if (e.key === 'Escape') {
-            this.toggle();
-        }
-    }
+
 
     log(message, color = '#eee') {
         if (!this.output) return;
