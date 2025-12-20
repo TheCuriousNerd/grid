@@ -109,7 +109,7 @@ export class FileManager {
         if (!items || items.length === 0) return;
 
         // Get drop position in 3D space
-        const dropPosition = this._getDropPosition(e.clientX, e.clientY);
+        const dropPosition = await this._getDropPosition(e.clientX, e.clientY);
 
         const files = [];
         const directories = [];
@@ -149,7 +149,7 @@ export class FileManager {
         this._emit('files-dropped', { fileCount: files.length, directoryCount: directories.length });
     }
 
-    _getDropPosition(clientX, clientY) {
+    async _getDropPosition(clientX, clientY) {
         const scene = this.grid.modules.get('core.scene');
         if (!scene?.camera || !scene?.renderer) {
             return { x: 0, y: 1, z: -3 };
