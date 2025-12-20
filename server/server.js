@@ -179,9 +179,13 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                     });
 
                     // Get peer list (only discoverable peers)
-                    const peerList = Array.from(clients.values())
-                        .filter(c => c.ws !== ws && c.discoverable !== false)
-                        .map(c => ({ ...c.user, id: c.id }));
+                    // If client is not discoverable, they get an empty peer list (stealth mode)
+                    let peerList = [];
+                    if (clientDiscoverable !== false) {
+                        peerList = Array.from(clients.values())
+                            .filter(c => c.ws !== ws && c.discoverable !== false)
+                            .map(c => ({ ...c.user, id: c.id }));
+                    }
 
                     ws.send(JSON.stringify({
                         type: 'welcome',
@@ -213,12 +217,33 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                                 type: 'peer-left',
                                 payload: { id: client.id }
                             }, ws, false);
+
+                            // Also send peer-left for all current peers to this client
+                            // so they don't see anyone (stealth mode)
+                            Array.from(clients.values())
+                                .filter(c => c.ws !== ws)
+                                .forEach(c => {
+                                    ws.send(JSON.stringify({
+                                        type: 'peer-left',
+                                        payload: { id: c.id }
+                                    }));
+                                });
                         } else if (!wasDiscoverable && client.discoverable) {
                             // Becoming visible - notify others that we "joined"
                             connectionBroadcast({
                                 type: 'peer-joined',
                                 payload: { id: client.id, ...client.user }
                             }, ws, false);
+
+                            // Also send current discoverable peers to this client
+                            Array.from(clients.values())
+                                .filter(c => c.ws !== ws && c.discoverable !== false)
+                                .forEach(c => {
+                                    ws.send(JSON.stringify({
+                                        type: 'peer-joined',
+                                        payload: { id: c.id, ...c.user }
+                                    }));
+                                });
                         }
                     }
                 } else if (msg.type === 'ping') {
@@ -244,15 +269,21 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                         }
                     }
                 } else if (msg.type === 'broadcast') {
-                    // Send message to all peers (except blocked ones)
+                    // Send message to all peers (except blocked ones and non-discoverable)
                     const senderClient = clients.get(ws);
                     const senderId = senderClient?.id || clientId;
 
                     wss.clients.forEach((client) => {
                         if (client !== ws && client.readyState === 1) {
                             const clientData = clients.get(client);
+                            // Don't send to non-discoverable clients (stealth mode)
+                            if (clientData?.discoverable === false) {
+                                console.log(`[Broadcast] Skipping non-discoverable client ${clientData?.id}`);
+                                return;
+                            }
                             // Check if sender is blocked by recipient
                             if (clientData?.blockedPeers?.has(senderId)) {
+                                console.log(`[Broadcast] Skipping blocked sender ${senderId} for client ${clientData?.id}`);
                                 return; // Don't send to clients who blocked this sender
                             }
                             client.send(JSON.stringify({
@@ -328,9 +359,14 @@ export function startServer(preferredPort = 312, customDataDir = null) {
     const connectionBroadcast = (msg, sourceWs = null, fromMesh = false) => {
         const data = JSON.stringify(msg);
 
-        // 1. Send to local clients
+        // 1. Send to local clients (respecting discoverable status)
         wss.clients.forEach((client) => {
             if (client !== sourceWs && client.readyState === 1) {
+                const clientData = clients.get(client);
+                // Don't send to non-discoverable clients (stealth mode)
+                if (clientData?.discoverable === false) {
+                    return;
+                }
                 client.send(data);
             }
         });
