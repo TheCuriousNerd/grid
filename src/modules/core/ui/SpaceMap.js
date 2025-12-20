@@ -49,6 +49,10 @@ export class SpaceMap {
         const layers = spacesModule.api.getLayers();
         const activeLayer = spacesModule.api.getActiveLayer();
         const allSpaces = spacesModule.api.getSpaces();
+        const context = spacesModule.api.getContext ? spacesModule.api.getContext() : { type: 'personal' };
+
+        // Check if we're in Plaza
+        const inPlaza = context.type === 'plaza';
 
         this.container.innerHTML = `
             <div class="sm-panel">
@@ -57,6 +61,7 @@ export class SpaceMap {
                     <div class="sm-hint">M</div>
                 </div>
                 <div class="sm-content">
+                    <div class="sm-nav-section" id="sm-nav-buttons"></div>
                     <div class="sm-section">
                         <h3>Layers</h3>
                         <div class="sm-layers" id="layer-list"></div>
@@ -68,6 +73,30 @@ export class SpaceMap {
                 </div>
             </div>
         `;
+
+        // Add navigation buttons
+        const navSection = this.container.querySelector('#sm-nav-buttons');
+
+        // Plaza button
+        if (!inPlaza) {
+            const plazaBtn = document.createElement('button');
+            plazaBtn.className = 'sm-btn sm-plaza-btn';
+            plazaBtn.innerHTML = '🌐 Go to Plaza';
+            plazaBtn.onclick = async () => {
+                await spacesModule.manager.loadPlaza();
+                this.render();
+            };
+            navSection.appendChild(plazaBtn);
+        } else {
+            const homeBtn = document.createElement('button');
+            homeBtn.className = 'sm-btn sm-home-btn';
+            homeBtn.innerHTML = '🏠 Go to My Layer';
+            homeBtn.onclick = async () => {
+                await spacesModule.manager.loadPersonalLayer(0);
+                this.render();
+            };
+            navSection.appendChild(homeBtn);
+        }
 
         // Render layers
         const layerList = this.container.querySelector('#layer-list');
@@ -303,6 +332,37 @@ export class SpaceMap {
                 color: #ff6b6b;
                 text-align: center;
                 padding: 40px;
+            }
+
+            .sm-nav-section {
+                display: flex;
+                gap: 10px;
+                margin-bottom: 20px;
+                padding-bottom: 20px;
+                border-bottom: 1px solid rgba(255,255,255,0.1);
+            }
+
+            .sm-plaza-btn, .sm-home-btn {
+                flex: 1;
+                padding: 12px 16px !important;
+                font-size: 14px !important;
+                font-weight: 600 !important;
+            }
+
+            .sm-plaza-btn {
+                background: linear-gradient(135deg, rgba(99,102,241,0.3), rgba(139,92,246,0.3)) !important;
+                border-color: rgba(99,102,241,0.5) !important;
+            }
+            .sm-plaza-btn:hover {
+                background: linear-gradient(135deg, rgba(99,102,241,0.5), rgba(139,92,246,0.5)) !important;
+            }
+
+            .sm-home-btn {
+                background: rgba(34,197,94,0.2) !important;
+                border-color: rgba(34,197,94,0.4) !important;
+            }
+            .sm-home-btn:hover {
+                background: rgba(34,197,94,0.35) !important;
             }
         `;
         document.head.appendChild(style);

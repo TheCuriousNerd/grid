@@ -348,10 +348,22 @@ export class NetworkManager {
         description.textContent = 'Nearby peers on your local network.';
         description.className = 'gn-description';
 
+        // Discoverable toggle section
+        const toggleRow = document.createElement('div');
+        toggleRow.className = 'gn-toggle-row';
+        toggleRow.innerHTML = `
+            <span>Discoverable</span>
+            <label class="gn-toggle">
+                <input type="checkbox" id="discoverable-toggle-panel" ${this.discoverable ? 'checked' : ''}>
+                <span class="gn-toggle-slider"></span>
+            </label>
+        `;
+
         this.listContainer = document.createElement('div');
         this.listContainer.className = 'gn-peer-list';
 
         content.appendChild(description);
+        content.appendChild(toggleRow);
         content.appendChild(this.listContainer);
 
         this.panel.appendChild(header);
@@ -359,6 +371,27 @@ export class NetworkManager {
 
         this.ui.api.addElement(this.panel);
         this._renderPeerList();
+
+        // Set up toggle listener
+        const toggle = toggleRow.querySelector('#discoverable-toggle-panel');
+        toggle.onchange = async () => {
+            this.setDiscoverable(toggle.checked);
+            // Persist to storage
+            await this._saveDiscoverableSetting(toggle.checked);
+        };
+
+        // Load saved preference
+        this._loadDiscoverableSetting().then(saved => {
+            if (saved !== null) {
+                this.discoverable = saved;
+                toggle.checked = saved;
+                // Notify server
+                this.send({
+                    type: 'visibility',
+                    payload: { discoverable: saved }
+                });
+            }
+        });
     }
 
     _injectStyles() {
@@ -521,6 +554,55 @@ export class NetworkManager {
                 from { opacity: 0; transform: translateY(10px); }
                 to { opacity: 1; transform: translateY(0); }
             }
+
+            .gn-toggle-row {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                padding: 12px 0;
+                margin-bottom: 12px;
+                border-bottom: 1px solid rgba(255,255,255,0.1);
+            }
+            .gn-toggle-row span {
+                font-size: 13px;
+                color: rgba(255,255,255,0.8);
+            }
+            .gn-toggle {
+                position: relative;
+                display: inline-block;
+                width: 40px;
+                height: 22px;
+            }
+            .gn-toggle input {
+                opacity: 0;
+                width: 0;
+                height: 0;
+            }
+            .gn-toggle-slider {
+                position: absolute;
+                cursor: pointer;
+                top: 0; left: 0; right: 0; bottom: 0;
+                background: rgba(255,255,255,0.1);
+                border-radius: 22px;
+                transition: 0.3s;
+            }
+            .gn-toggle-slider:before {
+                position: absolute;
+                content: "";
+                height: 16px;
+                width: 16px;
+                left: 3px;
+                bottom: 3px;
+                background: #fff;
+                border-radius: 50%;
+                transition: 0.3s;
+            }
+            .gn-toggle input:checked + .gn-toggle-slider {
+                background: #6366f1;
+            }
+            .gn-toggle input:checked + .gn-toggle-slider:before {
+                transform: translateX(18px);
+            }
         `;
         document.head.appendChild(style);
     }
@@ -629,5 +711,36 @@ export class NetworkManager {
                 if (!this.visible) this.panel.style.display = 'none';
             }, 300);
         }
+    }
+
+    // Save discoverable preference to grid_data
+    async _saveDiscoverableSetting(value) {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.saveFile || !storage?.api?.readFile) return;
+
+        try {
+            let settings = await storage.api.readFile('settings.json') || {};
+            settings.discoverable = value;
+            await storage.api.saveFile('settings.json', settings);
+            console.log(`[Network] Discoverable preference saved: ${value}`);
+        } catch (e) {
+            console.error('[Network] Failed to save discoverable setting:', e);
+        }
+    }
+
+    // Load discoverable preference from grid_data
+    async _loadDiscoverableSetting() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.readFile) return null;
+
+        try {
+            const settings = await storage.api.readFile('settings.json');
+            if (settings && typeof settings.discoverable === 'boolean') {
+                return settings.discoverable;
+            }
+        } catch (e) {
+            console.error('[Network] Failed to load discoverable setting:', e);
+        }
+        return null;
     }
 }
