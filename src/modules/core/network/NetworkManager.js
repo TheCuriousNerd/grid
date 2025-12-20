@@ -187,6 +187,11 @@ export class NetworkManager {
                 break;
 
             case 'peer-joined':
+                // Check if this peer is blocked (we disconnected from them)
+                if (this.blockedPeers.has(msg.payload.id)) {
+                    console.log(`[Network] Ignoring peer-joined from blocked peer ${msg.payload.id}`);
+                    break;
+                }
                 // Check if already exists to avoid dupes (though server shouldn't send dupes)
                 if (!this.peers.find(p => p.id === msg.payload.id)) {
                     this.peers.push(msg.payload);

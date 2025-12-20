@@ -118,10 +118,9 @@ export class PresenceManager {
         const network = this.grid.modules.get('core.network');
         if (!network || network.api.getConnectionStatus() !== 'connected') return;
 
-        // Don't broadcast if not discoverable
-        if (network.api.getDiscoverable && !network.api.getDiscoverable()) {
-            return;
-        }
+        // Note: We always broadcast presence to connected peers.
+        // "Discoverable" only controls whether NEW peers can find us,
+        // not whether we're visible to already-connected peers.
 
         // Update position from camera
         this._updateLocalPositionFromCamera();
@@ -166,6 +165,16 @@ export class PresenceManager {
         const users = this.grid.modules.get('core.users');
         const currentUser = users?.api?.getCurrentUser?.();
         if (publicKey === currentUser?.publicKey) return;
+
+        // Check if this peer is blocked
+        const network = this.grid.modules.get('core.network');
+        if (network?.manager?.blockedPeers) {
+            // Check by peer ID (fromPeerId)
+            if (fromPeerId && network.manager.blockedPeers.has(fromPeerId)) {
+                console.log(`[Presence] Ignoring presence from blocked peer ${fromPeerId}`);
+                return;
+            }
+        }
 
         const isNew = !this.remotePresences.has(publicKey);
 
