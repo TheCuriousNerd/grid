@@ -93,11 +93,17 @@ export class AvatarEntity extends Entity {
 
         // Animation state
         this.targetPosition = new THREE.Vector3().copy(this.position);
+        this.previousTargetPosition = new THREE.Vector3().copy(this.position);
+        this.velocity = new THREE.Vector3();
         this.targetRotation = this.data.rotation?.y || 0;
         this.speaking = false;
         this.audioLevel = 0;
         this.hoverOffset = 0;
         this.speakingAnimTime = 0;
+
+        // Interpolation settings
+        this.interpolationSpeed = 5; // Lower = smoother, higher = more responsive
+        this.lastUpdateTime = performance.now();
 
         // Apply initial position
         this.mesh.position.copy(this.position);
@@ -176,11 +182,25 @@ export class AvatarEntity extends Entity {
 
     setPresence(presence) {
         if (presence.position) {
+            // Store previous target to calculate velocity
+            this.previousTargetPosition.copy(this.targetPosition);
+
+            const now = performance.now();
+            const timeDelta = (now - this.lastUpdateTime) / 1000; // Convert to seconds
+            this.lastUpdateTime = now;
+
+            // Set new target
             this.targetPosition.set(
                 presence.position.x,
                 presence.position.y,
                 presence.position.z
             );
+
+            // Calculate velocity for prediction (optional: can be used for extrapolation)
+            if (timeDelta > 0 && timeDelta < 1) { // Sanity check
+                this.velocity.subVectors(this.targetPosition, this.previousTargetPosition);
+                this.velocity.divideScalar(timeDelta);
+            }
         }
         if (presence.rotation !== undefined) {
             this.targetRotation = presence.rotation.y || 0;
@@ -254,16 +274,21 @@ export class AvatarEntity extends Entity {
     }
 
     onUpdate(deltaTime) {
-        // Interpolate position (smooth movement)
-        this.position.lerp(this.targetPosition, Math.min(1, deltaTime * 10));
+        // Smooth exponential interpolation (frame-rate independent)
+        // Using 1 - e^(-speed * dt) for smooth deceleration as we approach target
+        const positionLerpFactor = 1 - Math.exp(-this.interpolationSpeed * deltaTime);
+        const rotationLerpFactor = 1 - Math.exp(-8 * deltaTime);
 
-        // Interpolate rotation
+        // Interpolate position smoothly
+        this.position.lerp(this.targetPosition, positionLerpFactor);
+
+        // Interpolate rotation with wrap-around handling
         const rotDiff = this.targetRotation - this.discGroup.rotation.y;
         // Handle wrap-around
         let adjustedDiff = rotDiff;
         if (rotDiff > Math.PI) adjustedDiff -= Math.PI * 2;
         if (rotDiff < -Math.PI) adjustedDiff += Math.PI * 2;
-        this.discGroup.rotation.y += adjustedDiff * Math.min(1, deltaTime * 8);
+        this.discGroup.rotation.y += adjustedDiff * rotationLerpFactor;
 
         // Apply position to mesh
         this.mesh.position.copy(this.position);
