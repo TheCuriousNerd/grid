@@ -57,8 +57,8 @@ export default {
             return this.manager.discoverable;
         },
 
-        setDiscoverable(value) {
-            this.manager.setDiscoverable(value);
+        async setDiscoverable(value) {
+            await this.manager.setDiscoverable(value);
         },
 
         getClientId() {

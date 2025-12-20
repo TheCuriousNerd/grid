@@ -92,22 +92,18 @@ export default {
         // Get startup preference (plaza or layer0)
         async getStartupPreference() {
             const storage = this.grid.modules.get('core.storage');
-            if (!storage) return 'layer0';
+            if (!storage?.api?.getUserSettings) return 'layer0';
 
-            const settings = await storage.api.readFile('settings.json');
-            return settings?.startupLocation || 'layer0';
+            const settings = await storage.api.getUserSettings();
+            return settings.startupLocation || 'layer0';
         },
 
         // Set startup preference
         async setStartupPreference(preference) {
             const storage = this.grid.modules.get('core.storage');
-            if (!storage) return false;
+            if (!storage?.api?.setUserSetting) return false;
 
-            // Read existing settings
-            let settings = await storage.api.readFile('settings.json') || {};
-            settings.startupLocation = preference; // 'plaza' or 'layer0'
-
-            await storage.api.saveFile('settings.json', settings);
+            await storage.api.setUserSetting('startupLocation', preference);
             return true;
         }
     }

@@ -25,6 +25,12 @@ export class NetworkManager {
         this.users = this.grid.modules.get('core.users');
         this.crypto = this.grid.modules.get('core.crypto');
 
+        // Load saved discoverable preference BEFORE connecting
+        const savedDiscoverable = await this._loadDiscoverableSetting();
+        if (savedDiscoverable !== null) {
+            this.discoverable = savedDiscoverable;
+        }
+
         this._connect();
         this._createPanel();
 
@@ -71,7 +77,8 @@ export class NetworkManager {
             type: 'identify',
             payload: {
                 ...currentUser,
-                publicKey: publicKey
+                publicKey: publicKey,
+                discoverable: this.discoverable
             }
         });
     }
@@ -374,24 +381,11 @@ export class NetworkManager {
 
         // Set up toggle listener
         const toggle = toggleRow.querySelector('#discoverable-toggle-panel');
+        // Sync toggle state with already-loaded discoverable value
+        toggle.checked = this.discoverable;
         toggle.onchange = async () => {
-            this.setDiscoverable(toggle.checked);
-            // Persist to storage
-            await this._saveDiscoverableSetting(toggle.checked);
+            await this.setDiscoverable(toggle.checked);
         };
-
-        // Load saved preference
-        this._loadDiscoverableSetting().then(saved => {
-            if (saved !== null) {
-                this.discoverable = saved;
-                toggle.checked = saved;
-                // Notify server
-                this.send({
-                    type: 'visibility',
-                    payload: { discoverable: saved }
-                });
-            }
-        });
     }
 
     _injectStyles() {
@@ -682,7 +676,7 @@ export class NetworkManager {
         }
     }
 
-    setDiscoverable(value) {
+    async setDiscoverable(value) {
         this.discoverable = value;
         // Notify server of visibility change
         this.send({
@@ -690,6 +684,8 @@ export class NetworkManager {
             payload: { discoverable: value }
         });
         console.log(`Network discoverability set to: ${value}`);
+        // Persist to storage
+        await this._saveDiscoverableSetting(value);
     }
 
     toggle() {
@@ -716,12 +712,10 @@ export class NetworkManager {
     // Save discoverable preference to grid_data
     async _saveDiscoverableSetting(value) {
         const storage = this.grid.modules.get('core.storage');
-        if (!storage?.api?.saveFile || !storage?.api?.readFile) return;
+        if (!storage?.api?.setUserSetting) return;
 
         try {
-            let settings = await storage.api.readFile('settings.json') || {};
-            settings.discoverable = value;
-            await storage.api.saveFile('settings.json', settings);
+            await storage.api.setUserSetting('discoverable', value);
             console.log(`[Network] Discoverable preference saved: ${value}`);
         } catch (e) {
             console.error('[Network] Failed to save discoverable setting:', e);
@@ -731,13 +725,11 @@ export class NetworkManager {
     // Load discoverable preference from grid_data
     async _loadDiscoverableSetting() {
         const storage = this.grid.modules.get('core.storage');
-        if (!storage?.api?.readFile) return null;
+        if (!storage?.api?.getUserSettings) return null;
 
         try {
-            const settings = await storage.api.readFile('settings.json');
-            if (settings && typeof settings.discoverable === 'boolean') {
-                return settings.discoverable;
-            }
+            const settings = await storage.api.getUserSettings();
+            return settings.discoverable;
         } catch (e) {
             console.error('[Network] Failed to load discoverable setting:', e);
         }

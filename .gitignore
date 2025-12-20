@@ -1,5 +1,4 @@
 /dist
 /node_modules
-/grid_data
 /dist-electron
 .DS_Store
