@@ -329,8 +329,8 @@ export class MainMenu {
 
         // Add event listener for toggle
         const toggle = statusPanel.querySelector('#discoverable-toggle');
-        toggle.onchange = () => {
-            net.api.setDiscoverable(toggle.checked);
+        toggle.onchange = async () => {
+            await net.api.setDiscoverable(toggle.checked);
         };
 
         // Peer List

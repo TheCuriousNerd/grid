@@ -90,4 +90,51 @@ export class StorageManager {
             return [];
         }
     }
+
+    // --- User Settings with Defaults ---
+
+    // Default user settings - used when file is missing or incomplete
+    static get USER_SETTINGS_DEFAULTS() {
+        return {
+            discoverable: true,
+            startupLocation: 'layer0'
+        };
+    }
+
+    // Get user settings, merging with defaults for any missing keys
+    async getUserSettings() {
+        try {
+            const settings = await this.readFile('user_settings.json') || {};
+            const defaults = StorageManager.USER_SETTINGS_DEFAULTS;
+
+            // Merge defaults with saved settings (saved values take precedence)
+            const merged = { ...defaults, ...settings };
+
+            // If any keys were missing, save the complete settings
+            const needsSave = Object.keys(defaults).some(key => !(key in settings));
+            if (needsSave) {
+                await this.saveFile('user_settings.json', merged);
+                console.log('[Storage] User settings initialized with defaults:', merged);
+            }
+
+            return merged;
+        } catch (e) {
+            console.error('getUserSettings error:', e);
+            return StorageManager.USER_SETTINGS_DEFAULTS;
+        }
+    }
+
+    // Set a single user setting, preserving others
+    async setUserSetting(key, value) {
+        try {
+            const settings = await this.getUserSettings();
+            settings[key] = value;
+            await this.saveFile('user_settings.json', settings);
+            console.log(`[Storage] User setting saved: ${key} = ${value}`);
+            return true;
+        } catch (e) {
+            console.error('setUserSetting error:', e);
+            return false;
+        }
+    }
 }

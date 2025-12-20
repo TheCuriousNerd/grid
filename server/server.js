@@ -166,10 +166,15 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                 const msg = JSON.parse(data);
 
                 if (msg.type === 'identify') {
+                    // Use discoverable from payload if provided, default to true
+                    const clientDiscoverable = msg.payload.discoverable !== undefined
+                        ? msg.payload.discoverable
+                        : true;
+
                     clients.set(ws, {
                         id: clientId,
                         user: msg.payload,
-                        discoverable: true, // Default to discoverable
+                        discoverable: clientDiscoverable,
                         ws
                     });
 

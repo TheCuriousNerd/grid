@@ -15,6 +15,12 @@ export default {
         this.api.saveFile = this.api.saveFile.bind(this);
         this.api.readFile = this.api.readFile.bind(this);
         this.api.listFiles = this.api.listFiles.bind(this);
+        this.api.getUserSettings = this.api.getUserSettings.bind(this);
+        this.api.setUserSetting = this.api.setUserSetting.bind(this);
+
+        // Initialize user settings file (creates with defaults if missing)
+        await this.manager.getUserSettings();
+        console.log('core.storage: User settings initialized');
     },
 
     api: {
@@ -44,6 +50,15 @@ export default {
 
         async listFiles() {
             return await this.manager.listFiles();
+        },
+
+        // User settings with defaults
+        async getUserSettings() {
+            return await this.manager.getUserSettings();
+        },
+
+        async setUserSetting(key, value) {
+            return await this.manager.setUserSetting(key, value);
         }
     }
 };

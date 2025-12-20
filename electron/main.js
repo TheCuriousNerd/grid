@@ -7,9 +7,14 @@ import { startServer } from '../server/server.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 
-// Start backend
-const userDataPath = app.getPath('userData');
+// Determine data directory: use project folder for dev, App Support for production
+const isDevLocalData = process.env.DEV_LOCAL_DATA === 'true';
+const userDataPath = isDevLocalData
+    ? path.join(__dirname, '..')
+    : app.getPath('userData');
 const dataDir = path.join(userDataPath, 'grid_data');
+
+console.log(`Data directory: ${dataDir} (dev local: ${isDevLocalData})`);
 
 let serverPort = 312;
 
