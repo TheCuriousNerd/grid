@@ -11,6 +11,8 @@ export class NetworkManager {
         this.ws = null;
         this.clientId = null;
         this.peers = []; // Array of { id, name, status, publicKey, etc }
+        this.recentConnections = []; // Array of past peers { name, publicKey, lastSeen, ... }
+        this.blockedPeers = new Set(); // Set of peer IDs we've disconnected from
         this.discoverable = true; // Whether this client is discoverable by others
         this.verifiedPeers = new Map(); // peerId -> publicKey (cached verified keys)
 
@@ -30,6 +32,9 @@ export class NetworkManager {
         if (savedDiscoverable !== null) {
             this.discoverable = savedDiscoverable;
         }
+
+        // Load recent connections
+        await this._loadRecentConnections();
 
         this._connect();
         this._createPanel();
@@ -199,6 +204,10 @@ export class NetworkManager {
                 if (peer?.publicKey) {
                     this.verifiedPeers.delete(peer.publicKey);
                 }
+                // Add to recent connections
+                if (peer) {
+                    this._addRecentConnection(peer);
+                }
                 this._updateRemoteUsers();
                 this._renderPeerList();
                 if (peer && ui?.showNotification) ui.showNotification(`${peer.name} left`);
@@ -224,6 +233,12 @@ export class NetworkManager {
 
             case 'broadcast':
                 // Handle broadcast messages from peers
+                // Check if sender is blocked
+                if (this.blockedPeers.has(msg.from)) {
+                    console.log(`[Network] Ignoring broadcast from blocked peer ${msg.from}`);
+                    return;
+                }
+
                 // Check if it's a signed broadcast
                 if (msg.data?.signed) {
                     const result = await this._verifySignedMessage(msg.data);
@@ -617,6 +632,7 @@ export class NetworkManager {
         for (const peer of this.peers) {
             const row = document.createElement('div');
             row.className = 'gn-peer-item';
+            row.style.cursor = 'context-menu';
 
             const info = document.createElement('div');
             info.className = 'gn-peer-info';
@@ -647,6 +663,13 @@ export class NetworkManager {
             };
 
             actions.appendChild(pingBtn);
+
+            // Right-click for context menu
+            row.addEventListener('contextmenu', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                this._showPeerContextMenu(e.clientX, e.clientY, peer);
+            });
 
             row.appendChild(info);
             row.appendChild(actions);
@@ -707,6 +730,201 @@ export class NetworkManager {
                 if (!this.visible) this.panel.style.display = 'none';
             }, 300);
         }
+    }
+
+    // Show context menu for a peer
+    _showPeerContextMenu(x, y, peer) {
+        if (!this.ui?.api?.showContextMenu) return;
+
+        const { menuItems, publicKey } = this.buildPeerContextMenu(peer);
+        this.ui.api.showContextMenu(x, y, menuItems, { peer, publicKey });
+    }
+
+    // Disconnect from a specific peer
+    disconnectPeer(peerId) {
+        this.send({
+            type: 'disconnect-peer',
+            targetId: peerId
+        });
+
+        // Add to blocked peers so we ignore their broadcasts
+        this.blockedPeers.add(peerId);
+
+        // Remove peer from local list immediately for responsive UI
+        const peer = this.peers.find(p => p.id === peerId);
+        this.peers = this.peers.filter(p => p.id !== peerId);
+
+        // Remove from verified peers cache
+        if (peer?.publicKey) {
+            this.verifiedPeers.delete(peer.publicKey);
+        }
+
+        // Add to recent connections before removing
+        if (peer) {
+            this._addRecentConnection(peer);
+        }
+
+        this._updateRemoteUsers();
+        this._renderPeerList();
+        this._emit('peer-disconnected', peer || { id: peerId });
+    }
+
+    // Add a peer to recent connections list
+    _addRecentConnection(peer) {
+        if (!peer || !peer.publicKey) return;
+
+        // Remove existing entry if present
+        this.recentConnections = this.recentConnections.filter(
+            p => p.publicKey !== peer.publicKey
+        );
+
+        // Add to front of list
+        this.recentConnections.unshift({
+            name: peer.name || 'Unknown',
+            publicKey: peer.publicKey,
+            machineId: peer.machineId,
+            lastSeen: Date.now()
+        });
+
+        // Cap at 20 entries
+        if (this.recentConnections.length > 20) {
+            this.recentConnections = this.recentConnections.slice(0, 20);
+        }
+
+        // Persist
+        this._saveRecentConnections();
+    }
+
+    // Save recent connections to storage
+    async _saveRecentConnections() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.setUserSetting) return;
+
+        try {
+            await storage.api.setUserSetting('recentConnections', this.recentConnections);
+        } catch (e) {
+            console.error('[Network] Failed to save recent connections:', e);
+        }
+    }
+
+    // Load recent connections from storage
+    async _loadRecentConnections() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.getUserSettings) return;
+
+        try {
+            const settings = await storage.api.getUserSettings();
+            if (Array.isArray(settings.recentConnections)) {
+                this.recentConnections = settings.recentConnections;
+            }
+        } catch (e) {
+            console.error('[Network] Failed to load recent connections:', e);
+        }
+    }
+
+    // Get recent connections
+    getRecentConnections() {
+        return this.recentConnections;
+    }
+
+    // Build context menu items for a peer (shared helper for all UI components)
+    buildPeerContextMenu(peer, options = {}) {
+        const peerName = peer.name || peer.machineId?.substr(0, 8) || 'Unknown';
+        const publicKey = peer.publicKey || peer.machineId || peer.id;
+        const ui = this.ui?.api;
+        const { onAction } = options; // Optional callback after actions
+
+        const menuItems = [
+            { header: peerName },
+            { separator: true },
+            {
+                label: 'View Profile',
+                icon: '👤',
+                action: () => {
+                    ui?.showNotification?.(`Profile: ${peerName}`, 3000);
+                    onAction?.('view-profile');
+                }
+            },
+            {
+                label: 'Enter Layer',
+                icon: '🚪',
+                action: async () => {
+                    const spaces = this.grid.modules.get('core.spaces');
+                    if (spaces?.api?.enterUserLayer) {
+                        await spaces.api.enterUserLayer(publicKey, 0);
+                    }
+                    onAction?.('enter-layer');
+                }
+            },
+            { separator: true },
+            {
+                label: 'Send Message',
+                icon: '💬',
+                disabled: true,
+                action: () => { onAction?.('send-message'); }
+            },
+            {
+                label: 'Ping',
+                icon: '📡',
+                action: () => {
+                    // Find peer by publicKey if we only have that
+                    let targetPeer = peer;
+                    if (!peer.id && peer.publicKey) {
+                        targetPeer = this.peers.find(p => p.publicKey === peer.publicKey);
+                    }
+                    if (targetPeer?.id) {
+                        this._pingPeer(targetPeer);
+                    } else {
+                        ui?.showNotification?.(`Cannot ping ${peerName}`, 2000);
+                    }
+                    onAction?.('ping');
+                }
+            },
+            {
+                label: 'Mute',
+                icon: '🔇',
+                action: () => {
+                    ui?.showNotification?.(`Muted ${peerName}`, 2000);
+                    onAction?.('mute');
+                }
+            },
+            { separator: true },
+            {
+                label: 'Block User',
+                icon: '🚫',
+                action: () => {
+                    ui?.showNotification?.(`Blocked ${peerName}`, 2000);
+                    onAction?.('block');
+                }
+            },
+            {
+                label: 'Disconnect',
+                icon: '🔌',
+                action: () => {
+                    // Find peer by publicKey if we only have that
+                    let targetPeer = peer;
+                    if (!peer.id && peer.publicKey) {
+                        console.log(`[Network] Looking for peer with publicKey: ${peer.publicKey}`);
+                        console.log(`[Network] Available peers:`, this.peers.map(p => ({ id: p.id, publicKey: p.publicKey })));
+                        targetPeer = this.peers.find(p => p.publicKey === peer.publicKey);
+                    }
+
+                    if (targetPeer?.id) {
+                        this.disconnectPeer(targetPeer.id);
+                        ui?.showNotification?.(`Disconnected from ${peerName}`, 2000);
+                    } else {
+                        // Even if we can't find by id, emit the disconnect event with publicKey
+                        // so the avatar gets removed
+                        console.log(`[Network] Peer not found in active peers, emitting disconnect anyway`);
+                        this._emit('peer-disconnected', { publicKey: peer.publicKey, name: peerName });
+                        ui?.showNotification?.(`Disconnected from ${peerName}`, 2000);
+                    }
+                    onAction?.('disconnect');
+                }
+            }
+        ];
+
+        return { menuItems, peerName, publicKey };
     }
 
     // Save discoverable preference to grid_data
