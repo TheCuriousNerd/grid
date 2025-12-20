@@ -21,6 +21,9 @@ export default {
         this.api.getActiveLayer = this.api.getActiveLayer.bind(this);
         this.api.switchLayer = this.api.switchLayer.bind(this);
         this.api.unloadLayer = this.api.unloadLayer.bind(this);
+        this.api.createLayer = this.api.createLayer.bind(this);
+        this.api.deleteLayer = this.api.deleteLayer.bind(this);
+        this.api.getLayerInfo = this.api.getLayerInfo.bind(this);
     },
 
     api: {
@@ -50,6 +53,18 @@ export default {
 
         unloadLayer(layerId) {
             this.manager.unloadLayer(layerId);
+        },
+
+        async createLayer(options = {}) {
+            return await this.manager.createLayer(options);
+        },
+
+        async deleteLayer(layerId) {
+            return await this.manager.deleteLayer(layerId);
+        },
+
+        getLayerInfo(layerId) {
+            return this.manager.getLayerInfo(layerId);
         }
     }
 };
