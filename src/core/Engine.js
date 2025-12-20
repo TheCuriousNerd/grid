@@ -69,10 +69,18 @@ export class Engine {
             entitiesModule.api.registerType('core:directory', DirectoryEntity);
         }
 
-        // Load Home Space
+        // Load startup space based on preference
         if (spacesModule && spacesModule.api) {
-            console.log('Loading Home Space...');
-            await spacesModule.api.load('home');
+            const startupPref = await spacesModule.api.getStartupPreference();
+            console.log(`Startup preference: ${startupPref}`);
+
+            if (startupPref === 'plaza') {
+                console.log('Loading Plaza...');
+                await spacesModule.manager.loadPlaza();
+            } else {
+                console.log('Loading Personal Layer 0...');
+                await spacesModule.manager.loadPersonalLayer(0);
+            }
         }
 
         // Initialize UI

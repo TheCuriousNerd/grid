@@ -1,3 +1,5 @@
+import * as THREE from 'three';
+
 export class PresenceManager {
     constructor(grid) {
         this.grid = grid;
@@ -40,6 +42,9 @@ export class PresenceManager {
 
         // Start broadcast loop
         this._startBroadcastLoop();
+
+        // Set up avatar right-click handling
+        this._setupAvatarRightClick();
 
         console.log('[Presence] Initialized');
     }
@@ -298,6 +303,131 @@ export class PresenceManager {
         if (listeners) {
             listeners.delete(callback);
         }
+    }
+
+    // Set up right-click handling for avatars
+    _setupAvatarRightClick() {
+        const input = this.grid.modules.get('core.input');
+        if (!input?.api?.onRightClick) return;
+
+        input.api.onRightClick(({ x, y }) => {
+            const hit = this._raycastAvatars(x, y);
+            if (hit) {
+                this._showAvatarContextMenu(x, y, hit);
+            }
+        });
+    }
+
+    // Raycast to detect avatar under cursor
+    _raycastAvatars(clientX, clientY) {
+        const scene = this.grid.modules.get('core.scene');
+        if (!scene?.camera || !scene?.renderer || !scene?.scene) return null;
+
+        // Convert to normalized device coordinates
+        const rect = scene.renderer.domElement.getBoundingClientRect();
+        const x = ((clientX - rect.left) / rect.width) * 2 - 1;
+        const y = -((clientY - rect.top) / rect.height) * 2 + 1;
+
+        const raycaster = new THREE.Raycaster();
+        raycaster.setFromCamera({ x, y }, scene.camera);
+
+        // Collect all avatar meshes
+        const avatarMeshes = [];
+        for (const [publicKey, entity] of this.avatarEntities) {
+            if (entity.mesh) {
+                // Mark the mesh with user data
+                entity.mesh.userData = entity.mesh.userData || {};
+                entity.mesh.userData.avatarPublicKey = publicKey;
+                entity.mesh.userData.avatarEntity = entity;
+                avatarMeshes.push(entity.mesh);
+            }
+        }
+
+        if (avatarMeshes.length === 0) return null;
+
+        // Perform raycast
+        const intersects = raycaster.intersectObjects(avatarMeshes, true);
+        if (intersects.length === 0) return null;
+
+        // Find the avatar from the intersected object
+        let obj = intersects[0].object;
+        while (obj && !obj.userData?.avatarPublicKey) {
+            obj = obj.parent;
+        }
+
+        if (obj?.userData?.avatarPublicKey) {
+            const publicKey = obj.userData.avatarPublicKey;
+            const presence = this.remotePresences.get(publicKey);
+            return {
+                publicKey,
+                presence,
+                entity: obj.userData.avatarEntity
+            };
+        }
+
+        return null;
+    }
+
+    // Show context menu for an avatar
+    _showAvatarContextMenu(x, y, hit) {
+        const ui = this.grid.modules.get('core.ui');
+        if (!ui?.api?.showContextMenu) return;
+
+        const { publicKey, presence } = hit;
+        const userName = presence?.name || publicKey.slice(0, 8) + '...';
+
+        const menuItems = [
+            { header: userName },
+            { separator: true },
+            {
+                label: 'View Profile',
+                icon: '👤',
+                action: () => {
+                    console.log(`[Presence] View profile: ${publicKey}`);
+                    ui.api.showNotification(`Profile: ${userName}`, 3000);
+                    this._emit('profile-requested', { publicKey, presence });
+                }
+            },
+            {
+                label: 'Enter Layer',
+                icon: '🚪',
+                action: async () => {
+                    console.log(`[Presence] Entering layer of ${publicKey}`);
+                    const spaces = this.grid.modules.get('core.spaces');
+                    if (spaces?.api?.enterUserLayer) {
+                        await spaces.api.enterUserLayer(publicKey, 0);
+                    }
+                }
+            },
+            { separator: true },
+            {
+                label: 'Send Message',
+                icon: '💬',
+                disabled: true, // Future feature
+                action: () => { }
+            },
+            {
+                label: 'Mute',
+                icon: '🔇',
+                action: () => {
+                    console.log(`[Presence] Muting ${publicKey}`);
+                    ui.api.showNotification(`Muted ${userName}`, 2000);
+                    this._emit('user-muted', { publicKey });
+                }
+            },
+            { separator: true },
+            {
+                label: 'Block User',
+                icon: '🚫',
+                action: () => {
+                    console.log(`[Presence] Blocking ${publicKey}`);
+                    ui.api.showNotification(`Blocked ${userName}`, 2000);
+                    this._emit('user-blocked', { publicKey });
+                }
+            }
+        ];
+
+        ui.api.showContextMenu(x, y, menuItems, { publicKey, presence });
     }
 
     // Cleanup

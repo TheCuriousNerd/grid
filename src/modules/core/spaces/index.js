@@ -1,6 +1,7 @@
 import { SpaceManager } from './SpaceManager.js';
 import { HomeSpace } from './default/home.js';
 import { VoidSpace } from './default/void.js';
+import { PlazaSpace } from './default/plaza.js';
 
 export default {
     async onLoad(grid) {
@@ -12,6 +13,7 @@ export default {
         // Register default spaces
         this.manager.register('home', HomeSpace);
         this.manager.register('void', VoidSpace);
+        this.manager.register('plaza', PlazaSpace);
 
         // Bind API
         this.api.load = this.api.load.bind(this);
@@ -24,6 +26,11 @@ export default {
         this.api.createLayer = this.api.createLayer.bind(this);
         this.api.deleteLayer = this.api.deleteLayer.bind(this);
         this.api.getLayerInfo = this.api.getLayerInfo.bind(this);
+        this.api.enterUserLayer = this.api.enterUserLayer.bind(this);
+        this.api.returnToPlaza = this.api.returnToPlaza.bind(this);
+        this.api.getContext = this.api.getContext.bind(this);
+        this.api.getStartupPreference = this.api.getStartupPreference.bind(this);
+        this.api.setStartupPreference = this.api.setStartupPreference.bind(this);
     },
 
     api: {
@@ -65,6 +72,43 @@ export default {
 
         getLayerInfo(layerId) {
             return this.manager.getLayerInfo(layerId);
+        },
+
+        // Enter another user's layer
+        async enterUserLayer(publicKey, layerId = 0) {
+            return await this.manager.enterUserLayer(publicKey, layerId);
+        },
+
+        // Return to the public Plaza
+        async returnToPlaza() {
+            return await this.manager.returnToPlaza();
+        },
+
+        // Get current context (plaza, personal, or visiting)
+        getContext() {
+            return this.manager.getContext();
+        },
+
+        // Get startup preference (plaza or layer0)
+        async getStartupPreference() {
+            const storage = this.grid.modules.get('core.storage');
+            if (!storage) return 'layer0';
+
+            const settings = await storage.api.readFile('settings.json');
+            return settings?.startupLocation || 'layer0';
+        },
+
+        // Set startup preference
+        async setStartupPreference(preference) {
+            const storage = this.grid.modules.get('core.storage');
+            if (!storage) return false;
+
+            // Read existing settings
+            let settings = await storage.api.readFile('settings.json') || {};
+            settings.startupLocation = preference; // 'plaza' or 'layer0'
+
+            await storage.api.saveFile('settings.json', settings);
+            return true;
         }
     }
 };

@@ -1,4 +1,4 @@
-import { PermissionManager, PermissionLevel, LayerMode, ActionRequirements } from './PermissionManager.js';
+import { PermissionManager, PermissionLevel, LayerMode, LayerVisibility, ActionRequirements } from './PermissionManager.js';
 
 export default {
     async onLoad(grid) {
@@ -15,9 +15,11 @@ export default {
         this.api.grant = this.api.grant.bind(this);
         this.api.revoke = this.api.revoke.bind(this);
         this.api.canJoinLayer = this.api.canJoinLayer.bind(this);
+        this.api.canVisitLayer = this.api.canVisitLayer.bind(this);
         this.api.setLayerPermissions = this.api.setLayerPermissions.bind(this);
         this.api.getLayerPermissions = this.api.getLayerPermissions.bind(this);
         this.api.setLayerMode = this.api.setLayerMode.bind(this);
+        this.api.setLayerVisibility = this.api.setLayerVisibility.bind(this);
         this.api.allowUser = this.api.allowUser.bind(this);
         this.api.disallowUser = this.api.disallowUser.bind(this);
         this.api.on = this.api.on.bind(this);
@@ -27,6 +29,7 @@ export default {
     // Export constants for use by other modules
     PermissionLevel,
     LayerMode,
+    LayerVisibility,
     ActionRequirements,
 
     api: {
@@ -60,6 +63,11 @@ export default {
             return this.manager.canJoinLayer(publicKey, layerId);
         },
 
+        // Check if current user can visit another user's layer
+        canVisitLayer(ownerPublicKey, layerId = 0) {
+            return this.manager.canVisitLayer(ownerPublicKey, layerId);
+        },
+
         // Set permissions for a layer
         setLayerPermissions(layerId, permissions) {
             return this.manager.setLayerPermissions(layerId, permissions);
@@ -73,6 +81,11 @@ export default {
         // Set layer access mode
         setLayerMode(layerId, mode) {
             return this.manager.setLayerMode(layerId, mode);
+        },
+
+        // Set layer visibility (for Plaza visiting)
+        setLayerVisibility(layerId, visibility) {
+            return this.manager.setLayerVisibility(layerId, visibility);
         },
 
         // Add user to whitelist
