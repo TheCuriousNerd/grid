@@ -1,0 +1,62 @@
+import { FileManager } from './FileManager.js';
+
+export default {
+    async onLoad(grid) {
+        this.grid = grid;
+        console.log('core.files loading...');
+
+        this.manager = new FileManager(grid);
+        await this.manager.init();
+
+        // Bind API methods
+        this.api.spawnFileEntity = this.api.spawnFileEntity.bind(this);
+        this.api.spawnDirectoryEntity = this.api.spawnDirectoryEntity.bind(this);
+        this.api.getFileBlob = this.api.getFileBlob.bind(this);
+        this.api.getFileInfo = this.api.getFileInfo.bind(this);
+        this.api.removeFile = this.api.removeFile.bind(this);
+        this.api.requestTransfer = this.api.requestTransfer.bind(this);
+        this.api.on = this.api.on.bind(this);
+        this.api.off = this.api.off.bind(this);
+    },
+
+    api: {
+        // Spawn a file entity from a File object
+        async spawnFileEntity(file, position) {
+            return await this.manager.spawnFileEntity(file, position);
+        },
+
+        // Spawn a directory entity from a directory entry
+        async spawnDirectoryEntity(entry, position) {
+            return await this.manager.spawnDirectoryEntity(entry, position);
+        },
+
+        // Get the blob for a local file
+        getFileBlob(fileId) {
+            return this.manager.getFileBlob(fileId);
+        },
+
+        // Get file metadata
+        getFileInfo(fileId) {
+            return this.manager.getFileInfo(fileId);
+        },
+
+        // Remove file from tracking
+        removeFile(fileId) {
+            this.manager.removeFile(fileId);
+        },
+
+        // Request file transfer from peer
+        async requestTransfer(fileId, fromPeerId) {
+            return await this.manager.requestTransfer(fileId, fromPeerId);
+        },
+
+        // Event listeners
+        on(event, callback) {
+            this.manager.on(event, callback);
+        },
+
+        off(event, callback) {
+            this.manager.off(event, callback);
+        }
+    }
+};
