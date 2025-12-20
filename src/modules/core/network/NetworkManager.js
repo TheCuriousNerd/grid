@@ -36,6 +36,9 @@ export class NetworkManager {
         // Load recent connections
         await this._loadRecentConnections();
 
+        // Load blocked peers
+        await this._loadBlockedPeers();
+
         this._connect();
         this._createPanel();
 
@@ -187,9 +190,9 @@ export class NetworkManager {
                 break;
 
             case 'peer-joined':
-                // Check if this peer is blocked (we disconnected from them)
-                if (this.blockedPeers.has(msg.payload.id)) {
-                    console.log(`[Network] Ignoring peer-joined from blocked peer ${msg.payload.id}`);
+                // Check if this peer is blocked (by publicKey for persistence)
+                if (msg.payload.publicKey && this.blockedPeers.has(msg.payload.publicKey)) {
+                    console.log(`[Network] Ignoring peer-joined from blocked peer ${msg.payload.publicKey}`);
                     break;
                 }
                 // Check if already exists to avoid dupes (though server shouldn't send dupes)
@@ -752,8 +755,8 @@ export class NetworkManager {
             targetId: peerId
         });
 
-        // Add to blocked peers so we ignore their broadcasts
-        this.blockedPeers.add(peerId);
+        // NOTE: We no longer add to blockedPeers here.
+        // Disconnect is temporary; use blockPeer() for permanent blocking.
 
         // Remove peer from local list immediately for responsive UI
         const peer = this.peers.find(p => p.id === peerId);
@@ -772,6 +775,35 @@ export class NetworkManager {
         this._updateRemoteUsers();
         this._renderPeerList();
         this._emit('peer-disconnected', peer || { id: peerId });
+    }
+
+    // Block a peer permanently (uses publicKey for identity persistence)
+    blockPeer(peer) {
+        const publicKey = peer.publicKey || peer.id;
+        if (!publicKey) return;
+
+        this.blockedPeers.add(publicKey);
+        console.log(`[Network] Blocked peer: ${publicKey}`);
+
+        // Also disconnect them immediately if they have an active session
+        if (peer.id) {
+            this.disconnectPeer(peer.id);
+        }
+
+        // Persist blocked list
+        this._saveBlockedPeers();
+    }
+
+    // Unblock a peer
+    unblockPeer(publicKey) {
+        this.blockedPeers.delete(publicKey);
+        console.log(`[Network] Unblocked peer: ${publicKey}`);
+        this._saveBlockedPeers();
+    }
+
+    // Get list of blocked peers
+    getBlockedPeers() {
+        return Array.from(this.blockedPeers);
     }
 
     // Add a peer to recent connections list
@@ -898,6 +930,7 @@ export class NetworkManager {
                 label: 'Block User',
                 icon: '🚫',
                 action: () => {
+                    this.blockPeer(peer);
                     ui?.showNotification?.(`Blocked ${peerName}`, 2000);
                     onAction?.('block');
                 }
@@ -957,5 +990,34 @@ export class NetworkManager {
             console.error('[Network] Failed to load discoverable setting:', e);
         }
         return null;
+    }
+
+    // Save blocked peers to grid_data
+    async _saveBlockedPeers() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.setUserSetting) return;
+
+        try {
+            await storage.api.setUserSetting('blockedPeers', Array.from(this.blockedPeers));
+            console.log(`[Network] Blocked peers saved: ${this.blockedPeers.size} peers`);
+        } catch (e) {
+            console.error('[Network] Failed to save blocked peers:', e);
+        }
+    }
+
+    // Load blocked peers from grid_data
+    async _loadBlockedPeers() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.getUserSettings) return;
+
+        try {
+            const settings = await storage.api.getUserSettings();
+            if (Array.isArray(settings.blockedPeers)) {
+                this.blockedPeers = new Set(settings.blockedPeers);
+                console.log(`[Network] Loaded ${this.blockedPeers.size} blocked peers`);
+            }
+        } catch (e) {
+            console.error('[Network] Failed to load blocked peers:', e);
+        }
     }
 }
