@@ -3,14 +3,16 @@ export class NetworkManager {
         this.grid = grid;
         this.ui = null;
         this.users = null;
+        this.crypto = null;
         this.panel = null;
         this.listContainer = null;
         this.visible = false;
 
         this.ws = null;
         this.clientId = null;
-        this.peers = []; // Array of { id, name, status, etc }
+        this.peers = []; // Array of { id, name, status, publicKey, etc }
         this.discoverable = true; // Whether this client is discoverable by others
+        this.verifiedPeers = new Map(); // peerId -> publicKey (cached verified keys)
 
         // Event listeners for network events
         this.eventListeners = new Map(); // event -> Set<callback>
@@ -21,10 +23,10 @@ export class NetworkManager {
     async init() {
         this.ui = this.grid.modules.get('core.ui');
         this.users = this.grid.modules.get('core.users');
+        this.crypto = this.grid.modules.get('core.crypto');
 
         this._connect();
         this._createPanel();
-
 
         window.addEventListener('keydown', this.onKeyDown);
     }
@@ -63,9 +65,14 @@ export class NetworkManager {
 
     _identify() {
         const currentUser = this.users?.api?.getCurrentUser?.() || { name: 'Unknown', status: 'Online' };
+        const publicKey = this.crypto?.api?.getPublicKey?.() || null;
+
         this.send({
             type: 'identify',
-            payload: currentUser
+            payload: {
+                ...currentUser,
+                publicKey: publicKey
+            }
         });
     }
 
@@ -75,7 +82,85 @@ export class NetworkManager {
         }
     }
 
-    _handleMessage(msg) {
+    // Send a signed message (for important communications)
+    async sendSigned(type, payload) {
+        if (!this.crypto) {
+            console.warn('[Network] Crypto module not available, sending unsigned');
+            this.send({ type, payload });
+            return;
+        }
+
+        const messageData = {
+            type,
+            payload,
+            timestamp: Date.now()
+        };
+
+        const signed = await this.crypto.api.sign(messageData);
+        this.send({
+            type: 'signed-message',
+            data: signed.data,
+            signature: signed.signature,
+            signer: signed.signer
+        });
+    }
+
+    // Broadcast a signed message to all peers
+    async broadcastSigned(type, payload) {
+        if (!this.crypto) {
+            console.warn('[Network] Crypto module not available, sending unsigned');
+            this.broadcast({ type, payload });
+            return;
+        }
+
+        const messageData = {
+            type,
+            payload,
+            timestamp: Date.now()
+        };
+
+        const signed = await this.crypto.api.sign(messageData);
+        this.send({
+            type: 'broadcast',
+            data: {
+                signed: true,
+                data: signed.data,
+                signature: signed.signature,
+                signer: signed.signer
+            }
+        });
+    }
+
+    // Verify a signed message
+    async _verifySignedMessage(msg) {
+        if (!this.crypto) {
+            console.warn('[Network] Crypto module not available, cannot verify');
+            return { verified: false, data: msg.data };
+        }
+
+        const verified = await this.crypto.api.verify({
+            data: msg.data,
+            signature: msg.signature,
+            signer: msg.signer
+        });
+
+        if (verified) {
+            // Cache the verified public key
+            this.verifiedPeers.set(msg.signer, true);
+        }
+
+        return { verified, data: msg.data, signer: msg.signer };
+    }
+
+    getVerifiedPeers() {
+        return Array.from(this.verifiedPeers.keys());
+    }
+
+    isPeerVerified(publicKey) {
+        return this.verifiedPeers.has(publicKey);
+    }
+
+    async _handleMessage(msg) {
         console.log('Network Message Received:', msg);
         const ui = this.ui?.api;
 
@@ -83,6 +168,7 @@ export class NetworkManager {
             case 'welcome':
                 this.clientId = msg.payload.id;
                 this.peers = msg.payload.peers;
+                this._updateRemoteUsers();
                 this._renderPeerList();
                 if (ui?.showNotification) ui.showNotification('Joined Network');
                 this._emit('connected', { clientId: this.clientId, peers: this.peers });
@@ -92,6 +178,7 @@ export class NetworkManager {
                 // Check if already exists to avoid dupes (though server shouldn't send dupes)
                 if (!this.peers.find(p => p.id === msg.payload.id)) {
                     this.peers.push(msg.payload);
+                    this._updateRemoteUsers();
                     this._renderPeerList();
                     if (ui?.showNotification) ui.showNotification(`${msg.payload.name} joined`);
                     this._emit('peer-joined', msg.payload);
@@ -101,6 +188,11 @@ export class NetworkManager {
             case 'peer-left':
                 const peer = this.peers.find(p => p.id === msg.payload.id);
                 this.peers = this.peers.filter(p => p.id !== msg.payload.id);
+                // Remove from verified peers cache
+                if (peer?.publicKey) {
+                    this.verifiedPeers.delete(peer.publicKey);
+                }
+                this._updateRemoteUsers();
                 this._renderPeerList();
                 if (peer && ui?.showNotification) ui.showNotification(`${peer.name} left`);
                 this._emit('peer-left', peer || msg.payload);
@@ -125,8 +217,44 @@ export class NetworkManager {
 
             case 'broadcast':
                 // Handle broadcast messages from peers
-                this._emit('broadcast', { from: msg.from, data: msg.data });
+                // Check if it's a signed broadcast
+                if (msg.data?.signed) {
+                    const result = await this._verifySignedMessage(msg.data);
+                    if (result.verified) {
+                        this._emit('broadcast', { from: msg.from, data: result.data, signer: result.signer, verified: true });
+                    } else {
+                        console.warn('[Network] Received broadcast with invalid signature from', msg.from);
+                        this._emit('broadcast', { from: msg.from, data: result.data, verified: false });
+                    }
+                } else {
+                    this._emit('broadcast', { from: msg.from, data: msg.data, verified: false });
+                }
                 break;
+
+            case 'signed-message':
+                // Handle signed direct messages
+                const verified = await this._verifySignedMessage(msg);
+                if (verified.verified) {
+                    this._emit('signed-message', { from: msg.from, data: verified.data, signer: verified.signer, verified: true });
+                } else {
+                    console.warn('[Network] Received message with invalid signature from', msg.from);
+                    this._emit('signed-message', { from: msg.from, data: verified.data, verified: false });
+                }
+                break;
+        }
+    }
+
+    // Sync peers with user module for remote user tracking
+    _updateRemoteUsers() {
+        if (!this.users) return;
+
+        for (const peer of this.peers) {
+            this.users.api.addRemoteUser({
+                id: peer.id,
+                publicKey: peer.publicKey,
+                name: peer.name,
+                color: peer.color
+            });
         }
     }
 

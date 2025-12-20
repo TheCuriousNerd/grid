@@ -5,12 +5,20 @@ import CoreEntities from '../modules/core/entities/index.js';
 import CoreUI from '../modules/core/ui/index.js';
 import CoreSpaces from '../modules/core/spaces/index.js';
 import CoreStorage from '../modules/core/storage/index.js';
+import CoreCrypto from '../modules/core/crypto/index.js';
 import CoreUsers from '../modules/core/users/index.js';
 import CoreNetwork from '../modules/core/network/index.js';
+import CorePermissions from '../modules/core/permissions/index.js';
+import CorePresence from '../modules/core/presence/index.js';
+import CoreFiles from '../modules/core/files/index.js';
+import CoreVoice from '../modules/core/voice/index.js';
 import CoreAudio from '../modules/core/audio/index.js';
 import CoreAssets from '../modules/core/assets/index.js';
 import CoreConsole from '../modules/core/console/index.js';
 import { CubeEntity } from '../modules/core/entities/default/CubeEntity.js';
+import { AvatarEntity } from '../modules/core/presence/entities/AvatarEntity.js';
+import { FileEntity } from '../modules/core/files/entities/FileEntity.js';
+import { DirectoryEntity } from '../modules/core/files/entities/DirectoryEntity.js';
 
 export class Engine {
     constructor() {
@@ -21,10 +29,11 @@ export class Engine {
     async init() {
         console.log('Initializing Grid Engine...');
 
-        // Load Core Modules
+        // Phase 1: Foundation - Storage and Crypto (required for identity)
         await this.modules.loadModule('core.storage', CoreStorage);
+        await this.modules.loadModule('core.crypto', CoreCrypto);
         await this.modules.loadModule('core.console', CoreConsole); // Load early to capture logs
-        await this.modules.loadModule('core.users', CoreUsers);
+        await this.modules.loadModule('core.users', CoreUsers); // Depends on crypto for identity
         await this.modules.loadModule('core.input', CoreInput);
 
         // Setup Console Input (now that input is loaded)
@@ -33,17 +42,31 @@ export class Engine {
             consoleModule.api.setupInput();
         }
 
+        // Phase 2: Scene and UI
         await this.modules.loadModule('core.scene', CoreScene);
         await this.modules.loadModule('core.audio', CoreAudio);
         await this.modules.loadModule('core.assets', CoreAssets);
         await this.modules.loadModule('core.ui', CoreUI);
+
+        // Phase 3: Network and Collaboration
         await this.modules.loadModule('core.network', CoreNetwork);
+        await this.modules.loadModule('core.permissions', CorePermissions);
         const entitiesModule = await this.modules.loadModule('core.entities', CoreEntities);
         const spacesModule = await this.modules.loadModule('core.spaces', CoreSpaces);
+        await this.modules.loadModule('core.presence', CorePresence);
 
-        // Register default types
+        // Phase 4: Files
+        await this.modules.loadModule('core.files', CoreFiles);
+
+        // Phase 5: Voice
+        await this.modules.loadModule('core.voice', CoreVoice);
+
+        // Register entity types
         if (entitiesModule && entitiesModule.api) {
             entitiesModule.api.registerType('core:cube', CubeEntity);
+            entitiesModule.api.registerType('core:avatar', AvatarEntity);
+            entitiesModule.api.registerType('core:file', FileEntity);
+            entitiesModule.api.registerType('core:directory', DirectoryEntity);
         }
 
         // Load Home Space

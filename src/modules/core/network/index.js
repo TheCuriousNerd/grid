@@ -20,6 +20,10 @@ export default {
         this.api.off = this.api.off.bind(this);
         this.api.sendMessage = this.api.sendMessage.bind(this);
         this.api.broadcast = this.api.broadcast.bind(this);
+        this.api.sendSigned = this.api.sendSigned.bind(this);
+        this.api.broadcastSigned = this.api.broadcastSigned.bind(this);
+        this.api.getVerifiedPeers = this.api.getVerifiedPeers.bind(this);
+        this.api.isPeerVerified = this.api.isPeerVerified.bind(this);
     },
 
     api: {
@@ -75,6 +79,22 @@ export default {
 
         broadcast(data) {
             this.manager.broadcast(data);
+        },
+
+        async sendSigned(type, payload) {
+            return await this.manager.sendSigned(type, payload);
+        },
+
+        async broadcastSigned(type, payload) {
+            return await this.manager.broadcastSigned(type, payload);
+        },
+
+        getVerifiedPeers() {
+            return this.manager.getVerifiedPeers();
+        },
+
+        isPeerVerified(publicKey) {
+            return this.manager.isPeerVerified(publicKey);
         }
     }
 };

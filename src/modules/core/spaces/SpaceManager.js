@@ -6,7 +6,10 @@ export class SpaceManager {
         // Layers: Map<LayerID (int), SpaceID (string)> reference to what space is where
         this.layers = new Map();
 
-        // Layer Entities: Map<LayerID, Set<EntityID>> trakcs entities belonging to a layer
+        // Layer Metadata: Map<LayerID, { name, owner, spaceId, created, ... }>
+        this.layerInfo = new Map();
+
+        // Layer Entities: Map<LayerID, Set<EntityID>> tracks entities belonging to a layer
         this.layerEntities = new Map();
 
         this.activeLayer = 0;
@@ -14,6 +17,85 @@ export class SpaceManager {
 
     register(id, definition) {
         this.spaces.set(id, definition);
+    }
+
+    // Get layer metadata
+    getLayerInfo(layerId) {
+        return this.layerInfo.get(layerId) || null;
+    }
+
+    // Create a new layer with permissions
+    async createLayer(options = {}) {
+        const { name, spaceId, owner } = options;
+
+        // Get current user as owner if not specified
+        const users = this.grid.modules.get('core.users');
+        const currentUser = users?.api?.getCurrentUser?.();
+        const layerOwner = owner || currentUser?.publicKey;
+
+        // Find next available layer ID
+        let layerId = 0;
+        while (this.layers.has(layerId)) {
+            layerId++;
+        }
+
+        // Initialize layer metadata
+        this.layerInfo.set(layerId, {
+            id: layerId,
+            name: name || `Layer ${layerId}`,
+            owner: layerOwner,
+            spaceId: spaceId || null,
+            created: Date.now()
+        });
+
+        // Set up permissions for this layer
+        const permissions = this.grid.modules.get('core.permissions');
+        if (permissions) {
+            permissions.api.setLayerPermissions(layerId, {
+                mode: 'whitelist',
+                allowed: [layerOwner],
+                capabilities: {
+                    canView: true,
+                    canSpawn: true,
+                    canModify: 'own',
+                    canDelete: 'own'
+                },
+                users: {
+                    [layerOwner]: 4 // OWNER level
+                }
+            });
+        }
+
+        // Load space if specified
+        if (spaceId) {
+            await this.load(spaceId, layerId);
+        } else {
+            this.layers.set(layerId, null);
+            this.layerEntities.set(layerId, new Set());
+        }
+
+        this.grid.modules.emit('layer:created', {
+            layerId,
+            name: name || `Layer ${layerId}`,
+            owner: layerOwner
+        });
+
+        return layerId;
+    }
+
+    // Delete a layer (owner only)
+    async deleteLayer(layerId) {
+        const permissions = this.grid.modules.get('core.permissions');
+        if (permissions && !permissions.api.can('layer:delete', { layerId })) {
+            console.warn(`[Spaces] Not authorized to delete layer ${layerId}`);
+            return false;
+        }
+
+        await this.unloadLayer(layerId);
+        this.layerInfo.delete(layerId);
+
+        this.grid.modules.emit('layer:deleted', { layerId });
+        return true;
     }
 
     /**
@@ -36,6 +118,37 @@ export class SpaceManager {
         // 2. Initialize layer tracking
         this.layers.set(layer, id);
         this.layerEntities.set(layer, new Set());
+
+        // 2b. Set up layer metadata if not already present
+        if (!this.layerInfo.has(layer)) {
+            const users = this.grid.modules.get('core.users');
+            const currentUser = users?.api?.getCurrentUser?.();
+            this.layerInfo.set(layer, {
+                id: layer,
+                name: definition.name || `Layer ${layer}`,
+                owner: currentUser?.publicKey || null,
+                spaceId: id,
+                created: Date.now()
+            });
+
+            // Set up default permissions
+            const permissions = this.grid.modules.get('core.permissions');
+            if (permissions && currentUser?.publicKey) {
+                permissions.api.setLayerPermissions(layer, {
+                    mode: 'whitelist',
+                    allowed: [currentUser.publicKey],
+                    capabilities: {
+                        canView: true,
+                        canSpawn: true,
+                        canModify: 'own',
+                        canDelete: 'own'
+                    },
+                    users: {
+                        [currentUser.publicKey]: 4 // OWNER level
+                    }
+                });
+            }
+        }
 
         // 3. Spawn new entities
         const entitiesModule = this.grid.modules.get('core.entities');
