@@ -244,12 +244,50 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                         }
                     }
                 } else if (msg.type === 'broadcast') {
-                    // Send message to all peers
-                    connectionBroadcast({
-                        type: 'broadcast',
-                        from: clientId,
-                        data: msg.data
-                    }, ws, false);
+                    // Send message to all peers (except blocked ones)
+                    const senderClient = clients.get(ws);
+                    const senderId = senderClient?.id || clientId;
+
+                    wss.clients.forEach((client) => {
+                        if (client !== ws && client.readyState === 1) {
+                            const clientData = clients.get(client);
+                            // Check if sender is blocked by recipient
+                            if (clientData?.blockedPeers?.has(senderId)) {
+                                return; // Don't send to clients who blocked this sender
+                            }
+                            client.send(JSON.stringify({
+                                type: 'broadcast',
+                                from: senderId,
+                                data: msg.data
+                            }));
+                        }
+                    });
+
+                    // Also broadcast to mesh
+                    if (p2pManager) {
+                        p2pManager.broadcastToMesh({
+                            type: 'broadcast',
+                            from: senderId,
+                            data: msg.data
+                        });
+                    }
+                } else if (msg.type === 'disconnect-peer') {
+                    // Client wants to disconnect from a specific peer
+                    const client = clients.get(ws);
+                    if (client && msg.targetId) {
+                        // Initialize blocked set if needed
+                        if (!client.blockedPeers) {
+                            client.blockedPeers = new Set();
+                        }
+                        client.blockedPeers.add(msg.targetId);
+                        console.log(`Client ${clientId} blocked peer ${msg.targetId}`);
+
+                        // Remove from their peer list (send peer-left to this client only)
+                        ws.send(JSON.stringify({
+                            type: 'peer-left',
+                            payload: { id: msg.targetId }
+                        }));
+                    }
                 }
             } catch (e) {
                 console.error('Failed to parse message:', e);

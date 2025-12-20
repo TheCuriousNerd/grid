@@ -69,6 +69,25 @@ export class PresenceManager {
             console.log(`[Presence] Peer left: ${peer.name}`);
             this._removeRemotePresence(peer.publicKey || peer.id);
         });
+
+        // Listen for manual disconnect - also remove avatar
+        network.api.on('peer-disconnected', (peer) => {
+            console.log(`[Presence] Peer disconnected:`, peer);
+
+            // Try publicKey first
+            if (peer?.publicKey) {
+                this._removeRemotePresence(peer.publicKey);
+            }
+
+            // Also try by peer id as fallback (might be used as key sometimes)
+            if (peer?.id) {
+                this._removeRemotePresence(peer.id);
+            }
+
+            // Log current state for debugging
+            console.log(`[Presence] Current remote presences:`, Array.from(this.remotePresences.keys()));
+            console.log(`[Presence] Current avatar entities:`, Array.from(this.avatarEntities.keys()));
+        });
     }
 
     _startBroadcastLoop() {
@@ -98,6 +117,11 @@ export class PresenceManager {
     _broadcastPresence() {
         const network = this.grid.modules.get('core.network');
         if (!network || network.api.getConnectionStatus() !== 'connected') return;
+
+        // Don't broadcast if not discoverable
+        if (network.api.getDiscoverable && !network.api.getDiscoverable()) {
+            return;
+        }
 
         // Update position from camera
         this._updateLocalPositionFromCamera();
@@ -371,63 +395,16 @@ export class PresenceManager {
     // Show context menu for an avatar
     _showAvatarContextMenu(x, y, hit) {
         const ui = this.grid.modules.get('core.ui');
+        const net = this.grid.modules.get('core.network');
         if (!ui?.api?.showContextMenu) return;
 
         const { publicKey, presence } = hit;
-        const userName = presence?.name || publicKey.slice(0, 8) + '...';
 
-        const menuItems = [
-            { header: userName },
-            { separator: true },
-            {
-                label: 'View Profile',
-                icon: '👤',
-                action: () => {
-                    console.log(`[Presence] View profile: ${publicKey}`);
-                    ui.api.showNotification(`Profile: ${userName}`, 3000);
-                    this._emit('profile-requested', { publicKey, presence });
-                }
-            },
-            {
-                label: 'Enter Layer',
-                icon: '🚪',
-                action: async () => {
-                    console.log(`[Presence] Entering layer of ${publicKey}`);
-                    const spaces = this.grid.modules.get('core.spaces');
-                    if (spaces?.api?.enterUserLayer) {
-                        await spaces.api.enterUserLayer(publicKey, 0);
-                    }
-                }
-            },
-            { separator: true },
-            {
-                label: 'Send Message',
-                icon: '💬',
-                disabled: true, // Future feature
-                action: () => { }
-            },
-            {
-                label: 'Mute',
-                icon: '🔇',
-                action: () => {
-                    console.log(`[Presence] Muting ${publicKey}`);
-                    ui.api.showNotification(`Muted ${userName}`, 2000);
-                    this._emit('user-muted', { publicKey });
-                }
-            },
-            { separator: true },
-            {
-                label: 'Block User',
-                icon: '🚫',
-                action: () => {
-                    console.log(`[Presence] Blocking ${publicKey}`);
-                    ui.api.showNotification(`Blocked ${userName}`, 2000);
-                    this._emit('user-blocked', { publicKey });
-                }
-            }
-        ];
-
-        ui.api.showContextMenu(x, y, menuItems, { publicKey, presence });
+        // Use shared context menu builder if available
+        if (net?.api?.buildPeerContextMenu) {
+            const { menuItems } = net.api.buildPeerContextMenu({ publicKey, name: presence?.name });
+            ui.api.showContextMenu(x, y, menuItems, { publicKey, presence });
+        }
     }
 
     // Cleanup

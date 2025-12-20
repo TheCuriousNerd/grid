@@ -381,6 +381,75 @@ export class MainMenu {
 
         peerSection.appendChild(peerList);
         this.contentArea.appendChild(peerSection);
+
+        // Recent Connections Section
+        const recentConnections = net.api.getRecentConnections?.() || [];
+        if (recentConnections.length > 0) {
+            const recentSection = document.createElement('div');
+            recentSection.className = 'mm-section';
+
+            const recentHeader = document.createElement('h3');
+            recentHeader.textContent = `Recent Connections (${recentConnections.length})`;
+            recentHeader.className = 'mm-subsection-title';
+            recentSection.appendChild(recentHeader);
+
+            const recentList = document.createElement('div');
+            recentList.className = 'mm-list';
+
+            recentConnections.slice(0, 10).forEach(recent => {
+                const row = document.createElement('div');
+                row.className = 'mm-list-item mm-peer-row';
+                row.style.cursor = 'context-menu';
+
+                // Format last seen time
+                const lastSeenDate = new Date(recent.lastSeen);
+                const timeAgo = this._formatTimeAgo(lastSeenDate);
+
+                row.innerHTML = `
+                    <div class="mm-peer-info">
+                        <strong>${recent.name || 'Unknown'}</strong>
+                        <span class="mm-peer-id">${timeAgo}</span>
+                    </div>
+                `;
+
+                // Right-click for context menu
+                row.addEventListener('contextmenu', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this._showPeerContextMenu(e.clientX, e.clientY, recent);
+                });
+
+                // Enter Layer button
+                const enterBtn = document.createElement('button');
+                enterBtn.textContent = 'Enter Layer';
+                enterBtn.className = 'mm-btn';
+                enterBtn.onclick = async (e) => {
+                    e.stopPropagation();
+                    const spaces = this.grid.modules.get('core.spaces');
+                    if (spaces?.api?.enterUserLayer) {
+                        await spaces.api.enterUserLayer(recent.publicKey, 0);
+                    }
+                };
+                row.appendChild(enterBtn);
+
+                recentList.appendChild(row);
+            });
+
+            recentSection.appendChild(recentList);
+            this.contentArea.appendChild(recentSection);
+        }
+    }
+
+    // Format time ago helper
+    _formatTimeAgo(date) {
+        const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
+        if (seconds < 60) return 'Just now';
+        const minutes = Math.floor(seconds / 60);
+        if (minutes < 60) return `${minutes}m ago`;
+        const hours = Math.floor(minutes / 60);
+        if (hours < 24) return `${hours}h ago`;
+        const days = Math.floor(hours / 24);
+        return `${days}d ago`;
     }
 
     renderKeybindsContent() {
@@ -473,65 +542,16 @@ export class MainMenu {
     // Show context menu for a peer
     _showPeerContextMenu(x, y, peer) {
         const ui = this.grid.modules.get('core.ui');
-        if (!ui?.api?.showContextMenu) return;
+        const net = this.grid.modules.get('core.network');
+        if (!ui?.api?.showContextMenu || !net?.api?.buildPeerContextMenu) return;
 
-        const peerName = peer.name || peer.machineId?.substr(0, 8) || 'Unknown';
-        const publicKey = peer.publicKey || peer.machineId || peer.id;
-
-        const menuItems = [
-            { header: peerName },
-            { separator: true },
-            {
-                label: 'View Profile',
-                icon: '👤',
-                action: () => {
-                    ui.api.showNotification(`Profile: ${peerName}`, 3000);
-                }
-            },
-            {
-                label: 'Enter Layer',
-                icon: '🚪',
-                action: async () => {
-                    const spaces = this.grid.modules.get('core.spaces');
-                    if (spaces?.api?.enterUserLayer) {
-                        await spaces.api.enterUserLayer(publicKey, 0);
-                    }
-                }
-            },
-            { separator: true },
-            {
-                label: 'Send Message',
-                icon: '💬',
-                disabled: true,
-                action: () => { }
-            },
-            {
-                label: 'Ping',
-                icon: '📡',
-                action: () => {
-                    const net = this.grid.modules.get('core.network');
-                    if (net?.api?.pingPeer) {
-                        net.api.pingPeer(peer.id);
-                        ui.api.showNotification(`Pinged ${peerName}`, 2000);
-                    }
-                }
-            },
-            { separator: true },
-            {
-                label: 'Mute',
-                icon: '🔇',
-                action: () => {
-                    ui.api.showNotification(`Muted ${peerName}`, 2000);
-                }
-            },
-            {
-                label: 'Block User',
-                icon: '🚫',
-                action: () => {
-                    ui.api.showNotification(`Blocked ${peerName}`, 2000);
+        const { menuItems, publicKey } = net.api.buildPeerContextMenu(peer, {
+            onAction: (action) => {
+                if (action === 'disconnect') {
+                    this.renderContent(); // Refresh the view
                 }
             }
-        ];
+        });
 
         ui.api.showContextMenu(x, y, menuItems, { peer, publicKey });
     }
