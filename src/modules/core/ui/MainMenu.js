@@ -143,6 +143,77 @@ export class MainMenu {
         const layers = spacesModule.api.getLayers();
         const activeLayer = spacesModule.api.getActiveLayer();
         const allSpaces = spacesModule.api.getSpaces();
+        const context = spacesModule.api.getContext ? spacesModule.api.getContext() : { type: 'personal' };
+
+        // Current Context Panel
+        const contextPanel = document.createElement('div');
+        contextPanel.className = 'mm-panel';
+        contextPanel.style.marginBottom = '20px';
+
+        const contextLabel = context.type === 'plaza' ? '🌐 Plaza (Public)' :
+            context.type === 'visiting' ? `👤 Visiting ${context.owner?.slice(0, 8)}...` :
+                '🏠 Personal Layer';
+
+        contextPanel.innerHTML = `
+            <div class="mm-context-header">
+                <span class="mm-context-label">${contextLabel}</span>
+            </div>
+        `;
+
+        // Navigation Buttons
+        const navButtons = document.createElement('div');
+        navButtons.className = 'mm-actions';
+        navButtons.style.marginTop = '12px';
+
+        // Go to Plaza button
+        if (context.type !== 'plaza') {
+            const plazaBtn = document.createElement('button');
+            plazaBtn.textContent = '🌐 Go to Plaza';
+            plazaBtn.className = 'primary';
+            plazaBtn.onclick = async () => {
+                await spacesModule.manager.loadPlaza();
+                this.renderContent();
+            };
+            navButtons.appendChild(plazaBtn);
+        }
+
+        // Go to Personal Layer button
+        if (context.type !== 'personal') {
+            const homeBtn = document.createElement('button');
+            homeBtn.textContent = '🏠 Go to My Layer';
+            homeBtn.onclick = async () => {
+                await spacesModule.manager.loadPersonalLayer(0);
+                this.renderContent();
+            };
+            navButtons.appendChild(homeBtn);
+        }
+
+        contextPanel.appendChild(navButtons);
+
+        // Startup Preference Toggle
+        const prefRow = document.createElement('div');
+        prefRow.className = 'mm-toggle-row';
+        prefRow.innerHTML = `
+            <span>Start in Plaza</span>
+            <label class="mm-toggle">
+                <input type="checkbox" id="startup-pref-toggle">
+                <span class="mm-toggle-slider"></span>
+            </label>
+        `;
+        contextPanel.appendChild(prefRow);
+
+        this.contentArea.appendChild(contextPanel);
+
+        // Load current preference and set toggle state
+        spacesModule.api.getStartupPreference().then(pref => {
+            const toggle = prefRow.querySelector('#startup-pref-toggle');
+            if (toggle) {
+                toggle.checked = (pref === 'plaza');
+                toggle.onchange = async () => {
+                    await spacesModule.api.setStartupPreference(toggle.checked ? 'plaza' : 'layer0');
+                };
+            }
+        });
 
         // Active Layer Controls
         const layerControls = document.createElement('div');
@@ -279,7 +350,8 @@ export class MainMenu {
         } else {
             peers.forEach(peer => {
                 const row = document.createElement('div');
-                row.className = 'mm-list-item';
+                row.className = 'mm-list-item mm-peer-row';
+                row.style.cursor = 'context-menu';
                 row.innerHTML = `
                     <div class="mm-peer-info">
                         <strong>${peer.name || 'Unknown'}</strong>
@@ -287,10 +359,18 @@ export class MainMenu {
                     </div>
                 `;
 
+                // Right-click for context menu
+                row.addEventListener('contextmenu', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this._showPeerContextMenu(e.clientX, e.clientY, peer);
+                });
+
                 const pingBtn = document.createElement('button');
                 pingBtn.textContent = 'Ping';
                 pingBtn.className = 'mm-btn';
-                pingBtn.onclick = () => {
+                pingBtn.onclick = (e) => {
+                    e.stopPropagation();
                     net.api.pingPeer(peer.id);
                 };
                 row.appendChild(pingBtn);
@@ -388,6 +468,72 @@ export class MainMenu {
         }
 
         this.contentArea.appendChild(list);
+    }
+
+    // Show context menu for a peer
+    _showPeerContextMenu(x, y, peer) {
+        const ui = this.grid.modules.get('core.ui');
+        if (!ui?.api?.showContextMenu) return;
+
+        const peerName = peer.name || peer.machineId?.substr(0, 8) || 'Unknown';
+        const publicKey = peer.publicKey || peer.machineId || peer.id;
+
+        const menuItems = [
+            { header: peerName },
+            { separator: true },
+            {
+                label: 'View Profile',
+                icon: '👤',
+                action: () => {
+                    ui.api.showNotification(`Profile: ${peerName}`, 3000);
+                }
+            },
+            {
+                label: 'Enter Layer',
+                icon: '🚪',
+                action: async () => {
+                    const spaces = this.grid.modules.get('core.spaces');
+                    if (spaces?.api?.enterUserLayer) {
+                        await spaces.api.enterUserLayer(publicKey, 0);
+                    }
+                }
+            },
+            { separator: true },
+            {
+                label: 'Send Message',
+                icon: '💬',
+                disabled: true,
+                action: () => { }
+            },
+            {
+                label: 'Ping',
+                icon: '📡',
+                action: () => {
+                    const net = this.grid.modules.get('core.network');
+                    if (net?.api?.pingPeer) {
+                        net.api.pingPeer(peer.id);
+                        ui.api.showNotification(`Pinged ${peerName}`, 2000);
+                    }
+                }
+            },
+            { separator: true },
+            {
+                label: 'Mute',
+                icon: '🔇',
+                action: () => {
+                    ui.api.showNotification(`Muted ${peerName}`, 2000);
+                }
+            },
+            {
+                label: 'Block User',
+                icon: '🚫',
+                action: () => {
+                    ui.api.showNotification(`Blocked ${peerName}`, 2000);
+                }
+            }
+        ];
+
+        ui.api.showContextMenu(x, y, menuItems, { peer, publicKey });
     }
 
     injectStyles() {
@@ -655,6 +801,15 @@ export class MainMenu {
             }
             .mm-toggle input:checked + .mm-toggle-slider:before {
                 transform: translateX(20px);
+            }
+            .mm-context-header {
+                display: flex;
+                align-items: center;
+                gap: 12px;
+            }
+            .mm-context-label {
+                font-size: 18px;
+                font-weight: 600;
             }
         `;
         document.head.appendChild(style);

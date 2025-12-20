@@ -14,6 +14,13 @@ export const LayerMode = {
     CLOSED: 'closed'        // Only owner
 };
 
+// Layer visibility modes (for visiting from Plaza)
+export const LayerVisibility = {
+    PUBLIC: 'public',     // Anyone can visit
+    FRIENDS: 'friends',   // Only contacts/friends
+    PRIVATE: 'private'    // Only owner (default)
+};
+
 // Permission actions and their required levels
 export const ActionRequirements = {
     // Entity actions
@@ -98,6 +105,40 @@ export class PermissionManager {
                 return publicKey === owner;
             case LayerMode.WHITELIST:
                 return perms.allowed?.includes(publicKey) || false;
+            default:
+                return false;
+        }
+    }
+
+    // Check if a user can visit another user's layer from the Plaza
+    canVisitLayer(ownerPublicKey, layerId = 0) {
+        const users = this.grid.modules.get('core.users');
+        const currentUser = users?.api?.getCurrentUser?.();
+        const visitorPublicKey = currentUser?.publicKey;
+
+        if (!visitorPublicKey) {
+            return false;
+        }
+
+        // Owner can always visit their own layers
+        if (visitorPublicKey === ownerPublicKey) {
+            return true;
+        }
+
+        // Get layer permissions
+        const perms = this.getLayerPermissions(layerId);
+        const visibility = perms.visibility || LayerVisibility.PRIVATE;
+
+        switch (visibility) {
+            case LayerVisibility.PUBLIC:
+                return true;
+
+            case LayerVisibility.FRIENDS:
+                // TODO: Check if visitor is in owner's friends list
+                // For now, check if they're on the whitelist
+                return perms.allowed?.includes(visitorPublicKey) || false;
+
+            case LayerVisibility.PRIVATE:
             default:
                 return false;
         }
@@ -226,6 +267,20 @@ export class PermissionManager {
         const perms = this.getLayerPermissions(layerId);
         perms.mode = mode;
         this.setLayerPermissions(layerId, perms);
+        return true;
+    }
+
+    // Set layer visibility (for visiting from Plaza)
+    setLayerVisibility(layerId, visibility) {
+        if (!this.can('layer:permissions', { layerId })) {
+            console.warn('[Permissions] Not authorized to change layer visibility');
+            return false;
+        }
+
+        const perms = this.getLayerPermissions(layerId);
+        perms.visibility = visibility;
+        this.setLayerPermissions(layerId, perms);
+        this._emit('visibility-changed', { layerId, visibility });
         return true;
     }
 

@@ -14,6 +14,8 @@ export default {
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
         this.api.getBindings = this.api.getBindings.bind(this);
+        this.api.onRightClick = this.api.onRightClick.bind(this);
+        this.api.offRightClick = this.api.offRightClick.bind(this);
     },
 
     // Keep direct methods for backward compatibility
@@ -53,6 +55,14 @@ export default {
 
         getBindings() {
             return this.controller.getBindings();
+        },
+
+        onRightClick(callback) {
+            this.controller.onRightClick(callback);
+        },
+
+        offRightClick(callback) {
+            this.controller.offRightClick(callback);
         }
     }
 };

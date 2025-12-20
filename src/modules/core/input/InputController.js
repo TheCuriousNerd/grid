@@ -36,7 +36,11 @@ export class InputController {
         window.addEventListener('mousedown', (e) => this.onMouseDown(e));
         window.addEventListener('mouseup', (e) => this.onMouseUp(e));
         window.addEventListener('mousemove', (e) => this.onMouseMove(e));
-        window.addEventListener('contextmenu', (e) => e.preventDefault());
+        window.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            // Emit right-click event with position
+            this._emitRightClick(e.clientX, e.clientY, e);
+        });
     }
 
     bind(code, action) {
@@ -63,6 +67,32 @@ export class InputController {
         if (this.listeners.has(action)) {
             this.listeners.get(action).delete(callback);
         }
+    }
+
+    // Right-click event handlers
+    onRightClick(callback) {
+        if (!this.rightClickListeners) {
+            this.rightClickListeners = new Set();
+        }
+        this.rightClickListeners.add(callback);
+    }
+
+    offRightClick(callback) {
+        if (this.rightClickListeners) {
+            this.rightClickListeners.delete(callback);
+        }
+    }
+
+    _emitRightClick(x, y, event) {
+        if (!this.rightClickListeners) return;
+
+        this.rightClickListeners.forEach(cb => {
+            try {
+                cb({ x, y, event });
+            } catch (e) {
+                console.error('[Input] Error in right-click listener:', e);
+            }
+        });
     }
 
     onMouseDown(event) {

@@ -1,3 +1,6 @@
+// Special layer ID for the Plaza (public space)
+const PLAZA_LAYER = -1;
+
 export class SpaceManager {
     constructor(grid) {
         this.grid = grid;
@@ -13,6 +16,15 @@ export class SpaceManager {
         this.layerEntities = new Map();
 
         this.activeLayer = 0;
+
+        // Context tracking: where the user currently is
+        // type: 'plaza' | 'personal' | 'visiting'
+        // owner: publicKey of the layer owner (for 'visiting' mode)
+        this.context = {
+            type: 'personal',
+            owner: null,
+            targetLayer: 0
+        };
     }
 
     register(id, definition) {
@@ -231,5 +243,125 @@ export class SpaceManager {
                 entity.mesh.visible = visible;
             }
         }
+    }
+
+    // Get current context
+    getContext() {
+        return { ...this.context };
+    }
+
+    // Load the Plaza (public space)
+    async loadPlaza() {
+        console.log('[Spaces] Loading Plaza...');
+
+        // Hide current layer entities first
+        if (this.activeLayer !== PLAZA_LAYER) {
+            this._setLayerVisibility(this.activeLayer, false);
+        }
+
+        // Set activeLayer BEFORE loading so entities are spawned visible
+        this.activeLayer = PLAZA_LAYER;
+
+        // Load plaza into the special plaza layer
+        await this.load('plaza', PLAZA_LAYER);
+
+        // Update context
+        this.context = {
+            type: 'plaza',
+            owner: null,
+            targetLayer: PLAZA_LAYER
+        };
+
+        this.grid.modules.emit('context:changed', this.context);
+        return true;
+    }
+
+    // Return to Plaza from anywhere
+    async returnToPlaza() {
+        // If visiting someone, leave their layer
+        if (this.context.type === 'visiting') {
+            // Unload the visited layer content (from our view)
+            // In a real implementation, we'd just disconnect from their sync
+            console.log(`[Spaces] Leaving ${this.context.owner}'s layer`);
+        }
+
+        return await this.loadPlaza();
+    }
+
+    // Enter another user's layer
+    async enterUserLayer(publicKey, layerId = 0) {
+        console.log(`[Spaces] Attempting to enter ${publicKey.slice(0, 8)}...'s layer ${layerId}`);
+
+        // Check permissions
+        const permissions = this.grid.modules.get('core.permissions');
+        if (permissions) {
+            const canVisit = permissions.api.canVisitLayer(publicKey, layerId);
+            if (!canVisit) {
+                console.warn('[Spaces] Permission denied to visit this layer');
+                const ui = this.grid.modules.get('core.ui');
+                if (ui) {
+                    ui.api.showNotification('This layer is private', 3000);
+                }
+                return false;
+            }
+        }
+
+        // Hide Plaza entities
+        if (this.activeLayer === PLAZA_LAYER) {
+            this._setLayerVisibility(PLAZA_LAYER, false);
+        }
+
+        // Update context to visiting mode
+        this.context = {
+            type: 'visiting',
+            owner: publicKey,
+            targetLayer: layerId
+        };
+
+        // In a full implementation, we would:
+        // 1. Request layer data from the target user via network
+        // 2. Sync their entities to our local view
+        // For now, show a notification
+        const ui = this.grid.modules.get('core.ui');
+        if (ui) {
+            ui.api.showNotification(`Entering layer ${layerId} of user ${publicKey.slice(0, 8)}...`, 3000);
+        }
+
+        this.grid.modules.emit('context:changed', this.context);
+        this.grid.modules.emit('layer:visiting', {
+            owner: publicKey,
+            layerId
+        });
+
+        return true;
+    }
+
+    // Load personal layer (Layer 0 by default)
+    async loadPersonalLayer(layerId = 0) {
+        console.log(`[Spaces] Loading personal layer ${layerId}...`);
+
+        // Hide current layer entities
+        if (this.activeLayer !== layerId) {
+            this._setLayerVisibility(this.activeLayer, false);
+        }
+
+        // Set activeLayer BEFORE loading so entities are spawned visible
+        this.activeLayer = layerId;
+
+        // Load home space into the layer
+        await this.load('home', layerId);
+
+        // Update context
+        const users = this.grid.modules.get('core.users');
+        const currentUser = users?.api?.getCurrentUser?.();
+
+        this.context = {
+            type: 'personal',
+            owner: currentUser?.publicKey || null,
+            targetLayer: layerId
+        };
+
+        this.grid.modules.emit('context:changed', this.context);
+        return true;
     }
 }

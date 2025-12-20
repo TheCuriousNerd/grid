@@ -1,6 +1,7 @@
 import { UIManager } from './UIManager.js';
 import { MainMenu } from './MainMenu.js';
 import { SpaceMap } from './SpaceMap.js';
+import { ContextMenu } from './ContextMenu.js';
 
 export default {
     async onLoad(grid) {
@@ -16,10 +17,15 @@ export default {
         this.spaceMap = new SpaceMap(grid);
         this.spaceMap.init();
 
+        this.contextMenu = new ContextMenu(grid);
+        this.contextMenu.init();
+
         // Bind API
         this.api.showNotification = this.api.showNotification.bind(this);
         this.api.addElement = this.api.addElement.bind(this);
         this.api.removeElement = this.api.removeElement.bind(this);
+        this.api.showContextMenu = this.api.showContextMenu.bind(this);
+        this.api.hideContextMenu = this.api.hideContextMenu.bind(this);
 
         // Listen to events
         if (grid.modules.on) {
@@ -40,6 +46,14 @@ export default {
 
         removeElement(element) {
             this.manager.removeElement(element);
+        },
+
+        showContextMenu(x, y, items, context = {}) {
+            this.contextMenu.show(x, y, items, context);
+        },
+
+        hideContextMenu() {
+            this.contextMenu.hide();
         }
     }
 };
