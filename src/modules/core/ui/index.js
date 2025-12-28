@@ -2,6 +2,7 @@ import { UIManager } from './UIManager.js';
 import { MainMenu } from './MainMenu.js';
 import { SpaceMap } from './SpaceMap.js';
 import { ContextMenu } from './ContextMenu.js';
+import { ChatPanel } from './ChatPanel.js';
 
 export default {
     async onLoad(grid) {
@@ -19,6 +20,9 @@ export default {
 
         this.contextMenu = new ContextMenu(grid);
         this.contextMenu.init();
+
+        this.chatPanel = new ChatPanel(grid);
+        await this.chatPanel.init();
 
         // Bind API
         this.api.showNotification = this.api.showNotification.bind(this);
