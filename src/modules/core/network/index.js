@@ -1,4 +1,5 @@
 import { NetworkManager } from './NetworkManager.js';
+import { ChatManager } from './ChatManager.js';
 
 export default {
     async onLoad(grid) {
@@ -7,6 +8,9 @@ export default {
 
         this.manager = new NetworkManager(grid);
         await this.manager.init();
+
+        this.chat = new ChatManager(grid);
+        await this.chat.init();
 
         // Bind all API methods
         this.api.toggle = this.api.toggle.bind(this);
@@ -27,6 +31,8 @@ export default {
         this.api.disconnectPeer = this.api.disconnectPeer.bind(this);
         this.api.getRecentConnections = this.api.getRecentConnections.bind(this);
         this.api.buildPeerContextMenu = this.api.buildPeerContextMenu.bind(this);
+        this.api.getChatManager = this.api.getChatManager.bind(this);
+        this.api.chat = this.chat.getPublicAPI();
     },
 
     api: {
@@ -110,7 +116,10 @@ export default {
 
         buildPeerContextMenu(peer, options = {}) {
             return this.manager.buildPeerContextMenu(peer, options);
+        },
+
+        getChatManager() {
+            return this.chat;
         }
     }
 };
-
