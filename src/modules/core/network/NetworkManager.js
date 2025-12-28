@@ -42,6 +42,9 @@ export class NetworkManager {
         this._connect();
         this._createPanel();
 
+        // Expose helper for other modules
+        this.sendToPublicKey = this.sendToPublicKey.bind(this);
+
         window.addEventListener('keydown', this.onKeyDown);
     }
 
@@ -323,6 +326,14 @@ export class NetworkManager {
             targetId: peerId,
             data: data
         });
+    }
+
+    sendToPublicKey(publicKey, data) {
+        if (!publicKey) return false;
+        const peer = this.peers.find(p => p.publicKey === publicKey);
+        if (!peer?.id) return false;
+        this.sendMessage(peer.id, data);
+        return true;
     }
 
     broadcast(data) {

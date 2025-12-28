@@ -27,6 +27,7 @@ export default {
         this.api.disconnectPeer = this.api.disconnectPeer.bind(this);
         this.api.getRecentConnections = this.api.getRecentConnections.bind(this);
         this.api.buildPeerContextMenu = this.api.buildPeerContextMenu.bind(this);
+        this.api.sendToPublicKey = this.api.sendToPublicKey.bind(this);
     },
 
     api: {
@@ -110,7 +111,10 @@ export default {
 
         buildPeerContextMenu(peer, options = {}) {
             return this.manager.buildPeerContextMenu(peer, options);
+        },
+
+        sendToPublicKey(publicKey, data) {
+            return this.manager.sendToPublicKey(publicKey, data);
         }
     }
 };
-
