@@ -491,7 +491,8 @@ export class VoiceManager {
         }
 
         // Update listener orientation
-        const forward = new (window.THREE?.Vector3 || Object)();
+        if (!window.THREE?.Vector3) return;
+        const forward = new window.THREE.Vector3();
         camera.getWorldDirection(forward);
 
         if (this.listener.forwardX) {
