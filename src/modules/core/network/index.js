@@ -27,6 +27,12 @@ export default {
         this.api.disconnectPeer = this.api.disconnectPeer.bind(this);
         this.api.getRecentConnections = this.api.getRecentConnections.bind(this);
         this.api.buildPeerContextMenu = this.api.buildPeerContextMenu.bind(this);
+        this.api.getMetrics = this.api.getMetrics.bind(this);
+        this.api.getDiagnostics = this.api.getDiagnostics.bind(this);
+        this.api.retryConnection = this.api.retryConnection.bind(this);
+        this.api.getConnectionHealth = this.api.getConnectionHealth.bind(this);
+        this.api.getPeerQuality = this.api.getPeerQuality.bind(this);
+        this.api.openDiagnostics = this.api.openDiagnostics.bind(this);
     },
 
     api: {
@@ -39,14 +45,7 @@ export default {
         },
 
         getConnectionStatus() {
-            if (!this.manager.ws) return 'disconnected';
-            switch (this.manager.ws.readyState) {
-                case WebSocket.CONNECTING: return 'connecting';
-                case WebSocket.OPEN: return 'connected';
-                case WebSocket.CLOSING: return 'closing';
-                case WebSocket.CLOSED: return 'disconnected';
-                default: return 'unknown';
-            }
+            return this.manager.connectionStatus || 'disconnected';
         },
 
         pingPeer(peerId) {
@@ -110,7 +109,33 @@ export default {
 
         buildPeerContextMenu(peer, options = {}) {
             return this.manager.buildPeerContextMenu(peer, options);
+        },
+
+        getMetrics() {
+            return { ...this.manager.metrics, health: this.manager.connectionHealth };
+        },
+
+        getDiagnostics() {
+            return {
+                metrics: { ...this.manager.metrics, health: this.manager.connectionHealth },
+                log: [...this.manager.diagnosticsLog]
+            };
+        },
+
+        retryConnection() {
+            this.manager.retryConnection();
+        },
+
+        getConnectionHealth() {
+            return this.manager.connectionHealth;
+        },
+
+        getPeerQuality(peerId = null) {
+            return this.manager.getPeerQuality(peerId);
+        },
+
+        openDiagnostics() {
+            this.manager.openDiagnostics();
         }
     }
 };
-
