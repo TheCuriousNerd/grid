@@ -581,11 +581,25 @@ export class NetworkManager {
 
         const footer = document.createElement('div');
         footer.className = 'gn-footer-row';
+
         const diagBtn = document.createElement('div');
         diagBtn.className = 'gn-connection-pill';
         diagBtn.textContent = 'Diagnostics';
         diagBtn.onclick = () => this._toggleDiagnostics(true);
+
+        const friendsBtn = document.createElement('div');
+        friendsBtn.className = 'gn-connection-pill';
+        friendsBtn.textContent = 'Friends';
+        friendsBtn.onclick = () => this._toggleFriends();
+
+        const partyBtn = document.createElement('div');
+        partyBtn.className = 'gn-connection-pill';
+        partyBtn.textContent = 'Party';
+        partyBtn.onclick = () => this._toggleParty();
+
         footer.appendChild(diagBtn);
+        footer.appendChild(friendsBtn);
+        footer.appendChild(partyBtn);
         content.appendChild(footer);
 
         this.panel.appendChild(header);
@@ -1243,6 +1257,20 @@ export class NetworkManager {
 
     closeDiagnostics() {
         this._toggleDiagnostics(false);
+    }
+
+    _toggleFriends() {
+        const ui = this.grid.modules.get('core.ui');
+        if (ui?.friendsList) {
+            ui.friendsList.toggle();
+        }
+    }
+
+    _toggleParty() {
+        const ui = this.grid.modules.get('core.ui');
+        if (ui?.partyHUD) {
+            ui.partyHUD.toggle();
+        }
     }
 
     _setStatus(status, options = {}) {
