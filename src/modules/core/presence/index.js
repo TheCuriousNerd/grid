@@ -11,8 +11,10 @@ export default {
         // Bind API methods
         this.api.getLocalPresence = this.api.getLocalPresence.bind(this);
         this.api.setStatus = this.api.setStatus.bind(this);
+        this.api.setAvailability = this.api.setAvailability.bind(this);
         this.api.setSpeaking = this.api.setSpeaking.bind(this);
         this.api.setGazeTarget = this.api.setGazeTarget.bind(this);
+        this.api.setActivity = this.api.setActivity.bind(this);
         this.api.getRemotePresences = this.api.getRemotePresences.bind(this);
         this.api.getPresence = this.api.getPresence.bind(this);
         this.api.getAvatarEntity = this.api.getAvatarEntity.bind(this);
@@ -38,6 +40,10 @@ export default {
             this.manager.setStatus(status);
         },
 
+        setAvailability(status) {
+            this.manager.setAvailability(status);
+        },
+
         // Set speaking state for voice activity
         setSpeaking(speaking, audioLevel = 0) {
             this.manager.setSpeaking(speaking, audioLevel);
@@ -46,6 +52,10 @@ export default {
         // Set gaze target (world position or entity)
         setGazeTarget(target, entityId = null) {
             this.manager.setGazeTarget(target, entityId);
+        },
+
+        setActivity(activity) {
+            this.manager.setActivity(activity);
         },
 
         // Get all remote user presences

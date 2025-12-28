@@ -24,6 +24,7 @@ export class PresenceManager {
             publicKey: currentUser?.publicKey || null,
             name: currentUser?.name || 'Unknown',
             color: currentUser?.color || '#6366f1',
+            availability: 'online',
             position: { x: 0, y: 0.3, z: 0 },
             rotation: { y: 0 },
             gaze: {
@@ -31,14 +32,16 @@ export class PresenceManager {
                 target: null,
                 entityId: null
             },
-            status: 'active',
+            status: 'online',
             speaking: false,
             audioLevel: 0,
+            activity: this._getActivitySnapshot(),
             lastUpdate: Date.now()
         };
 
         // Listen for network events
         this._setupNetworkListeners();
+        this._setupContextListeners();
 
         // Start broadcast loop
         this._startBroadcastLoop();
@@ -88,6 +91,14 @@ export class PresenceManager {
             console.log(`[Presence] Current remote presences:`, Array.from(this.remotePresences.keys()));
             console.log(`[Presence] Current avatar entities:`, Array.from(this.avatarEntities.keys()));
         });
+    }
+
+    _setupContextListeners() {
+        if (this.grid.modules?.on) {
+            this.grid.modules.on('context:changed', () => {
+                this._updateActivityFromContext();
+            });
+        }
     }
 
     _startBroadcastLoop() {
@@ -156,10 +167,41 @@ export class PresenceManager {
         this.localPresence.gaze.pitch = pitch;
     }
 
+    _getActivitySnapshot() {
+        const spaces = this.grid.modules.get('core.spaces');
+        const context = spaces?.api?.getContext?.();
+        if (!context) return null;
+
+        const label = context.type === 'plaza'
+            ? 'Exploring the Plaza'
+            : context.type === 'visiting'
+                ? `Visiting ${context.owner?.slice(0, 8)}`
+                : `Layer ${context.targetLayer ?? 0}`;
+
+        return {
+            label,
+            context: context.type,
+            owner: context.owner,
+            layerId: context.targetLayer ?? 0
+        };
+    }
+
+    _updateActivityFromContext() {
+        const activity = this._getActivitySnapshot();
+        if (activity) {
+            this.localPresence.activity = activity;
+            this.localPresence.lastUpdate = Date.now();
+            this._emit('local-status-changed', { status: this.localPresence.availability, activity });
+        }
+    }
+
     _handlePresenceUpdate(presence, fromPeerId) {
         if (!presence?.publicKey) return;
 
         const publicKey = presence.publicKey;
+        const previous = this.remotePresences.get(publicKey);
+        const availability = presence.availability || presence.status || 'online';
+        presence.availability = availability;
 
         // Don't process our own presence
         const users = this.grid.modules.get('core.users');
@@ -193,6 +235,16 @@ export class PresenceManager {
             this._updateAvatar(publicKey, presence);
             this._emit('presence-update', presence);
         }
+
+        const availabilityChanged = previous?.availability !== presence.availability;
+        const activityChanged = JSON.stringify(previous?.activity) !== JSON.stringify(presence.activity);
+        if (availabilityChanged || activityChanged) {
+            this._emit('status-change', {
+                publicKey,
+                availability: presence.availability || presence.status,
+                activity: presence.activity || null
+            });
+        }
     }
 
     _removeRemotePresence(publicKey) {
@@ -206,6 +258,11 @@ export class PresenceManager {
 
         if (presence) {
             this._emit('user-leave', presence);
+            this._emit('status-change', {
+                publicKey,
+                availability: 'offline',
+                activity: null
+            });
         }
     }
 
@@ -278,10 +335,19 @@ export class PresenceManager {
     }
 
     setStatus(status) {
-        if (['active', 'idle', 'away'].includes(status)) {
-            this.localPresence.status = status;
-            this._emit('local-status-changed', { status });
-        }
+        // Backwards compatibility for old status callers
+        const mapped = status === 'active' ? 'online' :
+            status === 'idle' ? 'away' : status;
+        this.setAvailability(mapped);
+    }
+
+    setAvailability(availability) {
+        const allowed = ['online', 'away', 'dnd'];
+        if (!allowed.includes(availability)) return;
+        this.localPresence.availability = availability;
+        this.localPresence.status = availability;
+        this.localPresence.lastUpdate = Date.now();
+        this._emit('local-status-changed', { status: availability });
     }
 
     setSpeaking(speaking, audioLevel = 0) {
@@ -292,6 +358,12 @@ export class PresenceManager {
     setGazeTarget(target, entityId = null) {
         this.localPresence.gaze.target = target;
         this.localPresence.gaze.entityId = entityId;
+    }
+
+    setActivity(activity) {
+        this.localPresence.activity = activity;
+        this.localPresence.lastUpdate = Date.now();
+        this._emit('local-status-changed', { status: this.localPresence.availability, activity });
     }
 
     getRemotePresences() {

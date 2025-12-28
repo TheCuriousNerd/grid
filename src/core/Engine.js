@@ -12,6 +12,7 @@ import CorePermissions from '../modules/core/permissions/index.js';
 import CorePresence from '../modules/core/presence/index.js';
 import CoreFiles from '../modules/core/files/index.js';
 import CoreVoice from '../modules/core/voice/index.js';
+import CoreChat from '../modules/core/chat/index.js';
 import CoreAudio from '../modules/core/audio/index.js';
 import CoreAssets from '../modules/core/assets/index.js';
 import CoreConsole from '../modules/core/console/index.js';
@@ -50,6 +51,7 @@ export class Engine {
 
         // Phase 3: Network and Collaboration
         await this.modules.loadModule('core.network', CoreNetwork);
+        await this.modules.loadModule('core.chat', CoreChat);
         await this.modules.loadModule('core.permissions', CorePermissions);
         const entitiesModule = await this.modules.loadModule('core.entities', CoreEntities);
         const spacesModule = await this.modules.loadModule('core.spaces', CoreSpaces);

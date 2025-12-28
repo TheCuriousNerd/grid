@@ -15,6 +15,8 @@ export class NetworkManager {
         this.blockedPeers = new Set(); // Set of peer IDs we've disconnected from
         this.discoverable = true; // Whether this client is discoverable by others
         this.verifiedPeers = new Map(); // peerId -> publicKey (cached verified keys)
+        this.rateLimits = new Map(); // key -> timestamps[]
+        this.notificationCooldowns = new Map(); // key -> timestamp
 
         // Event listeners for network events
         this.eventListeners = new Map(); // event -> Set<callback>
@@ -167,6 +169,81 @@ export class NetworkManager {
         return { verified, data: msg.data, signer: msg.signer };
     }
 
+    _validateSignerMatchesPeer(fromPeerId, signerKey) {
+        const peer = this.peers.find(p => p.id === fromPeerId);
+        if (!peer) return true; // Unknown peer, allow but log
+        if (peer.publicKey && signerKey && peer.publicKey !== signerKey) {
+            console.warn(`[Network] Signer key mismatch for peer ${fromPeerId}`);
+            return false;
+        }
+        return true;
+    }
+
+    async _maybeHandleFriendEvent(fromPeerId, data, signer) {
+        if (!data) return false;
+
+        // Friend events are wrapped either directly or in signed envelopes
+        const eventPayload = await this._validateFriendPayload(fromPeerId, data, signer);
+        if (!eventPayload) return false;
+
+        if (this.blockedPeers.has(fromPeerId) || (signer && this.blockedPeers.has(signer))) {
+            console.log('[Network] Ignoring friend event from blocked peer');
+            return true;
+        }
+
+        // Rate limit to prevent spam
+        if (!this._checkRateLimit(`friend:${fromPeerId}`, 2000, 3)) {
+            console.warn('[Network] Dropping friend event due to rate limit');
+            return true;
+        }
+
+        this._emit('friend-event', { from: fromPeerId, event: eventPayload });
+        return true;
+    }
+
+    async _validateFriendPayload(fromPeerId, data, signer) {
+        // If message is wrapped in signed envelope
+        if (data.signed) {
+            const verified = await this._verifySignedMessage({
+                data: data.data,
+                signature: data.signature,
+                signer: data.signer
+            });
+
+            if (!verified.verified) {
+                console.warn('[Network] Friend event signature invalid');
+                return null;
+            }
+
+            if (!this._validateSignerMatchesPeer(fromPeerId, verified.signer)) {
+                return null;
+            }
+            return verified.data?.type === 'friend-event' ? verified.data : null;
+        }
+
+        if (data.type === 'friend-event') {
+            if (signer && !this._validateSignerMatchesPeer(fromPeerId, signer)) {
+                return null;
+            }
+            return data;
+        }
+
+        return null;
+    }
+
+    _checkRateLimit(key, windowMs = 1000, maxEvents = 1) {
+        const now = Date.now();
+        const window = this.rateLimits.get(key) || [];
+        const recent = window.filter(ts => now - ts < windowMs);
+        if (recent.length >= maxEvents) {
+            this.rateLimits.set(key, recent);
+            return false;
+        }
+        recent.push(now);
+        this.rateLimits.set(key, recent);
+        return true;
+    }
+
     getVerifiedPeers() {
         return Array.from(this.verifiedPeers.keys());
     }
@@ -236,6 +313,9 @@ export class NetworkManager {
 
             case 'direct-message':
                 // Handle direct messages from peers
+                if (await this._maybeHandleFriendEvent(msg.from, msg.data)) {
+                    break;
+                }
                 this._emit('message', { from: msg.from, data: msg.data });
                 break;
 
@@ -264,11 +344,15 @@ export class NetworkManager {
             case 'signed-message':
                 // Handle signed direct messages
                 const verified = await this._verifySignedMessage(msg);
+                const payload = { from: msg.from, data: verified.data, signer: verified.signer, verified: verified.verified };
                 if (verified.verified) {
-                    this._emit('signed-message', { from: msg.from, data: verified.data, signer: verified.signer, verified: true });
+                    if (await this._maybeHandleFriendEvent(msg.from, verified.data, verified.signer)) {
+                        break;
+                    }
+                    this._emit('signed-message', payload);
                 } else {
                     console.warn('[Network] Received message with invalid signature from', msg.from);
-                    this._emit('signed-message', { from: msg.from, data: verified.data, verified: false });
+                    this._emit('signed-message', payload);
                 }
                 break;
         }
@@ -286,6 +370,16 @@ export class NetworkManager {
                 color: peer.color
             });
         }
+    }
+
+    getPeerByPublicKey(publicKey) {
+        if (!publicKey) return null;
+        return this.peers.find(p => p.publicKey === publicKey) || null;
+    }
+
+    getPeerById(peerId) {
+        if (!peerId) return null;
+        return this.peers.find(p => p.id === peerId) || null;
     }
 
     // Event emitter methods
@@ -330,6 +424,30 @@ export class NetworkManager {
             type: 'broadcast',
             data: data
         });
+    }
+
+    // Send a validated friend/social event to a peer
+    async sendFriendEvent(peerId, event) {
+        if (!peerId || !event) return;
+        const basePayload = {
+            ...event,
+            type: 'friend-event',
+            timestamp: Date.now()
+        };
+
+        // Signed envelope for validation
+        if (this.crypto) {
+            const signed = await this.crypto.api.sign(basePayload);
+            this.sendMessage(peerId, {
+                type: 'friend-event',
+                signed: true,
+                data: signed.data,
+                signature: signed.signature,
+                signer: signed.signer
+            });
+        } else {
+            this.sendMessage(peerId, basePayload);
+        }
     }
 
     _createPanel() {
