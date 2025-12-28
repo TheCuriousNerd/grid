@@ -78,6 +78,12 @@ export class AvatarEntity extends Entity {
         this.nameLabel.position.y = 0.05; // Below the disc
         this.mesh.add(this.nameLabel);
 
+        // Quality indicator (for voice/video connections)
+        this.qualityIndicator = this.createQualityIndicator();
+        this.qualityIndicator.position.y = 0.2;
+        this.qualityIndicator.visible = false;
+        this.mesh.add(this.qualityIndicator);
+
         // Gaze ray (hidden by default)
         this.gazeRay = this.createGazeRay(color);
         this.gazeRay.visible = false;
@@ -178,6 +184,43 @@ export class AvatarEntity extends Entity {
         }
 
         return group;
+    }
+
+    createQualityIndicator() {
+        const group = new THREE.Group();
+        const widths = [0.04, 0.04, 0.04];
+        const heights = [0.08, 0.12, 0.16];
+        const offsets = [-0.05, 0, 0.05];
+
+        this.qualityBars = [];
+        for (let i = 0; i < 3; i++) {
+            const geometry = new THREE.BoxGeometry(widths[i], heights[i], 0.01);
+            const material = new THREE.MeshBasicMaterial({ color: 0x22c55e, transparent: true, opacity: 0.9 });
+            const bar = new THREE.Mesh(geometry, material);
+            bar.position.set(offsets[i], heights[i] / 2, 0);
+            group.add(bar);
+            this.qualityBars.push(bar);
+        }
+
+        return group;
+    }
+
+    setQualityLevel(level, metrics = {}) {
+        if (!this.qualityIndicator || !this.qualityBars) return;
+        const colors = {
+            good: 0x22c55e,
+            warning: 0xf59e0b,
+            poor: 0xef4444
+        };
+        const targetColor = colors[level] || colors.good;
+        const heights = level === 'good' ? [0.08, 0.12, 0.16] : level === 'warning' ? [0.08, 0.12, 0.12] : [0.08, 0.08, 0.08];
+
+        this.qualityBars.forEach((bar, i) => {
+            bar.scale.y = heights[i] / bar.geometry.parameters.height;
+            bar.material.color = new THREE.Color(targetColor);
+        });
+        this.qualityIndicator.visible = true;
+        this.qualityIndicator.userData.metrics = metrics;
     }
 
     setPresence(presence) {

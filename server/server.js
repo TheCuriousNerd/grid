@@ -262,6 +262,12 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                             }));
                         }
                     }
+                } else if (msg.type === 'latency-ping') {
+                    ws.send(JSON.stringify({
+                        type: 'latency-pong',
+                        id: msg.id,
+                        sentAt: msg.sentAt || Date.now()
+                    }));
                 } else if (msg.type === 'direct-message') {
                     // Send message to specific peer
                     if (msg.targetId) {
@@ -394,4 +400,3 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         console.error('Failed to start server:', err);
     });
 }
-
