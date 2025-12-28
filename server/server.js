@@ -228,14 +228,20 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                                         payload: { id: c.id }
                                     }));
                                 });
-                        } else if (!wasDiscoverable && client.discoverable) {
-                            // Becoming visible - notify others that we "joined"
-                            connectionBroadcast({
-                                type: 'peer-joined',
-                                payload: { id: client.id, ...client.user }
-                            }, ws, false);
+                        } else if (client.discoverable) {
+                            // Becoming visible OR staying visible - refresh peer list
+                            // This handles both invisible→visible AND visible→visible (refresh)
+                            if (!wasDiscoverable) {
+                                // Becoming visible - notify others that we "joined"
+                                console.log(`[Server] ${clientId} becoming visible, broadcasting peer-joined to others`);
+                                connectionBroadcast({
+                                    type: 'peer-joined',
+                                    payload: { id: client.id, ...client.user }
+                                }, ws, false);
+                            }
 
-                            // Also send current discoverable peers to this client
+                            // Always send current discoverable peers to this client (refresh)
+                            console.log(`[Server] Sending ${Array.from(clients.values()).filter(c => c.ws !== ws && c.discoverable !== false).length} peers to ${clientId}`);
                             Array.from(clients.values())
                                 .filter(c => c.ws !== ws && c.discoverable !== false)
                                 .forEach(c => {
@@ -303,21 +309,17 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                         });
                     }
                 } else if (msg.type === 'disconnect-peer') {
-                    // Client wants to disconnect from a specific peer
+                    // Client wants to hide a specific peer from their view
+                    // NOTE: This is NOT blocking - just removes them from this client's view
+                    // Permanent blocking is handled client-side with persistence
                     const client = clients.get(ws);
                     if (client && msg.targetId) {
-                        // Initialize blocked set if needed
-                        if (!client.blockedPeers) {
-                            client.blockedPeers = new Set();
-                        }
-                        client.blockedPeers.add(msg.targetId);
-                        console.log(`Client ${clientId} blocked peer ${msg.targetId}`);
-
-                        // Remove from their peer list (send peer-left to this client only)
+                        // Send peer-left to this client only (hides the peer)
                         ws.send(JSON.stringify({
                             type: 'peer-left',
                             payload: { id: msg.targetId }
                         }));
+                        console.log(`Client ${clientId} disconnected from peer ${msg.targetId}`);
                     }
                 }
             } catch (e) {
