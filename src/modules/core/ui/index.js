@@ -24,7 +24,7 @@ export default {
         this.contextMenu.init();
 
         this.chatPanel = new ChatPanel(grid);
-        await this.chatPanel.init();
+        this.chatPanel.init(); // Don't await - let it initialize async
 
         this.friendsList = new FriendsList(grid);
         this.friendsList.init();
