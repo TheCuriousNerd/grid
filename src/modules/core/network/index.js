@@ -55,7 +55,7 @@ export default {
         },
 
         getConnectionStatus() {
-            return this.manager.connectionStatus || 'disconnected';
+            return this.manager?.connectionStatus || 'disconnected';
         },
 
         pingPeer(peerId) {
@@ -78,11 +78,15 @@ export default {
         },
 
         on(event, callback) {
-            this.manager.on(event, callback);
+            if (this.manager?.on) {
+                this.manager.on(event, callback);
+            }
         },
 
         off(event, callback) {
-            this.manager.off(event, callback);
+            if (this.manager?.off) {
+                this.manager.off(event, callback);
+            }
         },
 
         sendMessage(peerId, data) {
