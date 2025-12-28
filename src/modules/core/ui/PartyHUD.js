@@ -1,7 +1,8 @@
 export class PartyHUD {
     constructor(grid) {
         this.grid = grid;
-        this.ui = null;
+        this.uiManager = null;
+        this.uiApi = null;
         this.container = null;
         this.header = null;
         this.list = null;
@@ -12,8 +13,9 @@ export class PartyHUD {
         this._onPartyUpdate = this._onPartyUpdate.bind(this);
     }
 
-    init() {
-        this.ui = this.grid.modules.get('core.ui');
+    init(uiManager, uiApi) {
+        this.uiManager = uiManager;
+        this.uiApi = uiApi;
         this.party = this.grid.modules.get('core.spaces')?.party;
         this.voice = this.grid.modules.get('core.voice');
         this.presence = this.grid.modules.get('core.presence');
@@ -32,8 +34,8 @@ export class PartyHUD {
             this.party.off('party:activity', this._onPartyUpdate);
             this.party.off('party:invite', this._onPartyUpdate);
         }
-        if (this.container && this.ui?.api) {
-            this.ui.api.removeElement(this.container);
+        if (this.container && this.uiManager) {
+            this.uiManager.removeElement(this.container);
         }
     }
 
@@ -94,7 +96,9 @@ export class PartyHUD {
 
         this._injectStyles();
 
-        this.ui?.api?.addElement(this.container);
+        if (this.uiManager) {
+            this.uiManager.addElement(this.container);
+        }
     }
 
     _render(party) {
@@ -157,7 +161,9 @@ export class PartyHUD {
     _showInviteMenu(anchor) {
         const targets = this.party.getInviteTargets();
         if (!targets.length) {
-            this.ui?.api?.showNotification?.('No online friends found', 2500);
+            if (this.uiApi?.showNotification) {
+                this.uiApi.showNotification('No online friends found', 2500);
+            }
             return;
         }
 
@@ -167,7 +173,9 @@ export class PartyHUD {
         }));
 
         const { left, top, height } = anchor.getBoundingClientRect();
-        this.ui?.api?.showContextMenu?.(left, top + height + 4, items, { source: 'party' });
+        if (this.uiApi?.showContextMenu) {
+            this.uiApi.showContextMenu(left, top + height + 4, items, { source: 'party' });
+        }
     }
 
     _injectStyles() {

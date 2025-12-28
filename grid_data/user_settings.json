@@ -1,4 +1,10 @@
 {
   "discoverable": true,
-  "startupLocation": "layer0"
+  "startupLocation": "layer0",
+  "friends": [],
+  "friendRequests": {
+    "incoming": {},
+    "outgoing": {}
+  },
+  "blockedUsers": []
 }

@@ -27,10 +27,10 @@ export default {
         this.chatPanel.init(); // Don't await - let it initialize async
 
         this.friendsList = new FriendsList(grid);
-        this.friendsList.init();
+        this.friendsList.init(this.manager);
 
         this.partyHUD = new PartyHUD(grid);
-        this.partyHUD.init();
+        this.partyHUD.init(this.manager, this.api);
 
         // Bind API
         this.api.showNotification = this.api.showNotification.bind(this);

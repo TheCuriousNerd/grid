@@ -8,8 +8,8 @@ export class FriendsList {
         this._onPresenceChange = this._onPresenceChange.bind(this);
     }
 
-    init() {
-        this.ui = this.grid.modules.get('core.ui');
+    init(uiManager) {
+        this.uiManager = uiManager;
         this.users = this.grid.modules.get('core.users');
         this.presence = this.grid.modules.get('core.presence');
         this.network = this.grid.modules.get('core.network');
@@ -35,8 +35,8 @@ export class FriendsList {
         this.users?.friends?.off?.('request-received', this._onFriendUpdate);
         this.presence?.api?.off?.('presence-update', this._onPresenceChange);
         this.presence?.api?.off?.('status-change', this._onPresenceChange);
-        if (this.container) {
-            this.ui?.api?.removeElement?.(this.container);
+        if (this.container && this.uiManager) {
+            this.uiManager.removeElement(this.container);
         }
     }
 
@@ -59,7 +59,9 @@ export class FriendsList {
         this.container.appendChild(header);
         this.container.appendChild(this.listEl);
 
-        this.ui?.api?.addElement?.(this.container);
+        if (this.uiManager) {
+            this.uiManager.addElement(this.container);
+        }
     }
 
     _injectStyles() {
