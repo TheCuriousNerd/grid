@@ -5,6 +5,8 @@ export class NetworkManager {
         this.users = null;
         this.crypto = null;
         this.panel = null;
+        this.statusWidget = null;
+        this.diagnosticsModal = null;
         this.listContainer = null;
         this.visible = false;
 
@@ -20,6 +22,35 @@ export class NetworkManager {
 
         // Event listeners for network events
         this.eventListeners = new Map(); // event -> Set<callback>
+
+        // Connection health and metrics
+        this.connectionStatus = 'disconnected';
+        this.connectionHealth = 'good';
+        this.metrics = {
+            latencyMs: null,
+            jitterMs: 0,
+            packetLoss: 0,
+            reconnectAttempts: 0,
+            lastDisconnect: null,
+            lastError: null
+        };
+        this.latencySamples = [];
+        this.inflightPings = new Map();
+        this.totalPings = 0;
+        this.lostPings = 0;
+        this.pingInterval = null;
+        this.pingFrequencyMs = 5000;
+        this.pingTimeoutMs = 4000;
+
+        // Reconnect/backoff
+        this.reconnectTimer = null;
+        this.reconnectDelay = 2000;
+        this.maxReconnectDelay = 30000;
+        this.nextReconnectAt = null;
+
+        // Diagnostics
+        this.diagnosticsLog = [];
+        this.peerQuality = new Map(); // peerId -> { quality, metrics }
 
         this.onKeyDown = this.onKeyDown.bind(this);
     }
@@ -43,6 +74,9 @@ export class NetworkManager {
 
         this._connect();
         this._createPanel();
+        this._createStatusWidget();
+        this._createDiagnosticsModal();
+        this._wireVoiceQuality();
 
         // Expose helper for other modules
         this.sendToPublicKey = this.sendToPublicKey.bind(this);
@@ -56,12 +90,17 @@ export class NetworkManager {
         const port = params.get('serverPort') || 312;
 
         // TODO: Make host configurable
+        this._setStatus(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
         this.ws = new WebSocket(`ws://localhost:${port}`);
 
 
         this.ws.onopen = () => {
             console.log('Connected to Grid Network');
             this._identify();
+            this._setStatus('connected');
+            this._resetReconnectState();
+            this._startLatencySampling();
+            this._logDiagnostic('connected', { message: 'Connection established' });
         };
 
         this.ws.onmessage = (event) => {
@@ -73,12 +112,22 @@ export class NetworkManager {
             }
         };
 
-        this.ws.onclose = () => {
+        this.ws.onclose = (event) => {
             console.log('Disconnected from Grid Network');
             this.peers = [];
             this._renderPeerList();
-            // Simple reconnect logic could go here
-            setTimeout(() => this._connect(), 5000);
+            this._stopLatencySampling();
+            this._setStatus('disconnected');
+            this.metrics.lastDisconnect = Date.now();
+            this._logDiagnostic('disconnected', { code: event?.code, reason: event?.reason });
+            this._scheduleReconnect('close');
+        };
+
+        this.ws.onerror = (e) => {
+            console.warn('[Network] WebSocket error', e);
+            this.metrics.lastError = e?.message || 'Unknown network error';
+            this._setStatus('unstable');
+            this._logDiagnostic('error', { message: this.metrics.lastError });
         };
     }
 
@@ -292,6 +341,7 @@ export class NetworkManager {
                 if (peer?.publicKey) {
                     this.verifiedPeers.delete(peer.publicKey);
                 }
+                this.peerQuality.delete(msg.payload.id);
                 // Add to recent connections
                 if (peer) {
                     this._addRecentConnection(peer);
@@ -357,6 +407,10 @@ export class NetworkManager {
                     console.warn('[Network] Received message with invalid signature from', msg.from);
                     this._emit('signed-message', payload);
                 }
+                break;
+
+            case 'latency-pong':
+                this._handleLatencyPong(msg);
                 break;
         }
     }
@@ -524,6 +578,15 @@ export class NetworkManager {
         content.appendChild(description);
         content.appendChild(toggleRow);
         content.appendChild(this.listContainer);
+
+        const footer = document.createElement('div');
+        footer.className = 'gn-footer-row';
+        const diagBtn = document.createElement('div');
+        diagBtn.className = 'gn-connection-pill';
+        diagBtn.textContent = 'Diagnostics';
+        diagBtn.onclick = () => this._toggleDiagnostics(true);
+        footer.appendChild(diagBtn);
+        content.appendChild(footer);
 
         this.panel.appendChild(header);
         this.panel.appendChild(content);
@@ -749,6 +812,224 @@ export class NetworkManager {
             .gn-toggle input:checked + .gn-toggle-slider:before {
                 transform: translateX(18px);
             }
+
+            .gn-footer-row {
+                display: flex;
+                justify-content: flex-end;
+                margin-top: 12px;
+            }
+
+            .gn-connection-pill {
+                padding: 8px 12px;
+                background: rgba(99, 102, 241, 0.1);
+                border: 1px solid rgba(99, 102, 241, 0.3);
+                color: #c7d2fe;
+                border-radius: 999px;
+                font-size: 11px;
+                cursor: pointer;
+                transition: all 0.2s ease;
+            }
+
+            .gn-connection-pill:hover {
+                background: rgba(99, 102, 241, 0.2);
+                box-shadow: 0 4px 16px rgba(99, 102, 241, 0.25);
+            }
+
+            .gn-status-widget {
+                position: absolute;
+                top: 20px;
+                left: 50%;
+                transform: translateX(-50%);
+                background: rgba(12, 12, 18, 0.85);
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 12px;
+                padding: 10px 14px;
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                color: #fff;
+                font-family: 'Inter', sans-serif;
+                backdrop-filter: blur(16px);
+                box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+            }
+
+            .gn-widget-dot {
+                width: 10px;
+                height: 10px;
+                border-radius: 50%;
+                box-shadow: 0 0 10px currentColor;
+            }
+
+            .gn-widget-text {
+                display: flex;
+                flex-direction: column;
+                gap: 2px;
+            }
+
+            .gn-widget-title {
+                font-size: 12px;
+                font-weight: 700;
+                letter-spacing: 0.3px;
+            }
+
+            .gn-widget-sub {
+                font-size: 11px;
+                color: rgba(255, 255, 255, 0.7);
+            }
+
+            .gn-widget-actions {
+                margin-left: auto;
+                display: flex;
+                gap: 8px;
+            }
+
+            .gn-widget-btn {
+                border: 1px solid rgba(255, 255, 255, 0.15);
+                background: rgba(255, 255, 255, 0.04);
+                color: #fff;
+                font-size: 11px;
+                padding: 6px 10px;
+                border-radius: 8px;
+                cursor: pointer;
+                transition: all 0.2s ease;
+            }
+
+            .gn-widget-btn.primary {
+                background: linear-gradient(135deg, #6366f1, #8b5cf6);
+                border: none;
+            }
+
+            .gn-widget-btn:hover {
+                transform: translateY(-1px);
+                box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
+            }
+
+            .gn-diagnostics {
+                position: fixed;
+                inset: 0;
+                display: none;
+                align-items: center;
+                justify-content: center;
+                z-index: 10000;
+            }
+
+            .gn-diagnostics.visible {
+                display: flex;
+            }
+
+            .gn-d-overlay {
+                position: absolute;
+                inset: 0;
+                background: rgba(0, 0, 0, 0.65);
+                backdrop-filter: blur(6px);
+            }
+
+            .gn-d-panel {
+                position: relative;
+                width: 520px;
+                max-height: 80vh;
+                background: rgba(18, 18, 28, 0.95);
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 16px;
+                padding: 20px;
+                box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+                display: flex;
+                flex-direction: column;
+                gap: 12px;
+                overflow: hidden;
+            }
+
+            .gn-d-header {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                color: #fff;
+            }
+
+            .gn-d-title {
+                font-size: 16px;
+                font-weight: 700;
+            }
+
+            .gn-d-close {
+                background: transparent;
+                border: none;
+                color: #fff;
+                font-size: 18px;
+                cursor: pointer;
+            }
+
+            .gn-d-grid {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 10px;
+            }
+
+            .gn-d-card {
+                background: rgba(255, 255, 255, 0.03);
+                border: 1px solid rgba(255, 255, 255, 0.06);
+                border-radius: 12px;
+                padding: 12px;
+                color: #fff;
+            }
+
+            .gn-d-label {
+                font-size: 11px;
+                text-transform: uppercase;
+                letter-spacing: 0.4px;
+                color: rgba(255, 255, 255, 0.6);
+            }
+
+            .gn-d-value {
+                font-size: 18px;
+                font-weight: 700;
+            }
+
+            .gn-d-actions {
+                display: flex;
+                gap: 10px;
+            }
+
+            .gn-log-list {
+                max-height: 220px;
+                overflow-y: auto;
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+            }
+
+            .gn-log-item {
+                background: rgba(255, 255, 255, 0.03);
+                border: 1px solid rgba(255, 255, 255, 0.05);
+                border-radius: 10px;
+                padding: 10px;
+            }
+
+            .gn-log-meta {
+                font-size: 11px;
+                color: rgba(255, 255, 255, 0.6);
+                display: flex;
+                justify-content: space-between;
+            }
+
+            .gn-log-message {
+                margin-top: 4px;
+                font-size: 12px;
+                color: #fff;
+            }
+
+            .gn-quality-bars {
+                display: flex;
+                gap: 3px;
+                align-items: flex-end;
+            }
+
+            .gn-quality-bar {
+                width: 6px;
+                border-radius: 2px;
+                background: rgba(255, 255, 255, 0.2);
+                transition: height 0.2s ease, background 0.2s ease;
+            }
         `;
         document.head.appendChild(style);
     }
@@ -800,6 +1081,12 @@ export class NetworkManager {
             };
 
             actions.appendChild(pingBtn);
+
+            const quality = this.peerQuality.get(peer.id);
+            if (quality) {
+                const indicator = this._renderQualityBadge(quality.quality);
+                actions.appendChild(indicator);
+            }
 
             // Right-click for context menu
             row.addEventListener('contextmenu', (e) => {
@@ -869,6 +1156,381 @@ export class NetworkManager {
         }
     }
 
+    _createStatusWidget() {
+        if (!this.ui?.api || this.statusWidget) return;
+
+        this.statusWidget = document.createElement('div');
+        this.statusWidget.className = 'gn-status-widget';
+        this.statusWidget.innerHTML = `
+            <div class="gn-widget-dot"></div>
+            <div class="gn-widget-text">
+                <div class="gn-widget-title">Network</div>
+                <div class="gn-widget-sub">Connecting...</div>
+            </div>
+            <div class="gn-widget-actions">
+                <button class="gn-widget-btn primary" id="gn-retry-now">Retry</button>
+                <button class="gn-widget-btn" id="gn-open-diagnostics">Details</button>
+            </div>
+        `;
+
+        this.statusWidget.querySelector('#gn-open-diagnostics').onclick = () => this._toggleDiagnostics(true);
+        this.statusWidget.querySelector('#gn-retry-now').onclick = () => this.retryConnection();
+
+        this.ui.api.addElement(this.statusWidget);
+        this._updateStatusWidget();
+    }
+
+    _createDiagnosticsModal() {
+        if (!this.ui?.api || this.diagnosticsModal) return;
+
+        this.diagnosticsModal = document.createElement('div');
+        this.diagnosticsModal.className = 'gn-diagnostics';
+        this.diagnosticsModal.innerHTML = `
+            <div class="gn-d-overlay"></div>
+            <div class="gn-d-panel">
+                <div class="gn-d-header">
+                    <div class="gn-d-title">Network Diagnostics</div>
+                    <button class="gn-d-close">&times;</button>
+                </div>
+                <div class="gn-d-grid">
+                    <div class="gn-d-card">
+                        <div class="gn-d-label">Latency</div>
+                        <div class="gn-d-value" id="gn-m-latency">--</div>
+                    </div>
+                    <div class="gn-d-card">
+                        <div class="gn-d-label">Jitter</div>
+                        <div class="gn-d-value" id="gn-m-jitter">--</div>
+                    </div>
+                    <div class="gn-d-card">
+                        <div class="gn-d-label">Packet Loss</div>
+                        <div class="gn-d-value" id="gn-m-loss">--</div>
+                    </div>
+                    <div class="gn-d-card">
+                        <div class="gn-d-label">Reconnect Attempts</div>
+                        <div class="gn-d-value" id="gn-m-reconnects">0</div>
+                    </div>
+                </div>
+                <div class="gn-d-actions">
+                    <button class="gn-widget-btn primary" id="gn-d-retry">Retry now</button>
+                    <button class="gn-widget-btn" id="gn-d-export">Export log</button>
+                </div>
+                <div class="gn-d-card">
+                    <div class="gn-d-label">Recent events</div>
+                    <div class="gn-log-list" id="gn-log-list"></div>
+                </div>
+            </div>
+        `;
+
+        this.diagnosticsModal.querySelector('.gn-d-close').onclick = () => this._toggleDiagnostics(false);
+        this.diagnosticsModal.querySelector('.gn-d-overlay').onclick = () => this._toggleDiagnostics(false);
+        this.diagnosticsModal.querySelector('#gn-d-retry').onclick = () => this.retryConnection();
+        this.diagnosticsModal.querySelector('#gn-d-export').onclick = () => this._exportDiagnostics();
+
+        this.ui.api.addElement(this.diagnosticsModal);
+        this._renderDiagnostics();
+    }
+
+    _toggleDiagnostics(show) {
+        if (!this.diagnosticsModal) return;
+        const shouldShow = show ?? !this.diagnosticsModal.classList.contains('visible');
+        this.diagnosticsModal.classList.toggle('visible', shouldShow);
+        if (shouldShow) this._renderDiagnostics();
+    }
+
+    openDiagnostics() {
+        this._toggleDiagnostics(true);
+    }
+
+    closeDiagnostics() {
+        this._toggleDiagnostics(false);
+    }
+
+    _setStatus(status, options = {}) {
+        this.connectionStatus = status;
+        this._emit('status-changed', {
+            status,
+            health: this.connectionHealth,
+            nextReconnectAt: this.nextReconnectAt
+        });
+        this._updateStatusWidget();
+        if (!options.skipHealth) {
+            this._updateHealthFromMetrics();
+        }
+    }
+
+    _resetReconnectState() {
+        this.reconnectAttempts = 0;
+        this.metrics.reconnectAttempts = 0;
+        this.reconnectDelay = 2000;
+        this.nextReconnectAt = null;
+        this.totalPings = 0;
+        this.lostPings = 0;
+        this.latencySamples = [];
+        this.metrics.latencyMs = null;
+        this.metrics.jitterMs = 0;
+        this.metrics.packetLoss = 0;
+        this._renderDiagnostics();
+    }
+
+    _scheduleReconnect(reason = 'unknown') {
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+        }
+
+        this.reconnectAttempts += 1;
+        this.metrics.reconnectAttempts = this.reconnectAttempts;
+        this.reconnectDelay = Math.min(this.maxReconnectDelay, this.reconnectDelay * (this.reconnectAttempts > 1 ? 2 : 1));
+        this.nextReconnectAt = Date.now() + this.reconnectDelay;
+
+        this._setStatus('reconnecting', { skipHealth: true });
+        this._logDiagnostic('reconnect-scheduled', { reason, delay: this.reconnectDelay });
+
+        this.reconnectTimer = setTimeout(() => {
+            this._connect();
+        }, this.reconnectDelay);
+        this._renderDiagnostics();
+    }
+
+    retryConnection() {
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+        this._setStatus('reconnecting', { skipHealth: true });
+        this._logDiagnostic('manual-retry', { message: 'User requested immediate retry' });
+        this._connect();
+    }
+
+    _startLatencySampling() {
+        this._stopLatencySampling();
+        this._sendLatencyPing();
+        this.pingInterval = setInterval(() => this._sendLatencyPing(), this.pingFrequencyMs);
+    }
+
+    _stopLatencySampling() {
+        if (this.pingInterval) {
+            clearInterval(this.pingInterval);
+            this.pingInterval = null;
+        }
+        this.inflightPings.forEach((record) => clearTimeout(record.timeout));
+        this.inflightPings.clear();
+    }
+
+    _sendLatencyPing() {
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+        const id = `ping-${Date.now()}-${Math.random().toString(36).substr(2, 5)}`;
+        const sentAt = Date.now();
+        const timeout = setTimeout(() => this._handlePingTimeout(id), this.pingTimeoutMs);
+        this.inflightPings.set(id, { sentAt, timeout });
+        this.totalPings += 1;
+
+        this.send({
+            type: 'latency-ping',
+            id,
+            sentAt
+        });
+    }
+
+    _handleLatencyPong(msg) {
+        const record = this.inflightPings.get(msg.id);
+        if (record) {
+            clearTimeout(record.timeout);
+            this.inflightPings.delete(msg.id);
+        }
+
+        if (!record) return;
+
+        const latency = Math.max(0, Date.now() - msg.sentAt);
+        this.metrics.latencyMs = latency;
+        this.latencySamples.push(latency);
+        if (this.latencySamples.length > 20) this.latencySamples.shift();
+
+        // Calculate jitter as average delta between samples
+        if (this.latencySamples.length > 1) {
+            let totalDelta = 0;
+            for (let i = 1; i < this.latencySamples.length; i++) {
+                totalDelta += Math.abs(this.latencySamples[i] - this.latencySamples[i - 1]);
+            }
+            this.metrics.jitterMs = Math.round(totalDelta / (this.latencySamples.length - 1));
+        }
+
+        this.metrics.packetLoss = this.totalPings
+            ? Math.min(100, Math.max(0, Math.round((this.lostPings / this.totalPings) * 100)))
+            : 0;
+
+        this._updateHealthFromMetrics();
+    }
+
+    _handlePingTimeout(id) {
+        if (this.inflightPings.has(id)) {
+            this.inflightPings.delete(id);
+            this.lostPings += 1;
+            this.metrics.packetLoss = this.totalPings
+                ? Math.min(100, Math.max(0, Math.round((this.lostPings / this.totalPings) * 100)))
+                : 0;
+            this._logDiagnostic('ping-timeout', { message: 'Latency probe timed out' });
+            this._updateHealthFromMetrics();
+        }
+    }
+
+    _updateHealthFromMetrics() {
+        let nextHealth = this.connectionHealth;
+        const degraded = (this.metrics.latencyMs ?? 0) > 250 ||
+            this.metrics.jitterMs > 50 ||
+            this.metrics.packetLoss > 5;
+
+        if (['connecting', 'reconnecting', 'disconnected'].includes(this.connectionStatus)) {
+            nextHealth = 'reconnecting';
+        } else {
+            nextHealth = degraded ? 'unstable' : 'good';
+            if (degraded && this.connectionStatus === 'connected') {
+                this._setStatus('unstable', { skipHealth: true });
+            } else if (!degraded && this.connectionStatus === 'unstable') {
+                this._setStatus('connected', { skipHealth: true });
+            }
+        }
+
+        this.connectionHealth = nextHealth;
+        this._emit('metrics', { ...this.metrics, health: this.connectionHealth });
+        this._updateStatusWidget();
+        this._renderDiagnostics();
+    }
+
+    _updateStatusWidget() {
+        if (!this.statusWidget) return;
+
+        const dot = this.statusWidget.querySelector('.gn-widget-dot');
+        const sub = this.statusWidget.querySelector('.gn-widget-sub');
+
+        let color = '#00e676';
+        let text = 'Good connection';
+
+        if (this.connectionStatus === 'reconnecting' || this.connectionStatus === 'connecting') {
+            color = '#ffb300';
+            if (this.nextReconnectAt) {
+                const seconds = Math.max(0, Math.round((this.nextReconnectAt - Date.now()) / 1000));
+                text = `Retrying in ${seconds}s`;
+            } else {
+                text = 'Reconnecting...';
+            }
+        } else if (this.connectionStatus === 'unstable' || this.connectionHealth === 'unstable') {
+            color = '#ff9800';
+            text = 'Unstable link';
+        } else if (this.connectionStatus === 'disconnected') {
+            color = '#ef4444';
+            text = 'Disconnected';
+        } else if (this.metrics.latencyMs !== null) {
+            text = `${this.metrics.latencyMs} ms, ${this.metrics.packetLoss}% loss`;
+        }
+
+        dot.style.background = color;
+        dot.style.boxShadow = `0 0 10px ${color}`;
+        sub.textContent = text;
+    }
+
+    _renderDiagnostics() {
+        if (!this.diagnosticsModal) return;
+
+        const latency = this.diagnosticsModal.querySelector('#gn-m-latency');
+        const jitter = this.diagnosticsModal.querySelector('#gn-m-jitter');
+        const loss = this.diagnosticsModal.querySelector('#gn-m-loss');
+        const reconnects = this.diagnosticsModal.querySelector('#gn-m-reconnects');
+        const logList = this.diagnosticsModal.querySelector('#gn-log-list');
+
+        latency.textContent = this.metrics.latencyMs !== null ? `${this.metrics.latencyMs} ms` : '--';
+        jitter.textContent = `${this.metrics.jitterMs} ms`;
+        loss.textContent = `${this.metrics.packetLoss}%`;
+        reconnects.textContent = `${this.metrics.reconnectAttempts}`;
+
+        if (logList) {
+            logList.innerHTML = '';
+            this.diagnosticsLog.slice(0, 30).forEach(entry => {
+                const item = document.createElement('div');
+                item.className = 'gn-log-item';
+                const parts = [];
+                if (entry.message) parts.push(entry.message);
+                if (entry.reason) parts.push(entry.reason);
+                if (entry.delay) parts.push(`retry in ${Math.round(entry.delay / 1000)}s`);
+                if (entry.code) parts.push(`code ${entry.code}`);
+                const summary = parts.join(' • ') || entry.type;
+                item.innerHTML = `
+                    <div class="gn-log-meta">
+                        <span>${new Date(entry.timestamp).toLocaleTimeString()}</span>
+                        <span>${entry.type}</span>
+                    </div>
+                    <div class="gn-log-message">${summary}</div>
+                `;
+                logList.appendChild(item);
+            });
+        }
+    }
+
+    _exportDiagnostics() {
+        const payload = {
+            exportedAt: new Date().toISOString(),
+            metrics: { ...this.metrics, health: this.connectionHealth },
+            events: this.diagnosticsLog
+        };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'network-diagnostics.json';
+        a.click();
+        URL.revokeObjectURL(url);
+    }
+
+    _logDiagnostic(type, details = {}) {
+        this.diagnosticsLog.unshift({
+            type,
+            timestamp: Date.now(),
+            ...details
+        });
+        if (this.diagnosticsLog.length > 100) {
+            this.diagnosticsLog = this.diagnosticsLog.slice(0, 100);
+        }
+        this._renderDiagnostics();
+    }
+
+    _renderQualityBadge(level) {
+        const container = document.createElement('div');
+        container.className = 'gn-quality-bars';
+        const colors = {
+            good: '#22c55e',
+            warning: '#f59e0b',
+            poor: '#ef4444'
+        };
+        const activeColor = colors[level] || colors.good;
+
+        const heights = level === 'good' ? [6, 10, 14] : level === 'warning' ? [6, 10, 10] : [6, 6, 6];
+        heights.forEach(h => {
+            const bar = document.createElement('div');
+            bar.className = 'gn-quality-bar';
+            bar.style.height = `${h}px`;
+            bar.style.background = activeColor;
+            container.appendChild(bar);
+        });
+        container.title = `Quality: ${level}`;
+        return container;
+    }
+
+    _wireVoiceQuality() {
+        const voice = this.grid.modules.get('core.voice');
+        if (!voice?.api?.on) {
+            setTimeout(() => this._wireVoiceQuality(), 2000);
+            return;
+        }
+        voice.api.on('quality-update', ({ peerId, quality, metrics }) => {
+            this._setPeerQuality(peerId, quality, metrics);
+        });
+    }
+
+    _setPeerQuality(peerId, quality, metrics = {}) {
+        this.peerQuality.set(peerId, { quality, metrics });
+        this._renderPeerList();
+    }
+
     // Show context menu for a peer
     _showPeerContextMenu(x, y, peer) {
         if (!this.ui?.api?.showContextMenu) return;
@@ -900,6 +1562,7 @@ export class NetworkManager {
         if (peer) {
             this._addRecentConnection(peer);
         }
+        this.peerQuality.delete(peerId);
 
         this._updateRemoteUsers();
         this._renderPeerList();
@@ -991,6 +1654,14 @@ export class NetworkManager {
     // Get recent connections
     getRecentConnections() {
         return this.recentConnections;
+    }
+
+    getPeerQuality(peerId = null) {
+        if (peerId) return this.peerQuality.get(peerId) || null;
+        return Array.from(this.peerQuality.entries()).map(([id, data]) => ({
+            peerId: id,
+            ...data
+        }));
     }
 
     // Build context menu items for a peer (shared helper for all UI components)

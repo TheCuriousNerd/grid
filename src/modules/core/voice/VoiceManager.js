@@ -27,6 +27,9 @@ export class VoiceManager {
         this.muted = false;
         this.speaking = false;
         this.audioLevel = 0;
+        this.peerQuality = new Map(); // peerId -> { quality, metrics }
+        this.lastStatsPoll = 0;
+        this.statsIntervalMs = 2000;
 
         // VAD settings
         this.vadThreshold = 0.02;
@@ -409,6 +412,8 @@ export class VoiceManager {
             }
             this.remoteStreams.delete(peerId);
         }
+
+        this.peerQuality.delete(peerId);
     }
 
     // Spatial Audio
@@ -510,6 +515,8 @@ export class VoiceManager {
         for (const peerId of this.remoteStreams.keys()) {
             this._updateSpatialPosition(peerId);
         }
+
+        this._maybeCollectStats();
     }
 
     // Volume control
@@ -586,5 +593,67 @@ export class VoiceManager {
         }
 
         this.eventListeners.clear();
+    }
+
+    _maybeCollectStats() {
+        const now = performance.now();
+        if (now - this.lastStatsPoll < this.statsIntervalMs) return;
+        this.lastStatsPoll = now;
+
+        for (const [peerId, pc] of this.peerConnections.entries()) {
+            pc.getStats().then((report) => {
+                let rtt = null;
+                let jitter = null;
+                let packetsLost = 0;
+                let packetsTotal = 0;
+
+                report.forEach((stat) => {
+                    if (stat.type === 'candidate-pair' && stat.state === 'succeeded' && stat.currentRoundTripTime) {
+                        rtt = Math.round(stat.currentRoundTripTime * 1000);
+                    }
+                    if (stat.type === 'remote-inbound-rtp' && stat.kind === 'audio') {
+                        if (typeof stat.jitter === 'number') {
+                            jitter = Math.round(stat.jitter * 1000);
+                        }
+                        const lost = stat.packetsLost || 0;
+                        const received = stat.packetsReceived || 0;
+                        packetsLost += lost;
+                        packetsTotal += lost + received;
+                    }
+                });
+
+                const lossPct = packetsTotal > 0 ? Math.round((packetsLost / packetsTotal) * 100) : 0;
+                const quality = this._scoreQuality({ rtt, jitter, lossPct });
+                const metrics = {
+                    latencyMs: rtt,
+                    jitterMs: jitter ?? 0,
+                    packetLoss: lossPct
+                };
+
+                this.peerQuality.set(peerId, { quality, metrics });
+                this._emit('quality-update', { peerId, quality, metrics });
+                this._updateAvatarQuality(peerId, quality, metrics);
+            }).catch((e) => {
+                console.warn('[Voice] Failed to read stats', e);
+            });
+        }
+    }
+
+    _scoreQuality({ rtt, jitter, lossPct }) {
+        if ((rtt !== null && rtt > 300) || (jitter !== null && jitter > 60) || lossPct > 8) return 'poor';
+        if ((rtt !== null && rtt > 180) || (jitter !== null && jitter > 30) || lossPct > 3) return 'warning';
+        return 'good';
+    }
+
+    _updateAvatarQuality(peerId, quality, metrics) {
+        const network = this.grid.modules.get('core.network');
+        const peer = network?.api?.getPeers?.().find(p => p.id === peerId);
+        if (!peer?.publicKey) return;
+
+        const presence = this.grid.modules.get('core.presence');
+        const avatar = presence?.api?.getAvatarEntity(peer.publicKey);
+        if (avatar?.setQualityLevel) {
+            avatar.setQualityLevel(quality, metrics);
+        }
     }
 }

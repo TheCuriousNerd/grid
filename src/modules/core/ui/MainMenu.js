@@ -301,6 +301,8 @@ export class MainMenu {
         }
 
         const status = net.api.getConnectionStatus();
+        const metrics = net.api.getMetrics ? net.api.getMetrics() : {};
+        const health = metrics.health || net.api.getConnectionHealth?.();
         const peers = net.api.getPeers();
         const discoverable = net.api.getDiscoverable();
 
@@ -308,21 +310,46 @@ export class MainMenu {
         const statusPanel = document.createElement('div');
         statusPanel.className = 'mm-panel';
 
-        const statusColor = status === 'connected' ? '#00e676' :
-            status === 'connecting' ? '#ffb300' : '#ff5252';
+        const statusColor = health === 'good' ? '#00e676' :
+            health === 'unstable' ? '#ffb300' :
+            (status === 'connecting' || status === 'reconnecting') ? '#ffb300' : '#ff5252';
+        const statusLabel = health === 'good' ? 'Good' :
+            health === 'unstable' ? 'Unstable' :
+            status ? status.charAt(0).toUpperCase() + status.slice(1) : 'Unknown';
+        const latencyText = metrics.latencyMs !== null ? `${metrics.latencyMs} ms` : '--';
+        const jitterText = `${metrics.jitterMs ?? 0} ms`;
+        const lossText = `${metrics.packetLoss ?? 0}%`;
 
         statusPanel.innerHTML = `
             <div class="mm-network-status">
                 <div class="mm-status-indicator" style="background: ${statusColor}; box-shadow: 0 0 8px ${statusColor}40;"></div>
-                <span class="mm-status-text">${status.charAt(0).toUpperCase() + status.slice(1)}</span>
+                <span class="mm-status-text">${statusLabel}</span>
             </div>
             <p class="mm-desc">Local network peer discovery and communication.</p>
+            <div class="mm-metrics-row">
+                <div class="mm-metric">
+                    <span>Latency</span>
+                    <strong>${latencyText}</strong>
+                </div>
+                <div class="mm-metric">
+                    <span>Jitter</span>
+                    <strong>${jitterText}</strong>
+                </div>
+                <div class="mm-metric">
+                    <span>Packet loss</span>
+                    <strong>${lossText}</strong>
+                </div>
+            </div>
             <div class="mm-toggle-row">
                 <span>Discoverable</span>
                 <label class="mm-toggle">
                     <input type="checkbox" id="discoverable-toggle" ${discoverable ? 'checked' : ''}>
                     <span class="mm-toggle-slider"></span>
                 </label>
+            </div>
+            <div class="mm-network-actions">
+                <button class="mm-btn" id="mm-network-retry">Retry now</button>
+                <button class="mm-btn secondary" id="mm-network-diagnostics">Diagnostics</button>
             </div>
         `;
         this.contentArea.appendChild(statusPanel);
@@ -332,6 +359,11 @@ export class MainMenu {
         toggle.onchange = async () => {
             await net.api.setDiscoverable(toggle.checked);
         };
+
+        const retryBtn = statusPanel.querySelector('#mm-network-retry');
+        retryBtn.onclick = () => net.api.retryConnection?.();
+        const diagBtn = statusPanel.querySelector('#mm-network-diagnostics');
+        diagBtn.onclick = () => net.api.openDiagnostics?.();
 
         // Peer List
         const peerSection = document.createElement('div');
@@ -344,6 +376,7 @@ export class MainMenu {
 
         const peerList = document.createElement('div');
         peerList.className = 'mm-list';
+        const qualityByPeer = new Map((net.api.getPeerQuality?.() || []).map(q => [q.peerId, q]));
 
         if (peers.length === 0) {
             peerList.innerHTML = '<div class="mm-empty">No peers discovered yet...</div>';
@@ -365,6 +398,12 @@ export class MainMenu {
                     e.stopPropagation();
                     this._showPeerContextMenu(e.clientX, e.clientY, peer);
                 });
+
+                const quality = qualityByPeer.get(peer.id);
+                if (quality) {
+                    const indicator = this._renderQualityBadge(quality.quality);
+                    row.appendChild(indicator);
+                }
 
                 const pingBtn = document.createElement('button');
                 pingBtn.textContent = 'Ping';
@@ -450,6 +489,27 @@ export class MainMenu {
         if (hours < 24) return `${hours}h ago`;
         const days = Math.floor(hours / 24);
         return `${days}d ago`;
+    }
+
+    _renderQualityBadge(level) {
+        const container = document.createElement('div');
+        container.className = 'gn-quality-bars';
+        const colors = {
+            good: '#22c55e',
+            warning: '#f59e0b',
+            poor: '#ef4444'
+        };
+        const activeColor = colors[level] || colors.good;
+        const heights = level === 'good' ? [6, 10, 14] : level === 'warning' ? [6, 10, 10] : [6, 6, 6];
+        heights.forEach(h => {
+            const bar = document.createElement('div');
+            bar.className = 'gn-quality-bar';
+            bar.style.height = `${h}px`;
+            bar.style.background = activeColor;
+            container.appendChild(bar);
+        });
+        container.title = `Quality: ${level}`;
+        return container;
     }
 
     renderKeybindsContent() {
@@ -698,6 +758,9 @@ export class MainMenu {
                 border-color: #6366f1;
             }
             button.primary:hover { background: #4f46e5; }
+            .mm-btn {
+                padding: 6px 12px;
+            }
 
             button.danger {
                 background: rgba(200, 50, 50, 0.2);
@@ -711,6 +774,37 @@ export class MainMenu {
                 align-items: center;
                 gap: 12px;
                 margin-bottom: 12px;
+            }
+            .mm-network-actions {
+                display: flex;
+                gap: 10px;
+                margin-top: 8px;
+            }
+            .mm-btn.secondary {
+                background: rgba(255,255,255,0.06);
+                border-color: rgba(255,255,255,0.15);
+            }
+            .mm-metrics-row {
+                display: flex;
+                gap: 10px;
+                margin: 12px 0;
+            }
+            .mm-metric {
+                flex: 1;
+                background: rgba(255,255,255,0.04);
+                border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 10px;
+                padding: 8px;
+            }
+            .mm-metric span {
+                display: block;
+                font-size: 11px;
+                color: rgba(255,255,255,0.6);
+                margin-bottom: 4px;
+            }
+            .mm-metric strong {
+                font-size: 14px;
+                color: #fff;
             }
             .mm-status-indicator {
                 width: 10px;
