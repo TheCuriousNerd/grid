@@ -4,6 +4,7 @@ import { SpaceMap } from './SpaceMap.js';
 import { ContextMenu } from './ContextMenu.js';
 import { ChatPanel } from './ChatPanel.js';
 import { FriendsList } from './FriendsList.js';
+import { PartyHUD } from './PartyHUD.js';
 
 export default {
     async onLoad(grid) {
@@ -28,6 +29,9 @@ export default {
         this.friendsList = new FriendsList(grid);
         this.friendsList.init();
 
+        this.partyHUD = new PartyHUD(grid);
+        this.partyHUD.init();
+
         // Bind API
         this.api.showNotification = this.api.showNotification.bind(this);
         this.api.addElement = this.api.addElement.bind(this);
@@ -40,6 +44,12 @@ export default {
             grid.modules.on('space:loaded', (data) => {
                 this.api.showNotification(`Entered Space: ${data.name}`);
             });
+        }
+    },
+
+    onUnload(grid) {
+        if (this.partyHUD) {
+            this.partyHUD.destroy();
         }
     },
 
