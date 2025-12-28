@@ -24,6 +24,9 @@ export default {
         this.api.broadcastSigned = this.api.broadcastSigned.bind(this);
         this.api.getVerifiedPeers = this.api.getVerifiedPeers.bind(this);
         this.api.isPeerVerified = this.api.isPeerVerified.bind(this);
+        this.api.sendFriendEvent = this.api.sendFriendEvent.bind(this);
+        this.api.getPeerByPublicKey = this.api.getPeerByPublicKey.bind(this);
+        this.api.getPeerById = this.api.getPeerById.bind(this);
         this.api.disconnectPeer = this.api.disconnectPeer.bind(this);
         this.api.getRecentConnections = this.api.getRecentConnections.bind(this);
         this.api.buildPeerContextMenu = this.api.buildPeerContextMenu.bind(this);
@@ -92,6 +95,18 @@ export default {
             return await this.manager.broadcastSigned(type, payload);
         },
 
+        async sendFriendEvent(peerId, event) {
+            return await this.manager.sendFriendEvent(peerId, event);
+        },
+
+        getPeerByPublicKey(publicKey) {
+            return this.manager.getPeerByPublicKey(publicKey);
+        },
+
+        getPeerById(peerId) {
+            return this.manager.getPeerById(peerId);
+        },
+
         getVerifiedPeers() {
             return this.manager.getVerifiedPeers();
         },
@@ -113,4 +128,3 @@ export default {
         }
     }
 };
-
