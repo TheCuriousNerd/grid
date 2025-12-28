@@ -2,6 +2,7 @@ import { SpaceManager } from './SpaceManager.js';
 import { HomeSpace } from './default/home.js';
 import { VoidSpace } from './default/void.js';
 import { PlazaSpace } from './default/plaza.js';
+import { PartyManager } from './PartyManager.js';
 
 export default {
     async onLoad(grid) {
@@ -9,6 +10,8 @@ export default {
         console.log('core.spaces loading...');
 
         this.manager = new SpaceManager(grid);
+        this.party = new PartyManager(grid);
+        await this.party.init();
 
         // Register default spaces
         this.manager.register('home', HomeSpace);
@@ -31,6 +34,17 @@ export default {
         this.api.getContext = this.api.getContext.bind(this);
         this.api.getStartupPreference = this.api.getStartupPreference.bind(this);
         this.api.setStartupPreference = this.api.setStartupPreference.bind(this);
+        this.api.getParty = this.api.getParty.bind(this);
+        this.api.createParty = this.api.createParty.bind(this);
+        this.api.leaveParty = this.api.leaveParty.bind(this);
+        this.api.inviteUser = this.api.inviteUser.bind(this);
+        this.api.acceptInvite = this.api.acceptInvite.bind(this);
+        this.api.declineInvite = this.api.declineInvite.bind(this);
+        this.api.createInviteLink = this.api.createInviteLink.bind(this);
+        this.api.setFollowLeader = this.api.setFollowLeader.bind(this);
+        this.api.setGroupMute = this.api.setGroupMute.bind(this);
+        this.api.addWaypoint = this.api.addWaypoint.bind(this);
+        this.api.getInviteTargets = this.api.getInviteTargets.bind(this);
     },
 
     api: {
@@ -105,6 +119,51 @@ export default {
 
             await storage.api.setUserSetting('startupLocation', preference);
             return true;
+        },
+
+        // Party API
+        getParty() {
+            return this.party.getParty();
+        },
+
+        createParty(options = {}) {
+            return this.party.createParty(options);
+        },
+
+        leaveParty(reason = 'left') {
+            return this.party.leaveParty(reason);
+        },
+
+        inviteUser(publicKey) {
+            return this.party.inviteUser(publicKey);
+        },
+
+        acceptInvite(token) {
+            return this.party.acceptInvite(token);
+        },
+
+        declineInvite(token, reason) {
+            return this.party.declineInvite(token, reason);
+        },
+
+        createInviteLink() {
+            return this.party.createInviteLink();
+        },
+
+        setFollowLeader(enabled) {
+            return this.party.setFollowLeader(enabled);
+        },
+
+        setGroupMute(enabled) {
+            return this.party.setGroupMute(enabled);
+        },
+
+        addWaypoint(label, position) {
+            return this.party.addWaypoint(label, position);
+        },
+
+        getInviteTargets() {
+            return this.party.getInviteTargets();
         }
     }
 };

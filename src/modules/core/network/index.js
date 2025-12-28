@@ -36,6 +36,7 @@ export default {
         this.api.buildPeerContextMenu = this.api.buildPeerContextMenu.bind(this);
         this.api.getChatManager = this.api.getChatManager.bind(this);
         this.api.chat = this.chat.getPublicAPI();
+        this.api.sendToPublicKey = this.api.sendToPublicKey.bind(this);
     },
 
     api: {
@@ -135,6 +136,10 @@ export default {
 
         getChatManager() {
             return this.chat;
+        },
+
+        sendToPublicKey(publicKey, data) {
+            return this.manager.sendToPublicKey(publicKey, data);
         }
     }
 };
