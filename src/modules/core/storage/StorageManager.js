@@ -97,7 +97,13 @@ export class StorageManager {
     static get USER_SETTINGS_DEFAULTS() {
         return {
             discoverable: true,
-            startupLocation: 'layer0'
+            startupLocation: 'layer0',
+            friends: [],
+            friendRequests: {
+                incoming: {},
+                outgoing: {}
+            },
+            blockedUsers: []
         };
     }
 

@@ -3,6 +3,7 @@ import { MainMenu } from './MainMenu.js';
 import { SpaceMap } from './SpaceMap.js';
 import { ContextMenu } from './ContextMenu.js';
 import { ChatPanel } from './ChatPanel.js';
+import { FriendsList } from './FriendsList.js';
 
 export default {
     async onLoad(grid) {
@@ -23,6 +24,9 @@ export default {
 
         this.chatPanel = new ChatPanel(grid);
         await this.chatPanel.init();
+
+        this.friendsList = new FriendsList(grid);
+        this.friendsList.init();
 
         // Bind API
         this.api.showNotification = this.api.showNotification.bind(this);

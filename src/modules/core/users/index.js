@@ -1,4 +1,5 @@
 import { UserManager } from './UserManager.js';
+import { FriendsManager } from './FriendsManager.js';
 
 export default {
     async onLoad(grid) {
@@ -7,6 +8,9 @@ export default {
 
         this.manager = new UserManager(grid);
         await this.manager.init();
+
+        this.friends = new FriendsManager(grid);
+        await this.friends.init();
 
         // Bind API methods
         this.api.getCurrentUser = this.api.getCurrentUser.bind(this);
@@ -17,6 +21,14 @@ export default {
         this.api.getUserById = this.api.getUserById.bind(this);
         this.api.addRemoteUser = this.api.addRemoteUser.bind(this);
         this.api.removeRemoteUser = this.api.removeRemoteUser.bind(this);
+        this.api.getFriends = this.api.getFriends.bind(this);
+        this.api.getFriendRequests = this.api.getFriendRequests.bind(this);
+        this.api.sendFriendRequest = this.api.sendFriendRequest.bind(this);
+        this.api.acceptFriendRequest = this.api.acceptFriendRequest.bind(this);
+        this.api.rejectFriendRequest = this.api.rejectFriendRequest.bind(this);
+        this.api.blockUser = this.api.blockUser.bind(this);
+        this.api.unblockUser = this.api.unblockUser.bind(this);
+        this.api.getBlockedUsers = this.api.getBlockedUsers.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
     },
@@ -52,6 +64,39 @@ export default {
 
         removeRemoteUser(userId) {
             return this.manager.removeRemoteUser(userId);
+        },
+
+        // Friends API
+        getFriends() {
+            return this.friends.getFriends();
+        },
+
+        getFriendRequests() {
+            return this.friends.getFriendRequests();
+        },
+
+        async sendFriendRequest(publicKey, message) {
+            return await this.friends.sendFriendRequest(publicKey, message);
+        },
+
+        async acceptFriendRequest(publicKey) {
+            return await this.friends.acceptFriendRequest(publicKey);
+        },
+
+        rejectFriendRequest(publicKey) {
+            return this.friends.rejectFriendRequest(publicKey);
+        },
+
+        blockUser(publicKey) {
+            return this.friends.blockUser(publicKey);
+        },
+
+        unblockUser(publicKey) {
+            return this.friends.unblockUser(publicKey);
+        },
+
+        getBlockedUsers() {
+            return this.friends.getBlockedUsers();
         },
 
         on(event, callback) {
