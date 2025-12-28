@@ -39,6 +39,26 @@ export class PartyHUD {
         }
     }
 
+    toggle() {
+        if (!this.container) return;
+        this.visible = !this.visible;
+        this.container.style.display = this.visible ? 'flex' : 'none';
+    }
+
+    show() {
+        if (this.container) {
+            this.visible = true;
+            this.container.style.display = 'flex';
+        }
+    }
+
+    hide() {
+        if (this.container) {
+            this.visible = false;
+            this.container.style.display = 'none';
+        }
+    }
+
     _attachListeners() {
         this.party.on('party:update', this._onPartyUpdate);
         this.party.on('party:activity', this._onPartyUpdate);

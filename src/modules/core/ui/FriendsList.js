@@ -40,6 +40,24 @@ export class FriendsList {
         }
     }
 
+    toggle() {
+        if (!this.container) return;
+        const isVisible = this.container.style.display !== 'none';
+        this.container.style.display = isVisible ? 'none' : 'block';
+    }
+
+    show() {
+        if (this.container) {
+            this.container.style.display = 'block';
+        }
+    }
+
+    hide() {
+        if (this.container) {
+            this.container.style.display = 'none';
+        }
+    }
+
     _createContainer() {
         this.container = document.createElement('div');
         this.container.className = 'friends-list';
