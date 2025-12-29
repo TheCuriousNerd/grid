@@ -74,7 +74,10 @@ export class SpaceMap {
             <div class="sm-panel">
                 <div class="sm-header">
                     <h2>Space Map</h2>
-                    <div class="sm-hint">M</div>
+                    <div class="sm-header-actions">
+                        ${context.type === 'visiting' ? '<button class="sm-refresh-btn" id="sm-refresh">🔄</button>' : ''}
+                        <div class="sm-hint">M</div>
+                    </div>
                 </div>
                 ${contextInfo}
                 <div class="sm-content">
@@ -117,23 +120,56 @@ export class SpaceMap {
 
         // Render layers
         const layerList = this.container.querySelector('#layer-list');
-        for (let i = 0; i < 5; i++) {
-            const spaceId = layers.get(i);
-            const isActive = i === activeLayer;
+        const permissions = this.grid.modules.get('core.permissions');
+        const users = this.grid.modules.get('core.users');
+        const currentUser = users?.api?.getCurrentUser?.();
 
-            const layerEl = document.createElement('div');
-            layerEl.className = `sm-layer-item ${isActive ? 'active' : ''}`;
-            layerEl.innerHTML = `
-                <div class="sm-layer-info">
-                    <span class="sm-layer-num">${i}</span>
-                    <span class="sm-layer-space">${spaceId || 'Empty'}</span>
-                </div>
-                <div class="sm-layer-actions">
-                    ${!isActive ? `<button class="sm-btn sm-switch" data-layer="${i}">Switch</button>` : '<span class="sm-active-badge">Active</span>'}
-                    ${spaceId ? `<button class="sm-btn sm-clear danger" data-layer="${i}">Clear</button>` : ''}
-                </div>
-            `;
-            layerList.appendChild(layerEl);
+        // If visiting someone, show their layers with permission info
+        if (context.type === 'visiting' && context.owner) {
+            for (let i = 0; i < 5; i++) {
+                const isActive = i === context.targetLayer;
+
+                // Check if we have permission to access this layer
+                const hasPermission = permissions?.api?.canVisitLayer?.(context.owner, i) || false;
+                const permissionLevel = permissions?.api?.getLevel?.(currentUser?.publicKey, i) || 0;
+                const levelNames = ['🔒 No Access', '👁️ Viewer', '✏️ Editor', '⚙️ Admin', '👑 Owner'];
+                const permissionLabel = levelNames[permissionLevel] || '🔒 No Access';
+
+                const layerEl = document.createElement('div');
+                layerEl.className = `sm-layer-item ${isActive ? 'active' : ''} ${!hasPermission ? 'locked' : ''}`;
+                layerEl.innerHTML = `
+                    <div class="sm-layer-info">
+                        <span class="sm-layer-num">${i}</span>
+                        <span class="sm-layer-space">${permissionLabel}</span>
+                    </div>
+                    <div class="sm-layer-actions">
+                        ${!isActive && hasPermission ? `<button class="sm-btn sm-switch sm-visit" data-layer="${i}">Visit</button>` : ''}
+                        ${isActive ? '<span class="sm-active-badge">Viewing</span>' : ''}
+                        ${!isActive && !hasPermission ? '<span class="sm-locked-badge">🔒 Locked</span>' : ''}
+                    </div>
+                `;
+                layerList.appendChild(layerEl);
+            }
+        } else {
+            // Personal layers - existing logic
+            for (let i = 0; i < 5; i++) {
+                const spaceId = layers.get(i);
+                const isActive = i === activeLayer;
+
+                const layerEl = document.createElement('div');
+                layerEl.className = `sm-layer-item ${isActive ? 'active' : ''}`;
+                layerEl.innerHTML = `
+                    <div class="sm-layer-info">
+                        <span class="sm-layer-num">${i}</span>
+                        <span class="sm-layer-space">${spaceId || 'Empty'}</span>
+                    </div>
+                    <div class="sm-layer-actions">
+                        ${!isActive ? `<button class="sm-btn sm-switch" data-layer="${i}">Switch</button>` : '<span class="sm-active-badge">Active</span>'}
+                        ${spaceId ? `<button class="sm-btn sm-clear danger" data-layer="${i}">Clear</button>` : ''}
+                    </div>
+                `;
+                layerList.appendChild(layerEl);
+            }
         }
 
         // Render available spaces
@@ -151,12 +187,39 @@ export class SpaceMap {
             spaceList.appendChild(spaceEl);
         });
 
+        // Refresh button (when visiting)
+        const refreshBtn = this.container.querySelector('#sm-refresh');
+        if (refreshBtn) {
+            refreshBtn.onclick = async () => {
+                console.log('[SpaceMap] Requesting permission update from owner');
+                // Request updated permissions from the owner
+                const network = this.grid.modules.get('core.network');
+                if (network && context.owner) {
+                    network.api.requestPermissions?.(context.owner);
+                }
+                const ui = this.grid.modules.get('core.ui');
+                ui?.api?.showNotification?.('Requesting permission update...', 2000);
+                // Re-render after a short delay to allow network response
+                setTimeout(() => this.render(), 500);
+            };
+        }
+
         // Event listeners
         this.container.querySelectorAll('.sm-switch').forEach(btn => {
-            btn.onclick = () => {
+            btn.onclick = async () => {
                 const layer = parseInt(btn.dataset.layer);
-                spacesModule.api.switchLayer(layer);
-                this.render();
+
+                // Check if this is a visit button (visiting someone else's layer)
+                if (btn.classList.contains('sm-visit')) {
+                    if (context.type === 'visiting' && context.owner) {
+                        await spacesModule.api.enterUserLayer(context.owner, layer);
+                        this.render();
+                    }
+                } else {
+                    // Regular layer switch for own layers
+                    spacesModule.api.switchLayer(layer);
+                    this.render();
+                }
             };
         });
 
@@ -223,6 +286,25 @@ export class SpaceMap {
                 padding: 20px 24px;
                 border-bottom: 1px solid rgba(255,255,255,0.1);
                 background: rgba(255,255,255,0.02);
+            }
+            .sm-header-actions {
+                display: flex;
+                align-items: center;
+                gap: 12px;
+            }
+            .sm-refresh-btn {
+                background: rgba(255,255,255,0.1);
+                border: 1px solid rgba(255,255,255,0.15);
+                color: #fff;
+                padding: 6px 10px;
+                border-radius: 6px;
+                cursor: pointer;
+                font-size: 14px;
+                transition: all 0.15s;
+            }
+            .sm-refresh-btn:hover {
+                background: rgba(255,255,255,0.2);
+                transform: rotate(90deg);
             }
             .sm-context-info {
                 padding: 12px 24px;
@@ -294,6 +376,16 @@ export class SpaceMap {
                 border-color: #6366f1;
                 background: rgba(99, 102, 241, 0.1);
             }
+            .sm-layer-item.locked {
+                background: rgba(0,0,0,0.2);
+                opacity: 0.6;
+            }
+            .sm-layer-item.locked .sm-layer-num {
+                background: rgba(255,255,255,0.05);
+            }
+            .sm-layer-item.locked .sm-layer-space {
+                color: rgba(255,255,255,0.4);
+            }
 
             .sm-layer-info {
                 display: flex;
@@ -327,6 +419,15 @@ export class SpaceMap {
                 border-radius: 20px;
                 font-size: 11px;
                 font-weight: 600;
+            }
+
+            .sm-locked-badge {
+                background: rgba(255,255,255,0.05);
+                padding: 4px 12px;
+                border-radius: 20px;
+                font-size: 11px;
+                font-weight: 600;
+                color: rgba(255,255,255,0.4);
             }
 
             .sm-space-item {

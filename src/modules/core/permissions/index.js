@@ -8,6 +8,23 @@ export default {
         this.manager = new PermissionManager(grid);
         await this.manager.init();
 
+        // Store remote permissions (permissions granted to us by others)
+        this.remotePermissions = new Map(); // ownerPublicKey -> { layerId: level }
+
+        // Listen for permission grants/revokes and send to affected users
+        this.manager.on('permission-granted', ({ publicKey, level, layerId }) => {
+            console.log(`[Permissions] Broadcasting permission grant to ${publicKey.slice(0, 8)}`);
+            this._sendPermissionUpdate(publicKey, layerId, level);
+        });
+
+        this.manager.on('permission-revoked', ({ publicKey, layerId }) => {
+            console.log(`[Permissions] Broadcasting permission revoke to ${publicKey.slice(0, 8)}`);
+            this._sendPermissionUpdate(publicKey, layerId, 0); // 0 = NONE
+        });
+
+        // Listen for permission updates from network
+        this._setupNetworkListeners();
+
         // Bind API methods
         this.api.can = this.api.can.bind(this);
         this.api.canUser = this.api.canUser.bind(this);
@@ -24,6 +41,47 @@ export default {
         this.api.disallowUser = this.api.disallowUser.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
+    },
+
+    _sendPermissionUpdate(targetPublicKey, layerId, level) {
+        const network = this.grid.modules.get('core.network');
+        const users = this.grid.modules.get('core.users');
+        const currentUser = users?.api?.getCurrentUser?.();
+
+        if (!network || !currentUser) return;
+
+        network.api.sendToPublicKey?.(targetPublicKey, {
+            type: 'permission-update',
+            ownerPublicKey: currentUser.publicKey,
+            layerId,
+            level
+        });
+    },
+
+    _setupNetworkListeners() {
+        const network = this.grid.modules.get('core.network');
+        if (!network) {
+            console.warn('[Permissions] Network module not available for permission syncing');
+            return;
+        }
+
+        // Listen for permission updates
+        network.api.on?.('permission-update', (data) => {
+            const { ownerPublicKey, layerId, level } = data;
+            console.log(`[Permissions] Received permission update from ${ownerPublicKey?.slice(0, 8)}: layer ${layerId}, level ${level}`);
+
+            // Store remote permission
+            if (!this.remotePermissions.has(ownerPublicKey)) {
+                this.remotePermissions.set(ownerPublicKey, {});
+            }
+            const ownerPerms = this.remotePermissions.get(ownerPublicKey);
+            ownerPerms[layerId] = level;
+
+            const ui = this.grid.modules.get('core.ui');
+            const levelNames = ['revoked', 'Viewer', 'Editor', 'Admin'];
+            const levelName = levelNames[level] || 'revoked';
+            ui?.api?.showNotification?.(`Permission updated: ${levelName} access to layer ${layerId}`, 3000);
+        });
     },
 
     // Export constants for use by other modules
@@ -45,6 +103,19 @@ export default {
 
         // Get permission level for user in layer
         getLevel(publicKey, layerId) {
+            // When checking our own level on someone else's layer, check remote permissions
+            const users = this.grid.modules.get('core.users');
+            const currentUser = users?.api?.getCurrentUser?.();
+
+            if (currentUser && publicKey === currentUser.publicKey) {
+                // Check if we have remote permissions from any owner for this layer
+                for (const [ownerKey, perms] of this.remotePermissions.entries()) {
+                    if (perms[layerId] !== undefined) {
+                        return perms[layerId];
+                    }
+                }
+            }
+
             return this.manager.getLevel(publicKey, layerId);
         },
 
@@ -65,6 +136,17 @@ export default {
 
         // Check if current user can visit another user's layer
         canVisitLayer(ownerPublicKey, layerId = 0) {
+            // Check remote permissions first (permissions granted to us by the owner)
+            if (this.remotePermissions.has(ownerPublicKey)) {
+                const ownerPerms = this.remotePermissions.get(ownerPublicKey);
+                const level = ownerPerms[layerId];
+                if (level !== undefined && level > 0) {
+                    console.log(`[Permissions] Found remote permission: level ${level} for layer ${layerId}`);
+                    return true;
+                }
+            }
+
+            // Fall back to local check (may not be accurate for remote layers)
             return this.manager.canVisitLayer(ownerPublicKey, layerId);
         },
 

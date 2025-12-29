@@ -56,7 +56,41 @@ export class PermissionManager {
     }
 
     async init() {
+        await this._loadPermissions();
         console.log('[Permissions] Initialized');
+    }
+
+    async _loadPermissions() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.load) return;
+
+        try {
+            const data = await storage.api.load('permissions.json');
+            if (data && data.layerPermissions) {
+                // Convert plain object back to Map
+                this.layerPermissions = new Map(Object.entries(data.layerPermissions));
+                console.log('[Permissions] Loaded permissions from disk');
+            }
+        } catch (e) {
+            // File doesn't exist yet, that's fine
+            console.log('[Permissions] No saved permissions found');
+        }
+    }
+
+    async _savePermissions() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.save) return;
+
+        try {
+            // Convert Map to plain object for JSON serialization
+            const data = {
+                layerPermissions: Object.fromEntries(this.layerPermissions)
+            };
+            await storage.api.save('permissions.json', JSON.stringify(data, null, 2));
+            console.log('[Permissions] Saved permissions to disk');
+        } catch (e) {
+            console.error('[Permissions] Failed to save permissions:', e);
+        }
     }
 
     // Set permissions for a layer
@@ -127,6 +161,23 @@ export class PermissionManager {
 
         // Get layer permissions
         const perms = this.getLayerPermissions(layerId);
+
+        // Check if user has been explicitly granted permissions (any level > NONE)
+        if (perms.users && perms.users[visitorPublicKey] !== undefined) {
+            const level = perms.users[visitorPublicKey];
+            if (level > PermissionLevel.NONE) {
+                console.log(`[Permissions] User has explicit permission level ${level} for layer ${layerId}`);
+                return true;
+            }
+        }
+
+        // Check if user is on the allowed whitelist
+        if (perms.allowed?.includes(visitorPublicKey)) {
+            console.log(`[Permissions] User is on allowed list for layer ${layerId}`);
+            return true;
+        }
+
+        // Fall back to visibility-based checks
         const visibility = perms.visibility || LayerVisibility.PRIVATE;
 
         switch (visibility) {
@@ -135,11 +186,11 @@ export class PermissionManager {
 
             case LayerVisibility.FRIENDS:
                 // TODO: Check if visitor is in owner's friends list
-                // For now, check if they're on the whitelist
-                return perms.allowed?.includes(visitorPublicKey) || false;
+                return false;
 
             case LayerVisibility.PRIVATE:
             default:
+                console.log(`[Permissions] Layer ${layerId} is private and user has no explicit permissions`);
                 return false;
         }
     }
@@ -149,22 +200,28 @@ export class PermissionManager {
         const perms = this.getLayerPermissions(layerId);
         const owner = this._getLayerOwner(layerId);
 
+        console.log(`[Permissions] getLevel(${publicKey?.slice(0, 8)}, ${layerId}): owner=${owner?.slice(0, 8)}`);
+
         // Owner always has OWNER level
         if (publicKey === owner) {
+            console.log(`[Permissions] User is owner, returning OWNER level (4)`);
             return PermissionLevel.OWNER;
         }
 
         // Check explicit user permissions
         if (perms.users && perms.users[publicKey] !== undefined) {
+            console.log(`[Permissions] Found explicit permission: ${perms.users[publicKey]}`);
             return perms.users[publicKey];
         }
 
         // Check if user can join at all
         if (!this.canJoinLayer(publicKey, layerId)) {
+            console.log(`[Permissions] User cannot join layer, returning NONE`);
             return PermissionLevel.NONE;
         }
 
         // Default level for allowed users
+        console.log(`[Permissions] User can join, returning VIEWER level`);
         return PermissionLevel.VIEWER;
     }
 
@@ -212,6 +269,8 @@ export class PermissionManager {
 
     // Grant permission to a user
     grant(publicKey, level, layerId) {
+        console.log(`[Permissions] grant() called: publicKey=${publicKey?.slice(0, 8)}, level=${level}, layerId=${layerId}`);
+
         if (!this.can('layer:permissions', { layerId })) {
             console.warn('[Permissions] Not authorized to grant permissions');
             return false;
@@ -229,12 +288,16 @@ export class PermissionManager {
         }
 
         this.setLayerPermissions(layerId, perms);
+        console.log(`[Permissions] Successfully granted level ${level} to user on layer ${layerId}`);
         this._emit('permission-granted', { publicKey, level, layerId });
+        this._savePermissions();
         return true;
     }
 
     // Revoke permission from a user
     revoke(publicKey, layerId) {
+        console.log(`[Permissions] revoke() called: publicKey=${publicKey?.slice(0, 8)}, layerId=${layerId}`);
+
         if (!this.can('layer:permissions', { layerId })) {
             console.warn('[Permissions] Not authorized to revoke permissions');
             return false;
@@ -253,7 +316,9 @@ export class PermissionManager {
         }
 
         this.setLayerPermissions(layerId, perms);
+        console.log(`[Permissions] Successfully revoked permissions for user on layer ${layerId}`);
         this._emit('permission-revoked', { publicKey, layerId });
+        this._savePermissions();
         return true;
     }
 
@@ -286,6 +351,8 @@ export class PermissionManager {
 
     // Add user to whitelist
     allowUser(publicKey, layerId) {
+        console.log(`[Permissions] allowUser() called: publicKey=${publicKey?.slice(0, 8)}, layerId=${layerId}`);
+
         if (!this.can('space:invite', { layerId })) {
             console.warn('[Permissions] Not authorized to invite users');
             return false;
@@ -298,13 +365,19 @@ export class PermissionManager {
         if (!perms.allowed.includes(publicKey)) {
             perms.allowed.push(publicKey);
             this.setLayerPermissions(layerId, perms);
+            console.log(`[Permissions] Successfully added user to allowed list on layer ${layerId}`);
             this._emit('user-allowed', { publicKey, layerId });
+            this._savePermissions();
+        } else {
+            console.log(`[Permissions] User already in allowed list on layer ${layerId}`);
         }
         return true;
     }
 
     // Remove user from whitelist
     disallowUser(publicKey, layerId) {
+        console.log(`[Permissions] disallowUser() called: publicKey=${publicKey?.slice(0, 8)}, layerId=${layerId}`);
+
         if (!this.can('space:kick', { layerId })) {
             console.warn('[Permissions] Not authorized to kick users');
             return false;
@@ -314,7 +387,9 @@ export class PermissionManager {
         if (perms.allowed) {
             perms.allowed = perms.allowed.filter(k => k !== publicKey);
             this.setLayerPermissions(layerId, perms);
+            console.log(`[Permissions] Successfully removed user from allowed list on layer ${layerId}`);
             this._emit('user-disallowed', { publicKey, layerId });
+            this._savePermissions();
         }
         return true;
     }
@@ -322,13 +397,26 @@ export class PermissionManager {
     // Get layer owner (from spaces module)
     _getLayerOwner(layerId) {
         const spaces = this.grid.modules.get('core.spaces');
+        const users = this.grid.modules.get('core.users');
+        const currentUserKey = users?.api?.getCurrentUser?.()?.publicKey;
+
         if (spaces?.api?.getLayerInfo) {
             const info = spaces.api.getLayerInfo(layerId);
-            return info?.owner || null;
+            console.log(`[Permissions] getLayerInfo(${layerId}):`, info);
+
+            // If layer has an owner, return it
+            if (info?.owner) {
+                return info.owner;
+            }
+
+            // If layer exists but has no owner, assume current user owns it
+            // If layer doesn't exist at all (null/undefined), also assume current user owns it
+            console.log(`[Permissions] Layer ${layerId} has no explicit owner, defaulting to current user`);
+            return currentUserKey || null;
         }
+
         // Fallback to current user as owner
-        const users = this.grid.modules.get('core.users');
-        return users?.api?.getPublicKey?.() || null;
+        return currentUserKey || null;
     }
 
     // Event system

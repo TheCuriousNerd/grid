@@ -98,6 +98,33 @@ export class ContextMenu {
                 text-transform: uppercase;
                 letter-spacing: 0.5px;
             }
+
+            .context-menu-item-arrow {
+                margin-left: auto;
+                padding-left: 12px;
+                opacity: 0.5;
+            }
+
+            .context-submenu {
+                position: fixed;
+                display: none;
+                min-width: 160px;
+                max-width: 280px;
+                backgroundColor: rgba(20, 20, 30, 0.95);
+                backdrop-filter: blur(12px);
+                border-radius: 8px;
+                border: 1px solid rgba(255, 255, 255, 0.1);
+                box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
+                padding: 6px 0;
+                z-index: 100001;
+                font-family: 'Inter', sans-serif;
+                font-size: 13px;
+                overflow: hidden;
+            }
+
+            .context-submenu.visible {
+                display: block;
+            }
         `;
         document.head.appendChild(style);
     }
@@ -105,7 +132,11 @@ export class ContextMenu {
     _setupEventListeners() {
         // Click outside to dismiss
         document.addEventListener('mousedown', (e) => {
-            if (this.visible && !this.container.contains(e.target)) {
+            // Check if clicking on main menu or any submenu
+            const clickedInMenu = this.container.contains(e.target);
+            const clickedInSubmenu = this.activeSubmenus?.some(submenu => submenu.contains(e.target));
+
+            if (this.visible && !clickedInMenu && !clickedInSubmenu) {
                 this.hide();
             }
         });
@@ -122,12 +153,13 @@ export class ContextMenu {
      * Show the context menu at a position
      * @param {number} x - X position (screen coordinates)
      * @param {number} y - Y position (screen coordinates)
-     * @param {Array} items - Menu items: { label, icon?, action?, disabled?, separator?, header? }
+     * @param {Array} items - Menu items: { label, icon?, action?, disabled?, separator?, header?, submenu? }
      * @param {Object} context - Optional context data passed to actions
      */
     show(x, y, items, context = {}) {
         // Build menu content
         this.container.innerHTML = '';
+        this.activeSubmenus = [];
 
         for (const item of items) {
             if (item.separator) {
@@ -163,8 +195,22 @@ export class ContextMenu {
             label.textContent = item.label;
             menuItem.appendChild(label);
 
-            if (!item.disabled && item.action) {
-                menuItem.addEventListener('click', () => {
+            // Add submenu support
+            if (item.submenu && item.submenu.length > 0) {
+                const arrow = document.createElement('span');
+                arrow.className = 'context-menu-item-arrow';
+                arrow.textContent = '▶';
+                menuItem.appendChild(arrow);
+
+                if (!item.disabled) {
+                    menuItem.addEventListener('mouseenter', (e) => {
+                        this._showSubmenu(menuItem, item.submenu, context);
+                    });
+                }
+            } else if (!item.disabled && item.action) {
+                menuItem.addEventListener('click', (e) => {
+                    console.log('[ContextMenu] Main menu item clicked:', item.label);
+                    e.stopPropagation();
                     this.hide();
                     item.action(context);
                 });
@@ -197,7 +243,82 @@ export class ContextMenu {
         this.visible = true;
     }
 
+    _showSubmenu(parentItem, items, context) {
+        // Hide all existing submenus
+        this._hideSubmenus();
+
+        const submenu = document.createElement('div');
+        submenu.className = 'context-submenu visible';
+
+        for (const item of items) {
+            if (item.separator) {
+                const sep = document.createElement('div');
+                sep.className = 'context-menu-separator';
+                submenu.appendChild(sep);
+                continue;
+            }
+
+            const menuItem = document.createElement('div');
+            menuItem.className = 'context-menu-item';
+            if (item.disabled) {
+                menuItem.classList.add('disabled');
+            }
+
+            if (item.icon) {
+                const icon = document.createElement('span');
+                icon.className = 'context-menu-item-icon';
+                icon.textContent = item.icon;
+                menuItem.appendChild(icon);
+            }
+
+            const label = document.createElement('span');
+            label.className = 'context-menu-item-label';
+            label.textContent = item.label;
+            menuItem.appendChild(label);
+
+            if (!item.disabled && item.action) {
+                menuItem.addEventListener('click', (e) => {
+                    console.log('[ContextMenu] Submenu item clicked:', item.label);
+                    e.stopPropagation();
+                    this.hide();
+                    item.action(context);
+                });
+            }
+
+            submenu.appendChild(menuItem);
+        }
+
+        document.body.appendChild(submenu);
+        this.activeSubmenus.push(submenu);
+
+        // Position submenu next to parent item
+        const parentRect = parentItem.getBoundingClientRect();
+        const submenuRect = submenu.getBoundingClientRect();
+
+        let submenuX = parentRect.right + 2;
+        let submenuY = parentRect.top;
+
+        // Adjust if submenu goes off screen
+        if (submenuX + submenuRect.width > window.innerWidth) {
+            submenuX = parentRect.left - submenuRect.width - 2;
+        }
+        if (submenuY + submenuRect.height > window.innerHeight) {
+            submenuY = window.innerHeight - submenuRect.height - 10;
+        }
+
+        submenu.style.left = `${submenuX}px`;
+        submenu.style.top = `${submenuY}px`;
+    }
+
+    _hideSubmenus() {
+        if (this.activeSubmenus) {
+            this.activeSubmenus.forEach(submenu => submenu.remove());
+            this.activeSubmenus = [];
+        }
+    }
+
     hide() {
+        this._hideSubmenus();
         this.container.style.display = 'none';
         this.visible = false;
 
