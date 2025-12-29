@@ -46,8 +46,8 @@ export class PresenceManager {
         // Start broadcast loop
         this._startBroadcastLoop();
 
-        // Set up avatar right-click handling
-        this._setupAvatarRightClick();
+        // Set up avatar click handling
+        this._setupAvatarClickHandling();
 
         console.log('[Presence] Initialized');
     }
@@ -411,14 +411,36 @@ export class PresenceManager {
     }
 
     // Set up right-click handling for avatars
-    _setupAvatarRightClick() {
-        const input = this.grid.modules.get('core.input');
-        if (!input?.api?.onRightClick) return;
+    _setupAvatarClickHandling() {
+        // Listen for right-click events for permission menu
+        this.grid.modules.on('entity:rightclicked', (data) => {
+            const { entityId, screenX, screenY } = data;
 
-        input.api.onRightClick(({ x, y }) => {
-            const hit = this._raycastAvatars(x, y);
-            if (hit) {
-                this._showAvatarContextMenu(x, y, hit);
+            // Check if this is an avatar entity
+            for (const [publicKey, entity] of this.avatarEntities) {
+                if (entity.id === entityId) {
+                    const presence = this.remotePresences.get(publicKey);
+                    this._showAvatarContextMenu(screenX, screenY, {
+                        publicKey,
+                        presence,
+                        entity
+                    });
+                    return;
+                }
+            }
+        });
+
+        // Listen for left-click events for quick actions
+        this.grid.modules.on('entity:clicked', (data) => {
+            const { entityId } = data;
+
+            // Check if this is an avatar entity
+            for (const [publicKey, entity] of this.avatarEntities) {
+                if (entity.id === entityId) {
+                    // Could add quick actions here later (e.g., start voice call)
+                    console.log('[Presence] Clicked on avatar:', publicKey);
+                    return;
+                }
             }
         });
     }
@@ -476,16 +498,18 @@ export class PresenceManager {
     // Show context menu for an avatar
     _showAvatarContextMenu(x, y, hit) {
         const ui = this.grid.modules.get('core.ui');
-        const net = this.grid.modules.get('core.network');
-        if (!ui?.api?.showContextMenu) return;
+        const network = this.grid.modules.get('core.network');
+
+        if (!ui?.api?.showContextMenu || !network?.api?.buildPeerContextMenu) return;
 
         const { publicKey, presence } = hit;
+        const name = presence?.name || 'Unknown User';
 
-        // Use shared context menu builder if available
-        if (net?.api?.buildPeerContextMenu) {
-            const { menuItems } = net.api.buildPeerContextMenu({ publicKey, name: presence?.name });
-            ui.api.showContextMenu(x, y, menuItems, { publicKey, presence });
-        }
+        // Use the centralized peer context menu builder (includes layer permissions)
+        const peer = { publicKey, name };
+        const result = network.api.buildPeerContextMenu(peer);
+
+        ui.api.showContextMenu(x, y, result.menuItems, { publicKey, presence });
     }
 
     // Cleanup

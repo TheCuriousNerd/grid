@@ -54,12 +54,29 @@ export class SpaceMap {
         // Check if we're in Plaza
         const inPlaza = context.type === 'plaza';
 
+        // Build context info
+        let contextInfo = '';
+        if (context.type === 'plaza') {
+            contextInfo = '<div class="sm-context-info plaza">📍 Public Plaza</div>';
+        } else if (context.type === 'visiting' && context.owner) {
+            const users = this.grid.modules.get('core.users');
+            const presence = this.grid.modules.get('core.presence');
+            const ownerPresence = presence?.api?.getPresence?.(context.owner);
+            const ownerName = ownerPresence?.name || context.owner.slice(0, 8) + '...';
+            contextInfo = `<div class="sm-context-info visiting">👤 Visiting ${ownerName}'s Layer ${context.targetLayer}</div>`;
+        } else {
+            const layerInfo = spacesModule.api.getLayerInfo?.(activeLayer);
+            const layerName = layerInfo?.name || `Layer ${activeLayer}`;
+            contextInfo = `<div class="sm-context-info personal">🏠 ${layerName}</div>`;
+        }
+
         this.container.innerHTML = `
             <div class="sm-panel">
                 <div class="sm-header">
                     <h2>Space Map</h2>
                     <div class="sm-hint">M</div>
                 </div>
+                ${contextInfo}
                 <div class="sm-content">
                     <div class="sm-nav-section" id="sm-nav-buttons"></div>
                     <div class="sm-section">
@@ -206,6 +223,24 @@ export class SpaceMap {
                 padding: 20px 24px;
                 border-bottom: 1px solid rgba(255,255,255,0.1);
                 background: rgba(255,255,255,0.02);
+            }
+            .sm-context-info {
+                padding: 12px 24px;
+                font-size: 13px;
+                font-weight: 500;
+                border-bottom: 1px solid rgba(255,255,255,0.1);
+            }
+            .sm-context-info.plaza {
+                background: linear-gradient(90deg, rgba(99,102,241,0.15), rgba(139,92,246,0.15));
+                color: #c7d2fe;
+            }
+            .sm-context-info.visiting {
+                background: linear-gradient(90deg, rgba(234,179,8,0.15), rgba(251,191,36,0.15));
+                color: #fde68a;
+            }
+            .sm-context-info.personal {
+                background: linear-gradient(90deg, rgba(34,197,94,0.15), rgba(74,222,128,0.15));
+                color: #bbf7d0;
             }
             .sm-header h2 {
                 margin: 0;
