@@ -271,11 +271,24 @@ export class ChatPanel {
 
     _clearChat() {
         const roomId = this.chat.getActiveRoomId();
-        const room = this.chat.getRoomState(roomId);
 
-        // Clear all messages from the room
-        room.messages.length = 0;
-        room.threads.clear();
+        // Get the ChatManager instance to call internal methods
+        const network = this.grid.modules.get('core.network');
+        const chatManager = network?.chat;
+
+        if (chatManager) {
+            // Access the internal room and clear it
+            const room = chatManager.rooms?.get(roomId);
+            if (room) {
+                room.messages.length = 0;
+                room.threads.clear();
+
+                // Persist the cleared state
+                if (chatManager._persistCache) {
+                    chatManager._persistCache();
+                }
+            }
+        }
 
         // Re-render to show empty chat
         this.render();

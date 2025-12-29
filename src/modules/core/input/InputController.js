@@ -121,7 +121,12 @@ export class InputController {
     }
 
     onKeyDown(event) {
-        // console.log('InputController: KeyDown', event.code); 
+        // Ignore keyboard input when user is typing in text fields
+        if (this._isTypingInTextField()) {
+            return;
+        }
+
+        // console.log('InputController: KeyDown', event.code);
         const action = this.bindings.get(event.code);
         if (action) {
             console.log(`InputController: Triggering action '${action}' for key '${event.code}'`);
@@ -144,6 +149,11 @@ export class InputController {
     }
 
     onKeyUp(event) {
+        // Ignore keyboard input when user is typing in text fields
+        if (this._isTypingInTextField()) {
+            return;
+        }
+
         const action = this.bindings.get(event.code);
         if (action) {
             // Update state if it's a known movement key
@@ -151,5 +161,21 @@ export class InputController {
                 this.keys[action] = false;
             }
         }
+    }
+
+    _isTypingInTextField() {
+        const activeElement = document.activeElement;
+        if (!activeElement) return false;
+
+        const tagName = activeElement.tagName.toLowerCase();
+        const isContentEditable = activeElement.isContentEditable;
+
+        // Check if user is typing in input, textarea, or contenteditable elements
+        return (
+            tagName === 'input' ||
+            tagName === 'textarea' ||
+            tagName === 'select' ||
+            isContentEditable
+        );
     }
 }
