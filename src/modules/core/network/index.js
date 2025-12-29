@@ -9,10 +9,8 @@ export default {
         this.manager = new NetworkManager(grid);
         await this.manager.init();
 
-        this.chat = new ChatManager(grid);
-        await this.chat.init();
-
-        // Bind all API methods
+        // Bind all API methods BEFORE initializing ChatManager
+        // This ensures ChatManager can properly attach event listeners
         this.api.toggle = this.api.toggle.bind(this);
         this.api.getPeers = this.api.getPeers.bind(this);
         this.api.getConnectionStatus = this.api.getConnectionStatus.bind(this);
@@ -35,7 +33,6 @@ export default {
         this.api.getRecentConnections = this.api.getRecentConnections.bind(this);
         this.api.buildPeerContextMenu = this.api.buildPeerContextMenu.bind(this);
         this.api.getChatManager = this.api.getChatManager.bind(this);
-        this.api.chat = this.chat.getPublicAPI();
         this.api.sendToPublicKey = this.api.sendToPublicKey.bind(this);
         this.api.getMetrics = this.api.getMetrics.bind(this);
         this.api.getDiagnostics = this.api.getDiagnostics.bind(this);
@@ -43,6 +40,11 @@ export default {
         this.api.getConnectionHealth = this.api.getConnectionHealth.bind(this);
         this.api.getPeerQuality = this.api.getPeerQuality.bind(this);
         this.api.openDiagnostics = this.api.openDiagnostics.bind(this);
+
+        // Initialize ChatManager AFTER API methods are bound
+        this.chat = new ChatManager(grid);
+        await this.chat.init();
+        this.api.chat = this.chat.getPublicAPI();
     },
 
     api: {

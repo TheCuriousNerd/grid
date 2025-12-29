@@ -25,19 +25,28 @@ export class ChatPanel {
             const network = this.grid.modules.get('core.network');
             if (network?.chat) {
                 this.chat = network.chat.getPublicAPI ? network.chat.getPublicAPI() : network.chat;
+                console.log('[ChatPanel] Found chat manager via network.chat');
                 break;
             }
             if (network?.api?.chat) {
                 this.chat = network.api.chat;
+                console.log('[ChatPanel] Found chat manager via network.api.chat');
                 break;
             }
             await new Promise(res => setTimeout(res, 100));
+        }
+
+        if (!this.chat) {
+            console.error('[ChatPanel] Failed to find chat manager after waiting');
+        } else {
+            console.log('[ChatPanel] Chat manager methods:', Object.keys(this.chat));
         }
     }
 
     _buildPanel() {
         this.container = document.createElement('div');
         this.container.className = 'chat-panel';
+        console.log('[ChatPanel] Building panel');
 
         this.container.innerHTML = `
             <div class="chat-header">
@@ -47,6 +56,7 @@ export class ChatPanel {
                 </div>
                 <div class="chat-header-actions">
                     <div class="chat-status-pill" id="chat-connection-status">Offline</div>
+                    <button class="chat-btn ghost" id="chat-clear-btn">Clear</button>
                     <button class="chat-btn ghost" id="chat-export-btn">Export</button>
                 </div>
             </div>
@@ -70,6 +80,7 @@ export class ChatPanel {
 
         const ui = this.grid.modules.get('core.ui');
         ui?.api?.addElement?.(this.container);
+        console.log('[ChatPanel] Panel added to DOM, container:', this.container);
 
         // Footer actions
         this.container.querySelector('#chat-send-btn').onclick = () => this._handleSend();
@@ -78,9 +89,15 @@ export class ChatPanel {
             await this.chat.exportChat();
             ui?.api?.showNotification?.('Chat exported');
         };
+        this.container.querySelector('#chat-clear-btn').onclick = () => {
+            if (confirm('Clear all messages in this room?')) {
+                this._clearChat();
+            }
+        };
     }
 
     _bindChatEvents() {
+        console.log('[ChatPanel] Binding chat events');
         this.chat.on('room-update', () => this.render());
         this.chat.on('plan-update', () => this.render());
         this.chat.on('moderation', () => this.render());
@@ -90,6 +107,7 @@ export class ChatPanel {
         if (!this.chat) return;
         const roomId = this.chat.getActiveRoomId();
         const room = this.chat.getRoomState(roomId);
+        console.log('[ChatPanel] Rendering room:', roomId, room);
         const statusEl = this.container.querySelector('#chat-connection-status');
         const roomLabel = this.container.querySelector('#chat-room-label');
 
@@ -233,6 +251,7 @@ export class ChatPanel {
         const text = this.input.value.trim();
         if (!text) return;
 
+        console.log('[ChatPanel] Sending message:', text);
         this.chat.sendMessage(text, { threadId: this.replyTarget || null });
         this.input.value = '';
         this._clearReply();
@@ -248,6 +267,21 @@ export class ChatPanel {
         this.replyTarget = null;
         const replyEl = this.container.querySelector('#chat-reply-target');
         if (replyEl) replyEl.style.display = 'none';
+    }
+
+    _clearChat() {
+        const roomId = this.chat.getActiveRoomId();
+        const room = this.chat.getRoomState(roomId);
+
+        // Clear all messages from the room
+        room.messages.length = 0;
+        room.threads.clear();
+
+        // Re-render to show empty chat
+        this.render();
+
+        const ui = this.grid.modules.get('core.ui');
+        ui?.api?.showNotification?.('Chat cleared');
     }
 
     _escape(value) {
