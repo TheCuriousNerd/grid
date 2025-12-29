@@ -1722,13 +1722,7 @@ export class NetworkManager {
             {
                 label: 'Enter Layer',
                 icon: '🚪',
-                action: async () => {
-                    const spaces = this.grid.modules.get('core.spaces');
-                    if (spaces?.api?.enterUserLayer) {
-                        await spaces.api.enterUserLayer(publicKey, 0);
-                    }
-                    onAction?.('enter-layer');
-                }
+                submenu: this._buildEnterLayerSubmenu(publicKey, onAction)
             },
             { separator: true },
             {
@@ -1820,48 +1814,81 @@ export class NetworkManager {
         menuItems.push({ separator: true });
         menuItems.push({ header: 'Layer Permissions' });
 
-        // Add permission toggles for different layers
-        const layers = spaces.api.getLayers?.() || new Map();
-        const layersToShow = [currentLayer]; // Start with current layer
-
-        // Add other layers owned by current user
-        layers.forEach((spaceId, layerId) => {
+        // Show ALL layers (0-4) that the user owns, not just loaded ones
+        const layersToShow = [];
+        for (let layerId = 0; layerId < 5; layerId++) {
             const layerInfo = spaces.api.getLayerInfo?.(layerId);
-            if (layerInfo?.owner === currentUser?.publicKey && layerId !== currentLayer) {
+            const isOwner = layerInfo?.owner === currentUser?.publicKey;
+
+            // Layer is owned if:
+            // 1. It has explicit owner set to current user, OR
+            // 2. It's an empty/uninitialized layer (treat as owned by default)
+            if (isOwner || !layerInfo || !layerInfo.owner) {
                 layersToShow.push(layerId);
             }
-        });
+        }
+
+        console.log('[Network] Layers to show permissions for:', layersToShow);
 
         // Add permission toggles for each layer
         let hasOwnedLayers = false;
         layersToShow.forEach(layerId => {
             const layerInfo = spaces.api.getLayerInfo?.(layerId);
             const layerName = layerInfo?.name || `Layer ${layerId}`;
-            const isOwner = layerInfo?.owner === currentUser?.publicKey;
-
-            if (!isOwner) return; // Can only modify permissions on own layers
 
             hasOwnedLayers = true;
-            const layerPerms = permissions.api.getLayerPermissions?.(layerId);
             const currentLevel = permissions.api.getLevel?.(publicKey, layerId) || 0;
-            const hasAccess = layerPerms?.allowed?.includes(publicKey) || currentLevel > 0;
 
-            menuItems.push({
-                label: `${hasAccess ? '✓' : '○'} ${layerName}${layerId === currentLayer ? ' (current)' : ''}`,
-                icon: hasAccess ? '🔓' : '🔒',
-                action: () => {
-                    if (hasAccess) {
-                        // Revoke access
+            // Build submenu for permission levels
+            const permissionSubmenu = [
+                {
+                    label: 'None (Revoke Access)',
+                    icon: currentLevel === 0 ? '✓' : '○',
+                    action: () => {
+                        console.log(`[Network] Setting ${peerName} to None on ${layerName}`);
                         permissions.api.disallowUser?.(publicKey, layerId);
                         permissions.api.revoke?.(publicKey, layerId);
                         ui?.showNotification?.(`Removed ${peerName} from ${layerName}`);
-                    } else {
-                        // Grant access
+                    }
+                },
+                { separator: true },
+                {
+                    label: 'Viewer (Can View Only)',
+                    icon: currentLevel === 1 ? '✓' : '○',
+                    action: () => {
+                        console.log(`[Network] Setting ${peerName} to Viewer on ${layerName}`);
                         permissions.api.allowUser?.(publicKey, layerId);
-                        permissions.api.grant?.(publicKey, 2, layerId); // EDITOR level
-                        ui?.showNotification?.(`Granted ${peerName} access to ${layerName}`);
+                        permissions.api.grant?.(publicKey, 1, layerId);
+                        ui?.showNotification?.(`${peerName}: Viewer on ${layerName}`);
+                    }
+                },
+                {
+                    label: 'Editor (Can Spawn/Modify)',
+                    icon: currentLevel === 2 ? '✓' : '○',
+                    action: () => {
+                        console.log(`[Network] Setting ${peerName} to Editor on ${layerName}`);
+                        permissions.api.allowUser?.(publicKey, layerId);
+                        permissions.api.grant?.(publicKey, 2, layerId);
+                        ui?.showNotification?.(`${peerName}: Editor on ${layerName}`);
+                    }
+                },
+                {
+                    label: 'Admin (Can Manage Space)',
+                    icon: currentLevel === 3 ? '✓' : '○',
+                    action: () => {
+                        console.log(`[Network] Setting ${peerName} to Admin on ${layerName}`);
+                        permissions.api.allowUser?.(publicKey, layerId);
+                        permissions.api.grant?.(publicKey, 3, layerId);
+                        ui?.showNotification?.(`${peerName}: Admin on ${layerName}`);
                     }
                 }
+            ];
+
+            const levelName = ['None', 'Viewer', 'Editor', 'Admin', 'Owner'][currentLevel] || 'None';
+            menuItems.push({
+                label: `${layerName}${layerId === currentLayer ? ' (current)' : ''}`,
+                icon: currentLevel > 0 ? '🔓' : '🔒',
+                submenu: permissionSubmenu
             });
         });
 
@@ -1873,6 +1900,39 @@ export class NetworkManager {
                 action: () => {}
             });
         }
+    }
+
+    // Build submenu for entering a user's layers
+    _buildEnterLayerSubmenu(publicKey, onAction) {
+        const spaces = this.grid.modules.get('core.spaces');
+        const ui = this.ui?.api;
+
+        // Build list of layers to show (0-4)
+        const layerSubmenu = [];
+        for (let i = 0; i < 5; i++) {
+            layerSubmenu.push({
+                label: `Layer ${i}`,
+                icon: i === 0 ? '🏠' : '📁',
+                action: async () => {
+                    console.log(`[Network] Attempting to enter Layer ${i} for user ${publicKey?.slice(0, 8)}...`);
+                    if (spaces?.api?.enterUserLayer) {
+                        try {
+                            await spaces.api.enterUserLayer(publicKey, i);
+                            ui?.showNotification?.(`Entering Layer ${i}...`);
+                            console.log(`[Network] Successfully entered Layer ${i}`);
+                        } catch (error) {
+                            console.error(`[Network] Failed to enter Layer ${i}:`, error);
+                            ui?.showNotification?.(`Failed to enter Layer ${i}`);
+                        }
+                    } else {
+                        console.error('[Network] enterUserLayer API not available');
+                    }
+                    onAction?.('enter-layer', i);
+                }
+            });
+        }
+
+        return layerSubmenu;
     }
 
     // Save discoverable preference to grid_data
