@@ -27,8 +27,16 @@ export default {
         // Movement state
         this.moveSpeed = 0.1;
 
+        // Raycaster for click detection
+        this.raycaster = new THREE.Raycaster();
+        this.mouse = new THREE.Vector2();
+
         // Resize handler
         window.addEventListener('resize', this.onWindowResize.bind(this));
+
+        // Click handler for entity interactions
+        this.renderer.domElement.addEventListener('click', this.onCanvasClick.bind(this));
+        this.renderer.domElement.addEventListener('contextmenu', this.onCanvasRightClick.bind(this));
     },
 
     onWindowResize() {
@@ -82,6 +90,84 @@ export default {
             const lookSpeed = 0.002;
             this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), -mouseDelta.x * lookSpeed);
             this.camera.rotateX(-mouseDelta.y * lookSpeed);
+        }
+    },
+
+    onCanvasClick(event) {
+        // Ignore if clicking on UI elements
+        if (event.target !== this.renderer.domElement) return;
+
+        // Calculate mouse position in normalized device coordinates (-1 to +1)
+        this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+        this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+
+        // Update the raycaster
+        this.raycaster.setFromCamera(this.mouse, this.camera);
+
+        // Get all clickable objects in the scene
+        const clickableObjects = [];
+        this.scene.traverse((object) => {
+            // Only check meshes that have an entity reference
+            if (object.isMesh && object.userData.entityId) {
+                clickableObjects.push(object);
+            }
+        });
+
+        // Find intersections
+        const intersects = this.raycaster.intersectObjects(clickableObjects, false);
+
+        if (intersects.length > 0) {
+            const clickedObject = intersects[0].object;
+            const entityId = clickedObject.userData.entityId;
+
+            // Emit click event for other modules to handle
+            this.grid.modules.emit('entity:clicked', {
+                entityId,
+                object: clickedObject,
+                point: intersects[0].point,
+                screenX: event.clientX,
+                screenY: event.clientY
+            });
+        }
+    },
+
+    onCanvasRightClick(event) {
+        event.preventDefault(); // Prevent default context menu
+
+        // Ignore if clicking on UI elements
+        if (event.target !== this.renderer.domElement) return;
+
+        // Calculate mouse position in normalized device coordinates (-1 to +1)
+        this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+        this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+
+        // Update the raycaster
+        this.raycaster.setFromCamera(this.mouse, this.camera);
+
+        // Get all clickable objects in the scene
+        const clickableObjects = [];
+        this.scene.traverse((object) => {
+            // Only check meshes that have an entity reference
+            if (object.isMesh && object.userData.entityId) {
+                clickableObjects.push(object);
+            }
+        });
+
+        // Find intersections
+        const intersects = this.raycaster.intersectObjects(clickableObjects, false);
+
+        if (intersects.length > 0) {
+            const clickedObject = intersects[0].object;
+            const entityId = clickedObject.userData.entityId;
+
+            // Emit right-click event for other modules to handle
+            this.grid.modules.emit('entity:rightclicked', {
+                entityId,
+                object: clickedObject,
+                point: intersects[0].point,
+                screenX: event.clientX,
+                screenY: event.clientY
+            });
         }
     }
 };

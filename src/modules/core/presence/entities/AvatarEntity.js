@@ -47,6 +47,8 @@ export class AvatarEntity extends Entity {
         });
         this.ring = new THREE.Mesh(ringGeometry, ringMaterial);
         this.ring.rotation.x = -Math.PI / 2;
+        // Mark as clickable with entity reference
+        this.ring.userData.entityId = this.id;
         this.discGroup.add(this.ring);
 
         // Inner disc (dark glass)
@@ -60,6 +62,8 @@ export class AvatarEntity extends Entity {
         this.disc = new THREE.Mesh(discGeometry, discMaterial);
         this.disc.rotation.x = -Math.PI / 2;
         this.disc.position.y = 0.001; // Slightly above ring
+        // Mark as clickable with entity reference
+        this.disc.userData.entityId = this.id;
         this.discGroup.add(this.disc);
 
         // Notch (facing indicator) - small bright circle at front of disc

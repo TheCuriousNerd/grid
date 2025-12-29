@@ -1799,7 +1799,80 @@ export class NetworkManager {
             }
         ];
 
+        // Add layer permissions section
+        this._addLayerPermissionsToMenu(menuItems, publicKey, peerName);
+
         return { menuItems, peerName, publicKey };
+    }
+
+    // Add layer permission toggles to a context menu
+    _addLayerPermissionsToMenu(menuItems, publicKey, peerName) {
+        const permissions = this.grid.modules.get('core.permissions');
+        const spaces = this.grid.modules.get('core.spaces');
+        const users = this.grid.modules.get('core.users');
+        const ui = this.ui?.api;
+
+        if (!permissions || !spaces || !users) return;
+
+        const currentUser = users.api.getCurrentUser?.();
+        const currentLayer = spaces.api.getActiveLayer?.() ?? 0;
+
+        menuItems.push({ separator: true });
+        menuItems.push({ header: 'Layer Permissions' });
+
+        // Add permission toggles for different layers
+        const layers = spaces.api.getLayers?.() || new Map();
+        const layersToShow = [currentLayer]; // Start with current layer
+
+        // Add other layers owned by current user
+        layers.forEach((spaceId, layerId) => {
+            const layerInfo = spaces.api.getLayerInfo?.(layerId);
+            if (layerInfo?.owner === currentUser?.publicKey && layerId !== currentLayer) {
+                layersToShow.push(layerId);
+            }
+        });
+
+        // Add permission toggles for each layer
+        let hasOwnedLayers = false;
+        layersToShow.forEach(layerId => {
+            const layerInfo = spaces.api.getLayerInfo?.(layerId);
+            const layerName = layerInfo?.name || `Layer ${layerId}`;
+            const isOwner = layerInfo?.owner === currentUser?.publicKey;
+
+            if (!isOwner) return; // Can only modify permissions on own layers
+
+            hasOwnedLayers = true;
+            const layerPerms = permissions.api.getLayerPermissions?.(layerId);
+            const currentLevel = permissions.api.getLevel?.(publicKey, layerId) || 0;
+            const hasAccess = layerPerms?.allowed?.includes(publicKey) || currentLevel > 0;
+
+            menuItems.push({
+                label: `${hasAccess ? '✓' : '○'} ${layerName}${layerId === currentLayer ? ' (current)' : ''}`,
+                icon: hasAccess ? '🔓' : '🔒',
+                action: () => {
+                    if (hasAccess) {
+                        // Revoke access
+                        permissions.api.disallowUser?.(publicKey, layerId);
+                        permissions.api.revoke?.(publicKey, layerId);
+                        ui?.showNotification?.(`Removed ${peerName} from ${layerName}`);
+                    } else {
+                        // Grant access
+                        permissions.api.allowUser?.(publicKey, layerId);
+                        permissions.api.grant?.(publicKey, 2, layerId); // EDITOR level
+                        ui?.showNotification?.(`Granted ${peerName} access to ${layerName}`);
+                    }
+                }
+            });
+        });
+
+        // If no owned layers, show a message
+        if (!hasOwnedLayers) {
+            menuItems.push({
+                label: 'No owned layers',
+                disabled: true,
+                action: () => {}
+            });
+        }
     }
 
     // Save discoverable preference to grid_data
