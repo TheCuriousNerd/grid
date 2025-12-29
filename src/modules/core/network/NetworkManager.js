@@ -374,6 +374,8 @@ export class NetworkManager {
 
             case 'broadcast':
                 // Handle broadcast messages from peers
+                console.log('[Network] Received broadcast from', msg.from, ':', msg.data);
+
                 // Check if sender is blocked
                 if (this.blockedPeers.has(msg.from)) {
                     console.log(`[Network] Ignoring broadcast from blocked peer ${msg.from}`);
@@ -384,12 +386,14 @@ export class NetworkManager {
                 if (msg.data?.signed) {
                     const result = await this._verifySignedMessage(msg.data);
                     if (result.verified) {
+                        console.log('[Network] Emitting verified broadcast event');
                         this._emit('broadcast', { from: msg.from, data: result.data, signer: result.signer, verified: true });
                     } else {
                         console.warn('[Network] Received broadcast with invalid signature from', msg.from);
                         this._emit('broadcast', { from: msg.from, data: result.data, verified: false });
                     }
                 } else {
+                    console.log('[Network] Emitting unsigned broadcast event');
                     this._emit('broadcast', { from: msg.from, data: msg.data, verified: false });
                 }
                 break;
@@ -442,6 +446,7 @@ export class NetworkManager {
     // Event emitter methods
     _emit(event, data) {
         const listeners = this.eventListeners.get(event);
+        console.log(`[NetworkManager] Emitting ${event}, listeners:`, listeners ? listeners.size : 0);
         if (listeners) {
             listeners.forEach(cb => {
                 try {
@@ -450,14 +455,18 @@ export class NetworkManager {
                     console.error(`[Network] Error in ${event} listener:`, e);
                 }
             });
+        } else {
+            console.log(`[NetworkManager] No listeners for event: ${event}`);
         }
     }
 
     on(event, callback) {
+        console.log(`[NetworkManager] Registering listener for event: ${event}`);
         if (!this.eventListeners.has(event)) {
             this.eventListeners.set(event, new Set());
         }
         this.eventListeners.get(event).add(callback);
+        console.log(`[NetworkManager] Total listeners for ${event}:`, this.eventListeners.get(event).size);
     }
 
     off(event, callback) {

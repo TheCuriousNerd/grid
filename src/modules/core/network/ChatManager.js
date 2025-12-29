@@ -18,14 +18,20 @@ export class ChatManager {
     }
 
     async init() {
+        console.log('[ChatManager] Initializing collaboration chat manager');
         this.network = this.grid.modules.get('core.network');
         this.storage = this.grid.modules.get('core.storage');
         this.users = this.grid.modules.get('core.users');
         this.presence = this.grid.modules.get('core.presence');
 
+        console.log('[ChatManager] Network module:', this.network ? 'found' : 'NOT FOUND');
+        console.log('[ChatManager] Network API:', this.network?.api ? 'found' : 'NOT FOUND');
+
         this._loadCache();
         this._hydrateBlockedFromNetwork();
         this._attachNetworkHandlers();
+
+        console.log('[ChatManager] Initialization complete');
 
         // Flush any cached deltas when connected
         if (this._isConnected()) {
@@ -57,10 +63,19 @@ export class ChatManager {
 
     // --- Initialization helpers ---
     _attachNetworkHandlers() {
-        if (!this.network?.api?.on) return;
+        if (!this.network?.api?.on) {
+            console.log('[ChatManager] Network API not available, cannot attach handlers');
+            return;
+        }
 
+        console.log('[ChatManager] Attaching broadcast event handler');
         this.network.api.on('broadcast', (msg) => {
-            if (msg?.data?.type !== 'chat') return;
+            console.log('[ChatManager] Received broadcast event:', msg);
+            if (msg?.data?.type !== 'chat') {
+                console.log('[ChatManager] Ignoring non-chat broadcast, type:', msg?.data?.type);
+                return;
+            }
+            console.log('[ChatManager] Processing chat broadcast');
             const delta = msg.data.delta || msg.data.payload || msg.data;
             this._applyDelta(delta, msg.from);
         });
@@ -68,6 +83,8 @@ export class ChatManager {
         this.network.api.on('connected', () => {
             this._flushOfflineQueue();
         });
+
+        console.log('[ChatManager] Event handlers attached successfully');
     }
 
     _hydrateBlockedFromNetwork() {
@@ -362,11 +379,15 @@ export class ChatManager {
     _applyDelta(delta, fromPeerId) {
         if (!delta) return;
 
+        console.log('[ChatManager] Received delta from peer:', fromPeerId, delta);
+
         if (delta.message?.author?.id && this.mutedUsers.has(delta.message.author.id)) {
+            console.log('[ChatManager] Ignoring muted user');
             return;
         }
 
         if (delta.message?.author?.publicKey && this._shouldIgnoreSender(fromPeerId, delta.message.author.publicKey)) {
+            console.log('[ChatManager] Ignoring blocked sender');
             return;
         }
 
@@ -422,8 +443,10 @@ export class ChatManager {
 
     _broadcastDelta(delta) {
         if (this._isConnected()) {
+            console.log('[ChatManager] Broadcasting delta:', delta);
             this.network.api.broadcast({ type: 'chat', delta });
         } else {
+            console.log('[ChatManager] Not connected, queueing delta:', delta);
             this.offlineQueue.push(delta);
             this._persistCache();
         }
