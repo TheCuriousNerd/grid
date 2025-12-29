@@ -7,6 +7,7 @@ export class ChatPanel {
         this.planContainer = null;
         this.input = null;
         this.replyTarget = null;
+        this.selectedRoomId = null; // null means use current layer
     }
 
     async init() {
@@ -60,6 +61,12 @@ export class ChatPanel {
                     <button class="chat-btn ghost" id="chat-export-btn">Export</button>
                 </div>
             </div>
+            <div class="chat-layer-selector">
+                <label for="chat-layer-select">Target Layer:</label>
+                <select id="chat-layer-select" class="chat-layer-select">
+                    <option value="">Current Layer (Auto)</option>
+                </select>
+            </div>
             <div class="chat-body">
                 <div class="chat-plan" id="chat-plan"></div>
                 <div class="chat-messages" id="chat-messages"></div>
@@ -77,16 +84,30 @@ export class ChatPanel {
         this.planContainer = this.container.querySelector('#chat-plan');
         this.messageList = this.container.querySelector('#chat-messages');
         this.input = this.container.querySelector('#chat-input');
+        this.layerSelect = this.container.querySelector('#chat-layer-select');
 
         const ui = this.grid.modules.get('core.ui');
         ui?.api?.addElement?.(this.container);
         console.log('[ChatPanel] Panel added to DOM, container:', this.container);
 
+        // Layer selector
+        this.layerSelect.onchange = () => {
+            this.selectedRoomId = this.layerSelect.value || null;
+            this.render();
+        };
+
+        // Update layer list when layers change
+        this.grid.modules.on('layer:created', () => this._updateLayerList());
+        this.grid.modules.on('layer:deleted', () => this._updateLayerList());
+        this.grid.modules.on('layer:changed', () => this._updateLayerList());
+
+        this._updateLayerList();
+
         // Footer actions
         this.container.querySelector('#chat-send-btn').onclick = () => this._handleSend();
         this.container.querySelector('#chat-clear-reply').onclick = () => this._clearReply();
         this.container.querySelector('#chat-export-btn').onclick = async () => {
-            await this.chat.exportChat();
+            await this.chat.exportChat(this._getTargetRoomId());
             ui?.api?.showNotification?.('Chat exported');
         };
         this.container.querySelector('#chat-clear-btn').onclick = () => {
@@ -105,7 +126,7 @@ export class ChatPanel {
 
     render() {
         if (!this.chat) return;
-        const roomId = this.chat.getActiveRoomId();
+        const roomId = this._getTargetRoomId();
         const room = this.chat.getRoomState(roomId);
         console.log('[ChatPanel] Rendering room:', roomId, room);
         const statusEl = this.container.querySelector('#chat-connection-status');
@@ -151,7 +172,7 @@ export class ChatPanel {
         card.querySelectorAll('[data-id]').forEach(btn => {
             btn.onclick = () => {
                 const itemId = btn.getAttribute('data-id');
-                this.chat.markPlanResolved(this.chat.getActiveRoomId(), btn.getAttribute('data-type'), itemId);
+                this.chat.markPlanResolved(this._getTargetRoomId(), btn.getAttribute('data-type'), itemId);
             };
         });
 
@@ -160,7 +181,7 @@ export class ChatPanel {
                 const typeToAdd = btn.getAttribute('data-add');
                 const text = prompt(`Add ${typeToAdd === 'agenda' ? 'agenda item' : 'objective'}`);
                 if (text) {
-                    this.chat.updatePlanItem(this.chat.getActiveRoomId(), typeToAdd, text);
+                    this.chat.updatePlanItem(this._getTargetRoomId(), typeToAdd, text);
                 }
             };
         });
@@ -219,7 +240,7 @@ export class ChatPanel {
         item.querySelectorAll('[data-action]').forEach(btn => {
             const action = btn.getAttribute('data-action');
             btn.onclick = () => {
-                const roomId = this.chat.getActiveRoomId();
+                const roomId = this._getTargetRoomId();
                 switch (action) {
                     case 'reply':
                         this.replyTarget = message.id;
@@ -252,9 +273,51 @@ export class ChatPanel {
         if (!text) return;
 
         console.log('[ChatPanel] Sending message:', text);
-        this.chat.sendMessage(text, { threadId: this.replyTarget || null });
+        const roomId = this._getTargetRoomId();
+        this.chat.sendMessage(text, {
+            roomId: roomId,
+            threadId: this.replyTarget || null
+        });
         this.input.value = '';
         this._clearReply();
+    }
+
+    _getTargetRoomId() {
+        // Use selected room if set, otherwise use current layer
+        return this.selectedRoomId || this.chat.getActiveRoomId();
+    }
+
+    _updateLayerList() {
+        if (!this.layerSelect) return;
+
+        const spaces = this.grid.modules.get('core.spaces');
+        const currentLayer = spaces?.api?.getActiveLayer?.() ?? 0;
+        const layers = spaces?.api?.getLayers?.() || new Map();
+
+        // Clear existing options except the first one (current layer)
+        this.layerSelect.innerHTML = '<option value="">Current Layer (Auto)</option>';
+
+        // Add global option
+        const globalOption = document.createElement('option');
+        globalOption.value = 'global';
+        globalOption.textContent = 'Global Chat';
+        this.layerSelect.appendChild(globalOption);
+
+        // Add all layers
+        layers.forEach((spaceId, layerId) => {
+            const option = document.createElement('option');
+            const layerInfo = spaces?.api?.getLayerInfo?.(layerId);
+            const layerName = layerInfo?.name || `Layer ${layerId}`;
+
+            option.value = `layer-${layerId}`;
+            option.textContent = `${layerName}${layerId === currentLayer ? ' (current)' : ''}`;
+            this.layerSelect.appendChild(option);
+        });
+
+        // Set selected value to match current selection
+        if (this.selectedRoomId) {
+            this.layerSelect.value = this.selectedRoomId;
+        }
     }
 
     _updateReplyTarget(message, meta) {
@@ -270,7 +333,7 @@ export class ChatPanel {
     }
 
     _clearChat() {
-        const roomId = this.chat.getActiveRoomId();
+        const roomId = this._getTargetRoomId();
 
         // Get the ChatManager instance to call internal methods
         const network = this.grid.modules.get('core.network');
@@ -332,6 +395,38 @@ export class ChatPanel {
                 justify-content: space-between;
                 padding: 16px;
                 border-bottom: 1px solid rgba(255,255,255,0.08);
+            }
+            .chat-layer-selector {
+                padding: 12px 16px;
+                border-bottom: 1px solid rgba(255,255,255,0.08);
+                display: flex;
+                align-items: center;
+                gap: 10px;
+                font-size: 12px;
+            }
+            .chat-layer-selector label {
+                font-weight: 600;
+                color: rgba(255,255,255,0.8);
+            }
+            .chat-layer-select {
+                flex: 1;
+                background: rgba(255,255,255,0.08);
+                border: 1px solid rgba(255,255,255,0.12);
+                border-radius: 8px;
+                padding: 6px 10px;
+                color: #fff;
+                font-size: 12px;
+                font-family: inherit;
+                cursor: pointer;
+            }
+            .chat-layer-select:focus {
+                outline: none;
+                border-color: rgba(99,102,241,0.5);
+                background: rgba(99,102,241,0.1);
+            }
+            .chat-layer-select option {
+                background: #13161e;
+                color: #fff;
             }
             .chat-title {
                 font-weight: 700;
