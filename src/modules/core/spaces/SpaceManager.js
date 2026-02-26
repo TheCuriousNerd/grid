@@ -295,7 +295,10 @@ export class SpaceManager {
         // Check permissions
         const permissions = this.grid.modules.get('core.permissions');
         if (permissions) {
+            console.log(`[Spaces] Checking permission for layer ${layerId}...`);
             const canVisit = permissions.api.canVisitLayer(publicKey, layerId);
+            console.log(`[Spaces] canVisitLayer result: ${canVisit}`);
+
             if (!canVisit) {
                 console.warn('[Spaces] Permission denied to visit this layer');
                 const ui = this.grid.modules.get('core.ui');
@@ -304,6 +307,9 @@ export class SpaceManager {
                 }
                 return false;
             }
+            console.log('[Spaces] Permission granted, proceeding to enter layer');
+        } else {
+            console.warn('[Spaces] Permissions module not available, allowing visit by default');
         }
 
         // Hide Plaza entities

@@ -486,9 +486,19 @@ export class NetworkManager {
     }
 
     sendToPublicKey(publicKey, data) {
-        if (!publicKey) return false;
+        console.log(`[Network] sendToPublicKey called for ${publicKey?.slice(0, 8)}...`, data);
+        if (!publicKey) {
+            console.warn('[Network] sendToPublicKey: no publicKey provided');
+            return false;
+        }
         const peer = this.peers.find(p => p.publicKey === publicKey);
-        if (!peer?.id) return false;
+        console.log(`[Network] Found peer:`, peer);
+        if (!peer?.id) {
+            console.warn(`[Network] sendToPublicKey: no peer found with publicKey ${publicKey.slice(0, 8)}...`);
+            console.log('[Network] Available peers:', this.peers.map(p => ({ id: p.id, publicKey: p.publicKey?.slice(0, 8) })));
+            return false;
+        }
+        console.log(`[Network] Sending message to peer ${peer.id}:`, data);
         this.sendMessage(peer.id, data);
         return true;
     }

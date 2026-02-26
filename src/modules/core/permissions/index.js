@@ -77,6 +77,9 @@ export default {
             const ownerPerms = this.remotePermissions.get(ownerPublicKey);
             ownerPerms[layerId] = level;
 
+            console.log(`[Permissions] Updated remote permissions for ${ownerPublicKey?.slice(0, 8)}:`, ownerPerms);
+            console.log(`[Permissions] Full remote permissions map:`, this.remotePermissions);
+
             const ui = this.grid.modules.get('core.ui');
             const levelNames = ['revoked', 'Viewer', 'Editor', 'Admin'];
             const levelName = levelNames[level] || 'revoked';
@@ -136,18 +139,29 @@ export default {
 
         // Check if current user can visit another user's layer
         canVisitLayer(ownerPublicKey, layerId = 0) {
+            console.log(`[Permissions] canVisitLayer called for owner ${ownerPublicKey?.slice(0, 8)}, layer ${layerId}`);
+            console.log(`[Permissions] Remote permissions map:`, this.remotePermissions);
+
             // Check remote permissions first (permissions granted to us by the owner)
             if (this.remotePermissions.has(ownerPublicKey)) {
                 const ownerPerms = this.remotePermissions.get(ownerPublicKey);
+                console.log(`[Permissions] Found remote perms for owner:`, ownerPerms);
                 const level = ownerPerms[layerId];
+                console.log(`[Permissions] Level for layer ${layerId}: ${level}`);
                 if (level !== undefined && level > 0) {
                     console.log(`[Permissions] Found remote permission: level ${level} for layer ${layerId}`);
                     return true;
                 }
+                console.log(`[Permissions] Remote permission exists but level is ${level}`);
+            } else {
+                console.log(`[Permissions] No remote permissions found for owner ${ownerPublicKey?.slice(0, 8)}`);
             }
 
             // Fall back to local check (may not be accurate for remote layers)
-            return this.manager.canVisitLayer(ownerPublicKey, layerId);
+            console.log(`[Permissions] Falling back to local check...`);
+            const localResult = this.manager.canVisitLayer(ownerPublicKey, layerId);
+            console.log(`[Permissions] Local check result: ${localResult}`);
+            return localResult;
         },
 
         // Set permissions for a layer
