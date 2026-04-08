@@ -14,6 +14,9 @@ export default {
         this.api.clear = this.api.clear.bind(this);
         this.api.saveFile = this.api.saveFile.bind(this);
         this.api.readFile = this.api.readFile.bind(this);
+        // Backward-compatible aliases used by some modules.
+        this.api.save = this.api.save.bind(this);
+        this.api.load = this.api.load.bind(this);
         this.api.listFiles = this.api.listFiles.bind(this);
         this.api.getUserSettings = this.api.getUserSettings.bind(this);
         this.api.setUserSetting = this.api.setUserSetting.bind(this);
@@ -45,6 +48,15 @@ export default {
         },
 
         async readFile(filename) {
+            return await this.manager.readFile(filename);
+        },
+
+        // Backward-compatible aliases
+        async save(filename, content) {
+            return await this.manager.saveFile(filename, content);
+        },
+
+        async load(filename) {
             return await this.manager.readFile(filename);
         },
 
