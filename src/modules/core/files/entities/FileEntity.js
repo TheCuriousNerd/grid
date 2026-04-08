@@ -568,7 +568,6 @@ export class FileEntity extends Entity {
         const owner = this.data.owner;
 
         if (files && owner) {
-            this.updateVisualState('transferring');
             files.api.requestTransfer(this.id, owner);
         }
     }

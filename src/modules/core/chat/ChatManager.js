@@ -36,7 +36,7 @@ export class ChatManager {
         }
 
         const payload = {
-            type: 'chat',
+            type: 'chat', // DM payload type on direct-message channel
             text,
             timestamp: Date.now(),
             from: this.users?.api?.getPublicKey?.() || null

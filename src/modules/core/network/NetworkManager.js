@@ -51,6 +51,7 @@ export class NetworkManager {
         // Diagnostics
         this.diagnosticsLog = [];
         this.peerQuality = new Map(); // peerId -> { quality, metrics }
+        this.connectionEndpoint = null;
 
         this.onKeyDown = this.onKeyDown.bind(this);
     }
@@ -86,13 +87,11 @@ export class NetworkManager {
 
 
     _connect() {
-        const params = new URLSearchParams(window.location.search);
-        const port = params.get('serverPort') || 312;
-
-        // TODO: Make host configurable
+        this.connectionEndpoint = this._resolveServerEndpoint();
         this._setStatus(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
-        this.ws = new WebSocket(`ws://localhost:${port}`);
+        this.ws = new WebSocket(this.connectionEndpoint.url);
 
+        console.log(`[Network] Connecting to ${this.connectionEndpoint.url}`);
 
         this.ws.onopen = () => {
             console.log('Connected to Grid Network');
@@ -115,6 +114,7 @@ export class NetworkManager {
         this.ws.onclose = (event) => {
             console.log('Disconnected from Grid Network');
             this.peers = [];
+            this._updateRemoteUsers();
             this._renderPeerList();
             this._stopLatencySampling();
             this._setStatus('disconnected');
@@ -128,6 +128,33 @@ export class NetworkManager {
             this.metrics.lastError = e?.message || 'Unknown network error';
             this._setStatus('unstable');
             this._logDiagnostic('error', { message: this.metrics.lastError });
+        };
+    }
+
+    _resolveServerEndpoint() {
+        const params = new URLSearchParams(window.location.search);
+        const paramPort = Number(params.get('serverPort'));
+        const paramHost = params.get('serverHost');
+        const paramProtocol = params.get('serverProtocol');
+
+        const saved = this.grid.modules.get('core.storage')?.api?.get?.('networkEndpoint', {}) || {};
+
+        const port = Number.isFinite(paramPort) && paramPort > 0 ? paramPort : (saved.port || 312);
+        const host = paramHost || saved.host || window.location.hostname || 'localhost';
+
+        let protocol = paramProtocol || saved.protocol;
+        if (!protocol) {
+            protocol = window.location.protocol === 'https:' ? 'wss' : 'ws';
+        }
+        if (window.location.protocol === 'file:' && !paramProtocol && !saved.protocol) {
+            protocol = 'ws';
+        }
+
+        return {
+            protocol,
+            host,
+            port,
+            url: `${protocol}://${host}:${port}`
         };
     }
 
@@ -370,6 +397,10 @@ export class NetworkManager {
                     break;
                 }
                 this._emit('message', { from: msg.from, data: msg.data });
+                // Also emit typed events for module-specific routing.
+                if (msg.data?.type && typeof msg.data.type === 'string') {
+                    this._emit(msg.data.type, { ...msg.data, fromPeerId: msg.from });
+                }
                 break;
 
             case 'broadcast':
@@ -388,6 +419,14 @@ export class NetworkManager {
                     if (result.verified) {
                         console.log('[Network] Emitting verified broadcast event');
                         this._emit('broadcast', { from: msg.from, data: result.data, signer: result.signer, verified: true });
+                        if (result.data?.type && typeof result.data.type === 'string') {
+                            this._emit(result.data.type, {
+                                ...result.data,
+                                fromPeerId: msg.from,
+                                signer: result.signer,
+                                verified: true
+                            });
+                        }
                     } else {
                         console.warn('[Network] Received broadcast with invalid signature from', msg.from);
                         this._emit('broadcast', { from: msg.from, data: result.data, verified: false });
@@ -395,6 +434,9 @@ export class NetworkManager {
                 } else {
                     console.log('[Network] Emitting unsigned broadcast event');
                     this._emit('broadcast', { from: msg.from, data: msg.data, verified: false });
+                    if (msg.data?.type && typeof msg.data.type === 'string') {
+                        this._emit(msg.data.type, { ...msg.data, fromPeerId: msg.from, verified: false });
+                    }
                 }
                 break;
 
@@ -407,6 +449,14 @@ export class NetworkManager {
                         break;
                     }
                     this._emit('signed-message', payload);
+                    if (verified.data?.type && typeof verified.data.type === 'string') {
+                        this._emit(verified.data.type, {
+                            ...verified.data,
+                            fromPeerId: msg.from,
+                            signer: verified.signer,
+                            verified: true
+                        });
+                    }
                 } else {
                     console.warn('[Network] Received message with invalid signature from', msg.from);
                     this._emit('signed-message', payload);
@@ -421,15 +471,26 @@ export class NetworkManager {
 
     // Sync peers with user module for remote user tracking
     _updateRemoteUsers() {
-        if (!this.users) return;
+        if (!this.users?.api) return;
+
+        const activePeerIds = new Set();
 
         for (const peer of this.peers) {
+            if (!peer?.id) continue;
+            activePeerIds.add(peer.id);
             this.users.api.addRemoteUser({
                 id: peer.id,
                 publicKey: peer.publicKey,
                 name: peer.name,
                 color: peer.color
             });
+        }
+
+        const knownRemoteUsers = this.users.api.getRemoteUsers?.() || [];
+        for (const user of knownRemoteUsers) {
+            if (user?.id && !activePeerIds.has(user.id)) {
+                this.users.api.removeRemoteUser?.(user.id);
+            }
         }
     }
 

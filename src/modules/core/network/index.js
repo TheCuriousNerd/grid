@@ -33,6 +33,7 @@ export default {
         this.api.getRecentConnections = this.api.getRecentConnections.bind(this);
         this.api.buildPeerContextMenu = this.api.buildPeerContextMenu.bind(this);
         this.api.getChatManager = this.api.getChatManager.bind(this);
+        this.api.getCollabChatManager = this.api.getCollabChatManager.bind(this);
         this.api.sendToPublicKey = this.api.sendToPublicKey.bind(this);
         this.api.getMetrics = this.api.getMetrics.bind(this);
         this.api.getDiagnostics = this.api.getDiagnostics.bind(this);
@@ -140,6 +141,10 @@ export default {
         },
 
         getChatManager() {
+            return this.chat;
+        },
+
+        getCollabChatManager() {
             return this.chat;
         },
 

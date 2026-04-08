@@ -137,18 +137,22 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                 console.log(`Grid Server running on port ${port}`);
                 console.log(`Storage backend: ${DATA_DIR}`);
 
-                // Start P2P Manager once port is confirmed
-                import('./p2p.js').then(({ P2PManager }) => {
-                    p2pManager = new P2PManager(machineId, port, DATA_DIR);
+                // Start P2P Manager once port is confirmed (unless disabled for tests/tools)
+                if (process.env.GRID_DISABLE_P2P === 'true') {
+                    console.log('[P2P] Disabled by GRID_DISABLE_P2P');
+                } else {
+                    import('./p2p.js').then(({ P2PManager }) => {
+                        p2pManager = new P2PManager(machineId, port, DATA_DIR);
 
-                    p2pManager.on('message', (msg, info) => {
-                        // Received message from the Mesh
-                        // Broadcast to LOCAL clients only
-                        connectionBroadcast(msg, null, true);
+                        p2pManager.on('message', (msg, info) => {
+                            // Received message from the Mesh
+                            // Broadcast to LOCAL clients only
+                            connectionBroadcast(msg, null, true);
+                        });
+
+                        p2pManager.start();
                     });
-
-                    p2pManager.start();
-                });
+                }
 
                 resolve({ server, port });
             });

@@ -460,9 +460,14 @@ export class VoiceManager {
         const remote = this.remoteStreams.get(peerId);
         if (!remote || !remote.panner) return;
 
-        // Get avatar position for this peer
+        // Presence is keyed by public key; map peerId -> public key first.
+        const network = this.grid.modules.get('core.network');
+        const peer = network?.api?.getPeerById?.(peerId);
+        const presenceKey = peer?.publicKey || peerId;
+
+        // Get avatar position for this peer/public key.
         const presence = this.grid.modules.get('core.presence');
-        const peerPresence = presence?.api?.getPresence(peerId);
+        const peerPresence = presence?.api?.getPresence(presenceKey);
 
         if (peerPresence?.position) {
             const { x, y, z } = peerPresence.position;

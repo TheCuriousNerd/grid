@@ -287,7 +287,8 @@ export class FriendsList {
     }
 
     _dmFriend(friend) {
-        this.chat?.api?.sendDirectMessage?.(friend.publicKey, 'Hey! 👋');
+        const sendDM = this.chat?.api?.sendDM || this.chat?.api?.sendDirectMessage;
+        sendDM?.call(this.chat?.api, friend.publicKey, 'Hey! 👋');
     }
 
     _startVoice(friend) {
@@ -306,7 +307,8 @@ export class FriendsList {
             this.ui?.api?.showNotification?.('Friend not online for share', 2500);
             return;
         }
-        this.chat?.api?.sendDirectMessage?.(peer.id, '[Screen Share] Request to start screen sharing');
+        const sendDM = this.chat?.api?.sendDM || this.chat?.api?.sendDirectMessage;
+        sendDM?.call(this.chat?.api, peer.id, '[Screen Share] Request to start screen sharing');
         this.ui?.api?.showNotification?.('Screen share request sent', 2500);
     }
 

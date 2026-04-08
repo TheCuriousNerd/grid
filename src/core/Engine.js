@@ -80,8 +80,9 @@ export class Engine {
                 console.log('Loading Plaza...');
                 await spacesModule.manager.loadPlaza();
             } else {
-                console.log('Loading Personal Layer 0...');
-                await spacesModule.manager.loadPersonalLayer(0);
+                const savedLayer = spacesModule.manager.getSavedActiveLayer?.() ?? 0;
+                console.log(`Loading Personal Layer ${savedLayer}...`);
+                await spacesModule.manager.loadPersonalLayer(savedLayer);
             }
         }
 

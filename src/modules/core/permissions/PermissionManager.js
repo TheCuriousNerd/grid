@@ -62,13 +62,15 @@ export class PermissionManager {
 
     async _loadPermissions() {
         const storage = this.grid.modules.get('core.storage');
-        if (!storage?.api?.load) return;
+        if (!storage?.api?.readFile) return;
 
         try {
-            const data = await storage.api.load('permissions.json');
+            const data = await storage.api.readFile('permissions.json');
             if (data && data.layerPermissions) {
-                // Convert plain object back to Map
-                this.layerPermissions = new Map(Object.entries(data.layerPermissions));
+                // Convert plain object back to Map with numeric layer IDs.
+                this.layerPermissions = new Map(
+                    Object.entries(data.layerPermissions).map(([layerId, perms]) => [Number(layerId), perms])
+                );
                 console.log('[Permissions] Loaded permissions from disk');
             }
         } catch (e) {
@@ -79,14 +81,14 @@ export class PermissionManager {
 
     async _savePermissions() {
         const storage = this.grid.modules.get('core.storage');
-        if (!storage?.api?.save) return;
+        if (!storage?.api?.saveFile) return;
 
         try {
             // Convert Map to plain object for JSON serialization
             const data = {
                 layerPermissions: Object.fromEntries(this.layerPermissions)
             };
-            await storage.api.save('permissions.json', JSON.stringify(data, null, 2));
+            await storage.api.saveFile('permissions.json', data);
             console.log('[Permissions] Saved permissions to disk');
         } catch (e) {
             console.error('[Permissions] Failed to save permissions:', e);
@@ -101,6 +103,7 @@ export class PermissionManager {
             ...permissions
         });
         this._emit('permissions-changed', { layerId, permissions: this.layerPermissions.get(layerId) });
+        this._savePermissions();
     }
 
     // Get permissions for a layer

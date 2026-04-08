@@ -10,13 +10,16 @@ export default {
         console.log('core.spaces loading...');
 
         this.manager = new SpaceManager(grid);
-        this.party = new PartyManager(grid);
-        await this.party.init();
 
         // Register default spaces
         this.manager.register('home', HomeSpace);
         this.manager.register('void', VoidSpace);
         this.manager.register('plaza', PlazaSpace);
+
+        await this.manager.init();
+
+        this.party = new PartyManager(grid);
+        await this.party.init();
 
         // Bind API
         this.api.load = this.api.load.bind(this);

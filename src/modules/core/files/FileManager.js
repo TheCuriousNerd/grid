@@ -397,11 +397,13 @@ export class FileManager {
         this.files.delete(fileId);
     }
 
-    // File transfer (stub for future WebRTC implementation)
+    // File transfer is intentionally disabled for MVP until peer transfer is implemented.
     async requestTransfer(fileId, fromPeerId) {
-        console.log(`[Files] Requesting transfer of ${fileId} from ${fromPeerId}`);
-        // TODO: Implement WebRTC file transfer
-        this._emit('transfer-requested', { fileId, fromPeerId });
+        console.warn(`[Files] Transfer requested for ${fileId} from ${fromPeerId}, but peer transfer is not available yet.`);
+        const ui = this.grid.modules.get('core.ui');
+        ui?.api?.showNotification?.('Peer file transfer is not available in this build', 3000);
+        this._emit('transfer-unavailable', { fileId, fromPeerId, reason: 'not-implemented' });
+        return { ok: false, reason: 'not-implemented' };
     }
 
     // Event system

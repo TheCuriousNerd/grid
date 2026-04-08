@@ -1,5 +1,9 @@
-// Special layer ID for the Plaza (public space)
+// Special layer IDs.
 const PLAZA_LAYER = -1;
+const VISITING_LAYER = -2;
+
+const SPACE_STATE_FILE = 'space_state.json';
+const REMOTE_REQUEST_TIMEOUT_MS = 10000;
 
 export class SpaceManager {
     constructor(grid) {
@@ -25,10 +29,30 @@ export class SpaceManager {
             owner: null,
             targetLayer: 0
         };
+
+        this.persistedState = null;
+        this.persistTimer = null;
+        this.pendingLayerRequests = new Map();
+
+        this._onEntitySpawned = this._onEntitySpawned.bind(this);
+        this._onEntityRemoved = this._onEntityRemoved.bind(this);
+        this._onLayerRequest = this._onLayerRequest.bind(this);
+        this._onLayerResponse = this._onLayerResponse.bind(this);
+    }
+
+    async init() {
+        await this._loadPersistedState();
+        this._setupEntityTracking();
+        this._setupNetworkListeners();
     }
 
     register(id, definition) {
         this.spaces.set(id, definition);
+    }
+
+    getSavedActiveLayer() {
+        const saved = this.persistedState?.activeLayer;
+        return typeof saved === 'number' && saved >= 0 ? saved : 0;
     }
 
     // Get layer metadata
@@ -92,6 +116,7 @@ export class SpaceManager {
             owner: layerOwner
         });
 
+        this._schedulePersist();
         return layerId;
     }
 
@@ -107,6 +132,7 @@ export class SpaceManager {
         this.layerInfo.delete(layerId);
 
         this.grid.modules.emit('layer:deleted', { layerId });
+        this._schedulePersist();
         return true;
     }
 
@@ -186,10 +212,14 @@ export class SpaceManager {
         // 4. Update state (if active layer, notify)
         if (isLayerActive) {
             this.grid.modules.emit('space:loaded', {
-                id: id,
-                layer: layer,
+                id,
+                layer,
                 name: definition.name || id
             });
+        }
+
+        if (layer >= 0) {
+            this._schedulePersist();
         }
 
         return true;
@@ -210,6 +240,13 @@ export class SpaceManager {
 
         this.layerEntities.delete(layer);
         this.layers.delete(layer);
+        if (layer < 0) {
+            this.layerInfo.delete(layer);
+        }
+
+        if (layer >= 0) {
+            this._schedulePersist();
+        }
     }
 
     switchLayer(layerId) {
@@ -228,6 +265,10 @@ export class SpaceManager {
             to: this.activeLayer,
             spaceId: this.layers.get(this.activeLayer)
         });
+
+        if (layerId >= 0) {
+            this._schedulePersist();
+        }
     }
 
     _setLayerVisibility(layerId, visible) {
@@ -254,6 +295,10 @@ export class SpaceManager {
     async loadPlaza() {
         console.log('[Spaces] Loading Plaza...');
 
+        if (this.activeLayer === VISITING_LAYER) {
+            await this.unloadLayer(VISITING_LAYER);
+        }
+
         // Hide current layer entities first
         if (this.activeLayer !== PLAZA_LAYER) {
             this._setLayerVisibility(this.activeLayer, false);
@@ -278,11 +323,8 @@ export class SpaceManager {
 
     // Return to Plaza from anywhere
     async returnToPlaza() {
-        // If visiting someone, leave their layer
         if (this.context.type === 'visiting') {
-            // Unload the visited layer content (from our view)
-            // In a real implementation, we'd just disconnect from their sync
-            console.log(`[Spaces] Leaving ${this.context.owner}'s layer`);
+            await this.unloadLayer(VISITING_LAYER);
         }
 
         return await this.loadPlaza();
@@ -292,46 +334,64 @@ export class SpaceManager {
     async enterUserLayer(publicKey, layerId = 0) {
         console.log(`[Spaces] Attempting to enter ${publicKey.slice(0, 8)}...'s layer ${layerId}`);
 
-        // Check permissions
+        // Local permission state may be stale after reconnect; server-side owner check is authoritative.
         const permissions = this.grid.modules.get('core.permissions');
-        if (permissions) {
-            console.log(`[Spaces] Checking permission for layer ${layerId}...`);
-            const canVisit = permissions.api.canVisitLayer(publicKey, layerId);
-            console.log(`[Spaces] canVisitLayer result: ${canVisit}`);
-
-            if (!canVisit) {
-                console.warn('[Spaces] Permission denied to visit this layer');
-                const ui = this.grid.modules.get('core.ui');
-                if (ui) {
-                    ui.api.showNotification('This layer is private', 3000);
-                }
-                return false;
-            }
-            console.log('[Spaces] Permission granted, proceeding to enter layer');
-        } else {
-            console.warn('[Spaces] Permissions module not available, allowing visit by default');
+        if (permissions && !permissions.api.canVisitLayer(publicKey, layerId)) {
+            console.log('[Spaces] Local permission cache does not currently allow this layer, requesting authoritative check...');
         }
 
-        // Hide Plaza entities
-        if (this.activeLayer === PLAZA_LAYER) {
-            this._setLayerVisibility(PLAZA_LAYER, false);
+        const network = this.grid.modules.get('core.network');
+        if (!network?.api?.sendToPublicKey) {
+            console.warn('[Spaces] Network module not available for remote layer sync');
+            const ui = this.grid.modules.get('core.ui');
+            ui?.api?.showNotification?.('Layer sync is unavailable right now', 2500);
+            return false;
         }
 
-        // Update context to visiting mode
+        const requestId = crypto.randomUUID();
+        const sent = network.api.sendToPublicKey(publicKey, {
+            type: 'space-layer-request',
+            requestId,
+            ownerPublicKey: publicKey,
+            layerId
+        });
+
+        if (!sent) {
+            const ui = this.grid.modules.get('core.ui');
+            ui?.api?.showNotification?.('User is not reachable', 2500);
+            return false;
+        }
+
+        let response;
+        try {
+            response = await this._waitForLayerResponse(requestId);
+        } catch (e) {
+            const ui = this.grid.modules.get('core.ui');
+            ui?.api?.showNotification?.('Layer request timed out', 3000);
+            return false;
+        }
+
+        if (!response || response.denied) {
+            const ui = this.grid.modules.get('core.ui');
+            ui?.api?.showNotification?.('Access denied to this layer', 3000);
+            return false;
+        }
+
+        // Hide current layer entities and replace the visiting layer snapshot.
+        this._setLayerVisibility(this.activeLayer, false);
+        this.activeLayer = VISITING_LAYER;
+
+        await this._loadSnapshotIntoLayer(response.snapshot || { entities: [] }, VISITING_LAYER, {
+            isRemote: true,
+            ownerPublicKey: publicKey,
+            remoteLayerId: layerId
+        });
+
         this.context = {
             type: 'visiting',
             owner: publicKey,
             targetLayer: layerId
         };
-
-        // In a full implementation, we would:
-        // 1. Request layer data from the target user via network
-        // 2. Sync their entities to our local view
-        // For now, show a notification
-        const ui = this.grid.modules.get('core.ui');
-        if (ui) {
-            ui.api.showNotification(`Entering layer ${layerId} of user ${publicKey.slice(0, 8)}...`, 3000);
-        }
 
         this.grid.modules.emit('context:changed', this.context);
         this.grid.modules.emit('layer:visiting', {
@@ -346,6 +406,10 @@ export class SpaceManager {
     async loadPersonalLayer(layerId = 0) {
         console.log(`[Spaces] Loading personal layer ${layerId}...`);
 
+        if (this.activeLayer === VISITING_LAYER) {
+            await this.unloadLayer(VISITING_LAYER);
+        }
+
         // Hide current layer entities
         if (this.activeLayer !== layerId) {
             this._setLayerVisibility(this.activeLayer, false);
@@ -354,8 +418,18 @@ export class SpaceManager {
         // Set activeLayer BEFORE loading so entities are spawned visible
         this.activeLayer = layerId;
 
-        // Load home space into the layer
-        await this.load('home', layerId);
+        const snapshot = this._getPersistedLayerSnapshot(layerId);
+        if (snapshot && Array.isArray(snapshot.entities)) {
+            await this._loadSnapshotIntoLayer(snapshot, layerId, { isRemote: false });
+            this.grid.modules.emit('space:loaded', {
+                id: snapshot.spaceId || 'saved-layer',
+                layer: layerId,
+                name: snapshot.layerInfo?.name || `Layer ${layerId}`
+            });
+        } else {
+            // Load default home space into the layer
+            await this.load('home', layerId);
+        }
 
         // Update context
         const users = this.grid.modules.get('core.users');
@@ -368,6 +442,322 @@ export class SpaceManager {
         };
 
         this.grid.modules.emit('context:changed', this.context);
+        this._schedulePersist();
         return true;
+    }
+
+    _setupEntityTracking() {
+        if (!this.grid.modules?.on) return;
+
+        this.grid.modules.on('entity:spawned', this._onEntitySpawned);
+        this.grid.modules.on('entity:removed', this._onEntityRemoved);
+    }
+
+    _onEntitySpawned({ entity }) {
+        if (!entity || !this._shouldTrackEntity(entity)) return;
+
+        // Already tracked in some layer.
+        for (const ids of this.layerEntities.values()) {
+            if (ids.has(entity.id)) {
+                return;
+            }
+        }
+
+        const targetLayer = this.activeLayer;
+        if (!this.layerEntities.has(targetLayer)) {
+            this.layerEntities.set(targetLayer, new Set());
+        }
+
+        this.layerEntities.get(targetLayer).add(entity.id);
+
+        if (targetLayer >= 0) {
+            this._schedulePersist();
+        }
+    }
+
+    _onEntityRemoved({ id }) {
+        if (!id) return;
+
+        let changed = false;
+        for (const [layerId, ids] of this.layerEntities.entries()) {
+            if (ids.delete(id)) {
+                changed = true;
+                if (layerId >= 0) {
+                    this._schedulePersist();
+                }
+            }
+        }
+
+        if (changed) {
+            this._schedulePersist();
+        }
+    }
+
+    _shouldTrackEntity(entity) {
+        // Presence avatars are transient and should not be persisted as layer content.
+        return entity.type !== 'core:avatar';
+    }
+
+    _serializeEntity(entity) {
+        const data = JSON.parse(JSON.stringify(entity.data || {}));
+        data.id = entity.id;
+        data.position = {
+            x: entity.position.x,
+            y: entity.position.y,
+            z: entity.position.z
+        };
+        data.rotation = {
+            x: entity.rotation.x,
+            y: entity.rotation.y,
+            z: entity.rotation.z
+        };
+        data.scale = {
+            x: entity.scale.x,
+            y: entity.scale.y,
+            z: entity.scale.z
+        };
+
+        return {
+            id: entity.id,
+            type: entity.type,
+            data
+        };
+    }
+
+    _snapshotLayer(layerId) {
+        const entitiesModule = this.grid.modules.get('core.entities');
+        const entityIds = this.layerEntities.get(layerId) || new Set();
+        const entities = [];
+
+        for (const entityId of entityIds) {
+            const entity = entitiesModule?.api?.get?.(entityId);
+            if (!entity || !this._shouldTrackEntity(entity)) continue;
+            entities.push(this._serializeEntity(entity));
+        }
+
+        // If the layer is not currently loaded in-memory, fall back to persisted snapshot.
+        if (entities.length === 0 && !this.layerEntities.has(layerId)) {
+            const persisted = this._getPersistedLayerSnapshot(layerId);
+            if (persisted) {
+                return {
+                    spaceId: persisted.spaceId || null,
+                    layerInfo: persisted.layerInfo || null,
+                    entities: Array.isArray(persisted.entities) ? persisted.entities : []
+                };
+            }
+        }
+
+        return {
+            spaceId: this.layers.get(layerId) || null,
+            layerInfo: this.layerInfo.get(layerId) || null,
+            entities
+        };
+    }
+
+    _schedulePersist() {
+        if (this.persistTimer) {
+            clearTimeout(this.persistTimer);
+        }
+
+        this.persistTimer = setTimeout(() => {
+            this.persistTimer = null;
+            this._persistState().catch((e) => {
+                console.error('[Spaces] Failed to persist space state:', e);
+            });
+        }, 200);
+    }
+
+    async _persistState() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.saveFile) return;
+
+        const layerIds = new Set();
+        for (const id of this.layerInfo.keys()) {
+            if (id >= 0) layerIds.add(id);
+        }
+        for (const id of this.layerEntities.keys()) {
+            if (id >= 0) layerIds.add(id);
+        }
+
+        const layers = {};
+        for (const layerId of layerIds) {
+            const snapshot = this._snapshotLayer(layerId);
+            const info = snapshot.layerInfo || {
+                id: layerId,
+                name: `Layer ${layerId}`,
+                owner: null,
+                spaceId: snapshot.spaceId,
+                created: Date.now()
+            };
+
+            layers[layerId] = {
+                spaceId: snapshot.spaceId,
+                layerInfo: info,
+                entities: snapshot.entities
+            };
+        }
+
+        const payload = {
+            version: 1,
+            savedAt: Date.now(),
+            activeLayer: this.activeLayer >= 0 ? this.activeLayer : this.getSavedActiveLayer(),
+            layers
+        };
+
+        await storage.api.saveFile(SPACE_STATE_FILE, payload);
+        this.persistedState = payload;
+    }
+
+    async _loadPersistedState() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.readFile) return;
+
+        try {
+            const data = await storage.api.readFile(SPACE_STATE_FILE);
+            if (!data || typeof data !== 'object' || !data.layers) return;
+
+            const normalizedLayers = {};
+            for (const [rawId, layer] of Object.entries(data.layers)) {
+                const layerId = Number(rawId);
+                if (Number.isNaN(layerId)) continue;
+                normalizedLayers[layerId] = layer;
+
+                if (layer?.layerInfo) {
+                    this.layerInfo.set(layerId, {
+                        ...layer.layerInfo,
+                        id: layerId
+                    });
+                }
+            }
+
+            this.persistedState = {
+                ...data,
+                layers: normalizedLayers
+            };
+
+            console.log(`[Spaces] Loaded persisted state with ${Object.keys(normalizedLayers).length} layers`);
+        } catch (e) {
+            console.log('[Spaces] No persisted space state found');
+        }
+    }
+
+    _getPersistedLayerSnapshot(layerId) {
+        if (!this.persistedState?.layers) return null;
+        return this.persistedState.layers[layerId] || this.persistedState.layers[String(layerId)] || null;
+    }
+
+    async _loadSnapshotIntoLayer(snapshot, layerId, { isRemote = false, ownerPublicKey = null, remoteLayerId = null } = {}) {
+        await this.unloadLayer(layerId);
+
+        const spaceId = snapshot?.spaceId || null;
+        this.layers.set(layerId, spaceId);
+        this.layerEntities.set(layerId, new Set());
+
+        if (!isRemote && snapshot?.layerInfo) {
+            this.layerInfo.set(layerId, {
+                ...snapshot.layerInfo,
+                id: layerId
+            });
+        }
+
+        if (isRemote) {
+            this.layerInfo.set(layerId, {
+                id: layerId,
+                name: `Remote Layer ${remoteLayerId ?? 0}`,
+                owner: ownerPublicKey,
+                spaceId,
+                created: Date.now()
+            });
+        }
+
+        const entitiesModule = this.grid.modules.get('core.entities');
+        const isLayerActive = layerId === this.activeLayer;
+
+        for (const entityDef of snapshot?.entities || []) {
+            const entity = await entitiesModule?.api?.spawn?.(entityDef.type, entityDef.data || {});
+            if (!entity) continue;
+
+            this.layerEntities.get(layerId).add(entity.id);
+            if (entity.mesh) {
+                entity.mesh.visible = isLayerActive;
+            }
+        }
+    }
+
+    _setupNetworkListeners() {
+        const network = this.grid.modules.get('core.network');
+        if (!network?.api?.on) return;
+
+        network.api.on('space-layer-request', this._onLayerRequest);
+        network.api.on('space-layer-response', this._onLayerResponse);
+    }
+
+    _waitForLayerResponse(requestId) {
+        return new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.pendingLayerRequests.delete(requestId);
+                reject(new Error('Layer request timeout'));
+            }, REMOTE_REQUEST_TIMEOUT_MS);
+
+            this.pendingLayerRequests.set(requestId, { resolve, reject, timer });
+        });
+    }
+
+    _onLayerResponse(data) {
+        const requestId = data?.requestId;
+        if (!requestId) return;
+
+        const pending = this.pendingLayerRequests.get(requestId);
+        if (!pending) return;
+
+        clearTimeout(pending.timer);
+        this.pendingLayerRequests.delete(requestId);
+        pending.resolve(data);
+    }
+
+    _onLayerRequest(data) {
+        const requestId = data?.requestId;
+        const layerId = data?.layerId ?? 0;
+        const fromPeerId = data?.fromPeerId;
+        if (!requestId || !fromPeerId) return;
+
+        const users = this.grid.modules.get('core.users');
+        const currentUser = users?.api?.getCurrentUser?.();
+
+        // Ignore requests that target a different owner key.
+        if (data.ownerPublicKey && currentUser?.publicKey && data.ownerPublicKey !== currentUser.publicKey) {
+            return;
+        }
+
+        const network = this.grid.modules.get('core.network');
+        const requesterPeer = network?.api?.getPeerById?.(fromPeerId);
+        const requesterPublicKey = requesterPeer?.publicKey || null;
+
+        const permissions = this.grid.modules.get('core.permissions');
+        let allowed = !!requesterPublicKey;
+        if (allowed && permissions?.api?.getLevel) {
+            allowed = permissions.api.getLevel(requesterPublicKey, layerId) > 0;
+        }
+
+        if (!allowed) {
+            network?.api?.sendMessage?.(fromPeerId, {
+                type: 'space-layer-response',
+                requestId,
+                ownerPublicKey: currentUser?.publicKey || null,
+                layerId,
+                denied: true
+            });
+            return;
+        }
+
+        const snapshot = this._snapshotLayer(layerId);
+        network?.api?.sendMessage?.(fromPeerId, {
+            type: 'space-layer-response',
+            requestId,
+            ownerPublicKey: currentUser?.publicKey || null,
+            layerId,
+            denied: false,
+            snapshot
+        });
     }
 }

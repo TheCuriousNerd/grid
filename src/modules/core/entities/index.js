@@ -60,6 +60,7 @@ export default {
             }
 
             this.entities.set(id, entity);
+            this.grid.modules.emit('entity:spawned', { id, type, entity });
             return entity;
         },
 
@@ -76,6 +77,7 @@ export default {
             if (entity) {
                 entity.onDestroy();
                 this.entities.delete(id);
+                this.grid.modules.emit('entity:removed', { id, type: entity.type, entity });
             }
         },
 
