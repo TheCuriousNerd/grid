@@ -3,4 +3,5 @@
 /dist-electron
 /playwright-report
 /test-results
+/grid_data
 .DS_Store
