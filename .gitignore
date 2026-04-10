@@ -1,4 +1,6 @@
 /dist
 /node_modules
 /dist-electron
+/playwright-report
+/test-results
 .DS_Store

@@ -84,6 +84,15 @@ npm run build
 
 # Run smoke checks for core networking flows
 npm run smoke:test
+
+# Run Playwright multi-client browser tests
+npm run test:e2e
+```
+
+For LAN-accessible dev UI on another machine:
+
+```bash
+npm run dev:full:lan
 ```
 
 Custom network endpoint (browser/Electron query params):
@@ -253,6 +262,7 @@ grid/
 | [PERMISSIONS.md](./docs/PERMISSIONS.md) | Complete permission reference (100+ permissions) |
 | [EXTENSION_API.md](./docs/EXTENSION_API.md) | API reference for module developers |
 | [SMOKE_TESTS.md](./docs/SMOKE_TESTS.md) | Quick validation flow for core MVP networking paths |
+| [PLAYWRIGHT.md](./docs/PLAYWRIGHT.md) | Browser E2E setup for multi-client and cross-machine testing |
 
 ---
 
