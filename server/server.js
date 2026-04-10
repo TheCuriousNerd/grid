@@ -11,11 +11,26 @@ import os from 'os'; // Added for os.tmpdir()
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 
-export function startServer(preferredPort = 312, customDataDir = null) {
+export function startServer(preferredPort = 312, customDataDir = null, instanceId = 'default') {
     const app = express();
 
     // Determine data directory
     const DATA_DIR = customDataDir || path.join(process.cwd(), 'grid_data');
+
+    // Helper to get instance/profile specific path
+    const getStoragePath = (req, filename = null) => {
+        const reqInstanceId = req.query.instanceId || instanceId || 'default';
+        const reqProfileId = req.query.profileId || 'default';
+        
+        // Profiles live inside instances
+        const targetDir = path.join(DATA_DIR, 'instances', reqInstanceId, 'profiles', reqProfileId);
+        
+        if (!fs.existsSync(targetDir)) {
+            fs.mkdirSync(targetDir, { recursive: true });
+        }
+        
+        return filename ? path.join(targetDir, path.basename(filename)) : targetDir;
+    };
 
     // Ensure data dir exists
     if (!fs.existsSync(DATA_DIR)) {
@@ -38,19 +53,19 @@ export function startServer(preferredPort = 312, customDataDir = null) {
 
     // API Routes
     app.post('/api/storage/save', (req, res) => {
-        const { filename, content, type } = req.body;
+        const { filename, content } = req.body;
+        console.log(`[Storage] Save request: ${filename} (Instance: ${req.query.instanceId}, Profile: ${req.query.profileId})`);
 
         if (!filename || !content) {
             return res.status(400).json({ error: 'Missing filename or content' });
         }
 
-        const safeName = path.basename(filename);
-        const filePath = path.join(DATA_DIR, safeName);
+        const filePath = getStoragePath(req, filename);
 
         try {
             fs.writeFileSync(filePath, typeof content === 'object' ? JSON.stringify(content, null, 2) : content);
-            console.log(`Saved file: ${safeName}`);
-            res.json({ success: true, path: safeName });
+            console.log(`Saved file: ${path.basename(filePath)} for instance ${req.query.instanceId}`);
+            res.json({ success: true, path: path.basename(filePath) });
         } catch (err) {
             console.error('Save error:', err);
             res.status(500).json({ error: err.message });
@@ -58,8 +73,7 @@ export function startServer(preferredPort = 312, customDataDir = null) {
     });
 
     app.get('/api/storage/load/:filename', (req, res) => {
-        const safeName = path.basename(req.params.filename);
-        const filePath = path.join(DATA_DIR, safeName);
+        const filePath = getStoragePath(req, req.params.filename);
 
         if (!fs.existsSync(filePath)) {
             return res.status(404).json({ error: 'File not found' });
@@ -79,7 +93,8 @@ export function startServer(preferredPort = 312, customDataDir = null) {
 
     app.get('/api/storage/list', (req, res) => {
         try {
-            const files = fs.readdirSync(DATA_DIR);
+            const targetDir = getStoragePath(req);
+            const files = fs.readdirSync(targetDir);
             res.json(files);
         } catch (err) {
             res.status(500).json({ error: err.message });
@@ -89,6 +104,30 @@ export function startServer(preferredPort = 312, customDataDir = null) {
     // WebSocket Server
     const wss = new WebSocketServer({ noServer: true });
     const clients = new Map();
+
+    const getClientInstanceId = (client) => client?.user?.instanceId || 'default';
+    const getPeersForClient = (ws) => {
+        const currentClient = clients.get(ws);
+        const currentInstanceId = getClientInstanceId(currentClient);
+
+        return Array.from(clients.values())
+            .filter(c => c.ws !== ws && c.discoverable !== false && getClientInstanceId(c) === currentInstanceId)
+            .map(c => ({ ...c.user, id: c.id }));
+    };
+
+    const broadcastToInstance = (msg, sourceWs = null) => {
+        const sourceClient = sourceWs ? clients.get(sourceWs) : null;
+        const sourceInstanceId = getClientInstanceId(sourceClient);
+        const data = JSON.stringify(msg);
+
+        wss.clients.forEach((client) => {
+            if (client === sourceWs || client.readyState !== 1) return;
+            const clientData = clients.get(client);
+            if (!clientData || clientData.discoverable === false) return;
+            if (getClientInstanceId(clientData) !== sourceInstanceId) return;
+            client.send(data);
+        });
+    };
 
     // Machine ID Persistence
     let machineId;
@@ -142,7 +181,7 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                     console.log('[P2P] Disabled by GRID_DISABLE_P2P');
                 } else {
                     import('./p2p.js').then(({ P2PManager }) => {
-                        p2pManager = new P2PManager(machineId, port, DATA_DIR);
+                        p2pManager = new P2PManager(machineId, port, DATA_DIR, instanceId);
 
                         p2pManager.on('message', (msg, info) => {
                             // Received message from the Mesh
@@ -182,13 +221,11 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                         ws
                     });
 
-                    // Get peer list (only discoverable peers)
+                    // Get peer list (only discoverable peers in the same instance)
                     // If client is not discoverable, they get an empty peer list (stealth mode)
                     let peerList = [];
                     if (clientDiscoverable !== false) {
-                        peerList = Array.from(clients.values())
-                            .filter(c => c.ws !== ws && c.discoverable !== false)
-                            .map(c => ({ ...c.user, id: c.id }));
+                        peerList = getPeersForClient(ws);
                     }
 
                     ws.send(JSON.stringify({
@@ -202,10 +239,10 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                     // Broadcast to others that a new peer joined (only if discoverable)
                     const client = clients.get(ws);
                     if (client.discoverable !== false) {
-                        connectionBroadcast({
+                        broadcastToInstance({
                             type: 'peer-joined',
                             payload: { id: clientId, ...msg.payload }
-                        }, ws, false);
+                        }, ws);
                     }
                 } else if (msg.type === 'visibility') {
                     // Handle discoverability toggle
@@ -217,10 +254,10 @@ export function startServer(preferredPort = 312, customDataDir = null) {
 
                         if (wasDiscoverable && !client.discoverable) {
                             // Going invisible - notify others that we "left"
-                            connectionBroadcast({
+                            broadcastToInstance({
                                 type: 'peer-left',
                                 payload: { id: client.id }
-                            }, ws, false);
+                            }, ws);
 
                             // Also send peer-left for all current peers to this client
                             // so they don't see anyone (stealth mode)
@@ -238,24 +275,31 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                             if (!wasDiscoverable) {
                                 // Becoming visible - notify others that we "joined"
                                 console.log(`[Server] ${clientId} becoming visible, broadcasting peer-joined to others`);
-                                connectionBroadcast({
+                                broadcastToInstance({
                                     type: 'peer-joined',
                                     payload: { id: client.id, ...client.user }
-                                }, ws, false);
+                                }, ws);
                             }
 
                             // Always send current discoverable peers to this client (refresh)
-                            console.log(`[Server] Sending ${Array.from(clients.values()).filter(c => c.ws !== ws && c.discoverable !== false).length} peers to ${clientId}`);
-                            Array.from(clients.values())
-                                .filter(c => c.ws !== ws && c.discoverable !== false)
-                                .forEach(c => {
-                                    ws.send(JSON.stringify({
-                                        type: 'peer-joined',
-                                        payload: { id: c.id, ...c.user }
-                                    }));
-                                });
+                            const peersForClient = getPeersForClient(ws);
+                            console.log(`[Server] Sending ${peersForClient.length} peers to ${clientId}`);
+                            peersForClient.forEach(c => {
+                                ws.send(JSON.stringify({
+                                    type: 'peer-joined',
+                                    payload: { id: c.id, ...c }
+                                }));
+                            });
                         }
                     }
+                } else if (msg.type === 'refresh-peers') {
+                    const client = clients.get(ws);
+                    const peerList = client?.discoverable === false ? [] : getPeersForClient(ws);
+
+                    ws.send(JSON.stringify({
+                        type: 'peer-list',
+                        payload: { peers: peerList }
+                    }));
                 } else if (msg.type === 'ping') {
                     if (msg.targetId) {
                         const target = Array.from(clients.values()).find(c => c.id === msg.targetId);
@@ -289,12 +333,16 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                     const senderClient = clients.get(ws);
                     const senderId = senderClient?.id || clientId;
 
+                    const senderInstanceId = getClientInstanceId(senderClient);
                     wss.clients.forEach((client) => {
                         if (client !== ws && client.readyState === 1) {
                             const clientData = clients.get(client);
                             // Don't send to non-discoverable clients (stealth mode)
                             if (clientData?.discoverable === false) {
                                 console.log(`[Broadcast] Skipping non-discoverable client ${clientData?.id}`);
+                                return;
+                            }
+                            if (getClientInstanceId(clientData) !== senderInstanceId) {
                                 return;
                             }
                             // Check if sender is blocked by recipient
@@ -340,14 +388,14 @@ export function startServer(preferredPort = 312, customDataDir = null) {
         ws.on('close', () => {
             const client = clients.get(ws);
             if (client) {
-                clients.delete(ws);
                 // Only broadcast peer-left if they were discoverable
                 if (client.discoverable !== false) {
-                    connectionBroadcast({
+                    broadcastToInstance({
                         type: 'peer-left',
                         payload: { id: client.id }
-                    }, null, false);
+                    }, ws);
                 }
+                clients.delete(ws);
             }
         });
     });

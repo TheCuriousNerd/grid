@@ -16,8 +16,8 @@ test('two isolated browser clients discover each other on the same machine', asy
   const alicePage = await alice.newPage();
   const bobPage = await bob.newPage();
 
-  await waitForGrid(alicePage);
-  await waitForGrid(bobPage);
+  await waitForGrid(alicePage, { instanceId: 'network-two', profileId: 'alice' });
+  await waitForGrid(bobPage, { instanceId: 'network-two', profileId: 'bob' });
 
   await expect.poll(async () => {
     return alicePage.evaluate(() => window.__grid.modules.get('core.network').api.getPeers().length);
@@ -39,8 +39,14 @@ test('three isolated browser clients form a consistent peer list', async ({ brow
   ]);
   const pages = await Promise.all(contexts.map(ctx => ctx.newPage()));
 
-  for (const page of pages) {
-    await waitForGrid(page);
+  const identities = [
+    { instanceId: 'network-three', profileId: 'alpha' },
+    { instanceId: 'network-three', profileId: 'beta' },
+    { instanceId: 'network-three', profileId: 'gamma' }
+  ];
+
+  for (let i = 0; i < pages.length; i++) {
+    await waitForGrid(pages[i], identities[i]);
   }
 
   // Each client should see 2 peers
@@ -55,7 +61,7 @@ test('three isolated browser clients form a consistent peer list', async ({ brow
 });
 
 test('query params can point a client at an explicit network endpoint', async ({ page }) => {
-  await page.goto('/?serverHost=localhost&serverPort=312&serverProtocol=ws');
+  await page.goto('/?serverHost=localhost&serverPort=312&serverProtocol=ws&instanceId=network-endpoint&profileId=endpoint-client');
   await page.waitForFunction(() => Boolean(window.__grid));
 
   await expect.poll(async () => {

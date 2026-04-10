@@ -349,6 +349,8 @@ export class MainMenu {
             </div>
             <div class="mm-network-actions">
                 <button class="mm-btn" id="mm-network-retry">Retry now</button>
+                <button class="mm-btn" id="mm-network-refresh">Refresh List</button>
+                <button class="mm-btn" id="mm-network-spawn">Spawn Local</button>
                 <button class="mm-btn secondary" id="mm-network-diagnostics">Diagnostics</button>
             </div>
         `;
@@ -362,6 +364,21 @@ export class MainMenu {
 
         const retryBtn = statusPanel.querySelector('#mm-network-retry');
         retryBtn.onclick = () => net.api.retryConnection?.();
+        const refreshBtn = statusPanel.querySelector('#mm-network-refresh');
+        refreshBtn.onclick = () => {
+            if (net.api.refreshPeerList) {
+                net.api.refreshPeerList();
+                this.renderNetworkContent();
+            }
+        };
+
+        const spawnBtn = statusPanel.querySelector('#mm-network-spawn');
+        spawnBtn.onclick = () => {
+            if (net.api.spawnLocalClient) {
+                net.api.spawnLocalClient();
+            }
+        };
+
         const diagBtn = statusPanel.querySelector('#mm-network-diagnostics');
         diagBtn.onclick = () => net.api.openDiagnostics?.();
 
@@ -388,7 +405,7 @@ export class MainMenu {
                 row.innerHTML = `
                     <div class="mm-peer-info">
                         <strong>${peer.name || 'Unknown'}</strong>
-                        ${peer.machineId ? `<span class="mm-peer-id">ID: ${peer.machineId.substr(0, 8)}</span>` : ''}
+                        ${peer.instanceId ? `<span class="mm-peer-id">ID: ${peer.instanceId}</span>` : peer.machineId ? `<span class="mm-peer-id">ID: ${peer.machineId.substr(0, 8)}</span>` : ''}
                     </div>
                 `;
 

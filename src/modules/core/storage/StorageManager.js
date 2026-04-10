@@ -1,12 +1,22 @@
 export class StorageManager {
     constructor(namespace = 'grid') {
-        this.namespace = namespace;
-
         const params = new URLSearchParams(window.location.search);
+        this.instanceId = params.get('instanceId') || 'default';
+        this.profileId = params.get('profileId') || 'default';
+        this.namespace = `${namespace}:${this.instanceId}:${this.profileId}`;
+
         const port = params.get('serverPort') || 312;
 
         // Default to localhost:312 for dev, or relative /api if strictly served
         this.apiBase = `http://localhost:${port}/api/storage`;
+    }
+
+    _getApiUrl(endpoint) {
+        const urlString = this.apiBase + endpoint;
+        const url = new URL(urlString);
+        url.searchParams.set('instanceId', this.instanceId || 'default');
+        url.searchParams.set('profileId', this.profileId || 'default');
+        return url.toString();
     }
 
     _getKey(key) {
@@ -58,7 +68,7 @@ export class StorageManager {
 
     async saveFile(filename, content) {
         try {
-            const response = await fetch(`${this.apiBase}/save`, {
+            const response = await fetch(this._getApiUrl('/save'), {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({ filename, content })
@@ -72,7 +82,7 @@ export class StorageManager {
 
     async readFile(filename) {
         try {
-            const response = await fetch(`${this.apiBase}/load/${filename}`);
+            const response = await fetch(this._getApiUrl(`/load/${filename}`));
             if (!response.ok) throw new Error('File not found');
             return await response.json();
         } catch (e) {
@@ -83,7 +93,7 @@ export class StorageManager {
 
     async listFiles() {
         try {
-            const response = await fetch(`${this.apiBase}/list`);
+            const response = await fetch(this._getApiUrl('/list'));
             return await response.json();
         } catch (e) {
             console.error('File list error:', e);

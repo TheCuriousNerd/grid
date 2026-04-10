@@ -10,12 +10,14 @@ const BROADCAST_PORT = 31200;
 const BROADCAST_INTERVAL = 2000;
 
 export class P2PManager extends EventEmitter {
-    constructor(machineId, serverPort, dataDir) {
+    constructor(machineId, serverPort, dataDir, instanceId = 'default') {
         super();
         this.machineId = machineId;
         this.serverPort = serverPort;
         this.dataDir = dataDir;
-        this.peers = new Map(); // Map<peerId, { ws, machineId, address, port, queue }>
+        this.instanceId = instanceId;
+        this.allowLocalMesh = process.env.GRID_ALLOW_LOCAL_MESH === 'true';
+        this.peers = new Map(); // Map<peerId, { ws, machineId, instanceId, address, port, queue }>
         this.knownServers = new Map(); // "ip:port" -> { lastSeen, info }
         this.broadcastInterval = null;
         this.pruneInterval = null;
@@ -50,10 +52,11 @@ export class P2PManager extends EventEmitter {
         }
 
         // 1. Write our presence file
-        this.presenceFile = path.join(peerDir, `${this.machineId}-${this.serverPort}.json`);
+        this.presenceFile = path.join(peerDir, `${this.machineId}-${this.instanceId}-${this.serverPort}.json`);
         const updatePresence = () => {
             const presenceData = JSON.stringify({
                 machineId: this.machineId,
+                instanceId: this.instanceId,
                 port: this.serverPort,
                 ip: 'localhost', // Assume localhost availability for file-based
                 lastSeen: Date.now()
@@ -73,8 +76,9 @@ export class P2PManager extends EventEmitter {
         const scanPeers = () => {
             try {
                 const files = fs.readdirSync(peerDir);
+                const ownPresenceFile = this.presenceFile ? path.basename(this.presenceFile) : null;
                 for (const file of files) {
-                    if (file === path.basename(this.presenceFile)) continue; // Skip self
+                    if (ownPresenceFile && file === ownPresenceFile) continue; // Skip self
                     if (!file.endsWith('.json')) continue;
 
                     try {
@@ -83,6 +87,8 @@ export class P2PManager extends EventEmitter {
 
                         // Check if valid and active (e.g. within last 15s)
                         if (Date.now() - peerInfo.lastSeen > 15000) continue;
+
+                        if (!this.allowLocalMesh && peerInfo.machineId === this.machineId) continue;
 
                         this._connectToPeer('localhost', peerInfo.port, peerInfo.machineId);
                     } catch (e) {
@@ -121,8 +127,10 @@ export class P2PManager extends EventEmitter {
             try {
                 const data = JSON.parse(msg.toString());
 
-                // Ignore self
-                if (data.machineId === this.machineId && data.serverPort === this.serverPort) return;
+                // Ignore only this exact server instance, and by default ignore
+                // other servers from this same machine unless explicitly enabled.
+                if (data.machineId === this.machineId && data.instanceId === this.instanceId && data.serverPort === this.serverPort) return;
+                if (!this.allowLocalMesh && data.machineId === this.machineId) return;
 
                 const key = `${rinfo.address}:${data.serverPort}`;
 
@@ -170,6 +178,7 @@ export class P2PManager extends EventEmitter {
         setInterval(() => {
             const message = JSON.stringify({
                 machineId: this.machineId,
+                instanceId: this.instanceId,
                 serverPort: this.serverPort,
                 timestamp: Date.now()
             });
@@ -206,6 +215,10 @@ export class P2PManager extends EventEmitter {
             return;
         }
 
+        if (this.peers.has(remoteIdComposed)) {
+            return;
+        }
+
         const wsUrl = `ws://${address}:${port}`;
         console.log(`[P2P] Initiating connection to peer: ${wsUrl}`);
 
@@ -231,6 +244,11 @@ export class P2PManager extends EventEmitter {
         const address = req.socket.remoteAddress;
 
         console.log(`[P2P] Incoming connection from ${remoteMachineId} (${address}:${remotePort})`);
+
+        if (!this.allowLocalMesh && remoteMachineId === this.machineId) {
+            ws.close();
+            return true;
+        }
 
         this._handlePeerSocket(ws, address, remotePort, remoteMachineId);
         return true;
@@ -289,16 +307,28 @@ export class P2PManager extends EventEmitter {
     }
 
     broadcastToMesh(msg) {
-        console.log('[P2P] Broadcasting to mesh:', msg.type);
+        if (this.peers.size === 0) {
+            return;
+        }
+
+        const debugP2P = process.env.GRID_DEBUG_P2P === 'true';
+        if (debugP2P) {
+            console.log('[P2P] Broadcasting to mesh:', msg.type);
+        }
+
         const data = JSON.stringify(msg);
         for (const [peerId, peer] of this.peers) {
             if (peer.ws.readyState === WebSocket.OPEN) {
-                console.log(`[P2P] Sending to peer ${peerId}`);
+                if (debugP2P) {
+                    console.log(`[P2P] Sending to peer ${peerId}`);
+                }
                 peer.ws.send(data);
             } else if (peer.ws.readyState === WebSocket.CONNECTING) {
-                console.log(`[P2P] Peer ${peerId} connecting, queuing message`);
+                if (debugP2P) {
+                    console.log(`[P2P] Peer ${peerId} connecting, queuing message`);
+                }
                 peer.queue.push(data);
-            } else {
+            } else if (debugP2P) {
                 console.log(`[P2P] Peer ${peerId} not ready (${peer.ws.readyState})`);
             }
         }

@@ -22,6 +22,8 @@ export default {
         this.api.off = this.api.off.bind(this);
         this.api.sendMessage = this.api.sendMessage.bind(this);
         this.api.broadcast = this.api.broadcast.bind(this);
+        this.api.refreshPeerList = this.api.refreshPeerList.bind(this);
+        this.api.spawnLocalClient = this.api.spawnLocalClient.bind(this);
         this.api.sendSigned = this.api.sendSigned.bind(this);
         this.api.broadcastSigned = this.api.broadcastSigned.bind(this);
         this.api.getVerifiedPeers = this.api.getVerifiedPeers.bind(this);
@@ -41,6 +43,7 @@ export default {
         this.api.getConnectionHealth = this.api.getConnectionHealth.bind(this);
         this.api.getPeerQuality = this.api.getPeerQuality.bind(this);
         this.api.openDiagnostics = this.api.openDiagnostics.bind(this);
+        this.api.refreshPeerList = this.api.refreshPeerList.bind(this);
 
         // Initialize ChatManager AFTER API methods are bound
         this.chat = new ChatManager(grid);
@@ -98,6 +101,10 @@ export default {
 
         broadcast(data) {
             this.manager.broadcast(data);
+        },
+
+        refreshPeerList() {
+            this.manager.refreshPeerList();
         },
 
         async sendSigned(type, payload) {
@@ -177,6 +184,14 @@ export default {
 
         openDiagnostics() {
             this.manager.openDiagnostics();
+        },
+
+        refreshPeerList() {
+            this.manager.refreshPeerList();
+        },
+
+        spawnLocalClient(options) {
+            this.manager.spawnLocalClient(options);
         }
     }
 };

@@ -20,6 +20,7 @@ export default {
         this.api.listFiles = this.api.listFiles.bind(this);
         this.api.getUserSettings = this.api.getUserSettings.bind(this);
         this.api.setUserSetting = this.api.setUserSetting.bind(this);
+        this.api.getIdentity = this.api.getIdentity.bind(this);
 
         // Initialize user settings file (creates with defaults if missing)
         await this.manager.getUserSettings();
@@ -71,6 +72,14 @@ export default {
 
         async setUserSetting(key, value) {
             return await this.manager.setUserSetting(key, value);
+        },
+
+        getIdentity() {
+            return {
+                instanceId: this.manager.instanceId,
+                profileId: this.manager.profileId,
+                namespace: this.manager.namespace
+            };
         }
     }
 };

@@ -52,6 +52,9 @@ export class NetworkManager {
         this.diagnosticsLog = [];
         this.peerQuality = new Map(); // peerId -> { quality, metrics }
         this.connectionEndpoint = null;
+        this.peerSearchTerm = '';
+        this.peerCountLabel = null;
+        this.searchInput = null;
 
         this.onKeyDown = this.onKeyDown.bind(this);
     }
@@ -161,13 +164,16 @@ export class NetworkManager {
     _identify() {
         const currentUser = this.users?.api?.getCurrentUser?.() || { name: 'Unknown', status: 'Online' };
         const publicKey = this.crypto?.api?.getPublicKey?.() || null;
+        const storageIdentity = this.grid.modules.get('core.storage')?.api?.getIdentity?.() || {};
 
         this.send({
             type: 'identify',
             payload: {
                 ...currentUser,
-                publicKey: publicKey,
-                discoverable: this.discoverable
+                publicKey,
+                discoverable: this.discoverable,
+                instanceId: storageIdentity.instanceId || 'default',
+                profileId: storageIdentity.profileId || 'default'
             }
         });
     }
@@ -343,6 +349,13 @@ export class NetworkManager {
                 this._renderPeerList();
                 if (ui?.showNotification) ui.showNotification('Joined Network');
                 this._emit('connected', { clientId: this.clientId, peers: this.peers });
+                break;
+
+            case 'peer-list':
+                this.peers = Array.isArray(msg.payload?.peers) ? msg.payload.peers : [];
+                this._updateRemoteUsers();
+                this._renderPeerList();
+                this._emit('peer-list', { peers: this.peers });
                 break;
 
             case 'peer-joined':
@@ -638,8 +651,23 @@ export class NetworkManager {
         content.className = 'gn-content';
 
         const description = document.createElement('div');
-        description.textContent = 'Nearby peers on your local network.';
+        description.textContent = 'Nearby peers connected to this Grid instance.';
         description.className = 'gn-description';
+
+        const controlsRow = document.createElement('div');
+        controlsRow.className = 'gn-controls-row';
+
+        this.peerCountLabel = document.createElement('div');
+        this.peerCountLabel.className = 'gn-peer-count';
+        this.peerCountLabel.textContent = '0 peers';
+
+        const refreshBtn = document.createElement('button');
+        refreshBtn.className = 'gn-refresh-btn';
+        refreshBtn.textContent = 'Refresh';
+        refreshBtn.onclick = () => this.refreshPeerList();
+
+        controlsRow.appendChild(this.peerCountLabel);
+        controlsRow.appendChild(refreshBtn);
 
         // Discoverable toggle section
         const toggleRow = document.createElement('div');
@@ -652,11 +680,26 @@ export class NetworkManager {
             </label>
         `;
 
+        const searchRow = document.createElement('div');
+        searchRow.className = 'gn-search-row';
+        this.searchInput = document.createElement('input');
+        this.searchInput.className = 'gn-search-input';
+        this.searchInput.type = 'search';
+        this.searchInput.placeholder = 'Search peers...';
+        this.searchInput.value = this.peerSearchTerm;
+        this.searchInput.oninput = (event) => {
+            this.peerSearchTerm = event.target.value.trim();
+            this._renderPeerList();
+        };
+        searchRow.appendChild(this.searchInput);
+
         this.listContainer = document.createElement('div');
         this.listContainer.className = 'gn-peer-list';
 
         content.appendChild(description);
+        content.appendChild(controlsRow);
         content.appendChild(toggleRow);
+        content.appendChild(searchRow);
         content.appendChild(this.listContainer);
 
         const footer = document.createElement('div');
@@ -666,6 +709,12 @@ export class NetworkManager {
         diagBtn.className = 'gn-connection-pill';
         diagBtn.textContent = 'Diagnostics';
         diagBtn.onclick = () => this._toggleDiagnostics(true);
+
+        const spawnBtn = document.createElement('div');
+        spawnBtn.className = 'gn-connection-pill';
+        spawnBtn.style.color = '#818cf8';
+        spawnBtn.textContent = 'Spawn Local';
+        spawnBtn.onclick = () => this.spawnLocalClient();
 
         const friendsBtn = document.createElement('div');
         friendsBtn.className = 'gn-connection-pill';
@@ -678,6 +727,7 @@ export class NetworkManager {
         partyBtn.onclick = () => this._toggleParty();
 
         footer.appendChild(diagBtn);
+        footer.appendChild(spawnBtn);
         footer.appendChild(friendsBtn);
         footer.appendChild(partyBtn);
         content.appendChild(footer);
@@ -774,6 +824,59 @@ export class NetworkManager {
                 font-size: 12px;
                 color: rgba(255, 255, 255, 0.4);
                 margin-bottom: 12px;
+            }
+
+            .gn-controls-row {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                gap: 12px;
+                margin-bottom: 12px;
+            }
+
+            .gn-peer-count {
+                font-size: 12px;
+                color: rgba(255, 255, 255, 0.65);
+            }
+
+            .gn-refresh-btn {
+                background: rgba(255, 255, 255, 0.08);
+                color: rgba(255, 255, 255, 0.92);
+                border: 1px solid rgba(255, 255, 255, 0.12);
+                border-radius: 8px;
+                padding: 6px 10px;
+                font-size: 11px;
+                font-weight: 600;
+                cursor: pointer;
+            }
+
+            .gn-refresh-btn:hover {
+                background: rgba(255, 255, 255, 0.14);
+            }
+
+            .gn-search-row {
+                margin-bottom: 12px;
+            }
+
+            .gn-search-input {
+                width: 100%;
+                box-sizing: border-box;
+                background: rgba(255, 255, 255, 0.06);
+                color: #fff;
+                border: 1px solid rgba(255, 255, 255, 0.1);
+                border-radius: 10px;
+                padding: 10px 12px;
+                font-size: 12px;
+                outline: none;
+            }
+
+            .gn-search-input::placeholder {
+                color: rgba(255, 255, 255, 0.4);
+            }
+
+            .gn-search-input:focus {
+                border-color: rgba(129, 140, 248, 0.7);
+                box-shadow: 0 0 0 2px rgba(129, 140, 248, 0.15);
             }
 
             .gn-peer-list {
@@ -1128,20 +1231,72 @@ export class NetworkManager {
         document.head.appendChild(style);
     }
 
+    _getDisplayPeers() {
+        const deduped = new Map();
+
+        for (const peer of this.peers) {
+            const key = peer.publicKey || peer.id;
+            if (!key) continue;
+            if (!deduped.has(key)) {
+                deduped.set(key, peer);
+            }
+        }
+
+        const peers = Array.from(deduped.values()).sort((a, b) => {
+            const nameA = (a.name || a.publicKey || a.id || '').toLowerCase();
+            const nameB = (b.name || b.publicKey || b.id || '').toLowerCase();
+            return nameA.localeCompare(nameB) || (a.id || '').localeCompare(b.id || '');
+        });
+
+        if (!this.peerSearchTerm) return peers;
+
+        const search = this.peerSearchTerm.toLowerCase();
+        return peers.filter((peer) => {
+            return [peer.name, peer.machineId, peer.publicKey, peer.id]
+                .filter(Boolean)
+                .some((value) => value.toLowerCase().includes(search));
+        });
+    }
+
+    refreshPeerList() {
+        if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+            this.send({ type: 'refresh-peers' });
+            this._identify();
+            return;
+        }
+
+        this.retryConnection();
+    }
+
+    spawnLocalClient(options = {}) {
+        if (typeof window !== 'undefined' && window.process?.type === 'renderer') {
+            const { ipcRenderer } = window.require('electron');
+            ipcRenderer.send('spawn-client', options);
+            console.log('[NetworkManager] Requested local client spawn');
+        } else {
+            console.warn('[NetworkManager] spawnLocalClient only available in Electron renderer');
+        }
+    }
+
     _renderPeerList() {
         if (!this.listContainer) return;
 
         this.listContainer.innerHTML = '';
+        const peers = this._getDisplayPeers();
 
-        if (!this.peers.length) {
+        if (this.peerCountLabel) {
+            this.peerCountLabel.textContent = `${peers.length} peer${peers.length === 1 ? '' : 's'}`;
+        }
+
+        if (!peers.length) {
             const empty = document.createElement('div');
             empty.className = 'gn-empty-state';
-            empty.textContent = 'Scanning for devices...';
+            empty.textContent = this.peerSearchTerm ? 'No peers match your search.' : 'No peers visible yet. Try Refresh.';
             this.listContainer.appendChild(empty);
             return;
         }
 
-        for (const peer of this.peers) {
+        for (const peer of peers) {
             const row = document.createElement('div');
             row.className = 'gn-peer-item';
             row.style.cursor = 'context-menu';
