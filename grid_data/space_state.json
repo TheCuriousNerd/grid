@@ -1,0 +1,88 @@
+{
+  "version": 1,
+  "savedAt": 1775783291762,
+  "activeLayer": 0,
+  "layers": {
+    "0": {
+      "spaceId": "home",
+      "layerInfo": {
+        "id": 0,
+        "name": "Home",
+        "owner": "04f133a47badfe16c75316cadfa2e4a66848709eb725e7ccbb58aa95d57cfb76115fd217ebe6357b44a02cad4d31981fb4a2874e8c4fc9a6440ad8fd8a7bf5928f",
+        "spaceId": "home",
+        "created": 1775783250897
+      },
+      "entities": [
+        {
+          "id": "4ebe0db3-e16f-4bfd-8d9c-c432f36c91a0",
+          "type": "core:cube",
+          "data": {
+            "position": {
+              "x": 0,
+              "y": 0,
+              "z": 0
+            },
+            "rotation": {
+              "x": 0.40000000000000024,
+              "y": 0.40000000000000024,
+              "z": 0
+            },
+            "color": 65280,
+            "id": "4ebe0db3-e16f-4bfd-8d9c-c432f36c91a0",
+            "scale": {
+              "x": 1,
+              "y": 1,
+              "z": 1
+            }
+          }
+        },
+        {
+          "id": "2895de71-697b-4227-9ced-9e2bb91797d1",
+          "type": "core:cube",
+          "data": {
+            "position": {
+              "x": 3,
+              "y": 1,
+              "z": 0
+            },
+            "color": 16711680,
+            "id": "2895de71-697b-4227-9ced-9e2bb91797d1",
+            "rotation": {
+              "x": 0.40000000000000024,
+              "y": 0.40000000000000024,
+              "z": 0
+            },
+            "scale": {
+              "x": 1,
+              "y": 1,
+              "z": 1
+            }
+          }
+        },
+        {
+          "id": "1fda3eee-8e32-4fd1-87f2-d349b2591505",
+          "type": "core:cube",
+          "data": {
+            "position": {
+              "x": -3,
+              "y": 1,
+              "z": 0
+            },
+            "color": 255,
+            "id": "1fda3eee-8e32-4fd1-87f2-d349b2591505",
+            "rotation": {
+              "x": 0.40000000000000024,
+              "y": 0.40000000000000024,
+              "z": 0
+            },
+            "scale": {
+              "x": 1,
+              "y": 1,
+              "z": 1
+            }
+          }
+        }
+      ]
+    }
+  }
+}

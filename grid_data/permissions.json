@@ -1,0 +1,19 @@
+{
+  "layerPermissions": {
+    "0": {
+      "mode": "whitelist",
+      "allowed": [
+        "04f133a47badfe16c75316cadfa2e4a66848709eb725e7ccbb58aa95d57cfb76115fd217ebe6357b44a02cad4d31981fb4a2874e8c4fc9a6440ad8fd8a7bf5928f"
+      ],
+      "capabilities": {
+        "canView": true,
+        "canSpawn": true,
+        "canModify": "own",
+        "canDelete": "own"
+      },
+      "users": {
+        "04f133a47badfe16c75316cadfa2e4a66848709eb725e7ccbb58aa95d57cfb76115fd217ebe6357b44a02cad4d31981fb4a2874e8c4fc9a6440ad8fd8a7bf5928f": 4
+      }
+    }
+  }
+}
