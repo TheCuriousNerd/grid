@@ -416,10 +416,15 @@ export class MainMenu {
                 const row = document.createElement('div');
                 row.className = 'mm-list-item mm-peer-row';
                 row.style.cursor = 'context-menu';
+                const quality = qualityByPeer.get(peer.id);
+                const peerMetrics = quality?.metrics || {};
+                const peerLatency = peerMetrics.latencyMs !== null && peerMetrics.latencyMs !== undefined ? `${peerMetrics.latencyMs} ms` : '--';
                 row.innerHTML = `
                     <div class="mm-peer-info">
                         <strong>${peer.name || 'Unknown'}</strong>
-                        ${peer.instanceId ? `<span class="mm-peer-id">ID: ${peer.instanceId}</span>` : peer.machineId ? `<span class="mm-peer-id">ID: ${peer.machineId.substr(0, 8)}</span>` : ''}
+                        <span class="mm-peer-id">Profile: ${peer.profileId || '--'}</span>
+                        <span class="mm-peer-id">Instance: ${peer.instanceId || '--'}</span>
+                        <span class="mm-peer-id">Latency: ${peerLatency}</span>
                     </div>
                 `;
 
@@ -430,7 +435,6 @@ export class MainMenu {
                     this._showPeerContextMenu(e.clientX, e.clientY, peer);
                 });
 
-                const quality = qualityByPeer.get(peer.id);
                 if (quality) {
                     const indicator = this._renderQualityBadge(quality.quality);
                     row.appendChild(indicator);

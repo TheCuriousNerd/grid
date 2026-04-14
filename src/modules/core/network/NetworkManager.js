@@ -784,6 +784,7 @@ export class NetworkManager {
                 top: 24px;
                 left: 24px;
                 width: 360px;
+                max-height: min(80vh, 900px);
                 background: rgba(18, 18, 24, 0.75);
                 backdrop-filter: blur(20px) saturate(180%);
                 -webkit-backdrop-filter: blur(20px) saturate(180%);
@@ -799,6 +800,8 @@ export class NetworkManager {
                             transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
                 z-index: 9999;
                 pointer-events: auto;
+                display: flex;
+                flex-direction: column;
             }
 
             .grid-network-panel.visible {
@@ -842,6 +845,9 @@ export class NetworkManager {
 
             .gn-content {
                 padding: 16px;
+                flex: 1;
+                min-height: 0;
+                overflow-y: auto;
             }
 
             .gn-description {
@@ -1222,7 +1228,10 @@ export class NetworkManager {
                 display: none;
                 align-items: center;
                 justify-content: center;
-                z-index: 10000;
+                z-index: 10001;
+                padding: 24px;
+                box-sizing: border-box;
+                overflow: hidden;
             }
 
             .gn-diagnostics.visible {
@@ -1238,8 +1247,8 @@ export class NetworkManager {
 
             .gn-d-panel {
                 position: relative;
-                width: 520px;
-                max-height: 80vh;
+                width: min(520px, calc(100vw - 48px));
+                max-height: calc(100vh - 48px);
                 background: rgba(18, 18, 28, 0.95);
                 border: 1px solid rgba(255, 255, 255, 0.08);
                 border-radius: 16px;
@@ -1248,7 +1257,9 @@ export class NetworkManager {
                 display: flex;
                 flex-direction: column;
                 gap: 12px;
-                overflow: hidden;
+                overflow-y: auto;
+                overflow-x: hidden;
+                overscroll-behavior: contain;
             }
 
             .gn-d-header {
@@ -1387,6 +1398,7 @@ export class NetworkManager {
 
     _getPeerSummary(peer) {
         const quality = this.peerQuality.get(peer.id);
+        const metrics = quality?.metrics || {};
         return {
             name: peer.name || 'Unknown User',
             profileId: peer.profileId || '--',
@@ -1397,6 +1409,9 @@ export class NetworkManager {
             discoverable: peer.discoverable !== false ? 'Visible' : 'Hidden',
             incoming: peer.allowIncomingConnections !== false ? 'Allowed' : 'Blocked',
             quality: quality?.quality || 'unknown',
+            latencyText: metrics.latencyMs !== null && metrics.latencyMs !== undefined ? `${metrics.latencyMs} ms` : '--',
+            jitterText: metrics.jitterMs !== null && metrics.jitterMs !== undefined ? `${metrics.jitterMs} ms` : '--',
+            lossText: metrics.packetLoss !== null && metrics.packetLoss !== undefined ? `${metrics.packetLoss}%` : '--',
         };
     }
 
@@ -1437,6 +1452,9 @@ export class NetworkManager {
             ['Instance', summary.instanceId],
             ['Visibility', summary.discoverable],
             ['Incoming', summary.incoming],
+            ['Latency', summary.latencyText],
+            ['Jitter', summary.jitterText],
+            ['Packet Loss', summary.lossText],
             ['Public Key', this._formatPeerIdentity(summary.publicKey, 18)],
             ['Machine', this._formatPeerIdentity(summary.machineId, 14)],
         ];
@@ -1513,6 +1531,7 @@ export class NetworkManager {
             meta.className = 'gn-peer-meta';
             meta.appendChild(this._renderPeerMetaPill('Profile', summary.profileId));
             meta.appendChild(this._renderPeerMetaPill('Instance', summary.instanceId));
+            meta.appendChild(this._renderPeerMetaPill('Latency', summary.latencyText));
             meta.appendChild(this._renderPeerMetaPill('Incoming', summary.incoming));
             info.appendChild(meta);
 
@@ -1707,7 +1726,8 @@ export class NetworkManager {
         this.diagnosticsModal.querySelector('#gn-d-retry').onclick = () => this.retryConnection();
         this.diagnosticsModal.querySelector('#gn-d-export').onclick = () => this._exportDiagnostics();
 
-        this.ui.api.addElement(this.diagnosticsModal);
+        this.diagnosticsModal.style.pointerEvents = 'auto';
+        document.body.appendChild(this.diagnosticsModal);
         this._renderDiagnostics();
     }
 

@@ -61,6 +61,7 @@ export class FriendsList {
     _createContainer() {
         this.container = document.createElement('div');
         this.container.className = 'friends-list';
+        this.container.style.display = 'none';
 
         const header = document.createElement('div');
         header.className = 'friends-header';
