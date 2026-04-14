@@ -16,6 +16,7 @@ export class NetworkManager {
         this.recentConnections = []; // Array of past peers { name, publicKey, lastSeen, ... }
         this.blockedPeers = new Set(); // Set of peer IDs we've disconnected from
         this.discoverable = true; // Whether this client is discoverable by others
+        this.allowIncomingConnections = true; // Whether this client accepts peer connections
         this.verifiedPeers = new Map(); // peerId -> publicKey (cached verified keys)
         this.rateLimits = new Map(); // key -> timestamps[]
         this.notificationCooldowns = new Map(); // key -> timestamp
@@ -68,6 +69,11 @@ export class NetworkManager {
         const savedDiscoverable = await this._loadDiscoverableSetting();
         if (savedDiscoverable !== null) {
             this.discoverable = savedDiscoverable;
+        }
+
+        const savedAllowIncomingConnections = await this._loadAllowIncomingConnectionsSetting();
+        if (savedAllowIncomingConnections !== null) {
+            this.allowIncomingConnections = savedAllowIncomingConnections;
         }
 
         // Load recent connections
@@ -172,6 +178,7 @@ export class NetworkManager {
                 ...currentUser,
                 publicKey,
                 discoverable: this.discoverable,
+                allowIncomingConnections: this.allowIncomingConnections,
                 instanceId: storageIdentity.instanceId || 'default',
                 profileId: storageIdentity.profileId || 'default'
             }
@@ -680,6 +687,16 @@ export class NetworkManager {
             </label>
         `;
 
+        const incomingToggleRow = document.createElement('div');
+        incomingToggleRow.className = 'gn-toggle-row';
+        incomingToggleRow.innerHTML = `
+            <span>Allow Incoming Peers</span>
+            <label class="gn-toggle">
+                <input type="checkbox" id="incoming-toggle-panel" ${this.allowIncomingConnections ? 'checked' : ''}>
+                <span class="gn-toggle-slider"></span>
+            </label>
+        `;
+
         const searchRow = document.createElement('div');
         searchRow.className = 'gn-search-row';
         this.searchInput = document.createElement('input');
@@ -699,6 +716,7 @@ export class NetworkManager {
         content.appendChild(description);
         content.appendChild(controlsRow);
         content.appendChild(toggleRow);
+        content.appendChild(incomingToggleRow);
         content.appendChild(searchRow);
         content.appendChild(this.listContainer);
 
@@ -744,6 +762,12 @@ export class NetworkManager {
         toggle.checked = this.discoverable;
         toggle.onchange = async () => {
             await this.setDiscoverable(toggle.checked);
+        };
+
+        const incomingToggle = incomingToggleRow.querySelector('#incoming-toggle-panel');
+        incomingToggle.checked = this.allowIncomingConnections;
+        incomingToggle.onchange = async () => {
+            await this.setAllowIncomingConnections(incomingToggle.checked);
         };
     }
 
@@ -920,6 +944,97 @@ export class NetworkManager {
                 font-size: 10px;
                 color: rgba(255, 255, 255, 0.4);
                 font-family: 'Monaco', monospace;
+            }
+
+            .gn-peer-meta {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 6px;
+                margin-top: 4px;
+            }
+
+            .gn-peer-meta-pill {
+                font-size: 10px;
+                color: rgba(255, 255, 255, 0.72);
+                background: rgba(255, 255, 255, 0.06);
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 999px;
+                padding: 3px 7px;
+                line-height: 1.2;
+            }
+
+            .gn-peer-extra {
+                margin-top: 4px;
+                font-size: 10px;
+                color: rgba(255, 255, 255, 0.45);
+                font-family: 'Monaco', monospace;
+            }
+
+            .gn-peer-actions {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                margin-left: 12px;
+            }
+
+            .gn-peer-details-list {
+                display: flex;
+                flex-direction: column;
+                gap: 10px;
+            }
+
+            .gn-peer-detail-card {
+                background: rgba(255, 255, 255, 0.03);
+                border: 1px solid rgba(255, 255, 255, 0.06);
+                border-radius: 12px;
+                padding: 12px;
+            }
+
+            .gn-peer-detail-header {
+                display: flex;
+                justify-content: space-between;
+                align-items: flex-start;
+                gap: 10px;
+                margin-bottom: 8px;
+            }
+
+            .gn-peer-detail-title {
+                font-size: 13px;
+                font-weight: 600;
+                color: #fff;
+            }
+
+            .gn-peer-detail-sub {
+                margin-top: 3px;
+                font-size: 11px;
+                color: rgba(255, 255, 255, 0.55);
+                font-family: 'Monaco', monospace;
+            }
+
+            .gn-peer-detail-grid {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 8px;
+            }
+
+            .gn-peer-detail-stat {
+                background: rgba(255, 255, 255, 0.03);
+                border-radius: 10px;
+                padding: 8px;
+            }
+
+            .gn-peer-detail-label {
+                font-size: 10px;
+                letter-spacing: 0.4px;
+                color: rgba(255, 255, 255, 0.5);
+                text-transform: uppercase;
+                margin-bottom: 4px;
+            }
+
+            .gn-peer-detail-value {
+                font-size: 11px;
+                color: rgba(255, 255, 255, 0.88);
+                word-break: break-word;
             }
 
             .gn-ping-btn {
@@ -1258,6 +1373,88 @@ export class NetworkManager {
         });
     }
 
+    _getPeerLabel(peer, fallback = '--') {
+        return peer || fallback;
+    }
+
+    _formatPeerIdentity(value, max = 12) {
+        if (!value) return '--';
+        if (value.length <= max) return value;
+        const head = value.slice(0, Math.max(4, Math.floor(max / 2)));
+        const tail = value.slice(-4);
+        return `${head}…${tail}`;
+    }
+
+    _getPeerSummary(peer) {
+        const quality = this.peerQuality.get(peer.id);
+        return {
+            name: peer.name || 'Unknown User',
+            profileId: peer.profileId || '--',
+            instanceId: peer.instanceId || '--',
+            publicKey: peer.publicKey || '--',
+            sessionId: peer.id || '--',
+            machineId: peer.machineId || '--',
+            discoverable: peer.discoverable !== false ? 'Visible' : 'Hidden',
+            incoming: peer.allowIncomingConnections !== false ? 'Allowed' : 'Blocked',
+            quality: quality?.quality || 'unknown',
+        };
+    }
+
+    _renderPeerMetaPill(label, value) {
+        const pill = document.createElement('div');
+        pill.className = 'gn-peer-meta-pill';
+        pill.textContent = `${label}: ${value}`;
+        return pill;
+    }
+
+    _renderPeerDiagnosticsCard(peer) {
+        const summary = this._getPeerSummary(peer);
+        const card = document.createElement('div');
+        card.className = 'gn-peer-detail-card';
+
+        const header = document.createElement('div');
+        header.className = 'gn-peer-detail-header';
+
+        const titleWrap = document.createElement('div');
+        const title = document.createElement('div');
+        title.className = 'gn-peer-detail-title';
+        title.textContent = summary.name;
+        const sub = document.createElement('div');
+        sub.className = 'gn-peer-detail-sub';
+        sub.textContent = `session ${this._formatPeerIdentity(summary.sessionId, 14)}`;
+        titleWrap.appendChild(title);
+        titleWrap.appendChild(sub);
+        header.appendChild(titleWrap);
+
+        const qualityBadge = this._renderQualityBadge(summary.quality);
+        header.appendChild(qualityBadge);
+        card.appendChild(header);
+
+        const grid = document.createElement('div');
+        grid.className = 'gn-peer-detail-grid';
+        const fields = [
+            ['Profile', summary.profileId],
+            ['Instance', summary.instanceId],
+            ['Visibility', summary.discoverable],
+            ['Incoming', summary.incoming],
+            ['Public Key', this._formatPeerIdentity(summary.publicKey, 18)],
+            ['Machine', this._formatPeerIdentity(summary.machineId, 14)],
+        ];
+
+        for (const [label, value] of fields) {
+            const stat = document.createElement('div');
+            stat.className = 'gn-peer-detail-stat';
+            stat.innerHTML = `
+                <div class="gn-peer-detail-label">${label}</div>
+                <div class="gn-peer-detail-value">${value || '--'}</div>
+            `;
+            grid.appendChild(stat);
+        }
+
+        card.appendChild(grid);
+        return card;
+    }
+
     refreshPeerList() {
         if (this.ws && this.ws.readyState === WebSocket.OPEN) {
             this.send({ type: 'refresh-peers' });
@@ -1301,25 +1498,40 @@ export class NetworkManager {
             row.className = 'gn-peer-item';
             row.style.cursor = 'context-menu';
 
+            const summary = this._getPeerSummary(peer);
+
             const info = document.createElement('div');
             info.className = 'gn-peer-info';
 
             const name = document.createElement('div');
-            name.textContent = peer.name || 'Unknown User';
+            name.textContent = summary.name;
             name.className = 'gn-peer-name';
 
             info.appendChild(name);
+
+            const meta = document.createElement('div');
+            meta.className = 'gn-peer-meta';
+            meta.appendChild(this._renderPeerMetaPill('Profile', summary.profileId));
+            meta.appendChild(this._renderPeerMetaPill('Instance', summary.instanceId));
+            meta.appendChild(this._renderPeerMetaPill('Incoming', summary.incoming));
+            info.appendChild(meta);
+
+            const extra = document.createElement('div');
+            extra.className = 'gn-peer-extra';
+            extra.textContent = `key ${this._formatPeerIdentity(summary.publicKey, 18)} • id ${this._formatPeerIdentity(summary.sessionId, 14)}`;
+            info.appendChild(extra);
 
             // Location Indicator
             if (peer.machineId) {
                 const location = document.createElement('div');
                 location.className = 'gn-peer-machine';
                 // TODO: Add " (This Machine)" if matches self
-                location.textContent = `ID: ${peer.machineId.substr(0, 6)}`;
+                location.textContent = `Machine: ${this._formatPeerIdentity(peer.machineId, 10)}`;
                 info.appendChild(location);
             }
 
             const actions = document.createElement('div');
+            actions.className = 'gn-peer-actions';
 
             const pingBtn = document.createElement('button');
             pingBtn.textContent = 'Ping';
@@ -1382,6 +1594,22 @@ export class NetworkManager {
         console.log(`Network discoverability set to: ${value}`);
         // Persist to storage
         await this._saveDiscoverableSetting(value);
+    }
+
+    async setAllowIncomingConnections(value) {
+        this.allowIncomingConnections = value;
+        this.send({
+            type: 'incoming-connections',
+            payload: { allowIncomingConnections: value }
+        });
+        if (!value) {
+            this.peers = [];
+            this._updateRemoteUsers();
+            this._renderPeerList();
+        } else {
+            this.refreshPeerList();
+        }
+        await this._saveAllowIncomingConnectionsSetting(value);
     }
 
     toggle() {
@@ -1462,6 +1690,10 @@ export class NetworkManager {
                 <div class="gn-d-actions">
                     <button class="gn-widget-btn primary" id="gn-d-retry">Retry now</button>
                     <button class="gn-widget-btn" id="gn-d-export">Export log</button>
+                </div>
+                <div class="gn-d-card">
+                    <div class="gn-d-label">Peer snapshot</div>
+                    <div class="gn-peer-details-list" id="gn-peer-details"></div>
                 </div>
                 <div class="gn-d-card">
                     <div class="gn-d-label">Recent events</div>
@@ -1699,12 +1931,28 @@ export class NetworkManager {
         const jitter = this.diagnosticsModal.querySelector('#gn-m-jitter');
         const loss = this.diagnosticsModal.querySelector('#gn-m-loss');
         const reconnects = this.diagnosticsModal.querySelector('#gn-m-reconnects');
+        const peerDetails = this.diagnosticsModal.querySelector('#gn-peer-details');
         const logList = this.diagnosticsModal.querySelector('#gn-log-list');
 
         latency.textContent = this.metrics.latencyMs !== null ? `${this.metrics.latencyMs} ms` : '--';
         jitter.textContent = `${this.metrics.jitterMs} ms`;
         loss.textContent = `${this.metrics.packetLoss}%`;
         reconnects.textContent = `${this.metrics.reconnectAttempts}`;
+
+        if (peerDetails) {
+            peerDetails.innerHTML = '';
+            const peers = this._getDisplayPeers();
+            if (!peers.length) {
+                const empty = document.createElement('div');
+                empty.className = 'gn-empty-state';
+                empty.textContent = 'No peers visible for this instance.';
+                peerDetails.appendChild(empty);
+            } else {
+                peers.forEach((peer) => {
+                    peerDetails.appendChild(this._renderPeerDiagnosticsCard(peer));
+                });
+            }
+        }
 
         if (logList) {
             logList.innerHTML = '';
@@ -1733,6 +1981,7 @@ export class NetworkManager {
         const payload = {
             exportedAt: new Date().toISOString(),
             metrics: { ...this.metrics, health: this.connectionHealth },
+            peers: this._getDisplayPeers().map(peer => this._getPeerSummary(peer)),
             events: this.diagnosticsLog
         };
         const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
@@ -2184,6 +2433,31 @@ export class NetworkManager {
             return settings.discoverable;
         } catch (e) {
             console.error('[Network] Failed to load discoverable setting:', e);
+        }
+        return null;
+    }
+
+    async _saveAllowIncomingConnectionsSetting(value) {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.setUserSetting) return;
+
+        try {
+            await storage.api.setUserSetting('allowIncomingConnections', value);
+            console.log(`[Network] Allow incoming connections preference saved: ${value}`);
+        } catch (e) {
+            console.error('[Network] Failed to save allow incoming connections setting:', e);
+        }
+    }
+
+    async _loadAllowIncomingConnectionsSetting() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.getUserSettings) return null;
+
+        try {
+            const settings = await storage.api.getUserSettings();
+            return settings.allowIncomingConnections;
+        } catch (e) {
+            console.error('[Network] Failed to load allow incoming connections setting:', e);
         }
         return null;
     }

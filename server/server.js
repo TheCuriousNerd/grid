@@ -106,13 +106,37 @@ export function startServer(preferredPort = 312, customDataDir = null, instanceI
     const clients = new Map();
 
     const getClientInstanceId = (client) => client?.user?.instanceId || 'default';
+    const canAcceptIncomingConnections = (client) => client?.user?.allowIncomingConnections !== false;
+    const canClientSeePeer = (viewerClient, peerClient) => {
+        if (!viewerClient || !peerClient) return false;
+        if (viewerClient.ws === peerClient.ws) return false;
+        if (viewerClient.discoverable === false || peerClient.discoverable === false) return false;
+        if (getClientInstanceId(viewerClient) !== getClientInstanceId(peerClient)) return false;
+        if (!canAcceptIncomingConnections(viewerClient)) return false;
+        if (!canAcceptIncomingConnections(peerClient)) return false;
+        return true;
+    };
     const getPeersForClient = (ws) => {
         const currentClient = clients.get(ws);
-        const currentInstanceId = getClientInstanceId(currentClient);
 
         return Array.from(clients.values())
-            .filter(c => c.ws !== ws && c.discoverable !== false && getClientInstanceId(c) === currentInstanceId)
+            .filter(c => canClientSeePeer(currentClient, c))
             .map(c => ({ ...c.user, id: c.id }));
+    };
+
+    const syncInstancePeerLists = (sourceWs = null) => {
+        const sourceClient = sourceWs ? clients.get(sourceWs) : null;
+        const sourceInstanceId = getClientInstanceId(sourceClient);
+
+        Array.from(clients.values())
+            .filter(client => !sourceWs || getClientInstanceId(client) === sourceInstanceId)
+            .forEach((client) => {
+                if (client.ws.readyState !== 1) return;
+                client.ws.send(JSON.stringify({
+                    type: 'peer-list',
+                    payload: { peers: getPeersForClient(client.ws) }
+                }));
+            });
     };
 
     const broadcastToInstance = (msg, sourceWs = null) => {
@@ -123,8 +147,8 @@ export function startServer(preferredPort = 312, customDataDir = null, instanceI
         wss.clients.forEach((client) => {
             if (client === sourceWs || client.readyState !== 1) return;
             const clientData = clients.get(client);
-            if (!clientData || clientData.discoverable === false) return;
-            if (getClientInstanceId(clientData) !== sourceInstanceId) return;
+            if (!clientData || !sourceClient) return;
+            if (!canClientSeePeer(clientData, sourceClient)) return;
             client.send(data);
         });
     };
@@ -244,6 +268,7 @@ export function startServer(preferredPort = 312, customDataDir = null, instanceI
                             payload: { id: clientId, ...msg.payload }
                         }, ws);
                     }
+                    syncInstancePeerLists(ws);
                 } else if (msg.type === 'visibility') {
                     // Handle discoverability toggle
                     const client = clients.get(ws);
@@ -284,13 +309,21 @@ export function startServer(preferredPort = 312, customDataDir = null, instanceI
                             // Always send current discoverable peers to this client (refresh)
                             const peersForClient = getPeersForClient(ws);
                             console.log(`[Server] Sending ${peersForClient.length} peers to ${clientId}`);
-                            peersForClient.forEach(c => {
-                                ws.send(JSON.stringify({
-                                    type: 'peer-joined',
-                                    payload: { id: c.id, ...c }
-                                }));
-                            });
+                            ws.send(JSON.stringify({
+                                type: 'peer-list',
+                                payload: { peers: peersForClient }
+                            }));
                         }
+                        syncInstancePeerLists(ws);
+                    }
+                } else if (msg.type === 'incoming-connections') {
+                    const client = clients.get(ws);
+                    if (client) {
+                        client.user = {
+                            ...client.user,
+                            allowIncomingConnections: msg.payload?.allowIncomingConnections !== false
+                        };
+                        syncInstancePeerLists(ws);
                     }
                 } else if (msg.type === 'refresh-peers') {
                     const client = clients.get(ws);
@@ -303,7 +336,8 @@ export function startServer(preferredPort = 312, customDataDir = null, instanceI
                 } else if (msg.type === 'ping') {
                     if (msg.targetId) {
                         const target = Array.from(clients.values()).find(c => c.id === msg.targetId);
-                        if (target) {
+                        const sourceClient = clients.get(ws);
+                        if (target && canClientSeePeer(target, sourceClient)) {
                             target.ws.send(JSON.stringify({
                                 type: 'ping',
                                 from: clientId
@@ -320,7 +354,8 @@ export function startServer(preferredPort = 312, customDataDir = null, instanceI
                     // Send message to specific peer
                     if (msg.targetId) {
                         const target = Array.from(clients.values()).find(c => c.id === msg.targetId);
-                        if (target) {
+                        const sourceClient = clients.get(ws);
+                        if (target && canClientSeePeer(target, sourceClient)) {
                             target.ws.send(JSON.stringify({
                                 type: 'direct-message',
                                 from: clientId,
@@ -333,16 +368,10 @@ export function startServer(preferredPort = 312, customDataDir = null, instanceI
                     const senderClient = clients.get(ws);
                     const senderId = senderClient?.id || clientId;
 
-                    const senderInstanceId = getClientInstanceId(senderClient);
                     wss.clients.forEach((client) => {
                         if (client !== ws && client.readyState === 1) {
                             const clientData = clients.get(client);
-                            // Don't send to non-discoverable clients (stealth mode)
-                            if (clientData?.discoverable === false) {
-                                console.log(`[Broadcast] Skipping non-discoverable client ${clientData?.id}`);
-                                return;
-                            }
-                            if (getClientInstanceId(clientData) !== senderInstanceId) {
+                            if (!canClientSeePeer(clientData, senderClient)) {
                                 return;
                             }
                             // Check if sender is blocked by recipient
@@ -396,6 +425,7 @@ export function startServer(preferredPort = 312, customDataDir = null, instanceI
                     }, ws);
                 }
                 clients.delete(ws);
+                syncInstancePeerLists();
             }
         });
     });

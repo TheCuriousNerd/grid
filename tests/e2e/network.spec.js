@@ -1,8 +1,10 @@
 import { test, expect } from '@playwright/test';
 
-async function waitForGrid(page) {
-  await page.goto('/');
+async function waitForGrid(page, params = {}) {
+  const query = new URLSearchParams(params).toString();
+  await page.goto('/' + (query ? '?' + query : ''));
   await page.waitForFunction(() => Boolean(window.__grid));
+  await page.waitForFunction(() => Boolean(window.__grid?.modules?.get?.('core.network')));
   await page.waitForFunction(() => {
     const network = window.__grid?.modules?.get?.('core.network');
     return network?.api?.getConnectionStatus?.() === 'connected';
@@ -58,6 +60,39 @@ test('three isolated browser clients form a consistent peer list', async ({ brow
 
   // Cleanup
   await Promise.all(contexts.map(ctx => ctx.close()));
+});
+
+test('network menu and diagnostics show richer peer details', async ({ browser }) => {
+  const alice = await browser.newContext();
+  const bob = await browser.newContext();
+
+  const alicePage = await alice.newPage();
+  const bobPage = await bob.newPage();
+
+  await waitForGrid(alicePage, { instanceId: 'network-peer-details', profileId: 'alice-details' });
+  await waitForGrid(bobPage, { instanceId: 'network-peer-details', profileId: 'bob-details' });
+
+  await expect.poll(async () => {
+    return alicePage.evaluate(() => window.__grid.modules.get('core.network').api.getPeers().length);
+  }).toBe(1);
+
+  await alicePage.evaluate(() => {
+    const network = window.__grid.modules.get('core.network');
+    network.api.toggle();
+    network.api.openDiagnostics();
+  });
+
+  await expect.poll(async () => {
+    return alicePage.locator('.gn-peer-item').count();
+  }).toBe(1);
+
+  await expect(alicePage.locator('.gn-peer-item')).toContainText('bob-details');
+  await expect(alicePage.locator('.gn-peer-item')).toContainText('network-peer-details');
+  await expect(alicePage.locator('#gn-peer-details')).toContainText('bob-details');
+  await expect(alicePage.locator('#gn-peer-details')).toContainText('network-peer-details');
+
+  await alice.close();
+  await bob.close();
 });
 
 test('query params can point a client at an explicit network endpoint', async ({ page }) => {

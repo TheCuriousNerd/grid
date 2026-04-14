@@ -305,6 +305,7 @@ export class MainMenu {
         const health = metrics.health || net.api.getConnectionHealth?.();
         const peers = net.api.getPeers();
         const discoverable = net.api.getDiscoverable();
+        const allowIncomingConnections = net.api.getAllowIncomingConnections ? net.api.getAllowIncomingConnections() : true;
 
         // Connection Status
         const statusPanel = document.createElement('div');
@@ -347,6 +348,13 @@ export class MainMenu {
                     <span class="mm-toggle-slider"></span>
                 </label>
             </div>
+            <div class="mm-toggle-row">
+                <span>Allow Incoming Peers</span>
+                <label class="mm-toggle">
+                    <input type="checkbox" id="incoming-toggle" ${allowIncomingConnections ? 'checked' : ''}>
+                    <span class="mm-toggle-slider"></span>
+                </label>
+            </div>
             <div class="mm-network-actions">
                 <button class="mm-btn" id="mm-network-retry">Retry now</button>
                 <button class="mm-btn" id="mm-network-refresh">Refresh List</button>
@@ -360,6 +368,12 @@ export class MainMenu {
         const toggle = statusPanel.querySelector('#discoverable-toggle');
         toggle.onchange = async () => {
             await net.api.setDiscoverable(toggle.checked);
+        };
+
+        const incomingToggle = statusPanel.querySelector('#incoming-toggle');
+        incomingToggle.onchange = async () => {
+            await net.api.setAllowIncomingConnections?.(incomingToggle.checked);
+            this.renderNetworkContent();
         };
 
         const retryBtn = statusPanel.querySelector('#mm-network-retry');

@@ -107,6 +107,7 @@ export class StorageManager {
     static get USER_SETTINGS_DEFAULTS() {
         return {
             discoverable: true,
+            allowIncomingConnections: true,
             startupLocation: 'layer0',
             friends: [],
             friendRequests: {

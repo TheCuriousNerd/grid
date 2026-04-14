@@ -17,6 +17,8 @@ export default {
         this.api.pingPeer = this.api.pingPeer.bind(this);
         this.api.getDiscoverable = this.api.getDiscoverable.bind(this);
         this.api.setDiscoverable = this.api.setDiscoverable.bind(this);
+        this.api.getAllowIncomingConnections = this.api.getAllowIncomingConnections.bind(this);
+        this.api.setAllowIncomingConnections = this.api.setAllowIncomingConnections.bind(this);
         this.api.getClientId = this.api.getClientId.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
@@ -77,6 +79,14 @@ export default {
 
         async setDiscoverable(value) {
             await this.manager.setDiscoverable(value);
+        },
+
+        getAllowIncomingConnections() {
+            return this.manager.allowIncomingConnections;
+        },
+
+        async setAllowIncomingConnections(value) {
+            await this.manager.setAllowIncomingConnections(value);
         },
 
         getClientId() {

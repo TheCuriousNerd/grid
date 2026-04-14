@@ -71,3 +71,86 @@ test('storage identity exposes instance and profile ids', async ({ browser }) =>
 
     await context.close();
 });
+
+test('disconnecting a peer removes them until the list is refreshed', async ({ browser }) => {
+    const aliceContext = await browser.newContext();
+    const bobContext = await browser.newContext();
+    const alicePage = await aliceContext.newPage();
+    const bobPage = await bobContext.newPage();
+
+    await waitForGrid(alicePage, { instanceId: 'disconnect-check', profileId: 'alice' });
+    await waitForGrid(bobPage, { instanceId: 'disconnect-check', profileId: 'bob' });
+
+    await expect.poll(async () => {
+        return await alicePage.evaluate(() => window.__grid.modules.get('core.network').api.getPeers().length);
+    }).toBe(1);
+
+    await alicePage.evaluate(() => {
+        const network = window.__grid.modules.get('core.network');
+        const peer = network.api.getPeers()[0];
+        network.api.disconnectPeer(peer.id);
+    });
+
+    await expect.poll(async () => {
+        return await alicePage.evaluate(() => window.__grid.modules.get('core.network').api.getPeers().length);
+    }).toBe(0);
+
+    await alicePage.evaluate(() => {
+        window.__grid.modules.get('core.network').api.refreshPeerList();
+    });
+
+    await expect.poll(async () => {
+        return await alicePage.evaluate(() => window.__grid.modules.get('core.network').api.getPeers().length);
+    }).toBe(1);
+
+    await aliceContext.close();
+    await bobContext.close();
+});
+
+test('incoming peer connections can be disabled per profile', async ({ browser }) => {
+    const aliceContext = await browser.newContext();
+    const bobContext = await browser.newContext();
+    const alicePage = await aliceContext.newPage();
+    const bobPage = await bobContext.newPage();
+
+    await waitForGrid(alicePage, { instanceId: 'incoming-off', profileId: 'alice-incoming' });
+    await waitForGrid(bobPage, { instanceId: 'incoming-off', profileId: 'bob-incoming' });
+
+    await alicePage.evaluate(async () => {
+        await window.__grid.modules.get('core.network').api.setAllowIncomingConnections(true);
+    });
+    await bobPage.evaluate(async () => {
+        await window.__grid.modules.get('core.network').api.setAllowIncomingConnections(true);
+    });
+
+    await expect.poll(async () => {
+        return await alicePage.evaluate(() => window.__grid.modules.get('core.network').api.getPeers().length);
+    }).toBe(1);
+
+    await bobPage.evaluate(async () => {
+        await window.__grid.modules.get('core.network').api.setAllowIncomingConnections(false);
+    });
+
+    await expect.poll(async () => {
+        return await alicePage.evaluate(() => window.__grid.modules.get('core.network').api.getPeers().length);
+    }).toBe(0);
+
+    await expect.poll(async () => {
+        return await bobPage.evaluate(() => window.__grid.modules.get('core.network').api.getPeers().length);
+    }).toBe(0);
+
+    await bobPage.evaluate(async () => {
+        await window.__grid.modules.get('core.network').api.setAllowIncomingConnections(true);
+    });
+
+    await expect.poll(async () => {
+        return await alicePage.evaluate(() => window.__grid.modules.get('core.network').api.getPeers().length);
+    }).toBe(1);
+
+    await expect.poll(async () => {
+        return await bobPage.evaluate(() => window.__grid.modules.get('core.network').api.getPeers().length);
+    }).toBe(1);
+
+    await aliceContext.close();
+    await bobContext.close();
+});
