@@ -2,3 +2,11 @@
 /node_modules
 /dist-electron
 .DS_Store
+
+# Per-install runtime data (identity, layer state, permissions, blobs).
+# Never commit: it carries machine/identity-specific state that breaks
+# other installs (e.g. stale layer owners denying access).
+/grid_data
+
+# Personal Claude Code permission settings
+.claude/settings.local.json

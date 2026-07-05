@@ -18,6 +18,9 @@ export default {
         this.api.save = this.api.save.bind(this);
         this.api.load = this.api.load.bind(this);
         this.api.listFiles = this.api.listFiles.bind(this);
+        this.api.saveBlob = this.api.saveBlob.bind(this);
+        this.api.loadBlob = this.api.loadBlob.bind(this);
+        this.api.hasBlob = this.api.hasBlob.bind(this);
         this.api.getUserSettings = this.api.getUserSettings.bind(this);
         this.api.setUserSetting = this.api.setUserSetting.bind(this);
 
@@ -62,6 +65,19 @@ export default {
 
         async listFiles() {
             return await this.manager.listFiles();
+        },
+
+        // Content-addressed blob storage (shared file bytes)
+        async saveBlob(hash, blob) {
+            return await this.manager.saveBlob(hash, blob);
+        },
+
+        async loadBlob(hash) {
+            return await this.manager.loadBlob(hash);
+        },
+
+        async hasBlob(hash) {
+            return await this.manager.hasBlob(hash);
         },
 
         // User settings with defaults

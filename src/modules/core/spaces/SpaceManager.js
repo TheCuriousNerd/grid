@@ -34,10 +34,17 @@ export class SpaceManager {
         this.persistTimer = null;
         this.pendingLayerRequests = new Map();
 
+        // While > 0, entity spawn/remove events are bulk operations (layer
+        // loads/unloads, remote deltas) and must not be re-broadcast to peers.
+        this._syncSuspendDepth = 0;
+
         this._onEntitySpawned = this._onEntitySpawned.bind(this);
         this._onEntityRemoved = this._onEntityRemoved.bind(this);
         this._onLayerRequest = this._onLayerRequest.bind(this);
         this._onLayerResponse = this._onLayerResponse.bind(this);
+        this._onRemoteEntityBroadcast = this._onRemoteEntityBroadcast.bind(this);
+        this._onLayerEntityRequest = this._onLayerEntityRequest.bind(this);
+        this._onLayerEntityResponse = this._onLayerEntityResponse.bind(this);
     }
 
     async init() {
@@ -193,19 +200,24 @@ export class SpaceManager {
         const isLayerActive = (layer === this.activeLayer);
 
         if (definition.entities && entitiesModule) {
-            for (const entityDef of definition.entities) {
-                // Spawn the entity
-                const entity = await entitiesModule.api.spawn(entityDef.type, entityDef.data);
+            this._syncSuspendDepth++;
+            try {
+                for (const entityDef of definition.entities) {
+                    // Spawn the entity
+                    const entity = await entitiesModule.api.spawn(entityDef.type, entityDef.data);
 
-                if (entity) {
-                    // Track it
-                    this.layerEntities.get(layer).add(entity.id);
+                    if (entity) {
+                        // Track it
+                        this.layerEntities.get(layer).add(entity.id);
 
-                    // Set visibility based on active layer
-                    if (entity.mesh) {
-                        entity.mesh.visible = isLayerActive;
+                        // Set visibility based on active layer
+                        if (entity.mesh) {
+                            entity.mesh.visible = isLayerActive;
+                        }
                     }
                 }
+            } finally {
+                this._syncSuspendDepth--;
             }
         }
 
@@ -233,8 +245,13 @@ export class SpaceManager {
         const entityIds = this.layerEntities.get(layer);
 
         if (entitiesModule) {
-            for (const id of entityIds) {
-                entitiesModule.api.remove(id);
+            this._syncSuspendDepth++;
+            try {
+                for (const id of entityIds) {
+                    entitiesModule.api.remove(id);
+                }
+            } finally {
+                this._syncSuspendDepth--;
             }
         }
 
@@ -456,6 +473,9 @@ export class SpaceManager {
     _onEntitySpawned({ entity }) {
         if (!entity || !this._shouldTrackEntity(entity)) return;
 
+        // Bulk operations (layer loads, remote deltas) track entities themselves.
+        if (this._syncSuspendDepth > 0) return;
+
         // Already tracked in some layer.
         for (const ids of this.layerEntities.values()) {
             if (ids.has(entity.id)) {
@@ -473,15 +493,25 @@ export class SpaceManager {
         if (targetLayer >= 0) {
             this._schedulePersist();
         }
+
+        if (this.context.type === 'visiting') {
+            this._sendEntityRequest('spawn', { entity: this._serializeEntity(entity) });
+        } else {
+            this._broadcastEntityDelta('spawn', { entity: this._serializeEntity(entity) });
+        }
     }
 
     _onEntityRemoved({ id }) {
         if (!id) return;
 
+        let removedFromActiveLayer = false;
         let changed = false;
         for (const [layerId, ids] of this.layerEntities.entries()) {
             if (ids.delete(id)) {
                 changed = true;
+                if (layerId === this.activeLayer) {
+                    removedFromActiveLayer = true;
+                }
                 if (layerId >= 0) {
                     this._schedulePersist();
                 }
@@ -491,6 +521,309 @@ export class SpaceManager {
         if (changed) {
             this._schedulePersist();
         }
+
+        if (removedFromActiveLayer && this._syncSuspendDepth === 0) {
+            if (this.context.type === 'visiting') {
+                this._sendEntityRequest('remove', { entityId: id });
+            } else {
+                this._broadcastEntityDelta('remove', { entityId: id });
+            }
+        }
+    }
+
+    // Called after an entity's transform was changed locally (e.g. move tool)
+    // so the change is persisted and synced.
+    commitEntityTransform(entityId) {
+        const entitiesModule = this.grid.modules.get('core.entities');
+        const entity = entitiesModule?.api?.get?.(entityId);
+        if (!entity) return;
+
+        const tracked = this.layerEntities.get(this.activeLayer);
+        if (!tracked?.has(entityId)) return;
+
+        if (this.activeLayer >= 0) {
+            this._schedulePersist();
+        }
+
+        const payload = {
+            entityId,
+            position: { x: entity.position.x, y: entity.position.y, z: entity.position.z },
+            rotation: { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z }
+        };
+
+        if (this.context.type === 'visiting') {
+            this._sendEntityRequest('move', payload);
+        } else {
+            this._broadcastEntityDelta('move', payload);
+        }
+    }
+
+    // --- Live entity sync ---
+    // Broadcasts spawn/remove/move deltas for the layer the local user is editing
+    // so peers viewing the same space (plaza) or visiting this layer stay in sync.
+    // Edits made while visiting go through _sendEntityRequest instead, so the
+    // owner can permission-check and rebroadcast them authoritatively.
+    _broadcastEntityDelta(action, payload) {
+        const network = this.grid.modules.get('core.network');
+        if (!network?.api?.broadcast) return;
+        if (network.api.getConnectionStatus?.() !== 'connected') return;
+
+        let scope;
+        if (this.context.type === 'plaza') {
+            scope = { context: 'plaza' };
+        } else if (this.context.type === 'personal' && this.activeLayer >= 0) {
+            const users = this.grid.modules.get('core.users');
+            const publicKey = users?.api?.getCurrentUser?.()?.publicKey;
+            if (!publicKey) return;
+            scope = { context: 'layer', ownerPublicKey: publicKey, layerId: this.activeLayer };
+        } else {
+            return;
+        }
+
+        network.api.broadcast({ type: 'layer-entity', action, ...scope, ...payload });
+    }
+
+    _onRemoteEntityBroadcast(msg) {
+        if (msg?.data?.type !== 'layer-entity') return;
+        this._applyRemoteEntityDelta(msg.data).catch((e) => {
+            console.error('[Spaces] Failed to apply remote entity delta:', e);
+        });
+    }
+
+    _resolveRemoteDeltaLayer(delta) {
+        if (delta.context === 'plaza') {
+            return this.context.type === 'plaza' ? PLAZA_LAYER : null;
+        }
+
+        if (delta.context === 'layer') {
+            const sameOwner = this.context.owner === delta.ownerPublicKey;
+            const sameLayer = this.context.targetLayer === (delta.layerId ?? 0);
+            if (this.context.type === 'visiting' && sameOwner && sameLayer) {
+                return VISITING_LAYER;
+            }
+            return null;
+        }
+
+        return null;
+    }
+
+    async _applyRemoteEntityDelta(delta) {
+        const targetLayer = this._resolveRemoteDeltaLayer(delta);
+        if (targetLayer === null) return;
+
+        await this._applyDeltaLive(delta, targetLayer);
+    }
+
+    // Apply a spawn/remove/move delta to a layer that is loaded in memory.
+    async _applyDeltaLive(delta, layerId) {
+        const entitiesModule = this.grid.modules.get('core.entities');
+        if (!entitiesModule?.api) return;
+
+        this._syncSuspendDepth++;
+        try {
+            if (delta.action === 'spawn' && delta.entity?.id && delta.entity.type) {
+                if (entitiesModule.api.get(delta.entity.id)) return;
+
+                const entity = await entitiesModule.api.spawn(delta.entity.type, {
+                    ...(delta.entity.data || {}),
+                    id: delta.entity.id
+                });
+                if (!entity) return;
+
+                if (!this.layerEntities.has(layerId)) {
+                    this.layerEntities.set(layerId, new Set());
+                }
+                this.layerEntities.get(layerId).add(entity.id);
+                if (entity.mesh) {
+                    entity.mesh.visible = layerId === this.activeLayer;
+                }
+            } else if (delta.action === 'remove' && delta.entityId) {
+                if (this.layerEntities.get(layerId)?.has(delta.entityId)) {
+                    entitiesModule.api.remove(delta.entityId);
+                }
+            } else if (delta.action === 'move' && delta.entityId) {
+                if (!this.layerEntities.get(layerId)?.has(delta.entityId)) return;
+                const entity = entitiesModule.api.get(delta.entityId);
+                if (!entity) return;
+
+                if (delta.position) {
+                    entity.position.set(delta.position.x || 0, delta.position.y || 0, delta.position.z || 0);
+                }
+                if (delta.rotation) {
+                    entity.rotation.set(delta.rotation.x || 0, delta.rotation.y || 0, delta.rotation.z || 0);
+                }
+            }
+        } finally {
+            this._syncSuspendDepth--;
+        }
+
+        if (layerId >= 0) {
+            this._schedulePersist();
+        }
+    }
+
+    // Apply a delta to a layer that is only present in persisted state
+    // (e.g. a visitor edits our layer 0 while we are in the plaza and the
+    // layer is not currently loaded).
+    _applyDeltaCold(delta, layerId) {
+        if (!this.persistedState) {
+            this.persistedState = { version: 1, savedAt: Date.now(), activeLayer: 0, layers: {} };
+        }
+        if (!this.persistedState.layers) {
+            this.persistedState.layers = {};
+        }
+
+        const snapshot = this.persistedState.layers[layerId] || {
+            spaceId: null,
+            layerInfo: this.layerInfo.get(layerId) || null,
+            entities: []
+        };
+        this.persistedState.layers[layerId] = snapshot;
+        if (!Array.isArray(snapshot.entities)) {
+            snapshot.entities = [];
+        }
+
+        if (delta.action === 'spawn' && delta.entity?.id) {
+            if (!snapshot.entities.some(e => e.id === delta.entity.id)) {
+                snapshot.entities.push(delta.entity);
+            }
+        } else if (delta.action === 'remove' && delta.entityId) {
+            snapshot.entities = snapshot.entities.filter(e => e.id !== delta.entityId);
+        } else if (delta.action === 'move' && delta.entityId) {
+            const target = snapshot.entities.find(e => e.id === delta.entityId);
+            if (target?.data) {
+                if (delta.position) target.data.position = delta.position;
+                if (delta.rotation) target.data.rotation = delta.rotation;
+            }
+        }
+
+        this._schedulePersist();
+    }
+
+    // --- Visitor edit requests (two-way sync) ---
+    _sendEntityRequest(action, payload) {
+        const network = this.grid.modules.get('core.network');
+        const ui = this.grid.modules.get('core.ui');
+
+        if (!network?.api?.sendToPublicKey || !this.context.owner) {
+            ui?.api?.showNotification?.('Layer owner is not reachable — change is local only', 3000);
+            return;
+        }
+
+        const sent = network.api.sendToPublicKey(this.context.owner, {
+            type: 'layer-entity-request',
+            ownerPublicKey: this.context.owner,
+            layerId: this.context.targetLayer,
+            action,
+            ...payload
+        });
+
+        if (!sent) {
+            ui?.api?.showNotification?.('Layer owner is not reachable — change is local only', 3000);
+        }
+    }
+
+    async _onLayerEntityRequest(data) {
+        const { action, fromPeerId } = data || {};
+        const layerId = data?.layerId ?? 0;
+        if (!action || !fromPeerId) return;
+
+        const users = this.grid.modules.get('core.users');
+        const myPublicKey = users?.api?.getCurrentUser?.()?.publicKey;
+
+        // Only handle requests that target our own layers.
+        if (!myPublicKey || (data.ownerPublicKey && data.ownerPublicKey !== myPublicKey)) {
+            return;
+        }
+
+        const network = this.grid.modules.get('core.network');
+        const requesterPublicKey = network?.api?.getPeerById?.(fromPeerId)?.publicKey || null;
+
+        const deny = (reason) => {
+            network?.api?.sendMessage?.(fromPeerId, {
+                type: 'layer-entity-response',
+                denied: true,
+                reason,
+                action,
+                layerId,
+                ownerPublicKey: myPublicKey
+            });
+        };
+
+        if (!requesterPublicKey) {
+            deny('unidentified peer');
+            return;
+        }
+
+        const permissions = this.grid.modules.get('core.permissions');
+        const permAction = { spawn: 'entity:spawn', remove: 'entity:delete', move: 'entity:modify' }[action];
+        if (!permAction) {
+            deny('unknown action');
+            return;
+        }
+
+        // For remove/move, ownership of the target entity enables the 'own' capability path.
+        let targetOwnerId = requesterPublicKey;
+        if (action !== 'spawn' && data.entityId) {
+            targetOwnerId = this._getEntityOwner(data.entityId, layerId) || undefined;
+        }
+
+        const allowed = permissions?.api?.canUser
+            ? permissions.api.canUser(requesterPublicKey, permAction, { layerId, targetOwnerId })
+            : false;
+
+        if (!allowed) {
+            deny('not permitted');
+            return;
+        }
+
+        const delta = {
+            action,
+            entity: data.entity,
+            entityId: data.entityId,
+            position: data.position,
+            rotation: data.rotation
+        };
+
+        if (this.layerEntities.has(layerId)) {
+            await this._applyDeltaLive(delta, layerId);
+        } else {
+            this._applyDeltaCold(delta, layerId);
+        }
+
+        // Rebroadcast so all visitors of this layer (including the requester,
+        // who deduplicates) converge on the authoritative state.
+        network?.api?.broadcast?.({
+            type: 'layer-entity',
+            context: 'layer',
+            ownerPublicKey: myPublicKey,
+            layerId,
+            ...delta
+        });
+    }
+
+    _onLayerEntityResponse(data) {
+        if (!data?.denied) return;
+
+        const ui = this.grid.modules.get('core.ui');
+        ui?.api?.showNotification?.(`Change rejected by layer owner (${data.reason || 'not permitted'})`, 3000);
+
+        // Resync the visiting layer so the optimistic local change is rolled back.
+        if (this.context.type === 'visiting' && this.context.owner === data.ownerPublicKey) {
+            this.enterUserLayer(this.context.owner, this.context.targetLayer).catch((e) => {
+                console.error('[Spaces] Failed to resync visiting layer after denial:', e);
+            });
+        }
+    }
+
+    _getEntityOwner(entityId, layerId) {
+        const entitiesModule = this.grid.modules.get('core.entities');
+        const live = entitiesModule?.api?.get?.(entityId);
+        if (live) return live.data?.owner || null;
+
+        const snapshot = this._getPersistedLayerSnapshot(layerId);
+        const persisted = snapshot?.entities?.find?.(e => e.id === entityId);
+        return persisted?.data?.owner || null;
     }
 
     _shouldTrackEntity(entity) {
@@ -616,6 +949,9 @@ export class SpaceManager {
             const data = await storage.api.readFile(SPACE_STATE_FILE);
             if (!data || typeof data !== 'object' || !data.layers) return;
 
+            const users = this.grid.modules.get('core.users');
+            const currentPublicKey = users?.api?.getCurrentUser?.()?.publicKey || null;
+
             const normalizedLayers = {};
             for (const [rawId, layer] of Object.entries(data.layers)) {
                 const layerId = Number(rawId);
@@ -623,10 +959,24 @@ export class SpaceManager {
                 normalizedLayers[layerId] = layer;
 
                 if (layer?.layerInfo) {
-                    this.layerInfo.set(layerId, {
+                    const info = {
                         ...layer.layerInfo,
                         id: layerId
-                    });
+                    };
+
+                    // Personal layers (id >= 0) always belong to the local user.
+                    // Persisted state can carry an owner key from a previous
+                    // identity, which would deny the user access to their own
+                    // layer — reconcile it to the current identity.
+                    if (layerId >= 0 && currentPublicKey && info.owner !== currentPublicKey) {
+                        if (info.owner) {
+                            console.warn(`[Spaces] Layer ${layerId} owner is stale, reassigning to current identity`);
+                        }
+                        info.owner = currentPublicKey;
+                        layer.layerInfo = { ...layer.layerInfo, owner: currentPublicKey };
+                    }
+
+                    this.layerInfo.set(layerId, info);
                 }
             }
 
@@ -673,14 +1023,19 @@ export class SpaceManager {
         const entitiesModule = this.grid.modules.get('core.entities');
         const isLayerActive = layerId === this.activeLayer;
 
-        for (const entityDef of snapshot?.entities || []) {
-            const entity = await entitiesModule?.api?.spawn?.(entityDef.type, entityDef.data || {});
-            if (!entity) continue;
+        this._syncSuspendDepth++;
+        try {
+            for (const entityDef of snapshot?.entities || []) {
+                const entity = await entitiesModule?.api?.spawn?.(entityDef.type, entityDef.data || {});
+                if (!entity) continue;
 
-            this.layerEntities.get(layerId).add(entity.id);
-            if (entity.mesh) {
-                entity.mesh.visible = isLayerActive;
+                this.layerEntities.get(layerId).add(entity.id);
+                if (entity.mesh) {
+                    entity.mesh.visible = isLayerActive;
+                }
             }
+        } finally {
+            this._syncSuspendDepth--;
         }
     }
 
@@ -690,6 +1045,9 @@ export class SpaceManager {
 
         network.api.on('space-layer-request', this._onLayerRequest);
         network.api.on('space-layer-response', this._onLayerResponse);
+        network.api.on('broadcast', this._onRemoteEntityBroadcast);
+        network.api.on('layer-entity-request', this._onLayerEntityRequest);
+        network.api.on('layer-entity-response', this._onLayerEntityResponse);
     }
 
     _waitForLayerResponse(requestId) {

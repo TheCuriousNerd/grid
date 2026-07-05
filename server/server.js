@@ -7,6 +7,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { WebSocketServer } from 'ws';
 import os from 'os'; // Added for os.tmpdir()
+import crypto from 'crypto';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -86,6 +87,55 @@ export function startServer(preferredPort = 312, customDataDir = null) {
         }
     });
 
+    // --- Content-addressed blob store (shared file bytes, keyed by SHA-256) ---
+    const BLOB_DIR = path.join(DATA_DIR, 'blobs');
+    const isValidHash = (hash) => /^[a-f0-9]{64}$/.test(hash);
+    const blobPath = (hash) => path.join(BLOB_DIR, hash);
+
+    app.post('/api/storage/blob/:hash', (req, res) => {
+        const { hash } = req.params;
+        if (!isValidHash(hash)) {
+            return res.status(400).json({ error: 'Invalid hash' });
+        }
+        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
+            return res.status(400).json({ error: 'Expected raw octet-stream body' });
+        }
+
+        // Content-addressed: verify the bytes actually match the claimed hash.
+        const actual = crypto.createHash('sha256').update(req.body).digest('hex');
+        if (actual !== hash) {
+            return res.status(400).json({ error: 'Content does not match hash' });
+        }
+
+        try {
+            if (!fs.existsSync(BLOB_DIR)) {
+                fs.mkdirSync(BLOB_DIR, { recursive: true });
+            }
+            if (!fs.existsSync(blobPath(hash))) {
+                fs.writeFileSync(blobPath(hash), req.body);
+                console.log(`Stored blob ${hash.slice(0, 12)}... (${req.body.length} bytes)`);
+            }
+            res.json({ success: true, hash, size: req.body.length });
+        } catch (err) {
+            console.error('Blob store error:', err);
+            res.status(500).json({ error: err.message });
+        }
+    });
+
+    // GET also answers HEAD (express handles HEAD on GET routes) for existence checks.
+    app.get('/api/storage/blob/:hash', (req, res) => {
+        const { hash } = req.params;
+        if (!isValidHash(hash)) {
+            return res.status(400).json({ error: 'Invalid hash' });
+        }
+        if (!fs.existsSync(blobPath(hash))) {
+            return res.status(404).json({ error: 'Blob not found' });
+        }
+
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.sendFile(blobPath(hash));
+    });
+
     // WebSocket Server
     const wss = new WebSocketServer({ noServer: true });
     const clients = new Map();
@@ -107,6 +157,11 @@ export function startServer(preferredPort = 312, customDataDir = null) {
 
     let p2pManager;
 
+    // Users connected to OTHER servers on the mesh, learned via relayed
+    // peer-joined/peer-left events. Included in the welcome peer list so
+    // late-joining clients see cross-server peers.
+    const remotePeers = new Map(); // peerId -> user payload
+
     const tryListen = (port) => {
         return new Promise((resolve, reject) => {
             const server = http.createServer(app);
@@ -126,6 +181,11 @@ export function startServer(preferredPort = 312, customDataDir = null) {
 
                 wss.handleUpgrade(request, socket, head, (ws) => {
                     if (isP2P && p2pManager) {
+                        // P2P sockets bypass the normal connection handler, so
+                        // they need their own heartbeat bookkeeping or the
+                        // liveness sweep terminates them after one interval.
+                        ws.isAlive = true;
+                        ws.on('pong', () => { ws.isAlive = true; });
                         p2pManager.handleConnection(ws, request);
                     } else {
                         wss.emit('connection', ws, request);
@@ -145,9 +205,42 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                         p2pManager = new P2PManager(machineId, port, DATA_DIR);
 
                         p2pManager.on('message', (msg, info) => {
-                            // Received message from the Mesh
+                            // Targeted messages: deliver to the local client only.
+                            if (msg.type === 'direct-message' && msg.targetId) {
+                                const target = Array.from(clients.values()).find(c => c.id === msg.targetId);
+                                if (target) {
+                                    target.ws.send(JSON.stringify({
+                                        type: 'direct-message',
+                                        from: msg.from,
+                                        data: msg.data
+                                    }));
+                                }
+                                return;
+                            }
+
+                            // Track cross-server rosters for the welcome peer list.
+                            if (msg.type === 'peer-joined' && msg.payload?.id) {
+                                remotePeers.set(msg.payload.id, msg.payload);
+                            } else if (msg.type === 'peer-left' && msg.payload?.id) {
+                                remotePeers.delete(msg.payload.id);
+                            }
+
                             // Broadcast to LOCAL clients only
                             connectionBroadcast(msg, null, true);
+                        });
+
+                        p2pManager.on('peer-connected', () => {
+                            // A new server joined the mesh: announce our local
+                            // clients so its users see peers that connected
+                            // before the mesh link existed.
+                            Array.from(clients.values())
+                                .filter(c => c.discoverable !== false && c.user)
+                                .forEach(c => {
+                                    p2pManager.broadcastToMesh({
+                                        type: 'peer-joined',
+                                        payload: { ...c.user, id: c.id }
+                                    });
+                                });
                         });
 
                         p2pManager.start();
@@ -189,6 +282,9 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                         peerList = Array.from(clients.values())
                             .filter(c => c.ws !== ws && c.discoverable !== false)
                             .map(c => ({ ...c.user, id: c.id }));
+
+                        // Include users connected to other servers on the mesh.
+                        peerList = peerList.concat(Array.from(remotePeers.values()));
                     }
 
                     ws.send(JSON.stringify({
@@ -202,9 +298,11 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                     // Broadcast to others that a new peer joined (only if discoverable)
                     const client = clients.get(ws);
                     if (client.discoverable !== false) {
+                        // Server-assigned id must win over any id in the client's
+                        // identify payload, so peer ids match message 'from' fields.
                         connectionBroadcast({
                             type: 'peer-joined',
-                            payload: { id: clientId, ...msg.payload }
+                            payload: { ...msg.payload, id: clientId }
                         }, ws, false);
                     }
                 } else if (msg.type === 'visibility') {
@@ -240,7 +338,7 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                                 console.log(`[Server] ${clientId} becoming visible, broadcasting peer-joined to others`);
                                 connectionBroadcast({
                                     type: 'peer-joined',
-                                    payload: { id: client.id, ...client.user }
+                                    payload: { ...client.user, id: client.id }
                                 }, ws, false);
                             }
 
@@ -251,7 +349,7 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                                 .forEach(c => {
                                     ws.send(JSON.stringify({
                                         type: 'peer-joined',
-                                        payload: { id: c.id, ...c.user }
+                                        payload: { ...c.user, id: c.id }
                                     }));
                                 });
                         }
@@ -282,6 +380,15 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                                 from: clientId,
                                 data: msg.data
                             }));
+                        } else if (p2pManager) {
+                            // Target is not local — relay across the mesh so
+                            // direct messages work between servers.
+                            p2pManager.broadcastToMesh({
+                                type: 'direct-message',
+                                targetId: msg.targetId,
+                                from: clientId,
+                                data: msg.data
+                            });
                         }
                     }
                 } else if (msg.type === 'broadcast') {

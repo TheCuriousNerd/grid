@@ -35,6 +35,7 @@ export default {
         this.api.enterUserLayer = this.api.enterUserLayer.bind(this);
         this.api.returnToPlaza = this.api.returnToPlaza.bind(this);
         this.api.getContext = this.api.getContext.bind(this);
+        this.api.commitEntityTransform = this.api.commitEntityTransform.bind(this);
         this.api.getStartupPreference = this.api.getStartupPreference.bind(this);
         this.api.setStartupPreference = this.api.setStartupPreference.bind(this);
         this.api.getParty = this.api.getParty.bind(this);
@@ -104,6 +105,11 @@ export default {
         // Get current context (plaza, personal, or visiting)
         getContext() {
             return this.manager.getContext();
+        },
+
+        // Persist + sync an entity transform changed locally (move tool)
+        commitEntityTransform(entityId) {
+            this.manager.commitEntityTransform(entityId);
         },
 
         // Get startup preference (plaza or layer0)

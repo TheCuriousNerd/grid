@@ -13,6 +13,7 @@ export default {
         this.api.spawnDirectoryEntity = this.api.spawnDirectoryEntity.bind(this);
         this.api.getFileBlob = this.api.getFileBlob.bind(this);
         this.api.getFileInfo = this.api.getFileInfo.bind(this);
+        this.api.hasBlobFor = this.api.hasBlobFor.bind(this);
         this.api.removeFile = this.api.removeFile.bind(this);
         this.api.requestTransfer = this.api.requestTransfer.bind(this);
         this.api.on = this.api.on.bind(this);
@@ -38,6 +39,11 @@ export default {
         // Get file metadata
         getFileInfo(fileId) {
             return this.manager.getFileInfo(fileId);
+        },
+
+        // Whether the bytes for a content hash are held locally (memory or disk)
+        async hasBlobFor(hash) {
+            return await this.manager.hasBlobFor(hash);
         },
 
         // Remove file from tracking

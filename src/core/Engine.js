@@ -17,6 +17,7 @@ import CoreAudio from '../modules/core/audio/index.js';
 import CoreAssets from '../modules/core/assets/index.js';
 import CoreConsole from '../modules/core/console/index.js';
 import { CubeEntity } from '../modules/core/entities/default/CubeEntity.js';
+import { PrimitiveEntity } from '../modules/core/entities/default/PrimitiveEntity.js';
 import { AvatarEntity } from '../modules/core/presence/entities/AvatarEntity.js';
 import { FileEntity } from '../modules/core/files/entities/FileEntity.js';
 import { DirectoryEntity } from '../modules/core/files/entities/DirectoryEntity.js';
@@ -66,6 +67,8 @@ export class Engine {
         // Register entity types
         if (entitiesModule && entitiesModule.api) {
             entitiesModule.api.registerType('core:cube', CubeEntity);
+            entitiesModule.api.registerType('core:sphere', PrimitiveEntity);
+            entitiesModule.api.registerType('core:pyramid', PrimitiveEntity);
             entitiesModule.api.registerType('core:avatar', AvatarEntity);
             entitiesModule.api.registerType('core:file', FileEntity);
             entitiesModule.api.registerType('core:directory', DirectoryEntity);

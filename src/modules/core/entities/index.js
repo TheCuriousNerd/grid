@@ -1,3 +1,4 @@
+import * as THREE from 'three';
 import { Entity } from './Entity.js';
 
 export default {
@@ -16,6 +17,55 @@ export default {
                 }
             }
         }
+
+        this._registerConsoleCommands();
+    },
+
+    _registerConsoleCommands() {
+        const consoleApi = this.grid.modules.get('core.console')?.api;
+        if (!consoleApi?.registerCommand) return;
+
+        consoleApi.registerCommand('spawn', async (args) => {
+            const shorthand = (args[0] || 'cube').toLowerCase();
+            const type = shorthand.includes(':') ? shorthand : `core:${shorthand}`;
+
+            if (!this.types.has(type)) {
+                consoleApi.log(`Unknown entity type: ${type}. Registered: ${[...this.types.keys()].join(', ')}`, '#f55');
+                return;
+            }
+
+            // Default position: 5 units in front of the camera
+            let position = { x: 0, y: 1, z: 0 };
+            if (args.length >= 4) {
+                position = { x: Number(args[1]) || 0, y: Number(args[2]) || 0, z: Number(args[3]) || 0 };
+            } else {
+                const scene = this.grid.modules.get('core.scene');
+                if (scene?.camera) {
+                    const dir = scene.camera.getWorldDirection(new THREE.Vector3());
+                    position = {
+                        x: scene.camera.position.x + dir.x * 5,
+                        y: Math.max(0.5, scene.camera.position.y + dir.y * 5),
+                        z: scene.camera.position.z + dir.z * 5
+                    };
+                }
+            }
+
+            const entity = await this.api.spawn(type, { position });
+            if (entity) {
+                consoleApi.log(`Spawned ${type} (${entity.id}) at ${position.x.toFixed(1)}, ${position.y.toFixed(1)}, ${position.z.toFixed(1)}`, '#0f8');
+            }
+        }, 'Spawn an entity: spawn <type> [x y z] (e.g. spawn cube, spawn sphere 0 1 -3)');
+
+        consoleApi.registerCommand('entities', () => {
+            const counts = {};
+            for (const entity of this.entities.values()) {
+                counts[entity.type] = (counts[entity.type] || 0) + 1;
+            }
+            consoleApi.log(`${this.entities.size} entities`, '#0ff');
+            for (const [type, count] of Object.entries(counts)) {
+                consoleApi.log(`  ${type}: ${count}`, '#ccc');
+            }
+        }, 'List entity counts by type');
     },
 
     onUpdate(deltaTime) {
@@ -43,11 +93,26 @@ export default {
             const EntityClass = this.types.get(type);
             const id = data.id || crypto.randomUUID();
 
+            // Stamp ownership so permission checks ('own' capabilities) work.
+            if (!data.owner) {
+                const users = this.grid.modules.get('core.users');
+                data.owner = users?.api?.getCurrentUser?.()?.publicKey || null;
+            }
+
             // Create instance
             // We pass 'this.grid' which is the ModuleManager (or wrapper)
             const entity = new EntityClass(id, type, data, this.grid);
 
             await entity.onCreate();
+
+            // Tag meshes so the scene raycaster can resolve clicks back to the entity
+            if (entity.mesh) {
+                entity.mesh.traverse((object) => {
+                    if (object.isMesh && !object.userData.entityId) {
+                        object.userData.entityId = id;
+                    }
+                });
+            }
 
             // Add to scene if mesh exists
             if (entity.mesh) {
