@@ -3,6 +3,7 @@ import { MainMenu } from './MainMenu.js';
 import { SpaceMap } from './SpaceMap.js';
 import { ContextMenu } from './ContextMenu.js';
 import { ChatPanel } from './ChatPanel.js';
+import { WorldInteractions } from './WorldInteractions.js';
 import { FriendsList } from './FriendsList.js';
 import { PartyHUD } from './PartyHUD.js';
 
@@ -25,6 +26,9 @@ export default {
 
         this.chatPanel = new ChatPanel(grid);
         this.chatPanel.init(); // Don't await - let it initialize async
+
+        this.worldInteractions = new WorldInteractions(grid);
+        this.worldInteractions.init();
 
         this.friendsList = new FriendsList(grid);
         this.friendsList.init(this.manager);

@@ -37,11 +37,10 @@ Working foundation:
 - Automated smoke checks for core networking routes (`npm run smoke:test`)
 
 Main gaps blocking MVP quality:
-- Shared file entities sync as metadata/placement today, but remote download/provider flow is not implemented
-- Supported object set and interaction verbs are not explicitly defined as MVP requirements
-- Object manipulation consistency across joined users lacks explicit acceptance criteria
 - Bundle size/chunking and Electron security hardening remain open
 - Permissions are still layer-centric and not yet a full object/file policy model
+- Blob store has no garbage collection (orphaned blobs accumulate)
+- Cross-server discovery on one machine needs a manually shared presence file; real-LAN UDP discovery is unverified on separate hardware
 
 ## P0 (Must Have Before MVP)
 
@@ -75,26 +74,30 @@ Done when:
 - At least: app boot, peer connect, chat send/receive, permission grant/revoke routing, voice signaling setup
 - Local script can run these checks repeatably
 
-- [ ] Define and validate the supported object set for MVP
+- [x] Define and validate the supported object set for MVP
 Done when:
 - The MVP explicitly names which objects are supported in shared layers (at minimum files and basic primitives; directories only if their interaction model is clear)
 - Each supported object has defined persistence, sync, and interaction behavior
+Supported set: primitives (`core:cube`, `core:sphere`, `core:pyramid`), files (`core:file`), directories (`core:directory`, display/expand only); avatars are transient presence objects and are never persisted or synced as layer content.
 
-- [ ] Validate shared object sync + persistence for the supported set
+- [x] Validate shared object sync + persistence for the supported set
 Done when:
 - Supported objects can be spawned into a layer and are restored after restart/reload
 - A remote user entering that layer sees the same supported objects with consistent basic state
+Verified with two identities on two servers: plaza spawn/move/delete sync live; visitor edits are routed to the layer owner, permission-checked, applied, and rebroadcast; personal layers restore after reload.
 
-- [ ] Ship basic object interaction for supported objects
+- [x] Ship basic object interaction for supported objects
 Done when:
 - Supported objects can be selected and at minimum opened/activated, moved, and deleted subject to permissions
 - Unavailable actions are visible in UI instead of silently failing
+Right-click ground: spawn menu. Right-click object: Move / Clone / Delete (+ Open/Download for files), permission-gated with disabled items shown. Double-click activates (opens files).
 
-- [ ] Ship manifest-based shared file download
+- [x] Ship manifest-based shared file download
 Done when:
 - File entities sync as manifests/state without embedding raw blobs in layer snapshots
 - A remote user can request and download file bytes from the current provider
 - File entities show a clear unavailable/offline state when no provider is reachable
+Manifests carry hash/size/mime/owner only. Bytes transfer in chunks with SHA-256 verification, are cached in a content-addressed server blob store (`grid_data/blobs/`) that survives restarts, and downloaders automatically become re-seeders. Unreachable providers surface a retryable `unavailable` state.
 
 ## P1 (High Value, Can Land During MVP Hardening)
 
@@ -129,8 +132,8 @@ Done when:
 
 ## Recommended Execution Order
 
-1. P0 define the supported object/file contract
-2. P0 validate shared object sync + persistence for that contract
-3. P0 ship manifest-based file download from the current provider
-4. P0 finish basic object interactions + permission enforcement
-5. P2 Electron hardening, performance, and expansion features
+All P0 items are complete. Next:
+
+1. Blob store garbage collection + real-LAN discovery validation on separate hardware
+2. Module cleanup (extract the network panel UI out of NetworkManager, dedupe ChatManager naming)
+3. P2 Electron hardening, performance, and expansion features

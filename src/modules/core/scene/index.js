@@ -36,6 +36,7 @@ export default {
 
         // Click handler for entity interactions
         this.renderer.domElement.addEventListener('click', this.onCanvasClick.bind(this));
+        this.renderer.domElement.addEventListener('dblclick', this.onCanvasDoubleClick.bind(this));
         this.renderer.domElement.addEventListener('contextmenu', this.onCanvasRightClick.bind(this));
     },
 
@@ -131,6 +132,32 @@ export default {
         }
     },
 
+    onCanvasDoubleClick(event) {
+        if (event.target !== this.renderer.domElement) return;
+
+        this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+        this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+        this.raycaster.setFromCamera(this.mouse, this.camera);
+
+        const clickableObjects = [];
+        this.scene.traverse((object) => {
+            if (object.isMesh && object.userData.entityId) {
+                clickableObjects.push(object);
+            }
+        });
+
+        const intersects = this.raycaster.intersectObjects(clickableObjects, false);
+        if (intersects.length > 0) {
+            this.grid.modules.emit('entity:dblclicked', {
+                entityId: intersects[0].object.userData.entityId,
+                object: intersects[0].object,
+                point: intersects[0].point,
+                screenX: event.clientX,
+                screenY: event.clientY
+            });
+        }
+    },
+
     onCanvasRightClick(event) {
         event.preventDefault(); // Prevent default context menu
 
@@ -165,6 +192,19 @@ export default {
                 entityId,
                 object: clickedObject,
                 point: intersects[0].point,
+                screenX: event.clientX,
+                screenY: event.clientY
+            });
+            return;
+        }
+
+        // Nothing hit: project onto the ground plane (y = 0) so modules can
+        // offer world actions like spawning at that point.
+        const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
+        const point = new THREE.Vector3();
+        if (this.raycaster.ray.intersectPlane(groundPlane, point)) {
+            this.grid.modules.emit('world:rightclicked', {
+                point,
                 screenX: event.clientX,
                 screenY: event.clientY
             });

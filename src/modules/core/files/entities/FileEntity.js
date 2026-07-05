@@ -25,7 +25,23 @@ export class FileEntity extends Entity {
 
     async onCreate() {
         const mimeType = this.data.mimeType || 'application/octet-stream';
-        const state = this.data.state || 'local';
+
+        // Derive state from whether we actually hold the bytes: entities that
+        // arrive via layer sync/persistence carry metadata only, so a
+        // serialized 'local' state from the provider must not be trusted.
+        const files = this.grid?.modules?.get('core.files');
+        const hasBlob = !!files?.api?.getFileBlob?.(this.id);
+        const state = hasBlob ? 'local' : 'remote';
+
+        // Bytes may still be in the persistent blob store (from before a
+        // restart) — check asynchronously and upgrade the state if so.
+        if (!hasBlob && this.data.hash && files?.api?.hasBlobFor) {
+            files.api.hasBlobFor(this.data.hash).then((stored) => {
+                if (stored && this.mesh) {
+                    this.updateVisualState('local');
+                }
+            }).catch(() => {});
+        }
 
         // Create mesh based on file type
         this.mesh = await this.createMeshForType(mimeType);
@@ -547,15 +563,26 @@ export class FileEntity extends Entity {
             const state = this.data.state;
             if (state === 'local') {
                 this.open();
-            } else if (state === 'remote') {
+            } else if (state === 'remote' || state === 'unavailable') {
+                // 'unavailable' is retryable — the provider may have come back online.
                 this.requestTransfer();
             }
         }
     }
 
-    open() {
+    async open() {
         const files = this.grid?.modules?.get('core.files');
-        const blob = files?.api?.getFileBlob(this.id);
+        let blob = files?.api?.getFileBlob(this.id);
+
+        if (!blob) {
+            // Bytes not in memory — restore from the local blob store or
+            // fetch from the provider. Cached restores complete immediately;
+            // network transfers finish later (open again once downloaded).
+            const result = await this.requestTransfer();
+            if (result?.cached) {
+                blob = files?.api?.getFileBlob(this.id);
+            }
+        }
 
         if (blob) {
             const url = URL.createObjectURL(blob);
@@ -563,13 +590,14 @@ export class FileEntity extends Entity {
         }
     }
 
-    requestTransfer() {
+    async requestTransfer() {
         const files = this.grid?.modules?.get('core.files');
         const owner = this.data.owner;
 
         if (files && owner) {
-            files.api.requestTransfer(this.id, owner);
+            return await files.api.requestTransfer(this.id, owner);
         }
+        return null;
     }
 
     onDestroy() {

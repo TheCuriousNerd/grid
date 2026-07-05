@@ -1,13 +1,18 @@
+const TRANSFER_CHUNK_BYTES = 48 * 1024;
+const TRANSFER_TIMEOUT_MS = 30000;
+
 export class FileManager {
     constructor(grid) {
         this.grid = grid;
         this.files = new Map(); // fileId -> file metadata
-        this.transfers = new Map(); // transferId -> transfer state
+        this.blobsByHash = new Map(); // hash -> Blob (local provider store + download cache)
+        this.transfers = new Map(); // requestId -> transfer state
         this.eventListeners = new Map();
     }
 
     async init() {
         this._setupDragDrop();
+        this._setupTransferHandlers();
         console.log('[Files] Initialized');
     }
 
@@ -213,6 +218,14 @@ export class FileManager {
             blob: file // Keep reference to blob for local files
         };
         this.files.set(fileId, fileData);
+        if (hash) {
+            this.blobsByHash.set(hash, file);
+            // Persist bytes to the local blob store so we can keep providing
+            // this file after a restart (memory-only blobs die with the page).
+            this.grid.modules.get('core.storage')?.api?.saveBlob?.(hash, file).then((ok) => {
+                if (!ok) console.warn(`[Files] Failed to persist blob for ${file.name}`);
+            });
+        }
 
         // Spawn entity
         try {
@@ -381,10 +394,15 @@ export class FileManager {
         return mimeTypes[ext] || 'application/octet-stream';
     }
 
-    // Get file blob for local files
+    // Get file blob for local files (falls back to the hash cache so
+    // downloaded copies of the same content are shared across entities)
     getFileBlob(fileId) {
         const fileData = this.files.get(fileId);
-        return fileData?.blob || null;
+        if (fileData?.blob) return fileData.blob;
+
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+        const hash = entity?.data?.hash;
+        return (hash && this.blobsByHash.get(hash)) || null;
     }
 
     // Get file metadata
@@ -392,18 +410,240 @@ export class FileManager {
         return this.files.get(fileId) || null;
     }
 
+    // Do we hold (or persistently store) the bytes for this content hash?
+    async hasBlobFor(hash) {
+        if (!hash) return false;
+        if (this.blobsByHash.has(hash)) return true;
+        const storage = this.grid.modules.get('core.storage');
+        return !!(await storage?.api?.hasBlob?.(hash));
+    }
+
     // Remove file from tracking
     removeFile(fileId) {
         this.files.delete(fileId);
     }
 
-    // File transfer is intentionally disabled for MVP until peer transfer is implemented.
-    async requestTransfer(fileId, fromPeerId) {
-        console.warn(`[Files] Transfer requested for ${fileId} from ${fromPeerId}, but peer transfer is not available yet.`);
+    // --- Peer file transfer (manifest-based, fetched on demand) ---
+    _setupTransferHandlers() {
+        const network = this.grid.modules.get('core.network');
+        if (!network?.api?.on) {
+            console.warn('[Files] Network unavailable, peer file transfer disabled');
+            return;
+        }
+
+        // Provider side: serve bytes for content we hold, by hash.
+        network.api.on('file-fetch-request', async (data) => {
+            const { requestId, hash, fromPeerId } = data || {};
+            if (!requestId || !fromPeerId) return;
+
+            // Memory first, then the persistent blob store (survives restarts).
+            let blob = hash ? this.blobsByHash.get(hash) : null;
+            if (!blob && hash) {
+                blob = await this.grid.modules.get('core.storage')?.api?.loadBlob?.(hash);
+                if (blob) this.blobsByHash.set(hash, blob);
+            }
+            if (!blob) {
+                network.api.sendMessage(fromPeerId, {
+                    type: 'file-fetch-response',
+                    requestId,
+                    ok: false,
+                    reason: 'content not available on this peer'
+                });
+                return;
+            }
+
+            const buffer = new Uint8Array(await blob.arrayBuffer());
+            const total = Math.max(1, Math.ceil(buffer.byteLength / TRANSFER_CHUNK_BYTES));
+
+            network.api.sendMessage(fromPeerId, {
+                type: 'file-fetch-response',
+                requestId,
+                ok: true,
+                size: buffer.byteLength,
+                total
+            });
+
+            for (let seq = 0; seq < total; seq++) {
+                const chunk = buffer.subarray(seq * TRANSFER_CHUNK_BYTES, (seq + 1) * TRANSFER_CHUNK_BYTES);
+                network.api.sendMessage(fromPeerId, {
+                    type: 'file-fetch-chunk',
+                    requestId,
+                    seq,
+                    total,
+                    data: this._bytesToBase64(chunk)
+                });
+            }
+        });
+
+        // Requester side: header then ordered chunks (WS relay preserves order).
+        network.api.on('file-fetch-response', (data) => {
+            const transfer = this.transfers.get(data?.requestId);
+            if (!transfer) return;
+
+            if (!data.ok) {
+                this._failTransfer(data.requestId, data.reason || 'provider declined');
+                return;
+            }
+
+            transfer.total = data.total;
+            transfer.size = data.size;
+        });
+
+        network.api.on('file-fetch-chunk', (data) => {
+            const transfer = this.transfers.get(data?.requestId);
+            if (!transfer) return;
+
+            transfer.chunks[data.seq] = this._base64ToBytes(data.data);
+            transfer.received++;
+            clearTimeout(transfer.timer);
+            transfer.timer = setTimeout(() => this._failTransfer(data.requestId, 'transfer timed out'), TRANSFER_TIMEOUT_MS);
+
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(transfer.fileId);
+            entity?.setTransferProgress?.(transfer.received / (transfer.total || data.total || 1));
+
+            if (transfer.total && transfer.received >= transfer.total) {
+                this._completeTransfer(data.requestId).catch((e) => {
+                    console.error('[Files] Failed to finalize transfer:', e);
+                    this._failTransfer(data.requestId, 'failed to assemble file');
+                });
+            }
+        });
+    }
+
+    async requestTransfer(fileId, providerPublicKey) {
         const ui = this.grid.modules.get('core.ui');
-        ui?.api?.showNotification?.('Peer file transfer is not available in this build', 3000);
-        this._emit('transfer-unavailable', { fileId, fromPeerId, reason: 'not-implemented' });
-        return { ok: false, reason: 'not-implemented' };
+        const network = this.grid.modules.get('core.network');
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+
+        const hash = entity?.data?.hash || this.files.get(fileId)?.hash;
+        if (!hash) {
+            ui?.api?.showNotification?.('File has no content hash — cannot fetch', 3000);
+            return { ok: false, reason: 'no-hash' };
+        }
+
+        // Already cached by hash (e.g. another entity with the same content)?
+        if (this.blobsByHash.has(hash)) {
+            entity?.updateVisualState?.('local');
+            return { ok: true, cached: true };
+        }
+
+        // Local persistent blob store (bytes we held before a restart)?
+        const stored = await this.grid.modules.get('core.storage')?.api?.loadBlob?.(hash);
+        if (stored) {
+            this.blobsByHash.set(hash, stored);
+            entity?.updateVisualState?.('local');
+            return { ok: true, cached: true };
+        }
+
+        if (!network?.api?.sendToPublicKey || !providerPublicKey) {
+            entity?.updateVisualState?.('unavailable');
+            ui?.api?.showNotification?.('File provider is not reachable', 3000);
+            return { ok: false, reason: 'provider-unreachable' };
+        }
+
+        const requestId = crypto.randomUUID();
+        const sent = network.api.sendToPublicKey(providerPublicKey, {
+            type: 'file-fetch-request',
+            requestId,
+            hash
+        });
+
+        if (!sent) {
+            entity?.updateVisualState?.('unavailable');
+            ui?.api?.showNotification?.('File provider is offline', 3000);
+            this._emit('transfer-unavailable', { fileId, provider: providerPublicKey, reason: 'offline' });
+            return { ok: false, reason: 'provider-offline' };
+        }
+
+        this.transfers.set(requestId, {
+            fileId,
+            hash,
+            chunks: [],
+            received: 0,
+            total: null,
+            size: null,
+            timer: setTimeout(() => this._failTransfer(requestId, 'transfer timed out'), TRANSFER_TIMEOUT_MS)
+        });
+
+        entity?.updateVisualState?.('transferring');
+        this._emit('transfer-started', { fileId, requestId });
+        return { ok: true, requestId };
+    }
+
+    async _completeTransfer(requestId) {
+        const transfer = this.transfers.get(requestId);
+        if (!transfer) return;
+
+        clearTimeout(transfer.timer);
+        this.transfers.delete(requestId);
+
+        const buffer = new Uint8Array(transfer.size || transfer.chunks.reduce((n, c) => n + (c?.byteLength || 0), 0));
+        let offset = 0;
+        for (const chunk of transfer.chunks) {
+            if (!chunk) throw new Error('missing chunk');
+            buffer.set(chunk, offset);
+            offset += chunk.byteLength;
+        }
+
+        // Verify integrity against the manifest hash.
+        const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
+        const actualHash = Array.from(new Uint8Array(hashBuffer))
+            .map(b => b.toString(16).padStart(2, '0'))
+            .join('');
+        if (actualHash !== transfer.hash) {
+            this._failTransfer(requestId, 'hash mismatch', transfer);
+            return;
+        }
+
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(transfer.fileId);
+        const mimeType = entity?.data?.mimeType || 'application/octet-stream';
+        const blob = new Blob([buffer], { type: mimeType });
+
+        this.blobsByHash.set(transfer.hash, blob);
+        // Persist so the download survives restarts and we can reseed peers.
+        this.grid.modules.get('core.storage')?.api?.saveBlob?.(transfer.hash, blob);
+        this.files.set(transfer.fileId, {
+            id: transfer.fileId,
+            name: entity?.data?.name || 'file',
+            size: blob.size,
+            mimeType,
+            hash: transfer.hash,
+            blob
+        });
+
+        entity?.updateVisualState?.('local');
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(`Downloaded ${entity?.data?.name || 'file'}`, 3000);
+        this._emit('transfer-complete', { fileId: transfer.fileId, hash: transfer.hash, size: blob.size });
+    }
+
+    _failTransfer(requestId, reason, transferOverride = null) {
+        const transfer = transferOverride || this.transfers.get(requestId);
+        if (!transfer) return;
+
+        clearTimeout(transfer.timer);
+        this.transfers.delete(requestId);
+
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(transfer.fileId);
+        entity?.updateVisualState?.('unavailable');
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(`File download failed: ${reason}`, 3000);
+        this._emit('transfer-failed', { fileId: transfer.fileId, reason });
+    }
+
+    _bytesToBase64(bytes) {
+        let binary = '';
+        for (let i = 0; i < bytes.byteLength; i += 0x8000) {
+            binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        return btoa(binary);
+    }
+
+    _base64ToBytes(base64) {
+        const binary = atob(base64 || '');
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) {
+            bytes[i] = binary.charCodeAt(i);
+        }
+        return bytes;
     }
 
     // Event system
