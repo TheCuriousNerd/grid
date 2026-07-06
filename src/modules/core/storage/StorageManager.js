@@ -132,6 +132,21 @@ export class StorageManager {
         }
     }
 
+    async gcBlobs(keepHashes) {
+        try {
+            const response = await fetch(`${this.apiBase}/blobs/gc`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ keep: keepHashes })
+            });
+            if (!response.ok) return null;
+            return await response.json();
+        } catch (e) {
+            console.error('Blob GC error:', e);
+            return null;
+        }
+    }
+
     // --- User Settings with Defaults ---
 
     // Default user settings - used when file is missing or incomplete

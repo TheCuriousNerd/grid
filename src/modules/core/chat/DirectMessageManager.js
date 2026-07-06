@@ -1,4 +1,4 @@
-export class ChatManager {
+export class DirectMessageManager {
     constructor(grid) {
         this.grid = grid;
 

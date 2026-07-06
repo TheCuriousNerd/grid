@@ -1,4 +1,4 @@
-export class ChatManager {
+export class RoomChatManager {
     constructor(grid) {
         this.grid = grid;
         this.network = null;
@@ -18,20 +18,20 @@ export class ChatManager {
     }
 
     async init() {
-        console.log('[ChatManager] Initializing collaboration chat manager');
+        console.log('[RoomChat] Initializing collaboration chat manager');
         this.network = this.grid.modules.get('core.network');
         this.storage = this.grid.modules.get('core.storage');
         this.users = this.grid.modules.get('core.users');
         this.presence = this.grid.modules.get('core.presence');
 
-        console.log('[ChatManager] Network module:', this.network ? 'found' : 'NOT FOUND');
-        console.log('[ChatManager] Network API:', this.network?.api ? 'found' : 'NOT FOUND');
+        console.log('[RoomChat] Network module:', this.network ? 'found' : 'NOT FOUND');
+        console.log('[RoomChat] Network API:', this.network?.api ? 'found' : 'NOT FOUND');
 
         this._loadCache();
         this._hydrateBlockedFromNetwork();
         this._attachNetworkHandlers();
 
-        console.log('[ChatManager] Initialization complete');
+        console.log('[RoomChat] Initialization complete');
 
         // Flush any cached deltas when connected
         if (this._isConnected()) {
@@ -64,18 +64,18 @@ export class ChatManager {
     // --- Initialization helpers ---
     _attachNetworkHandlers() {
         if (!this.network?.api?.on) {
-            console.log('[ChatManager] Network API not available, cannot attach handlers');
+            console.log('[RoomChat] Network API not available, cannot attach handlers');
             return;
         }
 
-        console.log('[ChatManager] Attaching broadcast event handler');
+        console.log('[RoomChat] Attaching broadcast event handler');
         this.network.api.on('broadcast', (msg) => {
-            console.log('[ChatManager] Received broadcast event:', msg);
+            console.log('[RoomChat] Received broadcast event:', msg);
             if (msg?.data?.type !== 'chat') {
-                console.log('[ChatManager] Ignoring non-chat broadcast, type:', msg?.data?.type);
+                console.log('[RoomChat] Ignoring non-chat broadcast, type:', msg?.data?.type);
                 return;
             }
-            console.log('[ChatManager] Processing chat broadcast');
+            console.log('[RoomChat] Processing chat broadcast');
             const delta = msg.data.delta || msg.data.payload || msg.data;
             this._applyDelta(delta, msg.from);
         });
@@ -84,7 +84,7 @@ export class ChatManager {
             this._flushOfflineQueue();
         });
 
-        console.log('[ChatManager] Event handlers attached successfully');
+        console.log('[RoomChat] Event handlers attached successfully');
     }
 
     _hydrateBlockedFromNetwork() {
@@ -379,15 +379,15 @@ export class ChatManager {
     _applyDelta(delta, fromPeerId) {
         if (!delta) return;
 
-        console.log('[ChatManager] Received delta from peer:', fromPeerId, delta);
+        console.log('[RoomChat] Received delta from peer:', fromPeerId, delta);
 
         if (delta.message?.author?.id && this.mutedUsers.has(delta.message.author.id)) {
-            console.log('[ChatManager] Ignoring muted user');
+            console.log('[RoomChat] Ignoring muted user');
             return;
         }
 
         if (delta.message?.author?.publicKey && this._shouldIgnoreSender(fromPeerId, delta.message.author.publicKey)) {
-            console.log('[ChatManager] Ignoring blocked sender');
+            console.log('[RoomChat] Ignoring blocked sender');
             return;
         }
 
@@ -443,10 +443,10 @@ export class ChatManager {
 
     _broadcastDelta(delta) {
         if (this._isConnected()) {
-            console.log('[ChatManager] Broadcasting delta:', delta);
+            console.log('[RoomChat] Broadcasting delta:', delta);
             this.network.api.broadcast({ type: 'chat', delta });
         } else {
-            console.log('[ChatManager] Not connected, queueing delta:', delta);
+            console.log('[RoomChat] Not connected, queueing delta:', delta);
             this.offlineQueue.push(delta);
             this._persistCache();
         }

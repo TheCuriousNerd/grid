@@ -13,7 +13,44 @@ export class FileManager {
     async init() {
         this._setupDragDrop();
         this._setupTransferHandlers();
+
+        // Prune orphaned blobs once per boot, after layer restore has settled.
+        this.gcTimer = setTimeout(() => {
+            this._runBlobGC().catch((e) => console.warn('[Files] Blob GC failed:', e));
+        }, 15000);
+
         console.log('[Files] Initialized');
+    }
+
+    // Collect every content hash still referenced by a file entity —
+    // persisted layers, live entities, and this session's in-memory cache —
+    // and let the server delete the rest.
+    async _runBlobGC() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.gcBlobs) return;
+
+        const keep = new Set(this.blobsByHash.keys());
+
+        const entities = this.grid.modules.get('core.entities');
+        for (const entity of entities?.api?.getAll?.() || []) {
+            if (entity.type === 'core:file' && entity.data?.hash) {
+                keep.add(entity.data.hash);
+            }
+        }
+
+        const state = await storage.api.readFile?.('space_state.json');
+        for (const layer of Object.values(state?.layers || {})) {
+            for (const entityDef of layer?.entities || []) {
+                if (entityDef?.type === 'core:file' && entityDef.data?.hash) {
+                    keep.add(entityDef.data.hash);
+                }
+            }
+        }
+
+        const result = await storage.api.gcBlobs(Array.from(keep));
+        if (result?.deleted > 0) {
+            console.log(`[Files] Blob GC removed ${result.deleted} orphaned blob(s)`);
+        }
     }
 
     _setupDragDrop() {

@@ -122,6 +122,52 @@ export function startServer(preferredPort = 312, customDataDir = null) {
         }
     });
 
+    // Garbage-collect blobs not referenced by any file entity. The client
+    // sends the set of hashes still in use; anything else older than the
+    // grace period is deleted (recent blobs are spared so in-flight uploads
+    // and not-yet-persisted drops can't be swept).
+    const GC_GRACE_MS = 60 * 60 * 1000;
+    app.post('/api/storage/blobs/gc', (req, res) => {
+        const keepList = Array.isArray(req.body?.keep) ? req.body.keep : null;
+        if (!keepList) {
+            return res.status(400).json({ error: 'Expected { keep: [hashes] }' });
+        }
+
+        const keep = new Set(keepList.filter(isValidHash));
+        let deleted = 0, kept = 0, skippedRecent = 0;
+
+        try {
+            if (!fs.existsSync(BLOB_DIR)) {
+                return res.json({ deleted, kept, skippedRecent });
+            }
+
+            for (const file of fs.readdirSync(BLOB_DIR)) {
+                if (!isValidHash(file)) continue;
+                if (keep.has(file)) {
+                    kept++;
+                    continue;
+                }
+
+                const filePath = blobPath(file);
+                if (Date.now() - fs.statSync(filePath).mtimeMs < GC_GRACE_MS) {
+                    skippedRecent++;
+                    continue;
+                }
+
+                fs.unlinkSync(filePath);
+                deleted++;
+            }
+
+            if (deleted > 0) {
+                console.log(`Blob GC: deleted ${deleted}, kept ${kept}, skipped ${skippedRecent} recent`);
+            }
+            res.json({ deleted, kept, skippedRecent });
+        } catch (err) {
+            console.error('Blob GC error:', err);
+            res.status(500).json({ error: err.message });
+        }
+    });
+
     // GET also answers HEAD (express handles HEAD on GET routes) for existence checks.
     app.get('/api/storage/blob/:hash', (req, res) => {
         const { hash } = req.params;

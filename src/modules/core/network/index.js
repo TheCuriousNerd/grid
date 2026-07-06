@@ -1,5 +1,5 @@
 import { NetworkManager } from './NetworkManager.js';
-import { ChatManager } from './ChatManager.js';
+import { RoomChatManager } from './RoomChatManager.js';
 
 export default {
     async onLoad(grid) {
@@ -42,8 +42,8 @@ export default {
         this.api.getPeerQuality = this.api.getPeerQuality.bind(this);
         this.api.openDiagnostics = this.api.openDiagnostics.bind(this);
 
-        // Initialize ChatManager AFTER API methods are bound
-        this.chat = new ChatManager(grid);
+        // Initialize room chat AFTER API methods are bound
+        this.chat = new RoomChatManager(grid);
         await this.chat.init();
         this.api.chat = this.chat.getPublicAPI();
     },

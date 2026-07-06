@@ -21,6 +21,7 @@ export default {
         this.api.saveBlob = this.api.saveBlob.bind(this);
         this.api.loadBlob = this.api.loadBlob.bind(this);
         this.api.hasBlob = this.api.hasBlob.bind(this);
+        this.api.gcBlobs = this.api.gcBlobs.bind(this);
         this.api.getUserSettings = this.api.getUserSettings.bind(this);
         this.api.setUserSetting = this.api.setUserSetting.bind(this);
 
@@ -78,6 +79,10 @@ export default {
 
         async hasBlob(hash) {
             return await this.manager.hasBlob(hash);
+        },
+
+        async gcBlobs(keepHashes) {
+            return await this.manager.gcBlobs(keepHashes);
         },
 
         // User settings with defaults
