@@ -1,11 +1,11 @@
-import { ChatManager } from './ChatManager.js';
+import { DirectMessageManager } from './DirectMessageManager.js';
 
 export default {
     async onLoad(grid) {
         this.grid = grid;
         console.log('core.chat loading...');
 
-        this.manager = new ChatManager(grid);
+        this.manager = new DirectMessageManager(grid);
         await this.manager.init();
 
         // Explicitly expose this module as direct messaging (DM).
