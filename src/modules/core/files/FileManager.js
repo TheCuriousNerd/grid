@@ -442,6 +442,32 @@ export class FileManager {
         return (hash && this.blobsByHash.get(hash)) || null;
     }
 
+    // Resolve the bytes for a file entity: memory first, then the persistent
+    // blob store (bytes held before a restart). Blobs from the store come
+    // back as application/octet-stream, so re-type them from the entity's
+    // metadata — otherwise browsers download previews instead of showing them.
+    async ensureBlob(fileId) {
+        const fileData = this.files.get(fileId);
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+        const hash = entity?.data?.hash || fileData?.hash;
+        const mimeType = entity?.data?.mimeType || fileData?.mimeType || null;
+
+        let blob = fileData?.blob || (hash && this.blobsByHash.get(hash)) || null;
+
+        if (!blob && hash) {
+            blob = await this.grid.modules.get('core.storage')?.api?.loadBlob?.(hash);
+        }
+        if (!blob) return null;
+
+        if (mimeType && blob.type !== mimeType) {
+            blob = new Blob([blob], { type: mimeType });
+        }
+        if (hash) {
+            this.blobsByHash.set(hash, blob);
+        }
+        return blob;
+    }
+
     // Get file metadata
     getFileInfo(fileId) {
         return this.files.get(fileId) || null;
@@ -558,16 +584,9 @@ export class FileManager {
             return { ok: false, reason: 'no-hash' };
         }
 
-        // Already cached by hash (e.g. another entity with the same content)?
-        if (this.blobsByHash.has(hash)) {
-            entity?.updateVisualState?.('local');
-            return { ok: true, cached: true };
-        }
-
-        // Local persistent blob store (bytes we held before a restart)?
-        const stored = await this.grid.modules.get('core.storage')?.api?.loadBlob?.(hash);
-        if (stored) {
-            this.blobsByHash.set(hash, stored);
+        // Already held locally (memory cache or persistent blob store)?
+        const cached = await this.ensureBlob(fileId);
+        if (cached) {
             entity?.updateVisualState?.('local');
             return { ok: true, cached: true };
         }

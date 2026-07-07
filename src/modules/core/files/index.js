@@ -12,6 +12,7 @@ export default {
         this.api.spawnFileEntity = this.api.spawnFileEntity.bind(this);
         this.api.spawnDirectoryEntity = this.api.spawnDirectoryEntity.bind(this);
         this.api.getFileBlob = this.api.getFileBlob.bind(this);
+        this.api.ensureBlob = this.api.ensureBlob.bind(this);
         this.api.getFileInfo = this.api.getFileInfo.bind(this);
         this.api.hasBlobFor = this.api.hasBlobFor.bind(this);
         this.api.removeFile = this.api.removeFile.bind(this);
@@ -34,6 +35,11 @@ export default {
         // Get the blob for a local file
         getFileBlob(fileId) {
             return this.manager.getFileBlob(fileId);
+        },
+
+        // Get the blob, restoring from the persistent store if needed
+        async ensureBlob(fileId) {
+            return await this.manager.ensureBlob(fileId);
         },
 
         // Get file metadata

@@ -1103,6 +1103,17 @@ export class NetworkManager {
                         permissions.api.grant?.(publicKey, 3, layerId);
                         ui?.showNotification?.(`${peerName}: Admin on ${layerName}`);
                     }
+                },
+                { separator: true },
+                {
+                    label: 'Kick From Layer Now',
+                    icon: '👢',
+                    action: () => {
+                        const kicked = spaces.api.kickVisitor?.(publicKey, layerId);
+                        ui?.showNotification?.(kicked
+                            ? `Kicked ${peerName} from ${layerName}`
+                            : `${peerName} is not reachable`);
+                    }
                 }
             ];
 

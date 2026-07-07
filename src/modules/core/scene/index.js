@@ -105,9 +105,9 @@ export default {
         // Update the raycaster
         this.raycaster.setFromCamera(this.mouse, this.camera);
 
-        // Get all clickable objects in the scene
+        // Get all clickable objects in the scene (skip hidden layers)
         const clickableObjects = [];
-        this.scene.traverse((object) => {
+        this.scene.traverseVisible((object) => {
             // Only check meshes that have an entity reference
             if (object.isMesh && object.userData.entityId) {
                 clickableObjects.push(object);
@@ -140,7 +140,7 @@ export default {
         this.raycaster.setFromCamera(this.mouse, this.camera);
 
         const clickableObjects = [];
-        this.scene.traverse((object) => {
+        this.scene.traverseVisible((object) => {
             if (object.isMesh && object.userData.entityId) {
                 clickableObjects.push(object);
             }
@@ -171,9 +171,9 @@ export default {
         // Update the raycaster
         this.raycaster.setFromCamera(this.mouse, this.camera);
 
-        // Get all clickable objects in the scene
+        // Get all clickable objects in the scene (skip hidden layers)
         const clickableObjects = [];
-        this.scene.traverse((object) => {
+        this.scene.traverseVisible((object) => {
             // Only check meshes that have an entity reference
             if (object.isMesh && object.userData.entityId) {
                 clickableObjects.push(object);

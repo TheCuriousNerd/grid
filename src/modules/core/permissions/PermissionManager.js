@@ -162,16 +162,30 @@ export class PermissionManager {
             return true;
         }
 
-        // Get layer permissions
+        return this.canUserVisitLayer(visitorPublicKey, layerId);
+    }
+
+    // Check if a specific user can visit one of OUR layers.
+    // This is the authoritative owner-side check for incoming visit requests.
+    canUserVisitLayer(visitorPublicKey, layerId = 0) {
+        if (!visitorPublicKey) {
+            return false;
+        }
+
+        // Owner can always visit their own layers
+        const owner = this._getLayerOwner(layerId);
+        if (visitorPublicKey === owner) {
+            return true;
+        }
+
         const perms = this.getLayerPermissions(layerId);
 
-        // Check if user has been explicitly granted permissions (any level > NONE)
+        // An explicit per-user entry is authoritative: a grant admits the user,
+        // and a revoke (level 0) locks them out even if the layer is public.
         if (perms.users && perms.users[visitorPublicKey] !== undefined) {
             const level = perms.users[visitorPublicKey];
-            if (level > PermissionLevel.NONE) {
-                console.log(`[Permissions] User has explicit permission level ${level} for layer ${layerId}`);
-                return true;
-            }
+            console.log(`[Permissions] User has explicit permission level ${level} for layer ${layerId}`);
+            return level > PermissionLevel.NONE;
         }
 
         // Check if user is on the allowed whitelist
@@ -217,15 +231,21 @@ export class PermissionManager {
             return perms.users[publicKey];
         }
 
-        // Check if user can join at all
-        if (!this.canJoinLayer(publicKey, layerId)) {
-            console.log(`[Permissions] User cannot join layer, returning NONE`);
-            return PermissionLevel.NONE;
+        // Default level for allowed users
+        if (this.canJoinLayer(publicKey, layerId)) {
+            console.log(`[Permissions] User can join, returning VIEWER level`);
+            return PermissionLevel.VIEWER;
         }
 
-        // Default level for allowed users
-        console.log(`[Permissions] User can join, returning VIEWER level`);
-        return PermissionLevel.VIEWER;
+        // Visit access (e.g. public visibility) still grants view-level rights,
+        // so visitors on public layers can see and move their own entities.
+        if (this.canUserVisitLayer(publicKey, layerId)) {
+            console.log(`[Permissions] User can visit layer, returning VIEWER level`);
+            return PermissionLevel.VIEWER;
+        }
+
+        console.log(`[Permissions] User cannot join layer, returning NONE`);
+        return PermissionLevel.NONE;
     }
 
     // Check if current user can perform an action
@@ -308,10 +328,12 @@ export class PermissionManager {
 
         const perms = this.getLayerPermissions(layerId);
 
-        // Remove from users
-        if (perms.users) {
-            delete perms.users[publicKey];
+        // Keep an explicit NONE entry (rather than deleting) so the revoke
+        // overrides layer-wide access like public visibility or open mode.
+        if (!perms.users) {
+            perms.users = {};
         }
+        perms.users[publicKey] = PermissionLevel.NONE;
 
         // Remove from allowed list
         if (perms.allowed) {

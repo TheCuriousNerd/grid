@@ -21,6 +21,18 @@ export class FriendsList {
         this._injectStyles();
         this.render();
 
+        // Hidden by default; visibility persists across sessions (toggle with F).
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.get?.('friendsListVisible', false)) {
+            this.hide();
+        }
+
+        const input = this.grid.modules.get('core.input');
+        if (input?.api?.bind) {
+            input.api.bind('KeyF', 'toggleFriends');
+            input.api.on('toggleFriends', () => this.toggle());
+        }
+
         // Subscribe to updates
         this.users?.friends?.on?.('friend-status-changed', this._onFriendUpdate);
         this.users?.friends?.on?.('friend-added', this._onFriendUpdate);
@@ -44,6 +56,7 @@ export class FriendsList {
         if (!this.container) return;
         const isVisible = this.container.style.display !== 'none';
         this.container.style.display = isVisible ? 'none' : 'block';
+        this.grid.modules.get('core.storage')?.api?.set?.('friendsListVisible', !isVisible);
     }
 
     show() {

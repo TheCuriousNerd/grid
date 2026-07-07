@@ -65,10 +65,71 @@ export class WorldInteractions {
                 icon,
                 disabled: !canSpawn,
                 action: () => this._spawn(type, point)
-            }))
+            })),
+            { separator: true },
+            {
+                label: 'Paste From Clipboard',
+                icon: '📋',
+                disabled: !canSpawn,
+                action: () => this._pasteFromClipboard(point)
+            }
         ];
 
         ui.api.showContextMenu(screenX, screenY, items, { point });
+    }
+
+    // Paste clipboard content into the world: images become image file
+    // entities, text becomes a .txt file entity.
+    async _pasteFromClipboard(point) {
+        const files = this.grid.modules.get('core.files');
+        const ui = this.grid.modules.get('core.ui');
+        if (!files?.api?.spawnFileEntity) return;
+
+        const basePosition = { x: point.x, y: 1, z: point.z };
+        let spawned = 0;
+
+        const spawnText = async (text) => {
+            if (!text?.trim()) return;
+            const file = new File([text], `pasted-${Date.now()}.txt`, { type: 'text/plain' });
+            await files.api.spawnFileEntity(file, {
+                ...basePosition,
+                x: basePosition.x + spawned * 1.2
+            });
+            spawned++;
+        };
+
+        try {
+            const items = await navigator.clipboard.read();
+            for (const item of items) {
+                const imageType = item.types.find(t => t.startsWith('image/'));
+                if (imageType) {
+                    const blob = await item.getType(imageType);
+                    const ext = imageType.split('/')[1].split('+')[0];
+                    const file = new File([blob], `pasted-${Date.now()}.${ext}`, { type: imageType });
+                    await files.api.spawnFileEntity(file, {
+                        ...basePosition,
+                        x: basePosition.x + spawned * 1.2
+                    });
+                    spawned++;
+                } else if (item.types.includes('text/plain')) {
+                    const blob = await item.getType('text/plain');
+                    await spawnText(await blob.text());
+                }
+            }
+        } catch (e) {
+            // clipboard.read() needs permission and rich types; plain text
+            // read is more widely available as a fallback.
+            try {
+                await spawnText(await navigator.clipboard.readText());
+            } catch (e2) {
+                ui?.api?.showNotification?.('Clipboard access denied', 2500);
+                return;
+            }
+        }
+
+        if (!spawned) {
+            ui?.api?.showNotification?.('Clipboard is empty or unsupported', 2500);
+        }
     }
 
     _onEntityRightClick({ entityId, screenX, screenY }) {
@@ -95,7 +156,9 @@ export class WorldInteractions {
         ];
 
         if (entity.type === 'core:file') {
-            const isLocal = !!this.grid.modules.get('core.files')?.api?.getFileBlob?.(entity.id);
+            // data.state is upgraded asynchronously when bytes exist in the
+            // persistent store, so it survives restarts (memory blobs don't).
+            const isLocal = entity.data?.state === 'local';
             items.push({
                 label: isLocal ? 'Open' : 'Download',
                 icon: isLocal ? '📄' : '⬇️',
