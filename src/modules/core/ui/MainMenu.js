@@ -527,7 +527,7 @@ export class MainMenu {
 
         const desc = document.createElement('p');
         desc.className = 'mm-desc';
-        desc.textContent = 'Click a binding, then press the new key. Esc cancels.';
+        desc.textContent = 'Click a slot, then press the new key. Esc cancels, Backspace clears.';
         this.contentArea.appendChild(desc);
 
         if (input.api.resetBindings) {
@@ -545,42 +545,54 @@ export class MainMenu {
         const list = document.createElement('div');
         list.className = 'mm-list';
 
-        if (bindings.length === 0) {
+        // One row per action, with two key slots (primary + alternate) so
+        // multiple keys for the same action don't render as duplicate lines.
+        const byAction = new Map();
+        bindings.forEach(({ key, action }) => {
+            if (!byAction.has(action)) byAction.set(action, []);
+            byAction.get(action).push(key);
+        });
+
+        if (byAction.size === 0) {
             list.innerHTML = '<div class="mm-empty">No keybindings registered</div>';
         } else {
-            bindings.forEach(({ key, action }) => {
+            for (const [action, keys] of byAction) {
                 const row = document.createElement('div');
                 row.className = 'mm-list-item mm-keybind-item';
-                row.style.cursor = 'pointer';
 
-                const keyEl = document.createElement('span');
-                keyEl.className = 'mm-keybind-key';
-                keyEl.textContent = this._formatKeyName(key);
+                const slotCount = Math.max(2, keys.length);
+                for (let i = 0; i < slotCount; i++) {
+                    const code = keys[i] || null;
+                    const slot = document.createElement('span');
+                    slot.className = 'mm-keybind-key' + (code ? '' : ' mm-keybind-empty');
+                    slot.textContent = code ? this._formatKeyName(code) : '+';
+                    slot.onclick = () => this._beginKeyCapture(row, slot, code, action);
+                    row.appendChild(slot);
+                }
 
                 const actionEl = document.createElement('span');
                 actionEl.className = 'mm-keybind-action';
                 actionEl.textContent = action;
-
-                row.appendChild(keyEl);
                 row.appendChild(actionEl);
 
-                row.onclick = () => this._beginKeyCapture(row, keyEl, key, action);
                 list.appendChild(row);
-            });
+            }
         }
 
         this.contentArea.appendChild(list);
     }
 
-    // Wait for the next keypress and rebind the clicked entry to it.
-    _beginKeyCapture(row, keyEl, oldCode, action) {
+    // Wait for the next keypress and apply it to the clicked slot:
+    // filled slot -> rebind (Backspace clears it), empty slot -> add binding.
+    _beginKeyCapture(row, slotEl, oldCode, action) {
         this._cancelKeyCapture();
 
         const input = this.grid.modules.get('core.input');
         const ui = this.grid.modules.get('core.ui');
         if (!input?.api?.rebindKey) return;
 
-        keyEl.textContent = 'Press a key…';
+        const restoreLabel = slotEl.textContent;
+        slotEl.textContent = 'Press a key…';
         row.classList.add('mm-keybind-listening');
 
         this._keyCaptureHandler = (e) => {
@@ -589,12 +601,20 @@ export class MainMenu {
             this._cancelKeyCapture();
 
             if (e.code === 'Escape') {
-                keyEl.textContent = this._formatKeyName(oldCode);
+                slotEl.textContent = restoreLabel;
                 row.classList.remove('mm-keybind-listening');
                 return;
             }
 
-            const displaced = input.api.rebindKey(oldCode, e.code);
+            if (e.code === 'Backspace') {
+                if (oldCode) input.api.removeBinding(oldCode);
+                this.switchTab('keybinds');
+                return;
+            }
+
+            const displaced = oldCode
+                ? input.api.rebindKey(oldCode, e.code)
+                : input.api.addBinding(e.code, action);
             if (displaced) {
                 ui?.api?.showNotification?.(`${this._formatKeyName(e.code)} was unbound from "${displaced}"`, 3000);
             }
@@ -932,8 +952,15 @@ export class MainMenu {
                 color: rgba(255,255,255,0.7);
                 font-size: 14px;
             }
-            .mm-keybind-item:hover .mm-keybind-key {
+            .mm-keybind-key {
+                cursor: pointer;
+            }
+            .mm-keybind-key:hover {
                 border-color: rgba(99, 102, 241, 0.6);
+            }
+            .mm-keybind-empty {
+                opacity: 0.4;
+                border-style: dashed;
             }
             .mm-keybind-listening .mm-keybind-key {
                 border-color: #6366f1;

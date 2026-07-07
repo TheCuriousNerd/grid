@@ -19,6 +19,8 @@ export default {
         this.api.bind = this.api.bind.bind(this);
         this.api.unbind = this.api.unbind.bind(this);
         this.api.rebindKey = this.api.rebindKey.bind(this);
+        this.api.addBinding = this.api.addBinding.bind(this);
+        this.api.removeBinding = this.api.removeBinding.bind(this);
         this.api.resetBindings = this.api.resetBindings.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
@@ -69,6 +71,19 @@ export default {
             const displaced = this.controller.rebindKey(oldCode, newCode);
             this._saveBindings();
             return displaced;
+        },
+
+        // Bind an extra key to an action and persist the layout.
+        addBinding(code, action) {
+            const displaced = this.controller.addBinding(code, action);
+            this._saveBindings();
+            return displaced;
+        },
+
+        // Remove one key from the layout and persist it.
+        removeBinding(code) {
+            this.controller.removeBinding(code);
+            this._saveBindings();
         },
 
         // Restore the default layout and clear the saved one.
