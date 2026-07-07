@@ -6,21 +6,24 @@ export const HomeSpace = {
             data: {
                 position: { x: 0, y: 0, z: 0 },
                 rotation: { x: 0, y: 0, z: 0 },
-                color: 0x00ff00
+                color: 0x00ff00,
+                animate: true
             }
         },
         {
             type: "core:cube",
             data: {
                 position: { x: 3, y: 1, z: 0 },
-                color: 0xff0000
+                color: 0xff0000,
+                animate: true
             }
         },
         {
             type: "core:cube",
             data: {
                 position: { x: -3, y: 1, z: 0 },
-                color: 0x0000ff
+                color: 0x0000ff,
+                animate: true
             }
         }
     ]

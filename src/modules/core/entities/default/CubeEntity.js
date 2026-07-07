@@ -15,8 +15,12 @@ export class CubeEntity extends Entity {
 
     onUpdate(deltaTime) {
         super.onUpdate(deltaTime);
-        // Spin
-        this.rotation.x += deltaTime;
-        this.rotation.y += deltaTime;
+        // Spin only when the animation flag is set (default space cubes
+        // enable it; user-spawned cubes stay still). Toggleable via the
+        // entity Properties menu.
+        if (this.data.animate) {
+            this.rotation.x += deltaTime;
+            this.rotation.y += deltaTime;
+        }
     }
 }
