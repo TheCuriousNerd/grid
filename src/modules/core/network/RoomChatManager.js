@@ -1,0 +1,520 @@
+export class RoomChatManager {
+    constructor(grid) {
+        this.grid = grid;
+        this.network = null;
+        this.storage = null;
+        this.users = null;
+        this.presence = null;
+
+        this.rooms = new Map();
+        this.auditLog = [];
+        this.offlineQueue = [];
+        this.mutedUsers = new Set();
+        this.blockedUsers = new Set();
+        this.bannedTerms = ['spam', 'abuse', 'scam'];
+        this.cacheKey = 'chatCache';
+
+        this.listeners = new Map();
+    }
+
+    async init() {
+        console.log('[RoomChat] Initializing collaboration chat manager');
+        this.network = this.grid.modules.get('core.network');
+        this.storage = this.grid.modules.get('core.storage');
+        this.users = this.grid.modules.get('core.users');
+        this.presence = this.grid.modules.get('core.presence');
+
+        console.log('[RoomChat] Network module:', this.network ? 'found' : 'NOT FOUND');
+        console.log('[RoomChat] Network API:', this.network?.api ? 'found' : 'NOT FOUND');
+
+        this._loadCache();
+        this._hydrateBlockedFromNetwork();
+        this._attachNetworkHandlers();
+
+        console.log('[RoomChat] Initialization complete');
+
+        // Flush any cached deltas when connected
+        if (this._isConnected()) {
+            this._flushOfflineQueue();
+        }
+    }
+
+    // --- Public API ---
+    getPublicAPI() {
+        return {
+            sendMessage: this.sendMessage.bind(this),
+            deleteMessage: this.deleteMessage.bind(this),
+            markMessageResolved: this.markMessageResolved.bind(this),
+            pinToPlan: this.pinToPlan.bind(this),
+            updatePlanItem: this.updatePlanItem.bind(this),
+            markPlanResolved: this.markPlanResolved.bind(this),
+            exportChat: this.exportChat.bind(this),
+            getRoomState: this.getRoomState.bind(this),
+            getPlanSnapshot: this.getPlanSnapshot.bind(this),
+            getAuditLog: this.getAuditLog.bind(this),
+            getActiveRoomId: this.getActiveRoomId.bind(this),
+            getMessageMeta: this.getMessageMeta.bind(this),
+            muteUser: this.muteUser.bind(this),
+            blockUser: this.blockUser.bind(this),
+            on: this.on.bind(this),
+            off: this.off.bind(this)
+        };
+    }
+
+    // --- Initialization helpers ---
+    _attachNetworkHandlers() {
+        if (!this.network?.api?.on) {
+            console.log('[RoomChat] Network API not available, cannot attach handlers');
+            return;
+        }
+
+        console.log('[RoomChat] Attaching broadcast event handler');
+        this.network.api.on('broadcast', (msg) => {
+            console.log('[RoomChat] Received broadcast event:', msg);
+            if (msg?.data?.type !== 'chat') {
+                console.log('[RoomChat] Ignoring non-chat broadcast, type:', msg?.data?.type);
+                return;
+            }
+            console.log('[RoomChat] Processing chat broadcast');
+            const delta = msg.data.delta || msg.data.payload || msg.data;
+            this._applyDelta(delta, msg.from);
+        });
+
+        this.network.api.on('connected', () => {
+            this._flushOfflineQueue();
+        });
+
+        console.log('[RoomChat] Event handlers attached successfully');
+    }
+
+    _hydrateBlockedFromNetwork() {
+        const blockedPeers = this.network?.manager?.blockedPeers;
+        if (blockedPeers) {
+            blockedPeers.forEach(pk => this.blockedUsers.add(pk));
+        }
+    }
+
+    _loadCache() {
+        const cached = this.storage?.api?.get?.(this.cacheKey);
+        if (!cached) return;
+
+        if (cached.rooms) {
+            Object.entries(cached.rooms).forEach(([roomId, roomData]) => {
+                this.rooms.set(roomId, {
+                    messages: roomData.messages || [],
+                    plan: roomData.plan || { agenda: [], objectives: [], pinnedLinks: [] },
+                    threads: new Map(roomData.threads || [])
+                });
+            });
+        }
+
+        if (Array.isArray(cached.auditLog)) {
+            this.auditLog = cached.auditLog;
+        }
+
+        if (Array.isArray(cached.offlineQueue)) {
+            this.offlineQueue = cached.offlineQueue;
+        }
+
+        if (Array.isArray(cached.mutedUsers)) {
+            this.mutedUsers = new Set(cached.mutedUsers);
+        }
+
+        if (Array.isArray(cached.blockedUsers)) {
+            this.blockedUsers = new Set(cached.blockedUsers);
+        }
+    }
+
+    _persistCache() {
+        const serializedRooms = {};
+        this.rooms.forEach((room, id) => {
+            serializedRooms[id] = {
+                messages: room.messages,
+                plan: room.plan,
+                threads: Array.from(room.threads?.entries?.() || [])
+            };
+        });
+
+        const payload = {
+            rooms: serializedRooms,
+            auditLog: this.auditLog.slice(-200),
+            offlineQueue: this.offlineQueue.slice(-200),
+            mutedUsers: Array.from(this.mutedUsers),
+            blockedUsers: Array.from(this.blockedUsers)
+        };
+
+        this.storage?.api?.set?.(this.cacheKey, payload);
+    }
+
+    // --- Room helpers ---
+    _ensureRoom(roomId) {
+        if (!this.rooms.has(roomId)) {
+            this.rooms.set(roomId, {
+                messages: [],
+                plan: { agenda: [], objectives: [], pinnedLinks: [] },
+                threads: new Map()
+            });
+        }
+        return this.rooms.get(roomId);
+    }
+
+    getActiveRoomId() {
+        const spaces = this.grid.modules.get('core.spaces');
+        const ctx = spaces?.api?.getContext?.();
+        if (ctx?.spaceId) return ctx.spaceId;
+        if (ctx?.id) return ctx.id;
+        const layer = spaces?.api?.getActiveLayer?.();
+        if (typeof layer === 'number') return `layer-${layer}`;
+        return 'global';
+    }
+
+    getRoomState(roomId = this.getActiveRoomId()) {
+        const room = this._ensureRoom(roomId);
+        return {
+            ...room,
+            roomId
+        };
+    }
+
+    getPlanSnapshot(roomId = this.getActiveRoomId()) {
+        const room = this._ensureRoom(roomId);
+        return room.plan;
+    }
+
+    getAuditLog() {
+        return this.auditLog;
+    }
+
+    // --- User metadata ---
+    getMessageMeta(message) {
+        const author = message?.author || {};
+        const presence = author.publicKey ? this.presence?.api?.getPresence?.(author.publicKey) : null;
+        const resolvedUser = this.users?.api?.getUserById?.(author.id) || author;
+
+        return {
+            name: resolvedUser?.name || author?.name || 'Unknown',
+            role: resolvedUser?.role || author?.role || 'member',
+            status: presence?.status || author?.status || 'active',
+            color: resolvedUser?.color || presence?.color || '#a5b4fc',
+            publicKey: author?.publicKey
+        };
+    }
+
+    // --- Moderation ---
+    muteUser(userId) {
+        if (!userId) return;
+        this.mutedUsers.add(userId);
+        this._persistCache();
+        this._emit('moderation', { type: 'mute', userId });
+    }
+
+    blockUser(publicKey) {
+        if (!publicKey) return;
+        this.blockedUsers.add(publicKey);
+        this.network?.manager?.blockPeer?.({ publicKey });
+        this._persistCache();
+        this._emit('moderation', { type: 'block', publicKey });
+    }
+
+    _shouldIgnoreSender(fromPeerId, publicKey) {
+        if (publicKey && this.blockedUsers.has(publicKey)) return true;
+        if (fromPeerId && this.blockedUsers.has(fromPeerId)) return true;
+        return false;
+    }
+
+    _filterMessage(text) {
+        const lower = text.toLowerCase();
+        const term = this.bannedTerms.find(t => lower.includes(t));
+        if (term) {
+            return {
+                sanitized: text.replace(new RegExp(term, 'ig'), '***'),
+                filtered: true,
+                reason: `Contains blocked term: ${term}`
+            };
+        }
+        return { sanitized: text, filtered: false, reason: null };
+    }
+
+    // --- Messaging ---
+    sendMessage(text, options = {}) {
+        const roomId = options.roomId || this.getActiveRoomId();
+        const { sanitized, filtered, reason } = this._filterMessage(text);
+        const user = this.users?.api?.getCurrentUser?.() || {};
+        const presence = this.presence?.api?.getLocalPresence?.();
+        const id = (typeof crypto !== 'undefined' && crypto.randomUUID) ? crypto.randomUUID() : `msg-${Date.now()}`;
+
+        const message = {
+            id,
+            roomId,
+            threadId: options.threadId || null,
+            text: sanitized,
+            createdAt: Date.now(),
+            status: this._isConnected() ? 'sent' : 'queued',
+            flags: {
+                filtered,
+                reason: filtered ? reason : null
+            },
+            author: {
+                id: user.id,
+                publicKey: user.publicKey,
+                name: user.name,
+                role: user.role || 'member',
+                status: presence?.status || 'active',
+                color: user.color
+            }
+        };
+
+        this._ingestMessage(message, { local: true });
+        this._broadcastDelta({ kind: 'message', message, roomId });
+        return message;
+    }
+
+    deleteMessage(roomId, messageId, reason = 'deleted by moderator', { broadcast = true } = {}) {
+        const room = this._ensureRoom(roomId);
+        const target = room.messages.find(m => m.id === messageId);
+        if (!target) return;
+
+        target.status = 'deleted';
+        target.flags = target.flags || {};
+        target.flags.reason = reason;
+
+        this._addAuditEntry('message-deleted', { roomId, messageId, reason });
+        this._persistCache();
+        this._emit('room-update', { roomId });
+
+        if (broadcast) {
+            this._broadcastDelta({ kind: 'delete', roomId, messageId, reason });
+        }
+    }
+
+    markMessageResolved(roomId, messageId, { broadcast = true } = {}) {
+        const room = this._ensureRoom(roomId);
+        const target = room.messages.find(m => m.id === messageId);
+        if (!target) return;
+
+        target.status = 'resolved';
+        this._addAuditEntry('message-resolved', { roomId, messageId });
+        this._persistCache();
+        this._emit('room-update', { roomId });
+
+        if (broadcast) {
+            this._broadcastDelta({ kind: 'resolve', roomId, messageId });
+        }
+    }
+
+    // --- Plan management ---
+    pinToPlan(roomId, item) {
+        const room = this._ensureRoom(roomId);
+        room.plan.pinnedLinks.push({
+            id: item.id || `pin-${Date.now()}`,
+            label: item.label || item.text || 'Pinned item',
+            url: item.url || null,
+            messageId: item.messageId || null,
+            resolved: false,
+            addedAt: Date.now(),
+            addedBy: item.addedBy || this.users?.api?.getCurrentUser?.()?.id
+        });
+
+        this._addAuditEntry('plan-edit', { roomId, action: 'pin', item: item.label || item.text });
+        this._persistCache();
+        this._emit('plan-update', { roomId, plan: room.plan });
+        this._broadcastDelta({ kind: 'plan', roomId, plan: room.plan });
+    }
+
+    updatePlanItem(roomId, type, text) {
+        const room = this._ensureRoom(roomId);
+        const entry = {
+            id: `${type}-${Date.now()}`,
+            text,
+            resolved: false,
+            addedBy: this.users?.api?.getCurrentUser?.()?.id,
+            addedAt: Date.now()
+        };
+
+        if (type === 'agenda') room.plan.agenda.push(entry);
+        if (type === 'objectives') room.plan.objectives.push(entry);
+
+        this._addAuditEntry('plan-edit', { roomId, action: 'add', type, text });
+        this._persistCache();
+        this._emit('plan-update', { roomId, plan: room.plan });
+        this._broadcastDelta({ kind: 'plan', roomId, plan: room.plan });
+    }
+
+    markPlanResolved(roomId, type, itemId) {
+        const room = this._ensureRoom(roomId);
+        const collection = room.plan[type];
+        if (!Array.isArray(collection)) return;
+
+        const item = collection.find(i => i.id === itemId);
+        if (!item) return;
+
+        item.resolved = true;
+        this._addAuditEntry('plan-edit', { roomId, action: 'resolve', type, itemId });
+        this._persistCache();
+        this._emit('plan-update', { roomId, plan: room.plan });
+        this._broadcastDelta({ kind: 'plan', roomId, plan: room.plan });
+    }
+
+    // --- Exports ---
+    async exportChat(roomId = this.getActiveRoomId()) {
+        const room = this._ensureRoom(roomId);
+        const lines = [`Chat Transcript - ${roomId}`, `Exported: ${new Date().toISOString()}`, ''];
+
+        room.messages.forEach(msg => {
+            const meta = this.getMessageMeta(msg);
+            const status = msg.status === 'deleted' ? '[deleted]' : msg.status === 'resolved' ? '[resolved]' : '';
+            lines.push(`${new Date(msg.createdAt).toLocaleString()} - ${meta.name} (${meta.role}) ${status}: ${msg.text}`);
+        });
+
+        const content = lines.join('\n');
+        if (this.storage?.api?.saveFile) {
+            await this.storage.api.saveFile(`chat_${roomId}.txt`, content);
+        }
+
+        this._addAuditEntry('export', { roomId });
+        return content;
+    }
+
+    // --- Delta handling ---
+    _applyDelta(delta, fromPeerId) {
+        if (!delta) return;
+
+        console.log('[RoomChat] Received delta from peer:', fromPeerId, delta);
+
+        if (delta.message?.author?.id && this.mutedUsers.has(delta.message.author.id)) {
+            console.log('[RoomChat] Ignoring muted user');
+            return;
+        }
+
+        if (delta.message?.author?.publicKey && this._shouldIgnoreSender(fromPeerId, delta.message.author.publicKey)) {
+            console.log('[RoomChat] Ignoring blocked sender');
+            return;
+        }
+
+        switch (delta.kind) {
+            case 'message':
+                this._ingestMessage(delta.message, { remote: true });
+                break;
+            case 'delete':
+                this.deleteMessage(delta.roomId, delta.messageId, delta.reason, { broadcast: false });
+                break;
+            case 'resolve':
+                this.markMessageResolved(delta.roomId, delta.messageId, { broadcast: false });
+                break;
+            case 'plan':
+                this._mergePlan(delta.roomId, delta.plan);
+                break;
+            case 'moderation':
+                if (delta.action === 'mute') this.muteUser(delta.userId);
+                if (delta.action === 'block') this.blockUser(delta.publicKey);
+                break;
+        }
+    }
+
+    _ingestMessage(message, { local = false, remote = false } = {}) {
+        if (!message?.id) return;
+        const room = this._ensureRoom(message.roomId);
+        const exists = room.messages.some(m => m.id === message.id);
+        if (exists) return;
+
+        room.messages.push(message);
+        if (message.threadId) {
+            const replies = room.threads.get(message.threadId) || [];
+            replies.push(message.id);
+            room.threads.set(message.threadId, replies);
+        }
+
+        if (remote && message.flags?.filtered) {
+            this._addAuditEntry('message-filtered', { roomId: message.roomId, messageId: message.id, reason: message.flags.reason });
+        }
+
+        this._persistCache();
+        this._emit('room-update', { roomId: message.roomId, message, local, remote });
+
+        this._persistTranscript(message.roomId);
+    }
+
+    _mergePlan(roomId, plan) {
+        const room = this._ensureRoom(roomId);
+        room.plan = plan;
+        this._persistCache();
+        this._emit('plan-update', { roomId, plan });
+    }
+
+    _broadcastDelta(delta) {
+        if (this._isConnected()) {
+            console.log('[RoomChat] Broadcasting delta:', delta);
+            this.network.api.broadcast({ type: 'chat', delta });
+        } else {
+            console.log('[RoomChat] Not connected, queueing delta:', delta);
+            this.offlineQueue.push(delta);
+            this._persistCache();
+        }
+    }
+
+    _flushOfflineQueue() {
+        if (!this.offlineQueue.length || !this._isConnected()) return;
+
+        while (this.offlineQueue.length) {
+            const delta = this.offlineQueue.shift();
+            this.network.api.broadcast({ type: 'chat', delta });
+        }
+        this._persistCache();
+    }
+
+    // --- Persistence helpers ---
+    async _persistTranscript(roomId) {
+        if (!this.storage?.api?.saveFile) return;
+        const room = this._ensureRoom(roomId);
+        const payload = {
+            roomId,
+            exportedAt: Date.now(),
+            plan: room.plan,
+            messages: room.messages.slice(-200)
+        };
+        await this.storage.api.saveFile(`chat_${roomId}.json`, payload);
+    }
+
+    _addAuditEntry(action, detail) {
+        this.auditLog.push({
+            id: `audit-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            action,
+            detail,
+            timestamp: Date.now()
+        });
+        this.auditLog = this.auditLog.slice(-500);
+    }
+
+    // --- Event emitter ---
+    _emit(event, data) {
+        const listeners = this.listeners.get(event);
+        if (listeners) {
+            listeners.forEach(cb => {
+                try {
+                    cb(data);
+                } catch (e) {
+                    console.error(`[Chat] Error in ${event} listener:`, e);
+                }
+            });
+        }
+    }
+
+    on(event, callback) {
+        if (!this.listeners.has(event)) {
+            this.listeners.set(event, new Set());
+        }
+        this.listeners.get(event).add(callback);
+    }
+
+    off(event, callback) {
+        const listeners = this.listeners.get(event);
+        if (listeners) {
+            listeners.delete(callback);
+        }
+    }
+
+    // --- Util ---
+    _isConnected() {
+        return this.network?.api?.getConnectionStatus?.() === 'connected';
+    }
+}

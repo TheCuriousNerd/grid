@@ -70,15 +70,25 @@ npm install
 ### Running
 
 ```bash
-# Development (browser)
-npm run dev
+# Canonical MVP run mode (desktop + local data in repo)
+npm run mvp
 
-# Desktop app (Electron)
+# Desktop app (Electron, default data directory)
 npm run electron
+
+# Browser + local server (development only)
+npm run dev:full
 
 # Build for production
 npm run build
+
+# Run smoke checks for core networking flows
+npm run smoke:test
 ```
+
+Custom network endpoint (browser/Electron query params):
+
+`?serverHost=<host>&serverPort=<port>&serverProtocol=ws|wss`
 
 ---
 
@@ -242,6 +252,7 @@ grid/
 | [MODULE_SYSTEM.md](./docs/MODULE_SYSTEM.md) | Module architecture, dependencies, core replacement |
 | [PERMISSIONS.md](./docs/PERMISSIONS.md) | Complete permission reference (100+ permissions) |
 | [EXTENSION_API.md](./docs/EXTENSION_API.md) | API reference for module developers |
+| [SMOKE_TESTS.md](./docs/SMOKE_TESTS.md) | Quick validation flow for core MVP networking paths |
 
 ---
 

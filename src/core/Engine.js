@@ -5,12 +5,22 @@ import CoreEntities from '../modules/core/entities/index.js';
 import CoreUI from '../modules/core/ui/index.js';
 import CoreSpaces from '../modules/core/spaces/index.js';
 import CoreStorage from '../modules/core/storage/index.js';
+import CoreCrypto from '../modules/core/crypto/index.js';
 import CoreUsers from '../modules/core/users/index.js';
 import CoreNetwork from '../modules/core/network/index.js';
+import CorePermissions from '../modules/core/permissions/index.js';
+import CorePresence from '../modules/core/presence/index.js';
+import CoreFiles from '../modules/core/files/index.js';
+import CoreVoice from '../modules/core/voice/index.js';
+import CoreChat from '../modules/core/chat/index.js';
 import CoreAudio from '../modules/core/audio/index.js';
 import CoreAssets from '../modules/core/assets/index.js';
 import CoreConsole from '../modules/core/console/index.js';
 import { CubeEntity } from '../modules/core/entities/default/CubeEntity.js';
+import { PrimitiveEntity } from '../modules/core/entities/default/PrimitiveEntity.js';
+import { AvatarEntity } from '../modules/core/presence/entities/AvatarEntity.js';
+import { FileEntity } from '../modules/core/files/entities/FileEntity.js';
+import { DirectoryEntity } from '../modules/core/files/entities/DirectoryEntity.js';
 
 export class Engine {
     constructor() {
@@ -21,10 +31,11 @@ export class Engine {
     async init() {
         console.log('Initializing Grid Engine...');
 
-        // Load Core Modules
+        // Phase 1: Foundation - Storage and Crypto (required for identity)
         await this.modules.loadModule('core.storage', CoreStorage);
+        await this.modules.loadModule('core.crypto', CoreCrypto);
         await this.modules.loadModule('core.console', CoreConsole); // Load early to capture logs
-        await this.modules.loadModule('core.users', CoreUsers);
+        await this.modules.loadModule('core.users', CoreUsers); // Depends on crypto for identity
         await this.modules.loadModule('core.input', CoreInput);
 
         // Setup Console Input (now that input is loaded)
@@ -33,23 +44,49 @@ export class Engine {
             consoleModule.api.setupInput();
         }
 
+        // Phase 2: Scene and UI
         await this.modules.loadModule('core.scene', CoreScene);
         await this.modules.loadModule('core.audio', CoreAudio);
         await this.modules.loadModule('core.assets', CoreAssets);
         await this.modules.loadModule('core.ui', CoreUI);
+
+        // Phase 3: Network and Collaboration
         await this.modules.loadModule('core.network', CoreNetwork);
+        await this.modules.loadModule('core.chat', CoreChat);
+        await this.modules.loadModule('core.permissions', CorePermissions);
         const entitiesModule = await this.modules.loadModule('core.entities', CoreEntities);
         const spacesModule = await this.modules.loadModule('core.spaces', CoreSpaces);
+        await this.modules.loadModule('core.presence', CorePresence);
 
-        // Register default types
+        // Phase 4: Files
+        await this.modules.loadModule('core.files', CoreFiles);
+
+        // Phase 5: Voice
+        await this.modules.loadModule('core.voice', CoreVoice);
+
+        // Register entity types
         if (entitiesModule && entitiesModule.api) {
             entitiesModule.api.registerType('core:cube', CubeEntity);
+            entitiesModule.api.registerType('core:sphere', PrimitiveEntity);
+            entitiesModule.api.registerType('core:pyramid', PrimitiveEntity);
+            entitiesModule.api.registerType('core:avatar', AvatarEntity);
+            entitiesModule.api.registerType('core:file', FileEntity);
+            entitiesModule.api.registerType('core:directory', DirectoryEntity);
         }
 
-        // Load Home Space
+        // Load startup space based on preference
         if (spacesModule && spacesModule.api) {
-            console.log('Loading Home Space...');
-            await spacesModule.api.load('home');
+            const startupPref = await spacesModule.api.getStartupPreference();
+            console.log(`Startup preference: ${startupPref}`);
+
+            if (startupPref === 'plaza') {
+                console.log('Loading Plaza...');
+                await spacesModule.manager.loadPlaza();
+            } else {
+                const savedLayer = spacesModule.manager.getSavedActiveLayer?.() ?? 0;
+                console.log(`Loading Personal Layer ${savedLayer}...`);
+                await spacesModule.manager.loadPersonalLayer(savedLayer);
+            }
         }
 
         // Initialize UI
@@ -83,10 +120,85 @@ export class Engine {
     }
 
     animate() {
-        requestAnimationFrame(this.animate.bind(this));
+        this._lastTick = performance.now();
+        this._rafId = null;
+        this._hiddenInterval = null;
 
-        const deltaTime = 0.016;
+        const tick = () => {
+            const now = performance.now();
+            // Real frame time, clamped so long stalls (throttled background
+            // tabs) don't teleport interpolated things when we wake up.
+            const deltaTime = Math.min((now - this._lastTick) / 1000, 0.1);
+            this._lastTick = now;
+            this.modules.update(deltaTime);
+        };
 
-        this.modules.update(deltaTime);
+        const rafLoop = () => {
+            this._rafId = requestAnimationFrame(rafLoop);
+            tick();
+        };
+
+        // rAF freezes entirely in hidden tabs/windows, which would stop
+        // presence broadcasts and sync. Page timers are also intensively
+        // throttled after ~5 min hidden, so use a Web Worker as the hidden-
+        // mode ticker: worker timers keep firing, and its messages drive
+        // the loop at ~10Hz. (The Electron window additionally disables
+        // background throttling, so it runs at full rate.)
+        let workerOk = false;
+        try {
+            const workerSrc = `
+                let id = null;
+                onmessage = (e) => {
+                    if (e.data === 'start' && !id) {
+                        id = setInterval(() => postMessage('tick'), 100);
+                    } else if (e.data === 'stop' && id) {
+                        clearInterval(id);
+                        id = null;
+                    }
+                };
+            `;
+            this._tickWorker = new Worker(URL.createObjectURL(new Blob([workerSrc], { type: 'text/javascript' })));
+            this._tickWorker.onmessage = () => {
+                // rAF owns the loop while visible; the worker only fills in
+                // when rendering frames stop.
+                if (document.visibilityState === 'hidden') {
+                    tick();
+                }
+            };
+            this._tickWorker.postMessage('start');
+            workerOk = true;
+        } catch (e) {
+            console.warn('[Engine] Tick worker unavailable, falling back to page timer while hidden:', e);
+        }
+
+        const applyLoopMode = () => {
+            const hidden = document.visibilityState === 'hidden';
+            if (hidden) {
+                if (this._rafId !== null) {
+                    cancelAnimationFrame(this._rafId);
+                    this._rafId = null;
+                }
+                if (!workerOk && !this._hiddenInterval) {
+                    this._hiddenInterval = setInterval(tick, 100);
+                }
+            } else {
+                if (this._hiddenInterval) {
+                    clearInterval(this._hiddenInterval);
+                    this._hiddenInterval = null;
+                }
+                if (this._rafId === null) {
+                    this._lastTick = performance.now();
+                    rafLoop();
+                }
+            }
+        };
+
+        document.addEventListener('visibilitychange', applyLoopMode);
+
+        if (document.visibilityState === 'hidden') {
+            applyLoopMode();
+        } else {
+            rafLoop();
+        }
     }
 }

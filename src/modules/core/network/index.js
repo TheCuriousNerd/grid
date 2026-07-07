@@ -1,4 +1,5 @@
 import { NetworkManager } from './NetworkManager.js';
+import { RoomChatManager } from './RoomChatManager.js';
 
 export default {
     async onLoad(grid) {
@@ -8,7 +9,8 @@ export default {
         this.manager = new NetworkManager(grid);
         await this.manager.init();
 
-        // Bind all API methods
+        // Bind all API methods BEFORE initializing ChatManager
+        // This ensures ChatManager can properly attach event listeners
         this.api.toggle = this.api.toggle.bind(this);
         this.api.getPeers = this.api.getPeers.bind(this);
         this.api.getConnectionStatus = this.api.getConnectionStatus.bind(this);
@@ -20,6 +22,30 @@ export default {
         this.api.off = this.api.off.bind(this);
         this.api.sendMessage = this.api.sendMessage.bind(this);
         this.api.broadcast = this.api.broadcast.bind(this);
+        this.api.sendSigned = this.api.sendSigned.bind(this);
+        this.api.broadcastSigned = this.api.broadcastSigned.bind(this);
+        this.api.getVerifiedPeers = this.api.getVerifiedPeers.bind(this);
+        this.api.isPeerVerified = this.api.isPeerVerified.bind(this);
+        this.api.sendFriendEvent = this.api.sendFriendEvent.bind(this);
+        this.api.getPeerByPublicKey = this.api.getPeerByPublicKey.bind(this);
+        this.api.getPeerById = this.api.getPeerById.bind(this);
+        this.api.disconnectPeer = this.api.disconnectPeer.bind(this);
+        this.api.getRecentConnections = this.api.getRecentConnections.bind(this);
+        this.api.buildPeerContextMenu = this.api.buildPeerContextMenu.bind(this);
+        this.api.getChatManager = this.api.getChatManager.bind(this);
+        this.api.getCollabChatManager = this.api.getCollabChatManager.bind(this);
+        this.api.sendToPublicKey = this.api.sendToPublicKey.bind(this);
+        this.api.getMetrics = this.api.getMetrics.bind(this);
+        this.api.getDiagnostics = this.api.getDiagnostics.bind(this);
+        this.api.retryConnection = this.api.retryConnection.bind(this);
+        this.api.getConnectionHealth = this.api.getConnectionHealth.bind(this);
+        this.api.getPeerQuality = this.api.getPeerQuality.bind(this);
+        this.api.openDiagnostics = this.api.openDiagnostics.bind(this);
+
+        // Initialize room chat AFTER API methods are bound
+        this.chat = new RoomChatManager(grid);
+        await this.chat.init();
+        this.api.chat = this.chat.getPublicAPI();
     },
 
     api: {
@@ -32,14 +58,7 @@ export default {
         },
 
         getConnectionStatus() {
-            if (!this.manager.ws) return 'disconnected';
-            switch (this.manager.ws.readyState) {
-                case WebSocket.CONNECTING: return 'connecting';
-                case WebSocket.OPEN: return 'connected';
-                case WebSocket.CLOSING: return 'closing';
-                case WebSocket.CLOSED: return 'disconnected';
-                default: return 'unknown';
-            }
+            return this.manager?.connectionStatus || 'disconnected';
         },
 
         pingPeer(peerId) {
@@ -53,8 +72,8 @@ export default {
             return this.manager.discoverable;
         },
 
-        setDiscoverable(value) {
-            this.manager.setDiscoverable(value);
+        async setDiscoverable(value) {
+            await this.manager.setDiscoverable(value);
         },
 
         getClientId() {
@@ -62,11 +81,15 @@ export default {
         },
 
         on(event, callback) {
-            this.manager.on(event, callback);
+            if (this.manager?.on) {
+                this.manager.on(event, callback);
+            }
         },
 
         off(event, callback) {
-            this.manager.off(event, callback);
+            if (this.manager?.off) {
+                this.manager.off(event, callback);
+            }
         },
 
         sendMessage(peerId, data) {
@@ -75,6 +98,85 @@ export default {
 
         broadcast(data) {
             this.manager.broadcast(data);
+        },
+
+        async sendSigned(type, payload) {
+            return await this.manager.sendSigned(type, payload);
+        },
+
+        async broadcastSigned(type, payload) {
+            return await this.manager.broadcastSigned(type, payload);
+        },
+
+        async sendFriendEvent(peerId, event) {
+            return await this.manager.sendFriendEvent(peerId, event);
+        },
+
+        getPeerByPublicKey(publicKey) {
+            return this.manager.getPeerByPublicKey(publicKey);
+        },
+
+        getPeerById(peerId) {
+            return this.manager.getPeerById(peerId);
+        },
+
+        getVerifiedPeers() {
+            return this.manager.getVerifiedPeers();
+        },
+
+        isPeerVerified(publicKey) {
+            return this.manager.isPeerVerified(publicKey);
+        },
+
+        disconnectPeer(peerId) {
+            this.manager.disconnectPeer(peerId);
+        },
+
+        getRecentConnections() {
+            return this.manager.getRecentConnections();
+        },
+
+        buildPeerContextMenu(peer, options = {}) {
+            return this.manager.buildPeerContextMenu(peer, options);
+        },
+
+        getChatManager() {
+            return this.chat;
+        },
+
+        getCollabChatManager() {
+            return this.chat;
+        },
+
+        sendToPublicKey(publicKey, data) {
+            return this.manager.sendToPublicKey(publicKey, data);
+        },
+
+        getMetrics() {
+            return { ...this.manager.metrics, health: this.manager.connectionHealth };
+        },
+
+        getDiagnostics() {
+            return {
+                metrics: { ...this.manager.metrics, health: this.manager.connectionHealth },
+                log: [...this.manager.diagnosticsLog]
+            };
+        },
+
+        retryConnection() {
+            this.manager.retryConnection();
+        },
+
+        getConnectionHealth() {
+            return this.manager.connectionHealth;
+        },
+
+        getPeerQuality(peerId = null) {
+            return this.manager.getPeerQuality(peerId);
+        },
+
+        openDiagnostics() {
+            this.manager.openDiagnostics();
         }
     }
 };

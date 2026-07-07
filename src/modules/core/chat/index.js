@@ -1,0 +1,56 @@
+import { DirectMessageManager } from './DirectMessageManager.js';
+
+export default {
+    async onLoad(grid) {
+        this.grid = grid;
+        console.log('core.chat loading...');
+
+        this.manager = new DirectMessageManager(grid);
+        await this.manager.init();
+
+        // Explicitly expose this module as direct messaging (DM).
+        this.api.sendDirectMessage = this.api.sendDirectMessage.bind(this);
+        this.api.sendDM = this.api.sendDM.bind(this);
+        this.api.getThread = this.api.getThread.bind(this);
+        this.api.getDirectThread = this.api.getDirectThread.bind(this);
+        this.api.getMode = this.api.getMode.bind(this);
+        this.api.on = this.api.on.bind(this);
+        this.api.off = this.api.off.bind(this);
+    },
+
+    onUnload() {
+        if (this.manager) {
+            this.manager.destroy();
+        }
+    },
+
+    api: {
+        async sendDirectMessage(targetPublicKeyOrId, text) {
+            return await this.manager.sendDirectMessage(targetPublicKeyOrId, text);
+        },
+
+        async sendDM(targetPublicKeyOrId, text) {
+            return await this.manager.sendDirectMessage(targetPublicKeyOrId, text);
+        },
+
+        getThread(publicKey) {
+            return this.manager.getThread(publicKey);
+        },
+
+        getDirectThread(publicKey) {
+            return this.manager.getThread(publicKey);
+        },
+
+        getMode() {
+            return 'direct-messages';
+        },
+
+        on(event, callback) {
+            this.manager.on(event, callback);
+        },
+
+        off(event, callback) {
+            this.manager.off(event, callback);
+        }
+    }
+};
