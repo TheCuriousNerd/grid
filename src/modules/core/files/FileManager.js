@@ -446,11 +446,13 @@ export class FileManager {
     // blob store (bytes held before a restart). Blobs from the store come
     // back as application/octet-stream, so re-type them from the entity's
     // metadata — otherwise browsers download previews instead of showing them.
-    async ensureBlob(fileId) {
+    // `meta` ({ hash, mimeType }) lets an entity resolve its own bytes even
+    // before it's registered in the entity registry (mid-onCreate).
+    async ensureBlob(fileId, meta = null) {
         const fileData = this.files.get(fileId);
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
-        const hash = entity?.data?.hash || fileData?.hash;
-        const mimeType = entity?.data?.mimeType || fileData?.mimeType || null;
+        const hash = entity?.data?.hash || fileData?.hash || meta?.hash || null;
+        const mimeType = entity?.data?.mimeType || fileData?.mimeType || meta?.mimeType || null;
 
         let blob = fileData?.blob || (hash && this.blobsByHash.get(hash)) || null;
 
