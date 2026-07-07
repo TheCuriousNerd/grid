@@ -220,6 +220,11 @@ export class WorldInteractions {
                 disabled: !canSpawn,
                 action: () => this._clone(entity)
             },
+            {
+                label: 'Properties',
+                icon: '⚙',
+                action: () => this._showProperties(entity, screenX, screenY)
+            },
             { separator: true },
             {
                 label: 'Delete',
@@ -265,6 +270,59 @@ export class WorldInteractions {
             z: entity.position.z
         };
         await entities.api.spawn(entity.type, data);
+    }
+
+    // --- Properties panel: per-object flags (e.g. animation) ---
+    _showProperties(entity, x, y) {
+        this._closeProperties();
+
+        const canModify = this._canLocally('entity:modify', entity.data?.owner);
+        const typeName = entity.type.split(':')[1] || entity.type;
+
+        const panel = document.createElement('div');
+        panel.className = 'entity-properties-panel';
+        panel.style.cssText =
+            'position:fixed;z-index:10001;background:rgba(20,20,30,0.95);border:1px solid #444;' +
+            'border-radius:6px;padding:10px 12px;color:#eee;font:13px system-ui,sans-serif;' +
+            'min-width:180px;box-shadow:0 4px 16px rgba(0,0,0,0.5);';
+        panel.style.left = `${Math.min(x, window.innerWidth - 220)}px`;
+        panel.style.top = `${Math.min(y, window.innerHeight - 120)}px`;
+
+        const title = document.createElement('div');
+        title.textContent = `${typeName.charAt(0).toUpperCase() + typeName.slice(1)} Properties`;
+        title.style.cssText = 'font-weight:600;margin-bottom:8px;';
+        panel.appendChild(title);
+
+        const row = document.createElement('label');
+        row.style.cssText = 'display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = !!entity.data.animate;
+        checkbox.disabled = !canModify;
+        checkbox.addEventListener('change', () => {
+            entity.data.animate = checkbox.checked;
+            // Reuse the transform commit: it persists the layer (entity data
+            // included) and nudges peers with the current transform.
+            this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        });
+        row.append(checkbox, document.createTextNode('Animated'));
+        panel.appendChild(row);
+
+        const close = document.createElement('button');
+        close.textContent = 'Close';
+        close.style.cssText =
+            'margin-top:10px;width:100%;padding:4px 0;background:#333;color:#eee;border:1px solid #555;' +
+            'border-radius:4px;cursor:pointer;font:12px system-ui,sans-serif;';
+        close.addEventListener('click', () => this._closeProperties());
+        panel.appendChild(close);
+
+        document.body.appendChild(panel);
+        this.propertiesPanel = panel;
+    }
+
+    _closeProperties() {
+        this.propertiesPanel?.remove();
+        this.propertiesPanel = null;
     }
 
     // --- Move mode (context menu): click sets x/z, then mouse sets height ---
@@ -412,7 +470,7 @@ export class WorldInteractions {
 
         if (drag.rotating) {
             // Rotate while the cursor stays put (lastX/lastY frozen).
-            this._rotateEntities(drag.members.map(m => m.entity), event.movementX, event.movementY);
+            this._rotateEntities(drag.members.map(m => m.entity), event.movementX, event.movementY, event.altKey);
             return;
         }
 
@@ -507,11 +565,16 @@ export class WorldInteractions {
         }
     }
 
-    // Yaw from horizontal mouse movement, pitch from vertical.
-    _rotateEntities(entityList, movementX, movementY) {
+    // Yaw from horizontal mouse movement, pitch from vertical; holding Alt
+    // remaps horizontal movement to roll (the otherwise unreachable axis).
+    _rotateEntities(entityList, movementX, movementY, alt = false) {
         const speed = 0.01; // rad/px
         for (const entity of entityList) {
-            entity.rotation.y += (movementX || 0) * speed;
+            if (alt) {
+                entity.rotation.z += (movementX || 0) * speed;
+            } else {
+                entity.rotation.y += (movementX || 0) * speed;
+            }
             entity.rotation.x += (movementY || 0) * speed;
         }
     }
@@ -529,12 +592,12 @@ export class WorldInteractions {
         window.addEventListener('mousedown', this._onRotateMouseDown, true);
         window.addEventListener('keydown', this._onRotateKeyDown, true);
 
-        this.grid.modules.get('core.ui')?.api?.showNotification?.('Move mouse to rotate, right-click to lock in, Esc to cancel', 3000);
+        this.grid.modules.get('core.ui')?.api?.showNotification?.('Move mouse to rotate (hold Alt for roll), right-click to lock in, Esc to cancel', 3000);
     }
 
     _onRotateMouseMove(event) {
         if (!this.rotateState) return;
-        this._rotateEntities([this.rotateState.entity], event.movementX, event.movementY);
+        this._rotateEntities([this.rotateState.entity], event.movementX, event.movementY, event.altKey);
     }
 
     _onRotateMouseDown(event) {
