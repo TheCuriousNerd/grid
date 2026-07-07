@@ -23,6 +23,12 @@ export default {
         this.api.off = this.api.off.bind(this);
     },
 
+    // Broadcasting rides the engine loop (worker-backed while hidden)
+    // instead of its own timer, which browsers throttle in background tabs.
+    onUpdate(deltaTime) {
+        this.manager?.update?.(deltaTime);
+    },
+
     onUnload(grid) {
         if (this.manager) {
             this.manager.destroy();

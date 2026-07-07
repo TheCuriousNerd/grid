@@ -8,8 +8,7 @@ export class PresenceManager {
         this.avatarEntities = new Map(); // publicKey -> entity instance
 
         this.broadcastRate = 10; // Hz
-        this.broadcastInterval = null;
-        this.lastBroadcast = 0;
+        this._lastBroadcastAt = 0;
 
         this.eventListeners = new Map();
     }
@@ -42,9 +41,6 @@ export class PresenceManager {
         // Listen for network events
         this._setupNetworkListeners();
         this._setupContextListeners();
-
-        // Start broadcast loop
-        this._startBroadcastLoop();
 
         // Set up avatar click handling
         this._setupAvatarClickHandling();
@@ -150,27 +146,15 @@ export class PresenceManager {
         }
     }
 
-    _startBroadcastLoop() {
-        // Use requestAnimationFrame for smooth updates
-        const broadcast = () => {
-            const now = performance.now();
-            const interval = 1000 / this.broadcastRate;
+    // Driven by the module's onUpdate so broadcasting rides the engine loop,
+    // which keeps ticking while the window is hidden (worker-backed).
+    update() {
+        if (!this.localPresence) return;
 
-            if (now - this.lastBroadcast >= interval) {
-                this._broadcastPresence();
-                this.lastBroadcast = now;
-            }
-
-            this.broadcastInterval = requestAnimationFrame(broadcast);
-        };
-
-        this.broadcastInterval = requestAnimationFrame(broadcast);
-    }
-
-    _stopBroadcastLoop() {
-        if (this.broadcastInterval) {
-            cancelAnimationFrame(this.broadcastInterval);
-            this.broadcastInterval = null;
+        const now = performance.now();
+        if (now - this._lastBroadcastAt >= 1000 / this.broadcastRate) {
+            this._lastBroadcastAt = now;
+            this._broadcastPresence();
         }
     }
 
@@ -573,8 +557,6 @@ export class PresenceManager {
 
     // Cleanup
     destroy() {
-        this._stopBroadcastLoop();
-
         // Remove all avatars
         for (const publicKey of this.avatarEntities.keys()) {
             this._despawnAvatar(publicKey);
