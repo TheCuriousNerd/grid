@@ -3,7 +3,12 @@ const PLAZA_LAYER = -1;
 const VISITING_LAYER = -2;
 
 const SPACE_STATE_FILE = 'space_state.json';
+const PLAZA_STATE_FILE = 'plaza_state.json';
 const REMOTE_REQUEST_TIMEOUT_MS = 10000;
+
+// How long remove-tombstones for plaza entities are kept. They block stale
+// peers from resurrecting deleted entities during sync merges.
+const PLAZA_TOMBSTONE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 export class SpaceManager {
     constructor(grid) {
@@ -34,6 +39,15 @@ export class SpaceManager {
         this.persistTimer = null;
         this.pendingLayerRequests = new Map();
 
+        // Shared plaza content, replicated peer-to-peer. Every node persists
+        // this (even while not in the plaza) so the plaza only "goes down"
+        // when no node holding it remains.
+        // entities: community-spawned entities; removed: id -> timestamp
+        // tombstones; overrides: transform overrides for baseline (space
+        // definition) entities that were moved.
+        this.plazaState = { entities: [], removed: {}, overrides: {} };
+        this.plazaPersistTimer = null;
+
         // While > 0, entity spawn/remove events are bulk operations (layer
         // loads/unloads, remote deltas) and must not be re-broadcast to peers.
         this._syncSuspendDepth = 0;
@@ -45,10 +59,15 @@ export class SpaceManager {
         this._onRemoteEntityBroadcast = this._onRemoteEntityBroadcast.bind(this);
         this._onLayerEntityRequest = this._onLayerEntityRequest.bind(this);
         this._onLayerEntityResponse = this._onLayerEntityResponse.bind(this);
+        this._onLayerKick = this._onLayerKick.bind(this);
+        this._onPlazaSyncRequest = this._onPlazaSyncRequest.bind(this);
+        this._onPlazaSyncResponse = this._onPlazaSyncResponse.bind(this);
+        this._onPeerJoined = this._onPeerJoined.bind(this);
     }
 
     async init() {
         await this._loadPersistedState();
+        await this._loadPlazaState();
         this._setupEntityTracking();
         this._setupNetworkListeners();
     }
@@ -237,7 +256,17 @@ export class SpaceManager {
         return true;
     }
 
-    async unloadLayer(layer) {
+    async unloadLayer(layer, { clearPersisted = false } = {}) {
+        // Clearing must drop the persisted snapshot even if the layer isn't
+        // currently loaded, otherwise old content resurrects on next switch.
+        if (clearPersisted && this.persistedState?.layers) {
+            delete this.persistedState.layers[layer];
+            delete this.persistedState.layers[String(layer)];
+            if (layer >= 0) {
+                this._schedulePersist();
+            }
+        }
+
         if (!this.layerEntities.has(layer)) return;
 
         console.log(`Unloading layer ${layer}`);
@@ -266,7 +295,7 @@ export class SpaceManager {
         }
     }
 
-    switchLayer(layerId) {
+    async switchLayer(layerId) {
         if (this.activeLayer === layerId) return;
 
         console.log(`Switching to layer ${layerId}`);
@@ -275,7 +304,27 @@ export class SpaceManager {
 
         // Toggle visibility
         this._setLayerVisibility(previousLayer, false);
-        this._setLayerVisibility(this.activeLayer, true);
+
+        if (this.layerEntities.has(layerId)) {
+            this._setLayerVisibility(layerId, true);
+        } else {
+            // First time on this layer this session — restore persisted content.
+            const snapshot = this._getPersistedLayerSnapshot(layerId);
+            if (snapshot && Array.isArray(snapshot.entities)) {
+                await this._loadSnapshotIntoLayer(snapshot, layerId, { isRemote: false });
+            }
+        }
+
+        // Personal layer switches change where presence/visitors should find us.
+        if (layerId >= 0) {
+            const users = this.grid.modules.get('core.users');
+            this.context = {
+                type: 'personal',
+                owner: users?.api?.getCurrentUser?.()?.publicKey || null,
+                targetLayer: layerId
+            };
+            this.grid.modules.emit('context:changed', this.context);
+        }
 
         this.grid.modules.emit('layer:changed', {
             from: previousLayer,
@@ -326,6 +375,11 @@ export class SpaceManager {
 
         // Load plaza into the special plaza layer
         await this.load('plaza', PLAZA_LAYER);
+
+        // Overlay the replicated community state (persisted locally), then
+        // ask connected peers for anything we missed while away/offline.
+        await this._applyPlazaStateLive();
+        this._requestPlazaSync();
 
         // Update context
         this.context = {
@@ -564,6 +618,12 @@ export class SpaceManager {
     // Edits made while visiting go through _sendEntityRequest instead, so the
     // owner can permission-check and rebroadcast them authoritatively.
     _broadcastEntityDelta(action, payload) {
+        // Local plaza edits are recorded in the replicated plaza state even
+        // when offline, so they persist and sync to peers later.
+        if (this.context.type === 'plaza') {
+            this._recordPlazaDelta({ action, ...payload });
+        }
+
         const network = this.grid.modules.get('core.network');
         if (!network?.api?.broadcast) return;
         if (network.api.getConnectionStatus?.() !== 'connected') return;
@@ -608,6 +668,16 @@ export class SpaceManager {
     }
 
     async _applyRemoteEntityDelta(delta) {
+        if (delta.context === 'plaza') {
+            // Every node records plaza changes — even while elsewhere — so the
+            // plaza survives as long as any node holding it remains.
+            this._recordPlazaDelta(delta);
+            if (this.context.type === 'plaza') {
+                await this._applyDeltaLive(delta, PLAZA_LAYER);
+            }
+            return;
+        }
+
         const targetLayer = this._resolveRemoteDeltaLayer(delta);
         if (targetLayer === null) return;
 
@@ -1039,6 +1109,219 @@ export class SpaceManager {
         }
     }
 
+    // --- Replicated plaza state ---
+
+    _recordPlazaDelta(delta) {
+        const state = this.plazaState;
+
+        if (delta.action === 'spawn' && delta.entity?.id) {
+            if (state.removed[delta.entity.id]) return;
+            if (!state.entities.some(e => e.id === delta.entity.id)) {
+                state.entities.push(delta.entity);
+            }
+        } else if (delta.action === 'remove' && delta.entityId) {
+            state.entities = state.entities.filter(e => e.id !== delta.entityId);
+            delete state.overrides[delta.entityId];
+            // Tombstone so stale peers can't resurrect it during sync merges.
+            state.removed[delta.entityId] = Date.now();
+        } else if (delta.action === 'move' && delta.entityId) {
+            const target = state.entities.find(e => e.id === delta.entityId);
+            if (target?.data) {
+                if (delta.position) target.data.position = delta.position;
+                if (delta.rotation) target.data.rotation = delta.rotation;
+            } else {
+                // Baseline entity from the space definition — keep a transform override.
+                state.overrides[delta.entityId] = {
+                    position: delta.position || state.overrides[delta.entityId]?.position,
+                    rotation: delta.rotation || state.overrides[delta.entityId]?.rotation
+                };
+            }
+        } else {
+            return;
+        }
+
+        this._schedulePlazaPersist();
+    }
+
+    // Overlay the replicated plaza state onto the loaded plaza layer:
+    // remove tombstoned baseline entities, spawn community entities,
+    // apply transform overrides.
+    async _applyPlazaStateLive() {
+        const entitiesModule = this.grid.modules.get('core.entities');
+        if (!entitiesModule?.api || !this.layerEntities.has(PLAZA_LAYER)) return;
+
+        const tracked = this.layerEntities.get(PLAZA_LAYER);
+
+        this._syncSuspendDepth++;
+        try {
+            for (const id of Object.keys(this.plazaState.removed)) {
+                if (tracked.has(id)) {
+                    entitiesModule.api.remove(id);
+                }
+            }
+
+            for (const def of this.plazaState.entities) {
+                if (!def?.id || !def.type || entitiesModule.api.get(def.id)) continue;
+
+                const entity = await entitiesModule.api.spawn(def.type, {
+                    ...(def.data || {}),
+                    id: def.id
+                });
+                if (!entity) continue;
+
+                tracked.add(entity.id);
+                if (entity.mesh) {
+                    entity.mesh.visible = this.activeLayer === PLAZA_LAYER;
+                }
+            }
+
+            for (const [id, t] of Object.entries(this.plazaState.overrides)) {
+                const entity = entitiesModule.api.get(id);
+                if (!entity || !tracked.has(id)) continue;
+                if (t?.position) {
+                    entity.position.set(t.position.x || 0, t.position.y || 0, t.position.z || 0);
+                }
+                if (t?.rotation) {
+                    entity.rotation.set(t.rotation.x || 0, t.rotation.y || 0, t.rotation.z || 0);
+                }
+            }
+        } finally {
+            this._syncSuspendDepth--;
+        }
+    }
+
+    // Union-merge a peer's plaza state into ours. Tombstones win over
+    // entities; entities/overrides are adopted when we don't have them.
+    _mergePlazaState(remote) {
+        if (!remote || typeof remote !== 'object') return;
+
+        const state = this.plazaState;
+        let changed = false;
+
+        for (const [id, ts] of Object.entries(remote.removed || {})) {
+            if (!state.removed[id]) {
+                state.removed[id] = ts || Date.now();
+                changed = true;
+            }
+            const before = state.entities.length;
+            state.entities = state.entities.filter(e => e.id !== id);
+            if (state.entities.length !== before) changed = true;
+            delete state.overrides[id];
+        }
+
+        for (const def of remote.entities || []) {
+            if (!def?.id || !def.type || state.removed[def.id]) continue;
+            if (!state.entities.some(e => e.id === def.id)) {
+                state.entities.push(def);
+                changed = true;
+            }
+        }
+
+        for (const [id, t] of Object.entries(remote.overrides || {})) {
+            if (!state.removed[id] && !state.overrides[id]) {
+                state.overrides[id] = t;
+                changed = true;
+            }
+        }
+
+        if (changed) {
+            this._schedulePlazaPersist();
+            if (this.context.type === 'plaza') {
+                this._applyPlazaStateLive().catch((e) => {
+                    console.error('[Spaces] Failed to apply merged plaza state:', e);
+                });
+            }
+        }
+    }
+
+    _requestPlazaSync() {
+        const network = this.grid.modules.get('core.network');
+        if (!network?.api?.broadcast) return;
+        if (network.api.getConnectionStatus?.() !== 'connected') return;
+
+        // Our state rides along so responders catch up too (two-way sync).
+        network.api.broadcast({
+            type: 'plaza-sync-request',
+            state: this.plazaState
+        });
+    }
+
+    _onPlazaSyncRequest(msg) {
+        if (msg?.data?.type !== 'plaza-sync-request') return;
+
+        this._mergePlazaState(msg.data.state);
+
+        const network = this.grid.modules.get('core.network');
+        if (msg.from) {
+            network?.api?.sendMessage?.(msg.from, {
+                type: 'plaza-sync-response',
+                state: this.plazaState
+            });
+        }
+    }
+
+    _onPlazaSyncResponse(data) {
+        this._mergePlazaState(data?.state);
+    }
+
+    _onPeerJoined() {
+        // A fresh peer may hold newer plaza state (e.g. we were offline).
+        if (this.context.type === 'plaza') {
+            this._requestPlazaSync();
+        }
+    }
+
+    _schedulePlazaPersist() {
+        if (this.plazaPersistTimer) {
+            clearTimeout(this.plazaPersistTimer);
+        }
+
+        this.plazaPersistTimer = setTimeout(() => {
+            this.plazaPersistTimer = null;
+            this._persistPlazaState().catch((e) => {
+                console.error('[Spaces] Failed to persist plaza state:', e);
+            });
+        }, 200);
+    }
+
+    async _persistPlazaState() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.saveFile) return;
+
+        await storage.api.saveFile(PLAZA_STATE_FILE, {
+            version: 1,
+            savedAt: Date.now(),
+            ...this.plazaState
+        });
+    }
+
+    async _loadPlazaState() {
+        const storage = this.grid.modules.get('core.storage');
+        if (!storage?.api?.readFile) return;
+
+        try {
+            const data = await storage.api.readFile(PLAZA_STATE_FILE);
+            if (!data || typeof data !== 'object') return;
+
+            this.plazaState = {
+                entities: Array.isArray(data.entities) ? data.entities : [],
+                removed: data.removed && typeof data.removed === 'object' ? data.removed : {},
+                overrides: data.overrides && typeof data.overrides === 'object' ? data.overrides : {}
+            };
+
+            const cutoff = Date.now() - PLAZA_TOMBSTONE_TTL_MS;
+            for (const [id, ts] of Object.entries(this.plazaState.removed)) {
+                if (!ts || ts < cutoff) {
+                    delete this.plazaState.removed[id];
+                }
+            }
+
+            console.log(`[Spaces] Loaded plaza state: ${this.plazaState.entities.length} entities, ${Object.keys(this.plazaState.removed).length} tombstones`);
+        } catch (e) {
+            console.log('[Spaces] No persisted plaza state found');
+        }
+    }
+
     _setupNetworkListeners() {
         const network = this.grid.modules.get('core.network');
         if (!network?.api?.on) return;
@@ -1048,6 +1331,56 @@ export class SpaceManager {
         network.api.on('broadcast', this._onRemoteEntityBroadcast);
         network.api.on('layer-entity-request', this._onLayerEntityRequest);
         network.api.on('layer-entity-response', this._onLayerEntityResponse);
+        network.api.on('layer-kick', this._onLayerKick);
+        network.api.on('broadcast', this._onPlazaSyncRequest);
+        network.api.on('plaza-sync-response', this._onPlazaSyncResponse);
+        network.api.on('peer-joined', this._onPeerJoined);
+    }
+
+    // Eject a visitor from one of our layers without changing their permissions.
+    kickVisitor(publicKey, layerId = 0) {
+        const permissions = this.grid.modules.get('core.permissions');
+        if (permissions && !permissions.api.can('space:kick', { layerId })) {
+            console.warn(`[Spaces] Not authorized to kick from layer ${layerId}`);
+            return false;
+        }
+
+        const users = this.grid.modules.get('core.users');
+        const myPublicKey = users?.api?.getCurrentUser?.()?.publicKey;
+        const network = this.grid.modules.get('core.network');
+        if (!myPublicKey || !network?.api?.sendToPublicKey) return false;
+
+        const sent = network.api.sendToPublicKey(publicKey, {
+            type: 'layer-kick',
+            ownerPublicKey: myPublicKey,
+            layerId
+        });
+
+        if (sent) {
+            this.grid.modules.emit('layer:kicked', { publicKey, layerId });
+        }
+        return !!sent;
+    }
+
+    _onLayerKick(data) {
+        const layerId = data?.layerId ?? 0;
+
+        // Only honor kicks from the owner of the layer we are actually visiting.
+        const network = this.grid.modules.get('core.network');
+        const senderKey = network?.api?.getPeerById?.(data?.fromPeerId)?.publicKey;
+        if (!senderKey || senderKey !== data?.ownerPublicKey) return;
+
+        if (this.context.type !== 'visiting'
+            || this.context.owner !== senderKey
+            || (this.context.targetLayer ?? 0) !== layerId) {
+            return;
+        }
+
+        const ui = this.grid.modules.get('core.ui');
+        ui?.api?.showNotification?.('You were removed from this layer by its owner', 3000);
+        this.returnToPlaza().catch((e) => {
+            console.error('[Spaces] Failed to return to plaza after kick:', e);
+        });
     }
 
     _waitForLayerResponse(requestId) {
@@ -1093,7 +1426,10 @@ export class SpaceManager {
 
         const permissions = this.grid.modules.get('core.permissions');
         let allowed = !!requesterPublicKey;
-        if (allowed && permissions?.api?.getLevel) {
+        if (allowed && permissions?.api?.canUserVisitLayer) {
+            // Visit semantics: explicit grants, whitelist, or public visibility.
+            allowed = permissions.api.canUserVisitLayer(requesterPublicKey, layerId);
+        } else if (allowed && permissions?.api?.getLevel) {
             allowed = permissions.api.getLevel(requesterPublicKey, layerId) > 0;
         }
 

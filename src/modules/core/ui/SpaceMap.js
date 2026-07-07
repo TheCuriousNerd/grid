@@ -131,7 +131,7 @@ export class SpaceMap {
 
                 // Check if we have permission to access this layer
                 const hasPermission = permissions?.api?.canVisitLayer?.(context.owner, i) || false;
-                const permissionLevel = permissions?.api?.getLevel?.(currentUser?.publicKey, i) || 0;
+                const permissionLevel = permissions?.api?.getLevel?.(currentUser?.publicKey, i, { ownerPublicKey: context.owner }) || 0;
                 const levelNames = ['🔒 No Access', '👁️ Viewer', '✏️ Editor', '⚙️ Admin', '👑 Owner'];
                 const permissionLabel = levelNames[permissionLevel] || '🔒 No Access';
 

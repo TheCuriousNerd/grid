@@ -33,6 +33,7 @@ export default {
         this.api.deleteLayer = this.api.deleteLayer.bind(this);
         this.api.getLayerInfo = this.api.getLayerInfo.bind(this);
         this.api.enterUserLayer = this.api.enterUserLayer.bind(this);
+        this.api.kickVisitor = this.api.kickVisitor.bind(this);
         this.api.returnToPlaza = this.api.returnToPlaza.bind(this);
         this.api.getContext = this.api.getContext.bind(this);
         this.api.commitEntityTransform = this.api.commitEntityTransform.bind(this);
@@ -72,12 +73,13 @@ export default {
             return this.manager.activeLayer;
         },
 
-        switchLayer(layerId) {
-            this.manager.switchLayer(layerId);
+        async switchLayer(layerId) {
+            return await this.manager.switchLayer(layerId);
         },
 
+        // User-facing "clear layer": unloads AND drops the persisted snapshot.
         unloadLayer(layerId) {
-            this.manager.unloadLayer(layerId);
+            return this.manager.unloadLayer(layerId, { clearPersisted: true });
         },
 
         async createLayer(options = {}) {
@@ -95,6 +97,11 @@ export default {
         // Enter another user's layer
         async enterUserLayer(publicKey, layerId = 0) {
             return await this.manager.enterUserLayer(publicKey, layerId);
+        },
+
+        // Eject a visitor from one of our layers (no permission change)
+        kickVisitor(publicKey, layerId = 0) {
+            return this.manager.kickVisitor(publicKey, layerId);
         },
 
         // Return to the public Plaza

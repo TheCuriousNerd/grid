@@ -97,7 +97,56 @@ export class PresenceManager {
         if (this.grid.modules?.on) {
             this.grid.modules.on('context:changed', () => {
                 this._updateActivityFromContext();
+                // We moved to a different space/layer — re-evaluate which
+                // remote avatars should be visible from here.
+                this._refreshAvatarVisibility();
             });
+        }
+    }
+
+    // True when a remote user's reported activity places them in the same
+    // space we are currently in (same plaza, or same owner+layer).
+    _isColocated(presence) {
+        const spaces = this.grid.modules.get('core.spaces');
+        const local = spaces?.api?.getContext?.();
+        if (!local) return true;
+
+        const activity = presence?.activity;
+        // Peers that don't report where they are stay visible (older clients).
+        if (!activity?.context) return true;
+
+        const remoteLayer = activity.layerId ?? 0;
+
+        if (local.type === 'plaza') {
+            return activity.context === 'plaza';
+        }
+
+        if (local.type === 'personal') {
+            // Someone is with us in our own layer only if they're visiting it.
+            const users = this.grid.modules.get('core.users');
+            const myKey = users?.api?.getCurrentUser?.()?.publicKey;
+            return activity.context === 'visiting'
+                && !!myKey
+                && activity.owner === myKey
+                && remoteLayer === (local.targetLayer ?? 0);
+        }
+
+        if (local.type === 'visiting') {
+            // Fellow visitors of the same layer, or the owner at home in it.
+            const sameLayer = remoteLayer === (local.targetLayer ?? 0);
+            return (activity.context === 'visiting' || activity.context === 'personal')
+                && activity.owner === local.owner
+                && sameLayer;
+        }
+
+        return true;
+    }
+
+    _refreshAvatarVisibility() {
+        for (const [publicKey, entity] of this.avatarEntities) {
+            if (!entity.mesh) continue;
+            const presence = this.remotePresences.get(publicKey);
+            entity.mesh.visible = this._isColocated(presence);
         }
     }
 
@@ -286,6 +335,10 @@ export class PresenceManager {
 
             if (entity) {
                 this.avatarEntities.set(presence.publicKey, entity);
+                if (entity.mesh) {
+                    // Only show avatars that are in the same space/layer as us.
+                    entity.mesh.visible = this._isColocated(presence);
+                }
                 console.log(`[Presence] Spawned avatar for ${presence.name}`);
             }
         } catch (e) {
@@ -296,6 +349,11 @@ export class PresenceManager {
     _updateAvatar(publicKey, presence) {
         const entity = this.avatarEntities.get(publicKey);
         if (!entity) return;
+
+        // Track layer/space changes: hide avatars that moved elsewhere.
+        if (entity.mesh) {
+            entity.mesh.visible = this._isColocated(presence);
+        }
 
         // Update entity position (will be interpolated by entity)
         if (entity.setPresence) {
@@ -416,9 +474,10 @@ export class PresenceManager {
         this.grid.modules.on('entity:rightclicked', (data) => {
             const { entityId, screenX, screenY } = data;
 
-            // Check if this is an avatar entity
+            // Check if this is an avatar entity (hidden avatars are in another layer)
             for (const [publicKey, entity] of this.avatarEntities) {
                 if (entity.id === entityId) {
+                    if (entity.mesh && !entity.mesh.visible) return;
                     const presence = this.remotePresences.get(publicKey);
                     this._showAvatarContextMenu(screenX, screenY, {
                         publicKey,
@@ -458,10 +517,10 @@ export class PresenceManager {
         const raycaster = new THREE.Raycaster();
         raycaster.setFromCamera({ x, y }, scene.camera);
 
-        // Collect all avatar meshes
+        // Collect all avatar meshes (hidden avatars are in another layer)
         const avatarMeshes = [];
         for (const [publicKey, entity] of this.avatarEntities) {
-            if (entity.mesh) {
+            if (entity.mesh && entity.mesh.visible) {
                 // Mark the mesh with user data
                 entity.mesh.userData = entity.mesh.userData || {};
                 entity.mesh.userData.avatarPublicKey = publicKey;

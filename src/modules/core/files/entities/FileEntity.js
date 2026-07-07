@@ -168,22 +168,31 @@ export class FileEntity extends Entity {
 
     async _loadImagePreview() {
         const files = this.grid?.modules?.get('core.files');
-        if (!files) return;
+        if (!files || this._previewLoaded || this._previewLoading) return;
 
-        const blob = files.api.getFileBlob(this.id);
-        if (!blob) return;
-
+        this._previewLoading = true;
         try {
+            // ensureBlob restores bytes from the persistent store after a
+            // restart — getFileBlob alone only sees this session's memory.
+            const blob = files.api.ensureBlob
+                ? await files.api.ensureBlob(this.id)
+                : files.api.getFileBlob(this.id);
+            if (!blob) return;
+
             const url = URL.createObjectURL(blob);
             const texture = new THREE.TextureLoader().load(url, () => {
+                URL.revokeObjectURL(url);
                 if (this.imagePlane) {
                     this.imagePlane.material.map = texture;
                     this.imagePlane.material.color.setHex(0xffffff);
                     this.imagePlane.material.needsUpdate = true;
                 }
             });
+            this._previewLoaded = true;
         } catch (e) {
             console.warn('[FileEntity] Failed to load image preview:', e);
+        } finally {
+            this._previewLoading = false;
         }
     }
 
@@ -439,6 +448,11 @@ export class FileEntity extends Entity {
                 this.mesh.castShadow = true;
                 this._removeOwnerIndicator();
                 this._removeProgressRing();
+                // Bytes just became available (store restore or completed
+                // transfer) — load the image preview if it never rendered.
+                if (this.imagePlane && !this._previewLoaded) {
+                    this._loadImagePreview();
+                }
                 break;
 
             case 'remote':
@@ -572,16 +586,15 @@ export class FileEntity extends Entity {
 
     async open() {
         const files = this.grid?.modules?.get('core.files');
-        let blob = files?.api?.getFileBlob(this.id);
+        // ensureBlob also fixes the MIME type on blobs restored from the
+        // store, so browsers preview inline instead of downloading.
+        let blob = await files?.api?.ensureBlob?.(this.id);
 
         if (!blob) {
-            // Bytes not in memory — restore from the local blob store or
-            // fetch from the provider. Cached restores complete immediately;
-            // network transfers finish later (open again once downloaded).
-            const result = await this.requestTransfer();
-            if (result?.cached) {
-                blob = files?.api?.getFileBlob(this.id);
-            }
+            // Bytes not held locally — fetch from the provider. Network
+            // transfers finish later (open again once downloaded).
+            await this.requestTransfer();
+            blob = await files?.api?.ensureBlob?.(this.id);
         }
 
         if (blob) {
