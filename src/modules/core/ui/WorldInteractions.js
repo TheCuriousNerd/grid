@@ -272,49 +272,146 @@ export class WorldInteractions {
         await entities.api.spawn(entity.type, data);
     }
 
-    // --- Properties panel: per-object flags (e.g. animation) ---
+    // --- Properties panel: rotation, color, animation flag ---
     _showProperties(entity, x, y) {
         this._closeProperties();
 
         const canModify = this._canLocally('entity:modify', entity.data?.owner);
         const typeName = entity.type.split(':')[1] || entity.type;
+        // Persists the layer (entity data included) and nudges peers with
+        // the current transform.
+        const commit = () => this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
 
         const panel = document.createElement('div');
         panel.className = 'entity-properties-panel';
         panel.style.cssText =
             'position:fixed;z-index:10001;background:rgba(20,20,30,0.95);border:1px solid #444;' +
-            'border-radius:6px;padding:10px 12px;color:#eee;font:13px system-ui,sans-serif;' +
-            'min-width:180px;box-shadow:0 4px 16px rgba(0,0,0,0.5);';
-        panel.style.left = `${Math.min(x, window.innerWidth - 220)}px`;
-        panel.style.top = `${Math.min(y, window.innerHeight - 120)}px`;
+            'border-radius:6px;padding:0 12px 10px;color:#eee;font:13px system-ui,sans-serif;' +
+            'width:220px;box-shadow:0 4px 16px rgba(0,0,0,0.5);';
+        panel.style.left = `${Math.min(x, window.innerWidth - 240)}px`;
+        panel.style.top = `${Math.min(y, window.innerHeight - 260)}px`;
 
-        const title = document.createElement('div');
+        // Header: drag handle + close button
+        const header = document.createElement('div');
+        header.style.cssText =
+            'display:flex;justify-content:space-between;align-items:center;margin:0 -12px 10px;' +
+            'padding:8px 10px;border-bottom:1px solid #444;cursor:move;user-select:none;';
+        const title = document.createElement('span');
         title.textContent = `${typeName.charAt(0).toUpperCase() + typeName.slice(1)} Properties`;
-        title.style.cssText = 'font-weight:600;margin-bottom:8px;';
-        panel.appendChild(title);
+        title.style.fontWeight = '600';
+        const closeBtn = document.createElement('button');
+        closeBtn.textContent = '✕';
+        closeBtn.style.cssText =
+            'background:none;border:none;color:#aaa;cursor:pointer;font-size:14px;padding:0 2px;line-height:1;';
+        closeBtn.addEventListener('mouseenter', () => { closeBtn.style.color = '#fff'; });
+        closeBtn.addEventListener('mouseleave', () => { closeBtn.style.color = '#aaa'; });
+        closeBtn.addEventListener('click', () => this._closeProperties());
+        header.append(title, closeBtn);
+        panel.appendChild(header);
 
-        const row = document.createElement('label');
-        row.style.cssText = 'display:flex;align-items:center;gap:8px;cursor:pointer;user-select:none;';
+        header.addEventListener('mousedown', (e) => {
+            if (e.button !== 0 || e.target === closeBtn) return;
+            e.preventDefault();
+            const offsetX = e.clientX - panel.offsetLeft;
+            const offsetY = e.clientY - panel.offsetTop;
+            const move = (ev) => {
+                panel.style.left = `${ev.clientX - offsetX}px`;
+                panel.style.top = `${ev.clientY - offsetY}px`;
+            };
+            const up = () => {
+                window.removeEventListener('mousemove', move);
+                window.removeEventListener('mouseup', up);
+            };
+            window.addEventListener('mousemove', move);
+            window.addEventListener('mouseup', up);
+        });
+
+        const addRow = (labelText, ...controls) => {
+            const row = document.createElement('div');
+            row.style.cssText = 'display:flex;align-items:center;gap:6px;margin-bottom:8px;';
+            const label = document.createElement('span');
+            label.textContent = labelText;
+            label.style.cssText = 'width:64px;flex-shrink:0;color:#bbb;';
+            row.append(label, ...controls);
+            panel.appendChild(row);
+            return row;
+        };
+
+        const numberInput = (value, step, title, onChange) => {
+            const input = document.createElement('input');
+            input.type = 'number';
+            input.step = step;
+            input.value = value;
+            input.disabled = !canModify;
+            input.title = title;
+            input.style.cssText =
+                'width:46px;background:#222;color:#eee;border:1px solid #555;border-radius:3px;padding:2px 4px;';
+            input.addEventListener('change', () => {
+                const v = parseFloat(input.value);
+                if (Number.isNaN(v)) return;
+                onChange(v);
+                commit();
+            });
+            return input;
+        };
+
+        // Position
+        addRow('Position', ...['x', 'y', 'z'].map((axis) =>
+            numberInput(+entity.position[axis].toFixed(2), 0.5, axis.toUpperCase(), (v) => {
+                entity.position[axis] = v;
+            })
+        ));
+
+        // Rotation (degrees, shown normalized to 0-360)
+        addRow('Rotation °', ...['x', 'y', 'z'].map((axis) => {
+            const deg = Math.round(THREE.MathUtils.radToDeg(entity.rotation[axis]));
+            return numberInput(((deg % 360) + 360) % 360, 15, axis.toUpperCase(), (v) => {
+                entity.rotation[axis] = THREE.MathUtils.degToRad(v);
+            });
+        }));
+
+        // Scale (uniform)
+        addRow('Scale', numberInput(+entity.scale.x.toFixed(2), 0.1, 'Uniform scale', (v) => {
+            if (v > 0) entity.scale.set(v, v, v);
+        }));
+
+        // Color (entities with a color in data or on their material)
+        let meshColor = null;
+        entity.mesh?.traverse?.((o) => {
+            if (meshColor === null && o.isMesh && o.material?.color) {
+                meshColor = o.material.color.getHex();
+            }
+        });
+        if (entity.data.color !== undefined || meshColor !== null) {
+            const color = document.createElement('input');
+            color.type = 'color';
+            color.value = `#${((entity.data.color ?? meshColor) >>> 0).toString(16).padStart(6, '0')}`;
+            color.disabled = !canModify;
+            color.style.cssText = 'width:46px;height:24px;padding:0;border:1px solid #555;border-radius:3px;background:#222;cursor:pointer;';
+            color.addEventListener('input', () => {
+                const hex = parseInt(color.value.slice(1), 16);
+                entity.data.color = hex;
+                entity.mesh?.traverse?.((o) => {
+                    if (o.isMesh && o.material?.color) o.material.color.set(hex);
+                });
+            });
+            color.addEventListener('change', () => commit());
+            addRow('Color', color);
+        }
+
+        // Spinner: generic rotation animation, available on every object
         const checkbox = document.createElement('input');
         checkbox.type = 'checkbox';
         checkbox.checked = !!entity.data.animate;
         checkbox.disabled = !canModify;
+        checkbox.style.cursor = 'pointer';
+        checkbox.title = 'Continuously rotate this object';
         checkbox.addEventListener('change', () => {
             entity.data.animate = checkbox.checked;
-            // Reuse the transform commit: it persists the layer (entity data
-            // included) and nudges peers with the current transform.
-            this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+            commit();
         });
-        row.append(checkbox, document.createTextNode('Animated'));
-        panel.appendChild(row);
-
-        const close = document.createElement('button');
-        close.textContent = 'Close';
-        close.style.cssText =
-            'margin-top:10px;width:100%;padding:4px 0;background:#333;color:#eee;border:1px solid #555;' +
-            'border-radius:4px;cursor:pointer;font:12px system-ui,sans-serif;';
-        close.addEventListener('click', () => this._closeProperties());
-        panel.appendChild(close);
+        const animRow = addRow('Spinner', checkbox);
+        animRow.style.marginBottom = '0';
 
         document.body.appendChild(panel);
         this.propertiesPanel = panel;
