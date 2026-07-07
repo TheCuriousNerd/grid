@@ -26,17 +26,29 @@ const SPAWNABLE = [
 export class WorldInteractions {
     constructor(grid) {
         this.grid = grid;
-        this.moveState = null; // { entity, originalPosition, stage: 'horizontal' | 'vertical' }
-        this.dragState = null; // { entity, originalPosition, distance, active, lastX, lastY }
+        this.moveState = null; // { entity, originalPosition, stage: 'horizontal' | 'vertical', lastX, lastY }
+        this.dragState = null; // { entity, members: [{entity, offset, original}], distance, active, lastX, lastY }
+        this.boxState = null;  // { startX, startY, lastX, lastY, active, el }
+        this.rotateState = null; // { entity, originalRotation }
+        this.selection = new Map(); // entityId -> { entity, helper }
 
         this._onMoveMouseMove = this._onMoveMouseMove.bind(this);
         this._onMoveClick = this._onMoveClick.bind(this);
         this._onMoveKeyDown = this._onMoveKeyDown.bind(this);
 
         this._onDragMouseMove = this._onDragMouseMove.bind(this);
+        this._onDragMouseDown = this._onDragMouseDown.bind(this);
         this._onDragMouseUp = this._onDragMouseUp.bind(this);
         this._onDragWheel = this._onDragWheel.bind(this);
         this._onDragKeyDown = this._onDragKeyDown.bind(this);
+
+        this._onRotateMouseMove = this._onRotateMouseMove.bind(this);
+        this._onRotateMouseDown = this._onRotateMouseDown.bind(this);
+        this._onRotateKeyDown = this._onRotateKeyDown.bind(this);
+
+        this._onBoxMouseMove = this._onBoxMouseMove.bind(this);
+        this._onBoxMouseUp = this._onBoxMouseUp.bind(this);
+        this._onBoxKeyDown = this._onBoxKeyDown.bind(this);
     }
 
     init() {
@@ -44,6 +56,16 @@ export class WorldInteractions {
         this.grid.modules.on('entity:rightclicked', (data) => this._onEntityRightClick(data));
         this.grid.modules.on('entity:dblclicked', (data) => this._onEntityDoubleClick(data));
         this.grid.modules.on('entity:mousedown', (data) => this._onEntityMouseDown(data));
+        this.grid.modules.on('world:mousedown', (data) => this._onWorldMouseDown(data));
+        this.grid.modules.on('entity:removed', ({ id }) => this._deselect(id));
+    }
+
+    // Re-anchor held objects every frame so they travel with the camera,
+    // and keep selection outlines glued to their entities.
+    onUpdate() {
+        if (this.dragState?.active) this._updateDragPosition();
+        if (this.moveState && this.moveState.lastX !== undefined) this._applyMovePosition();
+        for (const { helper } of this.selection.values()) helper.update();
     }
 
     // --- Permission helpers ---
@@ -64,7 +86,7 @@ export class WorldInteractions {
 
     // --- Menus ---
     _onWorldRightClick({ point, screenX, screenY }) {
-        if (this.moveState || this.dragState) return;
+        if (this.moveState || this.dragState || this.boxState || this.rotateState) return;
 
         const ui = this.grid.modules.get('core.ui');
         if (!ui?.api?.showContextMenu) return;
@@ -145,7 +167,7 @@ export class WorldInteractions {
     }
 
     _onEntityRightClick({ entityId, screenX, screenY }) {
-        if (this.dragState) return;
+        if (this.dragState || this.boxState || this.rotateState) return;
         if (this.moveState) {
             this._cancelMove();
             return;
@@ -187,6 +209,12 @@ export class WorldInteractions {
                 action: () => this._beginMove(entity)
             },
             {
+                label: 'Rotate',
+                icon: '↻',
+                disabled: !canModify,
+                action: () => this._beginRotate(entity)
+            },
+            {
                 label: 'Clone',
                 icon: '⧉',
                 disabled: !canSpawn,
@@ -205,7 +233,7 @@ export class WorldInteractions {
     }
 
     _onEntityDoubleClick({ entityId }) {
-        if (this.moveState || this.dragState) return;
+        if (this.moveState || this.dragState || this.rotateState) return;
 
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
@@ -258,15 +286,21 @@ export class WorldInteractions {
 
     _onMoveMouseMove(event) {
         if (!this.moveState) return;
-        const { entity, stage } = this.moveState;
+        this.moveState.lastX = event.clientX;
+        this.moveState.lastY = event.clientY;
+        this._applyMovePosition();
+    }
+
+    _applyMovePosition() {
+        const { entity, stage, lastX, lastY } = this.moveState;
 
         if (stage === 'horizontal') {
-            const point = this._raycastGround(event.clientX, event.clientY);
+            const point = this._raycastGround(lastX, lastY);
             if (!point) return;
             entity.position.x = point.x;
             entity.position.z = point.z;
         } else {
-            const point = this._raycastHeightPlane(event.clientX, event.clientY, entity.position);
+            const point = this._raycastHeightPlane(lastX, lastY, entity.position);
             if (!point) return;
             entity.position.y = Math.max(0, point.y);
         }
@@ -311,7 +345,7 @@ export class WorldInteractions {
 
     // --- Drag mode: left-click-hold carries the entity at a fixed distance ---
     _onEntityMouseDown({ entityId, screenX, screenY }) {
-        if (this.moveState || this.dragState) return;
+        if (this.moveState || this.dragState || this.rotateState) return;
 
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
@@ -320,9 +354,25 @@ export class WorldInteractions {
         const scene = this.grid.modules.get('core.scene');
         if (!scene?.camera) return;
 
+        // Grabbing a selected entity drags the whole selection along,
+        // keeping relative offsets; grabbing anything else drops the
+        // selection and drags just that entity.
+        let group = [entity];
+        if (this.selection.has(entity.id) && this.selection.size > 1) {
+            group = [...this.selection.values()].map(s => s.entity);
+        } else {
+            this._clearSelection();
+        }
+
         this.dragState = {
             entity,
-            originalPosition: entity.position.clone(),
+            members: group.map(member => ({
+                entity: member,
+                offset: member.position.clone().sub(entity.position),
+                original: member.position.clone(),
+                originalRotation: member.rotation.clone()
+            })),
+            rotating: false,
             distance: scene.camera.position.distanceTo(entity.position),
             startX: screenX,
             startY: screenY,
@@ -334,14 +384,37 @@ export class WorldInteractions {
         };
 
         window.addEventListener('mousemove', this._onDragMouseMove);
+        window.addEventListener('mousedown', this._onDragMouseDown, true);
         window.addEventListener('mouseup', this._onDragMouseUp, true);
         window.addEventListener('wheel', this._onDragWheel, { passive: false });
         window.addEventListener('keydown', this._onDragKeyDown, true);
     }
 
+    _onDragMouseDown(event) {
+        // Middle button while dragging: mouse movement rotates instead of moves.
+        if (event.button !== 1 || !this.dragState) return;
+        event.preventDefault(); // no middle-click autoscroll
+        event.stopPropagation();
+        this.dragState.rotating = true;
+        this.dragState.active = true; // rotation alone still counts as a drag
+
+        // Lock the pointer so the cursor doesn't travel during rotation —
+        // otherwise the object would jump to the new cursor ray on release.
+        const canvas = this.grid.modules.get('core.scene')?.renderer?.domElement;
+        try {
+            canvas?.requestPointerLock?.()?.catch?.(() => {});
+        } catch (e) { /* rotation still works unlocked */ }
+    }
+
     _onDragMouseMove(event) {
         const drag = this.dragState;
         if (!drag) return;
+
+        if (drag.rotating) {
+            // Rotate while the cursor stays put (lastX/lastY frozen).
+            this._rotateEntities(drag.members.map(m => m.entity), event.movementX, event.movementY);
+            return;
+        }
 
         drag.lastX = event.clientX;
         drag.lastY = event.clientY;
@@ -370,14 +443,26 @@ export class WorldInteractions {
         const ray = this._mouseRay(drag.lastX, drag.lastY);
         if (!ray) return;
 
-        drag.entity.position.copy(ray.origin).addScaledVector(ray.direction, drag.distance);
-        if (drag.entity.position.y < 0) drag.entity.position.y = 0;
+        const anchor = ray.origin.clone().addScaledVector(ray.direction, drag.distance);
+        for (const member of drag.members) {
+            member.entity.position.copy(anchor).add(member.offset);
+            if (member.entity.position.y < 0) member.entity.position.y = 0;
+        }
     }
 
     _onDragMouseUp(event) {
-        if (event.button !== 0 || !this.dragState) return;
+        if (!this.dragState) return;
 
-        const { entity, active } = this.dragState;
+        if (event.button === 1) {
+            this.dragState.rotating = false;
+            this._exitPointerLock();
+            return;
+        }
+
+        if (event.button !== 0) return;
+        this._exitPointerLock();
+
+        const { members, active } = this.dragState;
         this._endDragMode();
 
         if (!active) return; // plain click, let it through untouched
@@ -388,24 +473,221 @@ export class WorldInteractions {
         window.addEventListener('click', suppress, { capture: true, once: true });
         setTimeout(() => window.removeEventListener('click', suppress, true), 0);
 
-        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        const spaces = this.grid.modules.get('core.spaces');
+        for (const member of members) {
+            spaces?.api?.commitEntityTransform?.(member.entity.id);
+        }
     }
 
     _onDragKeyDown(event) {
         if (!this.dragState || event.key !== 'Escape') return;
         event.stopPropagation();
 
-        const { entity, originalPosition } = this.dragState;
-        entity.position.copy(originalPosition);
+        for (const member of this.dragState.members) {
+            member.entity.position.copy(member.original);
+            member.entity.rotation.copy(member.originalRotation);
+        }
+        this._exitPointerLock();
         this._endDragMode();
     }
 
     _endDragMode() {
         this.dragState = null;
         window.removeEventListener('mousemove', this._onDragMouseMove);
+        window.removeEventListener('mousedown', this._onDragMouseDown, true);
         window.removeEventListener('mouseup', this._onDragMouseUp, true);
         window.removeEventListener('wheel', this._onDragWheel, { passive: false });
         window.removeEventListener('keydown', this._onDragKeyDown, true);
+    }
+
+    _exitPointerLock() {
+        const canvas = this.grid.modules.get('core.scene')?.renderer?.domElement;
+        if (canvas && document.pointerLockElement === canvas) {
+            document.exitPointerLock?.();
+        }
+    }
+
+    // Yaw from horizontal mouse movement, pitch from vertical.
+    _rotateEntities(entityList, movementX, movementY) {
+        const speed = 0.01; // rad/px
+        for (const entity of entityList) {
+            entity.rotation.y += (movementX || 0) * speed;
+            entity.rotation.x += (movementY || 0) * speed;
+        }
+    }
+
+    // --- Rotate mode (context menu): mouse rotates, right-click locks in ---
+    _beginRotate(entity) {
+        this._cancelRotate();
+
+        this.rotateState = {
+            entity,
+            originalRotation: entity.rotation.clone()
+        };
+
+        window.addEventListener('mousemove', this._onRotateMouseMove);
+        window.addEventListener('mousedown', this._onRotateMouseDown, true);
+        window.addEventListener('keydown', this._onRotateKeyDown, true);
+
+        this.grid.modules.get('core.ui')?.api?.showNotification?.('Move mouse to rotate, right-click to lock in, Esc to cancel', 3000);
+    }
+
+    _onRotateMouseMove(event) {
+        if (!this.rotateState) return;
+        this._rotateEntities([this.rotateState.entity], event.movementX, event.movementY);
+    }
+
+    _onRotateMouseDown(event) {
+        if (!this.rotateState || event.button !== 2) return;
+        event.stopPropagation();
+        event.preventDefault();
+
+        const { entity } = this.rotateState;
+        this._endRotateMode();
+
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+    }
+
+    _onRotateKeyDown(event) {
+        if (!this.rotateState || event.key !== 'Escape') return;
+        event.stopPropagation();
+        this._cancelRotate();
+    }
+
+    _cancelRotate() {
+        if (!this.rotateState) return;
+        const { entity, originalRotation } = this.rotateState;
+        entity.rotation.copy(originalRotation);
+        this._endRotateMode();
+    }
+
+    _endRotateMode() {
+        this.rotateState = null;
+        window.removeEventListener('mousemove', this._onRotateMouseMove);
+        window.removeEventListener('mousedown', this._onRotateMouseDown, true);
+        window.removeEventListener('keydown', this._onRotateKeyDown, true);
+    }
+
+    // --- Box selection: left-drag on empty space selects entities ---
+    _onWorldMouseDown({ screenX, screenY }) {
+        if (this.moveState || this.dragState || this.boxState || this.rotateState) return;
+
+        this.boxState = {
+            startX: screenX,
+            startY: screenY,
+            lastX: screenX,
+            lastY: screenY,
+            active: false,
+            el: null
+        };
+
+        window.addEventListener('mousemove', this._onBoxMouseMove);
+        window.addEventListener('mouseup', this._onBoxMouseUp, true);
+        window.addEventListener('keydown', this._onBoxKeyDown, true);
+    }
+
+    _onBoxMouseMove(event) {
+        const box = this.boxState;
+        if (!box) return;
+
+        box.lastX = event.clientX;
+        box.lastY = event.clientY;
+
+        if (!box.active) {
+            if (Math.hypot(box.lastX - box.startX, box.lastY - box.startY) < 4) return;
+            box.active = true;
+            box.el = document.createElement('div');
+            box.el.style.cssText =
+                'position:fixed;border:1px dashed #4af;background:rgba(68,170,255,0.12);' +
+                'pointer-events:none;z-index:10000;';
+            document.body.appendChild(box.el);
+        }
+
+        const x = Math.min(box.startX, box.lastX);
+        const y = Math.min(box.startY, box.lastY);
+        box.el.style.left = `${x}px`;
+        box.el.style.top = `${y}px`;
+        box.el.style.width = `${Math.abs(box.lastX - box.startX)}px`;
+        box.el.style.height = `${Math.abs(box.lastY - box.startY)}px`;
+    }
+
+    _onBoxMouseUp(event) {
+        if (event.button !== 0 || !this.boxState) return;
+
+        const box = this.boxState;
+        this._endBoxSelect();
+
+        if (!box.active) {
+            // Plain click on empty space drops the current selection.
+            this._clearSelection();
+            return;
+        }
+
+        const suppress = (e) => { e.stopPropagation(); e.preventDefault(); };
+        window.addEventListener('click', suppress, { capture: true, once: true });
+        setTimeout(() => window.removeEventListener('click', suppress, true), 0);
+
+        this._selectInRect(
+            Math.min(box.startX, box.lastX),
+            Math.min(box.startY, box.lastY),
+            Math.max(box.startX, box.lastX),
+            Math.max(box.startY, box.lastY)
+        );
+    }
+
+    _onBoxKeyDown(event) {
+        if (!this.boxState || event.key !== 'Escape') return;
+        event.stopPropagation();
+        this._endBoxSelect();
+    }
+
+    _endBoxSelect() {
+        this.boxState?.el?.remove();
+        this.boxState = null;
+        window.removeEventListener('mousemove', this._onBoxMouseMove);
+        window.removeEventListener('mouseup', this._onBoxMouseUp, true);
+        window.removeEventListener('keydown', this._onBoxKeyDown, true);
+    }
+
+    _selectInRect(minX, minY, maxX, maxY) {
+        this._clearSelection();
+
+        const scene = this.grid.modules.get('core.scene');
+        const entities = this.grid.modules.get('core.entities');
+        if (!scene?.camera || !entities?.api?.getAll) return;
+
+        for (const entity of entities.api.getAll()) {
+            if (entity.type === 'core:avatar' || !entity.mesh?.visible) continue;
+            if (!this._canLocally('entity:modify', entity.data?.owner)) continue;
+
+            const v = entity.position.clone().project(scene.camera);
+            if (v.z < -1 || v.z > 1) continue; // behind the camera / out of range
+
+            const sx = (v.x + 1) / 2 * window.innerWidth;
+            const sy = (-v.y + 1) / 2 * window.innerHeight;
+            if (sx < minX || sx > maxX || sy < minY || sy > maxY) continue;
+
+            const helper = new THREE.BoxHelper(entity.mesh, 0x44aaff);
+            scene.scene.add(helper);
+            this.selection.set(entity.id, { entity, helper });
+        }
+
+        if (this.selection.size > 0) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `${this.selection.size} selected — drag one to move all`, 2500);
+        }
+    }
+
+    _deselect(id) {
+        const entry = this.selection.get(id);
+        if (!entry) return;
+        entry.helper.removeFromParent();
+        entry.helper.dispose?.();
+        this.selection.delete(id);
+    }
+
+    _clearSelection() {
+        for (const id of [...this.selection.keys()]) this._deselect(id);
     }
 
     // --- Raycast helpers ---
