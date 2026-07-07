@@ -33,16 +33,6 @@ export class FileEntity extends Entity {
         const hasBlob = !!files?.api?.getFileBlob?.(this.id);
         const state = hasBlob ? 'local' : 'remote';
 
-        // Bytes may still be in the persistent blob store (from before a
-        // restart) — check asynchronously and upgrade the state if so.
-        if (!hasBlob && this.data.hash && files?.api?.hasBlobFor) {
-            files.api.hasBlobFor(this.data.hash).then((stored) => {
-                if (stored && this.mesh) {
-                    this.updateVisualState('local');
-                }
-            }).catch(() => {});
-        }
-
         // Create mesh based on file type
         this.mesh = await this.createMeshForType(mimeType);
 
@@ -62,6 +52,18 @@ export class FileEntity extends Entity {
 
         // Update visual state
         this.updateVisualState(state);
+
+        // Bytes may still be held by hash (memory cache or the persistent
+        // blob store) — check asynchronously and upgrade the state if so.
+        // This runs after the mesh/preview plane exist so the 'local'
+        // upgrade path can load the image preview.
+        if (!hasBlob && this.data.hash && files?.api?.hasBlobFor) {
+            files.api.hasBlobFor(this.data.hash).then((stored) => {
+                if (stored && this.mesh) {
+                    this.updateVisualState('local');
+                }
+            }).catch(() => {});
+        }
 
         // Animation state
         this.hoverOffset = Math.random() * Math.PI * 2;
@@ -174,8 +176,10 @@ export class FileEntity extends Entity {
         try {
             // ensureBlob restores bytes from the persistent store after a
             // restart — getFileBlob alone only sees this session's memory.
+            // Pass our own metadata so this works even before the entity is
+            // registered in the entity registry (mid-onCreate).
             const blob = files.api.ensureBlob
-                ? await files.api.ensureBlob(this.id)
+                ? await files.api.ensureBlob(this.id, { hash: this.data.hash, mimeType: this.data.mimeType })
                 : files.api.getFileBlob(this.id);
             if (!blob) return;
 
@@ -586,15 +590,16 @@ export class FileEntity extends Entity {
 
     async open() {
         const files = this.grid?.modules?.get('core.files');
+        const meta = { hash: this.data.hash, mimeType: this.data.mimeType };
         // ensureBlob also fixes the MIME type on blobs restored from the
         // store, so browsers preview inline instead of downloading.
-        let blob = await files?.api?.ensureBlob?.(this.id);
+        let blob = await files?.api?.ensureBlob?.(this.id, meta);
 
         if (!blob) {
             // Bytes not held locally — fetch from the provider. Network
             // transfers finish later (open again once downloaded).
             await this.requestTransfer();
-            blob = await files?.api?.ensureBlob?.(this.id);
+            blob = await files?.api?.ensureBlob?.(this.id, meta);
         }
 
         if (blob) {

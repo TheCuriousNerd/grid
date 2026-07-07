@@ -38,8 +38,8 @@ export default {
         },
 
         // Get the blob, restoring from the persistent store if needed
-        async ensureBlob(fileId) {
-            return await this.manager.ensureBlob(fileId);
+        async ensureBlob(fileId, meta = null) {
+            return await this.manager.ensureBlob(fileId, meta);
         },
 
         // Get file metadata
