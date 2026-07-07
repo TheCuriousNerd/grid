@@ -120,10 +120,85 @@ export class Engine {
     }
 
     animate() {
-        requestAnimationFrame(this.animate.bind(this));
+        this._lastTick = performance.now();
+        this._rafId = null;
+        this._hiddenInterval = null;
 
-        const deltaTime = 0.016;
+        const tick = () => {
+            const now = performance.now();
+            // Real frame time, clamped so long stalls (throttled background
+            // tabs) don't teleport interpolated things when we wake up.
+            const deltaTime = Math.min((now - this._lastTick) / 1000, 0.1);
+            this._lastTick = now;
+            this.modules.update(deltaTime);
+        };
 
-        this.modules.update(deltaTime);
+        const rafLoop = () => {
+            this._rafId = requestAnimationFrame(rafLoop);
+            tick();
+        };
+
+        // rAF freezes entirely in hidden tabs/windows, which would stop
+        // presence broadcasts and sync. Page timers are also intensively
+        // throttled after ~5 min hidden, so use a Web Worker as the hidden-
+        // mode ticker: worker timers keep firing, and its messages drive
+        // the loop at ~10Hz. (The Electron window additionally disables
+        // background throttling, so it runs at full rate.)
+        let workerOk = false;
+        try {
+            const workerSrc = `
+                let id = null;
+                onmessage = (e) => {
+                    if (e.data === 'start' && !id) {
+                        id = setInterval(() => postMessage('tick'), 100);
+                    } else if (e.data === 'stop' && id) {
+                        clearInterval(id);
+                        id = null;
+                    }
+                };
+            `;
+            this._tickWorker = new Worker(URL.createObjectURL(new Blob([workerSrc], { type: 'text/javascript' })));
+            this._tickWorker.onmessage = () => {
+                // rAF owns the loop while visible; the worker only fills in
+                // when rendering frames stop.
+                if (document.visibilityState === 'hidden') {
+                    tick();
+                }
+            };
+            this._tickWorker.postMessage('start');
+            workerOk = true;
+        } catch (e) {
+            console.warn('[Engine] Tick worker unavailable, falling back to page timer while hidden:', e);
+        }
+
+        const applyLoopMode = () => {
+            const hidden = document.visibilityState === 'hidden';
+            if (hidden) {
+                if (this._rafId !== null) {
+                    cancelAnimationFrame(this._rafId);
+                    this._rafId = null;
+                }
+                if (!workerOk && !this._hiddenInterval) {
+                    this._hiddenInterval = setInterval(tick, 100);
+                }
+            } else {
+                if (this._hiddenInterval) {
+                    clearInterval(this._hiddenInterval);
+                    this._hiddenInterval = null;
+                }
+                if (this._rafId === null) {
+                    this._lastTick = performance.now();
+                    rafLoop();
+                }
+            }
+        };
+
+        document.addEventListener('visibilitychange', applyLoopMode);
+
+        if (document.visibilityState === 'hidden') {
+            applyLoopMode();
+        } else {
+            rafLoop();
+        }
     }
 }

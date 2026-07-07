@@ -43,6 +43,9 @@ const createWindow = () => {
         webPreferences: {
             nodeIntegration: true,
             contextIsolation: false, // For simplicity in this demo, usually true + preload
+            // Keep rAF/timers running while minimized or unfocused so the
+            // engine loop, presence, and sync stay live in the background.
+            backgroundThrottling: false,
         },
     });
 
