@@ -21,6 +21,13 @@ export class Entity {
     }
 
     onUpdate(deltaTime) {
+        // Spinner: generic rotation animation, toggleable per object in the
+        // Properties panel (data.animate).
+        if (this.data.animate) {
+            this.rotation.x += deltaTime;
+            this.rotation.y += deltaTime;
+        }
+
         // Sync mesh transform
         if (this.mesh) {
             this.mesh.position.copy(this.position);
