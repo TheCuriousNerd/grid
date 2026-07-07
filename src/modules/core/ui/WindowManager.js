@@ -1,0 +1,361 @@
+import * as THREE from 'three';
+import { CSS3DRenderer, CSS3DObject } from 'three/addons/renderers/CSS3DRenderer.js';
+import { WINDOW_WORLD_SCALE } from '../entities/default/WindowEntity.js';
+
+/**
+ * WindowManager - consistent floating windows for modules.
+ *
+ * ui.api.createWindow({ title, content, x, y, width, resizable }) returns a
+ * handle. Every window gets the same chrome: a draggable title bar, focus
+ * z-ordering, an optional native resize handle, an X close button, and a
+ * cube-shaped toggle that places the window into 3D space as a core:window
+ * entity — synced like any other entity, so other users see it (as a titled
+ * placeholder panel). The placing user keeps the live window, anchored to
+ * the entity; dragging its title bar then moves the entity through the
+ * normal entity-drag tools.
+ */
+export class WindowManager {
+    constructor(grid) {
+        this.grid = grid;
+        this.windows = new Set();
+        this.zCounter = 9000;
+
+        // Registered content builders: kind -> (params) => create() options.
+        // A placed window stores its kind+params on the anchor entity, so
+        // the live window can be rebuilt from the entity alone — after a
+        // reload, or on another user's client.
+        this.kinds = new Map();
+        this._placing = false; // suppress self-adoption during _toggle3D
+
+        // CSS3D overlay (created lazily on first place-in-world)
+        this.cssRenderer = null;
+        this.cssScene = null;
+    }
+
+    init() {
+        this.grid.modules.on('entity:removed', ({ id }) => {
+            for (const win of this.windows) {
+                if (win.entityId !== id) continue;
+                // Your own retracted/deleted window returns to the desktop;
+                // an adopted view of someone else's window just goes away.
+                if (win.ownsEntity) this._restoreTo2D(win);
+                else this._discard(win);
+            }
+        });
+
+        this.grid.modules.on('entity:spawned', ({ entity }) => {
+            if (entity?.type === 'core:window') this._maybeAdopt(entity);
+        });
+
+        window.addEventListener('resize', () => {
+            this.cssRenderer?.setSize(window.innerWidth, window.innerHeight);
+        });
+    }
+
+    registerKind(kind, builder) {
+        this.kinds.set(kind, builder);
+    }
+
+    // A core:window entity appeared (persistence reload or a peer placed
+    // one). If we know how to build its content, show the live window
+    // anchored to it instead of the placeholder panel.
+    _maybeAdopt(entity, isRetry = false) {
+        if (this._placing) return;
+        for (const win of this.windows) {
+            if (win.entityId === entity.id) return;
+        }
+
+        const builder = this.kinds.get(entity.data?.kind);
+        if (!builder) return; // unknown content: placeholder panel stays
+
+        const options = builder(entity.data.params || {});
+        if (!options) {
+            // Content prerequisites may spawn later in the same layer load
+            // (e.g. the entity a properties window points at) — retry once.
+            if (!isRetry) {
+                setTimeout(() => {
+                    const entities = this.grid.modules.get('core.entities');
+                    if (entities?.api?.get?.(entity.id)) this._maybeAdopt(entity, true);
+                }, 800);
+            }
+            return;
+        }
+
+        const win = this.create({
+            ...options,
+            kind: entity.data.kind,
+            params: entity.data.params
+        });
+
+        const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        win.ownsEntity = !!myKey && entity.data.owner === myKey;
+        this._attachTo3D(win, entity);
+    }
+
+    onUpdate() {
+        if (!this.cssRenderer) return;
+
+        const scene = this.grid.modules.get('core.scene');
+        const entities = this.grid.modules.get('core.entities');
+        if (!scene?.camera) return;
+
+        // Anchor live windows to their world entities.
+        for (const win of this.windows) {
+            if (!win.cssObj || !win.entityId) continue;
+            const entity = entities?.api?.get?.(win.entityId);
+            if (!entity) continue;
+            win.cssObj.position.copy(entity.position);
+            win.cssObj.rotation.copy(entity.rotation);
+            win.cssObj.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
+        }
+
+        this.cssRenderer.render(this.cssScene, scene.camera);
+    }
+
+    create({ title = 'Window', content = null, x = 120, y = 120, width = 260, resizable = true, kind = null, params = null } = {}) {
+        const el = document.createElement('div');
+        el.className = 'grid-window';
+        el.style.cssText =
+            'position:fixed;background:rgba(20,20,30,0.95);border:1px solid #444;border-radius:6px;' +
+            'color:#eee;font:13px system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.5);' +
+            `width:${width}px;left:${Math.min(x, window.innerWidth - width - 20)}px;` +
+            `top:${Math.min(y, window.innerHeight - 200)}px;z-index:${++this.zCounter};`;
+
+        // Title bar: title, place-in-world toggle, close
+        const header = document.createElement('div');
+        header.style.cssText =
+            'display:flex;justify-content:space-between;align-items:center;gap:6px;' +
+            'padding:8px 10px;border-bottom:1px solid #444;cursor:move;user-select:none;';
+        const titleEl = document.createElement('span');
+        titleEl.textContent = title;
+        titleEl.style.cssText = 'font-weight:600;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
+
+        const chromeBtn = (label) => {
+            const btn = document.createElement('button');
+            btn.title = label;
+            btn.style.cssText =
+                'background:none;border:none;color:#aaa;cursor:pointer;font-size:14px;padding:0 2px;line-height:1;';
+            btn.addEventListener('mouseenter', () => { btn.style.color = '#fff'; });
+            btn.addEventListener('mouseleave', () => { btn.style.color = win.entityId && btn === toggle3dBtn ? '#4af' : '#aaa'; });
+            return btn;
+        };
+
+        const toggle3dBtn = chromeBtn('Place in world (visible to others)');
+        toggle3dBtn.innerHTML =
+            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">' +
+            '<path d="M12 2 L21 7 V17 L12 22 L3 17 V7 Z"/><path d="M12 12 L21 7 M12 12 L3 7 M12 12 V22"/></svg>';
+        const closeBtn = chromeBtn('Close');
+        closeBtn.textContent = '✕';
+
+        header.append(titleEl, toggle3dBtn, closeBtn);
+        el.appendChild(header);
+
+        // Body: caller content goes here
+        const body = document.createElement('div');
+        body.style.cssText = 'padding:10px 12px;overflow:auto;';
+        if (content) body.appendChild(content);
+        el.appendChild(body);
+
+        if (resizable) {
+            el.style.resize = 'both';
+            el.style.overflow = 'hidden';
+            el.style.minWidth = '180px';
+            el.style.minHeight = '80px';
+        }
+
+        const win = {
+            el, body, header, titleEl, title, resizable, kind, params,
+            entityId: null,
+            ownsEntity: false,
+            cssObj: null,
+            prev2D: null,
+            close: () => this._close(win),
+            toggle3D: () => this._toggle3D(win)
+        };
+
+        closeBtn.addEventListener('click', () => win.close());
+        toggle3dBtn.addEventListener('click', () => win.toggle3D());
+        win.toggle3dBtn = toggle3dBtn;
+
+        // Focus on interaction
+        el.addEventListener('mousedown', () => {
+            el.style.zIndex = `${++this.zCounter}`;
+        });
+
+        // Title-bar drag: moves the window in 2D; in 3D mode it hands the
+        // anchor entity to the normal entity-drag tools instead.
+        header.addEventListener('mousedown', (e) => {
+            if (e.button !== 0 || e.target === closeBtn || e.target === toggle3dBtn) return;
+            e.preventDefault();
+
+            if (win.entityId) {
+                this.grid.modules.emit('entity:mousedown', {
+                    entityId: win.entityId,
+                    screenX: e.clientX,
+                    screenY: e.clientY
+                });
+                return;
+            }
+
+            const offsetX = e.clientX - el.offsetLeft;
+            const offsetY = e.clientY - el.offsetTop;
+            const move = (ev) => {
+                el.style.left = `${ev.clientX - offsetX}px`;
+                el.style.top = `${ev.clientY - offsetY}px`;
+            };
+            const up = () => {
+                window.removeEventListener('mousemove', move);
+                window.removeEventListener('mouseup', up);
+            };
+            window.addEventListener('mousemove', move);
+            window.addEventListener('mouseup', up);
+        });
+
+        document.body.appendChild(el);
+        this.windows.add(win);
+        return win;
+    }
+
+    _close(win) {
+        if (!this.windows.has(win)) return;
+
+        if (win.entityId) {
+            if (win.ownsEntity) {
+                // Retract the shared window entirely.
+                const entityId = win.entityId;
+                this._restoreTo2D(win);
+                this.grid.modules.get('core.entities')?.api?.remove?.(entityId);
+            } else {
+                // Someone else's window: only close our live view; the
+                // placeholder panel comes back for us.
+                this._detach(win);
+                return;
+            }
+        }
+
+        this._discard(win);
+    }
+
+    // Remove the live window element without touching any entity.
+    _discard(win) {
+        if (win.cssObj) {
+            this.cssScene.remove(win.cssObj);
+            win.cssObj = null;
+        }
+        win.entityId = null;
+        win.el.remove();
+        this.windows.delete(win);
+    }
+
+    // Stop showing the live view of a (foreign) window entity and reveal
+    // its placeholder panel again.
+    _detach(win) {
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(win.entityId);
+        if (entity?.mesh) entity.mesh.visible = true;
+        this._discard(win);
+    }
+
+    _ensureCss3d() {
+        if (this.cssRenderer) return;
+
+        this.cssRenderer = new CSS3DRenderer();
+        this.cssRenderer.setSize(window.innerWidth, window.innerHeight);
+        const dom = this.cssRenderer.domElement;
+        dom.style.cssText = 'position:fixed;top:0;left:0;z-index:5;pointer-events:none;';
+        document.body.appendChild(dom);
+
+        this.cssScene = new THREE.Scene();
+    }
+
+    async _toggle3D(win) {
+        if (win.entityId) {
+            if (win.ownsEntity) {
+                // Back to the desktop: removing the entity triggers _restoreTo2D.
+                this.grid.modules.get('core.entities')?.api?.remove?.(win.entityId);
+            } else {
+                this._detach(win);
+            }
+            return;
+        }
+
+        const scene = this.grid.modules.get('core.scene');
+        const entities = this.grid.modules.get('core.entities');
+        if (!scene?.camera || !entities?.api?.spawn) return;
+
+        const rect = win.el.getBoundingClientRect();
+
+        // Spawn the anchor entity facing the user, a few meters out.
+        const camera = scene.camera;
+        const dir = new THREE.Vector3();
+        camera.getWorldDirection(dir);
+        const pos = camera.position.clone().addScaledVector(dir, 3.5);
+
+        this._placing = true;
+        let entity;
+        try {
+            entity = await entities.api.spawn('core:window', {
+                position: { x: pos.x, y: Math.max(pos.y, 0.5), z: pos.z },
+                rotation: { x: 0, y: Math.atan2(camera.position.x - pos.x, camera.position.z - pos.z), z: 0 },
+                title: win.title,
+                width: Math.round(rect.width),
+                height: Math.round(rect.height),
+                kind: win.kind,
+                params: win.params
+            });
+        } finally {
+            this._placing = false;
+        }
+
+        if (!entity) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.('Cannot place windows here', 2500);
+            return;
+        }
+
+        win.ownsEntity = true;
+        win.el.style.width = `${Math.round(rect.width)}px`;
+        this._attachTo3D(win, entity);
+    }
+
+    _attachTo3D(win, entity) {
+        // The user with the live window sees it instead of the placeholder.
+        if (entity.mesh) entity.mesh.visible = false;
+
+        this._ensureCss3d();
+        win.entityId = entity.id;
+        win.prev2D = { left: win.el.style.left, top: win.el.style.top };
+        // Screen-position offsets would displace the element inside the 3D
+        // transform space; CSS3DObject positions it via transform alone.
+        win.el.style.left = '';
+        win.el.style.top = '';
+        win.el.style.resize = 'none';
+        win.el.style.pointerEvents = 'auto';
+        win.toggle3dBtn.style.color = '#4af';
+        win.toggle3dBtn.title = win.ownsEntity ? 'Bring back to desktop' : 'Close this view (placeholder stays)';
+
+        win.cssObj = new CSS3DObject(win.el);
+        win.cssObj.position.copy(entity.position);
+        win.cssObj.rotation.copy(entity.rotation);
+        win.cssObj.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
+        this.cssScene.add(win.cssObj);
+    }
+
+    _restoreTo2D(win) {
+        if (!win.entityId) return;
+
+        if (win.cssObj) {
+            this.cssScene.remove(win.cssObj);
+            win.cssObj = null;
+        }
+        win.entityId = null;
+
+        document.body.appendChild(win.el);
+        win.el.style.position = 'fixed';
+        win.el.style.transform = '';
+        win.el.style.left = win.prev2D?.left || '120px';
+        win.el.style.top = win.prev2D?.top || '120px';
+        win.el.style.resize = win.resizable ? 'both' : 'none';
+        win.el.style.zIndex = `${++this.zCounter}`;
+        win.toggle3dBtn.style.color = '#aaa';
+        win.toggle3dBtn.title = 'Place in world (visible to others)';
+    }
+}

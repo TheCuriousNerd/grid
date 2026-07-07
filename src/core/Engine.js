@@ -21,6 +21,7 @@ import { PrimitiveEntity } from '../modules/core/entities/default/PrimitiveEntit
 import { AvatarEntity } from '../modules/core/presence/entities/AvatarEntity.js';
 import { FileEntity } from '../modules/core/files/entities/FileEntity.js';
 import { DirectoryEntity } from '../modules/core/files/entities/DirectoryEntity.js';
+import { WindowEntity } from '../modules/core/entities/default/WindowEntity.js';
 
 export class Engine {
     constructor() {
@@ -72,6 +73,7 @@ export class Engine {
             entitiesModule.api.registerType('core:avatar', AvatarEntity);
             entitiesModule.api.registerType('core:file', FileEntity);
             entitiesModule.api.registerType('core:directory', DirectoryEntity);
+            entitiesModule.api.registerType('core:window', WindowEntity);
         }
 
         // Load startup space based on preference

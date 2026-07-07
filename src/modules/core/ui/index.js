@@ -4,6 +4,7 @@ import { SpaceMap } from './SpaceMap.js';
 import { ContextMenu } from './ContextMenu.js';
 import { ChatPanel } from './ChatPanel.js';
 import { WorldInteractions } from './WorldInteractions.js';
+import { WindowManager } from './WindowManager.js';
 import { FriendsList } from './FriendsList.js';
 import { PartyHUD } from './PartyHUD.js';
 
@@ -27,7 +28,10 @@ export default {
         this.chatPanel = new ChatPanel(grid);
         this.chatPanel.init(); // Don't await - let it initialize async
 
-        this.worldInteractions = new WorldInteractions(grid);
+        this.windowManager = new WindowManager(grid);
+        this.windowManager.init();
+
+        this.worldInteractions = new WorldInteractions(grid, this.windowManager);
         this.worldInteractions.init();
 
         this.friendsList = new FriendsList(grid);
@@ -42,6 +46,7 @@ export default {
         this.api.removeElement = this.api.removeElement.bind(this);
         this.api.showContextMenu = this.api.showContextMenu.bind(this);
         this.api.hideContextMenu = this.api.hideContextMenu.bind(this);
+        this.api.createWindow = this.api.createWindow.bind(this);
 
         // Listen to events
         if (grid.modules.on) {
@@ -54,6 +59,8 @@ export default {
     onUpdate(deltaTime) {
         // Keeps dragged/held objects anchored to the camera while moving.
         this.worldInteractions?.onUpdate?.(deltaTime);
+        // Renders windows placed into 3D space.
+        this.windowManager?.onUpdate?.(deltaTime);
     },
 
     onUnload(grid) {
@@ -81,6 +88,11 @@ export default {
 
         hideContextMenu() {
             this.contextMenu.hide();
+        },
+
+        // Create a managed floating window; see WindowManager.create.
+        createWindow(options) {
+            return this.windowManager.create(options);
         }
     }
 };
