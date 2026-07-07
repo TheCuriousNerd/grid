@@ -24,8 +24,9 @@ const SPAWNABLE = [
 ];
 
 export class WorldInteractions {
-    constructor(grid) {
+    constructor(grid, windowManager = null) {
         this.grid = grid;
+        this.windowManager = windowManager;
         this.moveState = null; // { entity, originalPosition, stage: 'horizontal' | 'vertical', lastX, lastY }
         this.dragState = null; // { entity, members: [{entity, offset, original}], distance, active, lastX, lastY }
         this.boxState = null;  // { startX, startY, lastX, lastY, active, el }
@@ -58,6 +59,11 @@ export class WorldInteractions {
         this.grid.modules.on('entity:mousedown', (data) => this._onEntityMouseDown(data));
         this.grid.modules.on('world:mousedown', (data) => this._onWorldMouseDown(data));
         this.grid.modules.on('entity:removed', ({ id }) => this._deselect(id));
+
+        // Window kind so placed/persisted properties windows can be rebuilt
+        // live from their anchor entity (on reload, or by other users).
+        this.windowManager?.registerKind?.('entity-properties', (params) =>
+            this._buildPropertiesOptions(params?.entityId));
     }
 
     // Re-anchor held objects every frame so they travel with the camera,
@@ -272,9 +278,27 @@ export class WorldInteractions {
         await entities.api.spawn(entity.type, data);
     }
 
-    // --- Properties panel: rotation, color, animation flag ---
+    // --- Properties window: transform, color, animation flag ---
     _showProperties(entity, x, y) {
         this._closeProperties();
+        if (!this.windowManager) return;
+
+        const options = this._buildPropertiesOptions(entity.id);
+        if (!options) return;
+
+        this.propertiesWindow = this.windowManager.create({
+            ...options,
+            x, y,
+            kind: 'entity-properties',
+            params: { entityId: entity.id }
+        });
+    }
+
+    // Window-kind builder: returns create() options for an entity's
+    // properties window, or null when the entity doesn't exist (yet).
+    _buildPropertiesOptions(entityId) {
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        if (!entity) return null;
 
         const canModify = this._canLocally('entity:modify', entity.data?.owner);
         const typeName = entity.type.split(':')[1] || entity.type;
@@ -282,58 +306,16 @@ export class WorldInteractions {
         // the current transform.
         const commit = () => this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
 
-        const panel = document.createElement('div');
-        panel.className = 'entity-properties-panel';
-        panel.style.cssText =
-            'position:fixed;z-index:10001;background:rgba(20,20,30,0.95);border:1px solid #444;' +
-            'border-radius:6px;padding:0 12px 10px;color:#eee;font:13px system-ui,sans-serif;' +
-            'width:220px;box-shadow:0 4px 16px rgba(0,0,0,0.5);';
-        panel.style.left = `${Math.min(x, window.innerWidth - 240)}px`;
-        panel.style.top = `${Math.min(y, window.innerHeight - 260)}px`;
-
-        // Header: drag handle + close button
-        const header = document.createElement('div');
-        header.style.cssText =
-            'display:flex;justify-content:space-between;align-items:center;margin:0 -12px 10px;' +
-            'padding:8px 10px;border-bottom:1px solid #444;cursor:move;user-select:none;';
-        const title = document.createElement('span');
-        title.textContent = `${typeName.charAt(0).toUpperCase() + typeName.slice(1)} Properties`;
-        title.style.fontWeight = '600';
-        const closeBtn = document.createElement('button');
-        closeBtn.textContent = '✕';
-        closeBtn.style.cssText =
-            'background:none;border:none;color:#aaa;cursor:pointer;font-size:14px;padding:0 2px;line-height:1;';
-        closeBtn.addEventListener('mouseenter', () => { closeBtn.style.color = '#fff'; });
-        closeBtn.addEventListener('mouseleave', () => { closeBtn.style.color = '#aaa'; });
-        closeBtn.addEventListener('click', () => this._closeProperties());
-        header.append(title, closeBtn);
-        panel.appendChild(header);
-
-        header.addEventListener('mousedown', (e) => {
-            if (e.button !== 0 || e.target === closeBtn) return;
-            e.preventDefault();
-            const offsetX = e.clientX - panel.offsetLeft;
-            const offsetY = e.clientY - panel.offsetTop;
-            const move = (ev) => {
-                panel.style.left = `${ev.clientX - offsetX}px`;
-                panel.style.top = `${ev.clientY - offsetY}px`;
-            };
-            const up = () => {
-                window.removeEventListener('mousemove', move);
-                window.removeEventListener('mouseup', up);
-            };
-            window.addEventListener('mousemove', move);
-            window.addEventListener('mouseup', up);
-        });
+        const content = document.createElement('div');
 
         const addRow = (labelText, ...controls) => {
             const row = document.createElement('div');
-            row.style.cssText = 'display:flex;align-items:center;gap:6px;margin-bottom:8px;';
+            row.style.cssText = 'display:flex;align-items:center;gap:4px;margin-bottom:8px;';
             const label = document.createElement('span');
             label.textContent = labelText;
-            label.style.cssText = 'width:64px;flex-shrink:0;color:#bbb;';
+            label.style.cssText = 'width:62px;flex-shrink:0;color:#bbb;';
             row.append(label, ...controls);
-            panel.appendChild(row);
+            content.appendChild(row);
             return row;
         };
 
@@ -345,7 +327,8 @@ export class WorldInteractions {
             input.disabled = !canModify;
             input.title = title;
             input.style.cssText =
-                'width:46px;background:#222;color:#eee;border:1px solid #555;border-radius:3px;padding:2px 4px;';
+                'width:48px;box-sizing:border-box;background:#222;color:#eee;border:1px solid #555;' +
+                'border-radius:3px;padding:2px 4px;';
             input.addEventListener('change', () => {
                 const v = parseFloat(input.value);
                 if (Number.isNaN(v)) return;
@@ -387,7 +370,7 @@ export class WorldInteractions {
             color.type = 'color';
             color.value = `#${((entity.data.color ?? meshColor) >>> 0).toString(16).padStart(6, '0')}`;
             color.disabled = !canModify;
-            color.style.cssText = 'width:46px;height:24px;padding:0;border:1px solid #555;border-radius:3px;background:#222;cursor:pointer;';
+            color.style.cssText = 'width:48px;height:24px;padding:0;border:1px solid #555;border-radius:3px;background:#222;cursor:pointer;';
             color.addEventListener('input', () => {
                 const hex = parseInt(color.value.slice(1), 16);
                 entity.data.color = hex;
@@ -413,13 +396,17 @@ export class WorldInteractions {
         const animRow = addRow('Spinner', checkbox);
         animRow.style.marginBottom = '0';
 
-        document.body.appendChild(panel);
-        this.propertiesPanel = panel;
+        return {
+            title: `${typeName.charAt(0).toUpperCase() + typeName.slice(1)} Properties`,
+            content,
+            width: 270,
+            resizable: false
+        };
     }
 
     _closeProperties() {
-        this.propertiesPanel?.remove();
-        this.propertiesPanel = null;
+        this.propertiesWindow?.close();
+        this.propertiesWindow = null;
     }
 
     // --- Move mode (context menu): click sets x/z, then mouse sets height ---
@@ -499,7 +486,7 @@ export class WorldInteractions {
     }
 
     // --- Drag mode: left-click-hold carries the entity at a fixed distance ---
-    _onEntityMouseDown({ entityId, screenX, screenY }) {
+    _onEntityMouseDown({ entityId, point, screenX, screenY }) {
         if (this.moveState || this.dragState || this.rotateState) return;
 
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
@@ -519,16 +506,25 @@ export class WorldInteractions {
             this._clearSelection();
         }
 
+        // Anchor the drag to the point actually grabbed (raycast hit), not
+        // the object's center, so the object doesn't jump under the cursor.
+        // Falls back to the center when no hit point is available (e.g. a
+        // window title-bar drag).
+        const grabPoint = point
+            ? new THREE.Vector3(point.x, point.y, point.z)
+            : entity.position.clone();
+
         this.dragState = {
             entity,
             members: group.map(member => ({
                 entity: member,
-                offset: member.position.clone().sub(entity.position),
+                offset: member.position.clone().sub(grabPoint),
                 original: member.position.clone(),
                 originalRotation: member.rotation.clone()
             })),
             rotating: false,
-            distance: scene.camera.position.distanceTo(entity.position),
+            distance: scene.camera.position.distanceTo(grabPoint),
+            camYaw: this._cameraYaw(scene.camera),
             startX: screenX,
             startY: screenY,
             lastX: screenX,
@@ -595,14 +591,35 @@ export class WorldInteractions {
 
     _updateDragPosition() {
         const drag = this.dragState;
+        const scene = this.grid.modules.get('core.scene');
         const ray = this._mouseRay(drag.lastX, drag.lastY);
-        if (!ray) return;
+        if (!ray || !scene?.camera) return;
+
+        // Carried objects turn with the player: camera yaw changes rotate
+        // the members and their formation, so the same face keeps pointing
+        // at you while you look around.
+        const yaw = this._cameraYaw(scene.camera);
+        let deltaYaw = yaw - drag.camYaw;
+        if (deltaYaw > Math.PI) deltaYaw -= 2 * Math.PI;
+        if (deltaYaw < -Math.PI) deltaYaw += 2 * Math.PI;
+        drag.camYaw = yaw;
 
         const anchor = ray.origin.clone().addScaledVector(ray.direction, drag.distance);
+        const yAxis = new THREE.Vector3(0, 1, 0);
         for (const member of drag.members) {
+            if (deltaYaw !== 0) {
+                member.entity.rotation.y += deltaYaw;
+                member.offset.applyAxisAngle(yAxis, deltaYaw);
+            }
             member.entity.position.copy(anchor).add(member.offset);
             if (member.entity.position.y < 0) member.entity.position.y = 0;
         }
+    }
+
+    _cameraYaw(camera) {
+        const dir = new THREE.Vector3();
+        camera.getWorldDirection(dir);
+        return Math.atan2(dir.x, dir.z);
     }
 
     _onDragMouseUp(event) {
