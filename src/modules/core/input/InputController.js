@@ -77,6 +77,29 @@ export class InputController {
         this.customized = true;
     }
 
+    // Bind an additional key to an action (e.g. filling a second slot).
+    // Returns the action displaced from that key, if any.
+    addBinding(code, action) {
+        if (!code || !action) return null;
+
+        const displaced = this.bindings.get(code) || null;
+        this.bindings.set(code, action);
+        this.customized = true;
+
+        if (displaced && displaced in this.keys) this.keys[displaced] = false;
+        return displaced === action ? null : displaced;
+    }
+
+    // Remove a single key from the layout (its action keeps other keys).
+    removeBinding(code) {
+        const action = this.bindings.get(code);
+        if (!action) return;
+
+        this.bindings.delete(code);
+        this.customized = true;
+        if (action in this.keys) this.keys[action] = false;
+    }
+
     // Move a binding to a different key. Returns the action that was
     // displaced from the new key, if any (the caller can surface it).
     rebindKey(oldCode, newCode) {
