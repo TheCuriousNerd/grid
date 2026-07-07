@@ -51,6 +51,11 @@ export default {
         }
     },
 
+    onUpdate(deltaTime) {
+        // Keeps dragged/held objects anchored to the camera while moving.
+        this.worldInteractions?.onUpdate?.(deltaTime);
+    },
+
     onUnload(grid) {
         if (this.partyHUD) {
             this.partyHUD.destroy();
