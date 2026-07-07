@@ -7,9 +7,14 @@ import { startServer } from '../server/server.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 
-// Start backend
-const userDataPath = app.getPath('userData');
+// Determine data directory: use project folder for dev, App Support for production
+const isDevLocalData = process.env.DEV_LOCAL_DATA === 'true';
+const userDataPath = isDevLocalData
+    ? path.join(__dirname, '..')
+    : app.getPath('userData');
 const dataDir = path.join(userDataPath, 'grid_data');
+
+console.log(`Data directory: ${dataDir} (dev local: ${isDevLocalData})`);
 
 let serverPort = 312;
 
@@ -38,6 +43,9 @@ const createWindow = () => {
         webPreferences: {
             nodeIntegration: true,
             contextIsolation: false, // For simplicity in this demo, usually true + preload
+            // Keep rAF/timers running while minimized or unfocused so the
+            // engine loop, presence, and sync stay live in the background.
+            backgroundThrottling: false,
         },
     });
 

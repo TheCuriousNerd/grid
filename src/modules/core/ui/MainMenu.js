@@ -143,6 +143,77 @@ export class MainMenu {
         const layers = spacesModule.api.getLayers();
         const activeLayer = spacesModule.api.getActiveLayer();
         const allSpaces = spacesModule.api.getSpaces();
+        const context = spacesModule.api.getContext ? spacesModule.api.getContext() : { type: 'personal' };
+
+        // Current Context Panel
+        const contextPanel = document.createElement('div');
+        contextPanel.className = 'mm-panel';
+        contextPanel.style.marginBottom = '20px';
+
+        const contextLabel = context.type === 'plaza' ? '🌐 Plaza (Public)' :
+            context.type === 'visiting' ? `👤 Visiting ${context.owner?.slice(0, 8)}...` :
+                '🏠 Personal Layer';
+
+        contextPanel.innerHTML = `
+            <div class="mm-context-header">
+                <span class="mm-context-label">${contextLabel}</span>
+            </div>
+        `;
+
+        // Navigation Buttons
+        const navButtons = document.createElement('div');
+        navButtons.className = 'mm-actions';
+        navButtons.style.marginTop = '12px';
+
+        // Go to Plaza button
+        if (context.type !== 'plaza') {
+            const plazaBtn = document.createElement('button');
+            plazaBtn.textContent = '🌐 Go to Plaza';
+            plazaBtn.className = 'primary';
+            plazaBtn.onclick = async () => {
+                await spacesModule.manager.loadPlaza();
+                this.renderContent();
+            };
+            navButtons.appendChild(plazaBtn);
+        }
+
+        // Go to Personal Layer button
+        if (context.type !== 'personal') {
+            const homeBtn = document.createElement('button');
+            homeBtn.textContent = '🏠 Go to My Layer';
+            homeBtn.onclick = async () => {
+                await spacesModule.manager.loadPersonalLayer(0);
+                this.renderContent();
+            };
+            navButtons.appendChild(homeBtn);
+        }
+
+        contextPanel.appendChild(navButtons);
+
+        // Startup Preference Toggle
+        const prefRow = document.createElement('div');
+        prefRow.className = 'mm-toggle-row';
+        prefRow.innerHTML = `
+            <span>Start in Plaza</span>
+            <label class="mm-toggle">
+                <input type="checkbox" id="startup-pref-toggle">
+                <span class="mm-toggle-slider"></span>
+            </label>
+        `;
+        contextPanel.appendChild(prefRow);
+
+        this.contentArea.appendChild(contextPanel);
+
+        // Load current preference and set toggle state
+        spacesModule.api.getStartupPreference().then(pref => {
+            const toggle = prefRow.querySelector('#startup-pref-toggle');
+            if (toggle) {
+                toggle.checked = (pref === 'plaza');
+                toggle.onchange = async () => {
+                    await spacesModule.api.setStartupPreference(toggle.checked ? 'plaza' : 'layer0');
+                };
+            }
+        });
 
         // Active Layer Controls
         const layerControls = document.createElement('div');
@@ -230,6 +301,8 @@ export class MainMenu {
         }
 
         const status = net.api.getConnectionStatus();
+        const metrics = net.api.getMetrics ? net.api.getMetrics() : {};
+        const health = metrics.health || net.api.getConnectionHealth?.();
         const peers = net.api.getPeers();
         const discoverable = net.api.getDiscoverable();
 
@@ -237,15 +310,36 @@ export class MainMenu {
         const statusPanel = document.createElement('div');
         statusPanel.className = 'mm-panel';
 
-        const statusColor = status === 'connected' ? '#00e676' :
-            status === 'connecting' ? '#ffb300' : '#ff5252';
+        const statusColor = health === 'good' ? '#00e676' :
+            health === 'unstable' ? '#ffb300' :
+            (status === 'connecting' || status === 'reconnecting') ? '#ffb300' : '#ff5252';
+        const statusLabel = health === 'good' ? 'Good' :
+            health === 'unstable' ? 'Unstable' :
+            status ? status.charAt(0).toUpperCase() + status.slice(1) : 'Unknown';
+        const latencyText = metrics.latencyMs !== null ? `${metrics.latencyMs} ms` : '--';
+        const jitterText = `${metrics.jitterMs ?? 0} ms`;
+        const lossText = `${metrics.packetLoss ?? 0}%`;
 
         statusPanel.innerHTML = `
             <div class="mm-network-status">
                 <div class="mm-status-indicator" style="background: ${statusColor}; box-shadow: 0 0 8px ${statusColor}40;"></div>
-                <span class="mm-status-text">${status.charAt(0).toUpperCase() + status.slice(1)}</span>
+                <span class="mm-status-text">${statusLabel}</span>
             </div>
             <p class="mm-desc">Local network peer discovery and communication.</p>
+            <div class="mm-metrics-row">
+                <div class="mm-metric">
+                    <span>Latency</span>
+                    <strong>${latencyText}</strong>
+                </div>
+                <div class="mm-metric">
+                    <span>Jitter</span>
+                    <strong>${jitterText}</strong>
+                </div>
+                <div class="mm-metric">
+                    <span>Packet loss</span>
+                    <strong>${lossText}</strong>
+                </div>
+            </div>
             <div class="mm-toggle-row">
                 <span>Discoverable</span>
                 <label class="mm-toggle">
@@ -253,14 +347,23 @@ export class MainMenu {
                     <span class="mm-toggle-slider"></span>
                 </label>
             </div>
+            <div class="mm-network-actions">
+                <button class="mm-btn" id="mm-network-retry">Retry now</button>
+                <button class="mm-btn secondary" id="mm-network-diagnostics">Diagnostics</button>
+            </div>
         `;
         this.contentArea.appendChild(statusPanel);
 
         // Add event listener for toggle
         const toggle = statusPanel.querySelector('#discoverable-toggle');
-        toggle.onchange = () => {
-            net.api.setDiscoverable(toggle.checked);
+        toggle.onchange = async () => {
+            await net.api.setDiscoverable(toggle.checked);
         };
+
+        const retryBtn = statusPanel.querySelector('#mm-network-retry');
+        retryBtn.onclick = () => net.api.retryConnection?.();
+        const diagBtn = statusPanel.querySelector('#mm-network-diagnostics');
+        diagBtn.onclick = () => net.api.openDiagnostics?.();
 
         // Peer List
         const peerSection = document.createElement('div');
@@ -273,13 +376,15 @@ export class MainMenu {
 
         const peerList = document.createElement('div');
         peerList.className = 'mm-list';
+        const qualityByPeer = new Map((net.api.getPeerQuality?.() || []).map(q => [q.peerId, q]));
 
         if (peers.length === 0) {
             peerList.innerHTML = '<div class="mm-empty">No peers discovered yet...</div>';
         } else {
             peers.forEach(peer => {
                 const row = document.createElement('div');
-                row.className = 'mm-list-item';
+                row.className = 'mm-list-item mm-peer-row';
+                row.style.cursor = 'context-menu';
                 row.innerHTML = `
                     <div class="mm-peer-info">
                         <strong>${peer.name || 'Unknown'}</strong>
@@ -287,10 +392,24 @@ export class MainMenu {
                     </div>
                 `;
 
+                // Right-click for context menu
+                row.addEventListener('contextmenu', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this._showPeerContextMenu(e.clientX, e.clientY, peer);
+                });
+
+                const quality = qualityByPeer.get(peer.id);
+                if (quality) {
+                    const indicator = this._renderQualityBadge(quality.quality);
+                    row.appendChild(indicator);
+                }
+
                 const pingBtn = document.createElement('button');
                 pingBtn.textContent = 'Ping';
                 pingBtn.className = 'mm-btn';
-                pingBtn.onclick = () => {
+                pingBtn.onclick = (e) => {
+                    e.stopPropagation();
                     net.api.pingPeer(peer.id);
                 };
                 row.appendChild(pingBtn);
@@ -301,6 +420,96 @@ export class MainMenu {
 
         peerSection.appendChild(peerList);
         this.contentArea.appendChild(peerSection);
+
+        // Recent Connections Section
+        const recentConnections = net.api.getRecentConnections?.() || [];
+        if (recentConnections.length > 0) {
+            const recentSection = document.createElement('div');
+            recentSection.className = 'mm-section';
+
+            const recentHeader = document.createElement('h3');
+            recentHeader.textContent = `Recent Connections (${recentConnections.length})`;
+            recentHeader.className = 'mm-subsection-title';
+            recentSection.appendChild(recentHeader);
+
+            const recentList = document.createElement('div');
+            recentList.className = 'mm-list';
+
+            recentConnections.slice(0, 10).forEach(recent => {
+                const row = document.createElement('div');
+                row.className = 'mm-list-item mm-peer-row';
+                row.style.cursor = 'context-menu';
+
+                // Format last seen time
+                const lastSeenDate = new Date(recent.lastSeen);
+                const timeAgo = this._formatTimeAgo(lastSeenDate);
+
+                row.innerHTML = `
+                    <div class="mm-peer-info">
+                        <strong>${recent.name || 'Unknown'}</strong>
+                        <span class="mm-peer-id">${timeAgo}</span>
+                    </div>
+                `;
+
+                // Right-click for context menu
+                row.addEventListener('contextmenu', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this._showPeerContextMenu(e.clientX, e.clientY, recent);
+                });
+
+                // Enter Layer button
+                const enterBtn = document.createElement('button');
+                enterBtn.textContent = 'Enter Layer';
+                enterBtn.className = 'mm-btn';
+                enterBtn.onclick = async (e) => {
+                    e.stopPropagation();
+                    const spaces = this.grid.modules.get('core.spaces');
+                    if (spaces?.api?.enterUserLayer) {
+                        await spaces.api.enterUserLayer(recent.publicKey, 0);
+                    }
+                };
+                row.appendChild(enterBtn);
+
+                recentList.appendChild(row);
+            });
+
+            recentSection.appendChild(recentList);
+            this.contentArea.appendChild(recentSection);
+        }
+    }
+
+    // Format time ago helper
+    _formatTimeAgo(date) {
+        const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
+        if (seconds < 60) return 'Just now';
+        const minutes = Math.floor(seconds / 60);
+        if (minutes < 60) return `${minutes}m ago`;
+        const hours = Math.floor(minutes / 60);
+        if (hours < 24) return `${hours}h ago`;
+        const days = Math.floor(hours / 24);
+        return `${days}d ago`;
+    }
+
+    _renderQualityBadge(level) {
+        const container = document.createElement('div');
+        container.className = 'gn-quality-bars';
+        const colors = {
+            good: '#22c55e',
+            warning: '#f59e0b',
+            poor: '#ef4444'
+        };
+        const activeColor = colors[level] || colors.good;
+        const heights = level === 'good' ? [6, 10, 14] : level === 'warning' ? [6, 10, 10] : [6, 6, 6];
+        heights.forEach(h => {
+            const bar = document.createElement('div');
+            bar.className = 'gn-quality-bar';
+            bar.style.height = `${h}px`;
+            bar.style.background = activeColor;
+            container.appendChild(bar);
+        });
+        container.title = `Quality: ${level}`;
+        return container;
     }
 
     renderKeybindsContent() {
@@ -311,36 +520,116 @@ export class MainMenu {
             return;
         }
 
+        this._cancelKeyCapture();
+
         const bindings = input.api.getBindings();
+        const ui = this.grid.modules.get('core.ui');
 
         const desc = document.createElement('p');
         desc.className = 'mm-desc';
-        desc.textContent = 'All registered keyboard shortcuts in the application.';
+        desc.textContent = 'Click a slot, then press the new key. Esc cancels, Backspace clears.';
         this.contentArea.appendChild(desc);
+
+        if (input.api.resetBindings) {
+            const resetBtn = document.createElement('button');
+            resetBtn.className = 'mm-btn';
+            resetBtn.textContent = 'Reset to Defaults';
+            resetBtn.onclick = () => {
+                input.api.resetBindings();
+                ui?.api?.showNotification?.('Keybindings reset to defaults', 2500);
+                this.switchTab('keybinds');
+            };
+            this.contentArea.appendChild(resetBtn);
+        }
 
         const list = document.createElement('div');
         list.className = 'mm-list';
 
-        if (bindings.length === 0) {
+        // One row per action, with two key slots (primary + alternate) so
+        // multiple keys for the same action don't render as duplicate lines.
+        const byAction = new Map();
+        bindings.forEach(({ key, action }) => {
+            if (!byAction.has(action)) byAction.set(action, []);
+            byAction.get(action).push(key);
+        });
+
+        if (byAction.size === 0) {
             list.innerHTML = '<div class="mm-empty">No keybindings registered</div>';
         } else {
-            // Group by action type for cleaner display
-            bindings.forEach(({ key, action }) => {
+            for (const [action, keys] of byAction) {
                 const row = document.createElement('div');
                 row.className = 'mm-list-item mm-keybind-item';
 
-                // Format key name for display (e.g., KeyW -> W, Backquote -> `)
-                const displayKey = this._formatKeyName(key);
+                const slotCount = Math.max(2, keys.length);
+                for (let i = 0; i < slotCount; i++) {
+                    const code = keys[i] || null;
+                    const slot = document.createElement('span');
+                    slot.className = 'mm-keybind-key' + (code ? '' : ' mm-keybind-empty');
+                    slot.textContent = code ? this._formatKeyName(code) : '+';
+                    slot.onclick = () => this._beginKeyCapture(row, slot, code, action);
+                    row.appendChild(slot);
+                }
 
-                row.innerHTML = `
-                    <span class="mm-keybind-key">${displayKey}</span>
-                    <span class="mm-keybind-action">${action}</span>
-                `;
+                const actionEl = document.createElement('span');
+                actionEl.className = 'mm-keybind-action';
+                actionEl.textContent = action;
+                row.appendChild(actionEl);
+
                 list.appendChild(row);
-            });
+            }
         }
 
         this.contentArea.appendChild(list);
+    }
+
+    // Wait for the next keypress and apply it to the clicked slot:
+    // filled slot -> rebind (Backspace clears it), empty slot -> add binding.
+    _beginKeyCapture(row, slotEl, oldCode, action) {
+        this._cancelKeyCapture();
+
+        const input = this.grid.modules.get('core.input');
+        const ui = this.grid.modules.get('core.ui');
+        if (!input?.api?.rebindKey) return;
+
+        const restoreLabel = slotEl.textContent;
+        slotEl.textContent = 'Press a key…';
+        row.classList.add('mm-keybind-listening');
+
+        this._keyCaptureHandler = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            this._cancelKeyCapture();
+
+            if (e.code === 'Escape') {
+                slotEl.textContent = restoreLabel;
+                row.classList.remove('mm-keybind-listening');
+                return;
+            }
+
+            if (e.code === 'Backspace') {
+                if (oldCode) input.api.removeBinding(oldCode);
+                this.switchTab('keybinds');
+                return;
+            }
+
+            const displaced = oldCode
+                ? input.api.rebindKey(oldCode, e.code)
+                : input.api.addBinding(e.code, action);
+            if (displaced) {
+                ui?.api?.showNotification?.(`${this._formatKeyName(e.code)} was unbound from "${displaced}"`, 3000);
+            }
+            this.switchTab('keybinds'); // re-render with the new layout
+        };
+
+        // Capture phase so the pressed key doesn't also trigger its action.
+        window.addEventListener('keydown', this._keyCaptureHandler, true);
+    }
+
+    _cancelKeyCapture() {
+        if (this._keyCaptureHandler) {
+            window.removeEventListener('keydown', this._keyCaptureHandler, true);
+            this._keyCaptureHandler = null;
+        }
     }
 
     _formatKeyName(keyCode) {
@@ -388,6 +677,23 @@ export class MainMenu {
         }
 
         this.contentArea.appendChild(list);
+    }
+
+    // Show context menu for a peer
+    _showPeerContextMenu(x, y, peer) {
+        const ui = this.grid.modules.get('core.ui');
+        const net = this.grid.modules.get('core.network');
+        if (!ui?.api?.showContextMenu || !net?.api?.buildPeerContextMenu) return;
+
+        const { menuItems, publicKey } = net.api.buildPeerContextMenu(peer, {
+            onAction: (action) => {
+                if (action === 'disconnect') {
+                    this.renderContent(); // Refresh the view
+                }
+            }
+        });
+
+        ui.api.showContextMenu(x, y, menuItems, { peer, publicKey });
     }
 
     injectStyles() {
@@ -532,6 +838,9 @@ export class MainMenu {
                 border-color: #6366f1;
             }
             button.primary:hover { background: #4f46e5; }
+            .mm-btn {
+                padding: 6px 12px;
+            }
 
             button.danger {
                 background: rgba(200, 50, 50, 0.2);
@@ -545,6 +854,37 @@ export class MainMenu {
                 align-items: center;
                 gap: 12px;
                 margin-bottom: 12px;
+            }
+            .mm-network-actions {
+                display: flex;
+                gap: 10px;
+                margin-top: 8px;
+            }
+            .mm-btn.secondary {
+                background: rgba(255,255,255,0.06);
+                border-color: rgba(255,255,255,0.15);
+            }
+            .mm-metrics-row {
+                display: flex;
+                gap: 10px;
+                margin: 12px 0;
+            }
+            .mm-metric {
+                flex: 1;
+                background: rgba(255,255,255,0.04);
+                border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 10px;
+                padding: 8px;
+            }
+            .mm-metric span {
+                display: block;
+                font-size: 11px;
+                color: rgba(255,255,255,0.6);
+                margin-bottom: 4px;
+            }
+            .mm-metric strong {
+                font-size: 14px;
+                color: #fff;
             }
             .mm-status-indicator {
                 width: 10px;
@@ -612,6 +952,21 @@ export class MainMenu {
                 color: rgba(255,255,255,0.7);
                 font-size: 14px;
             }
+            .mm-keybind-key {
+                cursor: pointer;
+            }
+            .mm-keybind-key:hover {
+                border-color: rgba(99, 102, 241, 0.6);
+            }
+            .mm-keybind-empty {
+                opacity: 0.4;
+                border-style: dashed;
+            }
+            .mm-keybind-listening .mm-keybind-key {
+                border-color: #6366f1;
+                color: #a5b4fc;
+                background: rgba(99, 102, 241, 0.15);
+            }
             .mm-toggle-row {
                 display: flex;
                 justify-content: space-between;
@@ -655,6 +1010,15 @@ export class MainMenu {
             }
             .mm-toggle input:checked + .mm-toggle-slider:before {
                 transform: translateX(20px);
+            }
+            .mm-context-header {
+                display: flex;
+                align-items: center;
+                gap: 12px;
+            }
+            .mm-context-label {
+                font-size: 18px;
+                font-weight: 600;
             }
         `;
         document.head.appendChild(style);

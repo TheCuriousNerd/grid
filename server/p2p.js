@@ -206,6 +206,13 @@ export class P2PManager extends EventEmitter {
             return;
         }
 
+        // Already have a live or pending link to this peer — don't stack
+        // duplicate sockets (they duplicate every relayed message).
+        const existing = this.peers.get(remoteIdComposed);
+        if (existing && (existing.ws.readyState === WebSocket.OPEN || existing.ws.readyState === WebSocket.CONNECTING)) {
+            return;
+        }
+
         const wsUrl = `ws://${address}:${port}`;
         console.log(`[P2P] Initiating connection to peer: ${wsUrl}`);
 
@@ -251,11 +258,13 @@ export class P2PManager extends EventEmitter {
         ws.on('open', () => {
             console.log(`[P2P] Connected to ${peerId}`);
             this._flushQueue(peerRecord);
+            this.emit('peer-connected', { peerId, machineId: remoteMachineId });
         });
 
         // If already open (incoming connections might be), flush
         if (ws.readyState === WebSocket.OPEN) {
             this._flushQueue(peerRecord);
+            this.emit('peer-connected', { peerId, machineId: remoteMachineId });
         }
 
         ws.on('message', (data) => {

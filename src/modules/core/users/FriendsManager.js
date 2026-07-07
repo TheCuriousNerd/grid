@@ -1,0 +1,285 @@
+export class FriendsManager {
+    constructor(grid) {
+        this.grid = grid;
+
+        this.friends = new Map(); // publicKey -> friend data
+        this.incomingRequests = new Map(); // publicKey -> { message, timestamp }
+        this.outgoingRequests = new Map(); // publicKey -> timestamp
+        this.blockedUsers = new Set();
+        this.presenceSnapshots = new Map(); // publicKey -> presence
+
+        this.eventListeners = new Map();
+        this.statusNotifications = new Map();
+
+        this._handleFriendEvent = this._handleFriendEvent.bind(this);
+        this._handlePresenceChange = this._handlePresenceChange.bind(this);
+        this._onUserLeave = (data) => this._handlePresenceChange({ ...data, status: 'offline' });
+    }
+
+    async init() {
+        this.storage = this.grid.modules.get('core.storage');
+        this.network = this.grid.modules.get('core.network');
+        this.presence = this.grid.modules.get('core.presence');
+        this.ui = this.grid.modules.get('core.ui');
+        this.users = this.grid.modules.get('core.users');
+
+        await this._loadState();
+
+        if (this.network?.api?.on) {
+            this.network.api.on('friend-event', this._handleFriendEvent);
+        }
+
+        if (this.presence?.api?.on) {
+            this.presence.api.on('presence-update', this._handlePresenceChange);
+            this.presence.api.on('user-enter', this._handlePresenceChange);
+            this.presence.api.on('user-leave', this._onUserLeave);
+            this.presence.api.on('status-change', this._handlePresenceChange);
+        }
+    }
+
+    destroy() {
+        if (this.network?.api?.off) {
+            this.network.api.off('friend-event', this._handleFriendEvent);
+        }
+        if (this.presence?.api?.off) {
+            this.presence.api.off('presence-update', this._handlePresenceChange);
+            this.presence.api.off('user-enter', this._handlePresenceChange);
+            this.presence.api.off('status-change', this._handlePresenceChange);
+            this.presence.api.off('user-leave', this._onUserLeave);
+        }
+        this.eventListeners.clear();
+    }
+
+    async sendFriendRequest(targetPublicKey, message = '') {
+        if (!targetPublicKey) return;
+        if (this.blockedUsers.has(targetPublicKey)) return;
+        if (this.friends.has(targetPublicKey)) return;
+
+        const peer = this.network?.api?.getPeerByPublicKey?.(targetPublicKey);
+        if (!peer?.id) {
+            this.ui?.api?.showNotification?.('User is not reachable right now', 2500);
+            return;
+        }
+
+        const payload = {
+            event: 'request',
+            from: this.users?.api?.getPublicKey?.(),
+            message,
+            timestamp: Date.now()
+        };
+
+        await this.network.api.sendFriendEvent(peer.id, payload);
+        this.outgoingRequests.set(targetPublicKey, Date.now());
+        this._emit('request-sent', { publicKey: targetPublicKey, payload });
+        this._persist();
+    }
+
+    async acceptFriendRequest(fromPublicKey) {
+        if (!this.incomingRequests.has(fromPublicKey)) return;
+
+        this.incomingRequests.delete(fromPublicKey);
+        this.friends.set(fromPublicKey, {
+            publicKey: fromPublicKey,
+            status: 'online',
+            added: Date.now(),
+            activity: null
+        });
+        this.outgoingRequests.delete(fromPublicKey);
+
+        const peer = this.network?.api?.getPeerByPublicKey?.(fromPublicKey);
+        if (peer?.id) {
+            await this.network.api.sendFriendEvent(peer.id, {
+                event: 'accept',
+                from: this.users?.api?.getPublicKey?.(),
+                timestamp: Date.now()
+            });
+        }
+
+        this.ui?.api?.showNotification?.('Friend request accepted', 2500);
+        this._emit('friend-added', { publicKey: fromPublicKey });
+        this._persist();
+    }
+
+    rejectFriendRequest(fromPublicKey) {
+        if (!this.incomingRequests.has(fromPublicKey)) return;
+        this.incomingRequests.delete(fromPublicKey);
+        this._emit('request-rejected', { publicKey: fromPublicKey });
+        this._persist();
+    }
+
+    blockUser(publicKey) {
+        if (!publicKey) return;
+        this.blockedUsers.add(publicKey);
+        this.incomingRequests.delete(publicKey);
+        this.outgoingRequests.delete(publicKey);
+        this.friends.delete(publicKey);
+        this._persist();
+        this.ui?.api?.showNotification?.('User blocked', 2500);
+    }
+
+    unblockUser(publicKey) {
+        if (!publicKey) return;
+        this.blockedUsers.delete(publicKey);
+        this._persist();
+    }
+
+    getFriends() {
+        return Array.from(this.friends.values()).map(friend => ({
+            ...friend,
+            presence: this.presenceSnapshots.get(friend.publicKey) || null
+        }));
+    }
+
+    getFriendRequests() {
+        return {
+            incoming: Array.from(this.incomingRequests.entries()).map(([publicKey, data]) => ({ publicKey, ...data })),
+            outgoing: Array.from(this.outgoingRequests.entries()).map(([publicKey, timestamp]) => ({ publicKey, timestamp }))
+        };
+    }
+
+    getBlockedUsers() {
+        return Array.from(this.blockedUsers);
+    }
+
+    // Internal state loading/persistence
+    async _loadState() {
+        if (!this.storage?.api?.getUserSettings) return;
+        try {
+            const settings = await this.storage.api.getUserSettings();
+            if (Array.isArray(settings.friends)) {
+                settings.friends.forEach(friend => {
+                    this.friends.set(friend.publicKey, friend);
+                });
+            }
+            if (settings.friendRequests?.incoming) {
+                Object.entries(settings.friendRequests.incoming).forEach(([publicKey, data]) => {
+                    this.incomingRequests.set(publicKey, data);
+                });
+            }
+            if (settings.friendRequests?.outgoing) {
+                Object.entries(settings.friendRequests.outgoing).forEach(([publicKey, timestamp]) => {
+                    this.outgoingRequests.set(publicKey, timestamp);
+                });
+            }
+            if (Array.isArray(settings.blockedUsers)) {
+                this.blockedUsers = new Set(settings.blockedUsers);
+            }
+        } catch (e) {
+            console.error('[Friends] Failed to load state:', e);
+        }
+    }
+
+    async _persist() {
+        if (!this.storage?.api?.setUserSetting) return;
+        try {
+            const friendsArray = Array.from(this.friends.values());
+            const incoming = {};
+            const outgoing = {};
+            this.incomingRequests.forEach((data, key) => incoming[key] = data);
+            this.outgoingRequests.forEach((timestamp, key) => outgoing[key] = timestamp);
+
+            await this.storage.api.setUserSetting('friends', friendsArray);
+            await this.storage.api.setUserSetting('friendRequests', { incoming, outgoing });
+            await this.storage.api.setUserSetting('blockedUsers', Array.from(this.blockedUsers));
+        } catch (e) {
+            console.error('[Friends] Failed to persist state:', e);
+        }
+    }
+
+    _handleFriendEvent(payload) {
+        if (!payload?.event) return;
+        const eventData = payload.event;
+        const sender = eventData.from || payload.from;
+        if (!sender) return;
+
+        if (this.blockedUsers.has(sender)) {
+            console.log('[Friends] Ignoring event from blocked user');
+            return;
+        }
+
+        switch (eventData.event) {
+            case 'request':
+                if (!this.incomingRequests.has(sender)) {
+                    this.incomingRequests.set(sender, { message: eventData.message || '', timestamp: eventData.timestamp || Date.now() });
+                    this.ui?.api?.showNotification?.('New friend request received', 3500);
+                    this._emit('request-received', { publicKey: sender, message: eventData.message });
+                    this._persist();
+                }
+                break;
+            case 'accept':
+                this.friends.set(sender, {
+                    publicKey: sender,
+                    status: 'online',
+                    added: Date.now()
+                });
+                this.outgoingRequests.delete(sender);
+                this.ui?.api?.showNotification?.('Friend request accepted', 3500);
+                this._emit('friend-added', { publicKey: sender });
+                this._persist();
+                break;
+            case 'status':
+                this._handlePresenceChange(eventData.presence || {});
+                break;
+        }
+    }
+
+    _handlePresenceChange(presence) {
+        if (!presence?.publicKey) return;
+
+        const friend = this.friends.get(presence.publicKey);
+        const status = presence.availability || presence.status || 'online';
+        if (friend) {
+            const prevStatus = friend.status;
+            friend.status = status;
+            friend.activity = presence.activity || null;
+            friend.lastSeen = presence.lastUpdate || Date.now();
+            this.friends.set(presence.publicKey, friend);
+            this.presenceSnapshots.set(presence.publicKey, presence);
+            this._emit('friend-status-changed', { publicKey: presence.publicKey, status, presence });
+            if (prevStatus && prevStatus !== status) {
+                this._notifyStatusChange(presence);
+            }
+            this._persist();
+        }
+    }
+
+    _notifyStatusChange(presence) {
+        const key = presence.publicKey;
+        const now = Date.now();
+        const last = this.statusNotifications.get(key) || 0;
+        if (now - last < 4000) return;
+        this.statusNotifications.set(key, now);
+
+        const label = presence.name || key?.slice(0, 8) || 'Friend';
+        const statusLabel = presence.availability || presence.status || 'online';
+        this.ui?.api?.showNotification?.(`${label} is now ${statusLabel}`, 2500);
+    }
+
+    // Event system
+    _emit(event, data) {
+        const listeners = this.eventListeners.get(event);
+        if (listeners) {
+            listeners.forEach(cb => {
+                try {
+                    cb(data);
+                } catch (e) {
+                    console.error(`[Friends] Error in ${event} listener:`, e);
+                }
+            });
+        }
+    }
+
+    on(event, callback) {
+        if (!this.eventListeners.has(event)) {
+            this.eventListeners.set(event, new Set());
+        }
+        this.eventListeners.get(event).add(callback);
+    }
+
+    off(event, callback) {
+        const listeners = this.eventListeners.get(event);
+        if (listeners) {
+            listeners.delete(callback);
+        }
+    }
+}

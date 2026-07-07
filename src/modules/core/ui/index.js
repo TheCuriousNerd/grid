@@ -1,6 +1,11 @@
 import { UIManager } from './UIManager.js';
 import { MainMenu } from './MainMenu.js';
 import { SpaceMap } from './SpaceMap.js';
+import { ContextMenu } from './ContextMenu.js';
+import { ChatPanel } from './ChatPanel.js';
+import { WorldInteractions } from './WorldInteractions.js';
+import { FriendsList } from './FriendsList.js';
+import { PartyHUD } from './PartyHUD.js';
 
 export default {
     async onLoad(grid) {
@@ -16,16 +21,39 @@ export default {
         this.spaceMap = new SpaceMap(grid);
         this.spaceMap.init();
 
+        this.contextMenu = new ContextMenu(grid);
+        this.contextMenu.init();
+
+        this.chatPanel = new ChatPanel(grid);
+        this.chatPanel.init(); // Don't await - let it initialize async
+
+        this.worldInteractions = new WorldInteractions(grid);
+        this.worldInteractions.init();
+
+        this.friendsList = new FriendsList(grid);
+        this.friendsList.init(this.manager);
+
+        this.partyHUD = new PartyHUD(grid);
+        this.partyHUD.init(this.manager, this.api);
+
         // Bind API
         this.api.showNotification = this.api.showNotification.bind(this);
         this.api.addElement = this.api.addElement.bind(this);
         this.api.removeElement = this.api.removeElement.bind(this);
+        this.api.showContextMenu = this.api.showContextMenu.bind(this);
+        this.api.hideContextMenu = this.api.hideContextMenu.bind(this);
 
         // Listen to events
         if (grid.modules.on) {
             grid.modules.on('space:loaded', (data) => {
                 this.api.showNotification(`Entered Space: ${data.name}`);
             });
+        }
+    },
+
+    onUnload(grid) {
+        if (this.partyHUD) {
+            this.partyHUD.destroy();
         }
     },
 
@@ -40,6 +68,14 @@ export default {
 
         removeElement(element) {
             this.manager.removeElement(element);
+        },
+
+        showContextMenu(x, y, items, context = {}) {
+            this.contextMenu.show(x, y, items, context);
+        },
+
+        hideContextMenu() {
+            this.contextMenu.hide();
         }
     }
 };

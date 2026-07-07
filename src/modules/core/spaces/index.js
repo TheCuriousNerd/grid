@@ -1,6 +1,8 @@
 import { SpaceManager } from './SpaceManager.js';
 import { HomeSpace } from './default/home.js';
 import { VoidSpace } from './default/void.js';
+import { PlazaSpace } from './default/plaza.js';
+import { PartyManager } from './PartyManager.js';
 
 export default {
     async onLoad(grid) {
@@ -12,6 +14,12 @@ export default {
         // Register default spaces
         this.manager.register('home', HomeSpace);
         this.manager.register('void', VoidSpace);
+        this.manager.register('plaza', PlazaSpace);
+
+        await this.manager.init();
+
+        this.party = new PartyManager(grid);
+        await this.party.init();
 
         // Bind API
         this.api.load = this.api.load.bind(this);
@@ -21,6 +29,27 @@ export default {
         this.api.getActiveLayer = this.api.getActiveLayer.bind(this);
         this.api.switchLayer = this.api.switchLayer.bind(this);
         this.api.unloadLayer = this.api.unloadLayer.bind(this);
+        this.api.createLayer = this.api.createLayer.bind(this);
+        this.api.deleteLayer = this.api.deleteLayer.bind(this);
+        this.api.getLayerInfo = this.api.getLayerInfo.bind(this);
+        this.api.enterUserLayer = this.api.enterUserLayer.bind(this);
+        this.api.kickVisitor = this.api.kickVisitor.bind(this);
+        this.api.returnToPlaza = this.api.returnToPlaza.bind(this);
+        this.api.getContext = this.api.getContext.bind(this);
+        this.api.commitEntityTransform = this.api.commitEntityTransform.bind(this);
+        this.api.getStartupPreference = this.api.getStartupPreference.bind(this);
+        this.api.setStartupPreference = this.api.setStartupPreference.bind(this);
+        this.api.getParty = this.api.getParty.bind(this);
+        this.api.createParty = this.api.createParty.bind(this);
+        this.api.leaveParty = this.api.leaveParty.bind(this);
+        this.api.inviteUser = this.api.inviteUser.bind(this);
+        this.api.acceptInvite = this.api.acceptInvite.bind(this);
+        this.api.declineInvite = this.api.declineInvite.bind(this);
+        this.api.createInviteLink = this.api.createInviteLink.bind(this);
+        this.api.setFollowLeader = this.api.setFollowLeader.bind(this);
+        this.api.setGroupMute = this.api.setGroupMute.bind(this);
+        this.api.addWaypoint = this.api.addWaypoint.bind(this);
+        this.api.getInviteTargets = this.api.getInviteTargets.bind(this);
     },
 
     api: {
@@ -44,12 +73,113 @@ export default {
             return this.manager.activeLayer;
         },
 
-        switchLayer(layerId) {
-            this.manager.switchLayer(layerId);
+        async switchLayer(layerId) {
+            return await this.manager.switchLayer(layerId);
         },
 
+        // User-facing "clear layer": unloads AND drops the persisted snapshot.
         unloadLayer(layerId) {
-            this.manager.unloadLayer(layerId);
+            return this.manager.unloadLayer(layerId, { clearPersisted: true });
+        },
+
+        async createLayer(options = {}) {
+            return await this.manager.createLayer(options);
+        },
+
+        async deleteLayer(layerId) {
+            return await this.manager.deleteLayer(layerId);
+        },
+
+        getLayerInfo(layerId) {
+            return this.manager.getLayerInfo(layerId);
+        },
+
+        // Enter another user's layer
+        async enterUserLayer(publicKey, layerId = 0) {
+            return await this.manager.enterUserLayer(publicKey, layerId);
+        },
+
+        // Eject a visitor from one of our layers (no permission change)
+        kickVisitor(publicKey, layerId = 0) {
+            return this.manager.kickVisitor(publicKey, layerId);
+        },
+
+        // Return to the public Plaza
+        async returnToPlaza() {
+            return await this.manager.returnToPlaza();
+        },
+
+        // Get current context (plaza, personal, or visiting)
+        getContext() {
+            return this.manager.getContext();
+        },
+
+        // Persist + sync an entity transform changed locally (move tool)
+        commitEntityTransform(entityId) {
+            this.manager.commitEntityTransform(entityId);
+        },
+
+        // Get startup preference (plaza or layer0)
+        async getStartupPreference() {
+            const storage = this.grid.modules.get('core.storage');
+            if (!storage?.api?.getUserSettings) return 'layer0';
+
+            const settings = await storage.api.getUserSettings();
+            return settings.startupLocation || 'layer0';
+        },
+
+        // Set startup preference
+        async setStartupPreference(preference) {
+            const storage = this.grid.modules.get('core.storage');
+            if (!storage?.api?.setUserSetting) return false;
+
+            await storage.api.setUserSetting('startupLocation', preference);
+            return true;
+        },
+
+        // Party API
+        getParty() {
+            return this.party.getParty();
+        },
+
+        createParty(options = {}) {
+            return this.party.createParty(options);
+        },
+
+        leaveParty(reason = 'left') {
+            return this.party.leaveParty(reason);
+        },
+
+        inviteUser(publicKey) {
+            return this.party.inviteUser(publicKey);
+        },
+
+        acceptInvite(token) {
+            return this.party.acceptInvite(token);
+        },
+
+        declineInvite(token, reason) {
+            return this.party.declineInvite(token, reason);
+        },
+
+        createInviteLink() {
+            return this.party.createInviteLink();
+        },
+
+        setFollowLeader(enabled) {
+            return this.party.setFollowLeader(enabled);
+        },
+
+        setGroupMute(enabled) {
+            return this.party.setGroupMute(enabled);
+        },
+
+        addWaypoint(label, position) {
+            return this.party.addWaypoint(label, position);
+        },
+
+        getInviteTargets() {
+            return this.party.getInviteTargets();
         }
     }
 };
