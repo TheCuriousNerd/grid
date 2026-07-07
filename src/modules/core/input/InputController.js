@@ -7,12 +7,20 @@ export class InputController {
             right: false,
             up: false,
             down: false,
+            sprint: false,
             rotateLeft: false,
             rotateRight: false,
         };
 
         // Keybindings: code -> action (e.g., 'KeyW' -> 'moveForward')
         this.bindings = new Map();
+
+        // Every bind() call is recorded here so a user layout can be reset.
+        this.defaultBindings = new Map();
+
+        // True when a user-customized layout is active; default bind() calls
+        // from modules then defer to it instead of re-adding default keys.
+        this.customized = false;
 
         // Listeners: action -> Set of callbacks
         this.listeners = new Map();
@@ -26,7 +34,9 @@ export class InputController {
         this.bind('KeyA', 'left');
         this.bind('KeyD', 'right');
         this.bind('Space', 'up');
+        this.bind('ControlLeft', 'down');
         this.bind('KeyZ', 'down');
+        this.bind('ShiftLeft', 'sprint');
         this.bind('KeyQ', 'rotateLeft');
         this.bind('KeyE', 'rotateRight');
 
@@ -44,11 +54,53 @@ export class InputController {
     }
 
     bind(code, action) {
+        this.defaultBindings.set(code, action);
+
+        // A saved custom layout wins over default registrations for actions
+        // it already covers (modules re-register their defaults every boot).
+        if (this.customized) {
+            for (const bound of this.bindings.values()) {
+                if (bound === action) return;
+            }
+        }
+
         this.bindings.set(code, action);
     }
 
     unbind(code) {
         this.bindings.delete(code);
+    }
+
+    // Replace the layout with a user-saved map of code -> action.
+    applySavedBindings(map) {
+        this.bindings = new Map(Object.entries(map));
+        this.customized = true;
+    }
+
+    // Move a binding to a different key. Returns the action that was
+    // displaced from the new key, if any (the caller can surface it).
+    rebindKey(oldCode, newCode) {
+        const action = this.bindings.get(oldCode);
+        if (!action || !newCode || oldCode === newCode) return null;
+
+        const displaced = this.bindings.get(newCode) || null;
+        this.bindings.delete(oldCode);
+        this.bindings.set(newCode, action);
+        this.customized = true;
+
+        // Release any held state so keys don't stick through a rebind.
+        if (action in this.keys) this.keys[action] = false;
+        if (displaced && displaced in this.keys) this.keys[displaced] = false;
+
+        return displaced === action ? null : displaced;
+    }
+
+    resetToDefaults() {
+        this.bindings = new Map(this.defaultBindings);
+        this.customized = false;
+        for (const key of Object.keys(this.keys)) {
+            this.keys[key] = false;
+        }
     }
 
     getBindings() {

@@ -520,12 +520,27 @@ export class MainMenu {
             return;
         }
 
+        this._cancelKeyCapture();
+
         const bindings = input.api.getBindings();
+        const ui = this.grid.modules.get('core.ui');
 
         const desc = document.createElement('p');
         desc.className = 'mm-desc';
-        desc.textContent = 'All registered keyboard shortcuts in the application.';
+        desc.textContent = 'Click a binding, then press the new key. Esc cancels.';
         this.contentArea.appendChild(desc);
+
+        if (input.api.resetBindings) {
+            const resetBtn = document.createElement('button');
+            resetBtn.className = 'mm-btn';
+            resetBtn.textContent = 'Reset to Defaults';
+            resetBtn.onclick = () => {
+                input.api.resetBindings();
+                ui?.api?.showNotification?.('Keybindings reset to defaults', 2500);
+                this.switchTab('keybinds');
+            };
+            this.contentArea.appendChild(resetBtn);
+        }
 
         const list = document.createElement('div');
         list.className = 'mm-list';
@@ -533,23 +548,68 @@ export class MainMenu {
         if (bindings.length === 0) {
             list.innerHTML = '<div class="mm-empty">No keybindings registered</div>';
         } else {
-            // Group by action type for cleaner display
             bindings.forEach(({ key, action }) => {
                 const row = document.createElement('div');
                 row.className = 'mm-list-item mm-keybind-item';
+                row.style.cursor = 'pointer';
 
-                // Format key name for display (e.g., KeyW -> W, Backquote -> `)
-                const displayKey = this._formatKeyName(key);
+                const keyEl = document.createElement('span');
+                keyEl.className = 'mm-keybind-key';
+                keyEl.textContent = this._formatKeyName(key);
 
-                row.innerHTML = `
-                    <span class="mm-keybind-key">${displayKey}</span>
-                    <span class="mm-keybind-action">${action}</span>
-                `;
+                const actionEl = document.createElement('span');
+                actionEl.className = 'mm-keybind-action';
+                actionEl.textContent = action;
+
+                row.appendChild(keyEl);
+                row.appendChild(actionEl);
+
+                row.onclick = () => this._beginKeyCapture(row, keyEl, key, action);
                 list.appendChild(row);
             });
         }
 
         this.contentArea.appendChild(list);
+    }
+
+    // Wait for the next keypress and rebind the clicked entry to it.
+    _beginKeyCapture(row, keyEl, oldCode, action) {
+        this._cancelKeyCapture();
+
+        const input = this.grid.modules.get('core.input');
+        const ui = this.grid.modules.get('core.ui');
+        if (!input?.api?.rebindKey) return;
+
+        keyEl.textContent = 'Press a key…';
+        row.classList.add('mm-keybind-listening');
+
+        this._keyCaptureHandler = (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            this._cancelKeyCapture();
+
+            if (e.code === 'Escape') {
+                keyEl.textContent = this._formatKeyName(oldCode);
+                row.classList.remove('mm-keybind-listening');
+                return;
+            }
+
+            const displaced = input.api.rebindKey(oldCode, e.code);
+            if (displaced) {
+                ui?.api?.showNotification?.(`${this._formatKeyName(e.code)} was unbound from "${displaced}"`, 3000);
+            }
+            this.switchTab('keybinds'); // re-render with the new layout
+        };
+
+        // Capture phase so the pressed key doesn't also trigger its action.
+        window.addEventListener('keydown', this._keyCaptureHandler, true);
+    }
+
+    _cancelKeyCapture() {
+        if (this._keyCaptureHandler) {
+            window.removeEventListener('keydown', this._keyCaptureHandler, true);
+            this._keyCaptureHandler = null;
+        }
     }
 
     _formatKeyName(keyCode) {
@@ -871,6 +931,14 @@ export class MainMenu {
             .mm-keybind-action {
                 color: rgba(255,255,255,0.7);
                 font-size: 14px;
+            }
+            .mm-keybind-item:hover .mm-keybind-key {
+                border-color: rgba(99, 102, 241, 0.6);
+            }
+            .mm-keybind-listening .mm-keybind-key {
+                border-color: #6366f1;
+                color: #a5b4fc;
+                background: rgba(99, 102, 241, 0.15);
             }
             .mm-toggle-row {
                 display: flex;
