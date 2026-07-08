@@ -300,8 +300,53 @@ export class WorldInteractions {
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity) return null;
 
-        const canModify = this._canLocally('entity:modify', entity.data?.owner);
         const typeName = entity.type.split(':')[1] || entity.type;
+        const content = document.createElement('div');
+
+        // Tabs: Properties (editable transform/flags) and Info (read-only
+        // details, macOS Get Info style). Panes are rebuilt on every switch
+        // so Info always reflects current values.
+        const tabBar = document.createElement('div');
+        tabBar.style.cssText = 'display:flex;gap:2px;margin-bottom:10px;border-bottom:1px solid #444;';
+        const pane = document.createElement('div');
+        content.append(tabBar, pane);
+
+        const panes = {
+            Properties: () => this._buildPropertiesPane(entity),
+            Info: () => this._buildInfoPane(entity)
+        };
+        const tabs = new Map();
+        const select = (name) => {
+            for (const [tabName, btn] of tabs) {
+                const active = tabName === name;
+                btn.style.color = active ? '#fff' : '#999';
+                btn.style.borderBottomColor = active ? '#6366f1' : 'transparent';
+            }
+            pane.replaceChildren(panes[name]());
+        };
+        for (const name of Object.keys(panes)) {
+            const btn = document.createElement('button');
+            btn.textContent = name;
+            btn.style.cssText =
+                'flex:1;background:none;border:none;color:#999;padding:4px 8px;cursor:pointer;' +
+                'font:inherit;border-bottom:2px solid transparent;margin-bottom:-1px;';
+            btn.addEventListener('click', () => select(name));
+            tabs.set(name, btn);
+            tabBar.appendChild(btn);
+        }
+        select('Properties');
+
+        return {
+            title: `${typeName.charAt(0).toUpperCase() + typeName.slice(1)} Properties`,
+            content,
+            width: 270,
+            resizable: false
+        };
+    }
+
+    // Properties tab: editable transform, color and behavior flags.
+    _buildPropertiesPane(entity) {
+        const canModify = this._canLocally('entity:modify', entity.data?.owner);
         // Persists the layer (entity data included) and nudges peers with
         // the current transform.
         const commit = () => this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
@@ -444,12 +489,116 @@ export class WorldInteractions {
         const bobRow = addRow('Bobbing', bobBox);
         bobRow.style.marginBottom = '0';
 
-        return {
-            title: `${typeName.charAt(0).toUpperCase() + typeName.slice(1)} Properties`,
-            content,
-            width: 270,
-            resizable: false
+        return content;
+    }
+
+    // Info tab: read-only details about the object (size, kind, dates…),
+    // in the spirit of macOS "Get Info" / Windows file properties.
+    _buildInfoPane(entity) {
+        const pane = document.createElement('div');
+        const data = entity.data || {};
+        const isFile = entity.type === 'core:file';
+        const isDirectory = entity.type === 'core:directory';
+
+        const row = (label, value, { mono = false } = {}) => {
+            if (value === null || value === undefined || value === '') return;
+            const r = document.createElement('div');
+            r.style.cssText = 'display:flex;gap:8px;margin-bottom:6px;align-items:baseline;';
+            const l = document.createElement('span');
+            l.textContent = label;
+            l.style.cssText = 'width:62px;flex-shrink:0;color:#999;';
+            const v = document.createElement('span');
+            v.textContent = value;
+            v.style.cssText =
+                'color:#eee;min-width:0;word-break:break-all;' +
+                (mono ? 'font-family:monospace;font-size:11px;' : '');
+            r.append(l, v);
+            pane.appendChild(r);
         };
+
+        row('Name', data.name);
+        row('Kind', this._describeKind(entity));
+        if (isFile && Number.isFinite(data.size)) {
+            row('Size', this._formatSize(data.size));
+        }
+        if (isDirectory) {
+            const count = entity.children?.length ?? 0;
+            row('Contains', `${count} item${count === 1 ? '' : 's'}`);
+        }
+        if (isFile && data.state) {
+            row('Status', {
+                local: 'Available locally',
+                remote: 'Stored remotely',
+                transferring: 'Transferring…',
+                unavailable: 'Unavailable'
+            }[data.state] || data.state);
+        }
+        if (data.lastModified) {
+            row('Modified', new Date(data.lastModified).toLocaleString());
+        }
+        row('Location', ['x', 'y', 'z'].map((axis) => entity.position[axis].toFixed(1)).join(', '));
+        row('Owner', this._describeOwner(data.owner));
+        if (isFile && data.hash) {
+            row('SHA-256', data.hash, { mono: true });
+        }
+
+        const footer = document.createElement('div');
+        footer.textContent = `${entity.type} · ${entity.id}`;
+        footer.style.cssText = 'margin-top:10px;color:#666;font-size:10px;word-break:break-all;';
+        pane.appendChild(footer);
+
+        return pane;
+    }
+
+    _describeKind(entity) {
+        if (entity.type === 'core:directory') return 'Folder';
+        if (entity.type !== 'core:file') {
+            const typeName = entity.type.split(':')[1] || entity.type;
+            return `${typeName.charAt(0).toUpperCase()}${typeName.slice(1)} object`;
+        }
+
+        const mime = (entity.data.mimeType || '').toLowerCase();
+        const name = entity.data.name || '';
+        const ext = name.includes('.') ? name.split('.').pop().toUpperCase() : '';
+        const extLabel = ext && ext.length <= 5 ? `${ext} ` : '';
+
+        if (mime.includes('gltf') || ['GLB', 'GLTF', 'OBJ', 'STL', 'PLY', 'FBX'].includes(ext)) {
+            return `3D model${ext ? ` (${ext})` : ''}`;
+        }
+        if (mime.startsWith('image/')) return `${extLabel}image`;
+        if (mime.startsWith('video/')) return `${extLabel}video`;
+        if (mime.startsWith('audio/')) return `${extLabel}audio`;
+        if (mime === 'application/pdf') return 'PDF document';
+        if (mime.includes('zip') || mime.includes('tar') || mime.includes('rar')) return `${extLabel}archive`;
+        if (mime.includes('word') || mime.includes('document')) return 'Word document';
+        if (mime.includes('sheet') || mime.includes('excel')) return 'Spreadsheet';
+        if (mime.includes('presentation') || mime.includes('powerpoint')) return 'Presentation';
+        if (mime === 'application/json') return 'JSON document';
+        if (mime.startsWith('text/')) return `${extLabel}text document`;
+        return extLabel ? `${extLabel}file` : (mime || 'File');
+    }
+
+    _formatSize(bytes) {
+        if (bytes < 1024) return `${bytes} bytes`;
+        const units = ['KB', 'MB', 'GB', 'TB'];
+        let value = bytes;
+        let unit = -1;
+        do {
+            value /= 1024;
+            unit++;
+        } while (value >= 1024 && unit < units.length - 1);
+        const rounded = value >= 100 ? Math.round(value) : +value.toFixed(1);
+        return `${rounded} ${units[unit]} (${bytes.toLocaleString()} bytes)`;
+    }
+
+    _describeOwner(owner) {
+        if (!owner) return 'Unknown';
+        const users = this.grid.modules.get('core.users');
+        const me = users?.api?.getCurrentUser?.();
+        if (me?.publicKey === owner) return me.name ? `You (${me.name})` : 'You';
+        const remote = users?.api?.getRemoteUser?.(owner);
+        if (remote?.name) return remote.name;
+        return `${owner.slice(0, 12)}…`;
     }
 
     _closeProperties() {

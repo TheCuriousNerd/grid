@@ -273,6 +273,7 @@ export class FileManager {
                 size: file.size,
                 mimeType: fileData.mimeType,
                 hash: hash,
+                lastModified: file.lastModified,
                 owner: currentUser?.publicKey || null,
                 state: 'local'
             });
