@@ -687,13 +687,13 @@ export class FileEntity extends Entity {
 
     onInteract(event) {
         if (event.type === 'dblclick') {
-            const state = this.data.state;
-            if (state === 'local') {
-                this.open();
-            } else if (state === 'remote' || state === 'unavailable') {
-                // 'unavailable' is retryable — the provider may have come back online.
-                this.requestTransfer();
-            }
+            // open() resolves bytes from memory or the persistent store and
+            // falls back to a peer transfer — so a file whose bytes we
+            // already hold (e.g. a folder child before its async state
+            // upgrade lands) opens on the first double-click. Genuinely
+            // remote files start downloading instead ('unavailable' is
+            // retryable — the provider may have come back online).
+            this.open();
         }
     }
 
@@ -712,6 +712,7 @@ export class FileEntity extends Entity {
         }
 
         if (blob) {
+            if (this.data.state !== 'local') this.updateVisualState('local');
             const url = URL.createObjectURL(blob);
             window.open(url, '_blank');
         }
