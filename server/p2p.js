@@ -8,6 +8,13 @@ import path from 'path';
 
 const BROADCAST_PORT = 31200;
 const BROADCAST_INTERVAL = 2000;
+const SEEN_MESSAGE_TTL = 60000;
+const SEEN_MESSAGE_CAP = 10000;
+// Old servers rebuild messages when relaying, stripping _meshId, so id dedup
+// can't see their echoes. Byte-identical messages arriving again within this
+// window are dropped instead. Kept short so legitimate identical
+// re-announcements (e.g. peer-joined after a reconnect) still get through.
+const CONTENT_DEDUP_TTL = 3000;
 
 export class P2PManager extends EventEmitter {
     constructor(machineId, serverPort, dataDir) {
@@ -17,6 +24,15 @@ export class P2PManager extends EventEmitter {
         this.dataDir = dataDir;
         this.peers = new Map(); // Map<peerId, { ws, machineId, address, port, queue }>
         this.knownServers = new Map(); // "ip:port" -> { lastSeen, info }
+        // Mesh messages carry a _meshId; remembering recently seen ids lets us
+        // drop echoes (self-connections, misbehaving/old servers that re-relay)
+        // so a broadcast can't circulate the mesh forever.
+        this.seenMessages = new Map(); // _meshId -> timestamp
+        this._msgCounter = 0;
+        // Per-process nonce: machineId and port survive restarts, so without
+        // it a relaunched server would reuse ids (machine:port:1...) that
+        // peers still hold in their seen-cache and drop as duplicates.
+        this._instanceNonce = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
         this.broadcastInterval = null;
         this.pruneInterval = null;
         this.fsWatcher = null;
@@ -35,9 +51,15 @@ export class P2PManager extends EventEmitter {
     }
 
     async start() {
-        this._setupDiscovery();
+        // File-based discovery still works with UDP off; used by local
+        // multi-server testing to keep test meshes off the real LAN.
+        if (process.env.GRID_P2P_NO_UDP === 'true') {
+            console.log('[P2P] UDP discovery disabled (GRID_P2P_NO_UDP)');
+        } else {
+            this._setupDiscovery();
+            this._startBroadcasting();
+        }
         this._setupFileDiscovery();
-        this._startBroadcasting();
         this._startPruning();
     }
 
@@ -189,7 +211,25 @@ export class P2PManager extends EventEmitter {
                     // but usually WS close event handles that.
                 }
             }
+
+            for (const [id, expiresAt] of this.seenMessages) {
+                if (now > expiresAt) this.seenMessages.delete(id);
+            }
         }, 5000);
+    }
+
+    // Record a mesh message key; returns false if it was already seen and
+    // hasn't expired yet.
+    _markSeen(key, ttl = SEEN_MESSAGE_TTL) {
+        const now = Date.now();
+        const expiresAt = this.seenMessages.get(key);
+        if (expiresAt && expiresAt > now) return false;
+        this.seenMessages.set(key, now + ttl);
+        // Hard cap between prune sweeps (Map iterates in insertion order).
+        if (this.seenMessages.size > SEEN_MESSAGE_CAP) {
+            this.seenMessages.delete(this.seenMessages.keys().next().value);
+        }
+        return true;
     }
 
     _connectToPeer(address, port, remoteMachineId) {
@@ -237,6 +277,14 @@ export class P2PManager extends EventEmitter {
         const remotePort = parseInt(req.headers['x-grid-port']);
         const address = req.socket.remoteAddress;
 
+        // A stale/lying peers file can make a server dial its own port under a
+        // wrong machine id; the resulting self-link echoes every broadcast back.
+        if (remoteMachineId === this.machineId && remotePort === this.serverPort) {
+            console.warn('[P2P] Rejecting connection from self');
+            ws.close();
+            return true;
+        }
+
         console.log(`[P2P] Incoming connection from ${remoteMachineId} (${address}:${remotePort})`);
 
         this._handlePeerSocket(ws, address, remotePort, remoteMachineId);
@@ -269,9 +317,19 @@ export class P2PManager extends EventEmitter {
 
         ws.on('message', (data) => {
             try {
-                const msg = JSON.parse(data);
+                const raw = data.toString();
+                const msg = JSON.parse(raw);
+                // Drop echoes: our own messages coming back, or a message
+                // relayed to us again by another server. Messages without a
+                // _meshId (old servers strip it when re-relaying) fall back
+                // to short-window content dedup so their loops still break.
+                const fresh = msg._meshId
+                    ? this._markSeen(`id:${msg._meshId}`)
+                    : this._markSeen(`raw:${raw}`, CONTENT_DEDUP_TTL);
+                if (!fresh) return;
+                delete msg._meshId;
                 // Propagate to local clients
-                this.emit('message', msg, { machineId: remoteMachineId, fromPeer: true });
+                this.emit('message', msg, { peerId, machineId: remoteMachineId, fromPeer: true });
             } catch (e) {
                 console.error('[P2P] Error parsing message:', e);
             }
@@ -279,7 +337,12 @@ export class P2PManager extends EventEmitter {
 
         ws.on('close', () => {
             console.log(`[P2P] Connection closed: ${peerId}`);
-            this.peers.delete(peerId);
+            // A reconnect may have already replaced this record; only forget
+            // the peer if this socket is still the tracked one.
+            if (this.peers.get(peerId)?.ws === ws) {
+                this.peers.delete(peerId);
+                this.emit('peer-disconnected', { peerId, machineId: remoteMachineId });
+            }
         });
 
         ws.on('error', (err) => {
@@ -299,6 +362,12 @@ export class P2PManager extends EventEmitter {
 
     broadcastToMesh(msg) {
         console.log('[P2P] Broadcasting to mesh:', msg.type);
+        // Stamp an id and remember it so any echo of this message (self-link,
+        // old server re-relaying) is dropped on receipt.
+        if (!msg._meshId) {
+            msg._meshId = `${this.machineId}:${this.serverPort}:${this._instanceNonce}:${++this._msgCounter}`;
+        }
+        this._markSeen(`id:${msg._meshId}`);
         const data = JSON.stringify(msg);
         for (const [peerId, peer] of this.peers) {
             if (peer.ws.readyState === WebSocket.OPEN) {
