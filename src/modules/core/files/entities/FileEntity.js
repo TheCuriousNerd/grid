@@ -397,15 +397,24 @@ export class FileEntity extends Entity {
         }
     }
 
-    // Create the hidden <video>/<audio> element on first use and wire it
-    // into the scene: audio routes through a PositionalAudio attached to
-    // this mesh (proximity falloff — walk away and it fades), video frames
-    // stream onto the screen plane.
+    // Resolve the media element, creating it on first use. Concurrent
+    // callers (every mousemove of a scrub drag on a not-yet-loaded file,
+    // a rapid play/pause) share the one pending setup — dropping them
+    // would apply only the first gesture and lose the rest.
     async _ensureMedia() {
         if (this._media) return true;
-        if (this._mediaLoading) return false;
-        this._mediaLoading = true;
+        if (!this._mediaPending) {
+            this._mediaPending = this._createMedia()
+                .finally(() => { this._mediaPending = null; });
+        }
+        return this._mediaPending;
+    }
 
+    // Create the hidden <video>/<audio> element and wire it into the
+    // scene: audio routes through a PositionalAudio attached to this mesh
+    // (proximity falloff — walk away and it fades), video frames stream
+    // onto the screen plane.
+    async _createMedia() {
         try {
             const files = this.grid?.modules?.get('core.files');
             const blob = await files?.api?.ensureBlob?.(this.id, {
@@ -475,8 +484,6 @@ export class FileEntity extends Entity {
         } catch (e) {
             console.warn('[FileEntity] Failed to set up media playback:', e);
             return false;
-        } finally {
-            this._mediaLoading = false;
         }
     }
 
