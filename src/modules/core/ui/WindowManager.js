@@ -112,7 +112,7 @@ export class WindowManager {
         this.cssRenderer.render(this.cssScene, scene.camera);
     }
 
-    create({ title = 'Window', content = null, x = 120, y = 120, width = 260, height = null, resizable = true, kind = null, params = null } = {}) {
+    create({ title = 'Window', content = null, x = 120, y = 120, width = 260, height = null, resizable = true, minWidth = 180, minHeight = 80, kind = null, params = null } = {}) {
         const el = document.createElement('div');
         el.className = 'grid-window';
         // Flex column so the body is the part that gives when the window is
@@ -165,8 +165,8 @@ export class WindowManager {
         if (resizable) {
             el.style.resize = 'both';
             el.style.overflow = 'hidden';
-            el.style.minWidth = '180px';
-            el.style.minHeight = '80px';
+            el.style.minWidth = `${minWidth}px`;
+            el.style.minHeight = `${minHeight}px`;
         }
 
         const win = {
