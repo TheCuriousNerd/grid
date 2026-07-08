@@ -45,14 +45,6 @@ export class NameTag {
         this.canvas = document.createElement('canvas');
         this.ctx = this.canvas.getContext('2d');
 
-        // Size one canvas to fit the full (hovered) name up front so hover
-        // redraws update the texture in place instead of reallocating it.
-        this.ctx.font = this.font;
-        const fullWidth = Math.ceil(this.ctx.measureText(this.name).width);
-        this.truncated = fullWidth > COLLAPSED_MAX_PX;
-        this.canvas.width = Math.min(MAX_CANVAS_PX, Math.max(256, fullWidth + 48));
-        this.canvas.height = CANVAS_HEIGHT;
-
         this.texture = new THREE.CanvasTexture(this.canvas);
         const material = new THREE.SpriteMaterial({
             map: this.texture,
@@ -60,10 +52,28 @@ export class NameTag {
             depthTest: false
         });
         this.sprite = new THREE.Sprite(material);
-
-        this.baseWidth = this.canvas.width / PX_PER_UNIT;
         this.baseHeight = WORLD_HEIGHT;
+        this._layout();
+    }
+
+    // Size the canvas to fit the full (hovered) name up front so hover
+    // redraws update the texture in place instead of reallocating it.
+    _layout() {
+        this.ctx.font = this.font;
+        const fullWidth = Math.ceil(this.ctx.measureText(this.name).width);
+        this.truncated = fullWidth > COLLAPSED_MAX_PX;
+        this.canvas.width = Math.min(MAX_CANVAS_PX, Math.max(256, fullWidth + 48));
+        this.canvas.height = CANVAS_HEIGHT;
+        this.baseWidth = this.canvas.width / PX_PER_UNIT;
         this._draw();
+    }
+
+    // Change the displayed name (e.g. after a rename in the Info tab).
+    setName(name) {
+        name = String(name ?? '');
+        if (name === this.name) return;
+        this.name = name;
+        this._layout();
     }
 
     // Parent the tag to the entity mesh. The sprite carries the entityId so
