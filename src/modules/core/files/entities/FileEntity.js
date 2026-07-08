@@ -338,6 +338,27 @@ export class FileEntity extends Entity {
         });
         this.mediaControls.group.position.set(0, y, z);
         group.add(this.mediaControls.group);
+        this.applyMediaControlsVisibility();
+    }
+
+    // Control-bar visibility (data.showMediaControls, default on). A plain
+    // click on the object body toggles it; hidden controls drop out of
+    // the raycast (scene collects clickables via traverseVisible), so they
+    // can't swallow clicks while invisible.
+    mediaControlsVisible() {
+        return this.data.showMediaControls !== false;
+    }
+
+    applyMediaControlsVisibility() {
+        if (this.mediaControls) {
+            this.mediaControls.group.visible = this.mediaControlsVisible();
+        }
+    }
+
+    toggleMediaControls() {
+        this.data.showMediaControls = !this.mediaControlsVisible();
+        this.applyMediaControlsVisibility();
+        this.grid?.modules?.get('core.spaces')?.api?.commitEntityTransform?.(this.id);
     }
 
     async togglePlayback() {
@@ -389,11 +410,16 @@ export class FileEntity extends Entity {
 
     applyVolume() {
         if (!this._media) return;
-        const volume = THREE.MathUtils.clamp(this.data.volume ?? 1, 0, 1);
+        // 1 = normal (shown as 100 in Properties); higher boosts. The
+        // slider stops at 5 (500) but typed values are unbounded. Boost
+        // works through the Web Audio gain node; the bare-element fallback
+        // can't exceed 1 (HTMLMediaElement throws).
+        const raw = this.data.volume ?? 1;
+        const volume = Number.isFinite(raw) ? Math.max(0, raw) : 1;
         if (this._media.audioNode) {
             this._media.audioNode.setVolume(volume);
         } else {
-            this._media.el.volume = volume;
+            this._media.el.volume = Math.min(1, volume);
         }
     }
 
