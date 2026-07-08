@@ -399,6 +399,22 @@ export class WorldInteractions {
             addRow('Show model', modelBox);
         }
 
+        // Name tag: objects with a floating name label (files, directories)
+        // can hide it. NameTag.update applies data.showNameTag every frame.
+        if (entity.nameTag) {
+            const tagBox = document.createElement('input');
+            tagBox.type = 'checkbox';
+            tagBox.checked = entity.data.showNameTag !== false;
+            tagBox.disabled = !canModify;
+            tagBox.style.cursor = 'pointer';
+            tagBox.title = 'Show the floating name label under this object';
+            tagBox.addEventListener('change', () => {
+                entity.data.showNameTag = tagBox.checked;
+                commit();
+            });
+            addRow('Name tag', tagBox);
+        }
+
         // Spinner: generic rotation animation, available on every object
         const checkbox = document.createElement('input');
         checkbox.type = 'checkbox';

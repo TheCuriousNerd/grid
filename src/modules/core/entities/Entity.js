@@ -14,10 +14,25 @@ export class Entity {
 
         // Three.js object
         this.mesh = null;
+
+        // Optional floating name label (NameTag); subclasses that create one
+        // get per-frame placement, hover expansion, the Properties toggle
+        // (data.showNameTag) and disposal for free.
+        this.nameTag = null;
     }
 
     async onCreate() {
         // Override in subclasses
+    }
+
+    // Scene hover (mouse over the entity or its name tag): reveal the full
+    // name on truncated tags. Subclasses can override for extra behavior.
+    onHoverStart() {
+        this.nameTag?.setHovered(true);
+    }
+
+    onHoverEnd() {
+        this.nameTag?.setHovered(false);
     }
 
     onUpdate(deltaTime) {
@@ -41,10 +56,17 @@ export class Entity {
                 this._bobPhase = (this._bobPhase || 0) + deltaTime * 1.5;
                 this.mesh.position.y += Math.sin(this._bobPhase) * 0.02;
             }
+
+            // Keep the name tag pinned below the object regardless of the
+            // rotation/scale applied above.
+            this.nameTag?.update(this);
         }
     }
 
     onDestroy() {
+        this.nameTag?.dispose();
+        this.nameTag = null;
+
         if (this.mesh) {
             // Remove from scene if we added it
             const sceneModule = this.grid.modules.get('core.scene');

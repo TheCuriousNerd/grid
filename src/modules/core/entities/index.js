@@ -18,6 +18,15 @@ export default {
             }
         }
 
+        // Route scene hover events to entity hooks (name tags expand to
+        // show the full name while hovered).
+        grid.modules.on('entity:hoverstart', ({ entityId }) => {
+            this.entities.get(entityId)?.onHoverStart?.();
+        });
+        grid.modules.on('entity:hoverend', ({ entityId }) => {
+            this.entities.get(entityId)?.onHoverEnd?.();
+        });
+
         this._registerConsoleCommands();
     },
 
