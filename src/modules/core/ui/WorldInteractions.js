@@ -393,8 +393,23 @@ export class WorldInteractions {
             entity.data.animate = checkbox.checked;
             commit();
         });
-        const animRow = addRow('Spinner', checkbox);
-        animRow.style.marginBottom = '0';
+        addRow('Spinner', checkbox);
+
+        // Bobbing: subtle vertical hover (files/directories default on)
+        const bobBox = document.createElement('input');
+        bobBox.type = 'checkbox';
+        bobBox.checked = !!entity.data.bob;
+        bobBox.disabled = !canModify;
+        bobBox.style.cursor = 'pointer';
+        bobBox.title = 'Hover this object up and down';
+        bobBox.addEventListener('change', () => {
+            entity.data.bob = bobBox.checked;
+            // Settle back onto the exact position when turned off.
+            if (!bobBox.checked && entity.mesh) entity.mesh.position.copy(entity.position);
+            commit();
+        });
+        const bobRow = addRow('Bobbing', bobBox);
+        bobRow.style.marginBottom = '0';
 
         return {
             title: `${typeName.charAt(0).toUpperCase() + typeName.slice(1)} Properties`,
