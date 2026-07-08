@@ -2,6 +2,9 @@
 const PLAZA_LAYER = -1;
 const VISITING_LAYER = -2;
 
+// Personal layers a fresh profile starts with.
+const DEFAULT_LAYER_COUNT = 3;
+
 const SPACE_STATE_FILE = 'space_state.json';
 const PLAZA_STATE_FILE = 'plaza_state.json';
 const REMOTE_REQUEST_TIMEOUT_MS = 10000;
@@ -68,8 +71,46 @@ export class SpaceManager {
     async init() {
         await this._loadPersistedState();
         await this._loadPlazaState();
+        this._ensureDefaultLayers();
         this._setupEntityTracking();
         this._setupNetworkListeners();
+    }
+
+    // Fresh profiles start with a few empty layers so the layer system is
+    // discoverable; after that the set is user-managed via the Space Map.
+    _ensureDefaultLayers() {
+        const hasPersonalLayers = [...this.layerInfo.keys()].some(id => id >= 0)
+            || Object.keys(this.persistedState?.layers || {}).some(k => Number(k) >= 0);
+        if (hasPersonalLayers) return;
+
+        const users = this.grid.modules.get('core.users');
+        const owner = users?.api?.getCurrentUser?.()?.publicKey || null;
+
+        for (let i = 0; i < DEFAULT_LAYER_COUNT; i++) {
+            this.layerInfo.set(i, {
+                id: i,
+                name: i === 0 ? 'Home' : `Layer ${i}`,
+                owner,
+                spaceId: null,
+                created: Date.now()
+            });
+        }
+        this._schedulePersist();
+    }
+
+    // Every personal layer that exists, loaded or not. `layers` only tracks
+    // loaded layers, so enumeration has to come from layerInfo.
+    listLayers() {
+        return [...this.layerInfo.entries()]
+            .filter(([id]) => id >= 0)
+            .map(([id, info]) => ({
+                ...info,
+                id,
+                spaceId: this.layers.get(id) ?? info.spaceId ?? null,
+                loaded: this.layers.has(id),
+                active: id === this.activeLayer
+            }))
+            .sort((a, b) => a.id - b.id);
     }
 
     register(id, definition) {
@@ -95,9 +136,10 @@ export class SpaceManager {
         const currentUser = users?.api?.getCurrentUser?.();
         const layerOwner = owner || currentUser?.publicKey;
 
-        // Find next available layer ID
+        // Find next available layer ID. layerInfo also counts: a layer can
+        // exist (metadata, persisted snapshot) without being loaded.
         let layerId = 0;
-        while (this.layers.has(layerId)) {
+        while (this.layers.has(layerId) || this.layerInfo.has(layerId)) {
             layerId++;
         }
 
@@ -146,6 +188,18 @@ export class SpaceManager {
         return layerId;
     }
 
+    // Rename a personal layer
+    renameLayer(layerId, name) {
+        const info = this.layerInfo.get(layerId);
+        const trimmed = String(name || '').trim();
+        if (!info || layerId < 0 || !trimmed) return false;
+
+        info.name = trimmed.slice(0, 40);
+        this.grid.modules.emit('layer:renamed', { layerId, name: info.name });
+        this._schedulePersist();
+        return true;
+    }
+
     // Delete a layer (owner only)
     async deleteLayer(layerId) {
         const permissions = this.grid.modules.get('core.permissions');
@@ -154,7 +208,13 @@ export class SpaceManager {
             return false;
         }
 
-        await this.unloadLayer(layerId);
+        // The layer the user is standing in can't be deleted out from under them.
+        if (layerId === this.activeLayer) {
+            console.warn(`[Spaces] Cannot delete the active layer ${layerId}`);
+            return false;
+        }
+
+        await this.unloadLayer(layerId, { clearPersisted: true });
         this.layerInfo.delete(layerId);
 
         this.grid.modules.emit('layer:deleted', { layerId });
