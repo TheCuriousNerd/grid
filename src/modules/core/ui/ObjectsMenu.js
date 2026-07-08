@@ -28,6 +28,8 @@ export class ObjectsMenu {
     }
 
     init() {
+        this._injectStyles();
+
         const input = this.grid.modules.get('core.input');
         if (input?.api) {
             input.api.bind('KeyO', 'toggleObjectsMenu');
@@ -40,6 +42,23 @@ export class ObjectsMenu {
         this.grid.modules.on('entity:spawned', refresh);
         this.grid.modules.on('entity:removed', refresh);
         this.grid.modules.on('space:loaded', refresh);
+    }
+
+    // Thin, theme-matched scrollbar for the object list. Firefox uses the
+    // scrollbar-* properties; WebKit/Chromium uses the ::-webkit-scrollbar
+    // pseudo-elements, which can't be set inline — hence a stylesheet.
+    _injectStyles() {
+        if (document.getElementById('objects-menu-styles')) return;
+        const style = document.createElement('style');
+        style.id = 'objects-menu-styles';
+        style.textContent =
+            '.objects-menu-list{scrollbar-width:thin;scrollbar-color:#555 transparent;}' +
+            '.objects-menu-list::-webkit-scrollbar{width:8px;}' +
+            '.objects-menu-list::-webkit-scrollbar-track{background:transparent;}' +
+            '.objects-menu-list::-webkit-scrollbar-thumb{background:#4a4a58;border-radius:4px;' +
+            'border:2px solid transparent;background-clip:padding-box;}' +
+            '.objects-menu-list::-webkit-scrollbar-thumb:hover{background:#66667a;background-clip:padding-box;}';
+        document.head.appendChild(style);
     }
 
     _isOpen() {
@@ -65,7 +84,8 @@ export class ObjectsMenu {
     // Window-kind builder: returns create() options with a live list.
     _buildOptions() {
         const content = document.createElement('div');
-        content.style.cssText = 'max-height:320px;overflow-y:auto;margin:-4px -6px;';
+        content.className = 'objects-menu-list';
+        content.style.cssText = 'max-height:320px;overflow-y:auto;margin:-4px -6px;padding-right:2px;';
         this.listEl = content;
         this._renderList();
 
