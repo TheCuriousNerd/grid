@@ -63,7 +63,7 @@ export class WorldInteractions {
         // Window kind so placed/persisted properties windows can be rebuilt
         // live from their anchor entity (on reload, or by other users).
         this.windowManager?.registerKind?.('entity-properties', (params) =>
-            this._buildPropertiesOptions(params?.entityId));
+            this._buildPropertiesOptions(params?.entityId, params?.tab));
     }
 
     // Re-anchor held objects every frame so they travel with the camera,
@@ -231,6 +231,11 @@ export class WorldInteractions {
                 icon: '⚙',
                 action: () => this._showProperties(entity, screenX, screenY)
             },
+            {
+                label: 'Get Info',
+                icon: 'ℹ️',
+                action: () => this._showProperties(entity, screenX, screenY, 'Info')
+            },
             { separator: true },
             {
                 label: 'Delete',
@@ -279,24 +284,24 @@ export class WorldInteractions {
     }
 
     // --- Properties window: transform, color, animation flag ---
-    _showProperties(entity, x, y) {
+    _showProperties(entity, x, y, tab = null) {
         this._closeProperties();
         if (!this.windowManager) return;
 
-        const options = this._buildPropertiesOptions(entity.id);
+        const options = this._buildPropertiesOptions(entity.id, tab);
         if (!options) return;
 
         this.propertiesWindow = this.windowManager.create({
             ...options,
             x, y,
             kind: 'entity-properties',
-            params: { entityId: entity.id }
+            params: { entityId: entity.id, tab }
         });
     }
 
     // Window-kind builder: returns create() options for an entity's
     // properties window, or null when the entity doesn't exist (yet).
-    _buildPropertiesOptions(entityId) {
+    _buildPropertiesOptions(entityId, initialTab = null) {
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity) return null;
 
@@ -334,7 +339,7 @@ export class WorldInteractions {
             tabs.set(name, btn);
             tabBar.appendChild(btn);
         }
-        select('Properties');
+        select(panes[initialTab] ? initialTab : 'Properties');
 
         return {
             title: `${typeName.charAt(0).toUpperCase() + typeName.slice(1)} Properties`,
@@ -492,62 +497,214 @@ export class WorldInteractions {
         return content;
     }
 
-    // Info tab: read-only details about the object (size, kind, dates…),
-    // in the spirit of macOS "Get Info" / Windows file properties.
+    // Info tab: details about the object (size, kind, dates…) in the
+    // spirit of macOS "Get Info" / Windows file properties, plus a rename
+    // field, a preview, click-to-copy values and the primary file action.
+    // Dynamic rows re-read their values while the pane is on screen.
     _buildInfoPane(entity) {
         const pane = document.createElement('div');
         const data = entity.data || {};
         const isFile = entity.type === 'core:file';
         const isDirectory = entity.type === 'core:directory';
+        const canModify = this._canLocally('entity:modify', data.owner);
+        const commit = () => this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        const updaters = [];
 
-        const row = (label, value, { mono = false } = {}) => {
-            if (value === null || value === undefined || value === '') return;
+        this._buildInfoPreview(entity, pane);
+
+        // Values passed as functions are re-read every refresh tick.
+        const row = (label, value, { mono = false, copy = false } = {}) => {
+            const read = typeof value === 'function' ? value : () => value;
+            const current = read();
+            if (current === null || current === undefined || current === '') return;
+
             const r = document.createElement('div');
             r.style.cssText = 'display:flex;gap:8px;margin-bottom:6px;align-items:baseline;';
             const l = document.createElement('span');
             l.textContent = label;
             l.style.cssText = 'width:62px;flex-shrink:0;color:#999;';
             const v = document.createElement('span');
-            v.textContent = value;
+            v.textContent = current;
             v.style.cssText =
                 'color:#eee;min-width:0;word-break:break-all;' +
                 (mono ? 'font-family:monospace;font-size:11px;' : '');
+            if (typeof value === 'function') {
+                updaters.push(() => { v.textContent = read() ?? ''; });
+            }
+            if (copy) this._makeCopyable(v, read);
             r.append(l, v);
             pane.appendChild(r);
         };
 
-        row('Name', data.name);
-        row('Kind', this._describeKind(entity));
-        if (isFile && Number.isFinite(data.size)) {
-            row('Size', this._formatSize(data.size));
+        // Name: editable in place (like Get Info) for named objects.
+        if (entity.nameTag) {
+            this._buildRenameRow(entity, pane, canModify, commit);
+        } else {
+            row('Name', data.name);
+        }
+
+        row('Kind', () => this._describeKind(entity));
+        if (isFile) {
+            row('Size', () => Number.isFinite(data.size) ? this._formatSize(data.size) : null);
         }
         if (isDirectory) {
-            const count = entity.children?.length ?? 0;
-            row('Contains', `${count} item${count === 1 ? '' : 's'}`);
+            row('Contains', () => {
+                const count = entity.children?.length ?? 0;
+                return `${count} item${count === 1 ? '' : 's'}`;
+            });
         }
-        if (isFile && data.state) {
-            row('Status', {
+        if (isFile) {
+            row('Status', () => ({
                 local: 'Available locally',
                 remote: 'Stored remotely',
                 transferring: 'Transferring…',
                 unavailable: 'Unavailable'
-            }[data.state] || data.state);
+            }[data.state] || data.state));
         }
         if (data.lastModified) {
             row('Modified', new Date(data.lastModified).toLocaleString());
         }
-        row('Location', ['x', 'y', 'z'].map((axis) => entity.position[axis].toFixed(1)).join(', '));
+        row('Location', () =>
+            ['x', 'y', 'z'].map((axis) => entity.position[axis].toFixed(1)).join(', '));
         row('Owner', this._describeOwner(data.owner));
         if (isFile && data.hash) {
-            row('SHA-256', data.hash, { mono: true });
+            row('SHA-256', data.hash, { mono: true, copy: true });
+        }
+
+        // Primary action: open/download files, expand/collapse folders.
+        if (isFile || isDirectory) {
+            const action = document.createElement('button');
+            action.style.cssText =
+                'width:100%;margin-top:8px;background:#333;color:#eee;border:1px solid #555;' +
+                'border-radius:4px;padding:5px 10px;cursor:pointer;font:inherit;';
+            const label = isFile
+                ? () => (data.state === 'local' ? '📄 Open' : '⬇️ Download')
+                : () => (entity.expanded ? '📁 Collapse' : '📂 Expand');
+            action.textContent = label();
+            updaters.push(() => { action.textContent = label(); });
+            action.addEventListener('click', () => {
+                if (isFile) entity.onInteract?.({ type: 'dblclick' });
+                else entity.toggleExpanded?.();
+            });
+            pane.appendChild(action);
         }
 
         const footer = document.createElement('div');
         footer.textContent = `${entity.type} · ${entity.id}`;
         footer.style.cssText = 'margin-top:10px;color:#666;font-size:10px;word-break:break-all;';
+        this._makeCopyable(footer, () => entity.id);
         pane.appendChild(footer);
 
+        // Refresh dynamic rows while the pane is on screen; tab switches
+        // and window close disconnect it, which stops the timer.
+        const timer = setInterval(() => {
+            if (!pane.isConnected) {
+                clearInterval(timer);
+                return;
+            }
+            for (const update of updaters) update();
+        }, 500);
+
         return pane;
+    }
+
+    // Preview at the top of the Info tab: the actual image for image files
+    // (loaded from the local blob when available), an icon otherwise.
+    _buildInfoPreview(entity, pane) {
+        const preview = document.createElement('div');
+        preview.style.cssText =
+            'display:flex;justify-content:center;align-items:center;min-height:48px;' +
+            'margin-bottom:10px;';
+
+        const icon = document.createElement('span');
+        icon.textContent = this._kindIcon(entity);
+        icon.style.cssText = 'font-size:40px;line-height:1;';
+        preview.appendChild(icon);
+        pane.appendChild(preview);
+
+        const mime = entity.data?.mimeType || '';
+        if (entity.type !== 'core:file' || !mime.startsWith('image/')) return;
+
+        const files = this.grid.modules.get('core.files');
+        files?.api?.ensureBlob?.(entity.id, { hash: entity.data.hash, mimeType: mime })
+            .then((blob) => {
+                if (!blob || !preview.isConnected) return;
+                const img = document.createElement('img');
+                const url = URL.createObjectURL(blob);
+                img.src = url;
+                img.style.cssText = 'max-width:100%;max-height:120px;border-radius:4px;';
+                img.addEventListener('load', () => URL.revokeObjectURL(url));
+                img.addEventListener('error', () => URL.revokeObjectURL(url));
+                preview.replaceChildren(img);
+            })
+            .catch(() => {});
+    }
+
+    // Editable name field: renames the entity, its name tag and the file
+    // record, then persists/syncs like any other property edit.
+    _buildRenameRow(entity, pane, canModify, commit) {
+        const r = document.createElement('div');
+        r.style.cssText = 'display:flex;gap:8px;margin-bottom:6px;align-items:center;';
+        const l = document.createElement('span');
+        l.textContent = 'Name';
+        l.style.cssText = 'width:62px;flex-shrink:0;color:#999;';
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.value = entity.data.name || '';
+        input.disabled = !canModify;
+        input.title = canModify ? 'Rename this object' : 'You cannot rename this object';
+        input.style.cssText =
+            'flex:1;min-width:0;box-sizing:border-box;background:#222;color:#eee;' +
+            'border:1px solid #555;border-radius:3px;padding:2px 6px;font:inherit;';
+        input.addEventListener('change', () => {
+            const name = input.value.trim();
+            if (!name || name === entity.data.name) {
+                input.value = entity.data.name || '';
+                return;
+            }
+            entity.data.name = name;
+            entity.nameTag?.setName(name);
+            if (entity.type === 'core:file') {
+                this.grid.modules.get('core.files')?.api?.renameFile?.(entity.id, name);
+            }
+            commit();
+        });
+        input.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') input.blur();
+            e.stopPropagation(); // don't trigger world hotkeys while typing
+        });
+
+        r.append(l, input);
+        pane.appendChild(r);
+    }
+
+    // Click-to-copy: used for the hash and entity id.
+    _makeCopyable(el, read) {
+        el.title = 'Click to copy';
+        el.style.cursor = 'pointer';
+        el.addEventListener('click', () => {
+            navigator.clipboard?.writeText(String(read())).then(
+                () => this.grid.modules.get('core.ui')?.api?.showNotification?.('Copied to clipboard', 1500),
+                () => {}
+            );
+        });
+    }
+
+    _kindIcon(entity) {
+        if (entity.type === 'core:directory') return '📁';
+        if (entity.type !== 'core:file') {
+            return { 'core:cube': '⬛', 'core:sphere': '⚪', 'core:pyramid': '🔺' }[entity.type] || '🔷';
+        }
+        const mime = (entity.data.mimeType || '').toLowerCase();
+        if (mime.startsWith('image/')) return '🖼️';
+        if (mime.startsWith('video/')) return '🎬';
+        if (mime.startsWith('audio/')) return '🎵';
+        if (mime === 'application/pdf') return '📕';
+        if (mime.includes('zip') || mime.includes('tar') || mime.includes('rar')) return '🗜️';
+        if (this._describeKind(entity).startsWith('3D model')) return '🧊';
+        if (mime.startsWith('text/') || mime === 'application/json') return '📝';
+        return '📄';
     }
 
     _describeKind(entity) {
