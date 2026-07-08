@@ -688,7 +688,10 @@ export class WorldInteractions {
     }
 
     _exitPointerLock() {
-        const canvas = this.grid.modules.get('core.scene')?.renderer?.domElement;
+        const scene = this.grid.modules.get('core.scene');
+        // Free look owns the lock; releasing a drag shouldn't end it.
+        if (scene?.freeLookActive) return;
+        const canvas = scene?.renderer?.domElement;
         if (canvas && document.pointerLockElement === canvas) {
             document.exitPointerLock?.();
         }
