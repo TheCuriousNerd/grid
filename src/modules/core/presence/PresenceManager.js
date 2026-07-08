@@ -52,41 +52,44 @@ export class PresenceManager {
         const network = this.grid.modules.get('core.network');
         if (!network) return;
 
-        // Listen for presence updates from other users
-        network.api.on('broadcast', (msg) => {
-            if (msg.data?.type === 'presence') {
-                this._handlePresenceUpdate(msg.data.payload, msg.from);
+        // Handlers are kept so destroy() can unhook them from the network
+        // module's private emitter — otherwise a dead manager keeps
+        // handling presence broadcasts and re-spawning avatars.
+        this._networkHandlers = {
+            'broadcast': (msg) => {
+                if (msg.data?.type === 'presence') {
+                    this._handlePresenceUpdate(msg.data.payload, msg.from);
+                }
+            },
+            'peer-joined': (peer) => {
+                console.log(`[Presence] Peer joined: ${peer.name}`);
+            },
+            'peer-left': (peer) => {
+                console.log(`[Presence] Peer left: ${peer.name}`);
+                this._removeRemotePresence(peer.publicKey || peer.id);
+            },
+            'peer-disconnected': (peer) => {
+                console.log(`[Presence] Peer disconnected:`, peer);
+
+                // Try publicKey first
+                if (peer?.publicKey) {
+                    this._removeRemotePresence(peer.publicKey);
+                }
+
+                // Also try by peer id as fallback (might be used as key sometimes)
+                if (peer?.id) {
+                    this._removeRemotePresence(peer.id);
+                }
+
+                // Log current state for debugging
+                console.log(`[Presence] Current remote presences:`, Array.from(this.remotePresences.keys()));
+                console.log(`[Presence] Current avatar entities:`, Array.from(this.avatarEntities.keys()));
             }
-        });
+        };
 
-        // Listen for peer join/leave
-        network.api.on('peer-joined', (peer) => {
-            console.log(`[Presence] Peer joined: ${peer.name}`);
-        });
-
-        network.api.on('peer-left', (peer) => {
-            console.log(`[Presence] Peer left: ${peer.name}`);
-            this._removeRemotePresence(peer.publicKey || peer.id);
-        });
-
-        // Listen for manual disconnect - also remove avatar
-        network.api.on('peer-disconnected', (peer) => {
-            console.log(`[Presence] Peer disconnected:`, peer);
-
-            // Try publicKey first
-            if (peer?.publicKey) {
-                this._removeRemotePresence(peer.publicKey);
-            }
-
-            // Also try by peer id as fallback (might be used as key sometimes)
-            if (peer?.id) {
-                this._removeRemotePresence(peer.id);
-            }
-
-            // Log current state for debugging
-            console.log(`[Presence] Current remote presences:`, Array.from(this.remotePresences.keys()));
-            console.log(`[Presence] Current avatar entities:`, Array.from(this.avatarEntities.keys()));
-        });
+        for (const [event, handler] of Object.entries(this._networkHandlers)) {
+            network.api.on(event, handler);
+        }
     }
 
     _setupContextListeners() {
@@ -570,6 +573,16 @@ export class PresenceManager {
 
     // Cleanup
     destroy() {
+        // Unhook from the network module's emitter so this manager can't
+        // keep reacting to broadcasts (and re-spawning avatars) after unload.
+        const network = this.grid.modules.get('core.network');
+        if (network && this._networkHandlers) {
+            for (const [event, handler] of Object.entries(this._networkHandlers)) {
+                network.api.off(event, handler);
+            }
+        }
+        this._networkHandlers = null;
+
         // Remove all avatars
         for (const publicKey of this.avatarEntities.keys()) {
             this._despawnAvatar(publicKey);

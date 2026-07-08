@@ -48,6 +48,16 @@ export default {
         this.api.chat = this.chat.getPublicAPI();
     },
 
+    // Best-effort: closes the socket without triggering auto-reconnect and
+    // stops timers. Other modules' listeners on this manager are NOT
+    // re-registered by a reload — see docs/HOT_RELOAD.md known limitations.
+    onUnload(grid) {
+        this.chat?.destroy?.();
+        this.manager?.destroy();
+        this.manager = null;
+        this.chat = null;
+    },
+
     api: {
         toggle() {
             this.manager.toggle();

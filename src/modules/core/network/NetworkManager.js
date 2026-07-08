@@ -124,6 +124,33 @@ export class NetworkManager {
         };
     }
 
+    // Best-effort teardown for module unload: silence the socket's
+    // auto-reconnect, stop timers, and close the connection. Listeners
+    // other modules registered on this manager die with the instance.
+    destroy() {
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+        if (this.pingInterval) {
+            clearInterval(this.pingInterval);
+            this.pingInterval = null;
+        }
+        if (this._recentSaveTimer) {
+            clearTimeout(this._recentSaveTimer);
+            this._recentSaveTimer = null;
+        }
+        if (this.ws) {
+            // Detach onclose first so closing doesn't schedule a reconnect.
+            this.ws.onclose = null;
+            this.ws.onerror = null;
+            this.ws.onmessage = null;
+            try { this.ws.close(); } catch (e) { /* already closed */ }
+            this.ws = null;
+        }
+        this.eventListeners?.clear?.();
+    }
+
     _resolveServerEndpoint() {
         const params = new URLSearchParams(window.location.search);
         const paramPort = Number(params.get('serverPort'));

@@ -1,9 +1,13 @@
 import * as THREE from 'three';
 
 export default {
-    async onLoad(grid) {
+    async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.scene loading...');
+
+        // Externally loaded modules can't use bare imports ('three'), so
+        // the scene module publishes the THREE namespace it renders with.
+        window.THREE = THREE;
 
         this.scene = new THREE.Scene();
         this.camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
@@ -30,9 +34,16 @@ export default {
         const gridHelper = new THREE.GridHelper(100, 100, 0x444444, 0x222222);
         this.scene.add(gridHelper);
 
-        // Camera default
-        this.camera.position.set(0, 5, 10);
-        this.camera.lookAt(0, 0, 0);
+        // Camera default — unless this is a hot reload, in which case the
+        // player picks back up exactly where they were.
+        const prevCamera = ctx?.previousState?.camera;
+        if (prevCamera) {
+            this.camera.position.copy(prevCamera.position);
+            this.camera.quaternion.copy(prevCamera.quaternion);
+        } else {
+            this.camera.position.set(0, 5, 10);
+            this.camera.lookAt(0, 0, 0);
+        }
 
         // Movement state (units/second; velocity is smoothed toward the
         // input direction for fluid starts/stops)
@@ -55,8 +66,8 @@ export default {
         this._hoverY = 0;
         this._hoverOnCanvas = false;
 
-        // Resize handler
-        window.addEventListener('resize', this.onWindowResize.bind(this));
+        // Resize handler (tracked: removed automatically on unload)
+        ctx.addDOMListener(window, 'resize', this.onWindowResize.bind(this));
 
         // Right-click menus open on button release, and only when the mouse
         // didn't drag in between (right-drag is camera look).
@@ -75,7 +86,7 @@ export default {
         grid.modules.on('settings:changed', ({ key, value }) => {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
         });
-        document.addEventListener('pointerlockchange', () => {
+        ctx.addDOMListener(document, 'pointerlockchange', () => {
             const locked = document.pointerLockElement === this.renderer.domElement;
             this.freeLookActive = locked && this._freeLookRequested;
             if (!locked) this._freeLookRequested = false;
@@ -101,8 +112,39 @@ export default {
         this.renderer.domElement.addEventListener('click', this.onCanvasClick.bind(this));
         this.renderer.domElement.addEventListener('dblclick', this.onCanvasDoubleClick.bind(this));
         this.renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
-        window.addEventListener('mousemove', this.onWindowMouseMove.bind(this));
-        window.addEventListener('mouseup', this.onWindowMouseUp.bind(this));
+        ctx.addDOMListener(window, 'mousemove', this.onWindowMouseMove.bind(this));
+        ctx.addDOMListener(window, 'mouseup', this.onWindowMouseUp.bind(this));
+    },
+
+    onUnload(grid, { reloading } = {}) {
+        // Flush hover state so entities (name tags) don't stay stuck in
+        // their hovered look — no more hover events will ever fire from
+        // this instance.
+        if (this.hoveredEntityId) {
+            grid.modules.emit('entity:hoverend', { entityId: this.hoveredEntityId });
+            this.hoveredEntityId = null;
+        }
+
+        // Canvas listeners die with the canvas; the window/document ones
+        // were context-tracked and are removed by the manager.
+        this.renderer?.domElement?.remove();
+        this.renderer?.dispose();
+        // Give the GPU context back — browsers only allow a handful.
+        this.renderer?.forceContextLoss?.();
+        this.crosshair?.remove();
+        this.crosshair = null;
+        this.renderer = null;
+
+        // Live entity meshes are re-parented into the fresh scene by
+        // core.entities when it sees this module load again.
+        if (reloading) {
+            return {
+                camera: {
+                    position: this.camera.position.clone(),
+                    quaternion: this.camera.quaternion.clone(),
+                },
+            };
+        }
     },
 
     onWindowResize() {

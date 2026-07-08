@@ -61,23 +61,28 @@ export class VoiceManager {
         const network = this.grid.modules.get('core.network');
         if (!network) return;
 
-        // Handle WebRTC signaling messages
-        network.api.on('message', async (msg) => {
-            if (msg.data?.type === 'voice-offer') {
-                await this._handleVoiceOffer(msg.from, msg.data);
-            } else if (msg.data?.type === 'voice-answer') {
-                await this._handleVoiceAnswer(msg.from, msg.data);
-            } else if (msg.data?.type === 'voice-ice') {
-                await this._handleIceCandidate(msg.from, msg.data);
-            } else if (msg.data?.type === 'voice-end') {
-                this._handleVoiceEnd(msg.from);
+        // Handlers are kept so destroy() can unhook them — otherwise a
+        // dead manager keeps answering voice offers after unload.
+        this._networkHandlers = {
+            'message': async (msg) => {
+                if (msg.data?.type === 'voice-offer') {
+                    await this._handleVoiceOffer(msg.from, msg.data);
+                } else if (msg.data?.type === 'voice-answer') {
+                    await this._handleVoiceAnswer(msg.from, msg.data);
+                } else if (msg.data?.type === 'voice-ice') {
+                    await this._handleIceCandidate(msg.from, msg.data);
+                } else if (msg.data?.type === 'voice-end') {
+                    this._handleVoiceEnd(msg.from);
+                }
+            },
+            'peer-left': (peer) => {
+                this._cleanupPeerConnection(peer.id);
             }
-        });
+        };
 
-        // Handle peer leaving
-        network.api.on('peer-left', (peer) => {
-            this._cleanupPeerConnection(peer.id);
-        });
+        for (const [event, handler] of Object.entries(this._networkHandlers)) {
+            network.api.on(event, handler);
+        }
     }
 
     // Enable microphone
@@ -590,6 +595,14 @@ export class VoiceManager {
 
     // Cleanup
     destroy() {
+        const network = this.grid.modules.get('core.network');
+        if (network && this._networkHandlers) {
+            for (const [event, handler] of Object.entries(this._networkHandlers)) {
+                network.api.off(event, handler);
+            }
+        }
+        this._networkHandlers = null;
+
         this.endAllCalls();
         this.disableMicrophone();
 
