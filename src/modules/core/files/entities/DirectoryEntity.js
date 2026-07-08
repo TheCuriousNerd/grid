@@ -136,10 +136,14 @@ export class DirectoryEntity extends Entity {
         context.fillText(count.toString(), canvas.width / 2, canvas.height / 2);
 
         const texture = new THREE.CanvasTexture(canvas);
+        // Depth-tested so the badge can't bleed through objects in front of
+        // the folder; depthWrite off so its transparent quad never clips
+        // geometry behind it.
         const material = new THREE.SpriteMaterial({
             map: texture,
             transparent: true,
-            depthTest: false
+            depthTest: true,
+            depthWrite: false
         });
 
         const sprite = new THREE.Sprite(material);
