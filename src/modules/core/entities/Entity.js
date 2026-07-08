@@ -51,8 +51,10 @@ export class Entity {
 
             // Bobbing: subtle vertical hover, toggleable per object in the
             // Properties panel (data.bob). Visual-only — the entity's real
-            // position is untouched.
-            if (this.data.bob) {
+            // position is untouched. Suspended while a transform gizmo is
+            // attached, so the gizmo's mesh write-back can't absorb the
+            // bob offset into the real position.
+            if (this.data.bob && !this._suspendBob) {
                 this._bobPhase = (this._bobPhase || 0) + deltaTime * 1.5;
                 this.mesh.position.y += Math.sin(this._bobPhase) * 0.02;
             }

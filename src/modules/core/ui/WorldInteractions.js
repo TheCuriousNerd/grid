@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 
 /**
  * WorldInteractions - click/right-click behavior for the 3D world.
@@ -32,6 +33,10 @@ export class WorldInteractions {
         this.boxState = null;  // { startX, startY, lastX, lastY, active, el }
         this.rotateState = null; // { entity, originalRotation }
         this.selection = new Map(); // entityId -> { entity, helper }
+        this.transformClipboard = null; // { position, rotation, scale } plain objects
+        this.freeTransform = null; // { entity, controls }
+
+        this._onFreeTransformKeyDown = this._onFreeTransformKeyDown.bind(this);
 
         this._onMoveMouseMove = this._onMoveMouseMove.bind(this);
         this._onMoveClick = this._onMoveClick.bind(this);
@@ -58,7 +63,10 @@ export class WorldInteractions {
         this.grid.modules.on('entity:dblclicked', (data) => this._onEntityDoubleClick(data));
         this.grid.modules.on('entity:mousedown', (data) => this._onEntityMouseDown(data));
         this.grid.modules.on('world:mousedown', (data) => this._onWorldMouseDown(data));
-        this.grid.modules.on('entity:removed', ({ id }) => this._deselect(id));
+        this.grid.modules.on('entity:removed', ({ id }) => {
+            this._deselect(id);
+            if (this.freeTransform?.entity.id === id) this._endFreeTransform();
+        });
 
         // Window kind so placed/persisted properties windows can be rebuilt
         // live from their anchor entity (on reload, or by other users).
@@ -221,6 +229,17 @@ export class WorldInteractions {
                 action: () => this._beginRotate(entity)
             },
             {
+                label: 'Free Transform',
+                icon: '🎛️',
+                disabled: !canModify,
+                action: () => this._beginFreeTransform(entity)
+            },
+            {
+                label: 'Transform',
+                icon: '📐',
+                submenu: this._transformMenuItems(entity, canModify)
+            },
+            {
                 label: 'Clone',
                 icon: '⧉',
                 disabled: !canSpawn,
@@ -281,6 +300,137 @@ export class WorldInteractions {
             z: entity.position.z
         };
         await entities.api.spawn(entity.type, data);
+    }
+
+    // --- Transform clipboard: copy/paste position, rotation and scale ---
+    _transformMenuItems(entity, canModify) {
+        const canPaste = !!this.transformClipboard && canModify;
+        const paste = (parts) => ({ disabled: !canPaste, action: () => this._pasteTransform(entity, parts) });
+        return [
+            {
+                label: 'Copy Transform',
+                icon: '📋',
+                action: () => this._copyTransform(entity)
+            },
+            { separator: true },
+            { label: 'Paste All', icon: '📥', ...paste(['position', 'rotation', 'scale']) },
+            { label: 'Paste Position', icon: '✥', ...paste(['position']) },
+            { label: 'Paste Rotation', icon: '↻', ...paste(['rotation']) },
+            { label: 'Paste Scale', icon: '⤢', ...paste(['scale']) }
+        ];
+    }
+
+    _copyTransform(entity) {
+        const { position, rotation, scale } = entity;
+        this.transformClipboard = {
+            position: { x: position.x, y: position.y, z: position.z },
+            rotation: { x: rotation.x, y: rotation.y, z: rotation.z },
+            scale: { x: scale.x, y: scale.y, z: scale.z }
+        };
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            `Copied transform of ${entity.data?.name || entity.type.split(':')[1] || 'object'}`, 2000);
+    }
+
+    // Paste onto the clicked entity — or the whole selection when the
+    // clicked entity is part of it, so one paste can align many objects.
+    _pasteTransform(entity, parts) {
+        const clip = this.transformClipboard;
+        if (!clip) return;
+
+        const targets = (this.selection.has(entity.id) && this.selection.size > 1)
+            ? [...this.selection.values()].map((s) => s.entity)
+            : [entity];
+
+        const spaces = this.grid.modules.get('core.spaces');
+        let applied = 0;
+        for (const target of targets) {
+            if (!this._canLocally('entity:modify', target.data?.owner)) continue;
+            if (parts.includes('position')) {
+                target.position.set(clip.position.x, clip.position.y, clip.position.z);
+            }
+            if (parts.includes('rotation')) {
+                target.rotation.set(clip.rotation.x, clip.rotation.y, clip.rotation.z);
+            }
+            if (parts.includes('scale')) {
+                target.scale.set(clip.scale.x, clip.scale.y, clip.scale.z);
+            }
+            spaces?.api?.commitEntityTransform?.(target.id);
+            applied++;
+        }
+
+        const what = parts.length === 3 ? 'transform' : parts.join('+');
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            applied > 1 ? `Pasted ${what} onto ${applied} objects` : `Pasted ${what}`, 2000);
+    }
+
+    // --- Free transform: drag gizmos for move / rotate / per-axis scale ---
+    _beginFreeTransform(entity) {
+        this._endFreeTransform();
+
+        const scene = this.grid.modules.get('core.scene');
+        if (!scene?.camera || !scene.renderer || !scene.scene || !entity.mesh) return;
+
+        const controls = new TransformControls(scene.camera, scene.renderer.domElement);
+        controls.setMode('scale');
+        controls.attach(entity.mesh);
+        scene.scene.add(controls);
+
+        // The gizmo drives the mesh directly; mirror every change back into
+        // the entity so the per-frame entity→mesh sync agrees with it.
+        controls.addEventListener('objectChange', () => {
+            if (entity.mesh.position.y < 0) entity.mesh.position.y = 0;
+            entity.position.copy(entity.mesh.position);
+            entity.rotation.copy(entity.mesh.rotation);
+            entity.scale.copy(entity.mesh.scale);
+        });
+        // Persist + notify peers when a handle is released.
+        controls.addEventListener('dragging-changed', (e) => {
+            if (!e.value) this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        });
+
+        entity._suspendBob = true;
+        if (entity.mesh) entity.mesh.position.copy(entity.position);
+        this.freeTransform = { entity, controls };
+
+        window.addEventListener('keydown', this._onFreeTransformKeyDown, true);
+
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            'Free transform — drag the handles · 1 move · 2 rotate · 3 scale · Esc to finish', 4000);
+    }
+
+    _onFreeTransformKeyDown(event) {
+        if (!this.freeTransform) return;
+        if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName || '')) return;
+
+        const mode = { 1: 'translate', 2: 'rotate', 3: 'scale' }[event.key];
+        if (mode) {
+            this.freeTransform.controls.setMode(mode);
+            event.stopPropagation();
+            return;
+        }
+        if (event.key === 'Escape' || event.key === 'Enter') {
+            event.stopPropagation();
+            this._endFreeTransform();
+        }
+    }
+
+    _endFreeTransform() {
+        if (!this.freeTransform) return;
+        const { entity, controls } = this.freeTransform;
+        this.freeTransform = null;
+
+        entity._suspendBob = false;
+        controls.detach();
+        controls.removeFromParent();
+        controls.dispose();
+        window.removeEventListener('keydown', this._onFreeTransformKeyDown, true);
+    }
+
+    // True while the pointer is on (or dragging) a gizmo handle — world
+    // click/drag/box-select handlers must stand down.
+    _gizmoBusy() {
+        const controls = this.freeTransform?.controls;
+        return !!controls && (controls.dragging || !!controls.axis);
     }
 
     // --- Properties window: transform, color, animation flag ---
@@ -403,10 +553,12 @@ export class WorldInteractions {
             });
         }));
 
-        // Scale (uniform)
-        addRow('Scale', numberInput(+entity.scale.x.toFixed(2), 0.1, 'Uniform scale', (v) => {
-            if (v > 0) entity.scale.set(v, v, v);
-        }));
+        // Scale (per-axis; gizmo scaling can make it non-uniform)
+        addRow('Scale', ...['x', 'y', 'z'].map((axis) =>
+            numberInput(+entity.scale[axis].toFixed(2), 0.1, axis.toUpperCase(), (v) => {
+                if (v > 0) entity.scale[axis] = v;
+            })
+        ));
 
         // Color (entities with a color in data or on their material)
         let meshColor = null;
@@ -841,7 +993,7 @@ export class WorldInteractions {
 
     // --- Drag mode: left-click-hold carries the entity at a fixed distance ---
     _onEntityMouseDown({ entityId, point, screenX, screenY }) {
-        if (this.moveState || this.dragState || this.rotateState) return;
+        if (this.moveState || this.dragState || this.rotateState || this._gizmoBusy()) return;
 
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
@@ -1129,7 +1281,7 @@ export class WorldInteractions {
 
     // --- Box selection: left-drag on empty space selects entities ---
     _onWorldMouseDown({ screenX, screenY }) {
-        if (this.moveState || this.dragState || this.boxState || this.rotateState) return;
+        if (this.moveState || this.dragState || this.boxState || this.rotateState || this._gizmoBusy()) return;
 
         this.boxState = {
             startX: screenX,
