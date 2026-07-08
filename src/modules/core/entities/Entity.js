@@ -33,6 +33,14 @@ export class Entity {
             this.mesh.position.copy(this.position);
             this.mesh.rotation.copy(this.rotation);
             this.mesh.scale.copy(this.scale);
+
+            // Bobbing: subtle vertical hover, toggleable per object in the
+            // Properties panel (data.bob). Visual-only — the entity's real
+            // position is untouched.
+            if (this.data.bob) {
+                this._bobPhase = (this._bobPhase || 0) + deltaTime * 1.5;
+                this.mesh.position.y += Math.sin(this._bobPhase) * 0.02;
+            }
         }
     }
 

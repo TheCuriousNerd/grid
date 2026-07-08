@@ -18,6 +18,9 @@ export class DirectoryEntity extends Entity {
     static name = 'Directory';
 
     async onCreate() {
+        // Directories hover-bob by default (toggleable in Properties).
+        if (this.data.bob === undefined) this.data.bob = true;
+
         this.expanded = this.data.expanded || false;
         this.children = []; // Array of { name, isDirectory, path }
         this.childEntities = []; // Spawned entity IDs
@@ -320,11 +323,7 @@ export class DirectoryEntity extends Entity {
     }
 
     onUpdate(deltaTime) {
-        super.onUpdate(deltaTime);
-
-        // Subtle hover animation
-        this.hoverOffset += deltaTime * 1.5;
-        this.mesh.position.y = this.position.y + Math.sin(this.hoverOffset) * 0.015;
+        super.onUpdate(deltaTime); // handles the bob (data.bob)
 
         // Billboard name label
         const scene = this.grid?.modules?.get('core.scene');

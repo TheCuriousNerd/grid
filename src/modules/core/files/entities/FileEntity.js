@@ -24,6 +24,9 @@ export class FileEntity extends Entity {
     static name = 'File';
 
     async onCreate() {
+        // Files hover-bob by default (toggleable in Properties).
+        if (this.data.bob === undefined) this.data.bob = true;
+
         const mimeType = this.data.mimeType || 'application/octet-stream';
 
         // Derive state from whether we actually hold the bytes: entities that
@@ -558,11 +561,7 @@ export class FileEntity extends Entity {
     }
 
     onUpdate(deltaTime) {
-        super.onUpdate(deltaTime);
-
-        // Subtle hover animation
-        this.hoverOffset += deltaTime * 1.5;
-        this.mesh.position.y = this.position.y + Math.sin(this.hoverOffset) * 0.02;
+        super.onUpdate(deltaTime); // handles the bob (data.bob)
 
         // Rotate 3D model preview
         if (this.modelPreview) {
