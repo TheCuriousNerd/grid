@@ -176,15 +176,32 @@ export class WorldInteractions {
         data.position = { x: entity.position.x, y: entity.position.y, z: entity.position.z };
         data.rotation = { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z };
         data.scale = { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z };
-        return { id: entity.id, type: entity.type, data };
+
+        const snapshot = { id: entity.id, type: entity.type, data };
+        // Directory children metadata lives on the instance, not in data —
+        // carry it so a respawned folder can still be expanded.
+        if (Array.isArray(entity.children) && entity.children.length) {
+            snapshot.children = JSON.parse(JSON.stringify(entity.children));
+        }
+        return snapshot;
     }
 
     async _respawnSnapshots(snapshots) {
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
         for (const snap of snapshots) {
+            // The entity may already be back — e.g. an optimistic delete the
+            // layer owner rejected and rolled back. Spawning over the same
+            // id would overwrite the registry entry and orphan the existing
+            // mesh in the scene.
+            if (entities?.api?.get?.(snap.id)) continue;
+
             const entity = await entities?.api?.spawn?.(snap.type, JSON.parse(JSON.stringify(snap.data)));
-            if (entity) spaces?.api?.commitEntityTransform?.(entity.id);
+            if (!entity) continue;
+            if (snap.children && typeof entity.setChildren === 'function') {
+                entity.setChildren(JSON.parse(JSON.stringify(snap.children)));
+            }
+            spaces?.api?.commitEntityTransform?.(entity.id);
         }
     }
 
@@ -208,7 +225,24 @@ export class WorldInteractions {
     _deleteEntities(list, label = 'delete') {
         const allowed = list.filter((e) => this._canLocally('entity:delete', e.data?.owner));
         if (!allowed.length) return;
-        const snapshots = allowed.map((e) => this._serializeEntity(e));
+
+        // Expanded folders cascade-despawn their transient child entities
+        // on destroy, which the undo snapshot wouldn't cover. Collapse them
+        // first so the delete (and its undo) handles the folder alone, in a
+        // consistent collapsed state.
+        const entities = this.grid.modules.get('core.entities');
+        for (const entity of allowed) {
+            if (entity.expanded && typeof entity.toggleExpanded === 'function') {
+                entity.toggleExpanded();
+            }
+        }
+
+        // Collapsing may have despawned entities that were also selected
+        // (a folder's children) — snapshot only what still exists.
+        const remaining = allowed.filter((e) => entities?.api?.get?.(e.id));
+        if (!remaining.length) return;
+
+        const snapshots = remaining.map((e) => this._serializeEntity(e));
         const ids = snapshots.map((s) => s.id);
         this._removeByIds(ids);
         this.history.push({
