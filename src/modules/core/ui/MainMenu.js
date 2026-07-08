@@ -184,9 +184,6 @@ export class MainMenu {
         const spacesModule = this.grid.modules.get('core.spaces');
         if (!spacesModule) return;
 
-        const layers = spacesModule.api.getLayers();
-        const activeLayer = spacesModule.api.getActiveLayer();
-        const allSpaces = spacesModule.api.getSpaces();
         const context = spacesModule.api.getContext ? spacesModule.api.getContext() : { type: 'personal' };
 
         // Current Context Panel
@@ -259,81 +256,11 @@ export class MainMenu {
             }
         });
 
-        // Active Layer Controls
-        const layerControls = document.createElement('div');
-        layerControls.className = 'mm-panel';
-
-        const subHeader = document.createElement('h3');
-        subHeader.textContent = `Active Layer: ${activeLayer}`;
-        layerControls.appendChild(subHeader);
-
-        // Layer List
-        const layerList = document.createElement('div');
-        layerList.className = 'mm-list';
-
-        // Pre-populate slots 0-4 for demo
-        for (let i = 0; i < 5; i++) {
-            const row = document.createElement('div');
-            row.className = `mm-list-item ${i === activeLayer ? 'active' : ''}`;
-
-            const info = document.createElement('div');
-            const loadedSpace = layers.get(i);
-            info.innerHTML = `<strong>Layer ${i}</strong>: ${loadedSpace || 'Empty'}`;
-
-            const actions = document.createElement('div');
-            actions.className = 'mm-actions';
-
-            // Switch Button
-            const switchBtn = document.createElement('button');
-            switchBtn.textContent = 'Switch To';
-            switchBtn.disabled = (i === activeLayer);
-            switchBtn.onclick = () => {
-                spacesModule.api.switchLayer(i);
-                this.renderContent(); // Refresh
-            };
-            actions.appendChild(switchBtn);
-
-            // Load Space Dropdown/Button
-            const loadSelect = document.createElement('select');
-            const placeholder = document.createElement('option');
-            placeholder.textContent = 'Load Space...';
-            loadSelect.appendChild(placeholder);
-
-            allSpaces.forEach(spaceId => {
-                const opt = document.createElement('option');
-                opt.value = spaceId;
-                opt.textContent = spaceId;
-                loadSelect.appendChild(opt);
-            });
-
-            loadSelect.onchange = async (e) => {
-                const spaceId = e.target.value;
-                if (spaceId) {
-                    await spacesModule.api.load(spaceId, i);
-                    this.renderContent();
-                }
-            };
-            actions.appendChild(loadSelect);
-
-            // Clear Button
-            if (loadedSpace) {
-                const clearBtn = document.createElement('button');
-                clearBtn.textContent = 'Clear';
-                clearBtn.className = 'danger';
-                clearBtn.onclick = async () => {
-                    await spacesModule.api.unloadLayer(i);
-                    this.renderContent();
-                };
-                actions.appendChild(clearBtn);
-            }
-
-            row.appendChild(info);
-            row.appendChild(actions);
-            layerList.appendChild(row);
-        }
-
-        layerControls.appendChild(layerList);
-        this.contentArea.appendChild(layerControls);
+        // Layer switching and management live in the Space Map (M key).
+        const hint = document.createElement('div');
+        hint.className = 'mm-panel';
+        hint.innerHTML = '<p style="color:rgba(255,255,255,0.5);margin:0;font-size:13px;">Manage and switch layers in the Space Map (press <strong>M</strong>).</p>';
+        this.contentArea.appendChild(hint);
     }
 
     renderKeybindsContent() {

@@ -20,7 +20,10 @@ export default {
         this.mainMenu = new MainMenu(grid);
         this.mainMenu.init();
 
-        this.spaceMap = new SpaceMap(grid);
+        this.windowManager = new WindowManager(grid);
+        this.windowManager.init();
+
+        this.spaceMap = new SpaceMap(grid, this.windowManager);
         this.spaceMap.init();
 
         this.contextMenu = new ContextMenu(grid);
@@ -28,9 +31,6 @@ export default {
 
         this.chatPanel = new ChatPanel(grid);
         this.chatPanel.init(); // Don't await - let it initialize async
-
-        this.windowManager = new WindowManager(grid);
-        this.windowManager.init();
 
         this.worldInteractions = new WorldInteractions(grid, this.windowManager);
         this.worldInteractions.init();
