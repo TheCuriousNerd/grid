@@ -26,6 +26,7 @@ export class NetworkPanel {
 
         this.injectStyles();
         this.createStatusWidget();
+        this._applyWidgetSetting();
 
         this.windowManager?.registerKind?.('network', () => this._buildNetworkOptions());
         this.windowManager?.registerKind?.('network-diagnostics', () => this._buildDiagnosticsOptions());
@@ -365,6 +366,25 @@ export class NetworkPanel {
 
         this.ui.api.addElement(this.statusWidget);
         this.updateStatusWidget();
+    }
+
+    // Visibility follows the 'showNetworkWidget' user setting (Settings →
+    // Widgets, default on): applied once at boot, then live on toggle.
+    _applyWidgetSetting() {
+        const storage = this.grid.modules.get('core.storage');
+        storage?.api?.getUserSettings?.().then((settings) => {
+            this.setWidgetVisible(settings?.showNetworkWidget !== false);
+        }).catch(() => {});
+
+        this.grid.modules.on('settings:changed', ({ key, value }) => {
+            if (key === 'showNetworkWidget') this.setWidgetVisible(value);
+        });
+    }
+
+    setWidgetVisible(visible) {
+        if (this.statusWidget) {
+            this.statusWidget.style.display = visible ? '' : 'none';
+        }
     }
 
     // --- Diagnostics window ---

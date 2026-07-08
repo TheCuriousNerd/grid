@@ -140,12 +140,9 @@ export class MainMenu {
         const storage = this.grid.modules.get('core.storage');
         const settings = await storage?.api?.getUserSettings?.() || {};
 
-        const section = document.createElement('div');
-        section.className = 'mm-section';
-
         // Toggle rows: label + description + checkbox, persisted to user
         // settings; listeners react live via the settings:changed event.
-        const toggleRow = (key, label, description) => {
+        const toggleRow = (section, key, label, description) => {
             const row = document.createElement('div');
             row.className = 'mm-list-item';
             row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;';
@@ -171,13 +168,32 @@ export class MainMenu {
             section.appendChild(row);
         };
 
+        const makeSection = (heading) => {
+            const section = document.createElement('div');
+            section.className = 'mm-section';
+            const label = document.createElement('div');
+            label.className = 'mm-settings-heading';
+            label.textContent = heading;
+            section.appendChild(label);
+            this.contentArea.appendChild(section);
+            return section;
+        };
+
+        const controls = makeSection('Controls');
         toggleRow(
+            controls,
             'doubleClickMouseLook',
             'Double-click mouse look',
             'Double-click empty space to lock the mouse and steer the camera; Esc or double-click again to release.'
         );
 
-        this.contentArea.appendChild(section);
+        const widgets = makeSection('Widgets');
+        toggleRow(
+            widgets,
+            'showNetworkWidget',
+            'Network status',
+            'Show the connection widget (latency, packet loss, retry) at the top of the screen.'
+        );
     }
 
     renderSpacesContent() {
@@ -590,6 +606,16 @@ export class MainMenu {
             }
             .mm-section {
                 margin-top: 24px;
+            }
+            .mm-settings-heading {
+                font-size: 11px;
+                text-transform: uppercase;
+                letter-spacing: 1.2px;
+                color: rgba(255,255,255,0.4);
+                margin-bottom: 10px;
+            }
+            .mm-section .mm-list-item + .mm-list-item {
+                margin-top: 10px;
             }
             .mm-empty {
                 text-align: center;
