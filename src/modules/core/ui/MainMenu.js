@@ -8,6 +8,7 @@ export class MainMenu {
         this.container = null;
         this.contentArea = null;
         this.activeTab = 'spaces'; // spaces, network, modules
+        this.selectedRemoteProfileKey = null;
     }
 
     init() {
@@ -61,6 +62,7 @@ export class MainMenu {
         const items = [
             { id: 'spaces', label: 'Spaces & Layers', icon: 'layers' },
             { id: 'network', label: 'Network', icon: 'wifi' },
+            { id: 'profile', label: 'Profile', icon: 'person' },
             { id: 'keybinds', label: 'Keybinds', icon: 'keyboard' },
             { id: 'modules', label: 'Module Manager', icon: 'extension' }
         ];
@@ -122,6 +124,11 @@ export class MainMenu {
                 title.textContent = 'Network';
                 this.contentArea.appendChild(title);
                 this.renderNetworkContent();
+                break;
+            case 'profile':
+                title.textContent = 'Profile';
+                this.contentArea.appendChild(title);
+                this.renderProfileContent();
                 break;
             case 'keybinds':
                 title.textContent = 'Keybinds';
@@ -613,6 +620,232 @@ export class MainMenu {
         return keyCode;
     }
 
+    renderProfileContent() {
+        const users = this.grid.modules.get('core.users');
+        const profile = users?.api?.getCurrentUser?.();
+
+        if (!profile) {
+            this.contentArea.innerHTML = '<p class="mm-error">Profile module not available</p>';
+            return;
+        }
+
+        const remoteUsers = users?.api?.getRemoteUsers?.() || [];
+        const friends = users?.api?.getFriends?.() || [];
+        const blockedUsers = users?.api?.getBlockedUsers?.() || [];
+
+        const desc = document.createElement('p');
+        desc.className = 'mm-desc';
+        desc.textContent = 'Manage your local Grid identity for this profile.';
+        this.contentArea.appendChild(desc);
+
+        const heroPanel = document.createElement('div');
+        heroPanel.className = 'mm-panel mm-profile-hero';
+        heroPanel.style.marginTop = '20px';
+
+        const avatar = document.createElement('div');
+        avatar.className = 'mm-profile-avatar';
+        avatar.textContent = (profile.name || 'U').trim().charAt(0).toUpperCase();
+        avatar.style.background = profile.color || '#6366f1';
+
+        const identity = document.createElement('div');
+        identity.className = 'mm-profile-identity';
+        identity.innerHTML = `
+            <div class="mm-profile-name">${profile.name || 'Unnamed User'}</div>
+            <div class="mm-profile-subtitle">Profile ID <span id="profile-id-value">${this._truncateValue(profile.id)}</span></div>
+            <div class="mm-profile-subtitle">Public Key <span id="profile-public-key-value">${this._truncateValue(profile.publicKey)}</span></div>
+        `;
+
+        heroPanel.appendChild(avatar);
+        heroPanel.appendChild(identity);
+        this.contentArea.appendChild(heroPanel);
+
+        const statsRow = document.createElement('div');
+        statsRow.className = 'mm-metrics-row';
+        statsRow.style.marginTop = '20px';
+        statsRow.innerHTML = `
+            <div class="mm-metric">
+                <span>Remote Peers</span>
+                <strong>${remoteUsers.length}</strong>
+            </div>
+            <div class="mm-metric">
+                <span>Friends</span>
+                <strong>${friends.length}</strong>
+            </div>
+            <div class="mm-metric">
+                <span>Blocked</span>
+                <strong>${blockedUsers.length}</strong>
+            </div>
+        `;
+        this.contentArea.appendChild(statsRow);
+
+        const editorPanel = document.createElement('div');
+        editorPanel.className = 'mm-panel';
+        editorPanel.style.marginTop = '20px';
+        editorPanel.innerHTML = `
+            <h3>Local Profile</h3>
+            <div class="mm-form-grid">
+                <label class="mm-field">
+                    <span>Display Name</span>
+                    <input id="profile-name-input" class="mm-input" type="text" maxlength="32" value="${this._escapeHtml(profile.name || '')}">
+                </label>
+                <label class="mm-field">
+                    <span>Accent Color</span>
+                    <div class="mm-color-row">
+                        <input id="profile-color-input" class="mm-color-input" type="color" value="${profile.color || '#6366f1'}">
+                        <span class="mm-color-value">${profile.color || '#6366f1'}</span>
+                    </div>
+                </label>
+                <label class="mm-field mm-field-full">
+                    <span>Created</span>
+                    <div class="mm-readonly-value">${this._formatDate(profile.created)}</div>
+                </label>
+            </div>
+            <div class="mm-actions" style="margin-top: 16px;">
+                <button id="profile-save-btn" class="primary">Save Profile</button>
+            </div>
+        `;
+
+        this.contentArea.appendChild(editorPanel);
+
+        const colorInput = editorPanel.querySelector('#profile-color-input');
+        const colorValue = editorPanel.querySelector('.mm-color-value');
+        colorInput.oninput = () => {
+            colorValue.textContent = colorInput.value;
+        };
+
+        const saveBtn = editorPanel.querySelector('#profile-save-btn');
+        saveBtn.onclick = () => {
+            const nameInput = editorPanel.querySelector('#profile-name-input');
+            const nextName = nameInput.value.trim() || profile.name || 'Unnamed User';
+            const nextColor = colorInput.value || profile.color || '#6366f1';
+            users.api.updateProfile({ name: nextName, color: nextColor });
+            this.ui?.api?.showNotification?.('Profile updated', 2000);
+            this.renderContent();
+        };
+
+        const remoteProfiles = this._getRemoteProfiles();
+        if (remoteProfiles.length) {
+            if (!remoteProfiles.some((entry) => entry.key === this.selectedRemoteProfileKey)) {
+                this.selectedRemoteProfileKey = remoteProfiles[0].key;
+            }
+
+            const remoteSection = document.createElement('div');
+            remoteSection.className = 'mm-panel';
+            remoteSection.style.marginTop = '20px';
+            remoteSection.innerHTML = '<h3>Connected Profiles</h3>';
+
+            const list = document.createElement('div');
+            list.id = 'remote-profile-list';
+            list.className = 'mm-list';
+
+            remoteProfiles.forEach((entry) => {
+                const row = document.createElement('div');
+                row.className = `mm-list-item ${entry.key === this.selectedRemoteProfileKey ? 'active' : ''}`;
+                row.innerHTML = `
+                    <div class="mm-peer-info">
+                        <strong>${this._escapeHtml(entry.name || 'Unknown User')}</strong>
+                        <span class="mm-peer-id">${this._truncateValue(entry.publicKey)}</span>
+                    </div>
+                `;
+
+                const actions = document.createElement('div');
+                actions.className = 'mm-actions';
+                const viewBtn = document.createElement('button');
+                viewBtn.textContent = 'View Profile';
+                viewBtn.setAttribute('aria-label', `View ${entry.name || 'User'}`);
+                viewBtn.onclick = () => {
+                    this.selectedRemoteProfileKey = entry.key;
+                    this.renderContent();
+                };
+                actions.appendChild(viewBtn);
+                row.appendChild(actions);
+                list.appendChild(row);
+            });
+
+            remoteSection.appendChild(list);
+
+            const selected = remoteProfiles.find((entry) => entry.key === this.selectedRemoteProfileKey) || remoteProfiles[0];
+            if (selected) {
+                const details = document.createElement('div');
+                details.className = 'mm-panel mm-remote-profile-details';
+                details.style.marginTop = '16px';
+                details.innerHTML = `
+                    <div class="mm-subsection-title">Remote Profile</div>
+                    <div id="remote-profile-name" class="mm-profile-name">${this._escapeHtml(selected.name || 'Unknown User')}</div>
+                    <div id="remote-profile-public-key" class="mm-profile-subtitle">${this._truncateValue(selected.publicKey)}</div>
+                    <div class="mm-form-grid" style="margin-top: 16px;">
+                        <label class="mm-field">
+                            <span>User ID</span>
+                            <div class="mm-readonly-value">${this._truncateValue(selected.id)}</div>
+                        </label>
+                        <label class="mm-field">
+                            <span>Accent Color</span>
+                            <div id="remote-profile-color" class="mm-readonly-value">${selected.color || '--'}</div>
+                        </label>
+                        <label class="mm-field">
+                            <span>Status</span>
+                            <div class="mm-readonly-value">${selected.availability || selected.status || 'online'}</div>
+                        </label>
+                        <label class="mm-field">
+                            <span>Last Seen</span>
+                            <div class="mm-readonly-value">${selected.lastUpdate ? this._formatDate(selected.lastUpdate) : 'Live'}</div>
+                        </label>
+                    </div>
+                `;
+                remoteSection.appendChild(details);
+            }
+
+            this.contentArea.appendChild(remoteSection);
+        }
+    }
+
+    _getRemoteProfiles() {
+        const users = this.grid.modules.get('core.users');
+        const presence = this.grid.modules.get('core.presence');
+        const remoteUsers = users?.api?.getRemoteUsers?.() || [];
+        const remotePresences = presence?.api?.getRemotePresences?.() || [];
+        const merged = new Map();
+
+        for (const user of remoteUsers) {
+            const key = user.publicKey || user.id;
+            if (!key) continue;
+            merged.set(key, { ...user, key });
+        }
+
+        for (const remotePresence of remotePresences) {
+            const key = remotePresence.publicKey || remotePresence.userId;
+            if (!key) continue;
+            merged.set(key, {
+                ...(merged.get(key) || {}),
+                ...remotePresence,
+                id: remotePresence.userId || merged.get(key)?.id || key,
+                key
+            });
+        }
+
+        return Array.from(merged.values()).sort((a, b) => (a.name || '').localeCompare(b.name || ''));
+    }
+
+    _truncateValue(value, head = 12, tail = 6) {
+        if (!value) return '--';
+        if (value.length <= head + tail + 1) return value;
+        return `${value.slice(0, head)}…${value.slice(-tail)}`;
+    }
+
+    _formatDate(timestamp) {
+        if (!timestamp) return 'Unknown';
+        return new Date(timestamp).toLocaleString();
+    }
+
+    _escapeHtml(value) {
+        return String(value)
+            .replaceAll('&', '&amp;')
+            .replaceAll('<', '&lt;')
+            .replaceAll('>', '&gt;')
+            .replaceAll('"', '&quot;')
+            .replaceAll("'", '&#39;');
+    }
+
     renderModulesContent() {
         const list = document.createElement('div');
         list.className = 'mm-list';
@@ -959,6 +1192,105 @@ export class MainMenu {
             .mm-context-label {
                 font-size: 18px;
                 font-weight: 600;
+            }
+            .mm-profile-hero {
+                display: flex;
+                align-items: center;
+                gap: 20px;
+            }
+            .mm-profile-avatar {
+                width: 72px;
+                height: 72px;
+                border-radius: 20px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                color: #fff;
+                font-size: 28px;
+                font-weight: 800;
+                box-shadow: inset 0 1px 0 rgba(255,255,255,0.2), 0 10px 24px rgba(0,0,0,0.25);
+                flex-shrink: 0;
+            }
+            .mm-profile-identity {
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+                min-width: 0;
+            }
+            .mm-profile-name {
+                font-size: 24px;
+                font-weight: 700;
+                color: #fff;
+            }
+            .mm-profile-subtitle {
+                color: rgba(255,255,255,0.6);
+                font-size: 13px;
+                font-family: monospace;
+                word-break: break-all;
+            }
+            .mm-form-grid {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                gap: 16px;
+                margin-top: 16px;
+            }
+            .mm-field {
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                min-width: 0;
+            }
+            .mm-field > span {
+                font-size: 12px;
+                text-transform: uppercase;
+                letter-spacing: 0.6px;
+                color: rgba(255,255,255,0.5);
+            }
+            .mm-field-full {
+                grid-column: 1 / -1;
+            }
+            .mm-input,
+            .mm-readonly-value,
+            .mm-color-row {
+                background: rgba(255,255,255,0.05);
+                border: 1px solid rgba(255,255,255,0.1);
+                border-radius: 10px;
+                color: #fff;
+                min-height: 42px;
+                box-sizing: border-box;
+            }
+            .mm-input {
+                width: 100%;
+                padding: 10px 12px;
+                outline: none;
+            }
+            .mm-input:focus {
+                border-color: rgba(99, 102, 241, 0.9);
+                box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2);
+            }
+            .mm-readonly-value {
+                display: flex;
+                align-items: center;
+                padding: 10px 12px;
+                color: rgba(255,255,255,0.85);
+            }
+            .mm-color-row {
+                display: flex;
+                align-items: center;
+                gap: 12px;
+                padding: 6px 10px;
+            }
+            .mm-color-input {
+                width: 42px;
+                height: 30px;
+                padding: 0;
+                border: none;
+                background: transparent;
+                cursor: pointer;
+            }
+            .mm-color-value {
+                font-family: monospace;
+                color: rgba(255,255,255,0.8);
             }
         `;
         document.head.appendChild(style);

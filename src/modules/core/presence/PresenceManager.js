@@ -12,6 +12,7 @@ export class PresenceManager {
         this.lastBroadcast = 0;
 
         this.eventListeners = new Map();
+        this._onProfileUpdated = (profile) => this._handleProfileUpdated(profile);
     }
 
     async init() {
@@ -42,6 +43,7 @@ export class PresenceManager {
         // Listen for network events
         this._setupNetworkListeners();
         this._setupContextListeners();
+        users?.api?.on?.('profile-updated', this._onProfileUpdated);
 
         // Start broadcast loop
         this._startBroadcastLoop();
@@ -195,6 +197,16 @@ export class PresenceManager {
         }
     }
 
+    _handleProfileUpdated(profile) {
+        if (!profile || !this.localPresence) return;
+        this.localPresence.userId = profile.id || this.localPresence.userId;
+        this.localPresence.publicKey = profile.publicKey || this.localPresence.publicKey;
+        this.localPresence.name = profile.name || this.localPresence.name;
+        this.localPresence.color = profile.color || this.localPresence.color;
+        this.localPresence.lastUpdate = Date.now();
+        this._broadcastPresence();
+    }
+
     _handlePresenceUpdate(presence, fromPeerId) {
         if (!presence?.publicKey) return;
 
@@ -207,9 +219,9 @@ export class PresenceManager {
         const users = this.grid.modules.get('core.users');
         const currentUser = users?.api?.getCurrentUser?.();
         if (publicKey === currentUser?.publicKey) return;
+        const network = this.grid.modules.get('core.network');
 
         // Check if this peer is blocked
-        const network = this.grid.modules.get('core.network');
         if (network?.manager?.blockedPeers) {
             // Check by peer ID (fromPeerId)
             if (fromPeerId && network.manager.blockedPeers.has(fromPeerId)) {
@@ -225,6 +237,22 @@ export class PresenceManager {
             ...presence,
             lastUpdate: Date.now()
         });
+        users?.api?.addRemoteUser?.({
+            id: presence.userId || fromPeerId || publicKey,
+            publicKey: presence.publicKey,
+            name: presence.name,
+            color: presence.color,
+            availability: presence.availability,
+            activity: presence.activity,
+            status: presence.status,
+            lastUpdate: presence.timestamp || Date.now()
+        });
+        const peer = network?.api?.getPeerByPublicKey?.(presence.publicKey);
+        if (peer) {
+            peer.name = presence.name || peer.name;
+            peer.color = presence.color || peer.color;
+        }
+        network?.manager?._renderPeerList?.();
 
         if (isNew) {
             // Spawn avatar for new user
@@ -515,6 +543,8 @@ export class PresenceManager {
     // Cleanup
     destroy() {
         this._stopBroadcastLoop();
+        const users = this.grid.modules.get('core.users');
+        users?.api?.off?.('profile-updated', this._onProfileUpdated);
 
         // Remove all avatars
         for (const publicKey of this.avatarEntities.keys()) {

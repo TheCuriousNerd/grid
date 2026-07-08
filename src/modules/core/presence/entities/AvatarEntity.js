@@ -249,6 +249,12 @@ export class AvatarEntity extends Entity {
                 this.velocity.divideScalar(timeDelta);
             }
         }
+        if (presence.name) {
+            this._updateNameLabel(presence.name);
+        }
+        if (presence.color) {
+            this._updateAccentColor(presence.color);
+        }
         if (presence.rotation !== undefined) {
             this.targetRotation = presence.rotation.y || 0;
         }
@@ -270,6 +276,32 @@ export class AvatarEntity extends Entity {
         } else {
             this.setAwayState(false);
         }
+    }
+
+    _updateNameLabel(name) {
+        if (!this.nameLabel?.material?.map?.image) return;
+        const canvas = this.nameLabel.material.map.image;
+        const context = canvas.getContext('2d');
+        if (!context) return;
+        context.clearRect(0, 0, canvas.width, canvas.height);
+        context.fillStyle = 'rgba(0, 0, 0, 0)';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+        context.font = 'bold 24px Inter, sans-serif';
+        context.fillStyle = 'white';
+        context.textAlign = 'center';
+        context.textBaseline = 'middle';
+        context.fillText(name, canvas.width / 2, canvas.height / 2);
+        this.nameLabel.material.map.needsUpdate = true;
+    }
+
+    _updateAccentColor(colorValue) {
+        const color = new THREE.Color(colorValue || '#6366f1');
+        this.ring?.material?.color?.copy?.(color);
+        this.notch?.material?.color?.copy?.(color);
+        this.gazeRay?.material?.color?.copy?.(color);
+        this.speakingRings?.children?.forEach((ring) => ring.material?.color?.copy?.(color));
+        this.videoPanel?.children?.forEach((child) => child.material?.color?.copy?.(color));
+        this.data.color = colorValue;
     }
 
     setAwayState(away) {

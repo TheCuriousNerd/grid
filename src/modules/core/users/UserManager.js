@@ -86,10 +86,19 @@ export class UserManager {
 
     // Remote user management
     addRemoteUser(user) {
-        if (!user || !user.id) return;
-        const isNew = !this.remoteUsers.has(user.id);
-        this.remoteUsers.set(user.id, {
+        if (!user || (!user.id && !user.publicKey)) return;
+        const existingEntry = user.publicKey
+            ? Array.from(this.remoteUsers.entries()).find(([, existingUser]) => existingUser?.publicKey === user.publicKey)
+            : null;
+        const targetId = existingEntry?.[0] || user.id || user.publicKey;
+        const previous = existingEntry?.[1] || this.remoteUsers.get(targetId) || {};
+        const isNew = !this.remoteUsers.has(targetId);
+
+        this.remoteUsers.set(targetId, {
+            ...previous,
             ...user,
+            id: targetId,
+            userId: user.userId || previous.userId || user.id || targetId,
             lastSeen: Date.now()
         });
         if (isNew) {
