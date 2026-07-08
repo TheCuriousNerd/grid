@@ -29,6 +29,10 @@ export class P2PManager extends EventEmitter {
         // so a broadcast can't circulate the mesh forever.
         this.seenMessages = new Map(); // _meshId -> timestamp
         this._msgCounter = 0;
+        // Per-process nonce: machineId and port survive restarts, so without
+        // it a relaunched server would reuse ids (machine:port:1...) that
+        // peers still hold in their seen-cache and drop as duplicates.
+        this._instanceNonce = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
         this.broadcastInterval = null;
         this.pruneInterval = null;
         this.fsWatcher = null;
@@ -361,7 +365,7 @@ export class P2PManager extends EventEmitter {
         // Stamp an id and remember it so any echo of this message (self-link,
         // old server re-relaying) is dropped on receipt.
         if (!msg._meshId) {
-            msg._meshId = `${this.machineId}:${this.serverPort}:${++this._msgCounter}`;
+            msg._meshId = `${this.machineId}:${this.serverPort}:${this._instanceNonce}:${++this._msgCounter}`;
         }
         this._markSeen(`id:${msg._meshId}`);
         const data = JSON.stringify(msg);
