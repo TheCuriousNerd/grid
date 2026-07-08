@@ -1110,11 +1110,17 @@ export class WorldInteractions {
         }
         select(panes[initialTab] ? initialTab : 'Properties');
 
+        // Spawn tall (viewport-capped in create()) so future rows scroll
+        // inside the body instead of growing the window; resizable down to
+        // a floor that keeps the tab bar and a few rows usable.
         return {
             title: `${typeName.charAt(0).toUpperCase() + typeName.slice(1)} Properties`,
             content,
             width: 270,
-            resizable: false
+            height: 480,
+            resizable: true,
+            minWidth: 250,
+            minHeight: 240
         };
     }
 

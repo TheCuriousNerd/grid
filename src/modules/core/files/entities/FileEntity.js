@@ -298,9 +298,13 @@ export class FileEntity extends Entity {
             this.vizBars.push(bar);
         }
 
-        // Glowing core that pulses with the overall level.
+        // Glowing core: click to play/pause. While playing it deforms —
+        // vertices ripple along spectrum-driven waves (see
+        // _updateCoreDeformation), so the resolution is high enough for the
+        // ripples to read as a liquid blob rather than faceted spikes.
+        const coreGeometry = new THREE.SphereGeometry(0.055, 48, 32);
         this.vizCore = new THREE.Mesh(
-            new THREE.SphereGeometry(0.055, 20, 20),
+            coreGeometry,
             new THREE.MeshStandardMaterial({
                 color: 0xffffff,
                 emissive: 0xc7c9ff,
@@ -309,7 +313,29 @@ export class FileEntity extends Entity {
             })
         );
         this.vizCore.position.y = 0.14;
+        this.vizCore.userData.mediaAction = 'toggle';
         group.add(this.vizCore);
+
+        // Unit directions of the undeformed sphere (radius is uniform), so
+        // per-frame displacement is a cheap dir * radius * wave write.
+        this._coreDirs = coreGeometry.attributes.position.array.slice();
+        for (let i = 0; i < this._coreDirs.length; i += 3) {
+            const len = Math.hypot(this._coreDirs[i], this._coreDirs[i + 1], this._coreDirs[i + 2]) || 1;
+            this._coreDirs[i] /= len;
+            this._coreDirs[i + 1] /= len;
+            this._coreDirs[i + 2] /= len;
+        }
+        this._coreRadius = 0.055;
+        this._coreDeform = 0;
+
+        // Fat invisible hit proxy so the small dot is easy to click.
+        const coreHit = new THREE.Mesh(
+            new THREE.SphereGeometry(0.1, 12, 8),
+            new THREE.MeshBasicMaterial({ visible: false })
+        );
+        coreHit.position.copy(this.vizCore.position);
+        coreHit.userData.mediaAction = 'toggle';
+        group.add(coreHit);
 
         // Controls float in front of the puck, facing +z like the video bar.
         this._buildMediaControls(group, { width: 0.62, y: 0.02, z: 0.36 });
@@ -559,11 +585,72 @@ export class FileEntity extends Entity {
         });
 
         if (this.vizCore) {
-            const targetScale = playing ? 1 + average * 0.8 : 1;
+            const targetScale = playing ? 1 + average * 0.6 : 1;
             const s = this.vizCore.scale.x + (targetScale - this.vizCore.scale.x) * smoothing;
             this.vizCore.scale.setScalar(s);
             this.vizCore.material.emissiveIntensity = playing ? 0.8 + average * 1.5 : 0.8;
+            this._updateCoreDeformation(spectrum, average, playing, smoothing);
         }
+    }
+
+    // Liquid-blob deformation of the core while audio plays: vertices ride
+    // three interfering directional waves whose amplitude follows the highs
+    // and whose swell follows the bass. Fades smoothly back to a perfect
+    // sphere on pause, after which the loop goes dormant (no per-vertex
+    // work while idle).
+    _updateCoreDeformation(spectrum, average, playing, smoothing) {
+        const target = playing ? 1 : 0;
+        this._coreDeform += (target - this._coreDeform) * smoothing;
+
+        if (this._coreDeform < 0.01) {
+            if (this._coreDeformed) {
+                // Snap cleanly back to the base sphere once the fade ends.
+                const position = this.vizCore.geometry.attributes.position;
+                for (let i = 0; i < position.array.length; i++) {
+                    position.array[i] = this._coreDirs[i] * this._coreRadius;
+                }
+                position.needsUpdate = true;
+                this.vizCore.geometry.computeVertexNormals();
+                this._coreDeformed = false;
+            }
+            return;
+        }
+        this._coreDeformed = true;
+
+        // Band levels: bass swells the whole blob, treble sharpens ripples.
+        let bass = average;
+        let treble = average;
+        if (spectrum) {
+            let low = 0, high = 0;
+            const split = Math.floor(spectrum.length / 4);
+            for (let i = 0; i < split; i++) low += spectrum[i];
+            for (let i = split; i < spectrum.length; i++) high += spectrum[i];
+            bass = low / (split * 255);
+            treble = high / ((spectrum.length - split) * 255);
+        }
+
+        const t = this._vizTime;
+        const deform = this._coreDeform;
+        const swell = deform * bass * 0.3;
+        const ripple = deform * (0.14 + treble * 0.5);
+        const position = this.vizCore.geometry.attributes.position;
+        const dirs = this._coreDirs;
+
+        for (let i = 0; i < position.array.length; i += 3) {
+            const dx = dirs[i], dy = dirs[i + 1], dz = dirs[i + 2];
+            // Three interfering waves at different frequencies/speeds give
+            // an organic, non-repeating wobble.
+            const wave =
+                Math.sin(dx * 4.0 + dy * 2.0 + t * 3.1) +
+                Math.sin(dy * 5.0 + dz * 3.0 - t * 2.3 + 1.7) +
+                Math.sin(dz * 6.0 + dx * 2.5 + t * 2.7 + 3.4);
+            const r = this._coreRadius * (1 + swell + (wave / 3) * ripple);
+            position.array[i] = dx * r;
+            position.array[i + 1] = dy * r;
+            position.array[i + 2] = dz * r;
+        }
+        position.needsUpdate = true;
+        this.vizCore.geometry.computeVertexNormals();
     }
 
     is3DModelFile() {
