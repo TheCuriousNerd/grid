@@ -1240,7 +1240,7 @@ export class WorldInteractions {
         window.addEventListener('mousedown', this._onRotateMouseDown, true);
         window.addEventListener('keydown', this._onRotateKeyDown, true);
 
-        this.grid.modules.get('core.ui')?.api?.showNotification?.('Move mouse to rotate (hold Alt for roll), right-click to lock in, Esc to cancel', 3000);
+        this.grid.modules.get('core.ui')?.api?.showNotification?.('Move mouse to rotate (hold Alt for roll), click to lock in, Esc to cancel', 3000);
     }
 
     _onRotateMouseMove(event) {
@@ -1249,9 +1249,16 @@ export class WorldInteractions {
     }
 
     _onRotateMouseDown(event) {
-        if (!this.rotateState || event.button !== 2) return;
+        // Left or right click locks the rotation in.
+        if (!this.rotateState || (event.button !== 0 && event.button !== 2)) return;
         event.stopPropagation();
         event.preventDefault();
+
+        // Swallow the click that follows so it doesn't hit the world
+        // (entity click, box select, free-look toggle).
+        const suppress = (e) => { e.stopPropagation(); e.preventDefault(); };
+        window.addEventListener('click', suppress, { capture: true, once: true });
+        setTimeout(() => window.removeEventListener('click', suppress, true), 0);
 
         const { entity } = this.rotateState;
         this._endRotateMode();
