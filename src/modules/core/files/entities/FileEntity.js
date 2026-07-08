@@ -374,7 +374,27 @@ export class FileEntity extends Entity {
             box.setFromObject(model);
             model.position.sub(box.getCenter(new THREE.Vector3()));
 
+            // The model arrives after spawn-time entityId tagging ran, so
+            // tag its meshes here or the scene raycaster won't see them.
+            model.traverse((object) => {
+                if (object.isMesh && !object.userData.entityId) {
+                    object.userData.entityId = this.id;
+                }
+            });
             this.modelGroup.add(model);
+
+            // Invisible box over the model's bounds so clicks register
+            // anywhere on the object, not just where thin geometry happens
+            // to be under the cursor. material.visible=false skips rendering
+            // but keeps the mesh raycastable (unlike Object3D.visible).
+            box.getSize(size);
+            const hitProxy = new THREE.Mesh(
+                new THREE.BoxGeometry(size.x, size.y, size.z),
+                new THREE.MeshBasicMaterial({ visible: false })
+            );
+            hitProxy.userData.entityId = this.id;
+            this.modelGroup.add(hitProxy);
+
             this._modelLoaded = true;
             this.applyModelVisibility();
         } catch (e) {
