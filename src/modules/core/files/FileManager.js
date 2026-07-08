@@ -273,6 +273,7 @@ export class FileManager {
                 size: file.size,
                 mimeType: fileData.mimeType,
                 hash: hash,
+                lastModified: file.lastModified,
                 owner: currentUser?.publicKey || null,
                 state: 'local'
             });
@@ -488,6 +489,14 @@ export class FileManager {
     // Remove file from tracking
     removeFile(fileId) {
         this.files.delete(fileId);
+    }
+
+    // Rename a tracked file (entity data is updated by the caller; this
+    // keeps transfer manifests and file lookups consistent).
+    renameFile(fileId, name) {
+        const fileData = this.files.get(fileId);
+        if (fileData) fileData.name = name;
+        this._emit('file-renamed', { fileId, name });
     }
 
     // --- Peer file transfer (manifest-based, fetched on demand) ---

@@ -5,6 +5,7 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { Entity } from '../../entities/Entity.js';
+import { NameTag } from '../../entities/NameTag.js';
 
 /**
  * FileEntity - Visual representation of a file in 3D space
@@ -53,10 +54,10 @@ export class FileEntity extends Entity {
         // Apply position
         this.mesh.position.copy(this.position);
 
-        // Create name label
-        this.nameLabel = this.createNameLabel(this.data.name || 'File');
-        this.nameLabel.position.y = -0.4;
-        this.mesh.add(this.nameLabel);
+        // Floating name tag (kept below the object independent of rotation
+        // and scale; expands on hover; toggleable via data.showNameTag)
+        this.nameTag = new NameTag(this.data.name || 'File');
+        this.nameTag.attach(this.mesh, this.id);
 
         // Owner indicator (for remote files)
         this.ownerIndicator = null;
@@ -452,6 +453,9 @@ export class FileEntity extends Entity {
         const showModel = this._modelLoaded && this.data.showModel !== false;
         if (this.modelGroup) this.modelGroup.visible = showModel;
         if (this.placeholderGroup) this.placeholderGroup.visible = !showModel;
+        // Placeholder and model have different extents — re-derive how far
+        // below the object the name tag must hang.
+        this.nameTag?.refreshBounds(this.mesh);
     }
 
     createCodeMesh() {
@@ -543,39 +547,6 @@ export class FileEntity extends Entity {
 
         group.position.y = 0.5;
         return group;
-    }
-
-    createNameLabel(name) {
-        const canvas = document.createElement('canvas');
-        const context = canvas.getContext('2d');
-        canvas.width = 256;
-        canvas.height = 64;
-
-        context.fillStyle = 'rgba(0, 0, 0, 0)';
-        context.fillRect(0, 0, canvas.width, canvas.height);
-
-        context.font = '20px Inter, sans-serif';
-        context.fillStyle = 'white';
-        context.textAlign = 'center';
-        context.textBaseline = 'middle';
-
-        // Truncate long names
-        let displayName = name;
-        if (displayName.length > 20) {
-            displayName = displayName.slice(0, 17) + '...';
-        }
-        context.fillText(displayName, canvas.width / 2, canvas.height / 2);
-
-        const texture = new THREE.CanvasTexture(canvas);
-        const material = new THREE.SpriteMaterial({
-            map: texture,
-            transparent: true,
-            depthTest: false
-        });
-
-        const sprite = new THREE.Sprite(material);
-        sprite.scale.set(0.6, 0.15, 1);
-        return sprite;
     }
 
     updateVisualState(state) {
@@ -711,12 +682,6 @@ export class FileEntity extends Entity {
         // Rotate 3D model preview
         if (this.modelPreview) {
             this.modelPreview.rotation.y += deltaTime * 0.5;
-        }
-
-        // Billboard name label
-        const scene = this.grid?.modules?.get('core.scene');
-        if (scene?.camera && this.nameLabel) {
-            this.nameLabel.lookAt(scene.camera.position);
         }
     }
 

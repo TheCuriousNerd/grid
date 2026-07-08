@@ -46,6 +46,15 @@ export default {
         this.raycaster = new THREE.Raycaster();
         this.mouse = new THREE.Vector2();
 
+        // Hover tracking: raycast on frames where the pointer moved and
+        // emit entity:hoverstart / entity:hoverend (used by name tags to
+        // expand truncated names, etc.).
+        this.hoveredEntityId = null;
+        this._hoverDirty = false;
+        this._hoverX = 0;
+        this._hoverY = 0;
+        this._hoverOnCanvas = false;
+
         // Resize handler
         window.addEventListener('resize', this.onWindowResize.bind(this));
 
@@ -105,9 +114,48 @@ export default {
 
     onUpdate(deltaTime) {
         this.handleInput(deltaTime);
+        this.updateHover();
 
         if (this.renderer && this.scene && this.camera) {
             this.renderer.render(this.scene, this.camera);
+        }
+    },
+
+    updateHover() {
+        if (!this._hoverDirty || !this.camera) return;
+        this._hoverDirty = false;
+
+        let entityId = null;
+        if (this._hoverOnCanvas) {
+            // Free look hides the cursor and aims through the crosshair.
+            if (this.freeLookActive) {
+                this.mouse.set(0, 0);
+            } else {
+                this.mouse.x = (this._hoverX / window.innerWidth) * 2 - 1;
+                this.mouse.y = -(this._hoverY / window.innerHeight) * 2 + 1;
+            }
+            this.raycaster.setFromCamera(this.mouse, this.camera);
+
+            // Unlike clicks, hover also hits name-tag sprites so mousing
+            // over a label reveals its full text.
+            const hoverables = [];
+            this.scene.traverseVisible((object) => {
+                if ((object.isMesh || object.isSprite) && object.userData.entityId) {
+                    hoverables.push(object);
+                }
+            });
+
+            const intersects = this.raycaster.intersectObjects(hoverables, false);
+            entityId = intersects.length > 0 ? intersects[0].object.userData.entityId : null;
+        }
+
+        if (entityId === this.hoveredEntityId) return;
+        if (this.hoveredEntityId) {
+            this.grid.modules.emit('entity:hoverend', { entityId: this.hoveredEntityId });
+        }
+        this.hoveredEntityId = entityId;
+        if (entityId) {
+            this.grid.modules.emit('entity:hoverstart', { entityId });
         }
     },
 
@@ -315,6 +363,13 @@ export default {
     },
 
     onWindowMouseMove(event) {
+        // Defer the hover raycast to the next frame; moving over UI
+        // elements clears the hover instead of ray-testing through them.
+        this._hoverX = event.clientX;
+        this._hoverY = event.clientY;
+        this._hoverOnCanvas = event.target === this.renderer.domElement || this.freeLookActive;
+        this._hoverDirty = true;
+
         if (this.freeLookActive) {
             this.freeLookDelta.x += event.movementX || 0;
             this.freeLookDelta.y += event.movementY || 0;
