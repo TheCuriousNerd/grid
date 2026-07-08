@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { Entity } from '../../entities/Entity.js';
+import { NameTag } from '../../entities/NameTag.js';
 
 /**
  * DirectoryEntity - Visual representation of a folder in 3D space
@@ -29,10 +30,10 @@ export class DirectoryEntity extends Entity {
         this.mesh = this.createFolderMesh();
         this.mesh.position.copy(this.position);
 
-        // Create name label
-        this.nameLabel = this.createNameLabel(this.data.name || 'Folder');
-        this.nameLabel.position.y = -0.35;
-        this.mesh.add(this.nameLabel);
+        // Floating name tag (kept below the folder independent of rotation
+        // and scale; expands on hover; toggleable via data.showNameTag)
+        this.nameTag = new NameTag(this.data.name || 'Folder', { bold: true, fontSize: 22 });
+        this.nameTag.attach(this.mesh, this.id);
 
         // Child container (for expanded state)
         this.childContainer = new THREE.Group();
@@ -98,38 +99,6 @@ export class DirectoryEntity extends Entity {
         this.folderFront = front;
 
         return group;
-    }
-
-    createNameLabel(name) {
-        const canvas = document.createElement('canvas');
-        const context = canvas.getContext('2d');
-        canvas.width = 256;
-        canvas.height = 64;
-
-        context.fillStyle = 'rgba(0, 0, 0, 0)';
-        context.fillRect(0, 0, canvas.width, canvas.height);
-
-        context.font = 'bold 22px Inter, sans-serif';
-        context.fillStyle = 'white';
-        context.textAlign = 'center';
-        context.textBaseline = 'middle';
-
-        let displayName = name;
-        if (displayName.length > 18) {
-            displayName = displayName.slice(0, 15) + '...';
-        }
-        context.fillText(displayName, canvas.width / 2, canvas.height / 2);
-
-        const texture = new THREE.CanvasTexture(canvas);
-        const material = new THREE.SpriteMaterial({
-            map: texture,
-            transparent: true,
-            depthTest: false
-        });
-
-        const sprite = new THREE.Sprite(material);
-        sprite.scale.set(0.6, 0.15, 1);
-        return sprite;
     }
 
     createCountLabel(count) {
@@ -324,12 +293,6 @@ export class DirectoryEntity extends Entity {
 
     onUpdate(deltaTime) {
         super.onUpdate(deltaTime); // handles the bob (data.bob)
-
-        // Billboard name label
-        const scene = this.grid?.modules?.get('core.scene');
-        if (scene?.camera && this.nameLabel) {
-            this.nameLabel.lookAt(scene.camera.position);
-        }
 
         // Expand/collapse animation
         if (this.expanded && this.expandProgress < 1) {
