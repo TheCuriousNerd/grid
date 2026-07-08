@@ -382,6 +382,23 @@ export class WorldInteractions {
             addRow('Color', color);
         }
 
+        // Show model: imported 3D model files can swap between the actual
+        // model and the placeholder icon (FileEntity sets data.showModel).
+        if (entity.data.showModel !== undefined) {
+            const modelBox = document.createElement('input');
+            modelBox.type = 'checkbox';
+            modelBox.checked = entity.data.showModel !== false;
+            modelBox.disabled = !canModify;
+            modelBox.style.cursor = 'pointer';
+            modelBox.title = 'Show the imported 3D model instead of the placeholder icon';
+            modelBox.addEventListener('change', () => {
+                entity.data.showModel = modelBox.checked;
+                entity.applyModelVisibility?.();
+                commit();
+            });
+            addRow('Show model', modelBox);
+        }
+
         // Spinner: generic rotation animation, available on every object
         const checkbox = document.createElement('input');
         checkbox.type = 'checkbox';
