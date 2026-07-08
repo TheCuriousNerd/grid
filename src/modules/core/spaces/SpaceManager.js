@@ -662,7 +662,8 @@ export class SpaceManager {
         const payload = {
             entityId,
             position: { x: entity.position.x, y: entity.position.y, z: entity.position.z },
-            rotation: { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z }
+            rotation: { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z },
+            scale: { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z }
         };
 
         if (this.context.type === 'visiting') {
@@ -782,6 +783,9 @@ export class SpaceManager {
                 if (delta.rotation) {
                     entity.rotation.set(delta.rotation.x || 0, delta.rotation.y || 0, delta.rotation.z || 0);
                 }
+                if (delta.scale) {
+                    entity.scale.set(delta.scale.x || 1, delta.scale.y || 1, delta.scale.z || 1);
+                }
             }
         } finally {
             this._syncSuspendDepth--;
@@ -824,6 +828,7 @@ export class SpaceManager {
             if (target?.data) {
                 if (delta.position) target.data.position = delta.position;
                 if (delta.rotation) target.data.rotation = delta.rotation;
+                if (delta.scale) target.data.scale = delta.scale;
             }
         }
 
@@ -912,7 +917,8 @@ export class SpaceManager {
             entity: data.entity,
             entityId: data.entityId,
             position: data.position,
-            rotation: data.rotation
+            rotation: data.rotation,
+            scale: data.scale
         };
 
         if (this.layerEntities.has(layerId)) {
@@ -1189,11 +1195,13 @@ export class SpaceManager {
             if (target?.data) {
                 if (delta.position) target.data.position = delta.position;
                 if (delta.rotation) target.data.rotation = delta.rotation;
+                if (delta.scale) target.data.scale = delta.scale;
             } else {
                 // Baseline entity from the space definition — keep a transform override.
                 state.overrides[delta.entityId] = {
                     position: delta.position || state.overrides[delta.entityId]?.position,
-                    rotation: delta.rotation || state.overrides[delta.entityId]?.rotation
+                    rotation: delta.rotation || state.overrides[delta.entityId]?.rotation,
+                    scale: delta.scale || state.overrides[delta.entityId]?.scale
                 };
             }
         } else {
@@ -1243,6 +1251,9 @@ export class SpaceManager {
                 }
                 if (t?.rotation) {
                     entity.rotation.set(t.rotation.x || 0, t.rotation.y || 0, t.rotation.z || 0);
+                }
+                if (t?.scale) {
+                    entity.scale.set(t.scale.x || 1, t.scale.y || 1, t.scale.z || 1);
                 }
             }
         } finally {
