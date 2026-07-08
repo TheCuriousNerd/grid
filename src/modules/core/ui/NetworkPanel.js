@@ -237,7 +237,7 @@ export class NetworkPanel {
         const list = document.createElement('div');
         list.className = 'gn-peer-list';
 
-        recent.slice(0, 10).forEach((entry) => {
+        recent.forEach((entry) => {
             const row = document.createElement('div');
             row.className = 'gn-peer-item';
             row.style.cursor = 'context-menu';
@@ -604,6 +604,20 @@ export class NetworkPanel {
                 flex-direction: column;
                 gap: 8px;
                 min-height: 40px;
+                max-height: 180px;
+                overflow-y: auto;
+                overscroll-behavior: contain;
+                scrollbar-width: thin;
+                scrollbar-color: rgba(255, 255, 255, 0.15) transparent;
+            }
+
+            .gn-peer-list::-webkit-scrollbar {
+                width: 6px;
+            }
+
+            .gn-peer-list::-webkit-scrollbar-thumb {
+                background: rgba(255, 255, 255, 0.15);
+                border-radius: 3px;
             }
 
             .gn-peer-item {
