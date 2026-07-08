@@ -1,10 +1,12 @@
 export class RoomChatManager {
+    // Live module lookups (never cached): hot-swapped modules are always current.
+    get network() { return this.grid.modules.get('core.network'); }
+    get storage() { return this.grid.modules.get('core.storage'); }
+    get users() { return this.grid.modules.get('core.users'); }
+    get presence() { return this.grid.modules.get('core.presence'); }
+
     constructor(grid) {
         this.grid = grid;
-        this.network = null;
-        this.storage = null;
-        this.users = null;
-        this.presence = null;
 
         this.rooms = new Map();
         this.auditLog = [];
@@ -19,10 +21,6 @@ export class RoomChatManager {
 
     async init() {
         console.log('[RoomChat] Initializing collaboration chat manager');
-        this.network = this.grid.modules.get('core.network');
-        this.storage = this.grid.modules.get('core.storage');
-        this.users = this.grid.modules.get('core.users');
-        this.presence = this.grid.modules.get('core.presence');
 
         console.log('[RoomChat] Network module:', this.network ? 'found' : 'NOT FOUND');
         console.log('[RoomChat] Network API:', this.network?.api ? 'found' : 'NOT FOUND');
@@ -69,23 +67,34 @@ export class RoomChatManager {
             return;
         }
 
-        console.log('[RoomChat] Attaching broadcast event handler');
-        this.network.api.on('broadcast', (msg) => {
-            console.log('[RoomChat] Received broadcast event:', msg);
-            if (msg?.data?.type !== 'chat') {
-                console.log('[RoomChat] Ignoring non-chat broadcast, type:', msg?.data?.type);
-                return;
+        // Handlers are kept so destroy() can unhook them. On a network
+        // module reload only FOREIGN listeners are carried over, and these
+        // must not be among them (the new chat manager re-registers).
+        this._networkHandlers = {
+            'broadcast': (msg) => {
+                if (msg?.data?.type !== 'chat') return;
+                const delta = msg.data.delta || msg.data.payload || msg.data;
+                this._applyDelta(delta, msg.from);
+            },
+            'connected': () => {
+                this._flushOfflineQueue();
             }
-            console.log('[RoomChat] Processing chat broadcast');
-            const delta = msg.data.delta || msg.data.payload || msg.data;
-            this._applyDelta(delta, msg.from);
-        });
+        };
 
-        this.network.api.on('connected', () => {
-            this._flushOfflineQueue();
-        });
+        for (const [event, handler] of Object.entries(this._networkHandlers)) {
+            this.network.api.on(event, handler);
+        }
 
         console.log('[RoomChat] Event handlers attached successfully');
+    }
+
+    destroy() {
+        if (this.network?.api?.off && this._networkHandlers) {
+            for (const [event, handler] of Object.entries(this._networkHandlers)) {
+                this.network.api.off(event, handler);
+            }
+        }
+        this._networkHandlers = null;
     }
 
     _hydrateBlockedFromNetwork() {

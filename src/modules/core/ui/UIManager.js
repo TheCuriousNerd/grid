@@ -33,6 +33,13 @@ export class UIManager {
         document.body.appendChild(this.root);
     }
 
+    destroy() {
+        // Takes every HUD element added via addElement with it.
+        this.root?.remove();
+        this.root = null;
+        this.notifications = null;
+    }
+
     addElement(element) {
         element.style.pointerEvents = 'auto'; // Make interactive
         this.root.appendChild(element);

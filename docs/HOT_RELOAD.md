@@ -108,6 +108,10 @@ alive across their own reloads:
 - `core.entities` keeps its live entity map and type registry;
 - `core.console` keeps owner-tagged commands from other modules;
 - `core.input` keeps key bindings and action listeners;
+- `core.network` keeps listeners other modules registered on its emitter
+  (and the chat emitter), re-attaching them before it reconnects;
+- `core.ui` keeps the window-kind registry, and its WindowManager
+  re-adopts placed-in-world windows from their anchor entities;
 - `core.scene` carries the camera transform, and `core.entities`
   re-parents every live mesh into the fresh scene, so the world survives
   a renderer swap.
@@ -191,22 +195,34 @@ module (or anything it imports) hot-swaps that module in the running
 world via `reloadModule` instead of a full page reload. The accept
 boundary (`HOT_DEPS`) lives at the top of `src/core/Engine.js` and only
 lists modules whose teardown is complete — currently console, input,
-scene, audio, assets, chat, entities, presence, files, and voice. Editing
-any other module (storage, crypto, users, ui, network, permissions,
+scene, audio, assets, chat, entities, presence, files, voice, ui, and
+network. Editing any other module (storage, crypto, users, permissions,
 spaces) or the core files themselves falls back to Vite's full page
 reload; add a module to `HOT_DEPS` once its cleanup is trustworthy.
 
+## Version enforcement
+
+`manifest.dependencies` given as an object (`{ "core.entities": "^1.0.0" }`)
+is enforced at load time when the dependency declares a `version` in its
+own manifest: exact versions, `^`, `~`, comparators (`>=` `>` `<=` `<`),
+hyphen ranges, `1.x` wildcards, `||` alternatives, and `*` are supported
+(see `src/core/semver.js`). Built-in core modules declare no version
+today, so any range against them passes; array-form dependencies check
+presence only.
+
 ## Known limitations
 
-- Some managers cache other modules' instances in constructor fields
-  (e.g. `PartyManager.storage`); after hot-swapping that dependency they
-  keep using the old instance until their own module reloads. Prefer
-  fresh `grid.modules.get(...)` lookups per call.
 - Listeners registered on `core.network`'s private emitter
-  (`network.api.on`) are not tracked by the module context; modules must
-  remove them in `onUnload` (presence, voice, and chat do).
-- Reloading `core.network` drops every other module's network listeners —
-  dependents currently do not re-register automatically.
-- `core.ui` only tears down part of its DOM on unload; reloading it can
-  duplicate panels. Its bus listeners are cleaned up via the context.
-- Manifest version ranges are recorded but not enforced.
+  (`network.api.on`) are not tracked by the module context. They survive
+  a *network* reload via carry-over, but modules must still remove them
+  in their own `onUnload` (presence, voice, files, and chat do).
+- Managers should not cache other modules' instances in fields; core
+  managers now use live `grid.modules.get(...)` getters — follow that
+  pattern in new code.
+- A `core.ui` reload resets transient UI state (open desktop windows,
+  chat unread counts). Placed-in-world windows are rebuilt from their
+  anchor entities.
+- `core.storage`, `core.crypto`, `core.users`, `core.permissions`, and
+  `core.spaces` do not implement teardown yet, so they are not in
+  `HOT_DEPS`; editing them triggers a full page reload, and `mod reload`
+  on them is best-effort.

@@ -130,8 +130,8 @@ export class ContextMenu {
     }
 
     _setupEventListeners() {
-        // Click outside to dismiss
-        document.addEventListener('mousedown', (e) => {
+        // Handlers are kept so destroy() can remove them.
+        this._onDocMouseDown = (e) => {
             // Check if clicking on main menu or any submenu
             const clickedInMenu = this.container.contains(e.target);
             const clickedInSubmenu = this.activeSubmenus?.some(submenu => submenu.contains(e.target));
@@ -139,14 +139,26 @@ export class ContextMenu {
             if (this.visible && !clickedInMenu && !clickedInSubmenu) {
                 this.hide();
             }
-        });
+        };
+        document.addEventListener('mousedown', this._onDocMouseDown);
 
-        // Escape to dismiss
-        document.addEventListener('keydown', (e) => {
+        this._onDocKeyDown = (e) => {
             if (this.visible && e.key === 'Escape') {
                 this.hide();
             }
-        });
+        };
+        document.addEventListener('keydown', this._onDocKeyDown);
+    }
+
+    destroy() {
+        this.hide();
+        if (this._onDocMouseDown) document.removeEventListener('mousedown', this._onDocMouseDown);
+        if (this._onDocKeyDown) document.removeEventListener('keydown', this._onDocKeyDown);
+        this._onDocMouseDown = null;
+        this._onDocKeyDown = null;
+        this.container?.remove();
+        this.container = null;
+        document.getElementById('context-menu-styles')?.remove();
     }
 
     /**

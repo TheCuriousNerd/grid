@@ -1,4 +1,13 @@
 export class PartyManager {
+    // Live module lookups (never cached): hot-swapped modules are always current.
+    get network() { return this.grid.modules.get('core.network'); }
+    get users() { return this.grid.modules.get('core.users'); }
+    get ui() { return this.grid.modules.get('core.ui'); }
+    get voice() { return this.grid.modules.get('core.voice'); }
+    get presence() { return this.grid.modules.get('core.presence'); }
+    get spaces() { return this.grid.modules.get('core.spaces'); }
+    get storage() { return this.grid.modules.get('core.storage'); }
+
     constructor(grid) {
         this.grid = grid;
 
@@ -15,13 +24,6 @@ export class PartyManager {
     }
 
     async init() {
-        this.network = this.grid.modules.get('core.network');
-        this.users = this.grid.modules.get('core.users');
-        this.ui = this.grid.modules.get('core.ui');
-        this.voice = this.grid.modules.get('core.voice');
-        this.presence = this.grid.modules.get('core.presence');
-        this.spaces = this.grid.modules.get('core.spaces');
-        this.storage = this.grid.modules.get('core.storage');
 
         await this._loadFriends();
         this._bindNetwork();

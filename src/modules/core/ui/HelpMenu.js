@@ -24,10 +24,20 @@ export class HelpMenu {
         const input = this.grid.modules.get('core.input');
         if (input?.api) {
             input.api.bind('KeyH', 'toggleHelp');
-            input.api.on('toggleHelp', () => this.toggle());
+            this._toggleHandler = () => this.toggle();
+            input.api.on('toggleHelp', this._toggleHandler);
         }
 
         this.windowManager?.registerKind?.('help', (params) => this._buildOptions(params));
+    }
+
+    destroy() {
+        const input = this.grid.modules.get('core.input');
+        if (input?.api && this._toggleHandler) {
+            input.api.off('toggleHelp', this._toggleHandler);
+            this._toggleHandler = null;
+        }
+        document.getElementById('help-menu-styles')?.remove();
     }
 
     toggle() {

@@ -42,6 +42,8 @@ if (import.meta.hot) {
         ['core.presence', '../modules/core/presence/index.js'],
         ['core.files', '../modules/core/files/index.js'],
         ['core.voice', '../modules/core/voice/index.js'],
+        ['core.ui', '../modules/core/ui/index.js'],
+        ['core.network', '../modules/core/network/index.js'],
     ];
 
     // Serialize reloads: a shared file (e.g. Entity.js) can invalidate
