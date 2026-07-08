@@ -50,6 +50,7 @@ export class RoomChatManager {
             markPlanResolved: this.markPlanResolved.bind(this),
             exportChat: this.exportChat.bind(this),
             getRoomState: this.getRoomState.bind(this),
+            clearRoom: this.clearRoom.bind(this),
             getPlanSnapshot: this.getPlanSnapshot.bind(this),
             getAuditLog: this.getAuditLog.bind(this),
             getActiveRoomId: this.getActiveRoomId.bind(this),
@@ -174,6 +175,16 @@ export class RoomChatManager {
             ...room,
             roomId
         };
+    }
+
+    clearRoom(roomId = this.getActiveRoomId()) {
+        const room = this._ensureRoom(roomId);
+        room.messages = [];
+        room.threads = new Map();
+
+        this._addAuditEntry('room-cleared', { roomId });
+        this._persistCache();
+        this._emit('room-update', { roomId });
     }
 
     getPlanSnapshot(roomId = this.getActiveRoomId()) {

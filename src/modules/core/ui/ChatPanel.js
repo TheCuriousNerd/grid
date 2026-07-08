@@ -5,9 +5,13 @@ export class ChatPanel {
         this.container = null;
         this.messageList = null;
         this.input = null;
+        this.roomSelect = null;
         this.toggleButton = null;
         this.expanded = false;
         this.unreadCount = 0;
+        // When null the panel follows the active space/layer room;
+        // set when the user picks a room from the dropdown
+        this.selectedRoomId = null;
     }
 
     async init() {
@@ -53,9 +57,12 @@ export class ChatPanel {
             <div class="chat-header">
                 <div class="chat-header-left">
                     <span class="chat-status-dot" id="chat-status-dot"></span>
-                    <span class="chat-room-label" id="chat-room-label">Chat</span>
+                    <select class="chat-room-select" id="chat-room-select" title="Switch room"></select>
                 </div>
-                <button class="chat-minimize" id="chat-minimize" title="Minimize">—</button>
+                <div class="chat-header-actions">
+                    <button class="chat-clear" id="chat-clear" title="Clear chat">🗑</button>
+                    <button class="chat-minimize" id="chat-minimize" title="Minimize">—</button>
+                </div>
             </div>
             <div class="chat-messages" id="chat-messages"></div>
             <div class="chat-footer">
@@ -66,9 +73,15 @@ export class ChatPanel {
 
         this.messageList = this.container.querySelector('#chat-messages');
         this.input = this.container.querySelector('#chat-input');
+        this.roomSelect = this.container.querySelector('#chat-room-select');
 
         this.container.querySelector('#chat-send-btn').onclick = () => this._handleSend();
         this.container.querySelector('#chat-minimize').onclick = () => this.toggle(false);
+        this.container.querySelector('#chat-clear').onclick = () => this._handleClear();
+        this.roomSelect.onchange = () => {
+            this.selectedRoomId = this.roomSelect.value;
+            this.render();
+        };
         this.input.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') {
                 e.preventDefault();
@@ -89,9 +102,20 @@ export class ChatPanel {
             this.render();
         });
 
-        // Chat room follows the active layer
-        this.grid.modules.on('layer:changed', () => this.render());
-        this.grid.modules.on('context:changed', () => this.render());
+        // Chat room follows the active layer unless the user picked one manually
+        this.grid.modules.on('layer:changed', () => {
+            this.selectedRoomId = null;
+            this.render();
+        });
+        this.grid.modules.on('context:changed', () => {
+            this.selectedRoomId = null;
+            this.render();
+        });
+
+        // Keep the room dropdown in sync with the layer set
+        this.grid.modules.on('layer:created', () => this.render());
+        this.grid.modules.on('layer:deleted', () => this.render());
+        this.grid.modules.on('layer:renamed', () => this.render());
     }
 
     toggle(expand) {
@@ -117,17 +141,66 @@ export class ChatPanel {
         }
     }
 
+    _activeRoomId() {
+        return this.selectedRoomId || this.chat.getActiveRoomId();
+    }
+
     render() {
         if (!this.chat || !this.container || !this.expanded) return;
 
-        const roomId = this.chat.getActiveRoomId();
+        const roomId = this._activeRoomId();
         const room = this.chat.getRoomState(roomId);
 
-        this.container.querySelector('#chat-room-label').textContent = roomId;
+        this._renderRoomOptions(roomId);
         const isConnected = this.grid.modules.get('core.network')?.api?.getConnectionStatus?.() === 'connected';
         this.container.querySelector('#chat-status-dot').classList.toggle('connected', isConnected);
 
         this._renderMessages(room.messages || []);
+    }
+
+    // Rooms the user can chat in: the public Plaza, their own layers, and
+    // the visiting room while in someone else's layer
+    _getRoomOptions() {
+        const spaces = this.grid.modules.get('core.spaces');
+
+        // Plaza lives on layer -1 (see SpaceManager), so its room id is 'layer--1'
+        const options = [{ id: 'layer--1', label: 'Plaza' }];
+
+        const layers = spaces?.api?.listLayers?.() || [];
+        for (const layer of layers) {
+            options.push({ id: `layer-${layer.id}`, label: layer.name || `Layer ${layer.id}` });
+        }
+
+        const ctx = spaces?.api?.getContext?.();
+        if (ctx?.type === 'visiting') {
+            const presence = this.grid.modules.get('core.presence');
+            const ownerName = presence?.api?.getPresence?.(ctx.owner)?.name
+                || (ctx.owner ? `${ctx.owner.slice(0, 8)}...` : 'Unknown');
+            options.push({ id: this.chat.getActiveRoomId(), label: `Visiting ${ownerName}` });
+        }
+
+        return options;
+    }
+
+    _renderRoomOptions(activeId) {
+        const options = this._getRoomOptions();
+        if (!options.some(o => o.id === activeId)) {
+            options.push({ id: activeId, label: activeId });
+        }
+
+        // Only rebuild when the room list changes so an open dropdown isn't closed
+        const current = Array.from(this.roomSelect.options).map(o => `${o.value}|${o.textContent}`);
+        const next = options.map(o => `${o.id}|${o.label}`);
+        if (current.length !== next.length || current.some((v, i) => v !== next[i])) {
+            this.roomSelect.innerHTML = '';
+            for (const { id, label } of options) {
+                const opt = document.createElement('option');
+                opt.value = id;
+                opt.textContent = label;
+                this.roomSelect.appendChild(opt);
+            }
+        }
+        this.roomSelect.value = activeId;
     }
 
     _renderMessages(messages) {
@@ -173,8 +246,12 @@ export class ChatPanel {
         const text = this.input.value.trim();
         if (!text) return;
 
-        this.chat.sendMessage(text, { roomId: this.chat.getActiveRoomId() });
+        this.chat.sendMessage(text, { roomId: this._activeRoomId() });
         this.input.value = '';
+    }
+
+    _handleClear() {
+        this.chat.clearRoom?.(this._activeRoomId());
     }
 
     _injectStyles() {
@@ -259,14 +336,37 @@ export class ChatPanel {
                 flex-shrink: 0;
             }
             .chat-status-dot.connected { background: #4ade80; }
-            .chat-room-label {
+            .chat-room-select {
                 font-size: 13px;
                 font-weight: 600;
+                font-family: inherit;
+                color: #fff;
+                background: transparent;
+                border: none;
+                cursor: pointer;
+                max-width: 200px;
+                padding: 2px 4px;
+                border-radius: 6px;
                 white-space: nowrap;
                 overflow: hidden;
                 text-overflow: ellipsis;
             }
-            .chat-minimize {
+            .chat-room-select:hover {
+                background: rgba(255,255,255,0.08);
+            }
+            .chat-room-select:focus { outline: none; }
+            .chat-room-select option {
+                background: #13161e;
+                color: #fff;
+                font-weight: 400;
+            }
+            .chat-header-actions {
+                display: flex;
+                align-items: center;
+                gap: 2px;
+                flex-shrink: 0;
+            }
+            .chat-minimize, .chat-clear {
                 background: transparent;
                 border: none;
                 color: rgba(255,255,255,0.6);
@@ -275,7 +375,8 @@ export class ChatPanel {
                 padding: 2px 6px;
                 border-radius: 6px;
             }
-            .chat-minimize:hover {
+            .chat-clear { font-size: 12px; }
+            .chat-minimize:hover, .chat-clear:hover {
                 background: rgba(255,255,255,0.08);
                 color: #fff;
             }
