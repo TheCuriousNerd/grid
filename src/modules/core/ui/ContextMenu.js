@@ -110,7 +110,7 @@ export class ContextMenu {
                 display: none;
                 min-width: 160px;
                 max-width: 280px;
-                backgroundColor: rgba(20, 20, 30, 0.95);
+                background-color: rgba(20, 20, 30, 0.95);
                 backdrop-filter: blur(12px);
                 border-radius: 8px;
                 border: 1px solid rgba(255, 255, 255, 0.1);
@@ -203,17 +203,20 @@ export class ContextMenu {
                 menuItem.appendChild(arrow);
 
                 if (!item.disabled) {
-                    menuItem.addEventListener('mouseenter', (e) => {
-                        this._showSubmenu(menuItem, item.submenu, context);
+                    menuItem.addEventListener('mouseenter', () => {
+                        this._showSubmenu(menuItem, item.submenu, context, 0);
                     });
                 }
-            } else if (!item.disabled && item.action) {
-                menuItem.addEventListener('click', (e) => {
-                    console.log('[ContextMenu] Main menu item clicked:', item.label);
-                    e.stopPropagation();
-                    this.hide();
-                    item.action(context);
-                });
+            } else {
+                // Hovering a plain item closes any open submenu chain
+                menuItem.addEventListener('mouseenter', () => this._hideSubmenus(0));
+                if (!item.disabled && item.action) {
+                    menuItem.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        this.hide();
+                        item.action(context);
+                    });
+                }
             }
 
             this.container.appendChild(menuItem);
@@ -243,18 +246,27 @@ export class ContextMenu {
         this.visible = true;
     }
 
-    _showSubmenu(parentItem, items, context) {
-        // Hide all existing submenus
-        this._hideSubmenus();
+    _showSubmenu(parentItem, items, context, depth = 0) {
+        // Close submenus at this depth and deeper; ancestors stay open
+        this._hideSubmenus(depth);
 
         const submenu = document.createElement('div');
         submenu.className = 'context-submenu visible';
+        submenu._depth = depth;
 
         for (const item of items) {
             if (item.separator) {
                 const sep = document.createElement('div');
                 sep.className = 'context-menu-separator';
                 submenu.appendChild(sep);
+                continue;
+            }
+
+            if (item.header) {
+                const header = document.createElement('div');
+                header.className = 'context-menu-header';
+                header.textContent = item.header;
+                submenu.appendChild(header);
                 continue;
             }
 
@@ -276,13 +288,26 @@ export class ContextMenu {
             label.textContent = item.label;
             menuItem.appendChild(label);
 
-            if (!item.disabled && item.action) {
-                menuItem.addEventListener('click', (e) => {
-                    console.log('[ContextMenu] Submenu item clicked:', item.label);
-                    e.stopPropagation();
-                    this.hide();
-                    item.action(context);
-                });
+            if (item.submenu && item.submenu.length > 0) {
+                const arrow = document.createElement('span');
+                arrow.className = 'context-menu-item-arrow';
+                arrow.textContent = '▶';
+                menuItem.appendChild(arrow);
+
+                if (!item.disabled) {
+                    menuItem.addEventListener('mouseenter', () => {
+                        this._showSubmenu(menuItem, item.submenu, context, depth + 1);
+                    });
+                }
+            } else {
+                menuItem.addEventListener('mouseenter', () => this._hideSubmenus(depth + 1));
+                if (!item.disabled && item.action) {
+                    menuItem.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        this.hide();
+                        item.action(context);
+                    });
+                }
             }
 
             submenu.appendChild(menuItem);
@@ -310,11 +335,15 @@ export class ContextMenu {
         submenu.style.top = `${submenuY}px`;
     }
 
-    _hideSubmenus() {
-        if (this.activeSubmenus) {
-            this.activeSubmenus.forEach(submenu => submenu.remove());
-            this.activeSubmenus = [];
-        }
+    _hideSubmenus(fromDepth = 0) {
+        if (!this.activeSubmenus) return;
+        this.activeSubmenus = this.activeSubmenus.filter(submenu => {
+            if ((submenu._depth ?? 0) >= fromDepth) {
+                submenu.remove();
+                return false;
+            }
+            return true;
+        });
     }
 
     hide() {

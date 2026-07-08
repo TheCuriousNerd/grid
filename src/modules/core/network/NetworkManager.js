@@ -946,6 +946,11 @@ export class NetworkManager {
                 icon: '🚪',
                 submenu: this._buildEnterLayerSubmenu(publicKey, onAction)
             },
+            {
+                label: 'Permissions',
+                icon: '🔐',
+                submenu: this._buildPermissionsSubmenu(publicKey, peerName)
+            },
             { separator: true },
             {
                 label: 'Send Message',
@@ -1015,124 +1020,72 @@ export class NetworkManager {
             }
         ];
 
-        // Add layer permissions section
-        this._addLayerPermissionsToMenu(menuItems, publicKey, peerName);
-
         return { menuItems, peerName, publicKey };
     }
 
-    // Add layer permission toggles to a context menu
-    _addLayerPermissionsToMenu(menuItems, publicKey, peerName) {
+    // Build the per-peer Permissions submenu: one entry per owned layer,
+    // each with a level submenu (None/Viewer/Editor/Admin + Kick).
+    _buildPermissionsSubmenu(publicKey, peerName) {
         const permissions = this.grid.modules.get('core.permissions');
         const spaces = this.grid.modules.get('core.spaces');
         const users = this.grid.modules.get('core.users');
         const ui = this.ui?.api;
 
-        if (!permissions || !spaces || !users) return;
+        if (!permissions || !spaces || !users) {
+            return [{ label: 'Permissions unavailable', disabled: true }];
+        }
 
         const currentUser = users.api.getCurrentUser?.();
-        const currentLayer = spaces.api.getActiveLayer?.() ?? 0;
+        const activeLayer = spaces.api.getActiveLayer?.() ?? 0;
+        const levelNames = ['None', 'Viewer', 'Editor', 'Admin', 'Owner'];
 
-        menuItems.push({ separator: true });
-        menuItems.push({ header: 'Layer Permissions' });
+        // Only layers the local user owns can be granted on
+        const ownedLayers = (spaces.api.listLayers?.() || [])
+            .filter(l => !l.owner || l.owner === currentUser?.publicKey);
 
-        // Show ALL layers (0-4) that the user owns, not just loaded ones
-        const layersToShow = [];
-        for (let layerId = 0; layerId < 5; layerId++) {
-            const layerInfo = spaces.api.getLayerInfo?.(layerId);
-            const isOwner = layerInfo?.owner === currentUser?.publicKey;
-
-            // Layer is owned if:
-            // 1. It has explicit owner set to current user, OR
-            // 2. It's an empty/uninitialized layer (treat as owned by default)
-            if (isOwner || !layerInfo || !layerInfo.owner) {
-                layersToShow.push(layerId);
-            }
+        if (!ownedLayers.length) {
+            return [{ label: 'No owned layers', disabled: true }];
         }
 
-        console.log('[Network] Layers to show permissions for:', layersToShow);
+        return ownedLayers.map(layer => {
+            const currentLevel = permissions.api.getLevel?.(publicKey, layer.id) || 0;
 
-        // Add permission toggles for each layer
-        let hasOwnedLayers = false;
-        layersToShow.forEach(layerId => {
-            const layerInfo = spaces.api.getLayerInfo?.(layerId);
-            const layerName = layerInfo?.name || `Layer ${layerId}`;
-
-            hasOwnedLayers = true;
-            const currentLevel = permissions.api.getLevel?.(publicKey, layerId) || 0;
-
-            // Build submenu for permission levels
-            const permissionSubmenu = [
-                {
-                    label: 'None (Revoke Access)',
-                    icon: currentLevel === 0 ? '✓' : '○',
-                    action: () => {
-                        console.log(`[Network] Setting ${peerName} to None on ${layerName}`);
-                        permissions.api.disallowUser?.(publicKey, layerId);
-                        permissions.api.revoke?.(publicKey, layerId);
-                        ui?.showNotification?.(`Removed ${peerName} from ${layerName}`);
-                    }
-                },
-                { separator: true },
-                {
-                    label: 'Viewer (Can View Only)',
-                    icon: currentLevel === 1 ? '✓' : '○',
-                    action: () => {
-                        console.log(`[Network] Setting ${peerName} to Viewer on ${layerName}`);
-                        permissions.api.allowUser?.(publicKey, layerId);
-                        permissions.api.grant?.(publicKey, 1, layerId);
-                        ui?.showNotification?.(`${peerName}: Viewer on ${layerName}`);
-                    }
-                },
-                {
-                    label: 'Editor (Can Spawn/Modify)',
-                    icon: currentLevel === 2 ? '✓' : '○',
-                    action: () => {
-                        console.log(`[Network] Setting ${peerName} to Editor on ${layerName}`);
-                        permissions.api.allowUser?.(publicKey, layerId);
-                        permissions.api.grant?.(publicKey, 2, layerId);
-                        ui?.showNotification?.(`${peerName}: Editor on ${layerName}`);
-                    }
-                },
-                {
-                    label: 'Admin (Can Manage Space)',
-                    icon: currentLevel === 3 ? '✓' : '○',
-                    action: () => {
-                        console.log(`[Network] Setting ${peerName} to Admin on ${layerName}`);
-                        permissions.api.allowUser?.(publicKey, layerId);
-                        permissions.api.grant?.(publicKey, 3, layerId);
-                        ui?.showNotification?.(`${peerName}: Admin on ${layerName}`);
-                    }
-                },
-                { separator: true },
-                {
-                    label: 'Kick From Layer Now',
-                    icon: '👢',
-                    action: () => {
-                        const kicked = spaces.api.kickVisitor?.(publicKey, layerId);
-                        ui?.showNotification?.(kicked
-                            ? `Kicked ${peerName} from ${layerName}`
-                            : `${peerName} is not reachable`);
-                    }
+            const setLevel = (level) => () => {
+                if (level === 0) {
+                    permissions.api.disallowUser?.(publicKey, layer.id);
+                    permissions.api.revoke?.(publicKey, layer.id);
+                    ui?.showNotification?.(`Removed ${peerName} from ${layer.name}`);
+                } else {
+                    permissions.api.allowUser?.(publicKey, layer.id);
+                    permissions.api.grant?.(publicKey, level, layer.id);
+                    ui?.showNotification?.(`${peerName}: ${levelNames[level]} on ${layer.name}`);
                 }
-            ];
+            };
 
-            const levelName = ['None', 'Viewer', 'Editor', 'Admin', 'Owner'][currentLevel] || 'None';
-            menuItems.push({
-                label: `${layerName}${layerId === currentLayer ? ' (current)' : ''}`,
+            return {
+                label: `${layer.name}${layer.id === activeLayer ? ' (current)' : ''} · ${levelNames[currentLevel]}`,
                 icon: currentLevel > 0 ? '🔓' : '🔒',
-                submenu: permissionSubmenu
-            });
+                submenu: [
+                    { header: `${peerName} · ${layer.name}` },
+                    { label: 'None (Revoke Access)', icon: currentLevel === 0 ? '✓' : '○', action: setLevel(0) },
+                    { separator: true },
+                    { label: 'Viewer (Can View Only)', icon: currentLevel === 1 ? '✓' : '○', action: setLevel(1) },
+                    { label: 'Editor (Can Spawn/Modify)', icon: currentLevel === 2 ? '✓' : '○', action: setLevel(2) },
+                    { label: 'Admin (Can Manage Space)', icon: currentLevel === 3 ? '✓' : '○', action: setLevel(3) },
+                    { separator: true },
+                    {
+                        label: 'Kick From Layer Now',
+                        icon: '👢',
+                        action: () => {
+                            const kicked = spaces.api.kickVisitor?.(publicKey, layer.id);
+                            ui?.showNotification?.(kicked
+                                ? `Kicked ${peerName} from ${layer.name}`
+                                : `${peerName} is not reachable`);
+                        }
+                    }
+                ]
+            };
         });
-
-        // If no owned layers, show a message
-        if (!hasOwnedLayers) {
-            menuItems.push({
-                label: 'No owned layers',
-                disabled: true,
-                action: () => {}
-            });
-        }
     }
 
     // Build submenu for entering a user's layers
