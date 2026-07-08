@@ -112,19 +112,24 @@ export class WindowManager {
         this.cssRenderer.render(this.cssScene, scene.camera);
     }
 
-    create({ title = 'Window', content = null, x = 120, y = 120, width = 260, resizable = true, kind = null, params = null } = {}) {
+    create({ title = 'Window', content = null, x = 120, y = 120, width = 260, height = null, resizable = true, kind = null, params = null } = {}) {
         const el = document.createElement('div');
         el.className = 'grid-window';
+        // Flex column so the body is the part that gives when the window is
+        // resized smaller than its content — it scrolls instead of clipping.
         el.style.cssText =
-            'position:fixed;background:rgba(20,20,30,0.95);border:1px solid #444;border-radius:6px;' +
+            'position:fixed;display:flex;flex-direction:column;' +
+            'background:rgba(20,20,30,0.95);border:1px solid #444;border-radius:6px;' +
             'color:#eee;font:13px system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.5);' +
-            `width:${width}px;left:${Math.min(x, window.innerWidth - width - 20)}px;` +
+            `width:${width}px;${height ? `height:${height}px;` : ''}` +
+            `max-height:${Math.max(200, window.innerHeight - 40)}px;` +
+            `left:${Math.min(x, window.innerWidth - width - 20)}px;` +
             `top:${Math.min(y, window.innerHeight - 200)}px;z-index:${++this.zCounter};`;
 
         // Title bar: title, place-in-world toggle, close
         const header = document.createElement('div');
         header.style.cssText =
-            'display:flex;justify-content:space-between;align-items:center;gap:6px;' +
+            'display:flex;flex:0 0 auto;justify-content:space-between;align-items:center;gap:6px;' +
             'padding:8px 10px;border-bottom:1px solid #444;cursor:move;user-select:none;';
         const titleEl = document.createElement('span');
         titleEl.textContent = title;
@@ -150,9 +155,10 @@ export class WindowManager {
         header.append(titleEl, toggle3dBtn, closeBtn);
         el.appendChild(header);
 
-        // Body: caller content goes here
+        // Body: caller content goes here. flex + min-height:0 lets it shrink
+        // below its content size, at which point overflow:auto kicks in.
         const body = document.createElement('div');
-        body.style.cssText = 'padding:10px 12px;overflow:auto;';
+        body.style.cssText = 'padding:10px 12px;overflow:auto;flex:1 1 auto;min-height:0;';
         if (content) body.appendChild(content);
         el.appendChild(body);
 
