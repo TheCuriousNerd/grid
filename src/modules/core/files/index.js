@@ -1,9 +1,17 @@
 import { FileManager } from './FileManager.js';
+import { FileEntity } from './entities/FileEntity.js';
+import { DirectoryEntity } from './entities/DirectoryEntity.js';
 
 export default {
     async onLoad(grid) {
         this.grid = grid;
         console.log('core.files loading...');
+
+        // This module owns the file entity types; registering them here
+        // (not in the Engine) means a hot reload refreshes the classes.
+        const entities = grid.modules.get('core.entities');
+        entities?.api?.registerType?.('core:file', FileEntity, { owner: grid.moduleId, replace: true });
+        entities?.api?.registerType?.('core:directory', DirectoryEntity, { owner: grid.moduleId, replace: true });
 
         this.manager = new FileManager(grid);
         await this.manager.init();
@@ -20,6 +28,10 @@ export default {
         this.api.requestTransfer = this.api.requestTransfer.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
+    },
+
+    onUnload(grid) {
+        this.manager?.destroy?.();
     },
 
     api: {

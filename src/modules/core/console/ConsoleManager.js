@@ -18,11 +18,23 @@ export class ConsoleManager {
         this.interceptConsole = this.interceptConsole.bind(this);
     }
 
-    init() {
+    init(previousCommands = null) {
         this.ui = this.grid.modules.get('core.ui');
 
         this._createInterface();
         this._registerDefaultCommands();
+
+        // Hot reload: commands other modules contributed survive the swap.
+        // Our own defaults were re-registered fresh above (the carried
+        // copies would reference the previous manager instance).
+        if (previousCommands) {
+            for (const [name, cmd] of previousCommands) {
+                if (cmd.owner !== 'core.console' && !this.commands.has(name)) {
+                    this.commands.set(name, cmd);
+                }
+            }
+        }
+
         this.interceptConsole();
 
         console.log('Debug Console initialized. Press ` (Backquote) to toggle.');
@@ -37,12 +49,29 @@ export class ConsoleManager {
         const input = this.grid.modules.get('core.input');
         if (input && input.api) {
             input.api.bind('Backquote', 'toggleConsole');
-            input.api.on('toggleConsole', () => this.toggle());
+            this._toggleHandler = () => this.toggle();
+            input.api.on('toggleConsole', this._toggleHandler);
             console.log('Console keybound to `');
         } else {
             console.warn('ConsoleManager: core.input not found during setupInput');
             console.log('Available modules:', Array.from(this.grid.modules.modules.keys()));
         }
+    }
+
+    dispose() {
+        this.restoreConsole();
+
+        const input = this.grid.modules.get('core.input');
+        if (input?.api && this._toggleHandler) {
+            input.api.off('toggleConsole', this._toggleHandler);
+            this._toggleHandler = null;
+        }
+
+        this.container?.remove();
+        this.container = null;
+        this.output = null;
+        this.input = null;
+        this.commands.clear();
     }
 
     _createInterface() {
@@ -231,24 +260,37 @@ export class ConsoleManager {
     }
 
     interceptConsole() {
-        const originalLog = console.log;
-        const originalWarn = console.warn;
-        const originalError = console.error;
+        // Keep the originals so the patch is reversible; without this,
+        // every reload of this module would wrap the wrapper and chain
+        // interceptors forever.
+        this._originalConsole = {
+            log: console.log,
+            warn: console.warn,
+            error: console.error
+        };
 
         console.log = (...args) => {
-            originalLog.apply(console, args);
+            this._originalConsole.log.apply(console, args);
             this.log(args.map(a => this._formatArg(a)).join(' '));
         };
 
         console.warn = (...args) => {
-            originalWarn.apply(console, args);
+            this._originalConsole.warn.apply(console, args);
             this.log(args.map(a => this._formatArg(a)).join(' '), '#fa0');
         };
 
         console.error = (...args) => {
-            originalError.apply(console, args);
+            this._originalConsole.error.apply(console, args);
             this.log(args.map(a => this._formatArg(a)).join(' '), '#f55');
         };
+    }
+
+    restoreConsole() {
+        if (!this._originalConsole) return;
+        console.log = this._originalConsole.log;
+        console.warn = this._originalConsole.warn;
+        console.error = this._originalConsole.error;
+        this._originalConsole = null;
     }
 
     _formatArg(arg) {
@@ -268,23 +310,106 @@ export class ConsoleManager {
             this.commands.forEach((cmd, name) => {
                 this.log(`  ${name}: ${cmd.help}`, '#ccc');
             });
-        }, 'List all available commands');
+        }, 'List all available commands', { owner: 'core.console' });
 
         this.registerCommand('clear', () => {
             this.output.innerHTML = '';
-        }, 'Clear the console output');
+        }, 'Clear the console output', { owner: 'core.console' });
 
         this.registerCommand('echo', (args) => {
             this.log(args.join(' '));
-        }, 'Print text to the console');
+        }, 'Print text to the console', { owner: 'core.console' });
 
         this.registerCommand('reload', () => {
             location.reload();
-        }, 'Reload the page');
+        }, 'Reload the page', { owner: 'core.console' });
+
+        this.registerCommand('mod', async (args) => {
+            const [sub, ...rest] = args;
+            const modules = this.grid.modules;
+            const target = rest[0];
+
+            // 'mod reload core.console' replaces this manager mid-command;
+            // report outcomes through whichever manager is live afterwards.
+            const say = (msg, color) =>
+                (this.grid.modules.get('core.console')?.manager ?? this).log(msg, color);
+
+            try {
+                switch (sub) {
+                    case 'list': {
+                        for (const { id, state, manifest } of modules.list()) {
+                            const source = manifest?.source ? ` <- ${manifest.source}` : '';
+                            say(`  ${id} [${state}]${source}`, state === 'active' ? '#0f8' : '#fa0');
+                        }
+                        break;
+                    }
+                    case 'install':
+                        await modules.install(target);
+                        say(`Installed module from ${target}`, '#0f8');
+                        break;
+                    case 'uninstall':
+                        await modules.uninstall(target);
+                        say(`Uninstalled ${target}`, '#0f8');
+                        break;
+                    case 'load':
+                        await modules.loadFromURL(target);
+                        say(`Loaded module from ${target}`, '#0f8');
+                        break;
+                    case 'unload':
+                        await modules.unloadModule(target);
+                        say(`Unloaded ${target}`, '#0f8');
+                        break;
+                    case 'reload':
+                        await modules.reloadModule(target);
+                        say(`Reloaded ${target}`, '#0f8');
+                        break;
+                    case 'enable':
+                        await modules.setEnabled(target, true);
+                        say(`Enabled ${target}`, '#0f8');
+                        break;
+                    case 'disable':
+                        await modules.setEnabled(target, false);
+                        say(`Disabled ${target}`, '#0f8');
+                        break;
+                    default:
+                        say('Usage: mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id>', '#0ff');
+                }
+            } catch (e) {
+                say(`mod ${sub || ''}: ${e.message}`, '#f55');
+            }
+        }, 'Manage modules at runtime: mod list | install <url> | unload <id> | reload <id> | ...', { owner: 'core.console' });
     }
 
-    registerCommand(name, callback, help = 'No description') {
-        this.commands.set(name, { callback, help });
+    // Register a console command. Pass { owner: '<module id>' } so the
+    // command is purged automatically when that module unloads. A command
+    // owned by a different module is not silently overwritten.
+    // Returns an unregister function (null if refused).
+    registerCommand(name, callback, help = 'No description', { owner = null } = {}) {
+        const existing = this.commands.get(name);
+        if (existing && (existing.owner ?? null) !== (owner ?? null)) {
+            this.log(
+                `Command '${name}' already registered by '${existing.owner || 'core.console'}'; ` +
+                `registration by '${owner || 'unknown'}' refused`,
+                '#fa0'
+            );
+            return null;
+        }
+        this.commands.set(name, { callback, help, owner });
+        return () => this.unregisterCommand(name);
+    }
+
+    unregisterCommand(name) {
+        this.commands.delete(name);
+    }
+
+    // Drop every command a module contributed (invoked on module unload).
+    purgeCommandsByOwner(owner) {
+        if (!owner) return;
+        for (const [name, cmd] of [...this.commands]) {
+            if (cmd.owner === owner) {
+                this.commands.delete(name);
+            }
+        }
     }
 
     executeCommand(input) {

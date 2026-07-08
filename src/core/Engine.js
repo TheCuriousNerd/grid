@@ -16,12 +16,59 @@ import CoreChat from '../modules/core/chat/index.js';
 import CoreAudio from '../modules/core/audio/index.js';
 import CoreAssets from '../modules/core/assets/index.js';
 import CoreConsole from '../modules/core/console/index.js';
-import { CubeEntity } from '../modules/core/entities/default/CubeEntity.js';
-import { PrimitiveEntity } from '../modules/core/entities/default/PrimitiveEntity.js';
-import { AvatarEntity } from '../modules/core/presence/entities/AvatarEntity.js';
-import { FileEntity } from '../modules/core/files/entities/FileEntity.js';
-import { DirectoryEntity } from '../modules/core/files/entities/DirectoryEntity.js';
-import { WindowEntity } from '../modules/core/entities/default/WindowEntity.js';
+
+// Dev-only hot module replacement: editing a core module (or anything it
+// imports) hot-swaps it in the running world via reloadModule instead of
+// Vite falling back to a full page reload. This block is stripped from
+// production builds (import.meta.hot is undefined there).
+//
+// Engine.js must be the accept boundary because Vite only lets a module
+// accept updates for its own imports.
+//
+// Only modules with complete teardown (onUnload/context cleanup that
+// really reverses their registrations) are hot-swapped. Editing any
+// other module falls back to Vite's full page reload — a broken partial
+// swap is worse than a refresh. Add a module here once its cleanup is
+// trustworthy.
+if (import.meta.hot) {
+    const HOT_DEPS = [
+        ['core.console', '../modules/core/console/index.js'],
+        ['core.input', '../modules/core/input/index.js'],
+        ['core.scene', '../modules/core/scene/index.js'],
+        ['core.audio', '../modules/core/audio/index.js'],
+        ['core.assets', '../modules/core/assets/index.js'],
+        ['core.chat', '../modules/core/chat/index.js'],
+        ['core.entities', '../modules/core/entities/index.js'],
+        ['core.presence', '../modules/core/presence/index.js'],
+        ['core.files', '../modules/core/files/index.js'],
+        ['core.voice', '../modules/core/voice/index.js'],
+    ];
+
+    // Serialize reloads: a shared file (e.g. Entity.js) can invalidate
+    // several modules in one HMR event, and registry owners must reload
+    // before their registrants.
+    let hmrQueue = Promise.resolve();
+
+    import.meta.hot.accept(HOT_DEPS.map(([, path]) => path), (namespaces) => {
+        hmrQueue = hmrQueue.then(async () => {
+            const manager = window.grid?.modules;
+            if (!manager) return;
+            for (let i = 0; i < namespaces.length; i++) {
+                const ns = namespaces[i];
+                if (!ns?.default) continue;
+                const [id] = HOT_DEPS[i];
+                if (!manager.has(id)) continue;
+                try {
+                    await manager.reloadModule(id, ns.default);
+                    console.log(`[HMR] Hot-reloaded ${id}`);
+                    manager.get('core.ui')?.api?.showNotification?.(`Hot-reloaded ${id}`, 2500);
+                } catch (e) {
+                    console.error(`[HMR] Hot reload of ${id} failed:`, e);
+                }
+            }
+        });
+    });
+}
 
 export class Engine {
     constructor() {
@@ -55,7 +102,7 @@ export class Engine {
         await this.modules.loadModule('core.network', CoreNetwork);
         await this.modules.loadModule('core.chat', CoreChat);
         await this.modules.loadModule('core.permissions', CorePermissions);
-        const entitiesModule = await this.modules.loadModule('core.entities', CoreEntities);
+        await this.modules.loadModule('core.entities', CoreEntities);
         const spacesModule = await this.modules.loadModule('core.spaces', CoreSpaces);
         await this.modules.loadModule('core.presence', CorePresence);
 
@@ -65,16 +112,13 @@ export class Engine {
         // Phase 5: Voice
         await this.modules.loadModule('core.voice', CoreVoice);
 
-        // Register entity types
-        if (entitiesModule && entitiesModule.api) {
-            entitiesModule.api.registerType('core:cube', CubeEntity);
-            entitiesModule.api.registerType('core:sphere', PrimitiveEntity);
-            entitiesModule.api.registerType('core:pyramid', PrimitiveEntity);
-            entitiesModule.api.registerType('core:avatar', AvatarEntity);
-            entitiesModule.api.registerType('core:file', FileEntity);
-            entitiesModule.api.registerType('core:directory', DirectoryEntity);
-            entitiesModule.api.registerType('core:window', WindowEntity);
-        }
+        // Phase 6: User-installed external modules (persisted via
+        // `mod install <url>`). Loaded after core so they can depend on
+        // any core module; a broken one is skipped, never breaking boot.
+        // Entity types are registered by their owning modules during
+        // onLoad, so everything is available before the space loads.
+        await this.modules.loadInstalled();
+        await this.modules.ready();
 
         // Load startup space based on preference
         if (spacesModule && spacesModule.api) {
