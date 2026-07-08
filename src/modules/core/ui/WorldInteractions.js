@@ -523,11 +523,20 @@ export class WorldInteractions {
 
         // Anchor the drag to the point actually grabbed (raycast hit), not
         // the object's center, so the object doesn't jump under the cursor.
-        // Falls back to the center when no hit point is available (e.g. a
-        // window title-bar drag).
-        const grabPoint = point
-            ? new THREE.Vector3(point.x, point.y, point.z)
-            : entity.position.clone();
+        // Without a hit point (e.g. a window title-bar drag, where the DOM
+        // element isn't raycastable) anchor to the point on the cursor ray
+        // at the entity's depth, which keeps the entity where the cursor
+        // picked it up instead of centering it under the mouse.
+        let grabPoint;
+        if (point) {
+            grabPoint = new THREE.Vector3(point.x, point.y, point.z);
+        } else {
+            const ray = this._mouseRay(screenX, screenY);
+            const depth = ray ? entity.position.clone().sub(ray.origin).dot(ray.direction) : 0;
+            grabPoint = (ray && depth > 0)
+                ? ray.origin.clone().addScaledVector(ray.direction, depth)
+                : entity.position.clone();
+        }
 
         this.dragState = {
             entity,
