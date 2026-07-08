@@ -5,6 +5,7 @@ import { ContextMenu } from './ContextMenu.js';
 import { ChatPanel } from './ChatPanel.js';
 import { WorldInteractions } from './WorldInteractions.js';
 import { WindowManager } from './WindowManager.js';
+import { ObjectsMenu } from './ObjectsMenu.js';
 import { FriendsList } from './FriendsList.js';
 import { PartyHUD } from './PartyHUD.js';
 
@@ -33,6 +34,9 @@ export default {
 
         this.worldInteractions = new WorldInteractions(grid, this.windowManager);
         this.worldInteractions.init();
+
+        this.objectsMenu = new ObjectsMenu(grid, this.windowManager);
+        this.objectsMenu.init();
 
         this.friendsList = new FriendsList(grid);
         this.friendsList.init(this.manager);
