@@ -11,10 +11,22 @@ export default {
         // But since load order is manual in Engine.js, we assume scene is loaded or we check in setup
         this.manager.setup();
 
+        // The scene module builds a new camera when it hot-reloads —
+        // re-parent the audio listener or spatial audio goes silent.
+        grid.modules.on('module:loaded', ({ id }) => {
+            if (id === 'core.scene') this.manager?.setup();
+        });
+
         // Bind API
         this.api.playGlobal = this.api.playGlobal.bind(this);
         this.api.playSpatial = this.api.playSpatial.bind(this);
         this.api.getListener = this.api.getListener.bind(this);
+    },
+
+    onUnload(grid) {
+        // Detach the listener from whichever camera holds it.
+        this.manager?.listener?.parent?.remove(this.manager.listener);
+        this.manager = null;
     },
 
     api: {

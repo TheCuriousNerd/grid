@@ -11,7 +11,7 @@ import { FriendsList } from './FriendsList.js';
 import { PartyHUD } from './PartyHUD.js';
 
 export default {
-    async onLoad(grid) {
+    async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.ui loading...');
 
@@ -22,7 +22,8 @@ export default {
         this.mainMenu.init();
 
         this.windowManager = new WindowManager(grid);
-        this.windowManager.init();
+        // Hot reload: window kinds other modules registered survive the swap.
+        this.windowManager.init(ctx?.previousState?.windowKinds);
 
         this.spaceMap = new SpaceMap(grid, this.windowManager);
         this.spaceMap.init();
@@ -71,10 +72,31 @@ export default {
         this.windowManager?.onUpdate?.(deltaTime);
     },
 
-    onUnload(grid) {
-        if (this.partyHUD) {
-            this.partyHUD.destroy();
+    onUnload(grid, { reloading } = {}) {
+        // Copy before WindowManager.destroy clears the registry.
+        const windowKinds = reloading && this.windowManager
+            ? new Map(this.windowManager.kinds)
+            : null;
+
+        // Reverse creation order; each destroy is isolated so one broken
+        // component can't leave the rest of the UI half-alive.
+        const components = [
+            this.partyHUD, this.friendsList, this.helpMenu, this.objectsMenu,
+            this.worldInteractions, this.chatPanel, this.contextMenu,
+            this.spaceMap, this.windowManager, this.mainMenu, this.manager,
+        ];
+        for (const component of components) {
+            try {
+                component?.destroy?.();
+            } catch (e) {
+                console.error('[UI] Error destroying component:', e);
+            }
         }
+        this.partyHUD = this.friendsList = this.helpMenu = this.objectsMenu = null;
+        this.worldInteractions = this.chatPanel = this.contextMenu = null;
+        this.spaceMap = this.windowManager = this.mainMenu = this.manager = null;
+
+        if (windowKinds) return { windowKinds };
     },
 
     api: {

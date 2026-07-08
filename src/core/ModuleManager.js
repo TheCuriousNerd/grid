@@ -1,6 +1,7 @@
 import { HookRegistry } from './HookRegistry.js';
 import { ModuleContext, createScopedGrid } from './ModuleContext.js';
 import { importFromURL, importFromCode, deriveIdFromURL } from './ModuleLoader.js';
+import { satisfies } from './semver.js';
 
 // Module states
 const LOADING = 'loading';
@@ -50,11 +51,21 @@ export class ModuleManager {
             manifest.type = id.startsWith('core.') ? 'core' : 'user';
         }
 
-        // Hard dependencies must already be loaded. (Version ranges from
-        // the manifest spec are not enforced yet — presence only.)
+        // Hard dependencies must already be loaded, and when both sides
+        // declare versions the range must match. A dependency without a
+        // declared version (all built-in core modules today) passes any
+        // range — there is nothing to check it against.
+        const deps = manifest.dependencies;
         for (const dep of this._requiredDeps(manifest)) {
             if (!this.modules.has(dep)) {
                 throw new Error(`Module '${id}' requires '${dep}', which is not loaded`);
+            }
+            const range = Array.isArray(deps) ? null : deps?.[dep];
+            const depVersion = this.manifests.get(dep)?.version;
+            if (range && depVersion && !satisfies(depVersion, range)) {
+                throw new Error(
+                    `Module '${id}' requires '${dep}' ${range}, but ${depVersion} is loaded`
+                );
             }
         }
 

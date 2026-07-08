@@ -31,7 +31,8 @@ export class ObjectsMenu {
         const input = this.grid.modules.get('core.input');
         if (input?.api) {
             input.api.bind('KeyO', 'toggleObjectsMenu');
-            input.api.on('toggleObjectsMenu', () => this.toggle());
+            this._toggleHandler = () => this.toggle();
+            input.api.on('toggleObjectsMenu', this._toggleHandler);
         }
 
         this.windowManager?.registerKind?.('objects-menu', () => this._buildOptions());
@@ -63,6 +64,15 @@ export class ObjectsMenu {
             'border:2px solid transparent;background-clip:padding-box;}' +
             '.objects-menu-list::-webkit-scrollbar-thumb:hover{background:#66667a;background-clip:padding-box;}';
         document.head.appendChild(style);
+    }
+
+    destroy() {
+        const input = this.grid.modules.get('core.input');
+        if (input?.api && this._toggleHandler) {
+            input.api.off('toggleObjectsMenu', this._toggleHandler);
+            this._toggleHandler = null;
+        }
+        document.getElementById('objects-menu-styles')?.remove();
     }
 
     toggle() {

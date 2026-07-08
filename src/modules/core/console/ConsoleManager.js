@@ -1,7 +1,9 @@
 export class ConsoleManager {
+    // Live module lookups (never cached): hot-swapped modules are always current.
+    get ui() { return this.grid.modules.get('core.ui'); }
+
     constructor(grid) {
         this.grid = grid;
-        this.ui = null;
         this.container = null;
         this.output = null;
         this.input = null;
@@ -19,7 +21,6 @@ export class ConsoleManager {
     }
 
     init(previousCommands = null) {
-        this.ui = this.grid.modules.get('core.ui');
 
         this._createInterface();
         this._registerDefaultCommands();

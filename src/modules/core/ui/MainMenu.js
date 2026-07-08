@@ -1,7 +1,9 @@
 export class MainMenu {
+    // Live module lookups (never cached): hot-swapped modules are always current.
+    get ui() { return this.grid.modules.get('core.ui'); }
+
     constructor(grid) {
         this.grid = grid;
-        this.ui = null;
         this.visible = false;
 
         // UI Elements
@@ -11,7 +13,6 @@ export class MainMenu {
     }
 
     init() {
-        this.ui = this.grid.modules.get('core.ui');
         this.setupInput();
         this.createInterface();
         this.injectStyles();
@@ -23,8 +24,21 @@ export class MainMenu {
             // Unbind existing ESC if any (Console uses it? No, Console uses ` now)
             // But we should check collisions.
             input.api.bind('Escape', 'toggleMainMenu');
-            input.api.on('toggleMainMenu', () => this.toggle());
+            this._toggleHandler = () => this.toggle();
+            input.api.on('toggleMainMenu', this._toggleHandler);
         }
+    }
+
+    destroy() {
+        this._cancelKeyCapture();
+        const input = this.grid.modules.get('core.input');
+        if (input?.api && this._toggleHandler) {
+            input.api.off('toggleMainMenu', this._toggleHandler);
+            this._toggleHandler = null;
+        }
+        this.container?.remove();
+        this.container = null;
+        document.getElementById('grid-menu-styles')?.remove();
     }
 
     toggle() {
