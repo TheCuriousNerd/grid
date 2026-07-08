@@ -1,6 +1,9 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
+import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { Entity } from '../../entities/Entity.js';
 
 /**
@@ -300,10 +303,10 @@ export class FileEntity extends Entity {
     }
 
     is3DModelFile() {
-        const mimeType = this.data.mimeType || '';
+        const mimeType = (this.data.mimeType || '').toLowerCase();
         const name = (this.data.name || '').toLowerCase();
-        return mimeType.includes('gltf') || mimeType.includes('glb') || mimeType.includes('obj')
-            || name.endsWith('.glb') || name.endsWith('.gltf') || name.endsWith('.obj');
+        return ['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx'].some((ext) =>
+            mimeType.includes(ext) || name.endsWith(`.${ext}`));
     }
 
     create3DModelMesh() {
@@ -384,9 +387,19 @@ export class FileEntity extends Entity {
     async _parseModelBlob(blob) {
         const name = (this.data.name || '').toLowerCase();
         const mimeType = (this.data.mimeType || '').toLowerCase();
+        const is = (ext) => name.endsWith(`.${ext}`) || mimeType.includes(ext);
 
-        if (name.endsWith('.obj') || mimeType.includes('obj')) {
+        if (is('obj')) {
             return new OBJLoader().parse(await blob.text());
+        }
+        if (is('stl')) {
+            return this._meshFromGeometry(new STLLoader().parse(await blob.arrayBuffer()));
+        }
+        if (is('ply')) {
+            return this._meshFromGeometry(new PLYLoader().parse(await blob.arrayBuffer()));
+        }
+        if (is('fbx')) {
+            return new FBXLoader().parse(await blob.arrayBuffer(), '');
         }
 
         // glb (binary) and gltf (JSON) both go through GLTFLoader
@@ -398,6 +411,19 @@ export class FileEntity extends Entity {
         } finally {
             URL.revokeObjectURL(url);
         }
+    }
+
+    // STL/PLY parse to raw geometry with no material or scene graph; wrap in
+    // a lit mesh (keeping vertex colors when the file provides them).
+    _meshFromGeometry(geometry) {
+        if (!geometry.attributes.normal) geometry.computeVertexNormals();
+        const material = new THREE.MeshStandardMaterial({
+            color: 0xb8bcc8,
+            roughness: 0.6,
+            metalness: 0.2,
+            vertexColors: !!geometry.attributes.color
+        });
+        return new THREE.Mesh(geometry, material);
     }
 
     // Show the imported model when it's loaded and data.showModel isn't
