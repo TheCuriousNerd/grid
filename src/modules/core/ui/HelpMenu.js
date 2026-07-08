@@ -5,9 +5,10 @@ import { HELP_PAGES, getHelpPage } from './HelpContent.js';
  * documentation: controls, features, and how-tos.
  *
  * Works like a tiny browser: the user opens as many tabs as they want
- * (each showing one help page), the tab strip scrolls horizontally, a
- * search box finds pages by content, and a Home button returns the
- * current tab to the topic index.
+ * (each showing one help page), every tab keeps its own back/forward
+ * history, the tab strip scrolls horizontally, a search box finds pages
+ * by content, and a Home button returns the current tab to the topic
+ * index.
  *
  * Registered as window kind 'help' so a placed-in-world copy can be
  * rebuilt after reload or adopted by peers.
@@ -55,10 +56,17 @@ export class HelpMenu {
         const root = document.createElement('div');
         root.className = 'help-body';
 
+        // Each tab is { history: [pageId, ...], pos } — its own back/forward
+        // stack. Accepts the older { pageId } param shape from persisted
+        // windows as a single-entry history.
         const validId = (id) => id === 'home' || !!getHelpPage(id);
-        const tabs = (Array.isArray(params?.tabs) ? params.tabs : [])
-            .map((t) => ({ pageId: validId(t?.pageId) ? t.pageId : 'home' }));
-        if (!tabs.length) tabs.push({ pageId: 'home' });
+        const tabs = (Array.isArray(params?.tabs) ? params.tabs : []).map((t) => {
+            const history = (Array.isArray(t?.history) ? t.history : [t?.pageId]).filter(validId);
+            if (!history.length) history.push('home');
+            const pos = Math.min(Math.max(0, t?.pos ?? history.length - 1), history.length - 1);
+            return { history, pos };
+        });
+        if (!tabs.length) tabs.push({ history: ['home'], pos: 0 });
 
         root._help = {
             tabs,
@@ -72,7 +80,7 @@ export class HelpMenu {
         this._buildFrame(root);
         this._sync(root);
 
-        return { title: 'Help', content: root, width: 580 };
+        return { title: 'Help', content: root, width: 580, height: 540 };
     }
 
     // Static frame: toolbar (home + search), tab strip, page area.
@@ -81,6 +89,18 @@ export class HelpMenu {
 
         const toolbar = document.createElement('div');
         toolbar.className = 'help-toolbar';
+
+        const backBtn = document.createElement('button');
+        backBtn.className = 'help-nav-btn';
+        backBtn.title = 'Back';
+        backBtn.textContent = '◀';
+        backBtn.onclick = () => this._back(root);
+
+        const fwdBtn = document.createElement('button');
+        fwdBtn.className = 'help-nav-btn';
+        fwdBtn.title = 'Forward';
+        fwdBtn.textContent = '▶';
+        fwdBtn.onclick = () => this._forward(root);
 
         const homeBtn = document.createElement('button');
         homeBtn.className = 'help-home-btn';
@@ -108,7 +128,7 @@ export class HelpMenu {
             }
         };
 
-        toolbar.append(homeBtn, search);
+        toolbar.append(backBtn, fwdBtn, homeBtn, search);
 
         const tabstrip = document.createElement('div');
         tabstrip.className = 'help-tabs';
@@ -116,20 +136,37 @@ export class HelpMenu {
         const page = document.createElement('div');
         page.className = 'help-page';
 
+        // Mouse back/forward buttons navigate the active tab, like a browser.
+        root.addEventListener('mouseup', (e) => {
+            if (e.button === 3) { e.preventDefault(); this._back(root); }
+            if (e.button === 4) { e.preventDefault(); this._forward(root); }
+        });
+
         root.append(toolbar, tabstrip, page);
-        root._els = { search, tabstrip, page };
+        root._els = { search, tabstrip, page, backBtn, fwdBtn };
     }
 
     _sync(root) {
         this._syncParams(root);
+        this._syncNavButtons(root);
         this._renderTabs(root);
         this._renderPage(root);
     }
 
     _syncParams(root) {
         if (!root._paramsRef) return;
-        root._paramsRef.tabs = root._help.tabs.map((t) => ({ pageId: t.pageId }));
+        root._paramsRef.tabs = root._help.tabs.map((t) => ({
+            pageId: t.history[t.pos],
+            history: [...t.history],
+            pos: t.pos
+        }));
         root._paramsRef.active = root._help.active;
+    }
+
+    _syncNavButtons(root) {
+        const tab = root._help.tabs[root._help.active];
+        root._els.backBtn.disabled = tab.pos === 0;
+        root._els.fwdBtn.disabled = tab.pos >= tab.history.length - 1;
     }
 
     _clearQuery(root) {
@@ -139,14 +176,36 @@ export class HelpMenu {
 
     // --- Tab operations ---
 
+    // Navigating drops any forward entries, like a browser.
     _navigate(root, pageId) {
-        root._help.tabs[root._help.active].pageId = pageId;
+        const tab = root._help.tabs[root._help.active];
+        if (tab.history[tab.pos] !== pageId) {
+            tab.history = tab.history.slice(0, tab.pos + 1);
+            tab.history.push(pageId);
+            tab.pos = tab.history.length - 1;
+        }
+        this._clearQuery(root);
+        this._sync(root);
+    }
+
+    _back(root) {
+        const tab = root._help.tabs[root._help.active];
+        if (tab.pos === 0) return;
+        tab.pos -= 1;
+        this._clearQuery(root);
+        this._sync(root);
+    }
+
+    _forward(root) {
+        const tab = root._help.tabs[root._help.active];
+        if (tab.pos >= tab.history.length - 1) return;
+        tab.pos += 1;
         this._clearQuery(root);
         this._sync(root);
     }
 
     _openTab(root, pageId) {
-        root._help.tabs.push({ pageId });
+        root._help.tabs.push({ history: [pageId], pos: 0 });
         root._help.active = root._help.tabs.length - 1;
         this._clearQuery(root);
         this._sync(root);
@@ -155,7 +214,7 @@ export class HelpMenu {
     _closeTab(root, index) {
         const state = root._help;
         state.tabs.splice(index, 1);
-        if (!state.tabs.length) state.tabs.push({ pageId: 'home' });
+        if (!state.tabs.length) state.tabs.push({ history: ['home'], pos: 0 });
         if (index < state.active) state.active -= 1;
         state.active = Math.min(state.active, state.tabs.length - 1);
         this._clearQuery(root);
@@ -173,7 +232,7 @@ export class HelpMenu {
 
             const title = document.createElement('span');
             title.className = 'help-tab-title';
-            title.textContent = this._pageTitle(tab.pageId);
+            title.textContent = this._pageTitle(tab.history[tab.pos]);
 
             const close = document.createElement('span');
             close.className = 'help-tab-close';
@@ -229,12 +288,13 @@ export class HelpMenu {
         }
 
         const tab = state.tabs[state.active];
-        if (tab.pageId === 'home') {
+        const pageId = tab.history[tab.pos];
+        if (pageId === 'home') {
             this._renderHome(root);
             return;
         }
 
-        const pageDef = getHelpPage(tab.pageId);
+        const pageDef = getHelpPage(pageId);
         if (!pageDef) {
             page.innerHTML = '<div class="help-empty">Page not found</div>';
             return;
@@ -407,6 +467,7 @@ export class HelpMenu {
                 display: flex;
                 flex-direction: column;
                 gap: 8px;
+                height: 100%;
                 font-family: 'Inter', system-ui, sans-serif;
             }
 
@@ -414,6 +475,26 @@ export class HelpMenu {
                 display: flex;
                 gap: 8px;
                 align-items: center;
+                flex-shrink: 0;
+            }
+            .help-nav-btn {
+                background: rgba(255,255,255,0.06);
+                border: 1px solid rgba(255,255,255,0.15);
+                color: rgba(255,255,255,0.75);
+                padding: 6px 9px;
+                border-radius: 6px;
+                cursor: pointer;
+                font-size: 10px;
+                line-height: 1.3;
+                flex-shrink: 0;
+            }
+            .help-nav-btn:hover:not(:disabled) {
+                background: rgba(255,255,255,0.15);
+                color: #fff;
+            }
+            .help-nav-btn:disabled {
+                opacity: 0.35;
+                cursor: default;
             }
             .help-home-btn {
                 background: rgba(99,102,241,0.2);
@@ -450,6 +531,7 @@ export class HelpMenu {
                 display: flex;
                 gap: 4px;
                 align-items: center;
+                flex-shrink: 0;
                 border-bottom: 1px solid rgba(255,255,255,0.1);
                 padding-bottom: 6px;
                 overflow-x: auto;
@@ -510,7 +592,8 @@ export class HelpMenu {
             .help-tab-add:hover { background: rgba(255,255,255,0.08); color: #fff; }
 
             .help-page {
-                max-height: 400px;
+                flex: 1 1 auto;
+                min-height: 0;
                 overflow-y: auto;
                 scrollbar-width: thin;
                 scrollbar-color: #555 transparent;
