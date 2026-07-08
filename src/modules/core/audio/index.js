@@ -14,6 +14,7 @@ export default {
         // Bind API
         this.api.playGlobal = this.api.playGlobal.bind(this);
         this.api.playSpatial = this.api.playSpatial.bind(this);
+        this.api.getListener = this.api.getListener.bind(this);
     },
 
     api: {
@@ -23,6 +24,12 @@ export default {
 
         async playSpatial(url, position, volume, refDistance, loop) {
             return await this.manager.playSpatial(url, position, volume, refDistance, loop);
+        },
+
+        // The camera-attached AudioListener — entities that emit positional
+        // audio (media files, etc.) build their THREE audio nodes off this.
+        getListener() {
+            return this.manager.listener;
         }
     }
 };
