@@ -9,6 +9,14 @@ import { NameTag } from '../../entities/NameTag.js';
  * - Folder icon shape when collapsed
  * - Expands to show children in a grid layout
  * - Platform/container style when expanded
+ * - Imported (OS-dropped) folders are amber; folders created inside Grid
+ *   (origin 'grid') are indigo, since their contents exist only in the
+ *   space's blob store rather than on disk somewhere.
+ *
+ * Contents live in data.children (persisted with the entity): an array of
+ * { cid, name, isDirectory, size, mimeType, hash, lastModified, children }.
+ * Expanding spawns transient child entities from that metadata; they are
+ * never tracked as layer content themselves.
  *
  * States:
  * - collapsed: Folder icon, compact
@@ -21,9 +29,12 @@ export class DirectoryEntity extends Entity {
     async onCreate() {
         // Directories hover-bob by default (toggleable in Properties).
         if (this.data.bob === undefined) this.data.bob = true;
+        // Folders that predate the origin flag all came from OS drops.
+        if (!this.data.origin) this.data.origin = 'imported';
+        if (!Array.isArray(this.data.children)) this.data.children = [];
 
-        this.expanded = this.data.expanded || false;
-        this.children = []; // Array of { name, isDirectory, path }
+        this.expanded = false;
+        this.children = this.data.children;
         this.childEntities = []; // Spawned entity IDs
 
         // Create folder mesh
@@ -43,11 +54,19 @@ export class DirectoryEntity extends Entity {
         // Animation state
         this.hoverOffset = Math.random() * Math.PI * 2;
         this.expandProgress = 0;
+
+        // Folders persisted while expanded reopen expanded (fire and
+        // forget — children spawn as their own entities).
+        if (this.data.expanded) {
+            this.expanded = true;
+            this.expand();
+        }
     }
 
     createFolderMesh() {
         const group = new THREE.Group();
-        const color = new THREE.Color(this.data.color || 0xffc107);
+        const color = new THREE.Color(
+            this.data.color || (this.data.origin === 'grid' ? 0x6366f1 : 0xffc107));
 
         // Folder back
         const backGeometry = new THREE.BoxGeometry(0.6, 0.4, 0.05);
@@ -140,8 +159,36 @@ export class DirectoryEntity extends Entity {
     }
 
     setChildren(children) {
-        this.children = children || [];
+        // Mutate the existing array in place: nested transient folders share
+        // their children array with the parent folder's metadata, and that
+        // link must survive (replacing the array would orphan the record).
+        if (Array.isArray(children) && children !== this.children) {
+            this.children.splice(0, this.children.length, ...children);
+        }
         this.updateCountLabel();
+        if (this.expanded) this._refreshExpanded();
+    }
+
+    // Add child metadata (optionally at a specific index). The caller is
+    // responsible for committing the root folder so the change persists.
+    addChild(meta, index = null) {
+        // Backfill a cid for metadata coming from older folders.
+        if (!meta.cid) meta.cid = crypto.randomUUID();
+        if (index === null || index < 0 || index > this.children.length) {
+            this.children.push(meta);
+        } else {
+            this.children.splice(index, 0, meta);
+        }
+        this.setChildren(this.children);
+    }
+
+    // Remove child metadata by cid; returns { meta, index } or null.
+    removeChild(cid) {
+        const index = this.children.findIndex((c) => c.cid === cid);
+        if (index === -1) return null;
+        const [meta] = this.children.splice(index, 1);
+        this.setChildren(this.children);
+        return { meta, index };
     }
 
     onInteract(event) {
@@ -152,26 +199,38 @@ export class DirectoryEntity extends Entity {
 
     toggleExpanded() {
         this.expanded = !this.expanded;
+        this.data.expanded = this.expanded;
 
         if (this.expanded) {
             this.expand();
         } else {
             this.collapse();
         }
+        this._commitRoot();
+    }
+
+    // How close (in world units) a dropped object must be to land inside
+    // this folder: the whole platform while expanded, arm's reach collapsed.
+    captureRadius() {
+        const scaleFactor = Math.max(this.scale.x, this.scale.y, this.scale.z, 0.01);
+        if (this.expanded) {
+            return (this._platformSize() / 2 + 0.4) * scaleFactor;
+        }
+        return 1.2 * scaleFactor;
+    }
+
+    _platformSize() {
+        return Math.ceil(Math.sqrt(Math.max(this.children.length, 1))) * 1.2 + 0.5;
     }
 
     async expand() {
-        if (this.children.length === 0) {
-            console.log('[DirectoryEntity] No children to expand');
-            return;
-        }
-
         // Show child container
         this.childContainer.visible = true;
 
-        // Create platform base
+        // Create platform base (rebuilt on every expand — the child count
+        // may have changed since last time)
         if (!this.platform) {
-            const platformSize = Math.ceil(Math.sqrt(this.children.length)) * 1.2 + 0.5;
+            const platformSize = this._platformSize();
             const platformGeometry = new THREE.BoxGeometry(platformSize, 0.05, platformSize);
             const platformMaterial = new THREE.MeshStandardMaterial({
                 color: 0x2a2a3e,
@@ -184,9 +243,9 @@ export class DirectoryEntity extends Entity {
             this.childContainer.add(this.platform);
 
             // Grid lines on platform
-            const gridHelper = new THREE.GridHelper(platformSize - 0.2, Math.ceil(platformSize), 0x3a3a4e, 0x3a3a4e);
-            gridHelper.position.y = -0.27;
-            this.childContainer.add(gridHelper);
+            this.platformGrid = new THREE.GridHelper(platformSize - 0.2, Math.ceil(platformSize), 0x3a3a4e, 0x3a3a4e);
+            this.platformGrid.position.y = -0.27;
+            this.childContainer.add(this.platformGrid);
         }
 
         // Spawn child entities
@@ -201,53 +260,82 @@ export class DirectoryEntity extends Entity {
 
         // Remove spawned child entities
         this.despawnChildren();
+        this._disposePlatform();
 
         this._emit('collapsed', { id: this.id, name: this.data.name });
     }
 
+    // Re-derive the expanded view after the children changed (platform
+    // size and layout depend on the child count).
+    async _refreshExpanded() {
+        this.despawnChildren();
+        this._disposePlatform();
+        await this.expand();
+    }
+
+    _disposePlatform() {
+        if (this.platform) {
+            this.childContainer.remove(this.platform);
+            this.platform.geometry.dispose();
+            this.platform.material.dispose();
+            this.platform = null;
+        }
+        if (this.platformGrid) {
+            this.childContainer.remove(this.platformGrid);
+            this.platformGrid.geometry.dispose();
+            this.platformGrid.material.dispose();
+            this.platformGrid = null;
+        }
+    }
+
     async spawnChildren() {
         const entities = this.grid?.modules?.get('core.entities');
-        const files = this.grid?.modules?.get('core.files');
         if (!entities) return;
 
-        const cols = Math.ceil(Math.sqrt(this.children.length));
+        const cols = Math.ceil(Math.sqrt(Math.max(this.children.length, 1)));
 
         for (let i = 0; i < this.children.length; i++) {
             const child = this.children[i];
+            if (!child.cid) child.cid = crypto.randomUUID();
             const col = i % cols;
             const row = Math.floor(i / cols);
 
-            const localPos = {
-                x: (col - (cols - 1) / 2) * 1.0,
-                y: 0.3,
-                z: (row - (Math.ceil(this.children.length / cols) - 1) / 2) * 1.0
+            const position = {
+                x: this.position.x + (col - (cols - 1) / 2) * 1.0,
+                y: this.position.y + 0.3,
+                z: this.position.z + (row - (Math.ceil(this.children.length / cols) - 1) / 2) * 1.0
+            };
+
+            // Children are transient views of this folder's metadata: not
+            // tracked as layer content, tagged so drag-out can find their
+            // way back to the folder record.
+            const common = {
+                position,
+                name: child.name,
+                transient: true,
+                parentDir: this.id,
+                childId: child.cid,
+                owner: this.data.owner || null
             };
 
             try {
                 let entity;
                 if (child.isDirectory) {
                     entity = await entities.api.spawn('core:directory', {
-                        position: {
-                            x: this.position.x + localPos.x,
-                            y: this.position.y + localPos.y,
-                            z: this.position.z + localPos.z
-                        },
-                        name: child.name,
-                        path: child.path,
+                        ...common,
+                        origin: child.origin || this.data.origin,
+                        // Shared reference on purpose: edits inside the
+                        // nested folder update this folder's metadata.
+                        children: child.children || (child.children = []),
                         expanded: false
                     });
                 } else {
-                    // For files in directories, we create placeholder file entities
                     entity = await entities.api.spawn('core:file', {
-                        position: {
-                            x: this.position.x + localPos.x,
-                            y: this.position.y + localPos.y,
-                            z: this.position.z + localPos.z
-                        },
-                        name: child.name,
-                        path: child.path,
-                        mimeType: this._getMimeType(child.name),
-                        state: 'local'
+                        ...common,
+                        size: child.size,
+                        mimeType: child.mimeType || this._getMimeType(child.name),
+                        hash: child.hash || null,
+                        lastModified: child.lastModified
                     });
                 }
 
@@ -258,6 +346,22 @@ export class DirectoryEntity extends Entity {
                 console.warn('[DirectoryEntity] Failed to spawn child:', e);
             }
         }
+    }
+
+    // Persist a metadata change: transient nested folders aren't layer
+    // content themselves, so walk up to the outermost (tracked) folder and
+    // commit that.
+    _commitRoot() {
+        const entities = this.grid?.modules?.get('core.entities');
+        let root = this;
+        const seen = new Set();
+        while (root.data?.parentDir && !seen.has(root.id)) {
+            seen.add(root.id);
+            const parent = entities?.api?.get?.(root.data.parentDir);
+            if (!parent) break;
+            root = parent;
+        }
+        this.grid?.modules?.get('core.spaces')?.api?.commitEntityTransform?.(root.id);
     }
 
     despawnChildren() {
@@ -320,13 +424,7 @@ export class DirectoryEntity extends Entity {
     onDestroy() {
         // Despawn all children
         this.despawnChildren();
-
-        // Remove platform
-        if (this.platform) {
-            this.childContainer.remove(this.platform);
-            this.platform.geometry.dispose();
-            this.platform.material.dispose();
-        }
+        this._disposePlatform();
 
         super.onDestroy();
     }
