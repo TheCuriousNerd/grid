@@ -1,6 +1,6 @@
 # Grid MVP Task List
 
-This checklist is based on the current codebase state as of 2026-03-05.
+This checklist is based on the current codebase state as of 2026-07-08. All P0 and P1 items are complete; see "Post-MVP Work Landed" for hardening work finished since.
 
 ## MVP Target (recommended)
 
@@ -28,19 +28,22 @@ Ship a stable **desktop-first (Electron)**, local-first shared-space MVP where u
 Working foundation:
 - Core engine/module loading, scene render loop, input, basic UI overlays
 - Local server + WebSocket + LAN peer discovery
-- Presence broadcasting and avatar spawning
+- Presence broadcasting and avatar spawning (colocation-gated to the shared space)
 - Chat systems (room chat + DM) and party/friends UI
-- Voice signaling and WebRTC pipeline
+- Voice signaling and WebRTC pipeline with spatial audio
 - Layer persistence, remote layer snapshot sync, and permission persistence/routing
-- File drag/drop entity spawning and local file preview for the uploader
+- Owner-authoritative layer sync (visitor edits validated by the layer owner) and P2P-persistent plaza (delta recording + tombstone merge on entry)
+- File drag/drop entity spawning, clipboard paste, image previews, and manifest-based chunked file transfer with a content-addressed blob store (with GC)
+- 3D model file rendering (.glb, .gltf, .obj, .stl, .ply, .fbx) with Show-model toggle
+- Smoothed movement, rebindable keybinds, background liveness (engine keeps ticking while hidden/minimized)
 - Production build succeeds (`npm run build`)
 - Automated smoke checks for core networking routes (`npm run smoke:test`)
 
-Main gaps blocking MVP quality:
-- Bundle size/chunking and Electron security hardening remain open
-- Permissions are still layer-centric and not yet a full object/file policy model
-- Blob store has no garbage collection (orphaned blobs accumulate)
+Main remaining gaps:
+- Bundle size/chunking and Electron security hardening remain open (`nodeIntegration: true`, `contextIsolation: false`)
+- Permissions are layer-centric (owner-scoped levels, public/private visibility, revoke hard-lock, kick) but not yet a full object/file policy model
 - Cross-server discovery on one machine needs a manually shared presence file; real-LAN UDP discovery is unverified on separate hardware
+- Plaza merge edge case: a node offline during a remove that later serves the only sync response can resurrect the removed entity (tombstone eventually propagates via any merge contact)
 
 ## P0 (Must Have Before MVP)
 
@@ -122,18 +125,33 @@ Done when:
 Done when:
 - Non-default host/port can be configured without code edits
 
+## Post-MVP Work Landed (since P0/P1 completion)
+
+- [x] Blob store garbage collection (`POST /api/storage/blobs/gc`, keep-list + grace period, triggered by FileManager after boot)
+- [x] Module cleanup: network panel UI extracted from NetworkManager into `ui/NetworkPanel.js`; ChatManager naming deduped (`network/RoomChatManager.js`, `chat/DirectMessageManager.js`)
+- [x] Layer visibility/permissions over network: colocation-gated presence, owner-scoped permission levels, `visibility: 'public'` layers, revoke hard-locks (explicit deny) and bounces active visitors, owner kick without permission change
+- [x] Plaza P2P persistence: per-node `plaza_state.json` delta recording (even while away/offline), two-way merge with tombstones on plaza entry
+- [x] Dynamic layers with Space Map management window (including Clear that persists as empty)
+- [x] 3D model import and rendering (.glb, .gltf, .obj, .stl, .ply, .fbx) with Show-model toggle, scene lighting, whole-bounds click detection
+- [x] Clipboard paste into world (images and text spawn as file entities); file previews survive restarts, transfers, and layer round trips
+- [x] Movement polish (velocity smoothing, sprint, normalized diagonals) and rebindable keybinds with persistence and a MainMenu editor
+- [x] Background liveness: engine ticks via Web Worker while the tab is hidden; Electron disables background throttling
+
 ## P2 (Post-MVP / Growth)
 
-- [ ] Performance pass on bundle size/chunking
+- [ ] Real-LAN UDP discovery validation on separate physical hardware
+- [ ] Performance pass on bundle size/chunking (~1MB single chunk today)
 - [ ] Electron security hardening (`contextIsolation`, preload bridge, tighten node integration)
 - [ ] Deep permissions model completion (friends-only visibility checks, full policy matrix, object/file-level rules)
 - [ ] Multi-provider file reseeding/resume/cross-network bridging
-- [ ] WebXR, model pipeline depth, richer extension/module system parity with docs
+- [ ] Plaza merge hardening (close the offline-node tombstone resurrection edge case)
+- [ ] WebXR, richer extension/module system parity with docs
+- [ ] UI monolith cleanup (MainMenu.js ~930 lines) and boot log noise reduction
 
 ## Recommended Execution Order
 
-All P0 items are complete. Next:
+All P0 and P1 items are complete; blob GC and module cleanup have landed. Next:
 
-1. Blob store garbage collection + real-LAN discovery validation on separate hardware
-2. Module cleanup (extract the network panel UI out of NetworkManager, dedupe ChatManager naming)
-3. P2 Electron hardening, performance, and expansion features
+1. Real-LAN discovery validation on separate hardware
+2. P2 Electron hardening and bundle chunking
+3. Expansion features (deep permissions, multi-provider files, WebXR)

@@ -1,6 +1,6 @@
 # Grid
 
-A local-first 3D spatial environment where you navigate, place, and interact with apps, models, desktops, and files in space. Built for desktop (Electron), browser, and WebXR.
+A local-first 3D spatial environment where you navigate, place, and interact with apps, models, desktops, and files in space. Built for desktop (Electron) and browser, with WebXR planned.
 
 ---
 
@@ -8,8 +8,8 @@ A local-first 3D spatial environment where you navigate, place, and interact wit
 
 Grid reimagines computing as a spatial experience. Instead of windows trapped on a flat screen, your applications, files, and tools exist in a navigable 3D space you control.
 
-- **Place anything in space** — Apps, 3D models, remote desktops, files, or custom objects
-- **Connect with others** — Host your space or join others on your local network or online
+- **Place anything in space** — 3D models, files, primitives, and custom objects (apps and remote desktops planned)
+- **Connect with others** — Host your space or join others on your local network
 - **Extend everything** — The entire system is modular; swap out core components or add new ones
 - **Own your data** — Local-first architecture means your space lives on your machine
 
@@ -40,10 +40,13 @@ Grid reimagines computing as a spatial experience. Instead of windows trapped on
 | Runtime | Node.js |
 | 3D Engine | Three.js |
 | Desktop | Electron |
-| XR | WebXR API |
-| Remote Desktop | RustDesk |
-| Sync | CRDTs (Yjs) |
-| Networking | WebRTC, mDNS |
+| Build | Vite |
+| Backend | Express + WebSocket (ws) |
+| Voice | WebRTC (spatial audio, voice activity detection) |
+| LAN Discovery | UDP broadcast |
+| Identity | ECDSA keypairs (signed messages) |
+| XR *(planned)* | WebXR API |
+| Remote Desktop *(planned)* | RustDesk |
 
 ---
 
@@ -55,9 +58,6 @@ Grid reimagines computing as a spatial experience. Instead of windows trapped on
 node >= 18.0.0
 npm >= 9.0.0
 ```
-
-For remote desktop streaming:
-- [RustDesk](https://rustdesk.com/) installed on machines you want to access
 
 ### Installation
 
@@ -98,10 +98,10 @@ Custom network endpoint (browser/Electron query params):
 
 | Concept | Description |
 |---------|-------------|
-| **Space** | A 3D environment containing entities. You have a personal space that can be shared. |
-| **Entity** | Anything placed in space — apps, models, files, desktops. Has position, rotation, scale, behavior. |
+| **Space / Layer** | A 3D environment containing entities. You have personal layers that can be shared, plus the communal plaza. |
+| **Entity** | Anything placed in space — models, files, primitives, avatars. Has position, rotation, scale, behavior. |
 | **Module** | A unit of functionality. Everything in Grid is a module, including core features. |
-| **Portal** | A connection point to another space (local network or online). |
+| **Portal** | A connection point to another space (planned). |
 
 ### Everything is a Module
 
@@ -115,7 +115,7 @@ Grid follows a fully modular architecture. Core functionality like scene renderi
 │  └────────────────────────────────────────────────────────┘ │
 │       │           │           │           │           │     │
 │  ┌────▼───┐  ┌────▼───┐  ┌────▼───┐  ┌────▼───┐  ┌────▼───┐ │
-│  │ Scene  │  │Entities│  │ Input  │  │Network │  │Desktops│ │
+│  │ Scene  │  │Entities│  │ Input  │  │Network │  │ Files  │ │
 │  │ Module │  │ Module │  │ Module │  │ Module │  │ Module │ │
 │  └────────┘  └────────┘  └────────┘  └────────┘  └────────┘ │
 │       ▲           ▲           ▲           ▲           ▲     │
@@ -135,36 +135,24 @@ Modules can:
 
 See [MODULE_SYSTEM.md](./docs/MODULE_SYSTEM.md) for the full specification.
 
-### Remote Desktops via RustDesk
-
-Grid integrates with RustDesk to stream and control remote computers as entities in your space.
-
-```
-┌──────────────────────────────────────────────────┐
-│                   Grid Space                     │
-│  ┌─────────┐  ┌─────────┐  ┌─────────┐           │
-│  │Desktop 1│  │Desktop 2│  │Desktop 3│           │
-│  │ (local) │  │  (LAN)  │  │(remote) │           │
-│  └────┬────┘  └────┬────┘  └────┬────┘           │
-└───────┼────────────┼────────────┼────────────────┘
-        │            │            │
-        ▼            ▼            ▼
-   ┌─────────────────────────────────┐
-   │      RustDesk Protocol          │
-   │  (P2P, NAT traversal, relay)    │
-   └─────────────────────────────────┘
-```
-
-Each desktop entity renders the remote screen as a texture, forwards input, and can be shared with other users in your space.
-
 ### Local-First & Multiplayer
 
 Your space is the source of truth. When connecting with others:
 
-1. **Discovery** — Find spaces via mDNS (local) or signaling server (online)
-2. **Connection** — Peer-to-peer WebRTC connections
-3. **Sync** — CRDT-based state replication for conflict-free collaboration
-4. **Presence** — Real-time cursor/avatar positions
+1. **Discovery** — Local servers find each other via UDP broadcast on the LAN
+2. **Connection** — Peers exchange ECDSA-signed messages over WebSocket
+3. **Sync** — Owner-authoritative layer sync: visitors' edits are routed to the layer owner, permission-checked, applied, and rebroadcast. The communal plaza is P2P-persistent — every node records plaza deltas and nodes merge state (union-by-id with tombstones) on entry, so the plaza only goes down if all nodes go down.
+4. **Presence** — Real-time avatar positions, colocation-gated so you only see users in the same space
+5. **Files** — File entities sync as manifests (hash/size/mime/owner); bytes transfer in chunks with SHA-256 verification into a content-addressed blob store, and downloaders become re-seeders
+6. **Voice** — WebRTC voice calls with spatial audio and voice activity detection
+
+### Permissions
+
+Layers have per-user permission levels (owner/editor/viewer) with public/private visibility. Grants and revokes propagate over the network, persist across restarts, and are enforced owner-side — a revoke bounces the visitor back to the plaza, and owners can kick visitors without changing permissions. See [PERMISSIONS.md](./docs/PERMISSIONS.md).
+
+### Remote Desktops via RustDesk *(planned)*
+
+Grid will integrate with RustDesk to stream and control remote computers as entities in your space — each desktop entity rendering the remote screen as a texture, forwarding input, and shareable with other users. Not yet implemented.
 
 ### Platform Support
 
@@ -173,11 +161,9 @@ Your space is the source of truth. When connecting with others:
 │              Grid Core                  │
 ├─────────────┬─────────────┬─────────────┤
 │   Electron  │   Browser   │    WebXR    │
-│   Adapter   │   Adapter   │   Adapter   │
+│  (primary)  │  (working)  │  (planned)  │
 └─────────────┴─────────────┴─────────────┘
 ```
-
-Each adapter handles platform-specific input, rendering context, and APIs while sharing the core logic.
 
 ---
 
@@ -186,62 +172,82 @@ Each adapter handles platform-specific input, rendering context, and APIs while 
 ```
 grid/
 ├── src/
-│   ├── core/           # Core runtime, module loader
-│   ├── modules/        # Built-in modules
-│   │   ├── scene/      # Three.js scene management
-│   │   ├── entities/   # Entity system
-│   │   ├── input/      # Input handling (mouse, keyboard, XR)
-│   │   ├── network/    # P2P, WebRTC, sync
-│   │   ├── desktops/   # RustDesk integration
-│   │   ├── ui/         # Spatial and overlay UI
-│   │   └── ...
-│   └── platforms/      # Platform adapters (electron, web, xr)
-├── modules/            # User-installed modules
-├── public/             # Static assets
-├── electron/           # Electron main process
-├── docs/               # Documentation
-│   ├── MODULE_SYSTEM.md
-│   └── PERMISSIONS.md
-└── shared/             # Shared types and utilities
+│   ├── main.js             # Entry point - initializes Engine
+│   ├── core/               # Engine, ModuleManager (module loader + event bus)
+│   └── modules/core/       # Built-in core modules
+│       ├── scene/          # Three.js scene, camera, rendering
+│       ├── entities/       # Entity system, spawning
+│       ├── input/          # Keyboard, mouse, rebindable keybinds
+│       ├── network/        # WebSocket messaging, signed messages, room chat
+│       ├── spaces/         # Space/layer management, plaza sync, permissions
+│       ├── presence/       # Real-time presence, avatars
+│       ├── files/          # File/model entities, drag-drop, blob transfer
+│       ├── voice/          # WebRTC voice chat, spatial audio, VAD
+│       ├── chat/           # Direct messaging
+│       ├── permissions/    # Layer-based permission system
+│       ├── storage/        # Persistence, file operations
+│       ├── crypto/         # ECDSA key generation, signing
+│       ├── users/          # User profiles, crypto-based identity
+│       ├── ui/             # Menus, windows, network panel, notifications
+│       └── console/        # In-game console
+├── electron/               # Electron main process
+├── server/                 # Express + WebSocket backend, UDP peer discovery
+├── scripts/                # Smoke tests
+├── public/                 # Static assets
+└── docs/                   # Documentation
 ```
 
 ---
 
 ## Roadmap
 
-### Phase 1: Foundation
-- [ ] Core 3D navigation and camera controls
-- [ ] Entity system with placement and manipulation
-- [ ] Module loader and permission system
-- [ ] File entity (drag files into space)
-- [ ] Persistent spaces (save/load)
+### Phase 1: Foundation ✅
+- [x] Core 3D navigation and camera controls (velocity smoothing, sprint, rebindable keybinds)
+- [x] Entity system with placement and manipulation (spawn, move, clone, delete, right-click menus)
+- [x] Module loader and permission system
+- [x] File entity (drag files into space, paste from clipboard, image previews)
+- [x] Persistent spaces (save/load, per-layer state restored on restart)
 
-### Phase 2: Desktop Integration
+### Phase 2: Multiplayer ✅ *(mostly)*
+- [x] Local network discovery (UDP broadcast between servers)
+- [x] Peer connections with signed messages (WebSocket)
+- [x] Shared state sync (owner-authoritative layer sync; P2P-persistent plaza with tombstone merge)
+- [x] Multi-user presence and avatars (colocation-gated)
+- [x] Text chat (room chat + direct messages) and friends list
+- [x] Voice calls (WebRTC, spatial audio, voice activity detection)
+- [x] Shared file transfer (manifest-based, chunked, SHA-256 verified, content-addressed blob store with re-seeding)
+- [x] Layer permissions over the network (grant/revoke/kick, public/private visibility)
+- [ ] LAN discovery validated on separate physical machines
+- [ ] CRDT-based sync (current sync is owner-authoritative snapshots/deltas)
+
+### Phase 3: Desktop Integration
 - [ ] RustDesk integration for remote desktops
 - [ ] Multi-desktop management
 - [ ] Input forwarding (keyboard, mouse)
 - [ ] Clipboard sync between desktops
-
-### Phase 3: Multiplayer
-- [ ] Local network discovery (mDNS)
-- [ ] WebRTC peer connections
-- [ ] CRDT state sync
-- [ ] Multi-user presence and avatars
-- [ ] Screen sharing via RustDesk
+- [ ] Screen sharing
 
 ### Phase 4: Extensibility
-- [ ] Module API (entities, UI, events)
-- [ ] Permission request flow
+- [x] Module API (entities, UI, events, lifecycle hooks)
+- [x] Layer-based permission grants and enforcement
+- [ ] Full object/file-level permission policy model
 - [ ] In-space module sharing
 - [ ] Module registry/discovery
 
 ### Phase 5: XR & Beyond
+- [x] 3D model import (.glb, .gltf, .obj, .stl, .ply, .fbx)
+- [x] Spatial audio (voice)
 - [ ] WebXR controller support
 - [ ] Hand tracking
-- [ ] 3D model import (.glb, .gltf)
-- [ ] Spatial audio
 - [ ] Portal navigation between spaces
 - [ ] Online space federation
+
+### Hardening (post-MVP)
+- [ ] Electron security hardening (contextIsolation, preload bridge)
+- [ ] Bundle size/chunking performance pass
+- [ ] Multi-provider file reseeding/resume
+
+See [MVP_TASK_LIST.md](./docs/MVP_TASK_LIST.md) for the detailed MVP checklist — all P0 and P1 items are complete.
 
 ---
 
@@ -252,6 +258,7 @@ grid/
 | [MODULE_SYSTEM.md](./docs/MODULE_SYSTEM.md) | Module architecture, dependencies, core replacement |
 | [PERMISSIONS.md](./docs/PERMISSIONS.md) | Complete permission reference (100+ permissions) |
 | [EXTENSION_API.md](./docs/EXTENSION_API.md) | API reference for module developers |
+| [MVP_TASK_LIST.md](./docs/MVP_TASK_LIST.md) | MVP scope and task checklist (source of truth for status) |
 | [SMOKE_TESTS.md](./docs/SMOKE_TESTS.md) | Quick validation flow for core MVP networking paths |
 
 ---
@@ -261,9 +268,10 @@ grid/
 Contributions welcome. Please open an issue to discuss significant changes before submitting a PR.
 
 Areas where help is needed:
-- WebXR testing and controller mappings
+- LAN discovery testing on real multi-machine networks
 - RustDesk protocol integration
-- CRDT sync optimization
+- WebXR testing and controller mappings
+- Electron security hardening
 - Documentation and examples
 
 ---
