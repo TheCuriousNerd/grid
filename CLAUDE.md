@@ -108,6 +108,7 @@ Entities are game objects with position, rotation, scale, and custom behavior:
 - **Space/Ctrl** - Up/Down
 - **Mouse** - Camera look
 - **Escape** - Main menu
+- **H** - Help window (docs, controls, features)
 
 ### Storage API (Port 312)
 
