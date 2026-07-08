@@ -179,7 +179,14 @@ export function startServer(preferredPort = 312, customDataDir = null) {
         }
 
         res.setHeader('Content-Type', 'application/octet-stream');
-        res.sendFile(blobPath(hash));
+        // Serve relative to BLOB_DIR: with an absolute path, sendFile treats
+        // any dotted directory in it (e.g. a .claude worktree checkout) as a
+        // hidden file and 404s the blob.
+        res.sendFile(hash, { root: BLOB_DIR }, (err) => {
+            if (err && !res.headersSent) {
+                res.status(err.status || 500).json({ error: 'Blob read failed' });
+            }
+        });
     });
 
     // WebSocket Server
