@@ -23,8 +23,6 @@ export class ObjectsMenu {
     constructor(grid, windowManager) {
         this.grid = grid;
         this.windowManager = windowManager;
-        this.win = null;
-        this.listEl = null;
     }
 
     init() {
@@ -38,7 +36,13 @@ export class ObjectsMenu {
 
         this.windowManager?.registerKind?.('objects-menu', () => this._buildOptions());
 
-        const refresh = () => this._renderList();
+        // Refresh every objects-menu list on screen — the desktop copy and
+        // any placed-in-world copies all update together.
+        const refresh = () => {
+            for (const listEl of document.querySelectorAll('.objects-menu-list')) {
+                this._renderList(listEl);
+            }
+        };
         this.grid.modules.on('entity:spawned', refresh);
         this.grid.modules.on('entity:removed', refresh);
         this.grid.modules.on('space:loaded', refresh);
@@ -61,18 +65,20 @@ export class ObjectsMenu {
         document.head.appendChild(style);
     }
 
-    _isOpen() {
-        return !!this.win && this.windowManager.windows.has(this.win);
-    }
-
     toggle() {
-        if (this._isOpen()) {
-            this.win.close();
-            this.win = null;
+        // O toggles the desktop copy only. A copy placed into 3D space has
+        // an entityId; those are left untouched, so pressing O never
+        // retracts a window someone parked in the world — it just opens a
+        // fresh desktop one alongside it.
+        const desktopWin = [...this.windowManager.windows].find(
+            (w) => w.kind === 'objects-menu' && !w.entityId
+        );
+        if (desktopWin) {
+            desktopWin.close();
             return;
         }
 
-        this.win = this.windowManager.create({
+        this.windowManager.create({
             ...this._buildOptions(),
             x: window.innerWidth - 320,
             y: 90,
@@ -86,8 +92,7 @@ export class ObjectsMenu {
         const content = document.createElement('div');
         content.className = 'objects-menu-list';
         content.style.cssText = 'max-height:320px;overflow-y:auto;margin:-4px -6px;padding-right:2px;';
-        this.listEl = content;
-        this._renderList();
+        this._renderList(content);
 
         return {
             title: 'Objects',
@@ -103,11 +108,11 @@ export class ObjectsMenu {
             || typeName.charAt(0).toUpperCase() + typeName.slice(1);
     }
 
-    _renderList() {
-        // The element is still detached while the window is being built;
-        // rendering into it is fine — WindowManager attaches it right after.
-        if (!this.listEl) return;
-        this.listEl.innerHTML = '';
+    _renderList(listEl) {
+        // Called both at build time (element still detached — fine) and on
+        // live refresh with an on-screen element.
+        if (!listEl) return;
+        listEl.innerHTML = '';
 
         const entities = this.grid.modules.get('core.entities');
         const all = (entities?.api?.getAll?.() || [])
@@ -118,7 +123,7 @@ export class ObjectsMenu {
             const empty = document.createElement('div');
             empty.textContent = 'No objects in this space';
             empty.style.cssText = 'color:#888;padding:8px 6px;text-align:center;';
-            this.listEl.appendChild(empty);
+            listEl.appendChild(empty);
             return;
         }
 
@@ -155,7 +160,7 @@ export class ObjectsMenu {
                 });
             });
 
-            this.listEl.appendChild(row);
+            listEl.appendChild(row);
         }
     }
 }
