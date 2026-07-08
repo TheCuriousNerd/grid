@@ -169,6 +169,11 @@ export class PresenceManager {
         // Update position from camera
         this._updateLocalPositionFromCamera();
 
+        // Advertise our layer list so peers can build dynamic "Enter Layer"
+        // menus. Recomputed each broadcast: layers are few and this avoids
+        // depending on spaces being loaded before presence at init time.
+        this.localPresence.layers = this._getLayerListSnapshot();
+
         network.api.broadcast({
             type: 'presence',
             payload: {
@@ -198,6 +203,14 @@ export class PresenceManager {
         const yaw = camera.rotation.y;
         const pitch = camera.rotation.x;
         this.localPresence.gaze.pitch = pitch;
+    }
+
+    // Lean {id, name} list of our personal layers, broadcast with presence.
+    _getLayerListSnapshot() {
+        const spaces = this.grid.modules.get('core.spaces');
+        const layers = spaces?.api?.listLayers?.();
+        if (!Array.isArray(layers)) return [];
+        return layers.map(l => ({ id: l.id, name: l.name }));
     }
 
     _getActivitySnapshot() {
