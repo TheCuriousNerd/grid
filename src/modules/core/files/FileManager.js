@@ -415,6 +415,8 @@ export class FileManager {
             'gltf': 'model/gltf+json',
             'obj': 'model/obj',
             'fbx': 'model/fbx',
+            'stl': 'model/stl',
+            'ply': 'model/ply',
 
             // Archives
             'zip': 'application/zip',
