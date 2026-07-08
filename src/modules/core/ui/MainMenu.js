@@ -60,7 +60,6 @@ export class MainMenu {
 
         const items = [
             { id: 'spaces', label: 'Spaces & Layers', icon: 'layers' },
-            { id: 'network', label: 'Network', icon: 'wifi' },
             { id: 'keybinds', label: 'Keybinds', icon: 'keyboard' },
             { id: 'settings', label: 'Settings', icon: 'settings' },
             { id: 'modules', label: 'Module Manager', icon: 'extension' }
@@ -118,11 +117,6 @@ export class MainMenu {
                 title.textContent = 'Spaces & Layers';
                 this.contentArea.appendChild(title);
                 this.renderSpacesContent();
-                break;
-            case 'network':
-                title.textContent = 'Network';
-                this.contentArea.appendChild(title);
-                this.renderNetworkContent();
                 break;
             case 'keybinds':
                 title.textContent = 'Keybinds';
@@ -342,226 +336,6 @@ export class MainMenu {
         this.contentArea.appendChild(layerControls);
     }
 
-    renderNetworkContent() {
-        const net = this.grid.modules.get('core.network');
-
-        if (!net || !net.api) {
-            this.contentArea.innerHTML = '<p class="mm-error">Network module not available</p>';
-            return;
-        }
-
-        const status = net.api.getConnectionStatus();
-        const metrics = net.api.getMetrics ? net.api.getMetrics() : {};
-        const health = metrics.health || net.api.getConnectionHealth?.();
-        const peers = net.api.getPeers();
-        const discoverable = net.api.getDiscoverable();
-
-        // Connection Status
-        const statusPanel = document.createElement('div');
-        statusPanel.className = 'mm-panel';
-
-        const statusColor = health === 'good' ? '#00e676' :
-            health === 'unstable' ? '#ffb300' :
-            (status === 'connecting' || status === 'reconnecting') ? '#ffb300' : '#ff5252';
-        const statusLabel = health === 'good' ? 'Good' :
-            health === 'unstable' ? 'Unstable' :
-            status ? status.charAt(0).toUpperCase() + status.slice(1) : 'Unknown';
-        const latencyText = metrics.latencyMs !== null ? `${metrics.latencyMs} ms` : '--';
-        const jitterText = `${metrics.jitterMs ?? 0} ms`;
-        const lossText = `${metrics.packetLoss ?? 0}%`;
-
-        statusPanel.innerHTML = `
-            <div class="mm-network-status">
-                <div class="mm-status-indicator" style="background: ${statusColor}; box-shadow: 0 0 8px ${statusColor}40;"></div>
-                <span class="mm-status-text">${statusLabel}</span>
-            </div>
-            <p class="mm-desc">Local network peer discovery and communication.</p>
-            <div class="mm-metrics-row">
-                <div class="mm-metric">
-                    <span>Latency</span>
-                    <strong>${latencyText}</strong>
-                </div>
-                <div class="mm-metric">
-                    <span>Jitter</span>
-                    <strong>${jitterText}</strong>
-                </div>
-                <div class="mm-metric">
-                    <span>Packet loss</span>
-                    <strong>${lossText}</strong>
-                </div>
-            </div>
-            <div class="mm-toggle-row">
-                <span>Discoverable</span>
-                <label class="mm-toggle">
-                    <input type="checkbox" id="discoverable-toggle" ${discoverable ? 'checked' : ''}>
-                    <span class="mm-toggle-slider"></span>
-                </label>
-            </div>
-            <div class="mm-network-actions">
-                <button class="mm-btn" id="mm-network-retry">Retry now</button>
-                <button class="mm-btn secondary" id="mm-network-diagnostics">Diagnostics</button>
-            </div>
-        `;
-        this.contentArea.appendChild(statusPanel);
-
-        // Add event listener for toggle
-        const toggle = statusPanel.querySelector('#discoverable-toggle');
-        toggle.onchange = async () => {
-            await net.api.setDiscoverable(toggle.checked);
-        };
-
-        const retryBtn = statusPanel.querySelector('#mm-network-retry');
-        retryBtn.onclick = () => net.api.retryConnection?.();
-        const diagBtn = statusPanel.querySelector('#mm-network-diagnostics');
-        diagBtn.onclick = () => net.api.openDiagnostics?.();
-
-        // Peer List
-        const peerSection = document.createElement('div');
-        peerSection.className = 'mm-section';
-
-        const peerHeader = document.createElement('h3');
-        peerHeader.textContent = `Peers (${peers.length})`;
-        peerHeader.className = 'mm-subsection-title';
-        peerSection.appendChild(peerHeader);
-
-        const peerList = document.createElement('div');
-        peerList.className = 'mm-list';
-        const qualityByPeer = new Map((net.api.getPeerQuality?.() || []).map(q => [q.peerId, q]));
-
-        if (peers.length === 0) {
-            peerList.innerHTML = '<div class="mm-empty">No peers discovered yet...</div>';
-        } else {
-            peers.forEach(peer => {
-                const row = document.createElement('div');
-                row.className = 'mm-list-item mm-peer-row';
-                row.style.cursor = 'context-menu';
-                row.innerHTML = `
-                    <div class="mm-peer-info">
-                        <strong>${peer.name || 'Unknown'}</strong>
-                        ${peer.machineId ? `<span class="mm-peer-id">ID: ${peer.machineId.substr(0, 8)}</span>` : ''}
-                    </div>
-                `;
-
-                // Right-click for context menu
-                row.addEventListener('contextmenu', (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    this._showPeerContextMenu(e.clientX, e.clientY, peer);
-                });
-
-                const quality = qualityByPeer.get(peer.id);
-                if (quality) {
-                    const indicator = this._renderQualityBadge(quality.quality);
-                    row.appendChild(indicator);
-                }
-
-                const pingBtn = document.createElement('button');
-                pingBtn.textContent = 'Ping';
-                pingBtn.className = 'mm-btn';
-                pingBtn.onclick = (e) => {
-                    e.stopPropagation();
-                    net.api.pingPeer(peer.id);
-                };
-                row.appendChild(pingBtn);
-
-                peerList.appendChild(row);
-            });
-        }
-
-        peerSection.appendChild(peerList);
-        this.contentArea.appendChild(peerSection);
-
-        // Recent Connections Section
-        const recentConnections = net.api.getRecentConnections?.() || [];
-        if (recentConnections.length > 0) {
-            const recentSection = document.createElement('div');
-            recentSection.className = 'mm-section';
-
-            const recentHeader = document.createElement('h3');
-            recentHeader.textContent = `Recent Connections (${recentConnections.length})`;
-            recentHeader.className = 'mm-subsection-title';
-            recentSection.appendChild(recentHeader);
-
-            const recentList = document.createElement('div');
-            recentList.className = 'mm-list';
-
-            recentConnections.slice(0, 10).forEach(recent => {
-                const row = document.createElement('div');
-                row.className = 'mm-list-item mm-peer-row';
-                row.style.cursor = 'context-menu';
-
-                // Format last seen time
-                const lastSeenDate = new Date(recent.lastSeen);
-                const timeAgo = this._formatTimeAgo(lastSeenDate);
-
-                row.innerHTML = `
-                    <div class="mm-peer-info">
-                        <strong>${recent.name || 'Unknown'}</strong>
-                        <span class="mm-peer-id">${timeAgo}</span>
-                    </div>
-                `;
-
-                // Right-click for context menu
-                row.addEventListener('contextmenu', (e) => {
-                    e.preventDefault();
-                    e.stopPropagation();
-                    this._showPeerContextMenu(e.clientX, e.clientY, recent);
-                });
-
-                // Enter Layer button
-                const enterBtn = document.createElement('button');
-                enterBtn.textContent = 'Enter Layer';
-                enterBtn.className = 'mm-btn';
-                enterBtn.onclick = async (e) => {
-                    e.stopPropagation();
-                    const spaces = this.grid.modules.get('core.spaces');
-                    if (spaces?.api?.enterUserLayer) {
-                        await spaces.api.enterUserLayer(recent.publicKey, 0);
-                    }
-                };
-                row.appendChild(enterBtn);
-
-                recentList.appendChild(row);
-            });
-
-            recentSection.appendChild(recentList);
-            this.contentArea.appendChild(recentSection);
-        }
-    }
-
-    // Format time ago helper
-    _formatTimeAgo(date) {
-        const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
-        if (seconds < 60) return 'Just now';
-        const minutes = Math.floor(seconds / 60);
-        if (minutes < 60) return `${minutes}m ago`;
-        const hours = Math.floor(minutes / 60);
-        if (hours < 24) return `${hours}h ago`;
-        const days = Math.floor(hours / 24);
-        return `${days}d ago`;
-    }
-
-    _renderQualityBadge(level) {
-        const container = document.createElement('div');
-        container.className = 'gn-quality-bars';
-        const colors = {
-            good: '#22c55e',
-            warning: '#f59e0b',
-            poor: '#ef4444'
-        };
-        const activeColor = colors[level] || colors.good;
-        const heights = level === 'good' ? [6, 10, 14] : level === 'warning' ? [6, 10, 10] : [6, 6, 6];
-        heights.forEach(h => {
-            const bar = document.createElement('div');
-            bar.className = 'gn-quality-bar';
-            bar.style.height = `${h}px`;
-            bar.style.background = activeColor;
-            container.appendChild(bar);
-        });
-        container.title = `Quality: ${level}`;
-        return container;
-    }
-
     renderKeybindsContent() {
         const input = this.grid.modules.get('core.input');
 
@@ -729,23 +503,6 @@ export class MainMenu {
         this.contentArea.appendChild(list);
     }
 
-    // Show context menu for a peer
-    _showPeerContextMenu(x, y, peer) {
-        const ui = this.grid.modules.get('core.ui');
-        const net = this.grid.modules.get('core.network');
-        if (!ui?.api?.showContextMenu || !net?.api?.buildPeerContextMenu) return;
-
-        const { menuItems, publicKey } = net.api.buildPeerContextMenu(peer, {
-            onAction: (action) => {
-                if (action === 'disconnect') {
-                    this.renderContent(); // Refresh the view
-                }
-            }
-        });
-
-        ui.api.showContextMenu(x, y, menuItems, { peer, publicKey });
-    }
-
     injectStyles() {
         if (document.getElementById('grid-menu-styles')) return;
 
@@ -899,52 +656,6 @@ export class MainMenu {
             }
             button.danger:hover { background: rgba(200, 50, 50, 0.4); }
 
-            .mm-network-status {
-                display: flex;
-                align-items: center;
-                gap: 12px;
-                margin-bottom: 12px;
-            }
-            .mm-network-actions {
-                display: flex;
-                gap: 10px;
-                margin-top: 8px;
-            }
-            .mm-btn.secondary {
-                background: rgba(255,255,255,0.06);
-                border-color: rgba(255,255,255,0.15);
-            }
-            .mm-metrics-row {
-                display: flex;
-                gap: 10px;
-                margin: 12px 0;
-            }
-            .mm-metric {
-                flex: 1;
-                background: rgba(255,255,255,0.04);
-                border: 1px solid rgba(255,255,255,0.08);
-                border-radius: 10px;
-                padding: 8px;
-            }
-            .mm-metric span {
-                display: block;
-                font-size: 11px;
-                color: rgba(255,255,255,0.6);
-                margin-bottom: 4px;
-            }
-            .mm-metric strong {
-                font-size: 14px;
-                color: #fff;
-            }
-            .mm-status-indicator {
-                width: 10px;
-                height: 10px;
-                border-radius: 50%;
-            }
-            .mm-status-text {
-                font-weight: 600;
-                font-size: 14px;
-            }
             .mm-desc {
                 color: rgba(255,255,255,0.5);
                 font-size: 13px;
@@ -952,23 +663,6 @@ export class MainMenu {
             }
             .mm-section {
                 margin-top: 24px;
-            }
-            .mm-subsection-title {
-                font-size: 12px;
-                text-transform: uppercase;
-                letter-spacing: 1px;
-                color: rgba(255,255,255,0.4);
-                margin: 0 0 12px 0;
-            }
-            .mm-peer-info {
-                display: flex;
-                flex-direction: column;
-                gap: 2px;
-            }
-            .mm-peer-id {
-                font-size: 11px;
-                color: rgba(255,255,255,0.4);
-                font-family: monospace;
             }
             .mm-empty {
                 text-align: center;
