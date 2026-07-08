@@ -26,10 +26,12 @@ export default {
         this.api.register = this.api.register.bind(this);
         this.api.getSpaces = this.api.getSpaces.bind(this);
         this.api.getLayers = this.api.getLayers.bind(this);
+        this.api.listLayers = this.api.listLayers.bind(this);
         this.api.getActiveLayer = this.api.getActiveLayer.bind(this);
         this.api.switchLayer = this.api.switchLayer.bind(this);
         this.api.unloadLayer = this.api.unloadLayer.bind(this);
         this.api.createLayer = this.api.createLayer.bind(this);
+        this.api.renameLayer = this.api.renameLayer.bind(this);
         this.api.deleteLayer = this.api.deleteLayer.bind(this);
         this.api.getLayerInfo = this.api.getLayerInfo.bind(this);
         this.api.enterUserLayer = this.api.enterUserLayer.bind(this);
@@ -69,6 +71,11 @@ export default {
             return new Map(this.manager.layers);
         },
 
+        // All personal layers (loaded or not) as [{ id, name, owner, spaceId, loaded, active }]
+        listLayers() {
+            return this.manager.listLayers();
+        },
+
         getActiveLayer() {
             return this.manager.activeLayer;
         },
@@ -84,6 +91,10 @@ export default {
 
         async createLayer(options = {}) {
             return await this.manager.createLayer(options);
+        },
+
+        renameLayer(layerId, name) {
+            return this.manager.renameLayer(layerId, name);
         },
 
         async deleteLayer(layerId) {
