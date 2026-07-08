@@ -1,6 +1,12 @@
 /**
- * NetworkPanel - all DOM/UI for the network module: the peer list panel
- * (N key), the connection status widget, and the diagnostics modal.
+ * NetworkPanel - all DOM/UI for the network module: the network window
+ * (N key), the connection status widget, and the diagnostics window.
+ *
+ * Both windows go through the shared WindowManager (kinds 'network' and
+ * 'network-diagnostics'), so they get the standard chrome, can be placed
+ * into 3D space, and are rebuilt after reload. Live data (status, peers,
+ * metrics) is re-rendered into every open copy — desktop and
+ * placed-in-world — via document-wide class queries, mirroring ObjectsMenu.
  *
  * Pure presentation: state and logic live in NetworkManager (`this.net`),
  * which calls back into this class via thin delegation stubs.
@@ -10,129 +16,522 @@ export class NetworkPanel {
         this.net = networkManager;
         this.grid = networkManager.grid;
         this.ui = null;
-        this.panel = null;
-        this.listContainer = null;
+        this.windowManager = null;
         this.statusWidget = null;
-        this.diagnosticsModal = null;
-        this.visible = false;
-        this.onKeyDown = this.onKeyDown.bind(this);
     }
 
     init() {
         this.ui = this.grid.modules.get('core.ui');
-        this.createPanel();
+        this.windowManager = this.ui?.windowManager;
+
+        this.injectStyles();
         this.createStatusWidget();
-        this.createDiagnosticsModal();
-        window.addEventListener('keydown', this.onKeyDown);
+
+        this.windowManager?.registerKind?.('network', () => this._buildNetworkOptions());
+        this.windowManager?.registerKind?.('network-diagnostics', () => this._buildDiagnosticsOptions());
+
+        const input = this.grid.modules.get('core.input');
+        if (input?.api) {
+            input.api.bind('KeyN', 'toggleNetworkPanel');
+            input.api.on('toggleNetworkPanel', () => this.toggle());
+        }
     }
 
     destroy() {
-        window.removeEventListener('keydown', this.onKeyDown);
-        this.panel?.remove();
         this.statusWidget?.remove();
-        this.diagnosticsModal?.remove();
+        for (const win of [...(this.windowManager?.windows || [])]) {
+            if (win.kind === 'network' || win.kind === 'network-diagnostics') win.close();
+        }
     }
 
-    createPanel() {
-        if (!this.ui?.api) return;
+    // --- Network window (N key) ---
 
-        this.injectStyles();
+    toggle() {
+        if (!this.windowManager) return;
 
-        this.panel = document.createElement('div');
-        this.panel.id = 'network-panel';
-        this.panel.className = 'grid-network-panel';
+        // N toggles the desktop copy only; copies placed into 3D space
+        // (entityId set) stay parked in the world.
+        const desktopWin = [...this.windowManager.windows].find(
+            (w) => w.kind === 'network' && !w.entityId
+        );
+        if (desktopWin) {
+            desktopWin.close();
+            return;
+        }
 
-        // Hide by default
-        this.panel.style.display = 'none';
+        this.windowManager.create({
+            ...this._buildNetworkOptions(),
+            x: 24,
+            y: 24,
+            kind: 'network',
+            params: {}
+        });
+    }
 
-        // Header Section
-        const header = document.createElement('div');
-        header.className = 'gn-header';
-
-        const titleGroup = document.createElement('div');
-        titleGroup.style.display = 'flex';
-        titleGroup.style.alignItems = 'center';
-        titleGroup.style.gap = '8px';
-
-        const icon = document.createElement('div');
-        icon.className = 'gn-status-dot';
-
-        const title = document.createElement('div');
-        title.textContent = 'Grid Network';
-        title.className = 'gn-title';
-
-        titleGroup.appendChild(icon);
-        titleGroup.appendChild(title);
-
-        const closeHint = document.createElement('div');
-        closeHint.textContent = 'N';
-        closeHint.className = 'gn-key-hint';
-
-        header.appendChild(titleGroup);
-        header.appendChild(closeHint);
-
-        // Content Section
+    // Window-kind builder: returns create() options with live content.
+    _buildNetworkOptions() {
         const content = document.createElement('div');
-        content.className = 'gn-content';
+        content.className = 'gn-net-root';
 
-        const description = document.createElement('div');
-        description.textContent = 'Nearby peers on your local network.';
-        description.className = 'gn-description';
+        // Connection status + metrics
+        const status = document.createElement('div');
+        status.className = 'gn-conn-status';
+        content.appendChild(status);
+        this._renderStatusInto(status);
 
-        // Discoverable toggle section
+        // Discoverable toggle
         const toggleRow = document.createElement('div');
         toggleRow.className = 'gn-toggle-row';
         toggleRow.innerHTML = `
             <span>Discoverable</span>
             <label class="gn-toggle">
-                <input type="checkbox" id="discoverable-toggle-panel" ${this.net.discoverable ? 'checked' : ''}>
+                <input type="checkbox" class="gn-discoverable-input" ${this.net.discoverable ? 'checked' : ''}>
                 <span class="gn-toggle-slider"></span>
             </label>
         `;
-
-        this.listContainer = document.createElement('div');
-        this.listContainer.className = 'gn-peer-list';
-
-        content.appendChild(description);
+        const toggle = toggleRow.querySelector('.gn-discoverable-input');
+        toggle.onchange = async () => {
+            await this.net.setDiscoverable(toggle.checked);
+            // Keep every open copy's toggle in sync
+            document.querySelectorAll('.gn-discoverable-input').forEach((el) => {
+                el.checked = toggle.checked;
+            });
+        };
         content.appendChild(toggleRow);
-        content.appendChild(this.listContainer);
 
+        // Nearby peers
+        const peersLabel = document.createElement('div');
+        peersLabel.className = 'gn-section-label';
+        peersLabel.textContent = 'Nearby peers';
+        content.appendChild(peersLabel);
+
+        const peerList = document.createElement('div');
+        peerList.className = 'gn-peer-list';
+        content.appendChild(peerList);
+        this._renderPeerListInto(peerList);
+
+        // Recent connections (hidden while empty)
+        const recentSection = document.createElement('div');
+        recentSection.className = 'gn-recent-section';
+        content.appendChild(recentSection);
+        this._renderRecentInto(recentSection);
+
+        // Footer actions
         const footer = document.createElement('div');
         footer.className = 'gn-footer-row';
 
-        const diagBtn = document.createElement('div');
-        diagBtn.className = 'gn-connection-pill';
-        diagBtn.textContent = 'Diagnostics';
-        diagBtn.onclick = () => this.toggleDiagnostics(true);
+        const pill = (label, onClick) => {
+            const el = document.createElement('div');
+            el.className = 'gn-connection-pill';
+            el.textContent = label;
+            el.onclick = onClick;
+            footer.appendChild(el);
+        };
+        pill('Retry', () => this.net.retryConnection());
+        pill('Diagnostics', () => this.toggleDiagnostics(true));
+        pill('Friends', () => this.toggleFriends());
+        pill('Party', () => this.toggleParty());
 
-        const friendsBtn = document.createElement('div');
-        friendsBtn.className = 'gn-connection-pill';
-        friendsBtn.textContent = 'Friends';
-        friendsBtn.onclick = () => this.toggleFriends();
-
-        const partyBtn = document.createElement('div');
-        partyBtn.className = 'gn-connection-pill';
-        partyBtn.textContent = 'Party';
-        partyBtn.onclick = () => this.toggleParty();
-
-        footer.appendChild(diagBtn);
-        footer.appendChild(friendsBtn);
-        footer.appendChild(partyBtn);
         content.appendChild(footer);
 
-        this.panel.appendChild(header);
-        this.panel.appendChild(content);
+        return { title: 'Network', content, width: 360 };
+    }
 
-        this.ui.api.addElement(this.panel);
-        this.renderPeerList();
+    _renderStatusInto(el) {
+        const status = this.net.connectionStatus;
+        const health = this.net.connectionHealth;
+        const metrics = this.net.metrics;
 
-        // Set up toggle listener
-        const toggle = toggleRow.querySelector('#discoverable-toggle-panel');
-        // Sync toggle state with already-loaded discoverable value
-        toggle.checked = this.net.discoverable;
-        toggle.onchange = async () => {
-            await this.net.setDiscoverable(toggle.checked);
+        const color = health === 'good' ? '#00e676' :
+            health === 'unstable' ? '#ffb300' :
+            (status === 'connecting' || status === 'reconnecting') ? '#ffb300' : '#ff5252';
+        const label = health === 'good' ? 'Good' :
+            health === 'unstable' ? 'Unstable' :
+            status ? status.charAt(0).toUpperCase() + status.slice(1) : 'Unknown';
+        const latencyText = metrics.latencyMs !== null ? `${metrics.latencyMs} ms` : '--';
+
+        el.innerHTML = `
+            <div class="gn-status-row">
+                <div class="gn-status-dot" style="background:${color};box-shadow:0 0 8px ${color};"></div>
+                <span class="gn-status-label">${label}</span>
+            </div>
+            <div class="gn-metrics-row">
+                <div class="gn-metric"><span>Latency</span><strong>${latencyText}</strong></div>
+                <div class="gn-metric"><span>Jitter</span><strong>${metrics.jitterMs ?? 0} ms</strong></div>
+                <div class="gn-metric"><span>Packet loss</span><strong>${metrics.packetLoss ?? 0}%</strong></div>
+            </div>
+        `;
+    }
+
+    _renderPeerListInto(listEl) {
+        listEl.innerHTML = '';
+
+        if (!this.net.peers.length) {
+            const empty = document.createElement('div');
+            empty.className = 'gn-empty-state';
+            empty.textContent = 'Scanning for devices...';
+            listEl.appendChild(empty);
+            return;
+        }
+
+        for (const peer of this.net.peers) {
+            const row = document.createElement('div');
+            row.className = 'gn-peer-item';
+            row.style.cursor = 'context-menu';
+
+            const info = document.createElement('div');
+            info.className = 'gn-peer-info';
+
+            const name = document.createElement('div');
+            name.textContent = peer.name || 'Unknown User';
+            name.className = 'gn-peer-name';
+            info.appendChild(name);
+
+            if (peer.machineId) {
+                const location = document.createElement('div');
+                location.className = 'gn-peer-machine';
+                location.textContent = `ID: ${peer.machineId.substr(0, 6)}`;
+                info.appendChild(location);
+            }
+
+            const actions = document.createElement('div');
+            actions.className = 'gn-peer-actions';
+
+            const pingBtn = document.createElement('button');
+            pingBtn.textContent = 'Ping';
+            pingBtn.className = 'gn-ping-btn';
+            pingBtn.onclick = (e) => {
+                e.stopPropagation();
+                this.net._pingPeer(peer);
+            };
+            actions.appendChild(pingBtn);
+
+            const quality = this.net.peerQuality.get(peer.id);
+            if (quality) {
+                actions.appendChild(this.renderQualityBadge(quality.quality));
+            }
+
+            row.addEventListener('contextmenu', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                this.showPeerContextMenu(e.clientX, e.clientY, peer);
+            });
+
+            row.appendChild(info);
+            row.appendChild(actions);
+            listEl.appendChild(row);
+        }
+    }
+
+    _renderRecentInto(sectionEl) {
+        sectionEl.innerHTML = '';
+
+        const recent = this.net.getRecentConnections?.() || [];
+        if (!recent.length) return;
+
+        const label = document.createElement('div');
+        label.className = 'gn-section-label';
+        label.textContent = `Recent connections (${recent.length})`;
+        sectionEl.appendChild(label);
+
+        const list = document.createElement('div');
+        list.className = 'gn-peer-list';
+
+        recent.slice(0, 10).forEach((entry) => {
+            const row = document.createElement('div');
+            row.className = 'gn-peer-item';
+            row.style.cursor = 'context-menu';
+
+            const info = document.createElement('div');
+            info.className = 'gn-peer-info';
+
+            const name = document.createElement('div');
+            name.textContent = entry.name || 'Unknown';
+            name.className = 'gn-peer-name';
+            info.appendChild(name);
+
+            const seen = document.createElement('div');
+            seen.className = 'gn-peer-machine';
+            seen.textContent = this._formatTimeAgo(new Date(entry.lastSeen));
+            info.appendChild(seen);
+
+            const enterBtn = document.createElement('button');
+            enterBtn.textContent = 'Enter Layer';
+            enterBtn.className = 'gn-ping-btn';
+            enterBtn.onclick = async (e) => {
+                e.stopPropagation();
+                const spaces = this.grid.modules.get('core.spaces');
+                if (spaces?.api?.enterUserLayer) {
+                    await spaces.api.enterUserLayer(entry.publicKey, 0);
+                }
+            };
+
+            row.addEventListener('contextmenu', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                this.showPeerContextMenu(e.clientX, e.clientY, entry);
+            });
+
+            row.appendChild(info);
+            row.appendChild(enterBtn);
+            list.appendChild(row);
+        });
+
+        sectionEl.appendChild(list);
+    }
+
+    _formatTimeAgo(date) {
+        const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
+        if (seconds < 60) return 'Just now';
+        const minutes = Math.floor(seconds / 60);
+        if (minutes < 60) return `${minutes}m ago`;
+        const hours = Math.floor(minutes / 60);
+        if (hours < 24) return `${hours}h ago`;
+        const days = Math.floor(hours / 24);
+        return `${days}d ago`;
+    }
+
+    // --- Live refresh (called by NetworkManager delegation stubs) ---
+
+    renderPeerList() {
+        document.querySelectorAll('.gn-net-root').forEach((root) => {
+            const peerList = root.querySelector(':scope > .gn-peer-list');
+            if (peerList) this._renderPeerListInto(peerList);
+            const recentSection = root.querySelector('.gn-recent-section');
+            if (recentSection) this._renderRecentInto(recentSection);
+        });
+    }
+
+    updateStatusWidget() {
+        if (this.statusWidget) {
+            const dot = this.statusWidget.querySelector('.gn-widget-dot');
+            const sub = this.statusWidget.querySelector('.gn-widget-sub');
+
+            let color = '#00e676';
+            let text = 'Good connection';
+
+            if (this.net.connectionStatus === 'reconnecting' || this.net.connectionStatus === 'connecting') {
+                color = '#ffb300';
+                if (this.net.nextReconnectAt) {
+                    const seconds = Math.max(0, Math.round((this.net.nextReconnectAt - Date.now()) / 1000));
+                    text = `Retrying in ${seconds}s`;
+                } else {
+                    text = 'Reconnecting...';
+                }
+            } else if (this.net.connectionStatus === 'unstable' || this.net.connectionHealth === 'unstable') {
+                color = '#ff9800';
+                text = 'Unstable link';
+            } else if (this.net.connectionStatus === 'disconnected') {
+                color = '#ef4444';
+                text = 'Disconnected';
+            } else if (this.net.metrics.latencyMs !== null) {
+                text = `${this.net.metrics.latencyMs} ms, ${this.net.metrics.packetLoss}% loss`;
+            }
+
+            dot.style.background = color;
+            dot.style.boxShadow = `0 0 10px ${color}`;
+            sub.textContent = text;
+        }
+
+        // Mirror status into every open network window.
+        document.querySelectorAll('.gn-conn-status').forEach((el) => this._renderStatusInto(el));
+    }
+
+    renderDiagnostics() {
+        document.querySelectorAll('.gn-diag-root').forEach((root) => this._renderDiagnosticsInto(root));
+    }
+
+    // --- Status widget (top of screen) ---
+
+    createStatusWidget() {
+        if (!this.ui?.api || this.statusWidget) return;
+
+        this.statusWidget = document.createElement('div');
+        this.statusWidget.className = 'gn-status-widget';
+        this.statusWidget.innerHTML = `
+            <div class="gn-widget-dot"></div>
+            <div class="gn-widget-text">
+                <div class="gn-widget-title">Network</div>
+                <div class="gn-widget-sub">Connecting...</div>
+            </div>
+            <div class="gn-widget-actions">
+                <button class="gn-widget-btn primary" id="gn-retry-now">Retry</button>
+                <button class="gn-widget-btn" id="gn-open-diagnostics">Details</button>
+            </div>
+        `;
+
+        this.statusWidget.querySelector('#gn-open-diagnostics').onclick = () => this.toggleDiagnostics(true);
+        this.statusWidget.querySelector('#gn-retry-now').onclick = () => this.net.retryConnection();
+
+        this.ui.api.addElement(this.statusWidget);
+        this.updateStatusWidget();
+    }
+
+    // --- Diagnostics window ---
+
+    toggleDiagnostics(show) {
+        if (!this.windowManager) return;
+
+        const existing = [...this.windowManager.windows].find(
+            (w) => w.kind === 'network-diagnostics' && !w.entityId
+        );
+        const shouldShow = show ?? !existing;
+
+        if (!shouldShow) {
+            existing?.close();
+            return;
+        }
+
+        if (existing) {
+            // Already open: refresh and bring to front.
+            existing.el.style.zIndex = `${++this.windowManager.zCounter}`;
+            this.renderDiagnostics();
+            return;
+        }
+
+        this.windowManager.create({
+            ...this._buildDiagnosticsOptions(),
+            x: Math.max(24, Math.round(window.innerWidth / 2 - 260)),
+            y: 80,
+            kind: 'network-diagnostics',
+            params: {}
+        });
+    }
+
+    _buildDiagnosticsOptions() {
+        const content = document.createElement('div');
+        content.className = 'gn-diag-root';
+        content.innerHTML = `
+            <div class="gn-d-grid">
+                <div class="gn-d-card">
+                    <div class="gn-d-label">Latency</div>
+                    <div class="gn-d-value gn-m-latency">--</div>
+                </div>
+                <div class="gn-d-card">
+                    <div class="gn-d-label">Jitter</div>
+                    <div class="gn-d-value gn-m-jitter">--</div>
+                </div>
+                <div class="gn-d-card">
+                    <div class="gn-d-label">Packet Loss</div>
+                    <div class="gn-d-value gn-m-loss">--</div>
+                </div>
+                <div class="gn-d-card">
+                    <div class="gn-d-label">Reconnect Attempts</div>
+                    <div class="gn-d-value gn-m-reconnects">0</div>
+                </div>
+            </div>
+            <div class="gn-d-actions">
+                <button class="gn-widget-btn primary gn-d-retry">Retry now</button>
+                <button class="gn-widget-btn gn-d-export">Export log</button>
+            </div>
+            <div class="gn-d-card">
+                <div class="gn-d-label">Recent events</div>
+                <div class="gn-log-list"></div>
+            </div>
+        `;
+
+        content.querySelector('.gn-d-retry').onclick = () => this.net.retryConnection();
+        content.querySelector('.gn-d-export').onclick = () => this.exportDiagnostics();
+
+        this._renderDiagnosticsInto(content);
+
+        return { title: 'Network Diagnostics', content, width: 520 };
+    }
+
+    _renderDiagnosticsInto(root) {
+        const latency = root.querySelector('.gn-m-latency');
+        const jitter = root.querySelector('.gn-m-jitter');
+        const loss = root.querySelector('.gn-m-loss');
+        const reconnects = root.querySelector('.gn-m-reconnects');
+        const logList = root.querySelector('.gn-log-list');
+
+        if (latency) latency.textContent = this.net.metrics.latencyMs !== null ? `${this.net.metrics.latencyMs} ms` : '--';
+        if (jitter) jitter.textContent = `${this.net.metrics.jitterMs} ms`;
+        if (loss) loss.textContent = `${this.net.metrics.packetLoss}%`;
+        if (reconnects) reconnects.textContent = `${this.net.metrics.reconnectAttempts}`;
+
+        if (logList) {
+            logList.innerHTML = '';
+            this.net.diagnosticsLog.slice(0, 30).forEach(entry => {
+                const item = document.createElement('div');
+                item.className = 'gn-log-item';
+                const parts = [];
+                if (entry.message) parts.push(entry.message);
+                if (entry.reason) parts.push(entry.reason);
+                if (entry.delay) parts.push(`retry in ${Math.round(entry.delay / 1000)}s`);
+                if (entry.code) parts.push(`code ${entry.code}`);
+                const summary = parts.join(' • ') || entry.type;
+                item.innerHTML = `
+                    <div class="gn-log-meta">
+                        <span>${new Date(entry.timestamp).toLocaleTimeString()}</span>
+                        <span>${entry.type}</span>
+                    </div>
+                    <div class="gn-log-message">${summary}</div>
+                `;
+                logList.appendChild(item);
+            });
+        }
+    }
+
+    exportDiagnostics() {
+        const payload = {
+            exportedAt: new Date().toISOString(),
+            metrics: { ...this.net.metrics, health: this.net.connectionHealth },
+            events: this.net.diagnosticsLog
         };
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = 'network-diagnostics.json';
+        a.click();
+        URL.revokeObjectURL(url);
+    }
+
+    // --- Shared helpers ---
+
+    toggleFriends() {
+        const ui = this.grid.modules.get('core.ui');
+        if (ui?.friendsList) {
+            ui.friendsList.toggle();
+        }
+    }
+
+    toggleParty() {
+        const ui = this.grid.modules.get('core.ui');
+        if (ui?.partyHUD) {
+            ui.partyHUD.toggle();
+        }
+    }
+
+    renderQualityBadge(level) {
+        const container = document.createElement('div');
+        container.className = 'gn-quality-bars';
+        const colors = {
+            good: '#22c55e',
+            warning: '#f59e0b',
+            poor: '#ef4444'
+        };
+        const activeColor = colors[level] || colors.good;
+
+        const heights = level === 'good' ? [6, 10, 14] : level === 'warning' ? [6, 10, 10] : [6, 6, 6];
+        heights.forEach(h => {
+            const bar = document.createElement('div');
+            bar.className = 'gn-quality-bar';
+            bar.style.height = `${h}px`;
+            bar.style.background = activeColor;
+            container.appendChild(bar);
+        });
+        container.title = `Quality: ${level}`;
+        return container;
+    }
+
+    // Show context menu for a peer
+    showPeerContextMenu(x, y, peer) {
+        if (!this.ui?.api?.showContextMenu) return;
+
+        const { menuItems, publicKey } = this.net.buildPeerContextMenu(peer);
+        this.ui.api.showContextMenu(x, y, menuItems, { peer, publicKey });
     }
 
     injectStyles() {
@@ -143,75 +542,61 @@ export class NetworkPanel {
         style.textContent = `
             @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap');
 
-            .grid-network-panel {
-                position: absolute;
-                top: 24px;
-                left: 24px;
-                width: 360px;
-                background: rgba(18, 18, 24, 0.75);
-                backdrop-filter: blur(20px) saturate(180%);
-                -webkit-backdrop-filter: blur(20px) saturate(180%);
-                border: 1px solid rgba(255, 255, 255, 0.1);
-                border-radius: 16px;
-                box-shadow: 0 8px 32px rgba(0, 0, 0, 0.4);
-                font-family: 'Inter', sans-serif;
-                color: #fff;
-                overflow: hidden;
-                opacity: 0;
-                transform: translateY(-10px) scale(0.98);
-                transition: opacity 0.3s cubic-bezier(0.4, 0, 0.2, 1), 
-                            transform 0.3s cubic-bezier(0.4, 0, 0.2, 1);
-                z-index: 9999;
-                pointer-events: auto;
-            }
-
-            .grid-network-panel.visible {
-                opacity: 1;
-                transform: translateY(0) scale(1);
-            }
-
-            .gn-header {
-                padding: 16px 20px;
-                background: rgba(255, 255, 255, 0.03);
-                border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+            .gn-net-root {
                 display: flex;
-                justify-content: space-between;
+                flex-direction: column;
+                font-family: 'Inter', system-ui, sans-serif;
+            }
+
+            .gn-status-row {
+                display: flex;
                 align-items: center;
+                gap: 10px;
             }
 
             .gn-status-dot {
-                width: 8px;
-                height: 8px;
-                background: #00e676; /* Green for online */
+                width: 10px;
+                height: 10px;
                 border-radius: 50%;
-                box-shadow: 0 0 8px rgba(0, 230, 118, 0.4);
             }
 
-            .gn-title {
+            .gn-status-label {
                 font-weight: 600;
                 font-size: 14px;
-                letter-spacing: 0.5px;
-                color: rgba(255, 255, 255, 0.9);
             }
 
-            .gn-key-hint {
+            .gn-metrics-row {
+                display: flex;
+                gap: 8px;
+                margin: 10px 0 2px 0;
+            }
+
+            .gn-metric {
+                flex: 1;
+                background: rgba(255, 255, 255, 0.04);
+                border: 1px solid rgba(255, 255, 255, 0.08);
+                border-radius: 10px;
+                padding: 8px;
+            }
+
+            .gn-metric span {
+                display: block;
                 font-size: 10px;
-                font-weight: 700;
-                background: rgba(255, 255, 255, 0.1);
-                padding: 2px 6px;
-                border-radius: 4px;
-                color: rgba(255, 255, 255, 0.5);
-                border: 1px solid rgba(255, 255, 255, 0.05);
+                color: rgba(255, 255, 255, 0.6);
+                margin-bottom: 4px;
             }
 
-            .gn-content {
-                padding: 16px;
+            .gn-metric strong {
+                font-size: 13px;
+                color: #fff;
             }
 
-            .gn-description {
-                font-size: 12px;
+            .gn-section-label {
+                font-size: 10px;
+                text-transform: uppercase;
+                letter-spacing: 1px;
                 color: rgba(255, 255, 255, 0.4);
-                margin-bottom: 12px;
+                margin: 12px 0 8px 0;
             }
 
             .gn-peer-list {
@@ -225,7 +610,7 @@ export class NetworkPanel {
                 display: flex;
                 align-items: center;
                 justify-content: space-between;
-                padding: 12px;
+                padding: 10px 12px;
                 background: rgba(255, 255, 255, 0.03);
                 border: 1px solid rgba(255, 255, 255, 0.05);
                 border-radius: 12px;
@@ -236,7 +621,6 @@ export class NetworkPanel {
             .gn-peer-item:hover {
                 background: rgba(255, 255, 255, 0.08);
                 border-color: rgba(255, 255, 255, 0.15);
-                transform: translateX(4px);
             }
 
             .gn-peer-info {
@@ -255,6 +639,12 @@ export class NetworkPanel {
                 font-size: 10px;
                 color: rgba(255, 255, 255, 0.4);
                 font-family: 'Monaco', monospace;
+            }
+
+            .gn-peer-actions {
+                display: flex;
+                align-items: center;
+                gap: 8px;
             }
 
             .gn-ping-btn {
@@ -301,7 +691,7 @@ export class NetworkPanel {
                 justify-content: space-between;
                 align-items: center;
                 padding: 12px 0;
-                margin-bottom: 12px;
+                margin-top: 4px;
                 border-bottom: 1px solid rgba(255,255,255,0.1);
             }
             .gn-toggle-row span {
@@ -347,7 +737,8 @@ export class NetworkPanel {
 
             .gn-footer-row {
                 display: flex;
-                justify-content: flex-end;
+                gap: 8px;
+                flex-wrap: wrap;
                 margin-top: 12px;
             }
 
@@ -436,59 +827,11 @@ export class NetworkPanel {
                 box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25);
             }
 
-            .gn-diagnostics {
-                position: fixed;
-                inset: 0;
-                display: none;
-                align-items: center;
-                justify-content: center;
-                z-index: 10000;
-            }
-
-            .gn-diagnostics.visible {
-                display: flex;
-            }
-
-            .gn-d-overlay {
-                position: absolute;
-                inset: 0;
-                background: rgba(0, 0, 0, 0.65);
-                backdrop-filter: blur(6px);
-            }
-
-            .gn-d-panel {
-                position: relative;
-                width: 520px;
-                max-height: 80vh;
-                background: rgba(18, 18, 28, 0.95);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 16px;
-                padding: 20px;
-                box-shadow: 0 12px 40px rgba(0, 0, 0, 0.45);
+            .gn-diag-root {
                 display: flex;
                 flex-direction: column;
                 gap: 12px;
-                overflow: hidden;
-            }
-
-            .gn-d-header {
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                color: #fff;
-            }
-
-            .gn-d-title {
-                font-size: 16px;
-                font-weight: 700;
-            }
-
-            .gn-d-close {
-                background: transparent;
-                border: none;
-                color: #fff;
-                font-size: 18px;
-                cursor: pointer;
+                font-family: 'Inter', system-ui, sans-serif;
             }
 
             .gn-d-grid {
@@ -528,6 +871,7 @@ export class NetworkPanel {
                 display: flex;
                 flex-direction: column;
                 gap: 8px;
+                margin-top: 8px;
             }
 
             .gn-log-item {
@@ -564,310 +908,5 @@ export class NetworkPanel {
             }
         `;
         document.head.appendChild(style);
-    }
-
-    renderPeerList() {
-        if (!this.listContainer) return;
-
-        this.listContainer.innerHTML = '';
-
-        if (!this.net.peers.length) {
-            const empty = document.createElement('div');
-            empty.className = 'gn-empty-state';
-            empty.textContent = 'Scanning for devices...';
-            this.listContainer.appendChild(empty);
-            return;
-        }
-
-        for (const peer of this.net.peers) {
-            const row = document.createElement('div');
-            row.className = 'gn-peer-item';
-            row.style.cursor = 'context-menu';
-
-            const info = document.createElement('div');
-            info.className = 'gn-peer-info';
-
-            const name = document.createElement('div');
-            name.textContent = peer.name || 'Unknown User';
-            name.className = 'gn-peer-name';
-
-            info.appendChild(name);
-
-            // Location Indicator
-            if (peer.machineId) {
-                const location = document.createElement('div');
-                location.className = 'gn-peer-machine';
-                // TODO: Add " (This Machine)" if matches self
-                location.textContent = `ID: ${peer.machineId.substr(0, 6)}`;
-                info.appendChild(location);
-            }
-
-            const actions = document.createElement('div');
-
-            const pingBtn = document.createElement('button');
-            pingBtn.textContent = 'Ping';
-            pingBtn.className = 'gn-ping-btn';
-            pingBtn.onclick = (e) => {
-                e.stopPropagation(); // Prevent row click
-                this.net._pingPeer(peer);
-            };
-
-            actions.appendChild(pingBtn);
-
-            const quality = this.net.peerQuality.get(peer.id);
-            if (quality) {
-                const indicator = this.renderQualityBadge(quality.quality);
-                actions.appendChild(indicator);
-            }
-
-            // Right-click for context menu
-            row.addEventListener('contextmenu', (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                this.showPeerContextMenu(e.clientX, e.clientY, peer);
-            });
-
-            row.appendChild(info);
-            row.appendChild(actions);
-
-            this.listContainer.appendChild(row);
-        }
-    }
-
-    onKeyDown(event) {
-        if (event.code === 'KeyN' && !event.repeat) {
-            event.preventDefault();
-            this.toggle();
-        }
-    }
-
-    toggle() {
-        if (!this.panel) return;
-
-        this.visible = !this.visible;
-
-        if (this.visible) {
-            this.panel.style.display = 'block'; // Ensure block before fading in
-            // Small delay to allow display change to register before opacity transition
-            requestAnimationFrame(() => {
-                this.panel.classList.add('visible');
-            });
-            this.renderPeerList();
-        } else {
-            this.panel.classList.remove('visible');
-            // Wait for transition to finish before display: none
-            setTimeout(() => {
-                if (!this.visible) this.panel.style.display = 'none';
-            }, 300);
-        }
-    }
-
-    createStatusWidget() {
-        if (!this.ui?.api || this.statusWidget) return;
-
-        this.statusWidget = document.createElement('div');
-        this.statusWidget.className = 'gn-status-widget';
-        this.statusWidget.innerHTML = `
-            <div class="gn-widget-dot"></div>
-            <div class="gn-widget-text">
-                <div class="gn-widget-title">Network</div>
-                <div class="gn-widget-sub">Connecting...</div>
-            </div>
-            <div class="gn-widget-actions">
-                <button class="gn-widget-btn primary" id="gn-retry-now">Retry</button>
-                <button class="gn-widget-btn" id="gn-open-diagnostics">Details</button>
-            </div>
-        `;
-
-        this.statusWidget.querySelector('#gn-open-diagnostics').onclick = () => this.toggleDiagnostics(true);
-        this.statusWidget.querySelector('#gn-retry-now').onclick = () => this.net.retryConnection();
-
-        this.ui.api.addElement(this.statusWidget);
-        this.updateStatusWidget();
-    }
-
-    createDiagnosticsModal() {
-        if (!this.ui?.api || this.diagnosticsModal) return;
-
-        this.diagnosticsModal = document.createElement('div');
-        this.diagnosticsModal.className = 'gn-diagnostics';
-        this.diagnosticsModal.innerHTML = `
-            <div class="gn-d-overlay"></div>
-            <div class="gn-d-panel">
-                <div class="gn-d-header">
-                    <div class="gn-d-title">Network Diagnostics</div>
-                    <button class="gn-d-close">&times;</button>
-                </div>
-                <div class="gn-d-grid">
-                    <div class="gn-d-card">
-                        <div class="gn-d-label">Latency</div>
-                        <div class="gn-d-value" id="gn-m-latency">--</div>
-                    </div>
-                    <div class="gn-d-card">
-                        <div class="gn-d-label">Jitter</div>
-                        <div class="gn-d-value" id="gn-m-jitter">--</div>
-                    </div>
-                    <div class="gn-d-card">
-                        <div class="gn-d-label">Packet Loss</div>
-                        <div class="gn-d-value" id="gn-m-loss">--</div>
-                    </div>
-                    <div class="gn-d-card">
-                        <div class="gn-d-label">Reconnect Attempts</div>
-                        <div class="gn-d-value" id="gn-m-reconnects">0</div>
-                    </div>
-                </div>
-                <div class="gn-d-actions">
-                    <button class="gn-widget-btn primary" id="gn-d-retry">Retry now</button>
-                    <button class="gn-widget-btn" id="gn-d-export">Export log</button>
-                </div>
-                <div class="gn-d-card">
-                    <div class="gn-d-label">Recent events</div>
-                    <div class="gn-log-list" id="gn-log-list"></div>
-                </div>
-            </div>
-        `;
-
-        this.diagnosticsModal.querySelector('.gn-d-close').onclick = () => this.toggleDiagnostics(false);
-        this.diagnosticsModal.querySelector('.gn-d-overlay').onclick = () => this.toggleDiagnostics(false);
-        this.diagnosticsModal.querySelector('#gn-d-retry').onclick = () => this.net.retryConnection();
-        this.diagnosticsModal.querySelector('#gn-d-export').onclick = () => this.exportDiagnostics();
-
-        this.ui.api.addElement(this.diagnosticsModal);
-        this.renderDiagnostics();
-    }
-
-    toggleDiagnostics(show) {
-        if (!this.diagnosticsModal) return;
-        const shouldShow = show ?? !this.diagnosticsModal.classList.contains('visible');
-        this.diagnosticsModal.classList.toggle('visible', shouldShow);
-        if (shouldShow) this.renderDiagnostics();
-    }
-
-    toggleFriends() {
-        const ui = this.grid.modules.get('core.ui');
-        if (ui?.friendsList) {
-            ui.friendsList.toggle();
-        }
-    }
-
-    toggleParty() {
-        const ui = this.grid.modules.get('core.ui');
-        if (ui?.partyHUD) {
-            ui.partyHUD.toggle();
-        }
-    }
-
-    updateStatusWidget() {
-        if (!this.statusWidget) return;
-
-        const dot = this.statusWidget.querySelector('.gn-widget-dot');
-        const sub = this.statusWidget.querySelector('.gn-widget-sub');
-
-        let color = '#00e676';
-        let text = 'Good connection';
-
-        if (this.net.connectionStatus === 'reconnecting' || this.net.connectionStatus === 'connecting') {
-            color = '#ffb300';
-            if (this.net.nextReconnectAt) {
-                const seconds = Math.max(0, Math.round((this.net.nextReconnectAt - Date.now()) / 1000));
-                text = `Retrying in ${seconds}s`;
-            } else {
-                text = 'Reconnecting...';
-            }
-        } else if (this.net.connectionStatus === 'unstable' || this.net.connectionHealth === 'unstable') {
-            color = '#ff9800';
-            text = 'Unstable link';
-        } else if (this.net.connectionStatus === 'disconnected') {
-            color = '#ef4444';
-            text = 'Disconnected';
-        } else if (this.net.metrics.latencyMs !== null) {
-            text = `${this.net.metrics.latencyMs} ms, ${this.net.metrics.packetLoss}% loss`;
-        }
-
-        dot.style.background = color;
-        dot.style.boxShadow = `0 0 10px ${color}`;
-        sub.textContent = text;
-    }
-
-    renderDiagnostics() {
-        if (!this.diagnosticsModal) return;
-
-        const latency = this.diagnosticsModal.querySelector('#gn-m-latency');
-        const jitter = this.diagnosticsModal.querySelector('#gn-m-jitter');
-        const loss = this.diagnosticsModal.querySelector('#gn-m-loss');
-        const reconnects = this.diagnosticsModal.querySelector('#gn-m-reconnects');
-        const logList = this.diagnosticsModal.querySelector('#gn-log-list');
-
-        latency.textContent = this.net.metrics.latencyMs !== null ? `${this.net.metrics.latencyMs} ms` : '--';
-        jitter.textContent = `${this.net.metrics.jitterMs} ms`;
-        loss.textContent = `${this.net.metrics.packetLoss}%`;
-        reconnects.textContent = `${this.net.metrics.reconnectAttempts}`;
-
-        if (logList) {
-            logList.innerHTML = '';
-            this.net.diagnosticsLog.slice(0, 30).forEach(entry => {
-                const item = document.createElement('div');
-                item.className = 'gn-log-item';
-                const parts = [];
-                if (entry.message) parts.push(entry.message);
-                if (entry.reason) parts.push(entry.reason);
-                if (entry.delay) parts.push(`retry in ${Math.round(entry.delay / 1000)}s`);
-                if (entry.code) parts.push(`code ${entry.code}`);
-                const summary = parts.join(' • ') || entry.type;
-                item.innerHTML = `
-                    <div class="gn-log-meta">
-                        <span>${new Date(entry.timestamp).toLocaleTimeString()}</span>
-                        <span>${entry.type}</span>
-                    </div>
-                    <div class="gn-log-message">${summary}</div>
-                `;
-                logList.appendChild(item);
-            });
-        }
-    }
-
-    exportDiagnostics() {
-        const payload = {
-            exportedAt: new Date().toISOString(),
-            metrics: { ...this.net.metrics, health: this.net.connectionHealth },
-            events: this.net.diagnosticsLog
-        };
-        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = 'network-diagnostics.json';
-        a.click();
-        URL.revokeObjectURL(url);
-    }
-
-    renderQualityBadge(level) {
-        const container = document.createElement('div');
-        container.className = 'gn-quality-bars';
-        const colors = {
-            good: '#22c55e',
-            warning: '#f59e0b',
-            poor: '#ef4444'
-        };
-        const activeColor = colors[level] || colors.good;
-
-        const heights = level === 'good' ? [6, 10, 14] : level === 'warning' ? [6, 10, 10] : [6, 6, 6];
-        heights.forEach(h => {
-            const bar = document.createElement('div');
-            bar.className = 'gn-quality-bar';
-            bar.style.height = `${h}px`;
-            bar.style.background = activeColor;
-            container.appendChild(bar);
-        });
-        container.title = `Quality: ${level}`;
-        return container;
-    }
-
-    // Show context menu for a peer
-    showPeerContextMenu(x, y, peer) {
-        if (!this.ui?.api?.showContextMenu) return;
-
-        const { menuItems, publicKey } = this.net.buildPeerContextMenu(peer);
-        this.ui.api.showContextMenu(x, y, menuItems, { peer, publicKey });
     }
 }
