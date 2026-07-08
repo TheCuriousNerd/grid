@@ -1206,23 +1206,65 @@ export class WorldInteractions {
         }
 
         // Volume: base level for media files (distance falloff applies on
-        // top — this scales the whole proximity curve).
+        // top — this scales the whole proximity curve). 100 is normal; the
+        // range extends to 500 for boosting quiet media (Web Audio gain).
         if (entity.type === 'core:file' && entity.isMediaFile?.()) {
             const volume = document.createElement('input');
             volume.type = 'range';
             volume.min = '0';
-            volume.max = '1';
-            volume.step = '0.05';
-            volume.value = String(entity.data.volume ?? 1);
+            volume.max = '500';
+            volume.step = '5';
+            volume.value = String(Math.round((entity.data.volume ?? 1) * 100));
             volume.disabled = !canModify;
             volume.style.cssText = 'flex:1;min-width:0;cursor:pointer;';
-            volume.title = 'Playback volume (before distance falloff)';
-            volume.addEventListener('input', () => {
-                entity.data.volume = parseFloat(volume.value);
+            volume.title = 'Playback volume — 100 is normal, above boosts up to 500 (before distance falloff)';
+
+            // Tick at the normal level so the boost region reads as such.
+            const ticksId = `volume-ticks-${entity.id}`;
+            const ticks = document.createElement('datalist');
+            ticks.id = ticksId;
+            ticks.appendChild(new Option('', '100'));
+            volume.setAttribute('list', ticksId);
+
+            // Editable readout: the slider covers 0–500, but any value can
+            // be typed in directly (no upper cap).
+            const readout = document.createElement('input');
+            readout.type = 'number';
+            readout.min = '0';
+            readout.step = '5';
+            readout.disabled = !canModify;
+            readout.title = 'Playback volume — 100 is normal, above boosts; type any value';
+            readout.style.cssText =
+                'width:52px;flex-shrink:0;box-sizing:border-box;text-align:right;background:#222;' +
+                'border:1px solid #555;border-radius:3px;padding:2px 4px;font-variant-numeric:tabular-nums;';
+
+            const currentPct = () => Math.max(0, Math.round((entity.data.volume ?? 1) * 100));
+            const syncReadout = () => {
+                const pct = currentPct();
+                readout.value = String(pct);
+                readout.style.color = pct > 100 ? '#ffb300' : '#eee';
+                volume.value = String(Math.min(500, pct));
+            };
+            syncReadout();
+
+            const setVolume = (pct) => {
+                entity.data.volume = Math.max(0, pct) / 100;
                 entity.applyVolume?.();
-            });
+                syncReadout();
+            };
+            volume.addEventListener('input', () => setVolume(parseFloat(volume.value)));
             volume.addEventListener('change', () => commit());
-            addRow('Volume', volume);
+            readout.addEventListener('change', () => {
+                const pct = parseFloat(readout.value);
+                if (Number.isFinite(pct)) setVolume(pct);
+                else syncReadout();
+                commit();
+            });
+            readout.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') readout.blur();
+                e.stopPropagation(); // keep typing away from world hotkeys
+            });
+            addRow('Volume', volume, readout, ticks);
         }
 
         // Show model: imported 3D model files can swap between the actual
@@ -1656,7 +1698,14 @@ export class WorldInteractions {
             return;
         }
 
-        if (!this._canLocally('entity:modify', entity.data?.owner)) return;
+        if (!this._canLocally('entity:modify', entity.data?.owner)) {
+            // No drag rights, but the control bar is view state — like
+            // play/scrub above, a plain click still toggles it.
+            if (entity.type === 'core:file' && entity.isMediaFile?.()) {
+                this._watchMediaToggleClick(entity, screenX, screenY);
+            }
+            return;
+        }
 
         const scene = this.grid.modules.get('core.scene');
         if (!scene?.camera) return;
@@ -1730,6 +1779,26 @@ export class WorldInteractions {
         window.addEventListener('mouseup', this._onDragMouseUp, true);
         window.addEventListener('wheel', this._onDragWheel, { passive: false });
         window.addEventListener('keydown', this._onDragKeyDown, true);
+    }
+
+    // Fires the media-controls toggle on mouseup if the press stayed put
+    // (a click, not a drag). Used when no dragState exists to detect the
+    // plain click for us (e.g. entities the user can't modify).
+    _watchMediaToggleClick(entity, startX, startY) {
+        const moved = (e) => Math.hypot(e.clientX - startX, e.clientY - startY) >= 4;
+        const cleanup = () => {
+            window.removeEventListener('mousemove', onMove);
+            window.removeEventListener('mouseup', onUp, true);
+        };
+        const onMove = (e) => {
+            if (moved(e)) cleanup();
+        };
+        const onUp = (e) => {
+            cleanup();
+            if (e.button === 0 && !moved(e)) entity.toggleMediaControls?.();
+        };
+        window.addEventListener('mousemove', onMove);
+        window.addEventListener('mouseup', onUp, true);
     }
 
     _onDragMouseDown(event) {
@@ -1857,7 +1926,15 @@ export class WorldInteractions {
         if (!active) {
             // Plain click. If Alt+click spawned copies that never got
             // dragged anywhere, take them back.
-            if (duplicated) this._removeByIds(members.map(m => m.entity.id));
+            if (duplicated) {
+                this._removeByIds(members.map(m => m.entity.id));
+                return;
+            }
+            // Clicking a media object's body (control presses never reach
+            // here — they're consumed at mousedown) toggles its control bar.
+            if (grabbed.type === 'core:file' && grabbed.isMediaFile?.()) {
+                grabbed.toggleMediaControls?.();
+            }
             return;
         }
 
