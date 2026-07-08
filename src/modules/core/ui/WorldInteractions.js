@@ -242,13 +242,48 @@ export class WorldInteractions {
         const remaining = allowed.filter((e) => entities?.api?.get?.(e.id));
         if (!remaining.length) return;
 
-        const snapshots = remaining.map((e) => this._serializeEntity(e));
+        // Deleting an expanded folder's child means removing it from the
+        // folder's metadata; the entity itself is just a transient view.
+        const inFolder = remaining.filter((e) => e.data?.parentDir);
+        const standalone = remaining.filter((e) => !e.data?.parentDir);
+
+        const folderRemovals = [];
+        for (const child of inFolder) {
+            const parent = entities?.api?.get?.(child.data.parentDir);
+            const removed = parent?.removeChild?.(child.data.childId);
+            // removeChild refreshes the expanded view, despawning the
+            // entity; guard in case it's still around (orphaned parent).
+            if (entities?.api?.get?.(child.id)) entities.api.remove(child.id);
+            if (removed && parent) {
+                folderRemovals.push({ parentId: parent.id, meta: removed.meta, index: removed.index });
+                parent._commitRoot?.();
+            }
+        }
+
+        const snapshots = standalone.map((e) => this._serializeEntity(e));
         const ids = snapshots.map((s) => s.id);
         this._removeByIds(ids);
+
+        if (!snapshots.length && !folderRemovals.length) return;
+        const applyFolderRemovals = (restore) => {
+            for (const { parentId, meta, index } of folderRemovals) {
+                const parent = entities?.api?.get?.(parentId);
+                if (!parent) continue;
+                if (restore) parent.addChild?.(meta, index);
+                else parent.removeChild?.(meta.cid);
+                parent._commitRoot?.();
+            }
+        };
         this.history.push({
             label,
-            undo: () => this._respawnSnapshots(snapshots),
-            redo: () => this._removeByIds(ids)
+            undo: () => {
+                this._respawnSnapshots(snapshots);
+                applyFolderRemovals(true);
+            },
+            redo: () => {
+                this._removeByIds(ids);
+                applyFolderRemovals(false);
+            }
         });
     }
 
@@ -257,6 +292,11 @@ export class WorldInteractions {
         const data = JSON.parse(JSON.stringify(entity.data || {}));
         delete data.id;
         delete data.owner; // duplicate belongs to whoever made it
+        // Copies of expanded-folder children are standalone objects, not
+        // views of the folder's contents.
+        delete data.transient;
+        delete data.parentDir;
+        delete data.childId;
         data.position = {
             x: entity.position.x + offset.x,
             y: entity.position.y + offset.y,
@@ -323,6 +363,12 @@ export class WorldInteractions {
                 action: () => this._spawn(type, point)
             })),
             { separator: true },
+            {
+                label: 'New Folder',
+                icon: '📁',
+                disabled: !canSpawn,
+                action: () => this._spawnFolder(point, screenX, screenY)
+            },
             {
                 label: 'Paste From Clipboard',
                 icon: '📋',
@@ -429,6 +475,14 @@ export class WorldInteractions {
             });
         }
 
+        if (entity.type === 'core:directory') {
+            items.push({
+                label: entity.expanded ? 'Collapse' : 'Expand',
+                icon: entity.expanded ? '📁' : '📂',
+                action: () => entity.toggleExpanded?.()
+            });
+        }
+
         items.push(
             {
                 label: 'Move',
@@ -522,12 +576,41 @@ export class WorldInteractions {
         if (spawned.length) this._pushSpawnUndo('clone', spawned);
     }
 
+    // Grid-native folder: contents exist only in the space (blob store),
+    // unlike imported OS folders. Spawns empty and immediately renamable.
+    async _spawnFolder(point, screenX, screenY) {
+        const entities = this.grid.modules.get('core.entities');
+        if (!entities?.api?.spawn) return;
+
+        const entity = await entities.api.spawn('core:directory', {
+            position: { x: point.x, y: point.y + 0.5, z: point.z },
+            name: 'New Folder',
+            origin: 'grid',
+            children: [],
+            expanded: false
+        });
+        if (!entity) return;
+
+        this._pushSpawnUndo('new folder', [entity]);
+        this._beginRename(entity, screenX, screenY);
+    }
+
     // --- Rename (context menu popup; the Info tab shares _renameEntity) ---
     _applyRename(entity, name) {
         entity.data.name = name;
         entity.nameTag?.setName(name);
         if (entity.type === 'core:file') {
             this.grid.modules.get('core.files')?.api?.renameFile?.(entity.id, name);
+        }
+        // Expanded-folder children live in the folder's metadata — rename
+        // the record there too, or the new name is lost on collapse.
+        const parent = entity.data.parentDir
+            ? this.grid.modules.get('core.entities')?.api?.get?.(entity.data.parentDir)
+            : null;
+        if (parent) {
+            const meta = parent.children?.find?.((c) => c.cid === entity.data.childId);
+            if (meta) meta.name = name;
+            parent._commitRoot?.();
         }
         this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
     }
@@ -1229,6 +1312,9 @@ export class WorldInteractions {
                 const count = entity.children?.length ?? 0;
                 return `${count} item${count === 1 ? '' : 's'}`;
             });
+            row('Origin', data.origin === 'grid'
+                ? 'Created in Grid (contents live in this space)'
+                : 'Imported from disk');
         }
         if (isFile) {
             row('Status', () => ({
@@ -1695,6 +1781,8 @@ export class WorldInteractions {
             }
             if (member.entity.position.y < 0) member.entity.position.y = 0;
         }
+
+        this._updateDropTargetHighlight();
     }
 
     _cameraYaw(camera) {
@@ -1703,7 +1791,7 @@ export class WorldInteractions {
         return Math.atan2(dir.x, dir.z);
     }
 
-    _onDragMouseUp(event) {
+    async _onDragMouseUp(event) {
         if (!this.dragState) return;
 
         if (event.button === 1) {
@@ -1715,7 +1803,7 @@ export class WorldInteractions {
         if (event.button !== 0) return;
         this._exitPointerLock();
 
-        const { members, active, duplicated, undoBefore } = this.dragState;
+        const { entity: grabbed, members, active, duplicated, undoBefore } = this.dragState;
         this._endDragMode();
 
         if (!active) {
@@ -1731,15 +1819,23 @@ export class WorldInteractions {
         window.addEventListener('click', suppress, { capture: true, once: true });
         setTimeout(() => window.removeEventListener('click', suppress, true), 0);
 
+        // Files/folders released over a folder move into it; folder
+        // children released elsewhere move out. Members consumed by a
+        // folder are gone afterwards — commit only the survivors.
+        await this._handleFolderDrop(grabbed, members);
+
+        const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
-        for (const member of members) {
+        const survivors = members.filter((m) => entities?.api?.get?.(m.entity.id));
+        for (const member of survivors) {
             spaces?.api?.commitEntityTransform?.(member.entity.id);
         }
 
         if (duplicated) {
-            this._pushSpawnUndo('duplicate', members.map(m => m.entity));
+            if (survivors.length) this._pushSpawnUndo('duplicate', survivors.map(m => m.entity));
         } else {
-            this._pushTransformUndo('move', undoBefore);
+            this._pushTransformUndo('move',
+                undoBefore.filter((s) => entities?.api?.get?.(s.id)));
         }
     }
 
@@ -1762,11 +1858,290 @@ export class WorldInteractions {
 
     _endDragMode() {
         this.dragState = null;
+        this._clearDropTargetHighlight();
         window.removeEventListener('mousemove', this._onDragMouseMove);
         window.removeEventListener('mousedown', this._onDragMouseDown, true);
         window.removeEventListener('mouseup', this._onDragMouseUp, true);
         window.removeEventListener('wheel', this._onDragWheel, { passive: false });
         window.removeEventListener('keydown', this._onDragKeyDown, true);
+    }
+
+    // --- Folder drag-in / drag-out ---
+    _isFolderDroppable(entity) {
+        return entity.type === 'core:file' || entity.type === 'core:directory';
+    }
+
+    // Folders that cannot accept this drag: the dragged entities themselves
+    // and any folder displayed as a (transitive) child of a dragged folder.
+    _folderDropExclusions(members) {
+        const memberIds = new Set(members.map((m) => m.entity.id));
+        const excluded = new Set(memberIds);
+        const entities = this.grid.modules.get('core.entities');
+
+        for (const entity of entities?.api?.getAll?.() || []) {
+            if (entity.type !== 'core:directory') continue;
+            let current = entity;
+            let guard = 0;
+            while (current?.data?.parentDir && guard++ < 32) {
+                if (memberIds.has(current.data.parentDir)) {
+                    excluded.add(entity.id);
+                    break;
+                }
+                current = entities?.api?.get?.(current.data.parentDir);
+            }
+        }
+        return excluded;
+    }
+
+    // Nearest folder whose capture radius contains `position`, or null.
+    _findCaptureFolder(position, excluded) {
+        const entities = this.grid.modules.get('core.entities');
+        let best = null;
+        let bestDistance = Infinity;
+
+        for (const entity of entities?.api?.getAll?.() || []) {
+            if (entity.type !== 'core:directory' || excluded.has(entity.id)) continue;
+            const radius = entity.captureRadius?.() ?? 1.2;
+            const distance = position.distanceTo(entity.position);
+            if (distance <= radius && distance < bestDistance) {
+                best = entity;
+                bestDistance = distance;
+            }
+        }
+        return best;
+    }
+
+    // Child metadata for a folder record, from a live entity.
+    _folderMetaFromEntity(entity) {
+        const data = entity.data || {};
+        const meta = {
+            cid: data.childId || crypto.randomUUID(),
+            name: data.name || (entity.type === 'core:directory' ? 'Folder' : 'File'),
+            isDirectory: entity.type === 'core:directory'
+        };
+        if (meta.isDirectory) {
+            meta.origin = data.origin || 'imported';
+            meta.children = JSON.parse(JSON.stringify(data.children || []));
+        } else {
+            meta.size = data.size;
+            meta.mimeType = data.mimeType;
+            meta.hash = data.hash || null;
+            meta.lastModified = data.lastModified;
+        }
+        return meta;
+    }
+
+    // Where the dragged group would land: the folder capturing the grabbed
+    // entity, unless nothing in the group can live in a folder.
+    _currentDropTarget(grabbed, members) {
+        if (!members.some((m) => this._isFolderDroppable(m.entity))) return null;
+        const target = this._findCaptureFolder(grabbed.position, this._folderDropExclusions(members));
+        if (!target) return null;
+        // All droppables already inside this folder → releasing is just a
+        // rearrange, not a move.
+        const moving = members.filter((m) =>
+            this._isFolderDroppable(m.entity) && m.entity.data?.parentDir !== target.id);
+        return moving.length ? target : null;
+    }
+
+    async _handleFolderDrop(grabbed, members) {
+        const entities = this.grid.modules.get('core.entities');
+        const ui = this.grid.modules.get('core.ui');
+        const target = this._currentDropTarget(grabbed, members);
+
+        if (target) {
+            if (!this._canLocally('entity:modify', target.data?.owner)) {
+                ui?.api?.showNotification?.('You cannot modify that folder', 2500);
+                return false;
+            }
+            const moving = members
+                .map((m) => m.entity)
+                .filter((e) => this._isFolderDroppable(e) && e.data?.parentDir !== target.id);
+            await this._moveIntoFolder(target, moving);
+            return true;
+        }
+
+        // No folder under the drop — children dragged clear of their own
+        // folder become standalone objects again.
+        const outbound = members
+            .map((m) => m.entity)
+            .filter((e) => {
+                if (!this._isFolderDroppable(e) || !e.data?.parentDir) return false;
+                const parent = entities?.api?.get?.(e.data.parentDir);
+                if (!parent) return true; // orphaned view — promote it
+                return e.position.distanceTo(parent.position) > (parent.captureRadius?.() ?? 1.2);
+            });
+        if (!outbound.length) return false;
+
+        await this._moveOutOfFolders(outbound);
+        return true;
+    }
+
+    async _moveIntoFolder(target, moving) {
+        const entities = this.grid.modules.get('core.entities');
+        const spaces = this.grid.modules.get('core.spaces');
+        const cloneChildren = (folder) => JSON.parse(JSON.stringify(folder.children || []));
+
+        // Before-state for undo: the target's and every source folder's
+        // children, plus full snapshots of consumed standalone entities.
+        const affected = new Map([[target.id, cloneChildren(target)]]);
+        const respawnSnapshots = [];
+
+        for (const entity of moving) {
+            const sourceId = entity.data?.parentDir;
+            if (sourceId && !affected.has(sourceId)) {
+                const source = entities?.api?.get?.(sourceId);
+                if (source) affected.set(sourceId, cloneChildren(source));
+            }
+            if (!sourceId) respawnSnapshots.push(this._serializeEntity(entity));
+        }
+
+        let moved = 0;
+        for (const entity of moving) {
+            // A folder dragged in while expanded folds up first so its
+            // transient children don't linger in the world.
+            if (entity.expanded && typeof entity.toggleExpanded === 'function') {
+                entity.toggleExpanded();
+            }
+
+            const meta = this._folderMetaFromEntity(entity);
+            const source = entity.data?.parentDir
+                ? entities?.api?.get?.(entity.data.parentDir)
+                : null;
+
+            if (source) {
+                // Removing the record refreshes the source folder's view,
+                // which despawns this entity.
+                source.removeChild?.(entity.data.childId);
+                source._commitRoot?.();
+            }
+            if (entities?.api?.get?.(entity.id)) entities.api.remove(entity.id);
+
+            target.addChild(meta);
+            moved++;
+        }
+        target._commitRoot?.();
+
+        // After-state for redo.
+        const affectedAfter = new Map(
+            [...affected.keys()].map((id) => [id, cloneChildren(entities?.api?.get?.(id) || { children: [] })]));
+        const respawnIds = respawnSnapshots.map((s) => s.id);
+
+        const applyChildren = (states) => {
+            for (const [id, children] of states) {
+                const folder = entities?.api?.get?.(id);
+                folder?.setChildren?.(JSON.parse(JSON.stringify(children)));
+                folder?._commitRoot?.();
+            }
+        };
+        this.history.push({
+            label: 'move to folder',
+            undo: async () => {
+                applyChildren(affected);
+                await this._respawnSnapshots(respawnSnapshots);
+            },
+            redo: () => {
+                this._removeByIds(respawnIds);
+                applyChildren(affectedAfter);
+            }
+        });
+
+        spaces?.api?.commitEntityTransform?.(target.id);
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            `Moved ${moved} item${moved === 1 ? '' : 's'} into ${target.data?.name || 'folder'}`, 2500);
+    }
+
+    async _moveOutOfFolders(outbound) {
+        const entities = this.grid.modules.get('core.entities');
+        const spaces = this.grid.modules.get('core.spaces');
+        const operations = [];
+
+        for (const entity of outbound) {
+            const parent = entities?.api?.get?.(entity.data.parentDir);
+            if (parent && !this._canLocally('entity:modify', parent.data?.owner)) continue;
+
+            // Capture everything needed before removeChild refreshes the
+            // folder view and despawns this entity.
+            const data = JSON.parse(JSON.stringify(entity.data || {}));
+            delete data.transient;
+            delete data.parentDir;
+            delete data.childId;
+            data.position = { x: entity.position.x, y: entity.position.y, z: entity.position.z };
+            data.rotation = { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z };
+            data.scale = { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z };
+
+            const removed = parent?.removeChild?.(entity.data.childId) || null;
+            parent?._commitRoot?.();
+            if (entities?.api?.get?.(entity.id)) entities.api.remove(entity.id);
+
+            const spawned = await entities?.api?.spawn?.(entity.type, data);
+            if (!spawned) continue;
+            spaces?.api?.commitEntityTransform?.(spawned.id);
+
+            operations.push({
+                parentId: parent?.id || null,
+                meta: removed?.meta || null,
+                index: removed?.index ?? null,
+                snapshot: this._serializeEntity(spawned)
+            });
+        }
+        if (!operations.length) return;
+
+        this.history.push({
+            label: 'move out of folder',
+            undo: () => {
+                for (const op of operations) {
+                    this._removeByIds([op.snapshot.id]);
+                    const parent = op.parentId ? entities?.api?.get?.(op.parentId) : null;
+                    if (parent && op.meta) {
+                        parent.addChild(JSON.parse(JSON.stringify(op.meta)), op.index);
+                        parent._commitRoot?.();
+                    }
+                }
+            },
+            redo: async () => {
+                for (const op of operations) {
+                    const parent = op.parentId ? entities?.api?.get?.(op.parentId) : null;
+                    if (parent && op.meta) {
+                        parent.removeChild(op.meta.cid);
+                        parent._commitRoot?.();
+                    }
+                    await this._respawnSnapshots([op.snapshot]);
+                }
+            }
+        });
+
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            `Moved ${operations.length} item${operations.length === 1 ? '' : 's'} out of folder`, 2500);
+    }
+
+    // Green outline on the folder that would capture the drag if released.
+    _updateDropTargetHighlight() {
+        const drag = this.dragState;
+        const target = drag?.active
+            ? this._currentDropTarget(drag.entity, drag.members)
+            : null;
+
+        if (target?.id === this._dropTarget?.id) {
+            this._dropTarget?.helper?.update();
+            return;
+        }
+
+        this._clearDropTargetHighlight();
+        if (!target?.mesh) return;
+
+        const scene = this.grid.modules.get('core.scene');
+        if (!scene?.scene) return;
+        const helper = new THREE.BoxHelper(target.mesh, 0x00e676);
+        scene.scene.add(helper);
+        this._dropTarget = { id: target.id, helper };
+    }
+
+    _clearDropTargetHighlight() {
+        if (!this._dropTarget) return;
+        this._dropTarget.helper.removeFromParent();
+        this._dropTarget.helper.dispose?.();
+        this._dropTarget = null;
     }
 
     _exitPointerLock() {
