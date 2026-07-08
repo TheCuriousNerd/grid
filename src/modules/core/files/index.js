@@ -16,6 +16,7 @@ export default {
         this.api.getFileInfo = this.api.getFileInfo.bind(this);
         this.api.hasBlobFor = this.api.hasBlobFor.bind(this);
         this.api.removeFile = this.api.removeFile.bind(this);
+        this.api.renameFile = this.api.renameFile.bind(this);
         this.api.requestTransfer = this.api.requestTransfer.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
@@ -55,6 +56,11 @@ export default {
         // Remove file from tracking
         removeFile(fileId) {
             this.manager.removeFile(fileId);
+        },
+
+        // Rename a tracked file
+        renameFile(fileId, name) {
+            this.manager.renameFile(fileId, name);
         },
 
         // Request file transfer from peer
