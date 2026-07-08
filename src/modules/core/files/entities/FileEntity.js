@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { Entity } from '../../entities/Entity.js';
 
 /**
@@ -28,6 +30,12 @@ export class FileEntity extends Entity {
         if (this.data.bob === undefined) this.data.bob = true;
 
         const mimeType = this.data.mimeType || 'application/octet-stream';
+
+        // 3D model files render the imported model itself once its bytes are
+        // parsed; data.showModel toggles model vs placeholder (Properties).
+        if (this.is3DModelFile() && this.data.showModel === undefined) {
+            this.data.showModel = true;
+        }
 
         // Derive state from whether we actually hold the bytes: entities that
         // arrive via layer sync/persistence carry metadata only, so a
@@ -86,7 +94,7 @@ export class FileEntity extends Entity {
         if (mimeType === 'application/pdf') {
             return this.createDocumentMesh(0xff4444); // Red for PDF
         }
-        if (mimeType.includes('gltf') || mimeType.includes('glb') || mimeType.includes('obj')) {
+        if (this.is3DModelFile()) {
             return this.create3DModelMesh();
         }
         if (mimeType.startsWith('text/') || mimeType === 'application/json') {
@@ -291,8 +299,19 @@ export class FileEntity extends Entity {
         return group;
     }
 
+    is3DModelFile() {
+        const mimeType = this.data.mimeType || '';
+        const name = (this.data.name || '').toLowerCase();
+        return mimeType.includes('gltf') || mimeType.includes('glb') || mimeType.includes('obj')
+            || name.endsWith('.glb') || name.endsWith('.gltf') || name.endsWith('.obj');
+    }
+
     create3DModelMesh() {
         const group = new THREE.Group();
+
+        // Placeholder icon: shown until the real model bytes are parsed, and
+        // whenever the Properties "Show model" toggle is off.
+        this.placeholderGroup = new THREE.Group();
 
         // Placeholder cube that rotates
         const geometry = new THREE.IcosahedronGeometry(0.2, 0);
@@ -303,7 +322,7 @@ export class FileEntity extends Entity {
             wireframe: true
         });
         this.modelPreview = new THREE.Mesh(geometry, material);
-        group.add(this.modelPreview);
+        this.placeholderGroup.add(this.modelPreview);
 
         // Solid inner
         const innerGeometry = new THREE.IcosahedronGeometry(0.18, 0);
@@ -313,10 +332,80 @@ export class FileEntity extends Entity {
             metalness: 0.5
         });
         const inner = new THREE.Mesh(innerGeometry, innerMaterial);
-        group.add(inner);
+        this.placeholderGroup.add(inner);
+
+        group.add(this.placeholderGroup);
+
+        // The imported model is parsed asynchronously into this group.
+        this.modelGroup = new THREE.Group();
+        group.add(this.modelGroup);
+
+        this._load3DModelPreview();
 
         group.position.y = 0.5;
         return group;
+    }
+
+    async _load3DModelPreview() {
+        const files = this.grid?.modules?.get('core.files');
+        if (!files || this._modelLoaded || this._modelLoading) return;
+
+        this._modelLoading = true;
+        try {
+            // ensureBlob restores bytes from the persistent store after a
+            // restart (see _loadImagePreview).
+            const blob = files.api.ensureBlob
+                ? await files.api.ensureBlob(this.id, { hash: this.data.hash, mimeType: this.data.mimeType })
+                : files.api.getFileBlob(this.id);
+            if (!blob || !this.modelGroup) return;
+
+            const model = await this._parseModelBlob(blob);
+            if (!model || !this.modelGroup) return;
+
+            // Normalize to icon scale: fit inside ~0.6 units, centered on the
+            // group origin (users can scale up via Properties).
+            const box = new THREE.Box3().setFromObject(model);
+            const size = box.getSize(new THREE.Vector3());
+            const maxDim = Math.max(size.x, size.y, size.z);
+            if (maxDim > 0) model.scale.setScalar(0.6 / maxDim);
+            box.setFromObject(model);
+            model.position.sub(box.getCenter(new THREE.Vector3()));
+
+            this.modelGroup.add(model);
+            this._modelLoaded = true;
+            this.applyModelVisibility();
+        } catch (e) {
+            console.warn('[FileEntity] Failed to load 3D model preview:', e);
+        } finally {
+            this._modelLoading = false;
+        }
+    }
+
+    async _parseModelBlob(blob) {
+        const name = (this.data.name || '').toLowerCase();
+        const mimeType = (this.data.mimeType || '').toLowerCase();
+
+        if (name.endsWith('.obj') || mimeType.includes('obj')) {
+            return new OBJLoader().parse(await blob.text());
+        }
+
+        // glb (binary) and gltf (JSON) both go through GLTFLoader
+        const url = URL.createObjectURL(blob);
+        try {
+            const gltf = await new Promise((resolve, reject) =>
+                new GLTFLoader().load(url, resolve, undefined, reject));
+            return gltf.scene;
+        } finally {
+            URL.revokeObjectURL(url);
+        }
+    }
+
+    // Show the imported model when it's loaded and data.showModel isn't
+    // switched off; otherwise fall back to the placeholder icon.
+    applyModelVisibility() {
+        const showModel = this._modelLoaded && this.data.showModel !== false;
+        if (this.modelGroup) this.modelGroup.visible = showModel;
+        if (this.placeholderGroup) this.placeholderGroup.visible = !showModel;
     }
 
     createCodeMesh() {
@@ -460,6 +549,10 @@ export class FileEntity extends Entity {
                 if (this.imagePlane && !this._previewLoaded) {
                     this._loadImagePreview();
                 }
+                // Same for 3D model files: parse the real model now.
+                if (this.modelGroup && !this._modelLoaded) {
+                    this._load3DModelPreview();
+                }
                 break;
 
             case 'remote':
@@ -486,7 +579,13 @@ export class FileEntity extends Entity {
     _setMeshOpacity(opacity) {
         this.mesh.traverse((child) => {
             if (child.material) {
-                child.material.transparent = true;
+                // Remember the material's own transparency so full opacity
+                // restores it (imported model materials may rely on it).
+                if (child.material.userData._origTransparent === undefined) {
+                    child.material.userData._origTransparent = child.material.transparent;
+                }
+                child.material.transparent =
+                    opacity < 1 || child.material.userData._origTransparent;
                 child.material.opacity = opacity;
             }
         });
