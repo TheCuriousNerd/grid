@@ -16,6 +16,16 @@ export default {
 
         this.scene.background = new THREE.Color(0x111111);
 
+        // Lighting: hemisphere fill (sky/ground tint) plus a directional key
+        // light so lit materials (MeshStandard/Phong on entities and imported
+        // models) have shape instead of rendering black.
+        const hemiLight = new THREE.HemisphereLight(0xdde4ff, 0x30302a, 0.9);
+        this.scene.add(hemiLight);
+
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1.6);
+        dirLight.position.set(8, 14, 6);
+        this.scene.add(dirLight);
+
         // Grid Helper
         const gridHelper = new THREE.GridHelper(100, 100, 0x444444, 0x222222);
         this.scene.add(gridHelper);
