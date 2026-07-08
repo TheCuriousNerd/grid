@@ -18,6 +18,12 @@
             "runtimeExecutable": "npx",
             "runtimeArgs": ["vite", "--port", "5176", "--strictPort"],
             "port": 5176
+        },
+        {
+            "name": "grid-vite-alt3",
+            "runtimeExecutable": "npx",
+            "runtimeArgs": ["vite", "--port", "5177", "--strictPort"],
+            "port": 5177
         }
     ]
 }
