@@ -1,5 +1,8 @@
 const TRANSFER_CHUNK_BYTES = 48 * 1024;
 const TRANSFER_TIMEOUT_MS = 30000;
+// Safety cap when ingesting a dropped OS folder — protects against
+// accidentally dropping something like node_modules into the space.
+const MAX_DIR_INGEST_FILES = 500;
 
 export class FileManager {
     constructor(grid) {
@@ -31,19 +34,28 @@ export class FileManager {
 
         const keep = new Set(this.blobsByHash.keys());
 
+        // Folder contents are stored as nested child metadata on directory
+        // entities — their blobs are referenced too.
+        const keepDirChildren = (children) => {
+            for (const child of children || []) {
+                if (child?.hash) keep.add(child.hash);
+                if (child?.children) keepDirChildren(child.children);
+            }
+        };
+        const keepEntity = (type, data) => {
+            if (type === 'core:file' && data?.hash) keep.add(data.hash);
+            if (type === 'core:directory') keepDirChildren(data?.children);
+        };
+
         const entities = this.grid.modules.get('core.entities');
         for (const entity of entities?.api?.getAll?.() || []) {
-            if (entity.type === 'core:file' && entity.data?.hash) {
-                keep.add(entity.data.hash);
-            }
+            keepEntity(entity.type, entity.data);
         }
 
         const state = await storage.api.readFile?.('space_state.json');
         for (const layer of Object.values(state?.layers || {})) {
             for (const entityDef of layer?.entities || []) {
-                if (entityDef?.type === 'core:file' && entityDef.data?.hash) {
-                    keep.add(entityDef.data.hash);
-                }
+                keepEntity(entityDef?.type, entityDef?.data);
             }
         }
 
@@ -241,8 +253,8 @@ export class FileManager {
         const currentUser = users?.api?.getCurrentUser?.();
         const fileId = crypto.randomUUID();
 
-        // Compute file hash for verification
-        const hash = await this._computeFileHash(file);
+        // Hash the content and persist the bytes to the local blob store.
+        const hash = await this._storeFileBlob(file);
 
         // Store file data
         const fileData = {
@@ -255,14 +267,6 @@ export class FileManager {
             blob: file // Keep reference to blob for local files
         };
         this.files.set(fileId, fileData);
-        if (hash) {
-            this.blobsByHash.set(hash, file);
-            // Persist bytes to the local blob store so we can keep providing
-            // this file after a restart (memory-only blobs die with the page).
-            this.grid.modules.get('core.storage')?.api?.saveBlob?.(hash, file).then((ok) => {
-                if (!ok) console.warn(`[Files] Failed to persist blob for ${file.name}`);
-            });
-        }
 
         // Spawn entity
         try {
@@ -293,26 +297,37 @@ export class FileManager {
     async spawnDirectoryEntity(entry, position) {
         const entities = this.grid.modules.get('core.entities');
         const users = this.grid.modules.get('core.users');
+        const ui = this.grid.modules.get('core.ui');
         if (!entities) return null;
 
         const currentUser = users?.api?.getCurrentUser?.();
         const dirId = crypto.randomUUID();
 
         try {
+            // Ingest the folder's contents up front: hash every file and
+            // persist its bytes to the blob store (content-addressed, so
+            // duplicate content is stored once). The resulting metadata tree
+            // lives on the directory entity and is what expansion, opening,
+            // persistence and peer transfer all run on.
+            const stats = { files: 0, skipped: 0 };
+            const children = await this._ingestDirectoryEntry(entry, stats);
+
             const entity = await entities.api.spawn('core:directory', {
                 id: dirId,
                 position,
                 name: entry.name,
-                path: entry.fullPath || `/${entry.name}`,
+                origin: 'imported',
+                children,
                 owner: currentUser?.publicKey || null,
                 expanded: false
             });
 
             if (entity) {
-                // Read directory contents
-                const children = await this._readDirectoryEntries(entry);
-                entity.setChildren(children);
-                console.log(`[Files] Spawned directory entity: ${entry.name} with ${children.length} items`);
+                console.log(`[Files] Spawned directory entity: ${entry.name} with ${stats.files} file(s)`);
+                if (stats.skipped > 0) {
+                    ui?.api?.showNotification?.(
+                        `${entry.name}: imported ${stats.files} files, skipped ${stats.skipped} (folder too large)`, 4000);
+                }
                 this._emit('directory-spawned', { dirId, name: entry.name, childCount: children.length });
             }
 
@@ -323,7 +338,53 @@ export class FileManager {
         }
     }
 
-    async _readDirectoryEntries(dirEntry) {
+    // Recursively read a dropped OS directory into child metadata:
+    // { cid, name, isDirectory, size, mimeType, hash, lastModified } for
+    // files (bytes stored in the blob store), { cid, name, isDirectory,
+    // children } for subdirectories.
+    async _ingestDirectoryEntry(dirEntry, stats) {
+        const entries = await this._readEntries(dirEntry);
+        const children = [];
+
+        for (const entry of entries) {
+            if (entry.isDirectory) {
+                children.push({
+                    cid: crypto.randomUUID(),
+                    name: entry.name,
+                    isDirectory: true,
+                    children: await this._ingestDirectoryEntry(entry, stats)
+                });
+                continue;
+            }
+
+            if (stats.files >= MAX_DIR_INGEST_FILES) {
+                stats.skipped++;
+                continue;
+            }
+
+            const file = await new Promise((resolve) => entry.file(resolve, () => resolve(null)));
+            if (!file) {
+                stats.skipped++;
+                continue;
+            }
+
+            stats.files++;
+            const hash = await this._storeFileBlob(file);
+            children.push({
+                cid: crypto.randomUUID(),
+                name: file.name,
+                isDirectory: false,
+                size: file.size,
+                mimeType: file.type || this._getMimeType(file.name),
+                hash,
+                lastModified: file.lastModified
+            });
+        }
+
+        return children;
+    }
+
+    async _readEntries(dirEntry) {
         return new Promise((resolve) => {
             const reader = dirEntry.createReader();
             const entries = [];
@@ -333,20 +394,28 @@ export class FileManager {
                     if (results.length === 0) {
                         resolve(entries);
                     } else {
-                        for (const entry of results) {
-                            entries.push({
-                                name: entry.name,
-                                isDirectory: entry.isDirectory,
-                                path: entry.fullPath
-                            });
-                        }
-                        readBatch(); // Continue reading
+                        entries.push(...results);
+                        readBatch(); // readEntries returns batches of ~100
                     }
                 }, () => resolve(entries));
             };
 
             readBatch();
         });
+    }
+
+    // Hash a File/Blob and persist its bytes to the local blob store so we
+    // can keep providing this content after a restart (memory-only blobs
+    // die with the page). Returns the content hash (or null).
+    async _storeFileBlob(file) {
+        const hash = await this._computeFileHash(file);
+        if (hash) {
+            this.blobsByHash.set(hash, file);
+            this.grid.modules.get('core.storage')?.api?.saveBlob?.(hash, file).then((ok) => {
+                if (!ok) console.warn(`[Files] Failed to persist blob for ${file.name}`);
+            });
+        }
+        return hash;
     }
 
     async _computeFileHash(file) {

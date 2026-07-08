@@ -421,6 +421,10 @@ export class FileEntity extends Entity {
             }
             if (!this.mesh) return false;
 
+            // We hold the bytes — reflect that (folder children may still
+            // carry a stale 'remote' state before the async upgrade lands).
+            if (this.data.state !== 'local') this.updateVisualState('local');
+
             const url = URL.createObjectURL(blob);
             const el = document.createElement(this.mediaKind === 'video' ? 'video' : 'audio');
             el.src = url;
@@ -922,18 +926,17 @@ export class FileEntity extends Entity {
 
     onInteract(event) {
         if (event.type === 'dblclick') {
-            const state = this.data.state;
-            if (state === 'local') {
-                // Media files play in-world (proximity audio, on-object
-                // controls); everything else opens in a browser tab.
-                if (this.isMediaFile()) {
-                    this.togglePlayback();
-                } else {
-                    this.open();
-                }
-            } else if (state === 'remote' || state === 'unavailable') {
-                // 'unavailable' is retryable — the provider may have come back online.
-                this.requestTransfer();
+            // Media files play in-world (proximity audio, on-object
+            // controls); everything else opens in a browser tab. Both
+            // paths resolve bytes from memory or the persistent store and
+            // fall back to a peer transfer — so a file whose bytes we
+            // already hold (e.g. a folder child before its async state
+            // upgrade lands) works on the first double-click. Genuinely
+            // remote files start downloading instead.
+            if (this.isMediaFile()) {
+                this.togglePlayback();
+            } else {
+                this.open();
             }
         }
     }
@@ -953,6 +956,7 @@ export class FileEntity extends Entity {
         }
 
         if (blob) {
+            if (this.data.state !== 'local') this.updateVisualState('local');
             const url = URL.createObjectURL(blob);
             window.open(url, '_blank');
         }

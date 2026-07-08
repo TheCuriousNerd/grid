@@ -964,7 +964,12 @@ export class SpaceManager {
 
     _shouldTrackEntity(entity) {
         // Presence avatars are transient and should not be persisted as layer content.
-        return entity.type !== 'core:avatar';
+        if (entity.type === 'core:avatar') return false;
+        // Expanded-folder children are a view of the folder's persisted
+        // metadata (data.children on the directory entity) — tracking them
+        // would duplicate the contents as free-floating layer entities.
+        if (entity.data?.transient) return false;
+        return true;
     }
 
     _serializeEntity(entity) {
