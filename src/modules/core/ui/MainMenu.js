@@ -62,6 +62,7 @@ export class MainMenu {
             { id: 'spaces', label: 'Spaces & Layers', icon: 'layers' },
             { id: 'network', label: 'Network', icon: 'wifi' },
             { id: 'keybinds', label: 'Keybinds', icon: 'keyboard' },
+            { id: 'settings', label: 'Settings', icon: 'settings' },
             { id: 'modules', label: 'Module Manager', icon: 'extension' }
         ];
 
@@ -128,12 +129,61 @@ export class MainMenu {
                 this.contentArea.appendChild(title);
                 this.renderKeybindsContent();
                 break;
+            case 'settings':
+                title.textContent = 'Settings';
+                this.contentArea.appendChild(title);
+                this.renderSettingsContent();
+                break;
             case 'modules':
                 title.textContent = 'Module Manager';
                 this.contentArea.appendChild(title);
                 this.renderModulesContent();
                 break;
         }
+    }
+
+    async renderSettingsContent() {
+        const storage = this.grid.modules.get('core.storage');
+        const settings = await storage?.api?.getUserSettings?.() || {};
+
+        const section = document.createElement('div');
+        section.className = 'mm-section';
+
+        // Toggle rows: label + description + checkbox, persisted to user
+        // settings; listeners react live via the settings:changed event.
+        const toggleRow = (key, label, description) => {
+            const row = document.createElement('div');
+            row.className = 'mm-list-item';
+            row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;';
+
+            const text = document.createElement('div');
+            const name = document.createElement('div');
+            name.textContent = label;
+            const desc = document.createElement('div');
+            desc.textContent = description;
+            desc.style.cssText = 'font-size:12px;opacity:0.6;margin-top:2px;';
+            text.append(name, desc);
+
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.checked = settings[key] !== false;
+            box.style.cursor = 'pointer';
+            box.addEventListener('change', async () => {
+                await storage?.api?.setUserSetting?.(key, box.checked);
+                this.grid.modules.emit('settings:changed', { key, value: box.checked });
+            });
+
+            row.append(text, box);
+            section.appendChild(row);
+        };
+
+        toggleRow(
+            'doubleClickMouseLook',
+            'Double-click mouse look',
+            'Double-click empty space to lock the mouse and steer the camera; Esc or double-click again to release.'
+        );
+
+        this.contentArea.appendChild(section);
     }
 
     renderSpacesContent() {

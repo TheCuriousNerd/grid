@@ -43,6 +43,40 @@ export default {
         // didn't drag in between (right-drag is camera look).
         this.rightDown = null; // { x, y, moved }
 
+        // Free look: double-click on empty space locks the pointer and the
+        // mouse steers the camera until the lock ends (Esc / dblclick).
+        // Toggleable in Settings (doubleClickMouseLook).
+        this.freeLookActive = false;
+        this._freeLookRequested = false;
+        this.freeLookDelta = { x: 0, y: 0 };
+        this.doubleClickMouseLook = true;
+        this.grid.modules.get('core.storage')?.api?.getUserSettings?.()
+            .then((s) => { this.doubleClickMouseLook = s?.doubleClickMouseLook !== false; })
+            .catch(() => {});
+        grid.modules.on('settings:changed', ({ key, value }) => {
+            if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
+        });
+        document.addEventListener('pointerlockchange', () => {
+            const locked = document.pointerLockElement === this.renderer.domElement;
+            this.freeLookActive = locked && this._freeLookRequested;
+            if (!locked) this._freeLookRequested = false;
+            if (this.crosshair) this.crosshair.style.display = this.freeLookActive ? 'block' : 'none';
+        });
+
+        // Center target cursor shown while free look is engaged; aiming
+        // (e.g. double-clicks) goes through it.
+        this.crosshair = document.createElement('div');
+        this.crosshair.style.cssText =
+            'position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);width:14px;height:14px;' +
+            'border:2px solid rgba(255,255,255,0.9);border-radius:50%;box-shadow:0 0 3px rgba(0,0,0,0.8);' +
+            'pointer-events:none;z-index:50;display:none;';
+        const crosshairDot = document.createElement('div');
+        crosshairDot.style.cssText =
+            'position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);' +
+            'width:2px;height:2px;background:rgba(255,255,255,0.9);border-radius:50%;';
+        this.crosshair.appendChild(crosshairDot);
+        document.body.appendChild(this.crosshair);
+
         // Click handler for entity interactions
         this.renderer.domElement.addEventListener('mousedown', this.onCanvasMouseDown.bind(this));
         this.renderer.domElement.addEventListener('click', this.onCanvasClick.bind(this));
@@ -118,6 +152,14 @@ export default {
             this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), -mouseDelta.x * this.lookSpeed);
             this.camera.rotateX(-mouseDelta.y * this.lookSpeed);
         }
+
+        // Free look (double-click mouse look)
+        if (this.freeLookDelta.x !== 0 || this.freeLookDelta.y !== 0) {
+            this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), -this.freeLookDelta.x * this.lookSpeed);
+            this.camera.rotateX(-this.freeLookDelta.y * this.lookSpeed);
+            this.freeLookDelta.x = 0;
+            this.freeLookDelta.y = 0;
+        }
     },
 
     onCanvasMouseDown(event) {
@@ -133,8 +175,13 @@ export default {
         // Left button only; other modules use this to start drag-moves.
         if (event.button !== 0) return;
 
-        this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
-        this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+        // Free look: aim through the center crosshair, not the frozen cursor.
+        if (this.freeLookActive) {
+            this.mouse.set(0, 0);
+        } else {
+            this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+        }
         this.raycaster.setFromCamera(this.mouse, this.camera);
 
         const clickableObjects = [];
@@ -144,17 +191,21 @@ export default {
             }
         });
 
+        const screenX = this.freeLookActive ? window.innerWidth / 2 : event.clientX;
+        const screenY = this.freeLookActive ? window.innerHeight / 2 : event.clientY;
+
         const intersects = this.raycaster.intersectObjects(clickableObjects, false);
         if (intersects.length > 0) {
             this.grid.modules.emit('entity:mousedown', {
                 entityId: intersects[0].object.userData.entityId,
                 object: intersects[0].object,
                 point: intersects[0].point,
-                screenX: event.clientX,
-                screenY: event.clientY
+                screenX,
+                screenY
             });
-        } else {
-            // Empty space: modules use this for box selection.
+        } else if (!this.freeLookActive) {
+            // Empty space: modules use this for box selection (which needs
+            // a movable cursor, so it's skipped while the pointer is locked).
             this.grid.modules.emit('world:mousedown', {
                 screenX: event.clientX,
                 screenY: event.clientY
@@ -167,8 +218,12 @@ export default {
         if (event.target !== this.renderer.domElement) return;
 
         // Calculate mouse position in normalized device coordinates (-1 to +1)
-        this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
-        this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+        if (this.freeLookActive) {
+            this.mouse.set(0, 0);
+        } else {
+            this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+        }
 
         // Update the raycaster
         this.raycaster.setFromCamera(this.mouse, this.camera);
@@ -194,8 +249,8 @@ export default {
                 entityId,
                 object: clickedObject,
                 point: intersects[0].point,
-                screenX: event.clientX,
-                screenY: event.clientY
+                screenX: this.freeLookActive ? window.innerWidth / 2 : event.clientX,
+                screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY
             });
         }
     },
@@ -203,8 +258,14 @@ export default {
     onCanvasDoubleClick(event) {
         if (event.target !== this.renderer.domElement) return;
 
-        this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
-        this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+        // While free look is engaged the real cursor is hidden and frozen;
+        // aim through the center crosshair instead of the stale event coords.
+        if (this.freeLookActive) {
+            this.mouse.set(0, 0);
+        } else {
+            this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+        }
         this.raycaster.setFromCamera(this.mouse, this.camera);
 
         const clickableObjects = [];
@@ -216,17 +277,39 @@ export default {
 
         const intersects = this.raycaster.intersectObjects(clickableObjects, false);
         if (intersects.length > 0) {
+            // Triggering an object keeps the lock; the cursor only comes
+            // back when a double-click lands on nothing.
             this.grid.modules.emit('entity:dblclicked', {
                 entityId: intersects[0].object.userData.entityId,
                 object: intersects[0].object,
                 point: intersects[0].point,
-                screenX: event.clientX,
-                screenY: event.clientY
+                screenX: this.freeLookActive ? window.innerWidth / 2 : event.clientX,
+                screenY: this.freeLookActive ? window.innerHeight / 2 : event.clientY
             });
+            return;
+        }
+
+        // Double-click on empty space toggles free look (if enabled).
+        if (this.freeLookActive) {
+            document.exitPointerLock?.();
+        } else if (this.doubleClickMouseLook) {
+            this._freeLookRequested = true;
+            try {
+                this.renderer.domElement.requestPointerLock?.()?.catch?.(() => {
+                    this._freeLookRequested = false;
+                });
+            } catch (e) {
+                this._freeLookRequested = false;
+            }
         }
     },
 
     onWindowMouseMove(event) {
+        if (this.freeLookActive) {
+            this.freeLookDelta.x += event.movementX || 0;
+            this.freeLookDelta.y += event.movementY || 0;
+        }
+
         const rd = this.rightDown;
         if (!rd || rd.moved) return;
 
@@ -250,13 +333,15 @@ export default {
         const { moved } = this.rightDown;
         this.rightDown = null;
 
-        if (document.pointerLockElement === this.renderer.domElement) {
+        // Don't tear down an active free-look session on right-release.
+        if (!this.freeLookActive && document.pointerLockElement === this.renderer.domElement) {
             document.exitPointerLock?.();
         }
 
         // A right-drag was camera look, not a menu request; the menu also
-        // shouldn't open when releasing over UI elements.
-        if (moved || event.target !== this.renderer.domElement) return;
+        // shouldn't open when releasing over UI elements. While free look
+        // is engaged there's no cursor to use a menu with, so skip it.
+        if (moved || this.freeLookActive || event.target !== this.renderer.domElement) return;
 
         this.onCanvasRightClick(event);
     },

@@ -154,6 +154,7 @@ export class StorageManager {
         return {
             discoverable: true,
             startupLocation: 'layer0',
+            doubleClickMouseLook: true,
             friends: [],
             friendRequests: {
                 incoming: {},
