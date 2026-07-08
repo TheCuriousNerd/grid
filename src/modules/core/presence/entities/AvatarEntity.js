@@ -140,10 +140,13 @@ export class AvatarEntity extends Entity {
         const texture = new THREE.CanvasTexture(canvas);
         texture.needsUpdate = true;
 
+        // Depth-tested like every other label: user names shouldn't bleed
+        // through media or objects between you and the avatar.
         const material = new THREE.SpriteMaterial({
             map: texture,
             transparent: true,
-            depthTest: false
+            depthTest: true,
+            depthWrite: false
         });
 
         const sprite = new THREE.Sprite(material);

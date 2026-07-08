@@ -46,10 +46,14 @@ export class NameTag {
         this.ctx = this.canvas.getContext('2d');
 
         this.texture = new THREE.CanvasTexture(this.canvas);
+        // Depth-tested so objects in front occlude the tag (a label showing
+        // through a playing video reads as a glitch); depthWrite off so the
+        // transparent canvas quad never clips geometry behind it.
         const material = new THREE.SpriteMaterial({
             map: this.texture,
             transparent: true,
-            depthTest: false
+            depthTest: true,
+            depthWrite: false
         });
         this.sprite = new THREE.Sprite(material);
         this.baseHeight = WORLD_HEIGHT;
