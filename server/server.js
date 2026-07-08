@@ -212,8 +212,9 @@ export function startServer(preferredPort = 312, customDataDir = null) {
 
     // Users connected to OTHER servers on the mesh, learned via relayed
     // peer-joined/peer-left events. Included in the welcome peer list so
-    // late-joining clients see cross-server peers.
-    const remotePeers = new Map(); // peerId -> user payload
+    // late-joining clients see cross-server peers. Each entry remembers which
+    // mesh link it came from so the roster can be cleaned when that link dies.
+    const remotePeers = new Map(); // peerId -> { payload, via }
 
     const tryListen = (port) => {
         return new Promise((resolve, reject) => {
@@ -237,6 +238,11 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                         // P2P sockets bypass the normal connection handler, so
                         // they need their own heartbeat bookkeeping or the
                         // liveness sweep terminates them after one interval.
+                        // They still land in wss.clients (ws tracks every
+                        // upgraded socket), so client fan-out must skip them —
+                        // otherwise every broadcast re-enters the mesh and
+                        // ping-pongs between servers forever.
+                        ws.isP2P = true;
                         ws.isAlive = true;
                         ws.on('pong', () => { ws.isAlive = true; });
                         p2pManager.handleConnection(ws, request);
@@ -273,13 +279,31 @@ export function startServer(preferredPort = 312, customDataDir = null) {
 
                             // Track cross-server rosters for the welcome peer list.
                             if (msg.type === 'peer-joined' && msg.payload?.id) {
-                                remotePeers.set(msg.payload.id, msg.payload);
+                                // An echoed announcement of one of our own clients
+                                // must not enter the remote roster.
+                                const isLocal = Array.from(clients.values()).some(c => c.id === msg.payload.id);
+                                if (isLocal) return;
+                                remotePeers.set(msg.payload.id, { payload: msg.payload, via: info?.peerId });
                             } else if (msg.type === 'peer-left' && msg.payload?.id) {
                                 remotePeers.delete(msg.payload.id);
                             }
 
                             // Broadcast to LOCAL clients only
                             connectionBroadcast(msg, null, true);
+                        });
+
+                        p2pManager.on('peer-disconnected', ({ peerId }) => {
+                            // The mesh link died without peer-left messages for the
+                            // users behind it — synthesize them so local clients
+                            // don't keep ghost peers, and the roster stays clean.
+                            for (const [id, entry] of remotePeers) {
+                                if (entry.via !== peerId) continue;
+                                remotePeers.delete(id);
+                                connectionBroadcast({
+                                    type: 'peer-left',
+                                    payload: { id }
+                                }, null, true);
+                            }
                         });
 
                         p2pManager.on('peer-connected', () => {
@@ -300,7 +324,10 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                     });
                 }
 
-                resolve({ server, port });
+                // wss and the p2p manager are exposed so embedders/tests can
+                // reach sockets that outlive server.close() (upgraded
+                // connections detach from the http server's tracking).
+                resolve({ server, port, wss, getP2P: () => p2pManager });
             });
         });
     };
@@ -337,7 +364,7 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                             .map(c => ({ ...c.user, id: c.id }));
 
                         // Include users connected to other servers on the mesh.
-                        peerList = peerList.concat(Array.from(remotePeers.values()));
+                        peerList = peerList.concat(Array.from(remotePeers.values(), e => e.payload));
                     }
 
                     ws.send(JSON.stringify({
@@ -450,7 +477,7 @@ export function startServer(preferredPort = 312, customDataDir = null) {
                     const senderId = senderClient?.id || clientId;
 
                     wss.clients.forEach((client) => {
-                        if (client !== ws && client.readyState === 1) {
+                        if (client !== ws && client.readyState === 1 && !client.isP2P) {
                             const clientData = clients.get(client);
                             // Don't send to non-discoverable clients (stealth mode)
                             if (clientData?.discoverable === false) {
@@ -533,10 +560,12 @@ export function startServer(preferredPort = 312, customDataDir = null) {
 
         // 1. Send to local clients (respecting discoverable status)
         wss.clients.forEach((client) => {
-            if (client !== sourceWs && client.readyState === 1) {
+            if (client !== sourceWs && client.readyState === 1 && !client.isP2P) {
                 const clientData = clients.get(client);
-                // Don't send to non-discoverable clients (stealth mode)
-                if (clientData?.discoverable === false) {
+                // Skip sockets that haven't identified yet — their roster
+                // arrives with the welcome message; sending events before it
+                // duplicates peers. Also skip non-discoverable clients.
+                if (!clientData || clientData.discoverable === false) {
                     return;
                 }
                 client.send(data);

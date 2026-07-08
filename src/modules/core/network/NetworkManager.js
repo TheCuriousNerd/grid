@@ -883,16 +883,23 @@ export class NetworkManager {
         this._saveRecentConnections();
     }
 
-    // Save recent connections to storage
-    async _saveRecentConnections() {
-        const storage = this.grid.modules.get('core.storage');
-        if (!storage?.api?.setUserSetting) return;
+    // Save recent connections to storage. Debounced: a peer-left storm (mesh
+    // churn) must not turn into hundreds of storage requests per second —
+    // that exhausts the browser's network stack and takes the whole tab down.
+    _saveRecentConnections() {
+        if (this._recentSaveTimer) return;
 
-        try {
-            await storage.api.setUserSetting('recentConnections', this.recentConnections);
-        } catch (e) {
-            console.error('[Network] Failed to save recent connections:', e);
-        }
+        this._recentSaveTimer = setTimeout(async () => {
+            this._recentSaveTimer = null;
+            const storage = this.grid.modules.get('core.storage');
+            if (!storage?.api?.setUserSetting) return;
+
+            try {
+                await storage.api.setUserSetting('recentConnections', this.recentConnections);
+            } catch (e) {
+                console.error('[Network] Failed to save recent connections:', e);
+            }
+        }, 2000);
     }
 
     // Load recent connections from storage
@@ -1093,32 +1100,36 @@ export class NetworkManager {
         const spaces = this.grid.modules.get('core.spaces');
         const ui = this.ui?.api;
 
-        // Build list of layers to show (0-4)
-        const layerSubmenu = [];
-        for (let i = 0; i < 5; i++) {
-            layerSubmenu.push({
-                label: `Layer ${i}`,
-                icon: i === 0 ? '🏠' : '📁',
+        // Peers advertise their layer list via presence; fall back to probing
+        // the first few ids for peers that haven't reported one.
+        const presence = this.grid.modules.get('core.presence');
+        const advertised = presence?.api?.getPresence?.(publicKey)?.layers;
+        const layers = Array.isArray(advertised) && advertised.length > 0
+            ? advertised
+            : Array.from({ length: 5 }, (_, i) => ({ id: i, name: `Layer ${i}` }));
+
+        return layers.map(layer => {
+            const layerName = layer.name || `Layer ${layer.id}`;
+            return {
+                label: layerName,
+                icon: layer.id === 0 ? '🏠' : '📁',
                 action: async () => {
-                    console.log(`[Network] Attempting to enter Layer ${i} for user ${publicKey?.slice(0, 8)}...`);
+                    console.log(`[Network] Attempting to enter ${layerName} (layer ${layer.id}) for user ${publicKey?.slice(0, 8)}...`);
                     if (spaces?.api?.enterUserLayer) {
                         try {
-                            await spaces.api.enterUserLayer(publicKey, i);
-                            ui?.showNotification?.(`Entering Layer ${i}...`);
-                            console.log(`[Network] Successfully entered Layer ${i}`);
+                            await spaces.api.enterUserLayer(publicKey, layer.id);
+                            ui?.showNotification?.(`Entering ${layerName}...`);
                         } catch (error) {
-                            console.error(`[Network] Failed to enter Layer ${i}:`, error);
-                            ui?.showNotification?.(`Failed to enter Layer ${i}`);
+                            console.error(`[Network] Failed to enter ${layerName}:`, error);
+                            ui?.showNotification?.(`Failed to enter ${layerName}`);
                         }
                     } else {
                         console.error('[Network] enterUserLayer API not available');
                     }
-                    onAction?.('enter-layer', i);
+                    onAction?.('enter-layer', layer.id);
                 }
-            });
-        }
-
-        return layerSubmenu;
+            };
+        });
     }
 
     // Save discoverable preference to grid_data
