@@ -468,10 +468,20 @@ export class WorldInteractions {
             // data.state is upgraded asynchronously when bytes exist in the
             // persistent store, so it survives restarts (memory blobs don't).
             const isLocal = entity.data?.state === 'local';
+            if (isLocal && entity.isMediaFile?.()) {
+                const playing = entity.isMediaPlaying?.();
+                items.push({
+                    label: playing ? 'Pause' : 'Play',
+                    icon: playing ? '⏸️' : '▶️',
+                    action: () => entity.togglePlayback?.()
+                });
+            }
             items.push({
                 label: isLocal ? 'Open' : 'Download',
                 icon: isLocal ? '📄' : '⬇️',
-                action: () => entity.onInteract?.({ type: 'dblclick' })
+                action: () => isLocal
+                    ? entity.open?.()
+                    : entity.onInteract?.({ type: 'dblclick' })
             });
         }
 
@@ -547,8 +557,11 @@ export class WorldInteractions {
         ui.api.showContextMenu(screenX, screenY, items, { entityId });
     }
 
-    _onEntityDoubleClick({ entityId }) {
+    _onEntityDoubleClick({ entityId, object }) {
         if (this.moveState || this.dragState || this.rotateState) return;
+        // Double-clicking a media control is two button presses, already
+        // handled at mousedown — don't also fire the default interaction.
+        if (object?.userData?.mediaAction) return;
 
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
@@ -1192,6 +1205,26 @@ export class WorldInteractions {
             addRow('Color', color);
         }
 
+        // Volume: base level for media files (distance falloff applies on
+        // top — this scales the whole proximity curve).
+        if (entity.type === 'core:file' && entity.isMediaFile?.()) {
+            const volume = document.createElement('input');
+            volume.type = 'range';
+            volume.min = '0';
+            volume.max = '1';
+            volume.step = '0.05';
+            volume.value = String(entity.data.volume ?? 1);
+            volume.disabled = !canModify;
+            volume.style.cssText = 'flex:1;min-width:0;cursor:pointer;';
+            volume.title = 'Playback volume (before distance falloff)';
+            volume.addEventListener('input', () => {
+                entity.data.volume = parseFloat(volume.value);
+                entity.applyVolume?.();
+            });
+            volume.addEventListener('change', () => commit());
+            addRow('Volume', volume);
+        }
+
         // Show model: imported 3D model files can swap between the actual
         // model and the placeholder icon (FileEntity sets data.showModel).
         if (entity.data.showModel !== undefined) {
@@ -1341,7 +1374,13 @@ export class WorldInteractions {
                 'width:100%;margin-top:8px;background:#333;color:#eee;border:1px solid #555;' +
                 'border-radius:4px;padding:5px 10px;cursor:pointer;font:inherit;';
             const label = isFile
-                ? () => (data.state === 'local' ? '📄 Open' : '⬇️ Download')
+                ? () => {
+                    if (data.state !== 'local') return '⬇️ Download';
+                    if (entity.isMediaFile?.()) {
+                        return entity.isMediaPlaying?.() ? '⏸️ Pause' : '▶️ Play';
+                    }
+                    return '📄 Open';
+                }
                 : () => (entity.expanded ? '📁 Collapse' : '📂 Expand');
             action.textContent = label();
             updaters.push(() => { action.textContent = label(); });
@@ -1603,11 +1642,20 @@ export class WorldInteractions {
     }
 
     // --- Drag mode: left-click-hold carries the entity at a fixed distance ---
-    async _onEntityMouseDown({ entityId, point, screenX, screenY, alt }) {
+    async _onEntityMouseDown({ entityId, object, point, screenX, screenY, alt }) {
         if (this.moveState || this.dragState || this.rotateState || this._gizmoBusy()) return;
 
         let entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
+
+        // Presses on media control meshes (play/pause, scrubber) operate the
+        // player instead of grabbing the object. No permission gate: playing
+        // someone's media locally doesn't modify anything.
+        if (object?.userData?.mediaAction &&
+            entity.mediaControls?.handleMouseDown(object, point)) {
+            return;
+        }
+
         if (!this._canLocally('entity:modify', entity.data?.owner)) return;
 
         const scene = this.grid.modules.get('core.scene');

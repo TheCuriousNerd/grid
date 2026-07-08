@@ -6,6 +6,7 @@ import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { Entity } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
+import { MediaControls } from '../MediaControls.js';
 
 /**
  * FileEntity - Visual representation of a file in 3D space
@@ -215,92 +216,328 @@ export class FileEntity extends Entity {
         }
     }
 
+    // Upright screen (small billboard TV) that plays the actual video via a
+    // VideoTexture once playback starts. Controls bar hangs below the frame.
     createVideoMesh() {
         const group = new THREE.Group();
+        this.mediaKind = 'video';
 
-        // Video frame
-        const frameGeometry = new THREE.BoxGeometry(0.7, 0.05, 0.45);
-        const frameMaterial = new THREE.MeshStandardMaterial({
-            color: 0x111111,
-            roughness: 0.3
-        });
-        const frame = new THREE.Mesh(frameGeometry, frameMaterial);
+        // Frame
+        const frame = new THREE.Mesh(
+            new THREE.BoxGeometry(0.94, 0.57, 0.05),
+            new THREE.MeshStandardMaterial({ color: 0x15151d, roughness: 0.4, metalness: 0.2 })
+        );
         group.add(frame);
 
-        // Screen
-        const screenGeometry = new THREE.PlaneGeometry(0.6, 0.35);
-        const screenMaterial = new THREE.MeshBasicMaterial({
-            color: 0x1a1a2e,
-            side: THREE.DoubleSide
-        });
-        const screen = new THREE.Mesh(screenGeometry, screenMaterial);
-        screen.position.y = 0.03;
-        screen.rotation.x = -Math.PI / 2;
-        group.add(screen);
+        // Screen (front face); the video texture lands here on first play.
+        this.screenMesh = new THREE.Mesh(
+            new THREE.PlaneGeometry(0.88, 0.495),
+            new THREE.MeshBasicMaterial({ color: 0x05060c, side: THREE.DoubleSide })
+        );
+        this.screenMesh.position.z = 0.028;
+        group.add(this.screenMesh);
 
-        // Play button triangle
+        // Big translucent play affordance, hidden while playing.
         const playShape = new THREE.Shape();
-        playShape.moveTo(-0.05, -0.06);
-        playShape.lineTo(-0.05, 0.06);
-        playShape.lineTo(0.07, 0);
-        playShape.lineTo(-0.05, -0.06);
+        playShape.moveTo(-0.05, -0.07);
+        playShape.lineTo(-0.05, 0.07);
+        playShape.lineTo(0.08, 0);
+        playShape.lineTo(-0.05, -0.07);
+        this.playOverlay = new THREE.Mesh(
+            new THREE.ShapeGeometry(playShape),
+            new THREE.MeshBasicMaterial({
+                color: 0xffffff,
+                side: THREE.DoubleSide,
+                transparent: true,
+                opacity: 0.75
+            })
+        );
+        this.playOverlay.position.z = 0.032;
+        // Clicking the big triangle starts playback (routed through the
+        // media controls like the bar's own button). It hides while playing,
+        // so the screen stays grabbable for drag-moves during playback.
+        this.playOverlay.userData.mediaAction = 'toggle';
+        group.add(this.playOverlay);
 
-        const playGeometry = new THREE.ShapeGeometry(playShape);
-        const playMaterial = new THREE.MeshBasicMaterial({
-            color: 0xffffff,
-            side: THREE.DoubleSide,
-            transparent: true,
-            opacity: 0.8
-        });
-        const playButton = new THREE.Mesh(playGeometry, playMaterial);
-        playButton.position.y = 0.04;
-        playButton.rotation.x = -Math.PI / 2;
-        group.add(playButton);
+        this._buildMediaControls(group, { width: 0.94, y: -0.375, z: 0.01 });
+
+        group.position.y = 0.85;
+        return group;
+    }
+
+    // Round visualizer puck: a ring of bars that dance to the audio spectrum
+    // while playing (gentle idle wave otherwise) around a glowing core.
+    createAudioMesh() {
+        const group = new THREE.Group();
+        this.mediaKind = 'audio';
+
+        // Base plate
+        const base = new THREE.Mesh(
+            new THREE.CylinderGeometry(0.26, 0.28, 0.04, 32),
+            new THREE.MeshStandardMaterial({ color: 0x15151d, roughness: 0.4, metalness: 0.2 })
+        );
+        group.add(base);
+
+        // Spectrum bars around the rim. Geometry is shifted so the origin is
+        // at the bottom — scale.y then maps 1:1 to bar height.
+        this.vizBars = [];
+        const barCount = 20;
+        for (let i = 0; i < barCount; i++) {
+            const angle = (i / barCount) * Math.PI * 2;
+            const barGeometry = new THREE.BoxGeometry(0.025, 1, 0.025);
+            barGeometry.translate(0, 0.5, 0);
+            const bar = new THREE.Mesh(barGeometry, new THREE.MeshStandardMaterial({
+                color: 0x6366f1,
+                emissive: 0x6366f1,
+                emissiveIntensity: 0.5,
+                roughness: 0.4
+            }));
+            bar.position.set(Math.cos(angle) * 0.19, 0.02, Math.sin(angle) * 0.19);
+            bar.scale.y = 0.05;
+            group.add(bar);
+            this.vizBars.push(bar);
+        }
+
+        // Glowing core that pulses with the overall level.
+        this.vizCore = new THREE.Mesh(
+            new THREE.SphereGeometry(0.055, 20, 20),
+            new THREE.MeshStandardMaterial({
+                color: 0xffffff,
+                emissive: 0xc7c9ff,
+                emissiveIntensity: 0.8,
+                roughness: 0.2
+            })
+        );
+        this.vizCore.position.y = 0.14;
+        group.add(this.vizCore);
+
+        // Controls float in front of the puck, facing +z like the video bar.
+        this._buildMediaControls(group, { width: 0.62, y: 0.02, z: 0.36 });
 
         group.position.y = 0.5;
         return group;
     }
 
-    createAudioMesh() {
-        const group = new THREE.Group();
+    // --- Media playback (video + audio share everything below) ---
 
-        // Base plate
-        const baseGeometry = new THREE.CylinderGeometry(0.25, 0.25, 0.03, 32);
-        const baseMaterial = new THREE.MeshStandardMaterial({
-            color: 0x222222,
-            roughness: 0.3
+    isMediaFile() {
+        const mimeType = this.data.mimeType || '';
+        return mimeType.startsWith('audio/') || mimeType.startsWith('video/');
+    }
+
+    isMediaPlaying() {
+        const el = this._media?.el;
+        return !!(el && !el.paused && !el.ended);
+    }
+
+    _buildMediaControls(group, { width, y, z }) {
+        this.mediaControls = new MediaControls(this.grid, this.id, {
+            width,
+            onToggle: () => this.togglePlayback(),
+            onSeek: (fraction) => this.seekToFraction(fraction)
         });
-        const base = new THREE.Mesh(baseGeometry, baseMaterial);
-        group.add(base);
+        this.mediaControls.group.position.set(0, y, z);
+        group.add(this.mediaControls.group);
+    }
 
-        // Waveform bars
-        const barCount = 12;
-        for (let i = 0; i < barCount; i++) {
-            const angle = (i / barCount) * Math.PI * 2;
-            const height = 0.05 + Math.random() * 0.15;
-
-            const barGeometry = new THREE.BoxGeometry(0.02, height, 0.02);
-            const barMaterial = new THREE.MeshStandardMaterial({
-                color: 0x00e676,
-                emissive: 0x00e676,
-                emissiveIntensity: 0.3
-            });
-            const bar = new THREE.Mesh(barGeometry, barMaterial);
-            bar.position.x = Math.cos(angle) * 0.15;
-            bar.position.z = Math.sin(angle) * 0.15;
-            bar.position.y = height / 2 + 0.02;
-            group.add(bar);
+    async togglePlayback() {
+        if (this.isMediaPlaying()) {
+            this._media.el.pause();
+            return;
         }
 
-        // Music note icon
-        const noteGeometry = new THREE.SphereGeometry(0.04, 16, 16);
-        const noteMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff });
-        const note = new THREE.Mesh(noteGeometry, noteMaterial);
-        note.position.y = 0.25;
-        group.add(note);
+        if (!(await this._ensureMedia())) return;
 
-        group.position.y = 0.5;
-        return group;
+        // Autoplay policy can leave the shared AudioContext suspended until
+        // a user gesture — we're inside one right now, so resume it.
+        const context = this._media.audioNode?.context;
+        if (context?.state === 'suspended') {
+            try { await context.resume(); } catch (e) { /* keep going */ }
+        }
+
+        try {
+            await this._media.el.play();
+        } catch (e) {
+            console.warn('[FileEntity] Media playback failed:', e);
+            this.grid?.modules?.get('core.ui')?.api?.showNotification?.(
+                `Could not play ${this.data.name || 'media'}`, 3000);
+        }
+    }
+
+    async seekToFraction(fraction) {
+        if (!(await this._ensureMedia())) return;
+        const el = this._media.el;
+
+        // Scrubbing an element that was just created: duration is unknown
+        // until the metadata arrives, so a seek would silently no-op.
+        if (!(Number.isFinite(el.duration) && el.duration > 0)) {
+            await new Promise((resolve) => {
+                const done = () => {
+                    el.removeEventListener('loadedmetadata', done);
+                    clearTimeout(timer);
+                    resolve();
+                };
+                const timer = setTimeout(done, 3000);
+                el.addEventListener('loadedmetadata', done);
+            });
+        }
+
+        if (this._media?.el === el && Number.isFinite(el.duration) && el.duration > 0) {
+            el.currentTime = fraction * el.duration;
+        }
+    }
+
+    applyVolume() {
+        if (!this._media) return;
+        const volume = THREE.MathUtils.clamp(this.data.volume ?? 1, 0, 1);
+        if (this._media.audioNode) {
+            this._media.audioNode.setVolume(volume);
+        } else {
+            this._media.el.volume = volume;
+        }
+    }
+
+    // Resolve the media element, creating it on first use. Concurrent
+    // callers (every mousemove of a scrub drag on a not-yet-loaded file,
+    // a rapid play/pause) share the one pending setup — dropping them
+    // would apply only the first gesture and lose the rest.
+    async _ensureMedia() {
+        if (this._media) return true;
+        if (!this._mediaPending) {
+            this._mediaPending = this._createMedia()
+                .finally(() => { this._mediaPending = null; });
+        }
+        return this._mediaPending;
+    }
+
+    // Create the hidden <video>/<audio> element and wire it into the
+    // scene: audio routes through a PositionalAudio attached to this mesh
+    // (proximity falloff — walk away and it fades), video frames stream
+    // onto the screen plane.
+    async _createMedia() {
+        try {
+            const files = this.grid?.modules?.get('core.files');
+            const blob = await files?.api?.ensureBlob?.(this.id, {
+                hash: this.data.hash,
+                mimeType: this.data.mimeType
+            });
+            if (!blob) {
+                // Bytes live on a peer — start the download; play again when done.
+                this.grid?.modules?.get('core.ui')?.api?.showNotification?.(
+                    `Downloading ${this.data.name || 'media'}…`, 2500);
+                this.requestTransfer();
+                return false;
+            }
+            if (!this.mesh) return false;
+
+            // We hold the bytes — reflect that (folder children may still
+            // carry a stale 'remote' state before the async upgrade lands).
+            if (this.data.state !== 'local') this.updateVisualState('local');
+
+            const url = URL.createObjectURL(blob);
+            const el = document.createElement(this.mediaKind === 'video' ? 'video' : 'audio');
+            el.src = url;
+            el.preload = 'auto';
+            el.playsInline = true;
+
+            // Proximity audio: same spatial model as voice chat (inverse
+            // falloff), anchored to the entity so it moves with it.
+            let audioNode = null;
+            let analyser = null;
+            const listener = this.grid?.modules?.get('core.audio')?.api?.getListener?.();
+            if (listener) {
+                audioNode = new THREE.PositionalAudio(listener);
+                audioNode.setMediaElementSource(el);
+                audioNode.setRefDistance(2);
+                audioNode.setRolloffFactor(1.2);
+                audioNode.setMaxDistance(50);
+                this.mesh.add(audioNode);
+                if (this.vizBars) {
+                    analyser = new THREE.AudioAnalyser(audioNode, 64);
+                }
+            }
+
+            let texture = null;
+            if (this.mediaKind === 'video' && this.screenMesh) {
+                texture = new THREE.VideoTexture(el);
+                texture.colorSpace = THREE.SRGBColorSpace;
+                this.screenMesh.material.map = texture;
+                this.screenMesh.material.color.setHex(0xffffff);
+                this.screenMesh.material.needsUpdate = true;
+
+                // Letterbox: shrink the screen plane to the video's aspect.
+                el.addEventListener('loadedmetadata', () => {
+                    if (!this.screenMesh || !el.videoWidth || !el.videoHeight) return;
+                    const videoAspect = el.videoWidth / el.videoHeight;
+                    const frameAspect = 0.88 / 0.495;
+                    this.screenMesh.scale.set(
+                        Math.min(1, videoAspect / frameAspect),
+                        Math.min(1, frameAspect / videoAspect),
+                        1
+                    );
+                });
+            }
+
+            this._media = { el, url, audioNode, analyser, texture };
+            this.applyVolume();
+            return true;
+        } catch (e) {
+            console.warn('[FileEntity] Failed to set up media playback:', e);
+            return false;
+        }
+    }
+
+    _disposeMedia() {
+        if (!this._media) return;
+        const { el, url, audioNode, texture } = this._media;
+        this._media = null;
+
+        try { el.pause(); } catch (e) { /* already gone */ }
+        el.removeAttribute('src');
+        el.load?.();
+        URL.revokeObjectURL(url);
+        if (audioNode) {
+            try { audioNode.disconnect(); } catch (e) { /* not connected */ }
+            audioNode.removeFromParent();
+        }
+        texture?.dispose();
+    }
+
+    // Spectrum-driven bar heights while playing; a soft travelling wave and
+    // dim core while idle.
+    _updateVisualizer(deltaTime) {
+        if (!this.vizBars) return;
+        this._vizTime = (this._vizTime || 0) + deltaTime;
+
+        const playing = this.isMediaPlaying();
+        const analyser = this._media?.analyser;
+        let spectrum = null;
+        let average = 0;
+        if (playing && analyser) {
+            spectrum = analyser.getFrequencyData();
+            average = analyser.getAverageFrequency() / 255;
+        }
+
+        const smoothing = 1 - Math.exp(-12 * deltaTime);
+        this.vizBars.forEach((bar, i) => {
+            let target;
+            if (spectrum) {
+                // Spread the lower ~2/3 of the spectrum around the ring
+                // (the top bins are usually empty for music).
+                const bin = Math.floor((i / this.vizBars.length) * spectrum.length * 0.66);
+                target = 0.05 + (spectrum[bin] / 255) * 0.3;
+            } else {
+                target = 0.05 + 0.025 * (1 + Math.sin(this._vizTime * 2 + i * 0.7));
+            }
+            bar.scale.y += (target - bar.scale.y) * smoothing;
+        });
+
+        if (this.vizCore) {
+            const targetScale = playing ? 1 + average * 0.8 : 1;
+            const s = this.vizCore.scale.x + (targetScale - this.vizCore.scale.x) * smoothing;
+            this.vizCore.scale.setScalar(s);
+            this.vizCore.material.emissiveIntensity = playing ? 0.8 + average * 1.5 : 0.8;
+        }
     }
 
     is3DModelFile() {
@@ -683,17 +920,31 @@ export class FileEntity extends Entity {
         if (this.modelPreview) {
             this.modelPreview.rotation.y += deltaTime * 0.5;
         }
+
+        // Media: keep the control bar and visualizer in sync with playback.
+        if (this.mediaControls) {
+            const el = this._media?.el;
+            const playing = this.isMediaPlaying();
+            this.mediaControls.update(el?.currentTime || 0, el?.duration || 0, playing);
+            if (this.playOverlay) this.playOverlay.visible = !playing;
+        }
+        this._updateVisualizer(deltaTime);
     }
 
     onInteract(event) {
         if (event.type === 'dblclick') {
-            // open() resolves bytes from memory or the persistent store and
-            // falls back to a peer transfer — so a file whose bytes we
+            // Media files play in-world (proximity audio, on-object
+            // controls); everything else opens in a browser tab. Both
+            // paths resolve bytes from memory or the persistent store and
+            // fall back to a peer transfer — so a file whose bytes we
             // already hold (e.g. a folder child before its async state
-            // upgrade lands) opens on the first double-click. Genuinely
-            // remote files start downloading instead ('unavailable' is
-            // retryable — the provider may have come back online).
-            this.open();
+            // upgrade lands) works on the first double-click. Genuinely
+            // remote files start downloading instead.
+            if (this.isMediaFile()) {
+                this.togglePlayback();
+            } else {
+                this.open();
+            }
         }
     }
 
@@ -729,6 +980,10 @@ export class FileEntity extends Entity {
     }
 
     onDestroy() {
+        this._disposeMedia();
+        this.mediaControls?.dispose();
+        this.mediaControls = null;
+
         // Clean up file reference
         const files = this.grid?.modules?.get('core.files');
         if (files) {
