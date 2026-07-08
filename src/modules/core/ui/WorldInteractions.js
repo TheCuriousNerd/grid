@@ -1,4 +1,10 @@
 import * as THREE from 'three';
+import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
+import { UndoHistory } from './UndoHistory.js';
+
+const SNAP_POSITION = 0.5;
+const SNAP_ROTATION = 15; // degrees
+const SNAP_SCALE = 0.1;
 
 /**
  * WorldInteractions - click/right-click behavior for the 3D world.
@@ -32,6 +38,13 @@ export class WorldInteractions {
         this.boxState = null;  // { startX, startY, lastX, lastY, active, el }
         this.rotateState = null; // { entity, originalRotation }
         this.selection = new Map(); // entityId -> { entity, helper }
+        this.transformClipboard = null; // { position, rotation, scale } plain objects
+        this.freeTransform = null; // { entity, controls, hud }
+        this.history = new UndoHistory(grid);
+
+        this._onFreeTransformKeyDown = this._onFreeTransformKeyDown.bind(this);
+        this._onFreeTransformKeyUp = this._onFreeTransformKeyUp.bind(this);
+        this._onGlobalKeyDown = this._onGlobalKeyDown.bind(this);
 
         this._onMoveMouseMove = this._onMoveMouseMove.bind(this);
         this._onMoveClick = this._onMoveClick.bind(this);
@@ -58,7 +71,14 @@ export class WorldInteractions {
         this.grid.modules.on('entity:dblclicked', (data) => this._onEntityDoubleClick(data));
         this.grid.modules.on('entity:mousedown', (data) => this._onEntityMouseDown(data));
         this.grid.modules.on('world:mousedown', (data) => this._onWorldMouseDown(data));
-        this.grid.modules.on('entity:removed', ({ id }) => this._deselect(id));
+        this.grid.modules.on('entity:removed', ({ id }) => {
+            this._deselect(id);
+            if (this.freeTransform?.entity.id === id) this._endFreeTransform();
+        });
+
+        // Global shortcuts: Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z / Ctrl+Y redo,
+        // Ctrl/Cmd+D duplicate selection.
+        window.addEventListener('keydown', this._onGlobalKeyDown);
 
         // Window kind so placed/persisted properties windows can be rebuilt
         // live from their anchor entity (on reload, or by other users).
@@ -88,6 +108,202 @@ export class WorldInteractions {
 
         const layerId = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ?? 0;
         return permissions.api.can(action, { layerId, targetOwnerId });
+    }
+
+    // --- Global shortcuts ---
+    _onGlobalKeyDown(event) {
+        if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName || '')) return;
+        if (!(event.ctrlKey || event.metaKey)) return;
+        // Not while mid-gesture — the gesture owns its own undo entry.
+        if (this.moveState || this.dragState || this.rotateState || this.boxState) return;
+
+        const key = event.key.toLowerCase();
+        if (key === 'z' && !event.shiftKey) {
+            event.preventDefault();
+            this.history.undo();
+        } else if ((key === 'z' && event.shiftKey) || key === 'y') {
+            event.preventDefault();
+            this.history.redo();
+        } else if (key === 'd') {
+            event.preventDefault();
+            this._duplicateSelection();
+        }
+    }
+
+    // --- Undo helpers ---
+    _snapshotTransforms(targets) {
+        return targets.map((entity) => ({
+            id: entity.id,
+            position: { x: entity.position.x, y: entity.position.y, z: entity.position.z },
+            rotation: { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z },
+            scale: { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z }
+        }));
+    }
+
+    _applyTransformSnapshots(snapshots) {
+        const entities = this.grid.modules.get('core.entities');
+        const spaces = this.grid.modules.get('core.spaces');
+        for (const snap of snapshots) {
+            const entity = entities?.api?.get?.(snap.id);
+            if (!entity) continue;
+            entity.position.set(snap.position.x, snap.position.y, snap.position.z);
+            entity.rotation.set(snap.rotation.x, snap.rotation.y, snap.rotation.z);
+            entity.scale.set(snap.scale.x, snap.scale.y, snap.scale.z);
+            spaces?.api?.commitEntityTransform?.(entity.id);
+        }
+    }
+
+    // Push a transform undo entry: `before` from _snapshotTransforms taken
+    // ahead of the edit; `after` is read from the entities now. No-ops
+    // (nothing actually changed) are dropped.
+    _pushTransformUndo(label, before) {
+        const entities = this.grid.modules.get('core.entities');
+        const after = this._snapshotTransforms(
+            before.map((s) => entities?.api?.get?.(s.id)).filter(Boolean));
+        if (JSON.stringify(before) === JSON.stringify(after)) return;
+        this.history.push({
+            label,
+            undo: () => this._applyTransformSnapshots(before),
+            redo: () => this._applyTransformSnapshots(after)
+        });
+    }
+
+    // Serialize an entity so it can be respawned by undo (mirrors the
+    // layer persistence format: transform folded into data).
+    _serializeEntity(entity) {
+        const data = JSON.parse(JSON.stringify(entity.data || {}));
+        data.id = entity.id;
+        data.position = { x: entity.position.x, y: entity.position.y, z: entity.position.z };
+        data.rotation = { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z };
+        data.scale = { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z };
+
+        const snapshot = { id: entity.id, type: entity.type, data };
+        // Directory children metadata lives on the instance, not in data —
+        // carry it so a respawned folder can still be expanded.
+        if (Array.isArray(entity.children) && entity.children.length) {
+            snapshot.children = JSON.parse(JSON.stringify(entity.children));
+        }
+        return snapshot;
+    }
+
+    async _respawnSnapshots(snapshots) {
+        const entities = this.grid.modules.get('core.entities');
+        const spaces = this.grid.modules.get('core.spaces');
+        for (const snap of snapshots) {
+            // The entity may already be back — e.g. an optimistic delete the
+            // layer owner rejected and rolled back. Spawning over the same
+            // id would overwrite the registry entry and orphan the existing
+            // mesh in the scene.
+            if (entities?.api?.get?.(snap.id)) continue;
+
+            const entity = await entities?.api?.spawn?.(snap.type, JSON.parse(JSON.stringify(snap.data)));
+            if (!entity) continue;
+            if (snap.children && typeof entity.setChildren === 'function') {
+                entity.setChildren(JSON.parse(JSON.stringify(snap.children)));
+            }
+            spaces?.api?.commitEntityTransform?.(entity.id);
+        }
+    }
+
+    _removeByIds(ids) {
+        const entities = this.grid.modules.get('core.entities');
+        for (const id of ids) entities?.api?.remove?.(id);
+    }
+
+    // Record a "these entities were created" entry (clone, duplicate, paste).
+    _pushSpawnUndo(label, spawned) {
+        const snapshots = spawned.map((e) => this._serializeEntity(e));
+        const ids = snapshots.map((s) => s.id);
+        this.history.push({
+            label,
+            undo: () => this._removeByIds(ids),
+            redo: () => this._respawnSnapshots(snapshots)
+        });
+    }
+
+    // Delete entities (permission-checked) with an undo entry.
+    _deleteEntities(list, label = 'delete') {
+        const allowed = list.filter((e) => this._canLocally('entity:delete', e.data?.owner));
+        if (!allowed.length) return;
+
+        // Expanded folders cascade-despawn their transient child entities
+        // on destroy, which the undo snapshot wouldn't cover. Collapse them
+        // first so the delete (and its undo) handles the folder alone, in a
+        // consistent collapsed state.
+        const entities = this.grid.modules.get('core.entities');
+        for (const entity of allowed) {
+            if (entity.expanded && typeof entity.toggleExpanded === 'function') {
+                entity.toggleExpanded();
+            }
+        }
+
+        // Collapsing may have despawned entities that were also selected
+        // (a folder's children) — snapshot only what still exists.
+        const remaining = allowed.filter((e) => entities?.api?.get?.(e.id));
+        if (!remaining.length) return;
+
+        const snapshots = remaining.map((e) => this._serializeEntity(e));
+        const ids = snapshots.map((s) => s.id);
+        this._removeByIds(ids);
+        this.history.push({
+            label,
+            undo: () => this._respawnSnapshots(snapshots),
+            redo: () => this._removeByIds(ids)
+        });
+    }
+
+    // --- Duplicate (Ctrl+D on the selection, or via Alt+drag) ---
+    _cloneData(entity, offset = { x: 0, y: 0, z: 0 }) {
+        const data = JSON.parse(JSON.stringify(entity.data || {}));
+        delete data.id;
+        delete data.owner; // duplicate belongs to whoever made it
+        data.position = {
+            x: entity.position.x + offset.x,
+            y: entity.position.y + offset.y,
+            z: entity.position.z + offset.z
+        };
+        data.rotation = { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z };
+        data.scale = { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z };
+        return data;
+    }
+
+    async _duplicateEntities(targets, offset) {
+        const entities = this.grid.modules.get('core.entities');
+        const spaces = this.grid.modules.get('core.spaces');
+        const spawned = [];
+        for (const target of targets) {
+            const copy = await entities?.api?.spawn?.(target.type, this._cloneData(target, offset));
+            if (copy) {
+                spaces?.api?.commitEntityTransform?.(copy.id);
+                spawned.push(copy);
+            }
+        }
+        return spawned;
+    }
+
+    async _duplicateSelection() {
+        if (!this._canLocally('entity:spawn')) return;
+        const targets = [...this.selection.values()].map((s) => s.entity);
+        if (!targets.length) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.('Nothing selected to duplicate', 2000);
+            return;
+        }
+
+        const spawned = await this._duplicateEntities(targets, { x: 0.75, y: 0, z: 0.75 });
+        if (!spawned.length) return;
+        this._pushSpawnUndo('duplicate', spawned);
+
+        // Move the selection onto the copies so repeated Ctrl+D stamps a trail.
+        this._clearSelection();
+        const scene = this.grid.modules.get('core.scene');
+        for (const copy of spawned) {
+            if (!copy.mesh || !scene?.scene) continue;
+            const helper = new THREE.BoxHelper(copy.mesh, 0x44aaff);
+            scene.scene.add(helper);
+            this.selection.set(copy.id, { entity: copy, helper });
+        }
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            `Duplicated ${spawned.length} object${spawned.length === 1 ? '' : 's'}`, 2000);
     }
 
     // --- Menus ---
@@ -186,6 +402,12 @@ export class WorldInteractions {
         const ui = this.grid.modules.get('core.ui');
         if (!ui?.api?.showContextMenu) return;
 
+        // Right-clicking one of several selected objects targets them all.
+        if (this.selection.has(entity.id) && this.selection.size > 1) {
+            this._showSelectionMenu(entity, screenX, screenY);
+            return;
+        }
+
         const owner = entity.data?.owner;
         const canModify = this._canLocally('entity:modify', owner);
         const canDelete = this._canLocally('entity:delete', owner);
@@ -221,11 +443,34 @@ export class WorldInteractions {
                 action: () => this._beginRotate(entity)
             },
             {
+                label: 'Free Transform',
+                icon: '🎛️',
+                disabled: !canModify,
+                action: () => this._beginFreeTransform(entity)
+            },
+            {
+                label: 'Transform',
+                icon: '📐',
+                submenu: this._transformMenuItems(entity, canModify)
+            },
+            {
                 label: 'Clone',
                 icon: '⧉',
                 disabled: !canSpawn,
                 action: () => this._clone(entity)
-            },
+            }
+        );
+
+        if (entity.nameTag) {
+            items.push({
+                label: 'Rename',
+                icon: '✏️',
+                disabled: !canModify,
+                action: () => this._beginRename(entity, screenX, screenY)
+            });
+        }
+
+        items.push(
             {
                 label: 'Properties',
                 icon: '⚙',
@@ -241,7 +486,7 @@ export class WorldInteractions {
                 label: 'Delete',
                 icon: '🗑',
                 disabled: !canDelete,
-                action: () => entities.api.remove(entity.id)
+                action: () => this._deleteEntities([entity])
             }
         );
 
@@ -267,20 +512,448 @@ export class WorldInteractions {
 
         if (!entity) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(`Could not spawn ${type}`, 2500);
+            return;
         }
+        this._pushSpawnUndo('spawn', [entity]);
     }
 
     async _clone(entity) {
+        const spawned = await this._duplicateEntities([entity], { x: 1.5, y: 0, z: 0 });
+        if (spawned.length) this._pushSpawnUndo('clone', spawned);
+    }
+
+    // --- Rename (context menu popup; the Info tab shares _renameEntity) ---
+    _applyRename(entity, name) {
+        entity.data.name = name;
+        entity.nameTag?.setName(name);
+        if (entity.type === 'core:file') {
+            this.grid.modules.get('core.files')?.api?.renameFile?.(entity.id, name);
+        }
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+    }
+
+    _renameEntity(entity, name) {
+        name = (name || '').trim();
+        const before = entity.data.name || '';
+        if (!name || name === before) return;
+
+        this._applyRename(entity, name);
+
         const entities = this.grid.modules.get('core.entities');
-        const data = JSON.parse(JSON.stringify(entity.data || {}));
-        delete data.id;
-        delete data.owner; // clone belongs to whoever cloned it
-        data.position = {
-            x: entity.position.x + 1.5,
-            y: entity.position.y,
-            z: entity.position.z
+        const id = entity.id;
+        this.history.push({
+            label: 'rename',
+            undo: () => {
+                const e = entities?.api?.get?.(id);
+                if (e) this._applyRename(e, before);
+            },
+            redo: () => {
+                const e = entities?.api?.get?.(id);
+                if (e) this._applyRename(e, name);
+            }
+        });
+    }
+
+    _beginRename(entity, x, y) {
+        const wrap = document.createElement('div');
+        wrap.style.cssText =
+            `position:fixed;left:${Math.min(x, window.innerWidth - 240)}px;` +
+            `top:${Math.min(y, window.innerHeight - 60)}px;` +
+            'background:rgba(20,20,30,0.95);border:1px solid rgba(255,255,255,0.15);border-radius:8px;' +
+            'padding:8px;z-index:100000;box-shadow:0 8px 32px rgba(0,0,0,0.4);';
+
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.value = entity.data.name || '';
+        input.style.cssText =
+            'width:200px;box-sizing:border-box;background:#222;color:#eee;border:1px solid #555;' +
+            'border-radius:4px;padding:4px 8px;font:13px Inter,sans-serif;';
+        wrap.appendChild(input);
+        document.body.appendChild(wrap);
+
+        // Removing the popup blurs the input, which calls close again
+        // mid-removal — guard so the second call is a no-op.
+        let closed = false;
+        const close = () => {
+            if (closed) return;
+            closed = true;
+            wrap.remove();
         };
-        await entities.api.spawn(entity.type, data);
+        input.addEventListener('keydown', (e) => {
+            e.stopPropagation(); // keep typing away from world hotkeys
+            if (e.key === 'Enter') {
+                this._renameEntity(entity, input.value);
+                close();
+            } else if (e.key === 'Escape') {
+                close();
+            }
+        });
+        input.addEventListener('blur', close);
+        input.focus();
+        input.select();
+    }
+
+    // --- Selection context menu: bulk actions on the box selection ---
+    _showSelectionMenu(entity, screenX, screenY) {
+        const ui = this.grid.modules.get('core.ui');
+        const targets = [...this.selection.values()].map((s) => s.entity);
+        const n = targets.length;
+        const canModify = this._canLocally('entity:modify', entity.data?.owner);
+        const canSpawn = this._canLocally('entity:spawn');
+
+        const align = (axis) => ({
+            label: `Align ${axis.toUpperCase()} (to this)`,
+            disabled: !canModify,
+            action: () => this._alignSelection(entity, axis)
+        });
+        const distribute = (axis) => ({
+            label: `Distribute ${axis.toUpperCase()}`,
+            disabled: !canModify || n < 3,
+            action: () => this._distributeSelection(axis)
+        });
+
+        const items = [
+            { header: `${n} objects selected` },
+            {
+                label: 'Clone All',
+                icon: '⧉',
+                disabled: !canSpawn,
+                action: async () => {
+                    const spawned = await this._duplicateEntities(targets, { x: 0.75, y: 0, z: 0.75 });
+                    if (spawned.length) this._pushSpawnUndo('clone', spawned);
+                }
+            },
+            {
+                label: 'Transform',
+                icon: '📐',
+                submenu: this._transformMenuItems(entity, canModify)
+            },
+            {
+                label: 'Arrange',
+                icon: '⫝',
+                submenu: [
+                    align('x'), align('y'), align('z'),
+                    { separator: true },
+                    distribute('x'), distribute('y'), distribute('z')
+                ]
+            },
+            { separator: true },
+            {
+                label: `Delete ${n} Objects`,
+                icon: '🗑',
+                action: () => this._deleteEntities(targets)
+            }
+        ];
+
+        ui.api.showContextMenu(screenX, screenY, items, { entityId: entity.id });
+    }
+
+    // Set every selected object's axis value to the right-clicked one's.
+    _alignSelection(anchor, axis) {
+        const targets = [...this.selection.values()].map((s) => s.entity)
+            .filter((t) => this._canLocally('entity:modify', t.data?.owner));
+        const before = this._snapshotTransforms(targets);
+        const spaces = this.grid.modules.get('core.spaces');
+        for (const target of targets) {
+            target.position[axis] = anchor.position[axis];
+            spaces?.api?.commitEntityTransform?.(target.id);
+        }
+        this._pushTransformUndo('align', before);
+    }
+
+    // Space the selection evenly between its two outermost objects.
+    _distributeSelection(axis) {
+        const targets = [...this.selection.values()].map((s) => s.entity)
+            .filter((t) => this._canLocally('entity:modify', t.data?.owner))
+            .sort((a, b) => a.position[axis] - b.position[axis]);
+        if (targets.length < 3) return;
+
+        const before = this._snapshotTransforms(targets);
+        const min = targets[0].position[axis];
+        const max = targets[targets.length - 1].position[axis];
+        const step = (max - min) / (targets.length - 1);
+        const spaces = this.grid.modules.get('core.spaces');
+        targets.forEach((target, i) => {
+            target.position[axis] = min + step * i;
+            spaces?.api?.commitEntityTransform?.(target.id);
+        });
+        this._pushTransformUndo('distribute', before);
+    }
+
+    // --- Transform clipboard: copy/paste position, rotation and scale ---
+    _transformMenuItems(entity, canModify) {
+        const canPaste = !!this.transformClipboard && canModify;
+        const paste = (parts) => ({ disabled: !canPaste, action: () => this._pasteTransform(entity, parts) });
+        return [
+            {
+                label: 'Copy Transform',
+                icon: '📋',
+                action: () => this._copyTransform(entity)
+            },
+            { separator: true },
+            { label: 'Paste All', icon: '📥', ...paste(['position', 'rotation', 'scale']) },
+            { label: 'Paste Position', icon: '✥', ...paste(['position']) },
+            { label: 'Paste Rotation', icon: '↻', ...paste(['rotation']) },
+            { label: 'Paste Scale', icon: '⤢', ...paste(['scale']) },
+            { separator: true },
+            {
+                label: 'Reset Transform',
+                icon: '⟲',
+                disabled: !canModify,
+                action: () => this._resetTransform(entity)
+            }
+        ];
+    }
+
+    // Targets for a transform action from the context menu: the whole
+    // selection when the clicked entity is part of it, else just the entity.
+    _transformTargets(entity) {
+        return (this.selection.has(entity.id) && this.selection.size > 1)
+            ? [...this.selection.values()].map((s) => s.entity)
+            : [entity];
+    }
+
+    // Clear rotation and scale back to defaults (position stays).
+    _resetTransform(entity) {
+        const targets = this._transformTargets(entity)
+            .filter((t) => this._canLocally('entity:modify', t.data?.owner));
+        if (!targets.length) return;
+
+        const before = this._snapshotTransforms(targets);
+        const spaces = this.grid.modules.get('core.spaces');
+        for (const target of targets) {
+            target.rotation.set(0, 0, 0);
+            target.scale.set(1, 1, 1);
+            spaces?.api?.commitEntityTransform?.(target.id);
+        }
+        this._pushTransformUndo('transform reset', before);
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            targets.length > 1 ? `Reset transform on ${targets.length} objects` : 'Transform reset', 2000);
+    }
+
+    _copyTransform(entity) {
+        const { position, rotation, scale } = entity;
+        this.transformClipboard = {
+            position: { x: position.x, y: position.y, z: position.z },
+            rotation: { x: rotation.x, y: rotation.y, z: rotation.z },
+            scale: { x: scale.x, y: scale.y, z: scale.z }
+        };
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            `Copied transform of ${entity.data?.name || entity.type.split(':')[1] || 'object'}`, 2000);
+    }
+
+    // Paste onto the clicked entity — or the whole selection when the
+    // clicked entity is part of it, so one paste can align many objects.
+    _pasteTransform(entity, parts) {
+        const clip = this.transformClipboard;
+        if (!clip) return;
+
+        const targets = this._transformTargets(entity)
+            .filter((t) => this._canLocally('entity:modify', t.data?.owner));
+        const before = this._snapshotTransforms(targets);
+
+        const spaces = this.grid.modules.get('core.spaces');
+        let applied = 0;
+        for (const target of targets) {
+            if (parts.includes('position')) {
+                target.position.set(clip.position.x, clip.position.y, clip.position.z);
+            }
+            if (parts.includes('rotation')) {
+                target.rotation.set(clip.rotation.x, clip.rotation.y, clip.rotation.z);
+            }
+            if (parts.includes('scale')) {
+                target.scale.set(clip.scale.x, clip.scale.y, clip.scale.z);
+            }
+            spaces?.api?.commitEntityTransform?.(target.id);
+            applied++;
+        }
+        this._pushTransformUndo('paste', before);
+
+        const what = parts.length === 3 ? 'transform' : parts.join('+');
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            applied > 1 ? `Pasted ${what} onto ${applied} objects` : `Pasted ${what}`, 2000);
+    }
+
+    // --- Free transform: drag gizmos for move / rotate / per-axis scale ---
+    _beginFreeTransform(entity) {
+        this._endFreeTransform();
+
+        const scene = this.grid.modules.get('core.scene');
+        if (!scene?.camera || !scene.renderer || !scene.scene || !entity.mesh) return;
+
+        const controls = new TransformControls(scene.camera, scene.renderer.domElement);
+        controls.setMode('scale');
+        controls.attach(entity.mesh);
+        scene.scene.add(controls);
+
+        // The gizmo drives the mesh directly; mirror every change back into
+        // the entity so the per-frame entity→mesh sync agrees with it.
+        controls.addEventListener('objectChange', () => {
+            if (entity.mesh.position.y < 0) entity.mesh.position.y = 0;
+            entity.position.copy(entity.mesh.position);
+            entity.rotation.copy(entity.mesh.rotation);
+            entity.scale.copy(entity.mesh.scale);
+        });
+        // Persist + notify peers when a handle is released; bracket each
+        // handle drag with an undo entry.
+        controls.addEventListener('dragging-changed', (e) => {
+            if (e.value) {
+                this._gizmoUndoBefore = this._snapshotTransforms([entity]);
+            } else {
+                this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+                if (this._gizmoUndoBefore) {
+                    this._pushTransformUndo('transform', this._gizmoUndoBefore);
+                    this._gizmoUndoBefore = null;
+                }
+            }
+        });
+
+        entity._suspendBob = true;
+        if (entity.mesh) entity.mesh.position.copy(entity.position);
+        this.freeTransform = { entity, controls, hud: this._buildGizmoHud(controls) };
+
+        window.addEventListener('keydown', this._onFreeTransformKeyDown, true);
+        window.addEventListener('keyup', this._onFreeTransformKeyUp, true);
+    }
+
+    _onFreeTransformKeyDown(event) {
+        if (!this.freeTransform) return;
+        if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName || '')) return;
+
+        // Shift held: snap position/rotation/scale to fixed steps.
+        if (event.key === 'Shift') {
+            this._setGizmoSnap(true);
+            return;
+        }
+
+        const mode = { 1: 'translate', 2: 'rotate', 3: 'scale' }[event.key];
+        if (mode) {
+            this.freeTransform.controls.setMode(mode);
+            this.freeTransform.hud?.sync();
+            event.stopPropagation();
+            return;
+        }
+        if (event.key === 'Escape' || event.key === 'Enter') {
+            event.stopPropagation();
+            this._endFreeTransform();
+        }
+    }
+
+    _onFreeTransformKeyUp(event) {
+        if (event.key === 'Shift') this._setGizmoSnap(false);
+    }
+
+    _setGizmoSnap(on) {
+        const controls = this.freeTransform?.controls;
+        if (!controls) return;
+        controls.setTranslationSnap(on ? SNAP_POSITION : null);
+        controls.setRotationSnap(on ? THREE.MathUtils.degToRad(SNAP_ROTATION) : null);
+        controls.setScaleSnap(on ? SNAP_SCALE : null);
+    }
+
+    // Floating toolbar shown while the gizmo is active: mode buttons, a
+    // world/local space toggle, and Done. Doubles as the mode indicator.
+    _buildGizmoHud(controls) {
+        const hud = document.createElement('div');
+        hud.style.cssText =
+            'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:flex;gap:6px;' +
+            'align-items:center;background:rgba(20,20,30,0.95);border:1px solid rgba(255,255,255,0.15);' +
+            'border-radius:22px;padding:6px 10px;z-index:10001;font-family:Inter,sans-serif;font-size:12px;' +
+            'box-shadow:0 8px 32px rgba(0,0,0,0.4);';
+
+        const makeButton = (label, title, onClick) => {
+            const btn = document.createElement('button');
+            btn.textContent = label;
+            btn.title = title;
+            btn.style.cssText =
+                'background:none;border:1px solid transparent;color:#bbb;padding:4px 10px;' +
+                'border-radius:14px;cursor:pointer;font:inherit;';
+            btn.addEventListener('click', onClick);
+            hud.appendChild(btn);
+            return btn;
+        };
+
+        const modeButtons = [
+            ['Move', 'translate', '1'],
+            ['Rotate', 'rotate', '2'],
+            ['Scale', 'scale', '3']
+        ].map(([label, mode, key]) =>
+            [mode, makeButton(label, `${label} mode (${key})`, () => {
+                controls.setMode(mode);
+                sync();
+            })]);
+
+        const divider = document.createElement('span');
+        divider.style.cssText = 'width:1px;height:16px;background:rgba(255,255,255,0.15);';
+        hud.appendChild(divider);
+
+        const spaceBtn = makeButton('World', 'Toggle gizmo axes between world and local space', () => {
+            controls.setSpace(controls.space === 'world' ? 'local' : 'world');
+            sync();
+        });
+
+        const hint = document.createElement('span');
+        hint.textContent = '⇧ snap';
+        hint.title = 'Hold Shift while dragging to snap';
+        hint.style.cssText = 'color:#777;padding:0 4px;';
+        hud.appendChild(hint);
+
+        const doneBtn = makeButton('Done', 'Finish free transform (Esc)', () => this._endFreeTransform());
+        doneBtn.style.color = '#fff';
+        doneBtn.style.background = 'rgba(99,102,241,0.5)';
+
+        const sync = () => {
+            for (const [mode, btn] of modeButtons) {
+                const active = controls.mode === mode;
+                btn.style.color = active ? '#fff' : '#bbb';
+                btn.style.background = active ? 'rgba(99,102,241,0.5)' : 'none';
+            }
+            spaceBtn.textContent = controls.space === 'world' ? 'World' : 'Local';
+        };
+        sync();
+
+        document.body.appendChild(hud);
+        return { el: hud, sync };
+    }
+
+    _endFreeTransform() {
+        if (!this.freeTransform) return;
+        const { entity, controls, hud } = this.freeTransform;
+        this.freeTransform = null;
+
+        entity._suspendBob = false;
+        hud?.el?.remove();
+        controls.detach();
+        controls.removeFromParent();
+        controls.dispose();
+        window.removeEventListener('keydown', this._onFreeTransformKeyDown, true);
+        window.removeEventListener('keyup', this._onFreeTransformKeyUp, true);
+    }
+
+    // --- Mode chip: persistent indicator for click-driven modes ---
+    _showModeChip(text) {
+        if (!this._modeChip) {
+            this._modeChip = document.createElement('div');
+            this._modeChip.style.cssText =
+                'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);' +
+                'background:rgba(20,20,30,0.95);border:1px solid rgba(255,255,255,0.15);color:#eee;' +
+                'border-radius:22px;padding:8px 16px;z-index:10001;font-family:Inter,sans-serif;' +
+                'font-size:12px;box-shadow:0 8px 32px rgba(0,0,0,0.4);pointer-events:none;';
+            document.body.appendChild(this._modeChip);
+        }
+        this._modeChip.textContent = text;
+        this._modeChip.style.display = 'block';
+    }
+
+    _hideModeChip() {
+        if (this._modeChip) this._modeChip.style.display = 'none';
+    }
+
+    // True while the pointer is on (or dragging) a gizmo handle — world
+    // click/drag/box-select handlers must stand down.
+    _gizmoBusy() {
+        const controls = this.freeTransform?.controls;
+        return !!controls && (controls.dragging || !!controls.axis);
     }
 
     // --- Properties window: transform, color, animation flag ---
@@ -382,8 +1055,10 @@ export class WorldInteractions {
             input.addEventListener('change', () => {
                 const v = parseFloat(input.value);
                 if (Number.isNaN(v)) return;
+                const before = this._snapshotTransforms([entity]);
                 onChange(v);
                 commit();
+                this._pushTransformUndo('edit', before);
             });
             return input;
         };
@@ -403,10 +1078,12 @@ export class WorldInteractions {
             });
         }));
 
-        // Scale (uniform)
-        addRow('Scale', numberInput(+entity.scale.x.toFixed(2), 0.1, 'Uniform scale', (v) => {
-            if (v > 0) entity.scale.set(v, v, v);
-        }));
+        // Scale (per-axis; gizmo scaling can make it non-uniform)
+        addRow('Scale', ...['x', 'y', 'z'].map((axis) =>
+            numberInput(+entity.scale[axis].toFixed(2), 0.1, axis.toUpperCase(), (v) => {
+                if (v > 0) entity.scale[axis] = v;
+            })
+        ));
 
         // Color (entities with a color in data or on their material)
         let meshColor = null;
@@ -663,12 +1340,7 @@ export class WorldInteractions {
                 input.value = entity.data.name || '';
                 return;
             }
-            entity.data.name = name;
-            entity.nameTag?.setName(name);
-            if (entity.type === 'core:file') {
-                this.grid.modules.get('core.files')?.api?.renameFile?.(entity.id, name);
-            }
-            commit();
+            this._renameEntity(entity, name);
         });
         input.addEventListener('keydown', (e) => {
             if (e.key === 'Enter') input.blur();
@@ -770,6 +1442,7 @@ export class WorldInteractions {
         this.moveState = {
             entity,
             originalPosition: entity.position.clone(),
+            undoBefore: this._snapshotTransforms([entity]),
             stage: 'horizontal'
         };
 
@@ -777,28 +1450,30 @@ export class WorldInteractions {
         window.addEventListener('click', this._onMoveClick, true);
         window.addEventListener('keydown', this._onMoveKeyDown, true);
 
-        this.grid.modules.get('core.ui')?.api?.showNotification?.('Click to set position, Esc to cancel', 2500);
+        this._showModeChip('Moving — click to set position · hold Shift to snap · Esc to cancel');
     }
 
     _onMoveMouseMove(event) {
         if (!this.moveState) return;
         this.moveState.lastX = event.clientX;
         this.moveState.lastY = event.clientY;
+        this.moveState.snap = event.shiftKey;
         this._applyMovePosition();
     }
 
     _applyMovePosition() {
-        const { entity, stage, lastX, lastY } = this.moveState;
+        const { entity, stage, lastX, lastY, snap } = this.moveState;
+        const grid = (v) => snap ? Math.round(v / SNAP_POSITION) * SNAP_POSITION : v;
 
         if (stage === 'horizontal') {
             const point = this._raycastGround(lastX, lastY);
             if (!point) return;
-            entity.position.x = point.x;
-            entity.position.z = point.z;
+            entity.position.x = grid(point.x);
+            entity.position.z = grid(point.z);
         } else {
             const point = this._raycastHeightPlane(lastX, lastY, entity.position);
             if (!point) return;
-            entity.position.y = Math.max(0, point.y);
+            entity.position.y = Math.max(0, grid(point.y));
         }
     }
 
@@ -809,14 +1484,15 @@ export class WorldInteractions {
 
         if (this.moveState.stage === 'horizontal') {
             this.moveState.stage = 'vertical';
-            this.grid.modules.get('core.ui')?.api?.showNotification?.('Move mouse to set height, click to place', 2500);
+            this._showModeChip('Moving — move mouse to set height, click to place · hold Shift to snap');
             return;
         }
 
-        const { entity } = this.moveState;
+        const { entity, undoBefore } = this.moveState;
         this._endMoveMode();
 
         this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        this._pushTransformUndo('move', undoBefore);
     }
 
     _onMoveKeyDown(event) {
@@ -834,16 +1510,17 @@ export class WorldInteractions {
 
     _endMoveMode() {
         this.moveState = null;
+        this._hideModeChip();
         window.removeEventListener('mousemove', this._onMoveMouseMove);
         window.removeEventListener('click', this._onMoveClick, true);
         window.removeEventListener('keydown', this._onMoveKeyDown, true);
     }
 
     // --- Drag mode: left-click-hold carries the entity at a fixed distance ---
-    _onEntityMouseDown({ entityId, point, screenX, screenY }) {
-        if (this.moveState || this.dragState || this.rotateState) return;
+    async _onEntityMouseDown({ entityId, point, screenX, screenY, alt }) {
+        if (this.moveState || this.dragState || this.rotateState || this._gizmoBusy()) return;
 
-        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        let entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
         if (!this._canLocally('entity:modify', entity.data?.owner)) return;
 
@@ -858,6 +1535,21 @@ export class WorldInteractions {
             group = [...this.selection.values()].map(s => s.entity);
         } else {
             this._clearSelection();
+        }
+
+        // Alt+drag drags off copies: the originals stay put and the drag
+        // carries freshly spawned duplicates. A plain Alt+click (drag never
+        // activates) removes them again on release.
+        let duplicated = false;
+        if (alt && this._canLocally('entity:spawn')) {
+            const grabbedIndex = group.indexOf(entity);
+            const copies = await this._duplicateEntities(group, { x: 0, y: 0, z: 0 });
+            if (copies.length) {
+                this._clearSelection();
+                group = copies;
+                entity = copies[grabbedIndex] || copies[0];
+                duplicated = true;
+            }
         }
 
         // Anchor the drag to the point actually grabbed (raycast hit), not
@@ -885,6 +1577,8 @@ export class WorldInteractions {
                 original: member.position.clone(),
                 originalRotation: member.rotation.clone()
             })),
+            duplicated,
+            undoBefore: this._snapshotTransforms(group),
             rotating: false,
             distance: scene.camera.position.distanceTo(grabPoint),
             camYaw: this._cameraYaw(scene.camera),
@@ -948,6 +1642,7 @@ export class WorldInteractions {
 
         drag.lastX = event.clientX;
         drag.lastY = event.clientY;
+        drag.snap = event.shiftKey;
 
         if (!drag.active) {
             if (Math.hypot(event.clientX - drag.startX, event.clientY - drag.startY) < 4) return;
@@ -991,6 +1686,13 @@ export class WorldInteractions {
                 member.offset.applyAxisAngle(yAxis, deltaYaw);
             }
             member.entity.position.copy(anchor).add(member.offset);
+            if (drag.snap) {
+                member.entity.position.set(
+                    Math.round(member.entity.position.x / SNAP_POSITION) * SNAP_POSITION,
+                    Math.round(member.entity.position.y / SNAP_POSITION) * SNAP_POSITION,
+                    Math.round(member.entity.position.z / SNAP_POSITION) * SNAP_POSITION
+                );
+            }
             if (member.entity.position.y < 0) member.entity.position.y = 0;
         }
     }
@@ -1013,10 +1715,15 @@ export class WorldInteractions {
         if (event.button !== 0) return;
         this._exitPointerLock();
 
-        const { members, active } = this.dragState;
+        const { members, active, duplicated, undoBefore } = this.dragState;
         this._endDragMode();
 
-        if (!active) return; // plain click, let it through untouched
+        if (!active) {
+            // Plain click. If Alt+click spawned copies that never got
+            // dragged anywhere, take them back.
+            if (duplicated) this._removeByIds(members.map(m => m.entity.id));
+            return;
+        }
 
         // Swallow the click that follows this mouseup so it isn't treated
         // as an entity click.
@@ -1028,15 +1735,26 @@ export class WorldInteractions {
         for (const member of members) {
             spaces?.api?.commitEntityTransform?.(member.entity.id);
         }
+
+        if (duplicated) {
+            this._pushSpawnUndo('duplicate', members.map(m => m.entity));
+        } else {
+            this._pushTransformUndo('move', undoBefore);
+        }
     }
 
     _onDragKeyDown(event) {
         if (!this.dragState || event.key !== 'Escape') return;
         event.stopPropagation();
 
-        for (const member of this.dragState.members) {
-            member.entity.position.copy(member.original);
-            member.entity.rotation.copy(member.originalRotation);
+        if (this.dragState.duplicated) {
+            // Cancelling an Alt+drag removes the copies entirely.
+            this._removeByIds(this.dragState.members.map(m => m.entity.id));
+        } else {
+            for (const member of this.dragState.members) {
+                member.entity.position.copy(member.original);
+                member.entity.rotation.copy(member.originalRotation);
+            }
         }
         this._exitPointerLock();
         this._endDragMode();
@@ -1075,36 +1793,67 @@ export class WorldInteractions {
         }
     }
 
-    // --- Rotate mode (context menu): mouse rotates, right-click locks in ---
+    // --- Rotate mode (context menu): mouse rotates, click locks in ---
     _beginRotate(entity) {
         this._cancelRotate();
 
         this.rotateState = {
             entity,
-            originalRotation: entity.rotation.clone()
+            originalRotation: entity.rotation.clone(),
+            // Unsnapped accumulator: Shift quantizes the displayed rotation
+            // to 15° steps without freezing the mouse input.
+            raw: entity.rotation.clone(),
+            undoBefore: this._snapshotTransforms([entity])
         };
 
         window.addEventListener('mousemove', this._onRotateMouseMove);
         window.addEventListener('mousedown', this._onRotateMouseDown, true);
         window.addEventListener('keydown', this._onRotateKeyDown, true);
 
-        this.grid.modules.get('core.ui')?.api?.showNotification?.('Move mouse to rotate (hold Alt for roll), right-click to lock in, Esc to cancel', 3000);
+        this._showModeChip('Rotating — hold Alt for roll, Shift to snap · click to lock in · Esc to cancel');
     }
 
     _onRotateMouseMove(event) {
         if (!this.rotateState) return;
-        this._rotateEntities([this.rotateState.entity], event.movementX, event.movementY, event.altKey);
+        const { entity, raw } = this.rotateState;
+        const speed = 0.01; // rad/px
+
+        if (event.altKey) {
+            raw.z += (event.movementX || 0) * speed;
+        } else {
+            raw.y += (event.movementX || 0) * speed;
+        }
+        raw.x += (event.movementY || 0) * speed;
+
+        if (event.shiftKey) {
+            const step = THREE.MathUtils.degToRad(SNAP_ROTATION);
+            entity.rotation.set(
+                Math.round(raw.x / step) * step,
+                Math.round(raw.y / step) * step,
+                Math.round(raw.z / step) * step
+            );
+        } else {
+            entity.rotation.copy(raw);
+        }
     }
 
     _onRotateMouseDown(event) {
-        if (!this.rotateState || event.button !== 2) return;
+        // Left or right click locks the rotation in.
+        if (!this.rotateState || (event.button !== 0 && event.button !== 2)) return;
         event.stopPropagation();
         event.preventDefault();
 
-        const { entity } = this.rotateState;
+        // Swallow the click that follows so it doesn't hit the world
+        // (entity click, box select, free-look toggle).
+        const suppress = (e) => { e.stopPropagation(); e.preventDefault(); };
+        window.addEventListener('click', suppress, { capture: true, once: true });
+        setTimeout(() => window.removeEventListener('click', suppress, true), 0);
+
+        const { entity, undoBefore } = this.rotateState;
         this._endRotateMode();
 
         this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        this._pushTransformUndo('rotation', undoBefore);
     }
 
     _onRotateKeyDown(event) {
@@ -1122,6 +1871,7 @@ export class WorldInteractions {
 
     _endRotateMode() {
         this.rotateState = null;
+        this._hideModeChip();
         window.removeEventListener('mousemove', this._onRotateMouseMove);
         window.removeEventListener('mousedown', this._onRotateMouseDown, true);
         window.removeEventListener('keydown', this._onRotateKeyDown, true);
@@ -1129,7 +1879,7 @@ export class WorldInteractions {
 
     // --- Box selection: left-drag on empty space selects entities ---
     _onWorldMouseDown({ screenX, screenY }) {
-        if (this.moveState || this.dragState || this.boxState || this.rotateState) return;
+        if (this.moveState || this.dragState || this.boxState || this.rotateState || this._gizmoBusy()) return;
 
         this.boxState = {
             startX: screenX,

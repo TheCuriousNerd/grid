@@ -259,7 +259,8 @@ export default {
                 object: intersects[0].object,
                 point: intersects[0].point,
                 screenX,
-                screenY
+                screenY,
+                alt: event.altKey
             });
         } else if (!this.freeLookActive) {
             // Empty space: modules use this for box selection (which needs
