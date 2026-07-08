@@ -582,6 +582,22 @@ export class WorldInteractions {
             return;
         }
 
+        if (this.grid.modules.get('core.scene')?.freeLookActive) {
+            // Locked cursor mode: the object rides the center crosshair and
+            // is steered by the camera, not by the (frozen) cursor coords.
+            // Event coords never change under pointer lock, so use movement
+            // deltas for the activation threshold.
+            if (!drag.active) {
+                drag.travel = (drag.travel || 0) + Math.hypot(event.movementX || 0, event.movementY || 0);
+                if (drag.travel < 4) return;
+                drag.active = true;
+            }
+            drag.lastX = window.innerWidth / 2;
+            drag.lastY = window.innerHeight / 2;
+            this._updateDragPosition();
+            return;
+        }
+
         drag.lastX = event.clientX;
         drag.lastY = event.clientY;
 
