@@ -24,6 +24,12 @@
             "runtimeExecutable": "npx",
             "runtimeArgs": ["vite", "--port", "5177", "--strictPort"],
             "port": 5177
+        },
+        {
+            "name": "grid-preview-dist",
+            "runtimeExecutable": "npx",
+            "runtimeArgs": ["vite", "preview", "--port", "4173", "--strictPort"],
+            "port": 4173
         }
     ]
 }
