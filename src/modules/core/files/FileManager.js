@@ -619,6 +619,12 @@ export class FileManager {
             const { requestId, hash, fromPeerId } = data || {};
             if (!requestId || !fromPeerId) return;
 
+            // Resolve live: this handler is carried across core.network
+            // reloads, so the `network` captured at registration time may
+            // belong to a replaced module instance.
+            const net = this.grid.modules.get('core.network');
+            if (!net?.api?.sendMessage) return;
+
             // Memory first, then the persistent blob store (survives restarts).
             let blob = hash ? this.blobsByHash.get(hash) : null;
             if (!blob && hash) {
@@ -626,7 +632,7 @@ export class FileManager {
                 if (blob) this.blobsByHash.set(hash, blob);
             }
             if (!blob) {
-                network.api.sendMessage(fromPeerId, {
+                net.api.sendMessage(fromPeerId, {
                     type: 'file-fetch-response',
                     requestId,
                     ok: false,
@@ -638,7 +644,7 @@ export class FileManager {
             const buffer = new Uint8Array(await blob.arrayBuffer());
             const total = Math.max(1, Math.ceil(buffer.byteLength / TRANSFER_CHUNK_BYTES));
 
-            network.api.sendMessage(fromPeerId, {
+            net.api.sendMessage(fromPeerId, {
                 type: 'file-fetch-response',
                 requestId,
                 ok: true,
@@ -648,7 +654,7 @@ export class FileManager {
 
             for (let seq = 0; seq < total; seq++) {
                 const chunk = buffer.subarray(seq * TRANSFER_CHUNK_BYTES, (seq + 1) * TRANSFER_CHUNK_BYTES);
-                network.api.sendMessage(fromPeerId, {
+                net.api.sendMessage(fromPeerId, {
                     type: 'file-fetch-chunk',
                     requestId,
                     seq,

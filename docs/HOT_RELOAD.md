@@ -171,6 +171,12 @@ first. Follow these rules and your module will survive its own reloads
    }
    ```
 
+   Additionally: these handlers are *carried across the emitter owner's
+   reload*, so their bodies must resolve modules live
+   (`this.grid.modules.get(...)` per call) — a `network` variable captured
+   at registration time may point at a replaced instance by the time the
+   handler fires.
+
 4. **Never cache another module's instance in a field.** A cached
    manager, api object, or sub-object goes stale the moment that module
    hot-swaps. Look it up per call — the getter pattern keeps call sites

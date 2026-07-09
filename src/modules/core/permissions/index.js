@@ -105,7 +105,10 @@ export default {
             console.log(`[Permissions] Received permission update from ${ownerPublicKey?.slice(0, 8)}: layer ${layerId}, level ${level}`);
 
             // Only trust grants that come from the owner themselves.
-            const senderPublicKey = network.api.getPeerById?.(data.fromPeerId)?.publicKey;
+            // Resolve live: this handler is carried across core.network
+            // reloads, so the closure's `network` may be a dead instance.
+            const net = this.grid.modules.get('core.network');
+            const senderPublicKey = net?.api?.getPeerById?.(data.fromPeerId)?.publicKey;
             if (senderPublicKey && senderPublicKey !== ownerPublicKey) {
                 console.warn(`[Permissions] Ignoring permission update: sender ${senderPublicKey.slice(0, 8)} is not the owner`);
                 return;

@@ -189,7 +189,8 @@ export class ModuleManager {
     }
 
     // Hot-swap a module: unload (capturing its state), then load the new
-    // definition — or the existing one if none is given — passing the
+    // definition — or, when none is given, a fresh import for URL-backed
+    // modules / the existing definition for built-ins — passing the
     // captured state through ctx.previousState. If the new definition
     // fails to load, the old one is restored.
     async reloadModule(id, newDef, newManifest) {
@@ -201,6 +202,22 @@ export class ModuleManager {
 
         if (this._updating) {
             return this._afterUpdate(() => this.reloadModule(id, newDef, newManifest));
+        }
+
+        // A URL-backed module (installed/loaded via loadFromURL) is
+        // refetched so `mod reload` picks up edits to its source —
+        // re-running the cached definition would swap in the same code.
+        // Fetched BEFORE the unload, so a fetch failure leaves the module
+        // running (falling back to the cached definition with a warning).
+        const source = oldManifest?.source;
+        if (!newDef && source && source !== 'inline') {
+            try {
+                const fetched = await importFromURL(source);
+                newDef = fetched.def;
+                newManifest = { ...fetched.manifest, source };
+            } catch (e) {
+                console.warn(`[Modules] Could not refetch '${id}' from ${source}; reloading cached definition:`, e);
+            }
         }
 
         // Consult the load veto BEFORE tearing down the old instance —
