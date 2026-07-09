@@ -1,0 +1,578 @@
+import * as THREE from 'three';
+
+/**
+ * InventoryManager - a per-user, cross-space stash of files and folders.
+ *
+ * Items use the same child-metadata shape as DirectoryEntity children
+ * ({ cid, name, isDirectory, size, mimeType, hash, lastModified, children,
+ * origin }), so world folders and the inventory can exchange contents
+ * losslessly: capturing a world entity stores its metadata here and removes
+ * the entity; placing an item spawns an identical entity back into the
+ * space. Bytes stay in the content-addressed blob store throughout — the
+ * inventory only holds references, and FileManager's blob GC keeps every
+ * hash referenced by a saved inventory file.
+ *
+ * Persistence: one JSON file per user identity (inventory_<key>.json) via
+ * core.storage. Saves are immediate, not debounced — a captured entity is
+ * already gone from the world, so its metadata must not sit only in memory.
+ */
+export class InventoryManager {
+    constructor(grid) {
+        this.grid = grid;
+        this.items = [];
+        this.prefs = { sortBy: 'name', sortDir: 'asc', view: 'grid' };
+        this.loaded = false;
+        this._saving = Promise.resolve();
+    }
+
+    async init(previousState = null) {
+        if (previousState?.items) {
+            // Hot reload: adopt the carried store instead of re-reading disk.
+            this.items = previousState.items;
+            this.prefs = { ...this.prefs, ...previousState.prefs };
+            this.loaded = true;
+            return;
+        }
+
+        const stored = await this.grid.modules.get('core.storage')?.api?.readFile?.(this._storeFilename());
+        if (stored && Array.isArray(stored.items)) {
+            this.items = stored.items;
+            this.prefs = { ...this.prefs, ...stored.prefs };
+        }
+        this.loaded = true;
+        console.log(`[Inventory] Loaded ${this.items.length} root item(s)`);
+    }
+
+    destroy() {
+        // Last mutation already awaited its save; nothing pending to flush.
+        this.loaded = false;
+    }
+
+    _storeFilename() {
+        const key = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || '';
+        const safe = key.replace(/[^a-zA-Z0-9]/g, '').slice(0, 16) || 'default';
+        return `inventory_${safe}.json`;
+    }
+
+    async _save() {
+        // Serialize saves so rapid mutations can't interleave file writes.
+        this._saving = this._saving.then(() =>
+            this.grid.modules.get('core.storage')?.api?.saveFile?.(this._storeFilename(), {
+                version: 1,
+                prefs: this.prefs,
+                items: this.items
+            })
+        ).catch((e) => console.warn('[Inventory] Save failed:', e));
+        await this._saving;
+    }
+
+    _changed() {
+        this.grid.modules.emit('inventory:changed', {});
+        return this._save();
+    }
+
+    // --- Store queries ---
+
+    // Resolve a folder by path (array of cids from the root; [] = root).
+    // Returns { name, children } or null if the path no longer exists.
+    resolveFolder(path = []) {
+        let node = { name: 'Inventory', children: this.items };
+        for (const cid of path) {
+            const next = (node.children || []).find((c) => c.cid === cid);
+            if (!next || !next.isDirectory) return null;
+            if (!Array.isArray(next.children)) next.children = [];
+            node = next;
+        }
+        return node;
+    }
+
+    // Breadcrumb records for a path: [{ cid: null, name: 'Inventory' }, ...].
+    listPath(path = []) {
+        const crumbs = [{ cid: null, name: 'Inventory' }];
+        let children = this.items;
+        for (const cid of path) {
+            const next = (children || []).find((c) => c.cid === cid);
+            if (!next) break;
+            crumbs.push({ cid, name: next.name || 'Folder' });
+            children = next.children;
+        }
+        return crumbs;
+    }
+
+    // Longest prefix of `path` that still resolves (folders may be deleted
+    // or moved while a window is showing them).
+    nearestValidPath(path = []) {
+        const valid = [];
+        let children = this.items;
+        for (const cid of path) {
+            const next = (children || []).find((c) => c.cid === cid && c.isDirectory);
+            if (!next) break;
+            valid.push(cid);
+            children = next.children || [];
+        }
+        return valid;
+    }
+
+    countItems(path = []) {
+        return this.resolveFolder(path)?.children?.length || 0;
+    }
+
+    // --- Mutations (each persists and notifies) ---
+
+    async setPref(key, value) {
+        this.prefs[key] = value;
+        await this._changed();
+    }
+
+    async addItems(metas, path = [], index = null) {
+        const folder = this.resolveFolder(path);
+        if (!folder) return false;
+        const at = index === null || index < 0 || index > folder.children.length
+            ? folder.children.length : index;
+        folder.children.splice(at, 0, ...metas);
+        await this._changed();
+        return true;
+    }
+
+    // Remove items by cid; returns the removed metas (with their original
+    // indices) so callers can restore them for undo.
+    async removeItems(cids, path = []) {
+        const folder = this.resolveFolder(path);
+        if (!folder) return [];
+        const wanted = new Set(cids);
+        const removed = [];
+        for (let i = folder.children.length - 1; i >= 0; i--) {
+            if (wanted.has(folder.children[i].cid)) {
+                removed.unshift({ meta: folder.children[i], index: i });
+                folder.children.splice(i, 1);
+            }
+        }
+        if (removed.length) await this._changed();
+        return removed;
+    }
+
+    async restoreItems(removed, path = []) {
+        const folder = this.resolveFolder(path) || this.resolveFolder([]);
+        for (const { meta, index } of removed) {
+            const at = Math.min(index, folder.children.length);
+            folder.children.splice(at, 0, meta);
+        }
+        if (removed.length) await this._changed();
+    }
+
+    async renameItem(cid, path, name) {
+        const folder = this.resolveFolder(path);
+        const meta = folder?.children.find((c) => c.cid === cid);
+        if (!meta || !name || meta.name === name) return false;
+        meta.name = name;
+        await this._changed();
+        return true;
+    }
+
+    async createFolder(name, path = []) {
+        const meta = {
+            cid: crypto.randomUUID(),
+            name: name || 'New Folder',
+            isDirectory: true,
+            origin: 'grid',
+            addedAt: Date.now(),
+            children: []
+        };
+        const ok = await this.addItems([meta], path);
+        return ok ? meta : null;
+    }
+
+    // Move items between folders. Refuses to move a folder into itself or
+    // its own subtree (possible when two windows show different levels).
+    async moveItems(cids, fromPath = [], toPath = []) {
+        if (this._pathsEqual(fromPath, toPath)) return 0;
+        for (const cid of cids) {
+            const withSelf = [...fromPath, cid];
+            if (withSelf.length <= toPath.length &&
+                withSelf.every((c, i) => toPath[i] === c)) {
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    'Cannot move a folder into itself', 2500);
+                return 0;
+            }
+        }
+
+        const source = this.resolveFolder(fromPath);
+        const target = this.resolveFolder(toPath);
+        if (!source || !target) return 0;
+
+        const wanted = new Set(cids);
+        const moving = source.children.filter((c) => wanted.has(c.cid));
+        if (!moving.length) return 0;
+
+        source.children = source.children.filter((c) => !wanted.has(c.cid));
+        // resolveFolder returned the root wrapper for [] — write back through
+        // the real array reference in that case.
+        if (!fromPath.length) this.items = source.children;
+        target.children.push(...moving);
+        await this._changed();
+        return moving.length;
+    }
+
+    _pathsEqual(a, b) {
+        return a.length === b.length && a.every((c, i) => b[i] === c);
+    }
+
+    // Case-insensitive substring search through a folder's subtree.
+    // Returns [{ meta, path }] where path locates the item's PARENT folder,
+    // so results deeper than the base folder stay actionable.
+    searchItems(query, basePath = []) {
+        const needle = (query || '').trim().toLowerCase();
+        if (!needle) return [];
+        const base = this.resolveFolder(basePath);
+        if (!base) return [];
+
+        const results = [];
+        const walk = (children, path) => {
+            for (const child of children || []) {
+                if ((child.name || '').toLowerCase().includes(needle)) {
+                    results.push({ meta: child, path });
+                }
+                if (child.isDirectory) walk(child.children, [...path, child.cid]);
+            }
+        };
+        walk(base.children, basePath);
+        return results;
+    }
+
+    // --- Record-based operations ({ cid, path } pairs) ---
+    // Search results mix items from different parent folders; these variants
+    // group by parent and reuse the single-folder operations.
+
+    _groupByPath(records) {
+        const groups = new Map();
+        for (const record of records || []) {
+            const key = JSON.stringify(record.path || []);
+            if (!groups.has(key)) groups.set(key, { path: record.path || [], cids: [] });
+            groups.get(key).cids.push(record.cid);
+        }
+        return [...groups.values()];
+    }
+
+    async moveRecords(records, toPath = []) {
+        let moved = 0;
+        for (const group of this._groupByPath(records)) {
+            moved += await this.moveItems(group.cids, group.path, toPath);
+        }
+        return moved;
+    }
+
+    async removeRecords(records) {
+        let removed = 0;
+        for (const group of this._groupByPath(records)) {
+            removed += (await this.removeItems(group.cids, group.path)).length;
+        }
+        return removed;
+    }
+
+    async placeRecords(records, position = null, opts = {}) {
+        const spawned = [];
+        for (const group of this._groupByPath(records)) {
+            const offset = spawned.length ? {
+                x: (position?.x ?? 0) + (spawned.length % 4) * 1.2,
+                y: position?.y ?? 1,
+                z: (position?.z ?? 0) + Math.floor(spawned.length / 4) * 1.2
+            } : position;
+            spawned.push(...await this.placeInWorld(group.cids, group.path, offset, opts));
+        }
+        return spawned;
+    }
+
+    // Every content hash referenced anywhere in the inventory — used by the
+    // files:gc-keep hook so blob GC never deletes inventory contents.
+    collectHashes(into = new Set()) {
+        const walk = (children) => {
+            for (const child of children || []) {
+                if (child?.hash) into.add(child.hash);
+                if (child?.children) walk(child.children);
+            }
+        };
+        walk(this.items);
+        return into;
+    }
+
+    // --- World interop ---
+
+    _isVisiting() {
+        return this.grid.modules.get('core.spaces')?.api?.getContext?.()?.type === 'visiting';
+    }
+
+    _canLocally(action, targetOwnerId) {
+        // While visiting, the layer owner enforces permissions authoritatively.
+        if (this._isVisiting()) return true;
+        const permissions = this.grid.modules.get('core.permissions');
+        if (!permissions?.api?.can) return true;
+        const layerId = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ?? 0;
+        return permissions.api.can(action, { layerId, targetOwnerId });
+    }
+
+    // Child metadata for a live world entity (mirrors the folder drag-in
+    // shape, plus provenance the inventory keeps for later placement).
+    metaFromEntity(entity) {
+        const data = entity.data || {};
+        const meta = {
+            cid: data.childId || crypto.randomUUID(),
+            name: data.name || (entity.type === 'core:directory' ? 'Folder' : 'File'),
+            isDirectory: entity.type === 'core:directory',
+            addedAt: Date.now(),
+            owner: data.owner || null
+        };
+        if (meta.isDirectory) {
+            meta.origin = data.origin || 'imported';
+            meta.children = JSON.parse(JSON.stringify(data.children || []));
+        } else {
+            meta.size = data.size;
+            meta.mimeType = data.mimeType;
+            meta.hash = data.hash || null;
+            meta.lastModified = data.lastModified;
+        }
+        return meta;
+    }
+
+    _serializeEntity(entity) {
+        const data = JSON.parse(JSON.stringify(entity.data || {}));
+        data.id = entity.id;
+        data.position = { x: entity.position.x, y: entity.position.y, z: entity.position.z };
+        data.rotation = { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z };
+        data.scale = { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z };
+        const snapshot = { id: entity.id, type: entity.type, data };
+        if (Array.isArray(entity.children) && entity.children.length) {
+            snapshot.children = JSON.parse(JSON.stringify(entity.children));
+        }
+        return snapshot;
+    }
+
+    // Take file/folder entities out of the world and into the inventory.
+    // Returns { captured, undo, redo } — undo/redo close over records, not
+    // live entities, so they survive respawns.
+    async captureEntities(entityIds, path = []) {
+        const entities = this.grid.modules.get('core.entities');
+        const ui = this.grid.modules.get('core.ui');
+        if (!entities?.api) return null;
+
+        const targetPath = this.resolveFolder(path) ? path : [];
+        const ops = [];
+
+        for (const id of entityIds) {
+            const entity = entities.api.get(id);
+            if (!entity) continue;
+            if (entity.type !== 'core:file' && entity.type !== 'core:directory') continue;
+            if (!this._canLocally('entity:modify', entity.data?.owner)) continue;
+
+            // A folder captured while expanded folds up first so its
+            // transient child entities don't linger in the world.
+            if (entity.expanded && typeof entity.toggleExpanded === 'function') {
+                entity.toggleExpanded();
+            }
+
+            const meta = this.metaFromEntity(entity);
+            const op = { meta };
+
+            const parent = entity.data?.parentDir
+                ? entities.api.get(entity.data.parentDir)
+                : null;
+            if (parent) {
+                // A folder child: removing its record refreshes the folder
+                // view, which despawns the transient entity.
+                const removed = parent.removeChild?.(entity.data.childId);
+                parent._commitRoot?.();
+                op.parentId = parent.id;
+                op.childIndex = removed?.index ?? null;
+            } else {
+                op.snapshot = this._serializeEntity(entity);
+            }
+            if (entities.api.get(id)) entities.api.remove(id);
+            ops.push(op);
+        }
+
+        if (!ops.length) {
+            ui?.api?.showNotification?.('Nothing could be stored (no permission?)', 2500);
+            return null;
+        }
+
+        await this.addItems(ops.map((op) => op.meta), targetPath);
+        ui?.api?.showNotification?.(
+            `Stored ${ops.length} item${ops.length === 1 ? '' : 's'} in inventory`, 2500);
+
+        const spaces = this.grid.modules.get('core.spaces');
+        const undo = async () => {
+            await this.removeItems(ops.map((op) => op.meta.cid), targetPath);
+            for (const op of ops) {
+                if (op.parentId) {
+                    const parent = entities.api.get(op.parentId);
+                    if (parent?.addChild) {
+                        const meta = JSON.parse(JSON.stringify(op.meta));
+                        delete meta.addedAt;
+                        delete meta.owner;
+                        parent.addChild(meta, op.childIndex);
+                        parent._commitRoot?.();
+                    }
+                } else if (op.snapshot && !entities.api.get(op.snapshot.id)) {
+                    const entity = await entities.api.spawn(
+                        op.snapshot.type, JSON.parse(JSON.stringify(op.snapshot.data)));
+                    if (entity && op.snapshot.children && typeof entity.setChildren === 'function') {
+                        entity.setChildren(JSON.parse(JSON.stringify(op.snapshot.children)));
+                    }
+                    if (entity) spaces?.api?.commitEntityTransform?.(entity.id);
+                }
+            }
+        };
+        const redo = async () => {
+            for (const op of ops) {
+                if (op.parentId) {
+                    const parent = entities.api.get(op.parentId);
+                    parent?.removeChild?.(op.meta.cid);
+                    parent?._commitRoot?.();
+                } else if (op.snapshot && entities.api.get(op.snapshot.id)) {
+                    entities.api.remove(op.snapshot.id);
+                }
+            }
+            await this.addItems(ops.map((op) => op.meta), this.resolveFolder(targetPath) ? targetPath : []);
+        };
+
+        return { captured: ops.length, undo, redo };
+    }
+
+    // Spawn inventory items back into the world around `position`.
+    // keep=true leaves the items in the inventory (copy out).
+    async placeInWorld(cids, path = [], position = null, { keep = false } = {}) {
+        const entities = this.grid.modules.get('core.entities');
+        const spaces = this.grid.modules.get('core.spaces');
+        const files = this.grid.modules.get('core.files');
+        const ui = this.grid.modules.get('core.ui');
+        if (!entities?.api?.spawn) return [];
+
+        if (!this._canLocally('entity:spawn')) {
+            ui?.api?.showNotification?.('You cannot spawn objects here', 2500);
+            return [];
+        }
+
+        const folder = this.resolveFolder(path);
+        if (!folder) return [];
+        const metas = folder.children.filter((c) => cids.includes(c.cid));
+        if (!metas.length) return [];
+
+        const base = position || this._positionInFront();
+        const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
+
+        const spawned = [];
+        for (let i = 0; i < metas.length; i++) {
+            const meta = metas[i];
+            const pos = {
+                x: base.x + (i % 4) * 1.2,
+                y: base.y,
+                z: base.z + Math.floor(i / 4) * 1.2
+            };
+
+            let entity = null;
+            if (meta.isDirectory) {
+                entity = await entities.api.spawn('core:directory', {
+                    position: pos,
+                    name: meta.name,
+                    origin: meta.origin || 'grid',
+                    children: JSON.parse(JSON.stringify(meta.children || [])),
+                    owner: meta.owner || myKey,
+                    expanded: false
+                });
+            } else {
+                // If we hold the bytes, we are the provider now; otherwise
+                // keep the original owner so peer transfer still has a source.
+                const holdsBytes = meta.hash
+                    ? await files?.api?.hasBlobFor?.(meta.hash)
+                    : false;
+                entity = await entities.api.spawn('core:file', {
+                    position: pos,
+                    name: meta.name,
+                    size: meta.size,
+                    mimeType: meta.mimeType,
+                    hash: meta.hash || null,
+                    lastModified: meta.lastModified,
+                    owner: holdsBytes ? myKey : (meta.owner || myKey)
+                });
+            }
+
+            if (entity) {
+                spaces?.api?.commitEntityTransform?.(entity.id);
+                spawned.push({ entity, cid: meta.cid });
+            }
+        }
+
+        if (spawned.length && !keep) {
+            await this.removeItems(spawned.map((s) => s.cid), path);
+        }
+        if (spawned.length < metas.length) {
+            ui?.api?.showNotification?.('Some items could not be placed', 2500);
+        }
+        return spawned.map((s) => s.entity);
+    }
+
+    // A spot a few meters in front of the camera, for menu-driven placement.
+    _positionInFront() {
+        const scene = this.grid.modules.get('core.scene');
+        if (!scene?.camera) return { x: 0, y: 1, z: -3 };
+        const dir = new THREE.Vector3();
+        scene.camera.getWorldDirection(dir);
+        const pos = scene.camera.position.clone().addScaledVector(dir, 3);
+        return { x: pos.x, y: Math.max(pos.y, 0.5), z: pos.z };
+    }
+
+    // Ground-plane position under a screen point, for drag-out drops.
+    dropPosition(clientX, clientY) {
+        const scene = this.grid.modules.get('core.scene');
+        if (!scene?.camera || !scene?.renderer) return { x: 0, y: 1, z: -3 };
+
+        const rect = scene.renderer.domElement.getBoundingClientRect();
+        const x = ((clientX - rect.left) / rect.width) * 2 - 1;
+        const y = -((clientY - rect.top) / rect.height) * 2 + 1;
+
+        const raycaster = new THREE.Raycaster();
+        raycaster.setFromCamera({ x, y }, scene.camera);
+        const intersection = new THREE.Vector3();
+        const hit = raycaster.ray.intersectPlane(
+            new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), intersection);
+        if (hit) return { x: hit.x, y: 1, z: hit.z };
+
+        return this._positionInFront();
+    }
+
+    // --- File operations on items ---
+
+    async ensureItemBlob(meta) {
+        if (!meta?.hash) return null;
+        const files = this.grid.modules.get('core.files');
+        return await files?.api?.ensureBlob?.(null, { hash: meta.hash, mimeType: meta.mimeType });
+    }
+
+    async openItem(meta) {
+        const blob = await this.ensureItemBlob(meta);
+        if (!blob) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `No local copy of ${meta.name} — place it in the world to download it`, 3500);
+            return false;
+        }
+        window.open(URL.createObjectURL(blob), '_blank');
+        return true;
+    }
+
+    async saveToDisk(meta) {
+        const blob = await this.ensureItemBlob(meta);
+        if (!blob) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `No local copy of ${meta.name} to save`, 3000);
+            return false;
+        }
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = meta.name || 'file';
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 10000);
+        return true;
+    }
+}

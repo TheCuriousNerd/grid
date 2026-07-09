@@ -51,6 +51,7 @@ function buildControlsPage(grid) {
         toggleMainMenu: 'Main menu',
         toggleSpaceMap: 'Space map',
         toggleObjectsMenu: 'Objects menu',
+        toggleInventory: 'Inventory window',
         toggleFriends: 'Friends list',
         toggleNetworkPanel: 'Network panel',
         toggleConsole: 'Console'

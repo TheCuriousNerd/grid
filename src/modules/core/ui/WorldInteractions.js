@@ -521,6 +521,16 @@ export class WorldInteractions {
             });
         }
 
+        if (this._isFolderDroppable(entity) &&
+            this.grid.modules.get('core.inventory')?.api?.captureEntities) {
+            items.push({
+                label: 'Store in Inventory',
+                icon: '🎒',
+                disabled: !canModify,
+                action: () => this._storeInInventory([entity])
+            });
+        }
+
         items.push(
             {
                 label: 'Move',
@@ -769,7 +779,36 @@ export class WorldInteractions {
             }
         ];
 
+        const storable = targets.filter((t) => this._isFolderDroppable(t));
+        if (storable.length &&
+            this.grid.modules.get('core.inventory')?.api?.captureEntities) {
+            items.splice(items.length - 2, 0, {
+                label: `Store ${storable.length} in Inventory`,
+                icon: '🎒',
+                disabled: !canModify,
+                action: () => this._storeInInventory(storable)
+            });
+        }
+
         ui.api.showContextMenu(screenX, screenY, items, { entityId: entity.id });
+    }
+
+    // Move file/folder entities into the inventory (context menu path; the
+    // drag path goes through _handleDomDrop → the inventory window).
+    async _storeInInventory(entityList) {
+        const inventory = this.grid.modules.get('core.inventory');
+        const ids = entityList.filter((e) => this._isFolderDroppable(e)).map((e) => e.id);
+        if (!ids.length || !inventory?.api?.captureEntities) return;
+
+        const result = await inventory.api.captureEntities(ids);
+        if (result?.undo) {
+            this.history.push({
+                label: 'store in inventory',
+                undo: result.undo,
+                redo: result.redo
+            });
+        }
+        this._clearSelection();
     }
 
     // Set every selected object's axis value to the right-clicked one's.
@@ -2275,6 +2314,7 @@ export class WorldInteractions {
         }
 
         this._updateDropTargetHighlight();
+        this._updateDomDropHover();
     }
 
     _cameraYaw(camera) {
@@ -2319,6 +2359,10 @@ export class WorldInteractions {
         window.addEventListener('click', suppress, { capture: true, once: true });
         setTimeout(() => window.removeEventListener('click', suppress, true), 0);
 
+        // Released over a DOM drop target (e.g. an inventory window)?
+        // A listener that consumes the event takes the dragged entities.
+        if (await this._handleDomDrop(event, members, duplicated)) return;
+
         // Files/folders released over a folder move into it; folder
         // children released elsewhere move out. Members consumed by a
         // folder are gone afterwards — commit only the survivors.
@@ -2359,11 +2403,69 @@ export class WorldInteractions {
     _endDragMode() {
         this.dragState = null;
         this._clearDropTargetHighlight();
+        this._domDropHover?.classList.remove('grid-entity-drop-hover');
+        this._domDropHover = null;
         window.removeEventListener('mousemove', this._onDragMouseMove);
         window.removeEventListener('mousedown', this._onDragMouseDown, true);
         window.removeEventListener('mouseup', this._onDragMouseUp, true);
         window.removeEventListener('wheel', this._onDragWheel, { passive: false });
         window.removeEventListener('keydown', this._onDragKeyDown, true);
+    }
+
+    // --- DOM drop targets (windows that accept carried entities) ---
+    // Elements marked data-grid-entity-drop (e.g. the inventory window's
+    // list) receive a cancelable 'grid:entity-drop' CustomEvent when a
+    // dragged entity is released over them. detail: { entityIds,
+    // registerUndo(entry), respondWith(promise) }. Consuming the event
+    // (preventDefault) claims the entities; respondWith lets the handler's
+    // async work finish before survivors are committed.
+    async _handleDomDrop(event, members, duplicated) {
+        if (!members.some((m) => this._isFolderDroppable(m.entity))) return false;
+        const dropEl = document.elementFromPoint(event.clientX, event.clientY)
+            ?.closest?.('[data-grid-entity-drop]');
+        if (!dropEl) return false;
+
+        const detail = {
+            entityIds: members.map((m) => m.entity.id),
+            registerUndo: (entry) => this.history.push(entry),
+            respondWith: (promise) => { detail._response = promise; }
+        };
+        const consumed = !dropEl.dispatchEvent(
+            new CustomEvent('grid:entity-drop', { cancelable: true, detail }));
+        if (!consumed) return false;
+
+        try {
+            await detail._response;
+        } catch (e) {
+            console.warn('[WorldInteractions] Entity drop handler failed:', e);
+        }
+
+        // Anything the handler didn't take (mixed selections) stays where
+        // it was released — commit those transforms as a normal move.
+        const entities = this.grid.modules.get('core.entities');
+        const spaces = this.grid.modules.get('core.spaces');
+        const survivors = members.filter((m) => entities?.api?.get?.(m.entity.id));
+        for (const member of survivors) {
+            spaces?.api?.commitEntityTransform?.(member.entity.id);
+        }
+        if (duplicated && survivors.length) {
+            this._pushSpawnUndo('duplicate', survivors.map((m) => m.entity));
+        }
+        return true;
+    }
+
+    // Highlight the DOM drop target under a carried entity, mirroring the
+    // folder drop-target outline.
+    _updateDomDropHover() {
+        const drag = this.dragState;
+        const droppable = drag?.active && drag.members.some((m) => this._isFolderDroppable(m.entity));
+        const el = droppable
+            ? document.elementFromPoint(drag.lastX, drag.lastY)?.closest?.('[data-grid-entity-drop]')
+            : null;
+        if (el === this._domDropHover) return;
+        this._domDropHover?.classList.remove('grid-entity-drop-hover');
+        this._domDropHover = el || null;
+        this._domDropHover?.classList.add('grid-entity-drop-hover');
     }
 
     // --- Folder drag-in / drag-out ---
