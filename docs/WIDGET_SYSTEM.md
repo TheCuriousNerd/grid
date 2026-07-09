@@ -5,6 +5,10 @@ social, and utility UI. It owns the widget shell, actions, visibility,
 collapse state, placement, stacking, persistence, and hot-reload recovery.
 Widget builders own their feature-specific DOM and behavior.
 
+Widgets are draggable by their header. Dragging undocks a widget into a free,
+viewport-clamped position. Right-click a widget and choose **Lock widget
+movement** to prevent accidental dragging; right-click again to unlock it.
+
 Widgets are not floating windows. Use `core.ui.api.createWindow()` for
 draggable/resizable windows or content that can be placed in the 3D world.
 Context menus, notifications, full-screen modals, and transient interaction
@@ -84,6 +88,8 @@ removeWidget(id)
 setWidgetVisible(id, visible)
 toggleWidget(id)
 setWidgetPlacement(id, placement, order)
+setWidgetPosition(id, x, y)
+setWidgetMovementLocked(id, locked)
 ```
 
 Creating an existing `id` returns its current handle. Registered kinds are
@@ -110,7 +116,7 @@ A builder or `createWidget()` override may supply:
 - Content: `title`, `subtitle`, `status`, `icon`, `content`, `actions`.
 - Layout: `placement`, `order`, `width`, `maxWidth`, `className`.
 - Behavior: `visible`, `collapsed`, `collapsible`, `dismissible`,
-  `interactive`, `configurable`, `singleton`.
+  `draggable`, `movementLocked`, `interactive`, `configurable`, `singleton`.
 - Accessibility: `role`, `ariaLabel`.
 - Callbacks: `onCreate(handle)`, `onDestroy(handle)`,
   `onVisibilityChange(visible, handle)`, and
@@ -125,7 +131,7 @@ built-in emphasized variant.
 
 `createWidget()` returns a handle with stable identity and current state:
 `id`, `kind`, `params`, `owner`, `placement`, `order`, `visible`, `collapsed`,
-and the shell nodes `el`, `header`, and `body`.
+`x`, `y`, `movementLocked`, and the shell nodes `el`, `header`, and `body`.
 
 Use its methods to update the managed shell:
 
@@ -138,6 +144,8 @@ handle.collapse();
 handle.setVisible(true);
 handle.setCollapsed(false);
 handle.setPlacement('bottom-left', 10);
+handle.setPosition(80, 120);
+handle.setMovementLocked(true);
 handle.setTitle('Clock');
 handle.setSubtitle('12:30 PM');
 handle.setStatus('Offline', 'danger');
@@ -150,8 +158,9 @@ handle.destroy();
 The dismiss button hides an instance; it does not destroy it or discard its
 layout. Collapse, visibility, placement, and order changes emit
 `widget:collapse-changed`, `widget:visibility-changed`, and
-`widget:placement-changed`. Creation and removal emit `widget:created` and
-`widget:removed`.
+`widget:placement-changed`. Free movement and movement locking emit
+`widget:position-changed` and `widget:movement-lock-changed`. Creation and
+removal emit `widget:created` and `widget:removed`.
 
 ## Placements and persistence
 
@@ -164,8 +173,20 @@ Each placement is a managed flex region. Widgets stack by `order`; bottom
 regions grow upward. Do not give widget content its own fixed or absolute
 screen coordinates.
 
-The manager stores `visible`, `collapsed`, `placement`, and `order` by stable
-instance id in profile-namespaced local storage under `widgetLayout:v1`.
+Dragging a widget header moves it out of its placement region and stores a
+free `x`/`y` position. The manager clamps free positions to the viewport,
+including after a resize. Selecting a placement in Settings, or calling
+`setPlacement()`, docks the widget back into that region and clears its free
+coordinates. Buttons and form controls in the header do not start a drag.
+
+Right-clicking any draggable widget opens its movement menu. Movement locking
+only blocks user dragging; manager APIs may still reposition or dock a locked
+widget. Set `draggable: false` for a widget that should never expose movement
+controls.
+
+The manager stores `visible`, `collapsed`, `placement`, `order`, free `x`/`y`
+coordinates, and movement lock state by stable instance id in
+profile-namespaced local storage under `widgetLayout:v1`.
 Saved state wins over kind defaults and creation overrides. Removing an
 instance leaves this preference intact so recreating the same id restores its
 layout. Configurable live widgets appear automatically in Settings > Widgets.

@@ -76,6 +76,8 @@ export default {
         this.api.setWidgetVisible = this.api.setWidgetVisible.bind(this);
         this.api.toggleWidget = this.api.toggleWidget.bind(this);
         this.api.setWidgetPlacement = this.api.setWidgetPlacement.bind(this);
+        this.api.setWidgetPosition = this.api.setWidgetPosition.bind(this);
+        this.api.setWidgetMovementLocked = this.api.setWidgetMovementLocked.bind(this);
 
         // Listen to events
         if (grid.modules.on) {
@@ -186,6 +188,14 @@ export default {
 
         setWidgetPlacement(id, placement, order) {
             return this.widgetManager.setPlacement(id, placement, order);
+        },
+
+        setWidgetPosition(id, x, y) {
+            return this.widgetManager.setPosition(id, x, y);
+        },
+
+        setWidgetMovementLocked(id, locked) {
+            return this.widgetManager.setMovementLocked(id, locked);
         }
     }
 };
