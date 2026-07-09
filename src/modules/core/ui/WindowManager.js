@@ -61,6 +61,11 @@ export class WindowManager {
         };
         window.addEventListener('resize', this._onResize);
 
+        // Capture phase so the world (camera zoom, drag distance) never
+        // sees wheel input aimed at a placed window.
+        this._onGlobalWheel = this._onGlobalWheel.bind(this);
+        window.addEventListener('wheel', this._onGlobalWheel, { passive: false, capture: true });
+
         // Adopt window entities that already exist — after a ui hot reload
         // the entities are live but no entity:spawned will fire for them.
         // (At boot core.entities loads after us, so this is a no-op.)
@@ -84,6 +89,10 @@ export class WindowManager {
         if (this._onResize) {
             window.removeEventListener('resize', this._onResize);
             this._onResize = null;
+        }
+        if (this._onGlobalWheel) {
+            window.removeEventListener('wheel', this._onGlobalWheel, { passive: false, capture: true });
+            this._onGlobalWheel = null;
         }
         this.cssRenderer?.domElement?.remove();
         this.cssRenderer = null;
@@ -151,19 +160,35 @@ export class WindowManager {
         this.cssRenderer.render(this.cssScene, scene.camera);
     }
 
-    create({ title = 'Window', content = null, x = 120, y = 120, width = 260, resizable = true, kind = null, params = null } = {}) {
+    create({ title = 'Window', content = null, x = 120, y = 120, width = 260, height = null, resizable = true, minWidth = 180, minHeight = 80, kind = null, params = null } = {}) {
+        // Flex column so the body is the part that gives when the window is
+        // resized smaller than its content — it scrolls instead of clipping.
+        // The layout lives in a class, NOT inline style: CSS3DRenderer
+        // drives per-object visibility by writing element.style.display,
+        // which would wipe an inline `display:flex` (and silently break
+        // the whole layout) the moment the window is placed into 3D.
+        if (!document.getElementById('grid-window-styles')) {
+            const style = document.createElement('style');
+            style.id = 'grid-window-styles';
+            style.textContent = '.grid-window { display: flex; flex-direction: column; }';
+            document.head.appendChild(style);
+        }
+
         const el = document.createElement('div');
         el.className = 'grid-window';
         el.style.cssText =
-            'position:fixed;background:rgba(20,20,30,0.95);border:1px solid #444;border-radius:6px;' +
+            'position:fixed;' +
+            'background:rgba(20,20,30,0.95);border:1px solid #444;border-radius:6px;' +
             'color:#eee;font:13px system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.5);' +
-            `width:${width}px;left:${Math.min(x, window.innerWidth - width - 20)}px;` +
+            `width:${width}px;${height ? `height:${height}px;` : ''}` +
+            `max-height:${Math.max(200, window.innerHeight - 40)}px;` +
+            `left:${Math.min(x, window.innerWidth - width - 20)}px;` +
             `top:${Math.min(y, window.innerHeight - 200)}px;z-index:${++this.zCounter};`;
 
         // Title bar: title, place-in-world toggle, close
         const header = document.createElement('div');
         header.style.cssText =
-            'display:flex;justify-content:space-between;align-items:center;gap:6px;' +
+            'display:flex;flex:0 0 auto;justify-content:space-between;align-items:center;gap:6px;' +
             'padding:8px 10px;border-bottom:1px solid #444;cursor:move;user-select:none;';
         const titleEl = document.createElement('span');
         titleEl.textContent = title;
@@ -189,17 +214,18 @@ export class WindowManager {
         header.append(titleEl, toggle3dBtn, closeBtn);
         el.appendChild(header);
 
-        // Body: caller content goes here
+        // Body: caller content goes here. flex + min-height:0 lets it shrink
+        // below its content size, at which point overflow:auto kicks in.
         const body = document.createElement('div');
-        body.style.cssText = 'padding:10px 12px;overflow:auto;';
+        body.style.cssText = 'padding:10px 12px;overflow:auto;flex:1 1 auto;min-height:0;';
         if (content) body.appendChild(content);
         el.appendChild(body);
 
         if (resizable) {
             el.style.resize = 'both';
             el.style.overflow = 'hidden';
-            el.style.minWidth = '180px';
-            el.style.minHeight = '80px';
+            el.style.minWidth = `${minWidth}px`;
+            el.style.minHeight = `${minHeight}px`;
         }
 
         const win = {
@@ -364,9 +390,12 @@ export class WindowManager {
         win.prev2D = { left: win.el.style.left, top: win.el.style.top };
         // Screen-position offsets would displace the element inside the 3D
         // transform space; CSS3DObject positions it via transform alone.
+        // The native resize handle keeps working under the 3D transform
+        // (hit-testing is transform-aware), so resizable windows stay
+        // resizable in the world — dragging it changes the element's pixel
+        // size, which is the window's shape in space.
         win.el.style.left = '';
         win.el.style.top = '';
-        win.el.style.resize = 'none';
         win.el.style.pointerEvents = 'auto';
         win.toggle3dBtn.style.color = '#4af';
         win.toggle3dBtn.title = win.ownsEntity ? 'Bring back to desktop' : 'Close this view (placeholder stays)';
@@ -376,6 +405,41 @@ export class WindowManager {
         win.cssObj.rotation.copy(entity.rotation);
         win.cssObj.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
         this.cssScene.add(win.cssObj);
+    }
+
+    // Wheel-scrolling for placed windows. Chromium's wheel hit-testing
+    // doesn't reach into 3D-transformed DOM (the event targets the WebGL
+    // canvas underneath — regular mouse events are fine), so wheel events
+    // are intercepted document-wide, re-hit-tested with elementFromPoint
+    // (which does understand the transforms), and applied to the nearest
+    // scrollable node inside the placed window.
+    _onGlobalWheel(e) {
+        let anyPlaced = false;
+        for (const win of this.windows) {
+            if (win.entityId) { anyPlaced = true; break; }
+        }
+        if (!anyPlaced) return;
+
+        const hit = document.elementFromPoint(e.clientX, e.clientY);
+        if (!hit) return;
+
+        for (const win of this.windows) {
+            if (!win.entityId || !win.el.contains(hit)) continue;
+            let node = hit;
+            while (node && node !== win.el.parentElement) {
+                if (node.scrollHeight > node.clientHeight + 1 &&
+                    /(auto|scroll)/.test(getComputedStyle(node).overflowY)) {
+                    node.scrollTop += e.deltaY;
+                    break;
+                }
+                node = node.parentElement;
+            }
+            // Consumed by the window either way — never zoom/drag the world
+            // through a window you're pointing at.
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+        }
     }
 
     _restoreTo2D(win) {
