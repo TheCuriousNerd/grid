@@ -210,12 +210,62 @@ export class MainMenu {
         );
 
         const widgets = makeSection('Widgets');
-        toggleRow(
-            widgets,
-            'showNetworkWidget',
-            'Network status',
-            'Show the connection widget (latency, packet loss, retry) at the top of the screen.'
-        );
+        const managedWidgets = (this.ui?.api?.listWidgets?.() || [])
+            .filter((widget) => widget.configurable)
+            .sort((a, b) => a.label.localeCompare(b.label));
+
+        if (!managedWidgets.length) {
+            const empty = document.createElement('div');
+            empty.className = 'mm-list-item';
+            empty.textContent = 'No configurable widgets are available.';
+            empty.style.opacity = '0.65';
+            widgets.appendChild(empty);
+        }
+
+        for (const widget of managedWidgets) {
+            const row = document.createElement('div');
+            row.className = 'mm-list-item';
+            row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;';
+
+            const text = document.createElement('div');
+            text.style.flex = '1';
+            const name = document.createElement('div');
+            name.textContent = widget.label;
+            const desc = document.createElement('div');
+            desc.textContent = widget.description || 'Managed screen widget';
+            desc.style.cssText = 'font-size:12px;opacity:0.6;margin-top:2px;';
+            text.append(name, desc);
+
+            const placement = document.createElement('select');
+            placement.title = `Placement for ${widget.label}`;
+            placement.style.cssText =
+                'background:#171923;color:#eee;border:1px solid #3f3f46;border-radius:6px;padding:5px;';
+            for (const value of [
+                'top-left', 'top-center', 'top-right',
+                'bottom-left', 'bottom-center', 'bottom-right'
+            ]) {
+                const option = document.createElement('option');
+                option.value = value;
+                option.textContent = value.replace('-', ' ');
+                option.selected = value === widget.placement;
+                placement.appendChild(option);
+            }
+            placement.addEventListener('change', () => {
+                this.ui?.api?.setWidgetPlacement?.(widget.id, placement.value);
+            });
+
+            const box = document.createElement('input');
+            box.type = 'checkbox';
+            box.checked = widget.visible;
+            box.title = `Show ${widget.label}`;
+            box.style.cursor = 'pointer';
+            box.addEventListener('change', () => {
+                this.ui?.api?.setWidgetVisible?.(widget.id, box.checked);
+            });
+
+            row.append(text, placement, box);
+            widgets.appendChild(row);
+        }
     }
 
     renderSpacesContent() {
