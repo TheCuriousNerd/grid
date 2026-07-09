@@ -521,12 +521,14 @@ export class WorldInteractions {
             });
         }
 
-        if (this._isFolderDroppable(entity) &&
-            this.grid.modules.get('core.inventory')?.api?.captureEntities) {
+        const inventoryApi = this.grid.modules.get('core.inventory')?.api;
+        if (this._isFolderDroppable(entity) && inventoryApi?.captureEntities) {
             items.push({
                 label: 'Store in Inventory',
                 icon: '🎒',
-                disabled: !canModify,
+                // Foreign entities can't be stored while visiting — the
+                // owner's later denial couldn't claw the copy back.
+                disabled: !canModify || !(inventoryApi.canCaptureEntity?.(entity) ?? true),
                 action: () => this._storeInInventory([entity])
             });
         }
@@ -779,9 +781,10 @@ export class WorldInteractions {
             }
         ];
 
-        const storable = targets.filter((t) => this._isFolderDroppable(t));
-        if (storable.length &&
-            this.grid.modules.get('core.inventory')?.api?.captureEntities) {
+        const invApi = this.grid.modules.get('core.inventory')?.api;
+        const storable = targets.filter((t) => this._isFolderDroppable(t) &&
+            (invApi?.canCaptureEntity?.(t) ?? true));
+        if (storable.length && invApi?.captureEntities) {
             items.splice(items.length - 2, 0, {
                 label: `Store ${storable.length} in Inventory`,
                 icon: '🎒',

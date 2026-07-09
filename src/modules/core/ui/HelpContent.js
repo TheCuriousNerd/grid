@@ -318,6 +318,9 @@ export const HELP_PAGES = [
                     moves the item out.</li>
                 <li><strong>Place in World</strong> in the right-click menu always moves the item out.</li>
             </ul>
+            <p class="help-note">While visiting another user's layer, placed items always stay in your
+            inventory (the layer owner still has to accept them), and only objects you own can be
+            stored.</p>
             <h3>Alt means “copy” everywhere</h3>
             <ul>
                 <li>Hold <kbd>ALT</kbd> and drag any <strong>world object</strong> to pull off a duplicate

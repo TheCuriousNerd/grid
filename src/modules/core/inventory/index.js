@@ -38,6 +38,7 @@ export default {
         this.api.placeInWorld = this.api.placeInWorld.bind(this);
         this.api.getItems = this.api.getItems.bind(this);
         this.api.search = this.api.search.bind(this);
+        this.api.canCaptureEntity = this.api.canCaptureEntity.bind(this);
     },
 
     onUnload(grid, { reloading } = {}) {
@@ -83,6 +84,12 @@ export default {
         // where path locates each match's parent folder.
         search(query, path = []) {
             return this.manager?.searchItems(query, path) || [];
+        },
+
+        // Whether an entity may be stored right now (false for foreign
+        // entities while visiting another user's layer).
+        canCaptureEntity(entity) {
+            return this.manager?.canCaptureEntity(entity) ?? false;
         }
     }
 };
