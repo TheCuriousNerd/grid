@@ -202,11 +202,13 @@ export class FileEntity extends Entity {
             const url = URL.createObjectURL(blob);
             const texture = new THREE.TextureLoader().load(url, () => {
                 URL.revokeObjectURL(url);
-                if (this.imagePlane) {
-                    this.imagePlane.material.map = texture;
-                    this.imagePlane.material.color.setHex(0xffffff);
-                    this.imagePlane.material.needsUpdate = true;
-                }
+                if (!this.imagePlane) return;
+                this._previewTexture = texture;
+                // Chunky thumbnail for the hidden state (see applyImageHidden).
+                try {
+                    this._lowResTexture = this._makeLowResTexture(texture.image);
+                } catch (e) { /* hidden state falls back to full preview */ }
+                this.applyImageHidden();
             });
             this._previewLoaded = true;
         } catch (e) {
@@ -214,6 +216,39 @@ export class FileEntity extends Entity {
         } finally {
             this._previewLoading = false;
         }
+    }
+
+    // A handful-of-pixels copy of the image, upscaled with nearest-filter:
+    // recognizable as "there is an image here" without exposing content.
+    _makeLowResTexture(image) {
+        const canvas = document.createElement('canvas');
+        const aspect = (image.width / image.height) || 1;
+        canvas.width = 14;
+        canvas.height = Math.max(2, Math.round(14 / aspect));
+        canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+        const texture = new THREE.CanvasTexture(canvas);
+        texture.magFilter = THREE.NearestFilter;
+        texture.colorSpace = THREE.SRGBColorSpace;
+        return texture;
+    }
+
+    // Image privacy toggle (data.imageHidden, persisted): hidden images
+    // render the low-res thumbnail instead of the full picture.
+    applyImageHidden() {
+        if (!this.imagePlane) return;
+        const hidden = this.data.imageHidden === true;
+        const texture = (hidden ? this._lowResTexture : this._previewTexture) || this._previewTexture;
+        if (!texture) return; // preview not loaded yet — applied on load
+        this.imagePlane.material.map = texture;
+        this.imagePlane.material.color.setHex(0xffffff);
+        this.imagePlane.material.needsUpdate = true;
+    }
+
+    toggleImageHidden() {
+        if (!this.imagePlane) return;
+        this.data.imageHidden = !this.data.imageHidden;
+        this.applyImageHidden();
+        this.grid?.modules?.get('core.spaces')?.api?.commitEntityTransform?.(this.id);
     }
 
     // Upright screen (small billboard TV) that plays the actual video via a
@@ -1044,21 +1079,44 @@ export class FileEntity extends Entity {
         this._updateVisualizer(deltaTime);
     }
 
-    onInteract(event) {
-        if (event.type === 'dblclick') {
-            // Media files play in-world (proximity audio, on-object
-            // controls); everything else opens in a browser tab. Both
-            // paths resolve bytes from memory or the persistent store and
-            // fall back to a peer transfer — so a file whose bytes we
-            // already hold (e.g. a folder child before its async state
-            // upgrade lands) works on the first double-click. Genuinely
-            // remote files start downloading instead.
-            if (this.isMediaFile()) {
-                this.togglePlayback();
-            } else {
-                this.open();
-            }
+    // What double-click does when the object carries no explicit choice
+    // (data.dblClickAction, settable in Properties): images toggle their
+    // low-res privacy state, in-space-viewable documents open in a window,
+    // media plays in-world, everything else opens in a browser tab.
+    defaultDblClickAction() {
+        const mime = (this.data.mimeType || '').toLowerCase();
+        if (mime.startsWith('image/')) return 'hide';
+        if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/pdf') {
+            return 'viewer';
         }
+        if (this.isMediaFile()) return 'play';
+        return 'external';
+    }
+
+    onInteract(event) {
+        if (event.type !== 'dblclick') return;
+
+        const action = this.data.dblClickAction || this.defaultDblClickAction();
+        if (action === 'hide' && this.imagePlane) {
+            this.toggleImageHidden();
+            return;
+        }
+        if (action === 'viewer') {
+            // The viewer window resolves the bytes itself (and starts a
+            // peer download when they're not held locally).
+            this.grid?.modules?.emit('file:open-viewer', { entityId: this.id });
+            return;
+        }
+        if (action === 'play' && this.isMediaFile()) {
+            this.togglePlayback();
+            return;
+        }
+        // External: open() resolves bytes from memory or the persistent
+        // store and falls back to a peer transfer — so a file whose bytes
+        // we already hold (e.g. a folder child before its async state
+        // upgrade lands) opens on the first double-click. Genuinely remote
+        // files start downloading instead.
+        this.open();
     }
 
     async open() {
