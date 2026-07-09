@@ -49,7 +49,9 @@ export class WidgetManager {
         this.layout = {};
         this.pendingWidgets = [];
         this.sequence = 0;
+        this.zCounter = 0;
         this.layer = null;
+        this._dragState = null;
         this._destroyed = false;
     }
 
@@ -72,6 +74,15 @@ export class WidgetManager {
         this.grid.modules.on?.('module:unloaded', ({ id }) => {
             this.purgeByOwner(id);
         });
+
+        this._onWindowResize = () => {
+            for (const widget of this.widgets.values()) {
+                if (Number.isFinite(widget.x) && Number.isFinite(widget.y)) {
+                    this.setPosition(widget.id, widget.x, widget.y, { persist: true, notify: false });
+                }
+            }
+        };
+        globalThis.window?.addEventListener?.('resize', this._onWindowResize);
     }
 
     /**
@@ -121,7 +132,11 @@ export class WidgetManager {
                 placement: widget.placement,
                 order: widget.order,
                 visible: widget.visible,
-                collapsed: widget.collapsed
+                collapsed: widget.collapsed,
+                ...(Number.isFinite(widget.x) && Number.isFinite(widget.y)
+                    ? { x: widget.x, y: widget.y }
+                    : {}),
+                ...(widget.movementLocked ? { movementLocked: true } : {})
             }));
         // A kind may be temporarily unavailable while modules reload. Keep its
         // descriptor through another core.ui reload instead of silently
@@ -136,6 +151,7 @@ export class WidgetManager {
 
     destroy() {
         this._destroyed = true;
+        this._stopDrag({ persist: false, notify: false });
         for (const widget of [...this.widgets.values()]) {
             this._destroy(widget, { notify: false });
         }
@@ -143,6 +159,8 @@ export class WidgetManager {
         this.regions.clear();
         this.layer?.remove();
         this.layer = null;
+        globalThis.window?.removeEventListener?.('resize', this._onWindowResize);
+        this._onWindowResize = null;
         document.getElementById('grid-widget-styles')?.remove();
         this.kinds.clear();
     }
@@ -261,6 +279,7 @@ export class WidgetManager {
             singleton: meta.singleton ?? false,
             collapsible: true,
             dismissible: true,
+            draggable: true,
             interactive: true,
             order: 0,
             width: 320
@@ -297,6 +316,9 @@ export class WidgetManager {
             ? false
             : (saved.collapsed ?? !!merged.collapsed);
         const order = Number.isFinite(saved.order) ? saved.order : (Number(merged.order) || 0);
+        const x = Number.isFinite(saved.x) ? saved.x : (Number.isFinite(merged.x) ? merged.x : null);
+        const y = Number.isFinite(saved.y) ? saved.y : (Number.isFinite(merged.y) ? merged.y : null);
+        const movementLocked = saved.movementLocked ?? !!merged.movementLocked;
 
         const el = document.createElement('section');
         el.className = 'grid-widget';
@@ -375,6 +397,9 @@ export class WidgetManager {
             _hasContent: merged.content !== null && merged.content !== undefined,
             placement,
             order,
+            x,
+            y,
+            movementLocked,
             visible,
             collapsed,
             show: () => this.setVisible(id, true),
@@ -385,6 +410,8 @@ export class WidgetManager {
             setVisible: (next) => this.setVisible(id, next),
             setCollapsed: (next) => this.setCollapsed(id, next),
             setPlacement: (next, nextOrder) => this.setPlacement(id, next, nextOrder),
+            setPosition: (nextX, nextY) => this.setPosition(id, nextX, nextY),
+            setMovementLocked: (next) => this.setMovementLocked(id, next),
             setTitle: (next) => this.setTitle(id, next),
             setSubtitle: (next) => this.setSubtitle(id, next),
             setStatus: (next, tone) => this.setStatus(id, next, tone),
@@ -400,8 +427,24 @@ export class WidgetManager {
         this._renderActions(handle, merged.actions || []);
         collapseBtn.addEventListener('click', () => handle.setCollapsed(!handle.collapsed));
         dismissBtn.addEventListener('click', () => handle.hide());
+        header.addEventListener('mousedown', (event) => {
+            if (event.button !== 0 || handle.movementLocked || merged.draggable === false) return;
+            if (event.target.closest?.('button, input, select, a, [data-no-widget-drag]')) return;
+            event.preventDefault();
+            this._startDrag(handle, event);
+        });
+        el.addEventListener('contextmenu', (event) => {
+            if (merged.draggable === false) return;
+            event.preventDefault();
+            event.stopPropagation();
+            this._showMovementMenu(handle, event.clientX, event.clientY);
+        });
 
         this._mount(handle);
+        if (Number.isFinite(handle.x) && Number.isFinite(handle.y)) {
+            this.setPosition(id, handle.x, handle.y, { persist: false, notify: false });
+        }
+        this.setMovementLocked(id, movementLocked, { persist: false, notify: false });
         this.setSubtitle(id, merged.subtitle || '');
         if (merged.status !== undefined && merged.status !== null) {
             const status = typeof merged.status === 'object' ? merged.status : { text: merged.status };
@@ -442,7 +485,10 @@ export class WidgetManager {
             placement: widget.placement,
             order: widget.order,
             visible: widget.visible,
-            collapsed: widget.collapsed
+            collapsed: widget.collapsed,
+            x: widget.x,
+            y: widget.y,
+            movementLocked: widget.movementLocked
         }));
     }
 
@@ -483,6 +529,9 @@ export class WidgetManager {
         widget._collapseBtn.textContent = next ? '+' : '−';
         widget._collapseBtn.setAttribute('aria-label', next ? 'Expand widget' : 'Collapse widget');
         widget._collapseBtn.setAttribute('aria-expanded', next ? 'false' : 'true');
+        if (Number.isFinite(widget.x) && Number.isFinite(widget.y)) {
+            this.setPosition(id, widget.x, widget.y, { persist: false, notify: false });
+        }
         if (persist) this._persist(widget);
         if (notify) {
             widget._options.onCollapseChange?.(next, widget);
@@ -497,6 +546,8 @@ export class WidgetManager {
         const next = normalizePlacement(placement, widget.placement);
         widget.placement = next;
         if (Number.isFinite(order)) widget.order = order;
+        widget.x = null;
+        widget.y = null;
         this._mount(widget);
         this._persist(widget);
         this.grid.modules.emit?.('widget:placement-changed', {
@@ -504,6 +555,42 @@ export class WidgetManager {
             placement: next,
             order: widget.order
         });
+        return true;
+    }
+
+    setPosition(id, x, y, { persist = true, notify = true } = {}) {
+        const widget = this.get(id);
+        if (!widget || !Number.isFinite(x) || !Number.isFinite(y)) return false;
+        const clamped = this._clampPosition(widget, x, y);
+        widget.x = clamped.x;
+        widget.y = clamped.y;
+        this._mount(widget);
+        if (persist) this._persist(widget);
+        if (notify) {
+            this.grid.modules.emit?.('widget:position-changed', {
+                id,
+                x: widget.x,
+                y: widget.y
+            });
+        }
+        return true;
+    }
+
+    setMovementLocked(id, locked, { persist = true, notify = true } = {}) {
+        const widget = this.get(id);
+        if (!widget) return false;
+        const next = widget._options.draggable === false ? true : !!locked;
+        if (next && this._dragState?.widget === widget) this._stopDrag();
+        widget.movementLocked = next;
+        widget.el.classList.toggle('grid-widget--movement-locked', next);
+        widget.el.dataset.movementLocked = next ? 'true' : 'false';
+        widget.header.title = next
+            ? 'Widget movement locked. Right-click to unlock.'
+            : 'Drag to move. Right-click for movement options.';
+        if (persist) this._persist(widget);
+        if (notify) {
+            this.grid.modules.emit?.('widget:movement-lock-changed', { id, locked: next });
+        }
         return true;
     }
 
@@ -567,6 +654,10 @@ export class WidgetManager {
         if ('content' in patch) this.setContent(id, patch.content);
         if ('visible' in patch) this.setVisible(id, patch.visible);
         if ('collapsed' in patch) this.setCollapsed(id, patch.collapsed);
+        if ('movementLocked' in patch) this.setMovementLocked(id, patch.movementLocked);
+        if ('x' in patch || 'y' in patch) {
+            this.setPosition(id, patch.x ?? widget.x, patch.y ?? widget.y);
+        }
         if ('placement' in patch || 'order' in patch) {
             this.setPlacement(id, patch.placement ?? widget.placement, patch.order ?? widget.order);
         }
@@ -582,6 +673,10 @@ export class WidgetManager {
         // supplies the same fields when storage is unavailable during reload.
         const state = definedMerge(descriptor, this.layout[widget.id]);
         this.setPlacement(widget.id, state.placement ?? widget.placement, state.order ?? widget.order);
+        if (Number.isFinite(state.x) && Number.isFinite(state.y)) {
+            this.setPosition(widget.id, state.x, state.y, { persist: false, notify: false });
+        }
+        this.setMovementLocked(widget.id, state.movementLocked ?? false, { persist: false, notify: false });
         this.setCollapsed(widget.id, state.collapsed ?? widget.collapsed, { persist: false });
         this.setVisible(widget.id, state.visible ?? widget.visible, { persist: false });
     }
@@ -605,11 +700,95 @@ export class WidgetManager {
     }
 
     _mount(widget) {
+        const floating = Number.isFinite(widget.x) && Number.isFinite(widget.y);
+        if (floating) {
+            if (widget.el.parentElement !== this.layer) this.layer.appendChild(widget.el);
+            widget.el.style.position = 'absolute';
+            widget.el.style.left = `${widget.x}px`;
+            widget.el.style.top = `${widget.y}px`;
+            widget.el.style.order = '';
+            widget.el.dataset.placement = 'free';
+            return;
+        }
+
         const region = this.regions.get(widget.placement);
         if (!region) return;
+        widget.el.style.position = '';
+        widget.el.style.left = '';
+        widget.el.style.top = '';
+        widget.el.style.zIndex = '';
         widget.el.style.order = String(widget.order);
         widget.el.dataset.placement = widget.placement;
-        region.appendChild(widget.el);
+        if (widget.el.parentElement !== region) region.appendChild(widget.el);
+    }
+
+    _clampPosition(widget, x, y) {
+        const layerRect = this.layer?.getBoundingClientRect?.();
+        const widgetRect = widget.el.getBoundingClientRect?.();
+        if (!layerRect || !widgetRect) return { x: Math.max(0, x), y: Math.max(0, y) };
+        return {
+            x: Math.min(Math.max(0, x), Math.max(0, layerRect.width - widgetRect.width)),
+            y: Math.min(Math.max(0, y), Math.max(0, layerRect.height - widgetRect.height))
+        };
+    }
+
+    _startDrag(widget, event) {
+        this._stopDrag({ persist: true, notify: false });
+        this.grid.modules.get('core.ui')?.api?.hideContextMenu?.();
+
+        const widgetRect = widget.el.getBoundingClientRect();
+        const layerRect = this.layer.getBoundingClientRect();
+        const offsetX = event.clientX - widgetRect.left;
+        const offsetY = event.clientY - widgetRect.top;
+        this.setPosition(
+            widget.id,
+            widgetRect.left - layerRect.left,
+            widgetRect.top - layerRect.top,
+            { persist: false, notify: false }
+        );
+
+        widget.el.style.zIndex = String(++this.zCounter);
+        widget.el.classList.add('grid-widget--dragging');
+        const move = (moveEvent) => {
+            this.setPosition(
+                widget.id,
+                moveEvent.clientX - layerRect.left - offsetX,
+                moveEvent.clientY - layerRect.top - offsetY,
+                { persist: false, notify: false }
+            );
+        };
+        const up = () => this._stopDrag();
+        globalThis.window.addEventListener('mousemove', move);
+        globalThis.window.addEventListener('mouseup', up);
+        this._dragState = { widget, move, up };
+    }
+
+    _stopDrag({ persist = true, notify = true } = {}) {
+        const state = this._dragState;
+        if (!state) return;
+        globalThis.window?.removeEventListener?.('mousemove', state.move);
+        globalThis.window?.removeEventListener?.('mouseup', state.up);
+        state.widget.el.classList.remove('grid-widget--dragging');
+        this._dragState = null;
+        if (persist) this._persist(state.widget);
+        if (notify) {
+            this.grid.modules.emit?.('widget:position-changed', {
+                id: state.widget.id,
+                x: state.widget.x,
+                y: state.widget.y
+            });
+        }
+    }
+
+    _showMovementMenu(widget, x, y) {
+        const ui = this.grid.modules.get('core.ui');
+        ui?.api?.showContextMenu?.(x, y, [{
+            label: widget.movementLocked
+                ? 'Unlock widget movement'
+                : 'Lock widget movement',
+            icon: widget.movementLocked ? '🔓' : '🔒',
+            action: () => widget.setMovementLocked(!widget.movementLocked)
+        }], { widgetId: widget.id });
     }
 
     _matchesDescriptor(widget, descriptor) {
@@ -653,13 +832,18 @@ export class WidgetManager {
             visible: widget.visible,
             collapsed: widget.collapsed,
             placement: widget.placement,
-            order: widget.order
+            order: widget.order,
+            ...(Number.isFinite(widget.x) && Number.isFinite(widget.y)
+                ? { x: widget.x, y: widget.y }
+                : {}),
+            ...(widget.movementLocked ? { movementLocked: true } : {})
         };
         this.grid.modules.get('core.storage')?.api?.set?.(WIDGET_LAYOUT_KEY, this.layout);
     }
 
     _destroy(widget, { notify = true } = {}) {
         if (!this.widgets.has(widget.id)) return;
+        if (this._dragState?.widget === widget) this._stopDrag({ persist: false, notify: false });
         this.widgets.delete(widget.id);
         try {
             widget._options.onDestroy?.(widget);
@@ -750,7 +934,12 @@ export class WidgetManager {
                 min-height: 42px;
                 padding: 8px 10px 8px 12px;
                 box-sizing: border-box;
+                cursor: grab;
+                user-select: none;
             }
+            .grid-widget--dragging .grid-widget__header { cursor: grabbing; }
+            .grid-widget--dragging { opacity: 0.92; }
+            .grid-widget--movement-locked .grid-widget__header { cursor: default; }
             .grid-widget:not(.grid-widget--collapsed) .grid-widget__header {
                 border-bottom: 1px solid rgba(255, 255, 255, 0.07);
             }

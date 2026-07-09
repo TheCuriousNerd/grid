@@ -160,6 +160,7 @@ function createHarness(t, initialLayout = {}) {
     const storage = new Map([[WIDGET_LAYOUT_KEY, clone(initialLayout)]]);
     const storageWrites = [];
     const events = [];
+    const contextMenus = [];
     const listeners = new Map();
     const storageApi = {
         get(key, fallback) {
@@ -175,7 +176,17 @@ function createHarness(t, initialLayout = {}) {
         moduleId: 'core.ui',
         modules: {
             get(id) {
-                return id === 'core.storage' ? { api: storageApi } : null;
+                if (id === 'core.storage') return { api: storageApi };
+                if (id === 'core.ui') {
+                    return {
+                        api: {
+                            showContextMenu(x, y, items, context) {
+                                contextMenus.push({ x, y, items, context });
+                            }
+                        }
+                    };
+                }
+                return null;
             },
             on(event, listener) {
                 if (!listeners.has(event)) listeners.set(event, new Set());
@@ -195,7 +206,10 @@ function createHarness(t, initialLayout = {}) {
         return { root };
     };
 
-    return { document, grid, storage, storageWrites, events, managers, createUIManager };
+    return {
+        document, grid, storage, storageWrites, events, contextMenus,
+        managers, createUIManager
+    };
 }
 
 function initManager(harness, previousState = null) {
@@ -295,6 +309,86 @@ test('widget handles show, collapse, and move while persisting layout', (t) => {
         }
     });
     assert.ok(harness.storageWrites.length >= 4);
+});
+
+test('widgets persist free positions and expose movement locking from right click', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+
+    manager.registerKind(
+        'example:movable',
+        () => ({ title: 'Movable', content: 'Drag me' }),
+        { owner: 'ext.movable', defaultPlacement: 'top-left' }
+    );
+    const widget = manager.create({ id: 'movable', kind: 'example:movable' });
+
+    assert.equal(widget.setPosition(80, 95), true);
+    assert.equal(widget.x, 80);
+    assert.equal(widget.y, 95);
+    assert.equal(widget.el.parentNode, manager.layer);
+    assert.equal(widget.el.dataset.placement, 'free');
+    assert.equal(widget.el.style.left, '80px');
+    assert.equal(widget.el.style.top, '95px');
+
+    const onContextMenu = widget.el.listeners.get('contextmenu')[0];
+    let prevented = false;
+    let stopped = false;
+    onContextMenu({
+        clientX: 140,
+        clientY: 150,
+        preventDefault() { prevented = true; },
+        stopPropagation() { stopped = true; }
+    });
+
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.equal(harness.contextMenus.length, 1);
+    assert.equal(harness.contextMenus[0].items[0].label, 'Lock widget movement');
+    harness.contextMenus[0].items[0].action();
+    assert.equal(widget.movementLocked, true);
+    assert.equal(widget.el.classList.contains('grid-widget--movement-locked'), true);
+    assert.equal(widget.el.dataset.movementLocked, 'true');
+
+    assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY), {
+        movable: {
+            visible: true,
+            collapsed: false,
+            placement: 'top-left',
+            order: 0,
+            x: 80,
+            y: 95,
+            movementLocked: true
+        }
+    });
+
+    const state = manager.captureState();
+    assert.equal(state.widgets[0].x, 80);
+    assert.equal(state.widgets[0].y, 95);
+    assert.equal(state.widgets[0].movementLocked, true);
+
+    manager.destroy();
+    const restored = initManager(harness, state);
+    restored.restore();
+    const freshWidget = restored.get('movable');
+    assert.ok(freshWidget);
+    assert.notEqual(freshWidget, widget);
+    assert.equal(freshWidget.x, 80);
+    assert.equal(freshWidget.y, 95);
+    assert.equal(freshWidget.movementLocked, true);
+    assert.equal(freshWidget.el.parentNode, restored.layer);
+
+    freshWidget.setPlacement('bottom-right');
+    assert.equal(freshWidget.x, null);
+    assert.equal(freshWidget.y, null);
+    assert.equal(freshWidget.el.parentNode, restored.regions.get('bottom-right'));
+    assert.equal(freshWidget.el.dataset.placement, 'bottom-right');
+    assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY).movable, {
+        visible: true,
+        collapsed: false,
+        placement: 'bottom-right',
+        order: 0,
+        movementLocked: true
+    });
 });
 
 test('hot-reload capture and restore rebuilds one fresh foreign widget', (t) => {
