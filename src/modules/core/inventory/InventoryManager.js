@@ -21,11 +21,19 @@ export class InventoryManager {
         this.grid = grid;
         this.items = [];
         this.prefs = { sortBy: 'name', sortDir: 'asc', view: 'grid' };
+        // User setting (Settings → Inventory): when true, dragging an item
+        // into the world places a copy by default and Alt moves it out —
+        // the reverse of the normal move/Alt-copy semantics.
+        this.copyOnDragOut = false;
         this.loaded = false;
         this._saving = Promise.resolve();
     }
 
     async init(previousState = null) {
+        this.grid.modules.get('core.storage')?.api?.getUserSettings?.()
+            .then((s) => { this.copyOnDragOut = s?.inventoryCopyOnDragOut === true; })
+            .catch(() => {});
+
         if (previousState?.items) {
             // Hot reload: adopt the carried store instead of re-reading disk.
             this.items = previousState.items;

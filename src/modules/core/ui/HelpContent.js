@@ -208,6 +208,7 @@ export const HELP_PAGES = [
                 <tr><td class="help-keys-cell"><kbd>H</kbd></td><td>Help (this window)</td></tr>
                 <tr><td class="help-keys-cell"><kbd>M</kbd></td><td>Space Map</td></tr>
                 <tr><td class="help-keys-cell"><kbd>O</kbd></td><td>Objects menu</td></tr>
+                <tr><td class="help-keys-cell"><kbd>I</kbd></td><td>Inventory</td></tr>
                 <tr><td class="help-keys-cell"><kbd>F</kbd></td><td>Friends list</td></tr>
                 <tr><td class="help-keys-cell"><kbd>N</kbd></td><td>Network panel</td></tr>
                 <tr><td class="help-keys-cell"><kbd>\`</kbd></td><td>Console</td></tr>
@@ -256,6 +257,8 @@ export const HELP_PAGES = [
             <ul>
                 <li><strong>Select / interact</strong> — left-click an object.</li>
                 <li><strong>Move</strong> — drag objects to reposition them.</li>
+                <li><strong>Copy</strong> — hold <kbd>ALT</kbd> and drag an object to pull off a duplicate
+                    while the original stays put.</li>
                 <li><strong>Context menu</strong> — right-click an object for actions like delete or
                     properties.</li>
             </ul>
@@ -280,6 +283,61 @@ export const HELP_PAGES = [
             <h3>Where files live</h3>
             <p>Files are stored by the local Grid storage server on your machine. Nothing leaves your
             computer unless you place it in a shared space.</p>
+            <p class="help-note">Want to carry files between spaces? Press <kbd>I</kbd> for your personal
+            Inventory — see the “Inventory” help page.</p>
+        `
+    },
+    {
+        id: 'inventory',
+        icon: '🎒',
+        title: 'Inventory',
+        blurb: 'Your personal file stash — carry files and folders between spaces.',
+        keywords: ['inventory', 'stash', 'bag', 'backpack', 'storage', 'store', 'items', 'copy',
+            'alt', 'alt drag', 'duplicate', 'search', 'sort', 'organize'],
+        html: `
+            <p>The <strong>Inventory</strong> (<kbd>I</kbd>) is your personal stash of files and folders.
+            It belongs to your identity, not to any space — store something in one layer, fly to another
+            (or the Plaza), and pull it back out there.</p>
+            <h3>Putting things in</h3>
+            <ul>
+                <li><strong>Drag a file or folder</strong> from the world onto the inventory window — the
+                    window lights up, and releasing stores the item and removes it from the space.</li>
+                <li>Or <strong>right-click</strong> a file or folder and choose
+                    <strong>Store in Inventory</strong> (works on multi-selections too).</li>
+                <li>Folders keep their entire contents, and <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd>
+                    undoes a store.</li>
+            </ul>
+            <h3>Taking things out</h3>
+            <ul>
+                <li><strong>Drag a tile out</strong> of the window and drop it anywhere in the 3D space —
+                    the item lands at the spot under your cursor and leaves the inventory.</li>
+                <li>Hold <kbd>ALT</kbd> while dropping to place a <strong>copy</strong> and keep the item
+                    stored — handy for reusable templates.</li>
+                <li>Prefer copying as the default? Turn on <strong>“Copy items on drag out”</strong> in
+                    Settings (<kbd>ESC</kbd>) — then a normal drag places a copy and <kbd>ALT</kbd>-drag
+                    moves the item out.</li>
+                <li><strong>Place in World</strong> in the right-click menu always moves the item out.</li>
+            </ul>
+            <h3>Alt means “copy” everywhere</h3>
+            <ul>
+                <li>Hold <kbd>ALT</kbd> and drag any <strong>world object</strong> to pull off a duplicate
+                    while the original stays put — the quick way to spawn repeats of something you have
+                    already set up.</li>
+                <li>That combines with the inventory: <kbd>ALT</kbd>-drag a world object onto the window
+                    to store a copy without disturbing the original.</li>
+            </ul>
+            <h3>Staying organized</h3>
+            <ul>
+                <li><strong>Sort</strong> by name, type, size, or date added from the toolbar; flip the
+                    direction with the arrow button; switch between grid and list views.</li>
+                <li><strong>New Folder</strong> creates folders. Drop items onto a folder tile (or a
+                    breadcrumb) to move them, double-click a folder to open it, and rename or delete from
+                    the right-click menu.</li>
+                <li><strong>Search</strong> looks through the current folder and everything below it —
+                    each result shows where it lives, and <strong>Show in Folder</strong> jumps there.</li>
+            </ul>
+            <p class="help-note">The inventory is private: if you place the window itself into the world,
+            other people see only a placeholder panel — never your items.</p>
         `
     },
     {

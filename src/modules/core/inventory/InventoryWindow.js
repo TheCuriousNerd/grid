@@ -50,7 +50,7 @@ export class InventoryWindow {
         this._onDocDragOver = (e) => {
             if (!e.dataTransfer?.types?.includes(INVENTORY_MIME)) return;
             e.preventDefault();
-            e.dataTransfer.dropEffect = e.altKey ? 'copy' : 'move';
+            e.dataTransfer.dropEffect = this._keepOnDrop(e) ? 'copy' : 'move';
         };
         this._onDocDrop = (e) => {
             if (!e.dataTransfer?.types?.includes(INVENTORY_MIME)) return;
@@ -563,8 +563,14 @@ export class InventoryWindow {
         });
     }
 
+    // Whether this drag-out should keep the item stored (copy semantics).
+    // Alt inverts whichever default the user picked in Settings.
+    _keepOnDrop(e) {
+        return this.manager.copyOnDragOut ? !e.altKey : e.altKey;
+    }
+
     // Drop outside any inventory window: place the items into the world at
-    // the point under the cursor. Alt keeps them in the inventory (copy).
+    // the point under the cursor. Alt inverts the configured move/copy default.
     async _dropIntoWorld(e) {
         let payload = null;
         try {
@@ -572,12 +578,14 @@ export class InventoryWindow {
         } catch (err) { /* not ours */ }
         if (!payload?.records?.length) return;
 
+        const keep = this._keepOnDrop(e);
         const position = this.manager.dropPosition(e.clientX, e.clientY);
         const spawned = await this.manager.placeRecords(
-            payload.records, position, { keep: e.altKey });
+            payload.records, position, { keep });
         if (spawned.length) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                `Placed ${spawned.length} item${spawned.length === 1 ? '' : 's'} in the world`, 2500);
+                `Placed ${spawned.length} item${spawned.length === 1 ? '' : 's'} in the world` +
+                (keep ? ' (kept in inventory)' : ''), 2500);
         }
     }
 

@@ -25,6 +25,13 @@ export default {
             this.manager.collectHashes(keep);
         });
 
+        // Live-react to the Settings → Inventory toggle (auto-removed on unload).
+        grid.modules.on('settings:changed', ({ key, value }) => {
+            if (key === 'inventoryCopyOnDragOut' && this.manager) {
+                this.manager.copyOnDragOut = value === true;
+            }
+        });
+
         this.api.toggle = this.api.toggle.bind(this);
         this.api.open = this.api.open.bind(this);
         this.api.captureEntities = this.api.captureEntities.bind(this);
