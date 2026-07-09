@@ -578,7 +578,9 @@ export class InventoryWindow {
         } catch (err) { /* not ours */ }
         if (!payload?.records?.length) return;
 
-        const keep = this._keepOnDrop(e);
+        // Placements into a visited layer always keep the item stored —
+        // the owner may still deny the optimistic spawn.
+        const keep = this._keepOnDrop(e) || this.manager.isVisiting();
         const position = this.manager.dropPosition(e.clientX, e.clientY);
         const spawned = await this.manager.placeRecords(
             payload.records, position, { keep });
@@ -590,15 +592,24 @@ export class InventoryWindow {
     }
 
     // A world entity was released over this window (custom entity drag,
-    // relayed by WorldInteractions). Consume it if it's files/folders.
+    // relayed by WorldInteractions). Consume it if it's capturable
+    // files/folders; anything refused falls through to a normal world drop.
     _onEntityDrop(e, root) {
         const state = root._invState;
         const entities = this.grid.modules.get('core.entities');
-        const accepted = (e.detail?.entityIds || []).filter((id) => {
+        const droppable = (e.detail?.entityIds || []).filter((id) => {
             const type = entities?.api?.get?.(id)?.type;
             return type === 'core:file' || type === 'core:directory';
         });
-        if (!accepted.length) return; // leave the drop to the world
+        const accepted = droppable.filter((id) =>
+            this.manager.canCaptureEntity(entities?.api?.get?.(id)));
+        if (!accepted.length) {
+            if (droppable.length && this.manager.isVisiting()) {
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    'Only items you own can be stored while visiting', 3000);
+            }
+            return; // leave the drop to the world
+        }
 
         e.preventDefault(); // consumed: WorldInteractions skips world placement
         const path = [...state.path];

@@ -305,8 +305,26 @@ export class InventoryManager {
 
     // --- World interop ---
 
+    isVisiting() {
+        return this._isVisiting();
+    }
+
     _isVisiting() {
         return this.grid.modules.get('core.spaces')?.api?.getContext?.()?.type === 'visiting';
+    }
+
+    // Whether `entity` may be captured into this user's inventory right now.
+    // While visiting another user's layer, permission checks are optimistic
+    // (the owner validates the remove later) and a denial only resyncs the
+    // world — it cannot claw back stored metadata. So in a visited layer,
+    // only entities the visitor owns can be stashed.
+    canCaptureEntity(entity) {
+        if (!entity || (entity.type !== 'core:file' && entity.type !== 'core:directory')) {
+            return false;
+        }
+        if (!this._isVisiting()) return true;
+        const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        return !!myKey && entity.data?.owner === myKey;
     }
 
     _canLocally(action, targetOwnerId) {
@@ -368,7 +386,7 @@ export class InventoryManager {
         for (const id of entityIds) {
             const entity = entities.api.get(id);
             if (!entity) continue;
-            if (entity.type !== 'core:file' && entity.type !== 'core:directory') continue;
+            if (!this.canCaptureEntity(entity)) continue;
             if (!this._canLocally('entity:modify', entity.data?.owner)) continue;
 
             // A folder captured while expanded folds up first so its
@@ -398,7 +416,9 @@ export class InventoryManager {
         }
 
         if (!ops.length) {
-            ui?.api?.showNotification?.('Nothing could be stored (no permission?)', 2500);
+            ui?.api?.showNotification?.(this._isVisiting()
+                ? 'Only items you own can be stored while visiting'
+                : 'Nothing could be stored (no permission?)', 3000);
             return null;
         }
 
@@ -509,7 +529,11 @@ export class InventoryManager {
             }
         }
 
-        if (spawned.length && !keep) {
+        // While visiting, the spawn is optimistic — the layer owner may
+        // still deny it, and the denial resync cannot restore removed
+        // inventory records. Keep the items stored; a denial then only
+        // costs the ghost entity, never the stashed file.
+        if (spawned.length && !keep && !this._isVisiting()) {
             await this.removeItems(spawned.map((s) => s.cid), path);
         }
         if (spawned.length < metas.length) {
