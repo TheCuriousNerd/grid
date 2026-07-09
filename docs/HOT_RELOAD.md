@@ -112,9 +112,18 @@ alive across their own reloads:
   (and the chat emitter), re-attaching them before it reconnects;
 - `core.ui` keeps the window-kind registry, and its WindowManager
   re-adopts placed-in-world windows from their anchor entities;
+- `core.spaces` carries live layer/context/plaza state (so a reload never
+  persists an empty world over the real one) and party membership,
+  flushing any pending debounced persist during teardown;
+- `core.users` carries the remote-user roster and listeners on its user
+  and friends emitters; profile and friends re-load from storage;
 - `core.scene` carries the camera transform, and `core.entities`
   re-parents every live mesh into the fresh scene, so the world survives
   a renderer swap.
+
+`core.storage`, `core.crypto`, and `core.permissions` keep no carry-over
+state: everything they own is persisted, so a reload simply
+re-initializes from disk (crypto re-loads the same identity keys).
 
 ## Hooks — extending without conflicts
 
@@ -190,15 +199,12 @@ A complete working example ships at `public/modules/hello-grid.js`
 
 ## Dev-time HMR
 
-With `npm run dev` / `npm run electron`, editing a hot-swappable core
-module (or anything it imports) hot-swaps that module in the running
-world via `reloadModule` instead of a full page reload. The accept
-boundary (`HOT_DEPS`) lives at the top of `src/core/Engine.js` and only
-lists modules whose teardown is complete — currently console, input,
-scene, audio, assets, chat, entities, presence, files, voice, ui, and
-network. Editing any other module (storage, crypto, users, permissions,
-spaces) or the core files themselves falls back to Vite's full page
-reload; add a module to `HOT_DEPS` once its cleanup is trustworthy.
+With `npm run dev` / `npm run electron`, editing any core module (or
+anything it imports) hot-swaps that module in the running world via
+`reloadModule` instead of a full page reload — all 17 core modules are
+in the accept boundary (`HOT_DEPS`, top of `src/core/Engine.js`).
+Editing the core files themselves (`Engine.js`, `ModuleManager.js`,
+`main.js`, ...) still falls back to Vite's full page reload.
 
 ## Version enforcement
 
@@ -222,7 +228,6 @@ presence only.
 - A `core.ui` reload resets transient UI state (open desktop windows,
   chat unread counts). Placed-in-world windows are rebuilt from their
   anchor entities.
-- `core.storage`, `core.crypto`, `core.users`, `core.permissions`, and
-  `core.spaces` do not implement teardown yet, so they are not in
-  `HOT_DEPS`; editing them triggers a full page reload, and `mod reload`
-  on them is best-effort.
+- A `core.storage` reload leaves any in-flight save/load fetches
+  un-aborted; they complete against the server harmlessly, but a reload
+  in the middle of a large save can interleave with the next one.

@@ -2,7 +2,7 @@ import { UserManager } from './UserManager.js';
 import { FriendsManager } from './FriendsManager.js';
 
 export default {
-    async onLoad(grid) {
+    async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.users loading...');
 
@@ -11,6 +11,16 @@ export default {
 
         this.friends = new FriendsManager(grid);
         await this.friends.init();
+
+        // Hot reload: profile and friends re-load from storage above; the
+        // in-memory bits — remote user roster and listeners other modules
+        // registered on our emitters (e.g. FriendsList) — are carried.
+        const previous = ctx?.previousState;
+        if (previous) {
+            if (previous.remoteUsers) this.manager.remoteUsers = previous.remoteUsers;
+            if (previous.userListeners) this.manager.eventListeners = previous.userListeners;
+            if (previous.friendListeners) this.friends.eventListeners = previous.friendListeners;
+        }
 
         // Bind API methods
         this.api.getCurrentUser = this.api.getCurrentUser.bind(this);
@@ -31,6 +41,22 @@ export default {
         this.api.getBlockedUsers = this.api.getBlockedUsers.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
+    },
+
+    onUnload(grid, { reloading } = {}) {
+        // Capture before FriendsManager.destroy() clears its emitter.
+        const state = reloading
+            ? {
+                remoteUsers: this.manager ? new Map(this.manager.remoteUsers) : null,
+                userListeners: this.manager ? new Map(this.manager.eventListeners) : null,
+                friendListeners: this.friends ? new Map(this.friends.eventListeners) : null,
+            }
+            : null;
+
+        this.friends?.destroy?.();
+        this.manager = null;
+        this.friends = null;
+        if (state) return state;
     },
 
     api: {

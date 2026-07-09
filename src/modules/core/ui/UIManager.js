@@ -72,11 +72,12 @@ export class UIManager {
             note.style.opacity = '1';
         });
 
-        // Fade out and remove
+        // Fade out and remove. Guarded: these timers can outlive a hot
+        // reload of the ui module, after which this.notifications is null.
         setTimeout(() => {
             note.style.opacity = '0';
             setTimeout(() => {
-                if (this.notifications.contains(note)) {
+                if (this.notifications?.contains(note)) {
                     this.notifications.removeChild(note);
                 }
             }, 300);
