@@ -76,6 +76,7 @@ src/
     ├── spaces/                     Personal layers, plaza, parties, persistence
     ├── presence/                   Avatars and colocated presence
     ├── files/                      File entities, blobs, transfer, media controls
+    ├── inventory/                  Per-user file/folder stash window, world drag in/out
     ├── voice/                      WebRTC voice, VAD, spatial audio
     └── console/                    In-world console and module commands
 

@@ -49,6 +49,7 @@ src/
     ├── spaces/                # Space/layer management with permissions
     ├── presence/              # Real-time presence with AvatarEntity
     ├── files/                 # File/directory entities, drag-drop
+    ├── inventory/             # Per-user file/folder stash window (I key)
     ├── voice/                 # WebRTC voice chat, spatial audio, VAD
     ├── console/               # In-game console
     ├── audio/                 # Audio system (stub)
@@ -89,6 +90,7 @@ Modules can be hot-loaded/unloaded/reloaded at runtime (`grid.modules.reloadModu
 | `core.spaces` | Space/layer management with permissions | Implemented |
 | `core.presence` | Real-time user presence, avatars | Implemented |
 | `core.files` | File/directory entities, drag-drop | Implemented |
+| `core.inventory` | Per-user file/folder stash, drag in/out of the world | Implemented |
 | `core.voice` | WebRTC voice chat, VAD, spatial audio | Implemented |
 | `core.console` | In-game console, logging | Implemented |
 | `core.audio` | Audio playback | Stub |
@@ -112,6 +114,7 @@ Entities are game objects with position, rotation, scale, and custom behavior:
 - **Mouse** - Camera look
 - **Escape** - Main menu
 - **H** - Help window (docs, controls, features)
+- **I** - Inventory window (per-user file/folder stash)
 
 ### Storage API (Port 312)
 
