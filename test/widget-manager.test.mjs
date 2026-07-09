@@ -1,0 +1,474 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { WidgetManager } from '../src/modules/core/ui/WidgetManager.js';
+
+const WIDGET_LAYOUT_KEY = 'widgetLayout:v1';
+
+function clone(value) {
+    return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+class FakeClassList {
+    constructor(element) {
+        this.element = element;
+    }
+
+    _tokens() {
+        return new Set(this.element.className.split(/\s+/).filter(Boolean));
+    }
+
+    _write(tokens) {
+        this.element.className = [...tokens].join(' ');
+    }
+
+    add(...names) {
+        const tokens = this._tokens();
+        names.forEach((name) => tokens.add(name));
+        this._write(tokens);
+    }
+
+    contains(name) {
+        return this._tokens().has(name);
+    }
+
+    toggle(name, force) {
+        const tokens = this._tokens();
+        const enabled = force === undefined ? !tokens.has(name) : !!force;
+        if (enabled) tokens.add(name);
+        else tokens.delete(name);
+        this._write(tokens);
+        return enabled;
+    }
+}
+
+class FakeNode {
+    constructor(nodeType) {
+        this.nodeType = nodeType;
+        this.parentNode = null;
+    }
+
+    remove() {
+        this.parentNode?.removeChild(this);
+    }
+}
+
+class FakeTextNode extends FakeNode {
+    constructor(text) {
+        super(3);
+        this.textContent = text;
+    }
+}
+
+class FakeElement extends FakeNode {
+    constructor(tagName) {
+        super(1);
+        this.tagName = tagName.toUpperCase();
+        this.children = [];
+        this.style = {};
+        this.dataset = {};
+        this.attributes = new Map();
+        this.className = '';
+        this.classList = new FakeClassList(this);
+        this.id = '';
+        this.hidden = false;
+        this.textContent = '';
+        this.listeners = new Map();
+    }
+
+    append(...nodes) {
+        nodes.forEach((node) => this.appendChild(node));
+    }
+
+    appendChild(node) {
+        if (node.parentNode) node.parentNode.removeChild(node);
+        this.children.push(node);
+        node.parentNode = this;
+        return node;
+    }
+
+    removeChild(node) {
+        const index = this.children.indexOf(node);
+        if (index === -1) throw new Error('Node is not a child');
+        this.children.splice(index, 1);
+        node.parentNode = null;
+        return node;
+    }
+
+    replaceChildren(...nodes) {
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+    }
+
+    contains(node) {
+        return this === node || this.children.some((child) => child.contains?.(node));
+    }
+
+    setAttribute(name, value) {
+        this.attributes.set(name, String(value));
+    }
+
+    getAttribute(name) {
+        return this.attributes.get(name) ?? null;
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(listener);
+    }
+}
+
+class FakeDocument {
+    constructor() {
+        this.head = new FakeElement('head');
+        this.body = new FakeElement('body');
+    }
+
+    createElement(tagName) {
+        return new FakeElement(tagName);
+    }
+
+    createTextNode(text) {
+        return new FakeTextNode(String(text));
+    }
+
+    getElementById(id) {
+        const find = (node) => {
+            if (node.id === id) return node;
+            for (const child of node.children || []) {
+                const match = find(child);
+                if (match) return match;
+            }
+            return null;
+        };
+        return find(this.head) || find(this.body);
+    }
+}
+
+function createHarness(t, initialLayout = {}) {
+    const previousDocument = globalThis.document;
+    const document = new FakeDocument();
+    const managers = [];
+    globalThis.document = document;
+    t.after(() => {
+        for (const manager of managers.reverse()) manager.destroy();
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const storage = new Map([[WIDGET_LAYOUT_KEY, clone(initialLayout)]]);
+    const storageWrites = [];
+    const events = [];
+    const listeners = new Map();
+    const storageApi = {
+        get(key, fallback) {
+            return storage.has(key) ? clone(storage.get(key)) : fallback;
+        },
+        set(key, value) {
+            const saved = clone(value);
+            storage.set(key, saved);
+            storageWrites.push({ key, value: saved });
+        }
+    };
+    const grid = {
+        moduleId: 'core.ui',
+        modules: {
+            get(id) {
+                return id === 'core.storage' ? { api: storageApi } : null;
+            },
+            on(event, listener) {
+                if (!listeners.has(event)) listeners.set(event, new Set());
+                listeners.get(event).add(listener);
+            },
+            emit(event, payload) {
+                events.push({ event, payload });
+                for (const listener of listeners.get(event) || []) listener(payload);
+            }
+        }
+    };
+
+    const createUIManager = () => {
+        const root = document.createElement('div');
+        root.id = 'ui-root';
+        document.body.appendChild(root);
+        return { root };
+    };
+
+    return { document, grid, storage, storageWrites, events, managers, createUIManager };
+}
+
+function initManager(harness, previousState = null) {
+    const manager = new WidgetManager(harness.grid, harness.createUIManager());
+    manager.init(previousState);
+    harness.managers.push(manager);
+    return manager;
+}
+
+test('kind ownership rejects collisions and disposers are token-aware', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+
+    const disposeFirst = manager.registerKind(
+        'example:status',
+        () => ({ title: 'First' }),
+        { owner: 'ext.first' }
+    );
+    assert.equal(typeof disposeFirst, 'function');
+
+    const originalWarn = console.warn;
+    let warning = '';
+    console.warn = (message) => { warning = message; };
+    t.after(() => { console.warn = originalWarn; });
+    const rejected = manager.registerKind(
+        'example:status',
+        () => ({ title: 'Rejected' }),
+        { owner: 'ext.second' }
+    );
+    assert.equal(rejected, null);
+    assert.match(warning, /already registered by 'ext\.first'/);
+
+    const disposeReplacement = manager.registerKind(
+        'example:status',
+        () => ({ title: 'Replacement', content: 'Current' }),
+        { owner: 'ext.second', replace: true }
+    );
+    const widget = manager.create({ kind: 'example:status' });
+    assert.equal(widget.titleEl.textContent, 'Replacement');
+
+    disposeFirst();
+    assert.equal(manager.kinds.get('example:status')?.owner, 'ext.second');
+    assert.equal(manager.get(widget.id), widget);
+
+    disposeReplacement();
+    assert.equal(manager.kinds.has('example:status'), false);
+    assert.equal(manager.get(widget.id), null);
+});
+
+test('widget handles show, collapse, and move while persisting layout', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+
+    manager.registerKind(
+        'example:controls',
+        () => ({ title: 'Controls', content: 'Ready', singleton: true }),
+        { owner: 'ext.controls', defaultPlacement: 'top-left' }
+    );
+    const widget = manager.create({ kind: 'example:controls', id: 'controls' });
+
+    assert.equal(widget.visible, true);
+    assert.equal(widget.placement, 'top-left');
+    assert.equal(widget.el.parentNode, manager.regions.get('top-left'));
+
+    widget.update({ status: { text: 'Working', tone: 'warning' } });
+    assert.equal(widget.subtitleEl.textContent, 'Working');
+    assert.equal(widget.subtitleEl.hidden, false);
+    assert.doesNotThrow(() => widget.update({ status: null }));
+    assert.equal(widget.subtitleEl.textContent, '');
+    assert.equal(widget.subtitleEl.hidden, true);
+
+    widget.hide();
+    assert.equal(widget.visible, false);
+    assert.equal(widget.el.hidden, true);
+    assert.equal(widget.el.getAttribute('aria-hidden'), 'true');
+
+    widget.show();
+    widget.collapse();
+    assert.equal(widget.visible, true);
+    assert.equal(widget.collapsed, true);
+    assert.equal(widget.body.hidden, true);
+    assert.equal(widget.el.classList.contains('grid-widget--collapsed'), true);
+
+    widget.setPlacement('bottom-right', 7);
+    assert.equal(widget.placement, 'bottom-right');
+    assert.equal(widget.order, 7);
+    assert.equal(widget.el.parentNode, manager.regions.get('bottom-right'));
+    assert.equal(widget.el.dataset.placement, 'bottom-right');
+    assert.equal(widget.el.style.order, '7');
+
+    assert.deepEqual(harness.storage.get(WIDGET_LAYOUT_KEY), {
+        controls: {
+            visible: true,
+            collapsed: true,
+            placement: 'bottom-right',
+            order: 7
+        }
+    });
+    assert.ok(harness.storageWrites.length >= 4);
+});
+
+test('hot-reload capture and restore rebuilds one fresh foreign widget', (t) => {
+    const harness = createHarness(t);
+    let buildCount = 0;
+    const builtContent = [];
+    const builder = (params) => {
+        buildCount += 1;
+        const content = harness.document.createElement('div');
+        content.textContent = `${params.label}:${buildCount}`;
+        builtContent.push(content);
+        return { title: 'Network', content, singleton: true };
+    };
+
+    const first = initManager(harness);
+    first.registerKind('ext:network', builder, {
+        owner: 'core.network',
+        defaultPlacement: 'top-center'
+    });
+    const oldWidget = first.create({
+        id: 'network-status',
+        kind: 'ext:network',
+        params: { label: 'Connected' }
+    });
+    oldWidget.hide();
+    oldWidget.collapse();
+    oldWidget.setPlacement('bottom-center', 4);
+
+    const state = first.captureState();
+    assert.equal(state.kinds.get('ext:network')?.owner, 'core.network');
+    assert.deepEqual(state.widgets, [{
+        id: 'network-status',
+        kind: 'ext:network',
+        params: { label: 'Connected' },
+        owner: 'core.network',
+        placement: 'bottom-center',
+        order: 4,
+        visible: false,
+        collapsed: true
+    }]);
+
+    first.destroy();
+    assert.equal(oldWidget.el.parentNode, null);
+
+    const restored = initManager(harness, state);
+    assert.equal(restored.widgets.size, 0);
+    assert.equal(restored.pendingWidgets.length, 1);
+
+    restored.restore();
+    restored.restore();
+
+    const freshWidget = restored.get('network-status');
+    assert.ok(freshWidget);
+    assert.equal(buildCount, 2);
+    assert.equal(restored.widgets.size, 1);
+    assert.equal(restored.pendingWidgets.length, 0);
+    assert.notEqual(freshWidget.el, oldWidget.el);
+    assert.notEqual(builtContent[1], builtContent[0]);
+    assert.equal(freshWidget.body.children[0], builtContent[1]);
+    assert.equal(freshWidget.visible, false);
+    assert.equal(freshWidget.collapsed, true);
+    assert.equal(freshWidget.placement, 'bottom-center');
+    assert.equal(freshWidget.order, 4);
+    assert.deepEqual(restored.regions.get('bottom-center').children, [freshWidget.el]);
+});
+
+test('instance ids reject cross-kind reuse and explicit owner takeover replaces the live widget', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+
+    manager.registerKind('example:alpha', () => ({ title: 'Alpha' }), { owner: 'ext.first' });
+    manager.registerKind('example:beta', () => ({ title: 'Beta' }), { owner: 'ext.first' });
+    const original = manager.create({ id: 'shared-id', kind: 'example:alpha' });
+    assert.equal(manager.create({ id: 'shared-id', kind: 'example:alpha' }), original);
+
+    const originalWarn = console.warn;
+    let crossKind;
+    let warning = '';
+    try {
+        console.warn = (message) => { warning = message; };
+        crossKind = manager.create({ id: 'shared-id', kind: 'example:beta' });
+    } finally {
+        console.warn = originalWarn;
+    }
+    assert.equal(crossKind, null);
+    assert.equal(manager.get('shared-id'), original);
+    assert.match(warning, /Instance id 'shared-id'/);
+
+    manager.registerKind(
+        'example:alpha',
+        () => ({ title: 'Replacement' }),
+        { owner: 'ext.second', replace: true }
+    );
+    assert.equal(manager.get('shared-id'), null);
+    assert.equal(original.el.parentNode, null);
+
+    const replacement = manager.create({ id: 'shared-id', kind: 'example:alpha' });
+    assert.ok(replacement);
+    assert.notEqual(replacement, original);
+    assert.equal(replacement.id, 'shared-id');
+    assert.equal(replacement.owner, 'ext.second');
+    assert.equal(replacement.titleEl.textContent, 'Replacement');
+    assert.equal(manager.get('shared-id'), replacement);
+});
+
+test('restored non-singletons allocate the next free generated id', (t) => {
+    const harness = createHarness(t);
+    const builder = () => ({ title: 'Item' });
+
+    const first = initManager(harness);
+    first.registerKind('example:item', builder, { owner: 'ext.items', singleton: false });
+    const firstItem = first.create({ kind: 'example:item' });
+    const secondItem = first.create({ kind: 'example:item' });
+    assert.deepEqual([firstItem.id, secondItem.id], ['example:item:1', 'example:item:2']);
+
+    const state = first.captureState();
+    first.destroy();
+
+    const restored = initManager(harness, state);
+    restored.restore();
+    const nextItem = restored.create({ kind: 'example:item' });
+
+    assert.equal(restored.widgets.size, 3);
+    assert.equal(nextItem.id, 'example:item:3');
+});
+
+test('unresolved pending descriptors survive repeated capture and restore', (t) => {
+    const harness = createHarness(t);
+    const descriptor = {
+        id: 'missing-widget',
+        kind: 'ext:missing',
+        params: { recordId: 42 },
+        owner: 'ext.missing',
+        placement: 'bottom-left',
+        order: 2,
+        visible: true,
+        collapsed: false
+    };
+
+    const first = initManager(harness, { kinds: new Map(), widgets: [descriptor] });
+    first.restore();
+    assert.deepEqual(first.pendingWidgets, [descriptor]);
+    const capturedOnce = first.captureState();
+    assert.deepEqual(capturedOnce.widgets, [descriptor]);
+    first.destroy();
+
+    const second = initManager(harness, capturedOnce);
+    second.restore();
+    const capturedTwice = second.captureState();
+    assert.deepEqual(second.pendingWidgets, [descriptor]);
+    assert.deepEqual(capturedTwice.widgets, [descriptor]);
+});
+
+test('module unload purges an inline widget owned by that module', (t) => {
+    const harness = createHarness(t);
+    const manager = initManager(harness);
+    const widget = manager.create({
+        id: 'inline-owned',
+        owner: 'ext.inline',
+        title: 'Inline',
+        content: 'Owned content'
+    });
+    const survivor = manager.create({
+        id: 'inline-survivor',
+        owner: 'ext.other',
+        title: 'Other'
+    });
+
+    harness.grid.modules.emit('module:unloaded', { id: 'ext.inline' });
+
+    assert.equal(manager.get('inline-owned'), null);
+    assert.equal(widget.el.parentNode, null);
+    assert.equal(manager.get('inline-survivor'), survivor);
+    assert.ok(harness.events.some(({ event, payload }) =>
+        event === 'widget:removed' && payload.id === 'inline-owned'
+    ));
+});
