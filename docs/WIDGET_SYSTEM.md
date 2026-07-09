@@ -1,0 +1,189 @@
+# Widget System
+
+`WidgetManager` provides consistent, screen-space widgets for status,
+social, and utility UI. It owns the widget shell, actions, visibility,
+collapse state, placement, stacking, persistence, and hot-reload recovery.
+Widget builders own their feature-specific DOM and behavior.
+
+Widgets are not floating windows. Use `core.ui.api.createWindow()` for
+draggable/resizable windows or content that can be placed in the 3D world.
+Context menus, notifications, full-screen modals, and transient interaction
+overlays also remain separate UI primitives.
+
+## Register a kind and create an instance
+
+A kind is a reloadable builder plus metadata. An instance has a stable `id`,
+`kind`, and serializable `params`:
+
+```javascript
+const KIND = 'com.example.clock:status';
+const ID = 'com.example.clock:status';
+
+export default {
+  onLoad(grid, ctx) {
+    const ui = grid.modules.get('core.ui');
+
+    const unregister = ui.api.registerWidgetKind(
+      KIND,
+      ({ timeZone }) => {
+        const content = document.createElement('div');
+        content.textContent = `Timezone: ${timeZone}`;
+
+        return {
+          title: 'Clock',
+          content,
+          width: 280,
+          status: { text: 'Running', tone: 'success' },
+          actions: [{
+            id: 'refresh',
+            label: 'Refresh',
+            variant: 'primary',
+            onClick: () => grid.modules.get('core.ui')?.api?.getWidget(ID)
+              ?.setStatus('Refreshed', 'info')
+          }]
+        };
+      },
+      {
+        owner: grid.moduleId,
+        label: 'Clock',
+        description: 'Current time in a selected timezone.',
+        defaultPlacement: 'top-right',
+        defaultVisible: true
+      }
+    );
+    ctx.use(unregister);
+
+    ui.api.createWidget({
+      id: ID,
+      kind: KIND,
+      params: { timeZone: 'UTC' }
+    });
+
+    // A core.ui reload replaces handles, so resolve the current one by id.
+    ctx.setInterval(() => {
+      grid.modules.get('core.ui')?.api?.getWidget(ID)
+        ?.setSubtitle(new Date().toLocaleTimeString());
+    }, 1000);
+  }
+};
+```
+
+Builders receive the instance `params` and must return fresh DOM each time.
+Returning `null` or `false` declines creation. Strings passed as `content`
+are rendered as text; create DOM nodes for structured markup.
+
+The public `core.ui.api` methods are:
+
+```javascript
+registerWidgetKind(kind, builder, options) // disposer, or null on conflict
+unregisterWidgetKind(kind)
+createWidget({ id, kind, params, ...overrides })
+getWidget(id)                            // live handle or null
+listWidgets()                            // serializable summaries
+removeWidget(id)
+setWidgetVisible(id, visible)
+toggleWidget(id)
+setWidgetPlacement(id, placement, order)
+```
+
+Creating an existing `id` returns its current handle. Registered kinds are
+singletons by default, so omitting `id` uses the kind as the instance id.
+
+## Kind options
+
+`registerWidgetKind()` accepts:
+
+| Option | Default | Purpose |
+|---|---:|---|
+| `owner` | `null` | Owning module id; external modules should pass `grid.moduleId`. |
+| `replace` | `false` | Allow replacing a kind registered by another owner. |
+| `label` | `null` | User-facing name and default title. |
+| `description` | `''` | Description shown in Settings. |
+| `defaultPlacement` | `top-right` | Initial placement for new users. |
+| `defaultVisible` | `true` | Initial visibility. |
+| `defaultCollapsed` | `false` | Initial collapsed state. |
+| `configurable` | `true` | Include the instance in Settings > Widgets. |
+| `singleton` | `true` | Use the kind as the default instance id. |
+
+A builder or `createWidget()` override may supply:
+
+- Content: `title`, `subtitle`, `status`, `icon`, `content`, `actions`.
+- Layout: `placement`, `order`, `width`, `maxWidth`, `className`.
+- Behavior: `visible`, `collapsed`, `collapsible`, `dismissible`,
+  `interactive`, `configurable`, `singleton`.
+- Accessibility: `role`, `ariaLabel`.
+- Callbacks: `onCreate(handle)`, `onDestroy(handle)`,
+  `onVisibilityChange(visible, handle)`, and
+  `onCollapseChange(collapsed, handle)`.
+
+`status` may be text or `{ text, tone }`. Supported tones are `neutral`,
+`success`, `warning`, `danger`, and `info`. Each action accepts `id`, `label`,
+`title`, `variant`, `enabled`, and `onClick(event, handle)`; `primary` is the
+built-in emphasized variant.
+
+## Handle
+
+`createWidget()` returns a handle with stable identity and current state:
+`id`, `kind`, `params`, `owner`, `placement`, `order`, `visible`, `collapsed`,
+and the shell nodes `el`, `header`, and `body`.
+
+Use its methods to update the managed shell:
+
+```javascript
+handle.show();
+handle.hide();
+handle.toggle();
+handle.expand();
+handle.collapse();
+handle.setVisible(true);
+handle.setCollapsed(false);
+handle.setPlacement('bottom-left', 10);
+handle.setTitle('Clock');
+handle.setSubtitle('12:30 PM');
+handle.setStatus('Offline', 'danger');
+handle.setContent(freshDomNode);
+handle.setActionEnabled('refresh', false);
+handle.update({ visible: true, placement: 'top-center' });
+handle.destroy();
+```
+
+The dismiss button hides an instance; it does not destroy it or discard its
+layout. Collapse, visibility, placement, and order changes emit
+`widget:collapse-changed`, `widget:visibility-changed`, and
+`widget:placement-changed`. Creation and removal emit `widget:created` and
+`widget:removed`.
+
+## Placements and persistence
+
+The six supported placements are:
+
+- `top-left`, `top-center`, `top-right`
+- `bottom-left`, `bottom-center`, `bottom-right`
+
+Each placement is a managed flex region. Widgets stack by `order`; bottom
+regions grow upward. Do not give widget content its own fixed or absolute
+screen coordinates.
+
+The manager stores `visible`, `collapsed`, `placement`, and `order` by stable
+instance id in profile-namespaced local storage under `widgetLayout:v1`.
+Saved state wins over kind defaults and creation overrides. Removing an
+instance leaves this preference intact so recreating the same id restores its
+layout. Configurable live widgets appear automatically in Settings > Widgets.
+
+## Ownership and hot reload
+
+- Pass `{ owner: grid.moduleId }` when registering a kind. Kind ids owned by
+  another module are refused unless `replace: true` is explicit.
+- Keep the unregister function with `ctx.use()`. `WidgetManager` also purges
+  every kind owned by a module when that module unloads.
+- Builders must return fresh DOM and tolerate being called again. Keep
+  `params` serializable so an instance can be reconstructed.
+- Do not cache `core.ui`, `WidgetManager`, or a widget handle for later use.
+  A `core.ui` reload creates a fresh manager and fresh DOM. Resolve the module
+  and handle live with `grid.modules.get('core.ui')?.api?.getWidget(id)`.
+- During a `core.ui` reload, foreign kind builders and kind-backed instance
+  descriptors are carried forward. Core UI kinds re-register fresh builders,
+  then every instance is rebuilt under the new UI root. Persisted layout is
+  authoritative over the captured descriptor.
+- A real owner-module unload destroys its live instances and removes callable
+  builders. A later reinstall may still reuse the user's saved layout.

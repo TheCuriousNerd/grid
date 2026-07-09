@@ -115,7 +115,9 @@ alive across their own reloads:
 - `core.network` keeps listeners other modules registered on its emitter
   (and the chat emitter), re-attaching them before it reconnects;
 - `core.ui` keeps the window-kind registry, and its WindowManager
-  re-adopts placed-in-world windows from their anchor entities;
+  re-adopts placed-in-world windows from their anchor entities; its
+  WidgetManager carries foreign widget-kind builders and kind-backed instance
+  descriptors, then rebuilds their DOM under the fresh UI root;
 - `core.spaces` carries live layer/context/plaza state (so a reload never
   persists an empty world over the real one) and party membership,
   flushing any pending debounced persist during teardown;
