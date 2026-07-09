@@ -84,6 +84,13 @@ export class WorldInteractions {
         // live from their anchor entity (on reload, or by other users).
         this.windowManager?.registerKind?.('entity-properties', (params) =>
             this._buildPropertiesOptions(params?.entityId, params?.tab));
+
+        // In-space file viewer (text/PDF/image content in a window; can be
+        // placed into 3D like any window). Opened by double-clicking
+        // viewable files (FileEntity emits file:open-viewer).
+        this.windowManager?.registerKind?.('file-viewer', (params) =>
+            this._buildFileViewerOptions(params?.entityId));
+        this.grid.modules.on('file:open-viewer', ({ entityId }) => this._openFileViewer(entityId));
     }
 
     // Re-anchor held objects every frame so they travel with the camera,
@@ -1273,6 +1280,44 @@ export class WorldInteractions {
             addRow('Volume', volume, readout, ticks);
         }
 
+        // Double-click behavior for files: which action a double left click
+        // performs, per object. Options depend on what the file can do.
+        if (entity.type === 'core:file' && typeof entity.defaultDblClickAction === 'function') {
+            const mime = (entity.data.mimeType || '').toLowerCase();
+            const labels = {
+                hide: 'Hide / show image',
+                viewer: 'Open in space',
+                play: 'Play / pause',
+                external: 'Open externally'
+            };
+            const actions = [];
+            if (mime.startsWith('image/')) actions.push('hide');
+            if (mime.startsWith('image/') || mime.startsWith('text/') ||
+                mime === 'application/json' || mime === 'application/pdf') {
+                actions.push('viewer');
+            }
+            if (entity.isMediaFile?.()) actions.push('play');
+            actions.push('external');
+
+            const fallback = entity.defaultDblClickAction();
+            const select = document.createElement('select');
+            for (const action of actions) {
+                const option = new Option(
+                    action === fallback ? `${labels[action]} (default)` : labels[action], action);
+                select.appendChild(option);
+            }
+            select.value = entity.data.dblClickAction || fallback;
+            select.disabled = !canModify;
+            select.style.cssText =
+                'flex:1;min-width:0;background:#222;color:#eee;border:1px solid #555;' +
+                'border-radius:3px;padding:2px 4px;font:inherit;cursor:pointer;';
+            select.addEventListener('change', () => {
+                entity.data.dblClickAction = select.value;
+                commit();
+            });
+            addRow('Dbl-click', select);
+        }
+
         // Show model: imported 3D model files can swap between the actual
         // model and the placeholder icon (FileEntity sets data.showModel).
         if (entity.data.showModel !== undefined) {
@@ -1415,28 +1460,44 @@ export class WorldInteractions {
             row('SHA-256', data.hash, { mono: true, copy: true });
         }
 
-        // Primary action: open/download files, expand/collapse folders.
+        // Primary actions. Files get a type-appropriate in-space action
+        // (play media, view documents/images in a window) plus an explicit
+        // external open — both download from the provider first when the
+        // bytes are remote. Folders expand/collapse.
         if (isFile || isDirectory) {
-            const action = document.createElement('button');
-            action.style.cssText =
-                'width:100%;margin-top:8px;background:#333;color:#eee;border:1px solid #555;' +
-                'border-radius:4px;padding:5px 10px;cursor:pointer;font:inherit;';
-            const label = isFile
-                ? () => {
-                    if (data.state !== 'local') return '⬇️ Download';
-                    if (entity.isMediaFile?.()) {
-                        return entity.isMediaPlaying?.() ? '⏸️ Pause' : '▶️ Play';
-                    }
-                    return '📄 Open';
+            const makeAction = (label, onClick) => {
+                const action = document.createElement('button');
+                action.style.cssText =
+                    'width:100%;margin-top:8px;background:#333;color:#eee;border:1px solid #555;' +
+                    'border-radius:4px;padding:5px 10px;cursor:pointer;font:inherit;';
+                const read = typeof label === 'function' ? label : () => label;
+                action.textContent = read();
+                if (typeof label === 'function') {
+                    updaters.push(() => { action.textContent = read(); });
                 }
-                : () => (entity.expanded ? '📁 Collapse' : '📂 Expand');
-            action.textContent = label();
-            updaters.push(() => { action.textContent = label(); });
-            action.addEventListener('click', () => {
-                if (isFile) entity.onInteract?.({ type: 'dblclick' });
-                else entity.toggleExpanded?.();
-            });
-            pane.appendChild(action);
+                action.addEventListener('click', onClick);
+                pane.appendChild(action);
+            };
+
+            if (isFile) {
+                const mime = (data.mimeType || '').toLowerCase();
+                if (entity.isMediaFile?.()) {
+                    makeAction(
+                        () => (entity.isMediaPlaying?.() ? '⏸️ Pause' : '▶️ Play'),
+                        () => entity.togglePlayback?.());
+                } else if (mime.startsWith('image/') || mime.startsWith('text/') ||
+                    mime === 'application/json' || mime === 'application/pdf') {
+                    makeAction('🖼 Open in Space', () =>
+                        this.grid.modules.emit('file:open-viewer', { entityId: entity.id }));
+                }
+                makeAction(
+                    () => (data.state === 'local' ? '🌐 Open External' : '⬇️ Download & Open External'),
+                    () => entity.open?.());
+            } else {
+                makeAction(
+                    () => (entity.expanded ? '📁 Collapse' : '📂 Expand'),
+                    () => entity.toggleExpanded?.());
+            }
         }
 
         const footer = document.createElement('div');
@@ -1606,6 +1667,293 @@ export class WorldInteractions {
     _closeProperties() {
         this.propertiesWindow?.close();
         this.propertiesWindow = null;
+    }
+
+    // --- In-space file viewer window ---
+    _openFileViewer(entityId) {
+        if (!this.windowManager) return;
+
+        // One desktop viewer per file: re-invoking focuses it.
+        const existing = [...this.windowManager.windows].find(
+            (w) => w.kind === 'file-viewer' && w.params?.entityId === entityId && !w.entityId);
+        if (existing) {
+            existing.el.style.zIndex = `${++this.windowManager.zCounter}`;
+            return;
+        }
+
+        const options = this._buildFileViewerOptions(entityId);
+        if (!options) return;
+        this.windowManager.create({
+            ...options,
+            x: Math.max(24, Math.round(window.innerWidth / 2 - (options.width || 480) / 2)),
+            y: 60,
+            kind: 'file-viewer',
+            params: { entityId }
+        });
+    }
+
+    _buildFileViewerOptions(entityId) {
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        if (!entity || entity.type !== 'core:file') return null;
+
+        const data = entity.data || {};
+        const mime = (data.mimeType || '').toLowerCase();
+        const files = this.grid.modules.get('core.files');
+
+        const content = document.createElement('div');
+        content.style.cssText = 'display:flex;flex-direction:column;flex:1;min-height:0;height:100%;';
+
+        const status = document.createElement('div');
+        status.textContent = 'Loading…';
+        status.style.cssText = 'color:#999;padding:20px;text-align:center;';
+        content.appendChild(status);
+
+        const fill = async () => {
+            const blob = await files?.api?.ensureBlob?.(entityId, { hash: data.hash, mimeType: data.mimeType });
+            if (!content.isConnected && !blob) return;
+
+            if (!blob) {
+                // Bytes live on a peer: start the download and refresh this
+                // window when it lands.
+                status.textContent = 'Downloading from provider…';
+                entity.requestTransfer?.();
+                const onComplete = (info) => {
+                    if (info?.fileId !== entityId) return;
+                    files?.api?.off?.('transfer-complete', onComplete);
+                    fill();
+                };
+                files?.api?.on?.('transfer-complete', onComplete);
+                return;
+            }
+
+            content.replaceChildren();
+            if (mime === 'application/pdf') {
+                // Rendered with pdf.js onto canvases rather than an <iframe>:
+                // the browser's built-in PDF plugin blanks out inside CSS 3D
+                // transforms, so an iframe viewer breaks the moment the
+                // window is placed into the world. Canvases transform fine.
+                const scroller = document.createElement('div');
+                scroller.style.cssText =
+                    'flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;' +
+                    'gap:10px;align-items:center;';
+                const note = document.createElement('div');
+                note.textContent = 'Rendering PDF…';
+                note.style.cssText = 'color:#999;padding:20px;text-align:center;';
+                scroller.appendChild(note);
+                content.appendChild(scroller);
+                this._renderPdfPages(blob, scroller, note, data.hash || entityId).catch((e) => {
+                    note.textContent = `Could not render PDF: ${e.message}`;
+                });
+            } else if (mime.startsWith('image/')) {
+                const img = document.createElement('img');
+                const url = URL.createObjectURL(blob);
+                img.src = url;
+                img.addEventListener('load', () => URL.revokeObjectURL(url));
+                img.style.cssText = 'max-width:100%;max-height:100%;margin:auto;object-fit:contain;border-radius:4px;';
+                content.appendChild(img);
+            } else {
+                // Text-ish: show up to 256 KB so a giant log can't lock the UI.
+                const CAP = 256 * 1024;
+                const pre = document.createElement('pre');
+                pre.textContent = await blob.slice(0, CAP).text();
+                pre.style.cssText =
+                    'flex:1;min-height:0;margin:0;overflow:auto;white-space:pre-wrap;word-break:break-word;' +
+                    'font:12px/1.5 Monaco,monospace;color:#ddd;';
+                content.appendChild(pre);
+                if (blob.size > CAP) {
+                    const note = document.createElement('div');
+                    note.textContent = `Showing first 256 KB of ${this._formatSize(blob.size)} — use Open External for the full file`;
+                    note.style.cssText = 'color:#999;font-size:11px;padding-top:6px;flex:0 0 auto;';
+                    content.appendChild(note);
+                }
+            }
+        };
+        fill().catch((e) => { status.textContent = `Could not load file: ${e.message}`; });
+
+        const isDoc = mime === 'application/pdf';
+        return {
+            title: data.name || 'File',
+            content,
+            width: isDoc ? 560 : 480,
+            height: isDoc ? 680 : 520,
+            resizable: true,
+            minWidth: 280,
+            minHeight: 220
+        };
+    }
+
+    // Render PDF pages onto canvases with pdf.js (dynamically imported so
+    // it stays out of the main bundle until a PDF is actually opened).
+    // Rendered pages are cached per content hash: in the packaged app
+    // pdf.js runs on the main thread (file:// can't spawn workers), so
+    // re-parsing the document on every open is what made reopening slow.
+    async _renderPdfPages(blob, scroller, note, cacheKey = null) {
+        if (!this._pdfRenderCache) this._pdfRenderCache = new Map();
+        const cached = cacheKey ? this._pdfRenderCache.get(cacheKey) : null;
+        if (cached) {
+            for (const canvas of cached.canvases) {
+                scroller.insertBefore(this._adoptCanvas(canvas), note);
+            }
+            if (cached.truncatedText) {
+                note.textContent = cached.truncatedText;
+                note.style.padding = '4px';
+            } else {
+                note.remove();
+            }
+            this._shrinkViewerToContent(scroller);
+            return;
+        }
+
+        let task = null;
+        let doc;
+        try {
+            // Watchdog around the whole pdf.js bring-up — the module import
+            // itself can stall (e.g. a dev server mid-reoptimization), not
+            // just the worker — so every step must race the timer or the
+            // viewer sits on "Rendering PDF…" forever.
+            const timeout = new Promise((resolve, reject) =>
+                setTimeout(() => reject(new Error('pdf.js did not start')), 12000));
+            doc = await Promise.race([
+                (async () => {
+                    // Legacy build on purpose: the modern build needs newer
+                    // JS (e.g. Promise.try, Chrome 128+) than the Electron
+                    // runtime ships (Chromium 120), where it dies mid-start.
+                    const pdfjs = await import('pdfjs-dist/legacy/build/pdf.mjs');
+                    if (window.location.protocol === 'file:') {
+                        // Packaged Electron app (file://): real Workers can't
+                        // be created from file URLs, so run the engine on
+                        // the main thread. pdf.js uses globalThis.pdfjsWorker
+                        // (when it exposes WorkerMessageHandler) instead of
+                        // spawning a Worker — registering it explicitly is
+                        // required; the module doesn't self-register.
+                        if (!globalThis.pdfjsWorker?.WorkerMessageHandler) {
+                            globalThis.pdfjsWorker =
+                                await import('pdfjs-dist/legacy/build/pdf.worker.mjs');
+                        }
+                    } else if (!pdfjs.GlobalWorkerOptions.workerSrc) {
+                        pdfjs.GlobalWorkerOptions.workerSrc =
+                            (await import('pdfjs-dist/legacy/build/pdf.worker.mjs?url')).default;
+                    }
+                    // Runtime assets: cmaps for CJK text, standard fonts,
+                    // and the wasm image decoders (JPEG2000/JBIG2 — without
+                    // wasmUrl those images silently render as blanks).
+                    const assetBase = import.meta.env.DEV
+                        ? '/node_modules/pdfjs-dist/'
+                        : new URL('pdfjs/', document.baseURI).href;
+                    task = pdfjs.getDocument({
+                        data: await blob.arrayBuffer(),
+                        cMapUrl: `${assetBase}cmaps/`,
+                        cMapPacked: true,
+                        standardFontDataUrl: `${assetBase}standard_fonts/`,
+                        wasmUrl: `${assetBase}wasm/`,
+                        iccUrl: `${assetBase}iccs/`
+                    });
+                    return task.promise;
+                })(),
+                timeout
+            ]);
+        } catch (e) {
+            // pdf.js unavailable (e.g. dev server started before the
+            // dependency was installed, worker blocked): fall back to the
+            // browser's built-in viewer. It works on the desktop; it only
+            // blanks out when the window is placed into 3D.
+            console.warn('[Viewer] Inline PDF renderer unavailable, using iframe fallback:', e);
+            task?.destroy?.();
+            this._renderPdfFallback(blob, scroller);
+            return;
+        }
+        const MAX_PAGES = 40;
+        const pageCount = Math.min(doc.numPages, MAX_PAGES);
+        const canvases = [];
+
+        for (let i = 1; i <= pageCount; i++) {
+            if (!scroller.isConnected && i > 1) break; // window closed mid-render
+            note.textContent = `Rendering page ${i} of ${pageCount}…`;
+            const page = await doc.getPage(i);
+            // 1.5x supersampling: still crisp at typical window sizes but
+            // ~half the pixels of 2x — noticeable when the engine and
+            // pdf.js share the main thread (packaged app). CSS keeps the
+            // page fit-to-width.
+            const viewport = page.getViewport({ scale: 1.5 });
+            const canvas = document.createElement('canvas');
+            canvas.width = viewport.width;
+            canvas.height = viewport.height;
+            canvas.style.cssText = 'width:100%;height:auto;background:#fff;border-radius:4px;flex-shrink:0;';
+            await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+            scroller.insertBefore(canvas, note);
+            canvases.push(canvas);
+        }
+
+        let truncatedText = null;
+        if (doc.numPages > MAX_PAGES) {
+            truncatedText =
+                `Showing first ${MAX_PAGES} of ${doc.numPages} pages — use Open External for the full document`;
+            note.textContent = truncatedText;
+            note.style.padding = '4px';
+        } else {
+            note.remove();
+        }
+        // v6 API: destroy lives on the loading task (frees the doc and
+        // terminates its worker; the painted canvases stay).
+        task.destroy();
+
+        if (cacheKey && canvases.length === pageCount) {
+            this._pdfRenderCache.set(cacheKey, { canvases, truncatedText });
+            while (this._pdfRenderCache.size > 4) {
+                this._pdfRenderCache.delete(this._pdfRenderCache.keys().next().value);
+            }
+        }
+        this._shrinkViewerToContent(scroller);
+    }
+
+    // Cached canvases normally just move into the new window; if one is
+    // still on screen elsewhere (two entities sharing the same content
+    // hash, both open), hand out a pixel copy instead of stealing it.
+    _adoptCanvas(canvas) {
+        if (!canvas.isConnected) return canvas;
+        const copy = document.createElement('canvas');
+        copy.width = canvas.width;
+        copy.height = canvas.height;
+        copy.style.cssText = canvas.style.cssText;
+        copy.getContext('2d').drawImage(canvas, 0, 0);
+        return copy;
+    }
+
+    // Trim the dead space below short documents: the viewer spawns tall
+    // (480-680px), which leaves a dark void under a one-page PDF. Only
+    // shrinks, only on the desktop (a placed window's size is its 3D
+    // shape). Measured window-bottom to content-bottom — the scroller
+    // itself stretches with its content, so its own overflow is always 0.
+    _shrinkViewerToContent(scroller) {
+        const el = scroller.closest('.grid-window');
+        if (!el || el.style.transform) return;
+        const last = scroller.lastElementChild;
+        if (!last) return;
+        const excess = el.getBoundingClientRect().bottom
+            - last.getBoundingClientRect().bottom - 12; // body padding
+        if (excess > 16) {
+            const height = Math.max(240, el.getBoundingClientRect().height - excess);
+            el.style.height = `${height}px`;
+        }
+    }
+
+    // Browser-plugin PDF viewer, used only when pdf.js can't run. Fully
+    // functional on the desktop; the plugin can't draw inside CSS 3D
+    // transforms, so it blanks out if the window is placed into the world.
+    _renderPdfFallback(blob, scroller) {
+        scroller.replaceChildren();
+        scroller.style.overflow = 'hidden'; // the plugin scrolls itself
+
+        const frame = document.createElement('iframe');
+        frame.src = URL.createObjectURL(blob);
+        frame.style.cssText =
+            'flex:1;width:100%;min-height:0;border:none;background:#fff;border-radius:4px;';
+        scroller.appendChild(frame);
+
+        const note = document.createElement('div');
+        note.textContent = 'Basic PDF view — restart the app to enable the in-space renderer';
+        note.style.cssText = 'color:#999;font-size:11px;padding-top:6px;flex:0 0 auto;text-align:center;';
+        scroller.appendChild(note);
     }
 
     // --- Move mode (context menu): click sets x/z, then mouse sets height ---
