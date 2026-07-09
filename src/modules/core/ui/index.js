@@ -67,6 +67,7 @@ export default {
         this.api.showContextMenu = this.api.showContextMenu.bind(this);
         this.api.hideContextMenu = this.api.hideContextMenu.bind(this);
         this.api.createWindow = this.api.createWindow.bind(this);
+        this.api.registerWindowKind = this.api.registerWindowKind.bind(this);
         this.api.registerWidgetKind = this.api.registerWidgetKind.bind(this);
         this.api.unregisterWidgetKind = this.api.unregisterWidgetKind.bind(this);
         this.api.createWidget = this.api.createWidget.bind(this);
@@ -150,6 +151,13 @@ export default {
         // Create a managed floating window; see WindowManager.create.
         createWindow(options) {
             return this.windowManager.create(options);
+        },
+
+        // Register a window-kind builder so placed/persisted windows of
+        // that kind can be rebuilt (see WindowManager.registerKind).
+        // Returns a disposer the registering module should call on unload.
+        registerWindowKind(kind, builder) {
+            return this.windowManager.registerKind(kind, builder);
         },
 
         // Register a reloadable widget kind. External callers should pass

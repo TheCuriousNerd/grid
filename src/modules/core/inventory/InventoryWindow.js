@@ -1,0 +1,796 @@
+export const INVENTORY_MIME = 'application/x-grid-inventory';
+
+/**
+ * InventoryWindow - the inventory as a managed floating window (I key).
+ *
+ * A file-browser view over InventoryManager's item tree:
+ * - Toolbar: search, sort field + direction, grid/list view, New Folder.
+ *   Search filters the current folder's subtree recursively; result tiles
+ *   carry their parent path, so every action (open, drag out, move,
+ *   rename, delete, Show in Folder) works straight from the results.
+ * - Breadcrumbs for navigating into folders (drop items on a crumb to move
+ *   them up); double-click a folder to enter it.
+ * - Items drag OUT via HTML5 drag & drop: release over the 3D canvas to
+ *   place them in the world (hold Alt to place a copy and keep the item).
+ *   Dropping on a folder tile or crumb moves items within the inventory.
+ * - World entities drag IN via the normal entity drag: WorldInteractions
+ *   dispatches 'grid:entity-drop' on the list element (marked with
+ *   data-grid-entity-drop) when a carried entity is released over it.
+ * - Right-click items or empty space for organize actions (open, place,
+ *   rename, delete, new folder, sort).
+ *
+ * Window kind 'inventory' so placed-in-world copies rebuild after reload —
+ * only for their owner; other users keep the placeholder panel.
+ */
+export class InventoryWindow {
+    constructor(grid, manager) {
+        this.grid = grid;
+        this.manager = manager;
+    }
+
+    init() {
+        this._injectStyles();
+
+        const input = this.grid.modules.get('core.input');
+        if (input?.api) {
+            input.api.bind('KeyI', 'toggleInventory');
+            this._toggleHandler = () => this.toggle();
+            input.api.on('toggleInventory', this._toggleHandler);
+        }
+
+        // registerWindowKind re-adopts persisted placed windows and returns
+        // a disposer that closes this kind's windows on unload.
+        this._disposeKind = this.grid.modules.get('core.ui')?.api?.registerWindowKind?.(
+            'inventory', (params) => this._buildOptions(params));
+
+        // Module bus registrations are auto-removed when this module unloads.
+        this.grid.modules.on('inventory:changed', () => this._refreshAll());
+
+        // Drag-out: document-level so drops land anywhere on the 3D canvas.
+        this._onDocDragOver = (e) => {
+            if (!e.dataTransfer?.types?.includes(INVENTORY_MIME)) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = this._keepOnDrop(e) ? 'copy' : 'move';
+        };
+        this._onDocDrop = (e) => {
+            if (!e.dataTransfer?.types?.includes(INVENTORY_MIME)) return;
+            e.preventDefault();
+            // Inventory-internal targets (tiles, crumbs, list) handle their
+            // own drops and stop propagation before reaching the document.
+            if (e.target?.closest?.('.ginv-root')) return;
+            this._dropIntoWorld(e);
+        };
+        document.addEventListener('dragover', this._onDocDragOver);
+        document.addEventListener('drop', this._onDocDrop);
+    }
+
+    destroy() {
+        const input = this.grid.modules.get('core.input');
+        if (input?.api && this._toggleHandler) {
+            input.api.off('toggleInventory', this._toggleHandler);
+            this._toggleHandler = null;
+        }
+        this._disposeKind?.();
+        this._disposeKind = null;
+        document.removeEventListener('dragover', this._onDocDragOver);
+        document.removeEventListener('drop', this._onDocDrop);
+        document.getElementById('grid-inventory-styles')?.remove();
+    }
+
+    toggle() {
+        const windowManager = this.grid.modules.get('core.ui')?.windowManager;
+        if (!windowManager) return;
+
+        // I toggles the desktop copy only; copies placed into the world stay.
+        const desktopWin = [...windowManager.windows].find(
+            (w) => w.kind === 'inventory' && !w.entityId);
+        if (desktopWin) {
+            desktopWin.close();
+            return;
+        }
+        this.open();
+    }
+
+    open() {
+        const ui = this.grid.modules.get('core.ui');
+        const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
+        ui?.api?.createWindow?.({
+            ...this._buildOptions({ owner: myKey }),
+            x: window.innerWidth - 400,
+            y: 110,
+            kind: 'inventory',
+            params: { owner: myKey }
+        });
+    }
+
+    // Window-kind builder. An inventory is personal: peers who see a placed
+    // copy keep the placeholder panel (returning null skips adoption).
+    _buildOptions(params) {
+        const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
+        if (params?.owner && myKey && params.owner !== myKey) return null;
+
+        return {
+            title: 'Inventory',
+            content: this._buildContent(),
+            width: 340,
+            height: 400,
+            minWidth: 260,
+            minHeight: 220
+        };
+    }
+
+    _injectStyles() {
+        if (document.getElementById('grid-inventory-styles')) return;
+        const style = document.createElement('style');
+        style.id = 'grid-inventory-styles';
+        style.textContent = `
+            .ginv-root { display:flex; flex-direction:column; min-height:180px;
+                height:calc(100% + 20px); margin:-10px -12px; font-size:12px; }
+            .ginv-toolbar { display:flex; align-items:center; gap:6px; padding:6px 10px;
+                border-bottom:1px solid #3a3a4a; flex:0 0 auto; }
+            .ginv-toolbar select { background:#2a2a3a; color:#ddd; border:1px solid #444;
+                border-radius:4px; font:inherit; padding:2px 4px; }
+            .ginv-btn { background:#2a2a3a; color:#ccc; border:1px solid #444; border-radius:4px;
+                font:inherit; padding:2px 7px; cursor:pointer; line-height:1.5; }
+            .ginv-btn:hover { background:#34344a; color:#fff; }
+            .ginv-search { flex:1 1 80px; min-width:56px; width:0; background:#2a2a3a; color:#ddd;
+                border:1px solid #444; border-radius:4px; font:inherit; padding:2px 7px; }
+            .ginv-search::placeholder { color:#666; }
+            .ginv-search:focus { outline:none; border-color:#6366f1; }
+            .ginv-crumbs { display:flex; align-items:center; gap:2px; padding:5px 10px;
+                border-bottom:1px solid #2e2e3c; flex:0 0 auto; color:#aaa; flex-wrap:wrap; }
+            .ginv-crumb { cursor:pointer; padding:1px 5px; border-radius:4px; white-space:nowrap;
+                max-width:110px; overflow:hidden; text-overflow:ellipsis; }
+            .ginv-crumb:hover, .ginv-crumb.ginv-drop-hover { background:rgba(99,102,241,0.3); color:#fff; }
+            .ginv-count { margin-left:auto; color:#666; font-size:11px; white-space:nowrap; }
+            .ginv-list { flex:1 1 auto; min-height:0; overflow-y:auto; padding:8px;
+                scrollbar-width:thin; scrollbar-color:#555 transparent; align-content:start; }
+            .ginv-list::-webkit-scrollbar { width:8px; }
+            .ginv-list::-webkit-scrollbar-thumb { background:#4a4a58; border-radius:4px; }
+            .ginv-list.ginv-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(74px, 1fr));
+                gap:4px; }
+            .ginv-list.grid-entity-drop-hover, .ginv-list.ginv-drop-hover {
+                outline:2px dashed #6366f1; outline-offset:-3px;
+                background:rgba(99,102,241,0.08); }
+            .ginv-tile { display:flex; align-items:center; border-radius:6px; cursor:pointer;
+                user-select:none; border:1px solid transparent; }
+            .ginv-grid .ginv-tile { flex-direction:column; gap:2px; padding:7px 3px 5px;
+                text-align:center; }
+            .ginv-rows .ginv-tile { gap:8px; padding:4px 8px; }
+            .ginv-tile:hover { background:rgba(99,102,241,0.15); }
+            .ginv-tile.ginv-selected { background:rgba(99,102,241,0.28); border-color:#6366f1; }
+            .ginv-tile.ginv-drop-hover { background:rgba(0,230,118,0.2); border-color:#00e676; }
+            .ginv-icon { font-size:22px; line-height:1.2; }
+            .ginv-rows .ginv-icon { font-size:15px; flex:0 0 auto; }
+            .ginv-name { max-width:100%; overflow:hidden; color:#ddd; line-height:1.25;
+                display:-webkit-box; -webkit-line-clamp:2; -webkit-box-orient:vertical;
+                word-break:break-word; }
+            .ginv-rows .ginv-name { flex:1; white-space:nowrap; text-overflow:ellipsis; display:block; }
+            .ginv-sub { color:#777; font-size:10px; }
+            .ginv-rows .ginv-sub { flex:0 0 auto; font-size:11px; }
+            .ginv-empty { grid-column:1/-1; color:#777; text-align:center; padding:30px 12px; }
+            .ginv-rename { background:#1c1c28; color:#fff; border:1px solid #6366f1; border-radius:3px;
+                font:inherit; width:100%; padding:1px 3px; text-align:inherit; }
+        `;
+        document.head.appendChild(style);
+    }
+
+    _buildContent() {
+        const root = document.createElement('div');
+        root.className = 'ginv-root';
+        root.dataset.gridInventoryWindow = '1';
+        // records: cid -> { meta, path } for everything currently rendered
+        // (browsing: all in state.path; searching: matches across subfolders).
+        root._invState = { path: [], selection: new Set(), query: '', records: new Map() };
+
+        root.appendChild(this._buildToolbar(root));
+
+        const crumbs = document.createElement('div');
+        crumbs.className = 'ginv-crumbs';
+        root.appendChild(crumbs);
+
+        const list = document.createElement('div');
+        list.className = 'ginv-list';
+        // WorldInteractions dispatches 'grid:entity-drop' here when a
+        // carried world entity is released over the element.
+        list.dataset.gridEntityDrop = '1';
+        list.addEventListener('grid:entity-drop', (e) => this._onEntityDrop(e, root));
+
+        // Background interactions: click clears selection, right-click
+        // opens the organize menu, drops move items into this folder.
+        list.addEventListener('mousedown', (e) => {
+            if (e.target === list && e.button === 0) {
+                root._invState.selection.clear();
+                this._renderInto(root);
+            }
+        });
+        list.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            // Tiles show their own menu (and stop propagation); anything
+            // else inside the list counts as background.
+            this._showBackgroundMenu(e, root);
+        });
+        this._makeInternalDropTarget(list, root, () => root._invState.path);
+
+        root.appendChild(list);
+        this._renderInto(root);
+        return root;
+    }
+
+    _buildToolbar(root) {
+        const bar = document.createElement('div');
+        bar.className = 'ginv-toolbar';
+
+        const sortSel = document.createElement('select');
+        sortSel.title = 'Sort by';
+        for (const [value, label] of [['name', 'Name'], ['type', 'Type'], ['size', 'Size'], ['date', 'Date added']]) {
+            const opt = document.createElement('option');
+            opt.value = value;
+            opt.textContent = label;
+            sortSel.appendChild(opt);
+        }
+        sortSel.value = this.manager.prefs.sortBy;
+        sortSel.addEventListener('change', () => this.manager.setPref('sortBy', sortSel.value));
+
+        const dirBtn = document.createElement('button');
+        dirBtn.className = 'ginv-btn';
+        dirBtn.title = 'Toggle sort direction';
+        dirBtn.addEventListener('click', () =>
+            this.manager.setPref('sortDir', this.manager.prefs.sortDir === 'asc' ? 'desc' : 'asc'));
+
+        const viewBtn = document.createElement('button');
+        viewBtn.className = 'ginv-btn';
+        viewBtn.title = 'Toggle grid/list view';
+        viewBtn.addEventListener('click', () =>
+            this.manager.setPref('view', this.manager.prefs.view === 'grid' ? 'list' : 'grid'));
+
+        const search = document.createElement('input');
+        search.type = 'search';
+        search.className = 'ginv-search';
+        search.placeholder = 'Search…';
+        search.title = 'Search this folder and its subfolders';
+        let searchTimer = null;
+        search.addEventListener('input', () => {
+            clearTimeout(searchTimer);
+            searchTimer = setTimeout(() => {
+                root._invState.query = search.value;
+                root._invState.selection.clear();
+                this._renderInto(root);
+            }, 120);
+        });
+        search.addEventListener('keydown', (e) => {
+            e.stopPropagation(); // keep typing away from world hotkeys
+            if (e.key === 'Escape') {
+                clearTimeout(searchTimer);
+                this._clearSearch(root);
+                this._renderInto(root);
+                search.blur();
+            }
+        });
+
+        const newFolderBtn = document.createElement('button');
+        newFolderBtn.className = 'ginv-btn';
+        newFolderBtn.textContent = '+ Folder';
+        newFolderBtn.title = 'New folder';
+        newFolderBtn.addEventListener('click', () => this._createFolder(root));
+
+        bar.append(sortSel, dirBtn, viewBtn, search, newFolderBtn);
+        root._invToolbar = { sortSel, dirBtn, viewBtn, search };
+        return bar;
+    }
+
+    _clearSearch(root) {
+        root._invState.query = '';
+        if (root._invToolbar?.search) root._invToolbar.search.value = '';
+    }
+
+    // --- Rendering ---
+
+    _refreshAll() {
+        for (const root of document.querySelectorAll('.ginv-root')) {
+            this._renderInto(root);
+        }
+    }
+
+    _renderInto(root) {
+        const state = root._invState;
+        if (!state) return;
+        state.path = this.manager.nearestValidPath(state.path);
+
+        // Browsing shows the current folder; searching shows its subtree's
+        // matches, each record keeping its own parent path.
+        const searching = !!state.query.trim();
+        let records;
+        if (searching) {
+            records = this.manager.searchItems(state.query, state.path);
+        } else {
+            const folder = this.manager.resolveFolder(state.path);
+            records = (folder?.children || []).map((meta) => ({ meta, path: state.path }));
+        }
+        const order = new Map(this._sortItems(records.map((r) => r.meta)).map((m, i) => [m.cid, i]));
+        records.sort((a, b) => order.get(a.meta.cid) - order.get(b.meta.cid));
+
+        state.records = new Map(records.map((r) => [r.meta.cid, r]));
+        for (const cid of [...state.selection]) {
+            if (!state.records.has(cid)) state.selection.delete(cid);
+        }
+
+        const { sortSel, dirBtn, viewBtn } = root._invToolbar || {};
+        const prefs = this.manager.prefs;
+        if (sortSel) sortSel.value = prefs.sortBy;
+        if (dirBtn) dirBtn.textContent = prefs.sortDir === 'asc' ? '↑' : '↓';
+        if (viewBtn) viewBtn.textContent = prefs.view === 'grid' ? '☰' : '⊞';
+
+        this._renderCrumbs(root, searching ? records.length : null);
+
+        const list = root.querySelector('.ginv-list');
+        list.classList.toggle('ginv-grid', prefs.view === 'grid');
+        list.classList.toggle('ginv-rows', prefs.view !== 'grid');
+        list.innerHTML = '';
+
+        if (!records.length) {
+            const empty = document.createElement('div');
+            empty.className = 'ginv-empty';
+            empty.textContent = searching
+                ? `No matches for “${state.query.trim()}”`
+                : state.path.length
+                    ? 'This folder is empty'
+                    : 'Inventory is empty — drag files or folders in';
+            list.appendChild(empty);
+            return;
+        }
+
+        for (const { meta, path } of records) {
+            list.appendChild(this._makeTile(meta, root, path, searching));
+        }
+    }
+
+    _renderCrumbs(root, matchCount = null) {
+        const state = root._invState;
+        const crumbsEl = root.querySelector('.ginv-crumbs');
+        crumbsEl.innerHTML = '';
+
+        const crumbs = this.manager.listPath(state.path);
+        crumbs.forEach((crumb, i) => {
+            if (i > 0) {
+                const sep = document.createElement('span');
+                sep.textContent = '›';
+                sep.style.color = '#555';
+                crumbsEl.appendChild(sep);
+            }
+            const el = document.createElement('span');
+            el.className = 'ginv-crumb';
+            el.textContent = i === 0 ? '🎒 ' + crumb.name : crumb.name;
+            const crumbPath = state.path.slice(0, i);
+            const isLast = i === crumbs.length - 1;
+            if (!isLast || matchCount !== null) {
+                el.addEventListener('click', () => {
+                    this._clearSearch(root);
+                    state.path = crumbPath;
+                    state.selection.clear();
+                    this._renderInto(root);
+                });
+            }
+            if (!isLast) {
+                this._makeInternalDropTarget(el, root, () => crumbPath);
+            } else {
+                el.style.color = '#ddd';
+            }
+            crumbsEl.appendChild(el);
+        });
+
+        if (matchCount !== null) {
+            const sep = document.createElement('span');
+            sep.textContent = '›';
+            sep.style.color = '#555';
+            const scope = document.createElement('span');
+            scope.className = 'ginv-crumb';
+            scope.style.color = '#ddd';
+            scope.textContent = `🔍 “${state.query.trim()}”`;
+            crumbsEl.append(sep, scope);
+        }
+
+        const count = document.createElement('span');
+        count.className = 'ginv-count';
+        if (matchCount !== null) {
+            count.textContent = `${matchCount} match${matchCount === 1 ? '' : 'es'}`;
+        } else {
+            const folder = this.manager.resolveFolder(state.path);
+            const n = folder?.children?.length || 0;
+            const bytes = (folder?.children || []).reduce((sum, c) => sum + (c.size || 0), 0);
+            count.textContent = `${n} item${n === 1 ? '' : 's'}${bytes ? ' · ' + this._formatSize(bytes) : ''}`;
+        }
+        crumbsEl.appendChild(count);
+    }
+
+    _makeTile(meta, root, itemPath, searching = false) {
+        const state = root._invState;
+        const tile = document.createElement('div');
+        tile.className = 'ginv-tile';
+        tile.dataset.cid = meta.cid;
+        tile.draggable = true;
+        if (state.selection.has(meta.cid)) tile.classList.add('ginv-selected');
+
+        const icon = document.createElement('span');
+        icon.className = 'ginv-icon';
+        icon.textContent = this._iconFor(meta);
+
+        const name = document.createElement('span');
+        name.className = 'ginv-name';
+        name.textContent = meta.name;
+        name.title = meta.name;
+
+        const sub = document.createElement('span');
+        sub.className = 'ginv-sub';
+        if (searching) {
+            // Where the match lives, relative to the search scope.
+            const crumbs = this.manager.listPath(itemPath);
+            sub.textContent = `in ${crumbs[crumbs.length - 1]?.name || 'Inventory'}`;
+            sub.title = crumbs.map((c) => c.name).join(' › ');
+        } else {
+            sub.textContent = meta.isDirectory
+                ? `${meta.children?.length || 0} item${(meta.children?.length || 0) === 1 ? '' : 's'}`
+                : this._formatSize(meta.size || 0);
+        }
+
+        tile.append(icon, name, sub);
+
+        tile.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (e.ctrlKey || e.metaKey) {
+                if (state.selection.has(meta.cid)) state.selection.delete(meta.cid);
+                else state.selection.add(meta.cid);
+            } else {
+                state.selection.clear();
+                state.selection.add(meta.cid);
+            }
+            this._renderInto(root);
+        });
+
+        tile.addEventListener('dblclick', (e) => {
+            e.stopPropagation();
+            if (meta.isDirectory) {
+                this._clearSearch(root);
+                state.path = [...itemPath, meta.cid];
+                state.selection.clear();
+                this._renderInto(root);
+            } else {
+                this.manager.openItem(meta);
+            }
+        });
+
+        tile.addEventListener('contextmenu', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!state.selection.has(meta.cid)) {
+                state.selection.clear();
+                state.selection.add(meta.cid);
+                this._renderInto(root);
+            }
+            this._showItemMenu(e, meta, root, itemPath);
+        });
+
+        tile.addEventListener('dragstart', (e) => {
+            if (!state.selection.has(meta.cid)) {
+                state.selection.clear();
+                state.selection.add(meta.cid);
+                // Update classes in place — re-rendering here would remove
+                // the dragged node and cancel the drag.
+                for (const t of root.querySelectorAll('.ginv-tile')) {
+                    t.classList.toggle('ginv-selected', t === tile);
+                }
+            }
+            e.dataTransfer.setData(INVENTORY_MIME, JSON.stringify({
+                records: this._selectedRecords(root).map(({ cid, path }) => ({ cid, path }))
+            }));
+            e.dataTransfer.effectAllowed = 'copyMove';
+        });
+
+        if (meta.isDirectory) {
+            this._makeInternalDropTarget(tile, root, () => [...itemPath, meta.cid]);
+        }
+        return tile;
+    }
+
+    _sortItems(items) {
+        const { sortBy, sortDir } = this.manager.prefs;
+        const dir = sortDir === 'desc' ? -1 : 1;
+        const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+        const ext = (m) => m.isDirectory ? '' : (m.name?.includes('.') ? m.name.split('.').pop().toLowerCase() : '');
+
+        return [...items].sort((a, b) => {
+            if (!!a.isDirectory !== !!b.isDirectory) return a.isDirectory ? -1 : 1;
+            let cmp = 0;
+            if (sortBy === 'type') cmp = collator.compare(ext(a), ext(b));
+            else if (sortBy === 'size') cmp = (a.size || 0) - (b.size || 0);
+            else if (sortBy === 'date') cmp = (a.addedAt || a.lastModified || 0) - (b.addedAt || b.lastModified || 0);
+            if (!cmp) cmp = collator.compare(a.name || '', b.name || '');
+            return cmp * dir;
+        });
+    }
+
+    _iconFor(meta) {
+        if (meta.isDirectory) return '📁';
+        const m = meta.mimeType || '';
+        if (m.startsWith('image/')) return '🖼️';
+        if (m.startsWith('video/')) return '🎬';
+        if (m.startsWith('audio/')) return '🎵';
+        if (m === 'application/pdf') return '📕';
+        if (m.startsWith('model/')) return '🧊';
+        if (/(zip|tar|gzip|rar|7z)/.test(m)) return '🗜️';
+        if (m.startsWith('text/') || /(json|xml|javascript)/.test(m)) return '📄';
+        return '📦';
+    }
+
+    _formatSize(bytes) {
+        if (!bytes) return '0 B';
+        if (bytes < 1024) return `${bytes} B`;
+        if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+        if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+        return `${(bytes / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+    }
+
+    // --- Drag & drop ---
+
+    // Accepts inventory-item drags: folder tiles, breadcrumbs, and the list
+    // background (move to the viewed folder, e.g. from another window).
+    _makeInternalDropTarget(el, root, getPath) {
+        el.addEventListener('dragover', (e) => {
+            if (!e.dataTransfer?.types?.includes(INVENTORY_MIME)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'move';
+            el.classList.add('ginv-drop-hover');
+        });
+        el.addEventListener('dragleave', () => el.classList.remove('ginv-drop-hover'));
+        el.addEventListener('drop', (e) => {
+            if (!e.dataTransfer?.types?.includes(INVENTORY_MIME)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            el.classList.remove('ginv-drop-hover');
+            let payload = null;
+            try {
+                payload = JSON.parse(e.dataTransfer.getData(INVENTORY_MIME));
+            } catch (err) { /* foreign payload */ }
+            if (!payload?.records?.length) return;
+
+            const toPath = getPath();
+            // Dropping a folder onto its own tile is a no-op, not a move.
+            const records = payload.records.filter((r) => r.cid !== toPath[toPath.length - 1]);
+            if (!records.length) return;
+            this.manager.moveRecords(records, toPath);
+        });
+    }
+
+    // Whether this drag-out should keep the item stored (copy semantics).
+    // Alt inverts whichever default the user picked in Settings.
+    _keepOnDrop(e) {
+        return this.manager.copyOnDragOut ? !e.altKey : e.altKey;
+    }
+
+    // Drop outside any inventory window: place the items into the world at
+    // the point under the cursor. Alt inverts the configured move/copy default.
+    async _dropIntoWorld(e) {
+        let payload = null;
+        try {
+            payload = JSON.parse(e.dataTransfer.getData(INVENTORY_MIME));
+        } catch (err) { /* not ours */ }
+        if (!payload?.records?.length) return;
+
+        // Placements into a visited layer always keep the item stored —
+        // the owner may still deny the optimistic spawn.
+        const keep = this._keepOnDrop(e) || this.manager.isVisiting();
+        const position = this.manager.dropPosition(e.clientX, e.clientY);
+        const spawned = await this.manager.placeRecords(
+            payload.records, position, { keep });
+        if (spawned.length) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `Placed ${spawned.length} item${spawned.length === 1 ? '' : 's'} in the world` +
+                (keep ? ' (kept in inventory)' : ''), 2500);
+        }
+    }
+
+    // A world entity was released over this window (custom entity drag,
+    // relayed by WorldInteractions). Consume it if it's capturable
+    // files/folders; anything refused falls through to a normal world drop.
+    _onEntityDrop(e, root) {
+        const state = root._invState;
+        const entities = this.grid.modules.get('core.entities');
+        const droppable = (e.detail?.entityIds || []).filter((id) => {
+            const type = entities?.api?.get?.(id)?.type;
+            return type === 'core:file' || type === 'core:directory';
+        });
+        const accepted = droppable.filter((id) =>
+            this.manager.canCaptureEntity(entities?.api?.get?.(id)));
+        if (!accepted.length) {
+            if (droppable.length && this.manager.isVisiting()) {
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    'Only items you own can be stored while visiting', 3000);
+            }
+            return; // leave the drop to the world
+        }
+
+        e.preventDefault(); // consumed: WorldInteractions skips world placement
+        const path = [...state.path];
+        e.detail.respondWith?.(
+            this.manager.captureEntities(accepted, path).then((result) => {
+                if (result?.undo) {
+                    e.detail.registerUndo?.({
+                        label: 'store in inventory',
+                        undo: result.undo,
+                        redo: result.redo
+                    });
+                }
+            })
+        );
+    }
+
+    // --- Menus & actions ---
+
+    // Selected items as { cid, path, meta } records (paths matter for
+    // search results, which mix items from different parent folders).
+    _selectedRecords(root) {
+        const state = root._invState;
+        return [...state.selection]
+            .map((cid) => state.records.get(cid))
+            .filter(Boolean)
+            .map(({ meta, path }) => ({ cid: meta.cid, path, meta }));
+    }
+
+    _showItemMenu(e, meta, root, itemPath) {
+        const ui = this.grid.modules.get('core.ui');
+        const state = root._invState;
+        const selected = this._selectedRecords(root);
+        const multi = selected.length > 1;
+        const searching = !!state.query.trim();
+        const items = [];
+
+        const openFolder = (path) => {
+            this._clearSearch(root);
+            state.path = path;
+            state.selection.clear();
+            this._renderInto(root);
+        };
+
+        if (multi) {
+            items.push({ header: `${selected.length} items` });
+        } else if (meta.isDirectory) {
+            items.push(
+                { header: 'Folder' },
+                { label: 'Open', icon: '📂', action: () => openFolder([...itemPath, meta.cid]) }
+            );
+        } else {
+            items.push(
+                { header: 'File' },
+                { label: 'Open', icon: '📄', action: () => this.manager.openItem(meta) },
+                { label: 'Save to Disk', icon: '💾', action: () => this.manager.saveToDisk(meta) }
+            );
+        }
+
+        if (searching && !multi) {
+            items.push({
+                label: 'Show in Folder',
+                icon: '📍',
+                action: () => {
+                    openFolder(itemPath);
+                    state.selection.add(meta.cid);
+                    this._renderInto(root);
+                }
+            });
+        }
+
+        items.push({
+            label: multi ? `Place ${selected.length} in World` : 'Place in World',
+            icon: '🌍',
+            action: () => this.manager.placeRecords(selected)
+        });
+
+        if (!multi) {
+            items.push({
+                label: 'Rename',
+                icon: '✏️',
+                action: () => this._beginRename(meta, root, itemPath)
+            });
+        }
+
+        items.push(
+            { separator: true },
+            {
+                label: multi ? `Delete ${selected.length} Items` : 'Delete',
+                icon: '🗑',
+                submenu: [{
+                    label: 'Confirm Delete',
+                    icon: '⚠️',
+                    action: async () => {
+                        const removed = await this.manager.removeRecords(selected);
+                        ui?.api?.showNotification?.(
+                            `Deleted ${removed} item${removed === 1 ? '' : 's'} from inventory`, 2500);
+                    }
+                }]
+            }
+        );
+
+        ui?.api?.showContextMenu?.(e.clientX, e.clientY, items);
+    }
+
+    _showBackgroundMenu(e, root) {
+        const ui = this.grid.modules.get('core.ui');
+        const prefs = this.manager.prefs;
+        const check = (on) => on ? '✔' : ' ';
+
+        ui?.api?.showContextMenu?.(e.clientX, e.clientY, [
+            { header: 'Inventory' },
+            { label: 'New Folder', icon: '📁', action: () => this._createFolder(root) },
+            {
+                label: 'Sort By',
+                icon: '⇅',
+                submenu: [
+                    ...[['name', 'Name'], ['type', 'Type'], ['size', 'Size'], ['date', 'Date added']].map(
+                        ([value, label]) => ({
+                            label,
+                            icon: check(prefs.sortBy === value),
+                            action: () => this.manager.setPref('sortBy', value)
+                        })),
+                    { separator: true },
+                    {
+                        label: prefs.sortDir === 'asc' ? 'Descending' : 'Ascending',
+                        icon: prefs.sortDir === 'asc' ? '↓' : '↑',
+                        action: () => this.manager.setPref('sortDir', prefs.sortDir === 'asc' ? 'desc' : 'asc')
+                    }
+                ]
+            },
+            {
+                label: prefs.view === 'grid' ? 'List View' : 'Grid View',
+                icon: prefs.view === 'grid' ? '☰' : '⊞',
+                action: () => this.manager.setPref('view', prefs.view === 'grid' ? 'list' : 'grid')
+            }
+        ]);
+    }
+
+    async _createFolder(root) {
+        const state = root._invState;
+        // A folder created mid-search wouldn't be visible; drop the query
+        // so the rename input has a tile to live in.
+        this._clearSearch(root);
+        const meta = await this.manager.createFolder('New Folder', state.path);
+        if (meta) this._beginRename(meta, root, state.path);
+    }
+
+    // Inline rename: swap the tile's label for an input in place.
+    _beginRename(meta, root, itemPath) {
+        const list = root.querySelector('.ginv-list');
+        const tile = list.querySelector(`.ginv-tile[data-cid="${meta.cid}"]`);
+        const nameEl = tile?.querySelector('.ginv-name');
+        if (!nameEl) return;
+
+        const input = document.createElement('input');
+        input.className = 'ginv-rename';
+        input.value = meta.name;
+        nameEl.replaceWith(input);
+        input.focus();
+        const dot = meta.name.lastIndexOf('.');
+        input.setSelectionRange(0, !meta.isDirectory && dot > 0 ? dot : meta.name.length);
+
+        let done = false;
+        const commit = (save) => {
+            if (done) return;
+            done = true;
+            const name = input.value.trim();
+            if (save && name && name !== meta.name) {
+                this.manager.renameItem(meta.cid, itemPath, name);
+            } else {
+                this._renderInto(root);
+            }
+        };
+        input.addEventListener('keydown', (e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter') commit(true);
+            if (e.key === 'Escape') commit(false);
+        });
+        input.addEventListener('blur', () => commit(true));
+        input.addEventListener('click', (e) => e.stopPropagation());
+        input.addEventListener('dblclick', (e) => e.stopPropagation());
+        input.addEventListener('mousedown', (e) => e.stopPropagation());
+    }
+}

@@ -201,6 +201,14 @@ export class MainMenu {
             'Double-click empty space to lock the mouse and steer the camera; Esc or double-click again to release.'
         );
 
+        const inventory = makeSection('Inventory');
+        toggleRow(
+            inventory,
+            'inventoryCopyOnDragOut',
+            'Copy items on drag out',
+            'Dragging an item into the world places a copy and keeps it stored; hold Alt to move it out. When off, dragging moves the item and Alt places a copy.'
+        );
+
         const widgets = makeSection('Widgets');
         const managedWidgets = (this.ui?.api?.listWidgets?.() || [])
             .filter((widget) => widget.configurable)

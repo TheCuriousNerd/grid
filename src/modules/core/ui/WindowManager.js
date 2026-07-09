@@ -102,6 +102,28 @@ export class WindowManager {
 
     registerKind(kind, builder) {
         this.kinds.set(kind, builder);
+
+        // Adopt placed window entities of this kind that have no live view
+        // yet — after the registering module hot-reloads, the entities are
+        // still in the world but their windows were torn down. (At boot
+        // core.entities loads later, so this scan is a harmless no-op.)
+        const entities = this.grid.modules.get('core.entities');
+        for (const entity of entities?.api?.getAll?.() || []) {
+            if (entity.type === 'core:window' && entity.data?.kind === kind) {
+                this._maybeAdopt(entity);
+            }
+        }
+
+        // Disposer for the registering module's unload: closes this kind's
+        // desktop windows and detaches placed views (placeholders stay).
+        return () => {
+            if (this.kinds.get(kind) === builder) this.kinds.delete(kind);
+            for (const win of [...this.windows]) {
+                if (win.kind !== kind) continue;
+                if (win.entityId) this._detach(win);
+                else this._discard(win);
+            }
+        };
     }
 
     // A core:window entity appeared (persistence reload or a peer placed
