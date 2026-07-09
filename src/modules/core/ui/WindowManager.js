@@ -32,7 +32,16 @@ export class WindowManager {
         this.cssScene = null;
     }
 
-    init() {
+    // previousKinds: window-kind registry carried across a ui hot reload,
+    // so kinds registered by OTHER modules (e.g. core.network's panels)
+    // survive; this module's own components re-register theirs fresh.
+    init(previousKinds = null) {
+        if (previousKinds) {
+            for (const [kind, builder] of previousKinds) {
+                this.kinds.set(kind, builder);
+            }
+        }
+
         this.grid.modules.on('entity:removed', ({ id }) => {
             for (const win of this.windows) {
                 if (win.entityId !== id) continue;
@@ -47,14 +56,48 @@ export class WindowManager {
             if (entity?.type === 'core:window') this._maybeAdopt(entity);
         });
 
-        window.addEventListener('resize', () => {
+        this._onResize = () => {
             this.cssRenderer?.setSize(window.innerWidth, window.innerHeight);
-        });
+        };
+        window.addEventListener('resize', this._onResize);
 
         // Capture phase so the world (camera zoom, drag distance) never
         // sees wheel input aimed at a placed window.
         this._onGlobalWheel = this._onGlobalWheel.bind(this);
         window.addEventListener('wheel', this._onGlobalWheel, { passive: false, capture: true });
+
+        // Adopt window entities that already exist — after a ui hot reload
+        // the entities are live but no entity:spawned will fire for them.
+        // (At boot core.entities loads after us, so this is a no-op.)
+        const entities = this.grid.modules.get('core.entities');
+        for (const entity of entities?.api?.getAll?.() || []) {
+            if (entity.type === 'core:window') this._maybeAdopt(entity);
+        }
+    }
+
+    destroy() {
+        this._destroyed = true;
+
+        // Placed-in-world windows keep their anchor entities (they persist
+        // and are re-adopted on the next load); only the live views and
+        // desktop windows are torn down.
+        for (const win of [...this.windows]) {
+            if (win.entityId) this._detach(win);
+            else this._discard(win);
+        }
+
+        if (this._onResize) {
+            window.removeEventListener('resize', this._onResize);
+            this._onResize = null;
+        }
+        if (this._onGlobalWheel) {
+            window.removeEventListener('wheel', this._onGlobalWheel, { passive: false, capture: true });
+            this._onGlobalWheel = null;
+        }
+        this.cssRenderer?.domElement?.remove();
+        this.cssRenderer = null;
+        this.cssScene = null;
+        this.kinds.clear();
     }
 
     registerKind(kind, builder) {
@@ -65,7 +108,7 @@ export class WindowManager {
     // one). If we know how to build its content, show the live window
     // anchored to it instead of the placeholder panel.
     _maybeAdopt(entity, isRetry = false) {
-        if (this._placing) return;
+        if (this._placing || this._destroyed) return;
         for (const win of this.windows) {
             if (win.entityId === entity.id) return;
         }

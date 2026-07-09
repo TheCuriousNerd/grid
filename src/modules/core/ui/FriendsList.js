@@ -1,4 +1,12 @@
 export class FriendsList {
+    // Live module lookups (never cached): hot-swapped modules are always current.
+    get users() { return this.grid.modules.get('core.users'); }
+    get presence() { return this.grid.modules.get('core.presence'); }
+    get network() { return this.grid.modules.get('core.network'); }
+    get voice() { return this.grid.modules.get('core.voice'); }
+    get spaces() { return this.grid.modules.get('core.spaces'); }
+    get chat() { return this.grid.modules.get('core.chat'); }
+
     constructor(grid) {
         this.grid = grid;
         this.container = null;
@@ -10,12 +18,6 @@ export class FriendsList {
 
     init(uiManager) {
         this.uiManager = uiManager;
-        this.users = this.grid.modules.get('core.users');
-        this.presence = this.grid.modules.get('core.presence');
-        this.network = this.grid.modules.get('core.network');
-        this.voice = this.grid.modules.get('core.voice');
-        this.spaces = this.grid.modules.get('core.spaces');
-        this.chat = this.grid.modules.get('core.chat');
 
         this._createContainer();
         this._injectStyles();
@@ -30,7 +32,8 @@ export class FriendsList {
         const input = this.grid.modules.get('core.input');
         if (input?.api?.bind) {
             input.api.bind('KeyF', 'toggleFriends');
-            input.api.on('toggleFriends', () => this.toggle());
+            this._toggleHandler = () => this.toggle();
+            input.api.on('toggleFriends', this._toggleHandler);
         }
 
         // Subscribe to updates
@@ -42,6 +45,12 @@ export class FriendsList {
     }
 
     destroy() {
+        const input = this.grid.modules.get('core.input');
+        if (input?.api && this._toggleHandler) {
+            input.api.off('toggleFriends', this._toggleHandler);
+            this._toggleHandler = null;
+        }
+        document.getElementById('friends-list-styles')?.remove();
         this.users?.friends?.off?.('friend-status-changed', this._onFriendUpdate);
         this.users?.friends?.off?.('friend-added', this._onFriendUpdate);
         this.users?.friends?.off?.('request-received', this._onFriendUpdate);

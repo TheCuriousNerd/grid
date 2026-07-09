@@ -1,4 +1,11 @@
 export class FriendsManager {
+    // Live module lookups (never cached): hot-swapped modules are always current.
+    get storage() { return this.grid.modules.get('core.storage'); }
+    get network() { return this.grid.modules.get('core.network'); }
+    get presence() { return this.grid.modules.get('core.presence'); }
+    get ui() { return this.grid.modules.get('core.ui'); }
+    get users() { return this.grid.modules.get('core.users'); }
+
     constructor(grid) {
         this.grid = grid;
 
@@ -17,11 +24,6 @@ export class FriendsManager {
     }
 
     async init() {
-        this.storage = this.grid.modules.get('core.storage');
-        this.network = this.grid.modules.get('core.network');
-        this.presence = this.grid.modules.get('core.presence');
-        this.ui = this.grid.modules.get('core.ui');
-        this.users = this.grid.modules.get('core.users');
 
         await this._loadState();
 

@@ -64,11 +64,14 @@ docs/                          # MODULE_SYSTEM.md, PERMISSIONS.md, EXTENSION_API
 ### Module System
 
 All functionality is implemented as replaceable modules with lifecycle hooks:
-- `onLoad(grid)` - Called when module is loaded
+- `onLoad(grid, ctx)` - Called when module is loaded; `ctx` tracks registrations for auto-cleanup and carries `ctx.previousState` on hot reload
 - `onUpdate(deltaTime)` - Called every frame
-- `onUnload(grid)` - Called when unloading
+- `onUnload(grid, { reloading })` - Called when unloading; return state to survive a hot reload
 - `onEnable(grid)` / `onDisable(grid)` - Enable/disable hooks
+- `onReady(grid)` - Called after all modules have loaded
 - `onSpaceEnter(space)` / `onSpaceLeave(space)` - Space navigation
+
+Modules can be hot-loaded/unloaded/reloaded at runtime (`grid.modules.reloadModule(id)`, `mod` console commands), external modules load dynamically via `grid.modules.install(url)`, and `grid.hooks` provides priority-ordered extension points with owner-tagged auto-cleanup. See `/docs/HOT_RELOAD.md`.
 
 ### Core Modules
 
@@ -121,17 +124,26 @@ Entities are game objects with position, rotation, scale, and custom behavior:
 ### Module Pattern
 ```javascript
 export default {
-  async onLoad(grid) {
+  async onLoad(grid, ctx) {
     this.grid = grid;
+    // Registrations via grid.modules.on / ctx.* are auto-removed on unload;
+    // ctx.previousState carries state across hot reloads.
   },
   api: {
     // Public API methods
   },
   onUpdate(deltaTime) {
     // Frame updates
+  },
+  onUnload(grid, { reloading }) {
+    // Remove foreign-emitter listeners; return state if reloading.
   }
 };
 ```
+See `/docs/HOT_RELOAD.md` ("Writing hot-reload-safe modules") for the rules
+new modules must follow: tracked registrations, stored handlers for foreign
+emitters, live module lookups instead of cached instances, and state
+carry-over.
 
 ### Entity Pattern
 ```javascript
@@ -162,15 +174,20 @@ grid.modules.off('event-name', handler);
 | File | Purpose |
 |------|---------|
 | `src/main.js` | Application entry point |
-| `src/core/Engine.js` | Core orchestrator |
-| `src/core/ModuleManager.js` | Module loader, event bus |
+| `src/core/Engine.js` | Core orchestrator (+ dev HMR accept boundary) |
+| `src/core/ModuleManager.js` | Module load/unload/reload, event bus, fault isolation |
+| `src/core/ModuleContext.js` | Per-module tracked registrations, auto-cleanup |
+| `src/core/HookRegistry.js` | Named extension points with priorities/ownership |
+| `src/core/ModuleLoader.js` | Dynamic import of external modules (blob URL) |
 | `src/modules/core/scene/index.js` | Three.js scene setup |
 | `src/modules/core/entities/index.js` | Entity system |
+| `public/modules/hello-grid.js` | Example external module |
 | `electron/main.js` | Electron main process |
 | `server/server.js` | Express backend |
 
 ## Documentation
 
 - `/docs/MODULE_SYSTEM.md` - Complete module specification (1000+ lines)
+- `/docs/HOT_RELOAD.md` - Module hot loading, hooks, and external modules (implemented behavior)
 - `/docs/PERMISSIONS.md` - 100+ capability-based permissions
 - `/docs/EXTENSION_API.md` - Extension development guide

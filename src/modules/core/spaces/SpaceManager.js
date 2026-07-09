@@ -68,12 +68,71 @@ export class SpaceManager {
         this._onPeerJoined = this._onPeerJoined.bind(this);
     }
 
-    async init() {
-        await this._loadPersistedState();
-        await this._loadPlazaState();
-        this._ensureDefaultLayers();
+    // previousState: live space state carried across a hot reload of this
+    // module. Adopting it (instead of re-reading the persisted snapshot)
+    // is what keeps a reload from seeing an empty layerEntities map and
+    // then persisting an empty world over the real one.
+    async init(previousState = null) {
+        if (previousState) {
+            this.layers = previousState.layers;
+            this.layerInfo = previousState.layerInfo;
+            this.layerEntities = previousState.layerEntities;
+            this.activeLayer = previousState.activeLayer;
+            this.context = previousState.context;
+            this.persistedState = previousState.persistedState;
+            this.plazaState = previousState.plazaState;
+        } else {
+            await this._loadPersistedState();
+            await this._loadPlazaState();
+            this._ensureDefaultLayers();
+        }
         this._setupEntityTracking();
         this._setupNetworkListeners();
+    }
+
+    captureState() {
+        return {
+            layers: this.layers,
+            layerInfo: this.layerInfo,
+            layerEntities: this.layerEntities,
+            activeLayer: this.activeLayer,
+            context: this.context,
+            persistedState: this.persistedState,
+            plazaState: this.plazaState,
+        };
+    }
+
+    destroy() {
+        // Flush pending debounced persists instead of dropping them.
+        if (this.persistTimer) {
+            clearTimeout(this.persistTimer);
+            this.persistTimer = null;
+            this._persistState().catch((e) => console.error('[Spaces] Final persist failed:', e));
+        }
+        if (this.plazaPersistTimer) {
+            clearTimeout(this.plazaPersistTimer);
+            this.plazaPersistTimer = null;
+            this._persistPlazaState().catch((e) => console.error('[Spaces] Final plaza persist failed:', e));
+        }
+
+        for (const pending of this.pendingLayerRequests.values()) {
+            clearTimeout(pending.timer);
+            pending.reject(new Error('spaces module unloaded'));
+        }
+        this.pendingLayerRequests.clear();
+
+        const network = this.grid.modules.get('core.network');
+        if (network?.api?.off) {
+            network.api.off('space-layer-request', this._onLayerRequest);
+            network.api.off('space-layer-response', this._onLayerResponse);
+            network.api.off('broadcast', this._onRemoteEntityBroadcast);
+            network.api.off('layer-entity-request', this._onLayerEntityRequest);
+            network.api.off('layer-entity-response', this._onLayerEntityResponse);
+            network.api.off('layer-kick', this._onLayerKick);
+            network.api.off('broadcast', this._onPlazaSyncRequest);
+            network.api.off('plaza-sync-response', this._onPlazaSyncResponse);
+            network.api.off('peer-joined', this._onPeerJoined);
+        }
     }
 
     // Fresh profiles start with a few empty layers so the layer system is

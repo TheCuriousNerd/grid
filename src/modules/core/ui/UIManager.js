@@ -33,6 +33,13 @@ export class UIManager {
         document.body.appendChild(this.root);
     }
 
+    destroy() {
+        // Takes every HUD element added via addElement with it.
+        this.root?.remove();
+        this.root = null;
+        this.notifications = null;
+    }
+
     addElement(element) {
         element.style.pointerEvents = 'auto'; // Make interactive
         this.root.appendChild(element);
@@ -65,11 +72,12 @@ export class UIManager {
             note.style.opacity = '1';
         });
 
-        // Fade out and remove
+        // Fade out and remove. Guarded: these timers can outlive a hot
+        // reload of the ui module, after which this.notifications is null.
         setTimeout(() => {
             note.style.opacity = '0';
             setTimeout(() => {
-                if (this.notifications.contains(note)) {
+                if (this.notifications?.contains(note)) {
                     this.notifications.removeChild(note);
                 }
             }, 300);

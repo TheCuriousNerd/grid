@@ -1,10 +1,12 @@
 import { NetworkPanel } from '../ui/NetworkPanel.js';
 export class NetworkManager {
+    // Live module lookups (never cached): hot-swapped modules are always current.
+    get ui() { return this.grid.modules.get('core.ui'); }
+    get users() { return this.grid.modules.get('core.users'); }
+    get crypto() { return this.grid.modules.get('core.crypto'); }
+
     constructor(grid) {
         this.grid = grid;
-        this.ui = null;
-        this.users = null;
-        this.crypto = null;
         this.panelUI = null; // NetworkPanel (ui/NetworkPanel.js) — all DOM lives there
 
         this.ws = null;
@@ -53,9 +55,6 @@ export class NetworkManager {
     }
 
     async init() {
-        this.ui = this.grid.modules.get('core.ui');
-        this.users = this.grid.modules.get('core.users');
-        this.crypto = this.grid.modules.get('core.crypto');
 
         // Load saved discoverable preference BEFORE connecting
         const savedDiscoverable = await this._loadDiscoverableSetting();
@@ -122,6 +121,36 @@ export class NetworkManager {
             this._setStatus('unstable');
             this._logDiagnostic('error', { message: this.metrics.lastError });
         };
+    }
+
+    // Best-effort teardown for module unload: silence the socket's
+    // auto-reconnect, stop timers, and close the connection. Listeners
+    // other modules registered on this manager are carried across a
+    // reload by the module's onUnload (copied before this runs).
+    destroy() {
+        this.panelUI?.destroy?.();
+        this.panelUI = null;
+        if (this.reconnectTimer) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
+        if (this.pingInterval) {
+            clearInterval(this.pingInterval);
+            this.pingInterval = null;
+        }
+        if (this._recentSaveTimer) {
+            clearTimeout(this._recentSaveTimer);
+            this._recentSaveTimer = null;
+        }
+        if (this.ws) {
+            // Detach onclose first so closing doesn't schedule a reconnect.
+            this.ws.onclose = null;
+            this.ws.onerror = null;
+            this.ws.onmessage = null;
+            try { this.ws.close(); } catch (e) { /* already closed */ }
+            this.ws = null;
+        }
+        this.eventListeners?.clear?.();
     }
 
     _resolveServerEndpoint() {

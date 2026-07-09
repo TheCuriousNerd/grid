@@ -40,17 +40,56 @@ export class InputController {
         this.bind('KeyQ', 'rotateLeft');
         this.bind('KeyE', 'rotateRight');
 
-        window.addEventListener('keydown', (e) => this.onKeyDown(e));
-        window.addEventListener('keyup', (e) => this.onKeyUp(e));
+        // Handlers are kept so dispose() can remove them — a reloaded
+        // input module must not leave a second set processing every key.
+        this._windowHandlers = {
+            keydown: (e) => this.onKeyDown(e),
+            keyup: (e) => this.onKeyUp(e),
+            mousedown: (e) => this.onMouseDown(e),
+            mouseup: (e) => this.onMouseUp(e),
+            mousemove: (e) => this.onMouseMove(e),
+            contextmenu: (e) => {
+                e.preventDefault();
+                // Emit right-click event with position
+                this._emitRightClick(e.clientX, e.clientY, e);
+            }
+        };
 
-        window.addEventListener('mousedown', (e) => this.onMouseDown(e));
-        window.addEventListener('mouseup', (e) => this.onMouseUp(e));
-        window.addEventListener('mousemove', (e) => this.onMouseMove(e));
-        window.addEventListener('contextmenu', (e) => {
-            e.preventDefault();
-            // Emit right-click event with position
-            this._emitRightClick(e.clientX, e.clientY, e);
-        });
+        for (const [event, handler] of Object.entries(this._windowHandlers)) {
+            window.addEventListener(event, handler);
+        }
+    }
+
+    dispose() {
+        if (this._windowHandlers) {
+            for (const [event, handler] of Object.entries(this._windowHandlers)) {
+                window.removeEventListener(event, handler);
+            }
+            this._windowHandlers = null;
+        }
+        this.listeners.clear();
+        this.rightClickListeners?.clear();
+    }
+
+    // Snapshot for hot reload: bindings and foreign action listeners
+    // survive a swap of this controller.
+    captureState() {
+        return {
+            bindings: new Map(this.bindings),
+            defaultBindings: new Map(this.defaultBindings),
+            customized: this.customized,
+            listeners: new Map([...this.listeners].map(([action, set]) => [action, new Set(set)])),
+            rightClickListeners: this.rightClickListeners ? new Set(this.rightClickListeners) : null,
+        };
+    }
+
+    restoreState(state) {
+        if (!state) return;
+        if (state.bindings) this.bindings = new Map(state.bindings);
+        if (state.defaultBindings) this.defaultBindings = new Map(state.defaultBindings);
+        if (typeof state.customized === 'boolean') this.customized = state.customized;
+        if (state.listeners) this.listeners = new Map([...state.listeners].map(([action, set]) => [action, new Set(set)]));
+        if (state.rightClickListeners) this.rightClickListeners = new Set(state.rightClickListeners);
     }
 
     bind(code, action) {
@@ -62,6 +101,13 @@ export class InputController {
             for (const bound of this.bindings.values()) {
                 if (bound === action) return;
             }
+        }
+
+        // Surface silent key conflicts between modules instead of
+        // last-write-wins with no trace.
+        const current = this.bindings.get(code);
+        if (current && current !== action) {
+            console.warn(`[Input] Key '${code}' rebound from '${current}' to '${action}'`);
         }
 
         this.bindings.set(code, action);

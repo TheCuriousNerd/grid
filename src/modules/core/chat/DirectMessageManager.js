@@ -1,4 +1,9 @@
 export class DirectMessageManager {
+    // Live module lookups (never cached): hot-swapped modules are always current.
+    get network() { return this.grid.modules.get('core.network'); }
+    get users() { return this.grid.modules.get('core.users'); }
+    get ui() { return this.grid.modules.get('core.ui'); }
+
     constructor(grid) {
         this.grid = grid;
 
@@ -9,9 +14,6 @@ export class DirectMessageManager {
     }
 
     async init() {
-        this.network = this.grid.modules.get('core.network');
-        this.users = this.grid.modules.get('core.users');
-        this.ui = this.grid.modules.get('core.ui');
 
         if (this.network?.api?.on) {
             this.network.api.on('message', this._handleNetworkMessage);

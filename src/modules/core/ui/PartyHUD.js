@@ -1,4 +1,10 @@
 export class PartyHUD {
+    // Live module lookups (never cached): hot-swapped modules are always current.
+    get party() { return this.grid.modules.get('core.spaces')?.party; }
+    get voice() { return this.grid.modules.get('core.voice'); }
+    get presence() { return this.grid.modules.get('core.presence'); }
+    get network() { return this.grid.modules.get('core.network'); }
+
     constructor(grid) {
         this.grid = grid;
         this.uiManager = null;
@@ -16,10 +22,6 @@ export class PartyHUD {
     init(uiManager, uiApi) {
         this.uiManager = uiManager;
         this.uiApi = uiApi;
-        this.party = this.grid.modules.get('core.spaces')?.party;
-        this.voice = this.grid.modules.get('core.voice');
-        this.presence = this.grid.modules.get('core.presence');
-        this.network = this.grid.modules.get('core.network');
 
         if (!this.party) return;
 

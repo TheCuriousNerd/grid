@@ -5,7 +5,7 @@ import { PlazaSpace } from './default/plaza.js';
 import { PartyManager } from './PartyManager.js';
 
 export default {
-    async onLoad(grid) {
+    async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.spaces loading...');
 
@@ -16,10 +16,12 @@ export default {
         this.manager.register('void', VoidSpace);
         this.manager.register('plaza', PlazaSpace);
 
-        await this.manager.init();
+        // Hot reload: adopt the live layer/context/plaza state instead of
+        // re-reading the persisted snapshot (the world stays as-is).
+        await this.manager.init(ctx?.previousState?.spaceState);
 
         this.party = new PartyManager(grid);
-        await this.party.init();
+        await this.party.init(ctx?.previousState?.partyState);
 
         // Bind API
         this.api.load = this.api.load.bind(this);
@@ -52,6 +54,24 @@ export default {
         this.api.setGroupMute = this.api.setGroupMute.bind(this);
         this.api.addWaypoint = this.api.addWaypoint.bind(this);
         this.api.getInviteTargets = this.api.getInviteTargets.bind(this);
+    },
+
+    onUnload(grid, { reloading } = {}) {
+        // Capture before destroy(): FriendsManager-style cleanup clears
+        // nothing here, but destroy flushes pending persists and unhooks
+        // the network listeners.
+        const state = reloading && this.manager
+            ? {
+                spaceState: this.manager.captureState(),
+                partyState: this.party?.captureState() ?? null,
+            }
+            : null;
+
+        this.party?.destroy?.();
+        this.manager?.destroy?.();
+        this.party = null;
+        this.manager = null;
+        if (state) return state;
     },
 
     api: {

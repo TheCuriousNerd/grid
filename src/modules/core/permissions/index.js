@@ -97,14 +97,18 @@ export default {
             return;
         }
 
-        // Listen for permission updates
-        network.api.on?.('permission-update', (data) => {
+        // Listen for permission updates. The handler is kept so onUnload
+        // can unhook it from the network module's emitter.
+        this._onPermissionUpdate = (data) => {
             const { ownerPublicKey, layerId, level } = data;
             if (!ownerPublicKey) return;
             console.log(`[Permissions] Received permission update from ${ownerPublicKey?.slice(0, 8)}: layer ${layerId}, level ${level}`);
 
             // Only trust grants that come from the owner themselves.
-            const senderPublicKey = network.api.getPeerById?.(data.fromPeerId)?.publicKey;
+            // Resolve live: this handler is carried across core.network
+            // reloads, so the closure's `network` may be a dead instance.
+            const net = this.grid.modules.get('core.network');
+            const senderPublicKey = net?.api?.getPeerById?.(data.fromPeerId)?.publicKey;
             if (senderPublicKey && senderPublicKey !== ownerPublicKey) {
                 console.warn(`[Permissions] Ignoring permission update: sender ${senderPublicKey.slice(0, 8)} is not the owner`);
                 return;
@@ -137,7 +141,20 @@ export default {
                     });
                 }
             }
-        });
+        };
+        network.api.on?.('permission-update', this._onPermissionUpdate);
+    },
+
+    onUnload(grid) {
+        // Local and remote permissions are persisted to storage, so a
+        // reload re-initializes from disk; only the network hook needs
+        // manual cleanup.
+        const network = this.grid.modules.get('core.network');
+        if (network?.api?.off && this._onPermissionUpdate) {
+            network.api.off('permission-update', this._onPermissionUpdate);
+            this._onPermissionUpdate = null;
+        }
+        this.manager = null;
     },
 
     // Export constants for use by other modules

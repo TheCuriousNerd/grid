@@ -1,0 +1,47 @@
+// Runtime import of module code that isn't part of the built bundle:
+// user/external modules fetched from a URL or provided as source text.
+//
+// Both paths go through fetch-text -> Blob -> import(blobURL). Importing
+// the source URL directly would work for same-origin files, but the blob
+// route also covers the storage server (which serves JS with a non-module
+// MIME type) and gives every load a fresh module instance — exactly what
+// a reload needs, since the ES module cache would otherwise hand back the
+// old, already-mutated singleton forever.
+//
+// External modules cannot use bare imports ('three' etc.) — there is no
+// import map at runtime. They receive everything through onLoad(grid, ctx).
+
+export async function importFromCode(code) {
+    const blob = new Blob([code], { type: 'text/javascript' });
+    const url = URL.createObjectURL(blob);
+    try {
+        const ns = await import(/* @vite-ignore */ url);
+        return normalize(ns);
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+export async function importFromURL(url) {
+    const response = await fetch(url, { cache: 'no-store' });
+    if (!response.ok) {
+        throw new Error(`Failed to fetch module from ${url}: ${response.status}`);
+    }
+    const code = await response.text();
+    return importFromCode(code);
+}
+
+function normalize(ns) {
+    const def = ns.default;
+    if (!def || (typeof def !== 'object' && typeof def !== 'function')) {
+        throw new Error('Module file must default-export a module definition (object or class)');
+    }
+    const manifest = ns.manifest && typeof ns.manifest === 'object' ? ns.manifest : {};
+    return { def, manifest };
+}
+
+// Fallback id when a module ships no manifest: 'hello-grid.js' -> 'ext.hello-grid'.
+export function deriveIdFromURL(url) {
+    const base = url.split('/').pop().split('?')[0].replace(/\.m?js$/, '');
+    return `ext.${base || 'module'}`;
+}
