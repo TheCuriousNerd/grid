@@ -25,25 +25,29 @@ import CoreConsole from '../modules/core/console/index.js';
 // Engine.js must be the accept boundary because Vite only lets a module
 // accept updates for its own imports.
 //
-// Only modules with complete teardown (onUnload/context cleanup that
-// really reverses their registrations) are hot-swapped. Editing any
-// other module falls back to Vite's full page reload — a broken partial
-// swap is worse than a refresh. Add a module here once its cleanup is
-// trustworthy.
+// Every core module tears down (or carries over) its registrations, so
+// editing any of them hot-swaps it in the running world. Order matters
+// when one HMR event invalidates several modules (shared imports):
+// registry owners reload before their registrants.
 if (import.meta.hot) {
     const HOT_DEPS = [
+        ['core.storage', '../modules/core/storage/index.js'],
+        ['core.crypto', '../modules/core/crypto/index.js'],
         ['core.console', '../modules/core/console/index.js'],
+        ['core.users', '../modules/core/users/index.js'],
         ['core.input', '../modules/core/input/index.js'],
         ['core.scene', '../modules/core/scene/index.js'],
         ['core.audio', '../modules/core/audio/index.js'],
         ['core.assets', '../modules/core/assets/index.js'],
+        ['core.ui', '../modules/core/ui/index.js'],
+        ['core.network', '../modules/core/network/index.js'],
         ['core.chat', '../modules/core/chat/index.js'],
+        ['core.permissions', '../modules/core/permissions/index.js'],
         ['core.entities', '../modules/core/entities/index.js'],
+        ['core.spaces', '../modules/core/spaces/index.js'],
         ['core.presence', '../modules/core/presence/index.js'],
         ['core.files', '../modules/core/files/index.js'],
         ['core.voice', '../modules/core/voice/index.js'],
-        ['core.ui', '../modules/core/ui/index.js'],
-        ['core.network', '../modules/core/network/index.js'],
     ];
 
     // Serialize reloads: a shared file (e.g. Entity.js) can invalidate
