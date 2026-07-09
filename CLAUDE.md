@@ -124,17 +124,26 @@ Entities are game objects with position, rotation, scale, and custom behavior:
 ### Module Pattern
 ```javascript
 export default {
-  async onLoad(grid) {
+  async onLoad(grid, ctx) {
     this.grid = grid;
+    // Registrations via grid.modules.on / ctx.* are auto-removed on unload;
+    // ctx.previousState carries state across hot reloads.
   },
   api: {
     // Public API methods
   },
   onUpdate(deltaTime) {
     // Frame updates
+  },
+  onUnload(grid, { reloading }) {
+    // Remove foreign-emitter listeners; return state if reloading.
   }
 };
 ```
+See `/docs/HOT_RELOAD.md` ("Writing hot-reload-safe modules") for the rules
+new modules must follow: tracked registrations, stored handlers for foreign
+emitters, live module lookups instead of cached instances, and state
+carry-over.
 
 ### Entity Pattern
 ```javascript
