@@ -202,11 +202,13 @@ export class FileEntity extends Entity {
             const url = URL.createObjectURL(blob);
             const texture = new THREE.TextureLoader().load(url, () => {
                 URL.revokeObjectURL(url);
-                if (this.imagePlane) {
-                    this.imagePlane.material.map = texture;
-                    this.imagePlane.material.color.setHex(0xffffff);
-                    this.imagePlane.material.needsUpdate = true;
-                }
+                if (!this.imagePlane) return;
+                this._previewTexture = texture;
+                // Chunky thumbnail for the hidden state (see applyImageHidden).
+                try {
+                    this._lowResTexture = this._makeLowResTexture(texture.image);
+                } catch (e) { /* hidden state falls back to full preview */ }
+                this.applyImageHidden();
             });
             this._previewLoaded = true;
         } catch (e) {
@@ -214,6 +216,39 @@ export class FileEntity extends Entity {
         } finally {
             this._previewLoading = false;
         }
+    }
+
+    // A handful-of-pixels copy of the image, upscaled with nearest-filter:
+    // recognizable as "there is an image here" without exposing content.
+    _makeLowResTexture(image) {
+        const canvas = document.createElement('canvas');
+        const aspect = (image.width / image.height) || 1;
+        canvas.width = 14;
+        canvas.height = Math.max(2, Math.round(14 / aspect));
+        canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
+        const texture = new THREE.CanvasTexture(canvas);
+        texture.magFilter = THREE.NearestFilter;
+        texture.colorSpace = THREE.SRGBColorSpace;
+        return texture;
+    }
+
+    // Image privacy toggle (data.imageHidden, persisted): hidden images
+    // render the low-res thumbnail instead of the full picture.
+    applyImageHidden() {
+        if (!this.imagePlane) return;
+        const hidden = this.data.imageHidden === true;
+        const texture = (hidden ? this._lowResTexture : this._previewTexture) || this._previewTexture;
+        if (!texture) return; // preview not loaded yet — applied on load
+        this.imagePlane.material.map = texture;
+        this.imagePlane.material.color.setHex(0xffffff);
+        this.imagePlane.material.needsUpdate = true;
+    }
+
+    toggleImageHidden() {
+        if (!this.imagePlane) return;
+        this.data.imageHidden = !this.data.imageHidden;
+        this.applyImageHidden();
+        this.grid?.modules?.get('core.spaces')?.api?.commitEntityTransform?.(this.id);
     }
 
     // Upright screen (small billboard TV) that plays the actual video via a
@@ -298,9 +333,13 @@ export class FileEntity extends Entity {
             this.vizBars.push(bar);
         }
 
-        // Glowing core that pulses with the overall level.
+        // Glowing core: click to play/pause. While playing it deforms —
+        // vertices ripple along spectrum-driven waves (see
+        // _updateCoreDeformation), so the resolution is high enough for the
+        // ripples to read as a liquid blob rather than faceted spikes.
+        const coreGeometry = new THREE.SphereGeometry(0.055, 48, 32);
         this.vizCore = new THREE.Mesh(
-            new THREE.SphereGeometry(0.055, 20, 20),
+            coreGeometry,
             new THREE.MeshStandardMaterial({
                 color: 0xffffff,
                 emissive: 0xc7c9ff,
@@ -309,7 +348,29 @@ export class FileEntity extends Entity {
             })
         );
         this.vizCore.position.y = 0.14;
+        this.vizCore.userData.mediaAction = 'toggle';
         group.add(this.vizCore);
+
+        // Unit directions of the undeformed sphere (radius is uniform), so
+        // per-frame displacement is a cheap dir * radius * wave write.
+        this._coreDirs = coreGeometry.attributes.position.array.slice();
+        for (let i = 0; i < this._coreDirs.length; i += 3) {
+            const len = Math.hypot(this._coreDirs[i], this._coreDirs[i + 1], this._coreDirs[i + 2]) || 1;
+            this._coreDirs[i] /= len;
+            this._coreDirs[i + 1] /= len;
+            this._coreDirs[i + 2] /= len;
+        }
+        this._coreRadius = 0.055;
+        this._coreDeform = 0;
+
+        // Fat invisible hit proxy so the small dot is easy to click.
+        const coreHit = new THREE.Mesh(
+            new THREE.SphereGeometry(0.1, 12, 8),
+            new THREE.MeshBasicMaterial({ visible: false })
+        );
+        coreHit.position.copy(this.vizCore.position);
+        coreHit.userData.mediaAction = 'toggle';
+        group.add(coreHit);
 
         // Controls float in front of the puck, facing +z like the video bar.
         this._buildMediaControls(group, { width: 0.62, y: 0.02, z: 0.36 });
@@ -338,6 +399,27 @@ export class FileEntity extends Entity {
         });
         this.mediaControls.group.position.set(0, y, z);
         group.add(this.mediaControls.group);
+        this.applyMediaControlsVisibility();
+    }
+
+    // Control-bar visibility (data.showMediaControls, default on). A plain
+    // click on the object body toggles it; hidden controls drop out of
+    // the raycast (scene collects clickables via traverseVisible), so they
+    // can't swallow clicks while invisible.
+    mediaControlsVisible() {
+        return this.data.showMediaControls !== false;
+    }
+
+    applyMediaControlsVisibility() {
+        if (this.mediaControls) {
+            this.mediaControls.group.visible = this.mediaControlsVisible();
+        }
+    }
+
+    toggleMediaControls() {
+        this.data.showMediaControls = !this.mediaControlsVisible();
+        this.applyMediaControlsVisibility();
+        this.grid?.modules?.get('core.spaces')?.api?.commitEntityTransform?.(this.id);
     }
 
     async togglePlayback() {
@@ -389,11 +471,16 @@ export class FileEntity extends Entity {
 
     applyVolume() {
         if (!this._media) return;
-        const volume = THREE.MathUtils.clamp(this.data.volume ?? 1, 0, 1);
+        // 1 = normal (shown as 100 in Properties); higher boosts. The
+        // slider stops at 5 (500) but typed values are unbounded. Boost
+        // works through the Web Audio gain node; the bare-element fallback
+        // can't exceed 1 (HTMLMediaElement throws).
+        const raw = this.data.volume ?? 1;
+        const volume = Number.isFinite(raw) ? Math.max(0, raw) : 1;
         if (this._media.audioNode) {
             this._media.audioNode.setVolume(volume);
         } else {
-            this._media.el.volume = volume;
+            this._media.el.volume = Math.min(1, volume);
         }
     }
 
@@ -533,11 +620,72 @@ export class FileEntity extends Entity {
         });
 
         if (this.vizCore) {
-            const targetScale = playing ? 1 + average * 0.8 : 1;
+            const targetScale = playing ? 1 + average * 0.6 : 1;
             const s = this.vizCore.scale.x + (targetScale - this.vizCore.scale.x) * smoothing;
             this.vizCore.scale.setScalar(s);
             this.vizCore.material.emissiveIntensity = playing ? 0.8 + average * 1.5 : 0.8;
+            this._updateCoreDeformation(spectrum, average, playing, smoothing);
         }
+    }
+
+    // Liquid-blob deformation of the core while audio plays: vertices ride
+    // three interfering directional waves whose amplitude follows the highs
+    // and whose swell follows the bass. Fades smoothly back to a perfect
+    // sphere on pause, after which the loop goes dormant (no per-vertex
+    // work while idle).
+    _updateCoreDeformation(spectrum, average, playing, smoothing) {
+        const target = playing ? 1 : 0;
+        this._coreDeform += (target - this._coreDeform) * smoothing;
+
+        if (this._coreDeform < 0.01) {
+            if (this._coreDeformed) {
+                // Snap cleanly back to the base sphere once the fade ends.
+                const position = this.vizCore.geometry.attributes.position;
+                for (let i = 0; i < position.array.length; i++) {
+                    position.array[i] = this._coreDirs[i] * this._coreRadius;
+                }
+                position.needsUpdate = true;
+                this.vizCore.geometry.computeVertexNormals();
+                this._coreDeformed = false;
+            }
+            return;
+        }
+        this._coreDeformed = true;
+
+        // Band levels: bass swells the whole blob, treble sharpens ripples.
+        let bass = average;
+        let treble = average;
+        if (spectrum) {
+            let low = 0, high = 0;
+            const split = Math.floor(spectrum.length / 4);
+            for (let i = 0; i < split; i++) low += spectrum[i];
+            for (let i = split; i < spectrum.length; i++) high += spectrum[i];
+            bass = low / (split * 255);
+            treble = high / ((spectrum.length - split) * 255);
+        }
+
+        const t = this._vizTime;
+        const deform = this._coreDeform;
+        const swell = deform * bass * 0.3;
+        const ripple = deform * (0.14 + treble * 0.5);
+        const position = this.vizCore.geometry.attributes.position;
+        const dirs = this._coreDirs;
+
+        for (let i = 0; i < position.array.length; i += 3) {
+            const dx = dirs[i], dy = dirs[i + 1], dz = dirs[i + 2];
+            // Three interfering waves at different frequencies/speeds give
+            // an organic, non-repeating wobble.
+            const wave =
+                Math.sin(dx * 4.0 + dy * 2.0 + t * 3.1) +
+                Math.sin(dy * 5.0 + dz * 3.0 - t * 2.3 + 1.7) +
+                Math.sin(dz * 6.0 + dx * 2.5 + t * 2.7 + 3.4);
+            const r = this._coreRadius * (1 + swell + (wave / 3) * ripple);
+            position.array[i] = dx * r;
+            position.array[i + 1] = dy * r;
+            position.array[i + 2] = dz * r;
+        }
+        position.needsUpdate = true;
+        this.vizCore.geometry.computeVertexNormals();
     }
 
     is3DModelFile() {
@@ -931,21 +1079,44 @@ export class FileEntity extends Entity {
         this._updateVisualizer(deltaTime);
     }
 
-    onInteract(event) {
-        if (event.type === 'dblclick') {
-            // Media files play in-world (proximity audio, on-object
-            // controls); everything else opens in a browser tab. Both
-            // paths resolve bytes from memory or the persistent store and
-            // fall back to a peer transfer — so a file whose bytes we
-            // already hold (e.g. a folder child before its async state
-            // upgrade lands) works on the first double-click. Genuinely
-            // remote files start downloading instead.
-            if (this.isMediaFile()) {
-                this.togglePlayback();
-            } else {
-                this.open();
-            }
+    // What double-click does when the object carries no explicit choice
+    // (data.dblClickAction, settable in Properties): images toggle their
+    // low-res privacy state, in-space-viewable documents open in a window,
+    // media plays in-world, everything else opens in a browser tab.
+    defaultDblClickAction() {
+        const mime = (this.data.mimeType || '').toLowerCase();
+        if (mime.startsWith('image/')) return 'hide';
+        if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/pdf') {
+            return 'viewer';
         }
+        if (this.isMediaFile()) return 'play';
+        return 'external';
+    }
+
+    onInteract(event) {
+        if (event.type !== 'dblclick') return;
+
+        const action = this.data.dblClickAction || this.defaultDblClickAction();
+        if (action === 'hide' && this.imagePlane) {
+            this.toggleImageHidden();
+            return;
+        }
+        if (action === 'viewer') {
+            // The viewer window resolves the bytes itself (and starts a
+            // peer download when they're not held locally).
+            this.grid?.modules?.emit('file:open-viewer', { entityId: this.id });
+            return;
+        }
+        if (action === 'play' && this.isMediaFile()) {
+            this.togglePlayback();
+            return;
+        }
+        // External: open() resolves bytes from memory or the persistent
+        // store and falls back to a peer transfer — so a file whose bytes
+        // we already hold (e.g. a folder child before its async state
+        // upgrade lands) opens on the first double-click. Genuinely remote
+        // files start downloading instead.
+        this.open();
     }
 
     async open() {

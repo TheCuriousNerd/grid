@@ -12,7 +12,7 @@ import crypto from 'crypto';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 
-export function startServer(preferredPort = 312, customDataDir = null) {
+export function startServer(preferredPort = 312, customDataDir = null, staticDir = null) {
     const app = express();
 
     // Determine data directory
@@ -36,6 +36,15 @@ export function startServer(preferredPort = 312, customDataDir = null) {
     app.use(cors());
     app.use(bodyParser.json({ limit: '50mb' }));
     app.use(bodyParser.raw({ limit: '50mb', type: 'application/octet-stream' }));
+
+    // Serve the built app (packaged Electron passes dist/). Loading over
+    // http instead of file:// keeps the whole web platform available —
+    // real Workers, fetch of wasm/font assets (pdf.js image decoding),
+    // blob workers — none of which work from file URLs.
+    if (staticDir && fs.existsSync(staticDir)) {
+        app.use(express.static(staticDir));
+        console.log(`Serving app from ${staticDir}`);
+    }
 
     // API Routes
     app.post('/api/storage/save', (req, res) => {

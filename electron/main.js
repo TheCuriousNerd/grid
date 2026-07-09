@@ -20,7 +20,10 @@ let serverPort = 312;
 
 app.whenReady().then(async () => {
     try {
-        const { port } = await startServer(312, dataDir);
+        // The server also serves the built app (dist/) so the window loads
+        // over http://localhost instead of file:// — file URLs can't spawn
+        // Workers or fetch wasm/font assets (pdf.js image decoding).
+        const { port } = await startServer(312, dataDir, path.join(__dirname, '../dist'));
         serverPort = port;
         console.log(`Background server started on port ${port}`);
     } catch (e) {
@@ -46,6 +49,9 @@ const createWindow = () => {
             // Keep rAF/timers running while minimized or unfocused so the
             // engine loop, presence, and sync stay live in the background.
             backgroundThrottling: false,
+            // Chromium's built-in PDF viewer (used by the file viewer's
+            // iframe fallback) is a plugin and is disabled by default.
+            plugins: true,
         },
     });
 
@@ -55,7 +61,9 @@ const createWindow = () => {
     if (process.env.npm_lifecycle_event === 'electron') {
         win.loadURL('http://localhost:5173' + queryInfo);
     } else {
-        win.loadFile(path.join(__dirname, '../dist/index.html'), { search: queryInfo });
+        // Production: the bundled server serves dist/ (see whenReady) —
+        // loading over http keeps Workers and asset fetches working.
+        win.loadURL(`http://localhost:${serverPort}/index.html` + queryInfo);
     }
 };
 
