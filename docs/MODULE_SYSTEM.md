@@ -389,16 +389,19 @@ Settings → Modules → core.physics
 
 ```javascript
 export default {
-  // Called when module is first loaded
-  async onLoad(grid) {
+  // Called when module is first loaded. `ctx` tracks registrations for
+  // auto-cleanup and carries ctx.previousState on hot reload — see
+  // HOT_RELOAD.md, "Writing hot-reload-safe modules".
+  async onLoad(grid, ctx) {
     this.grid = grid;
     
     // Initialize your module
     await this.setup();
   },
   
-  // Called when module is being unloaded
-  async onUnload(grid) {
+  // Called when module is being unloaded. On a hot reload
+  // (reloading=true), return state for the next instance to adopt.
+  async onUnload(grid, { reloading }) {
     // Cleanup resources
     await this.cleanup();
   },
