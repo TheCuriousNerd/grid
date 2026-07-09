@@ -59,17 +59,53 @@ export class FileManager {
             }
         }
 
-        const result = await storage.api.gcBlobs(Array.from(keep));
+        // Saved inventories reference blobs too — every profile's, and
+        // format-agnostically (any nested `hash` field), so this holds even
+        // when core.inventory isn't loaded.
+        const files = await storage.api.listFiles?.() || [];
+        for (const name of files) {
+            if (!/^inventory_[A-Za-z0-9]*\.json$/.test(name)) continue;
+            this._collectHashesDeep(await storage.api.readFile?.(name), keep);
+        }
+
+        // Live modules add in-memory references (or veto the run by
+        // returning null if they can't answer yet).
+        const keepFinal = this.grid.hooks?.filter
+            ? await this.grid.hooks.filter('files:gc-keep', keep)
+            : keep;
+        if (keepFinal === null) {
+            console.log('[Files] Blob GC skipped (vetoed by a files:gc-keep hook)');
+            return;
+        }
+
+        const result = await storage.api.gcBlobs(Array.from(keepFinal));
         if (result?.deleted > 0) {
             console.log(`[Files] Blob GC removed ${result.deleted} orphaned blob(s)`);
+        }
+    }
+
+    // Collect every SHA-256-looking `hash` field anywhere in a JSON tree.
+    _collectHashesDeep(node, keep) {
+        if (!node || typeof node !== 'object') return;
+        if (typeof node.hash === 'string' && /^[0-9a-f]{64}$/.test(node.hash)) {
+            keep.add(node.hash);
+        }
+        for (const value of Object.values(node)) {
+            if (value && typeof value === 'object') this._collectHashesDeep(value, keep);
         }
     }
 
     _setupDragDrop() {
         // Handlers are kept so destroy() can remove them — otherwise a
         // reloaded module handles every OS file drop twice.
+        // Inventory-item drags are handled by core.inventory, not the OS
+        // file drop zone.
+        const isInventoryDrag = (e) =>
+            e.dataTransfer?.types?.includes?.('application/x-grid-inventory');
+
         this._dropHandlers = {
             dragover: (e) => {
+                if (isInventoryDrag(e)) return;
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'copy';
                 this._showDropZone(e);
@@ -81,6 +117,7 @@ export class FileManager {
                 }
             },
             drop: async (e) => {
+                if (isInventoryDrag(e)) return;
                 e.preventDefault();
                 this._hideDropZone();
                 await this._handleDrop(e);

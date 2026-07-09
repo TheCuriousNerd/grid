@@ -155,6 +155,7 @@ export class StorageManager {
             discoverable: true,
             startupLocation: 'layer0',
             doubleClickMouseLook: true,
+            inventoryCopyOnDragOut: false,
             friends: [],
             friendRequests: {
                 incoming: {},
