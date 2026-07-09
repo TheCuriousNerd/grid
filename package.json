@@ -12,6 +12,7 @@
         "server": "node server/server.js",
         "mvp": "npm run electron:dev",
         "smoke:test": "GRID_DISABLE_P2P=true node scripts/smoke-test.mjs",
+        "test:widgets": "node --test test/widget-manager.test.mjs",
         "build": "vite build",
         "preview": "vite preview",
         "electron": "concurrently -k \"vite\" \"wait-on tcp:5173 && electron electron/main.js\"",

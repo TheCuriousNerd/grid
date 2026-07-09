@@ -11,15 +11,19 @@
  * Pure presentation: state and logic live in NetworkManager (`this.net`),
  * which calls back into this class via thin delegation stubs.
  */
+const NETWORK_STATUS_WIDGET_KIND = 'core.network:status';
+const NETWORK_STATUS_WIDGET_ID = 'core.network:status';
+
 export class NetworkPanel {
     // Live module lookups (never cached): hot-swapped modules are always current.
     get ui() { return this.grid.modules.get('core.ui'); }
     get windowManager() { return this.ui?.windowManager; }
+    get widgetManager() { return this.ui?.widgetManager; }
+    get statusWidget() { return this.widgetManager?.get(NETWORK_STATUS_WIDGET_ID); }
 
     constructor(networkManager) {
         this.net = networkManager;
         this.grid = networkManager.grid;
-        this.statusWidget = null;
     }
 
     init() {
@@ -45,7 +49,8 @@ export class NetworkPanel {
             input.api.off('toggleNetworkPanel', this._toggleHandler);
             this._toggleHandler = null;
         }
-        this.statusWidget?.remove();
+        this.widgetManager?.unregisterKind(NETWORK_STATUS_WIDGET_KIND);
+        document.getElementById('grid-network-styles')?.remove();
         for (const win of [...(this.windowManager?.windows || [])]) {
             if (win.kind === 'network' || win.kind === 'network-diagnostics') win.close();
         }
@@ -310,35 +315,30 @@ export class NetworkPanel {
     }
 
     updateStatusWidget() {
-        if (this.statusWidget) {
-            const dot = this.statusWidget.querySelector('.gn-widget-dot');
-            const sub = this.statusWidget.querySelector('.gn-widget-sub');
+        let tone = 'success';
+        let text = 'Good connection';
 
-            let color = '#00e676';
-            let text = 'Good connection';
-
-            if (this.net.connectionStatus === 'reconnecting' || this.net.connectionStatus === 'connecting') {
-                color = '#ffb300';
-                if (this.net.nextReconnectAt) {
-                    const seconds = Math.max(0, Math.round((this.net.nextReconnectAt - Date.now()) / 1000));
-                    text = `Retrying in ${seconds}s`;
-                } else {
-                    text = 'Reconnecting...';
-                }
-            } else if (this.net.connectionStatus === 'unstable' || this.net.connectionHealth === 'unstable') {
-                color = '#ff9800';
-                text = 'Unstable link';
-            } else if (this.net.connectionStatus === 'disconnected') {
-                color = '#ef4444';
-                text = 'Disconnected';
-            } else if (this.net.metrics.latencyMs !== null) {
-                text = `${this.net.metrics.latencyMs} ms, ${this.net.metrics.packetLoss}% loss`;
+        if (this.net.connectionStatus === 'reconnecting' || this.net.connectionStatus === 'connecting') {
+            tone = 'warning';
+            if (this.net.nextReconnectAt) {
+                const seconds = Math.max(0, Math.round((this.net.nextReconnectAt - Date.now()) / 1000));
+                text = `Retrying in ${seconds}s`;
+            } else {
+                text = 'Reconnecting...';
             }
-
-            dot.style.background = color;
-            dot.style.boxShadow = `0 0 10px ${color}`;
-            sub.textContent = text;
+        } else if (this.net.connectionStatus === 'unstable' || this.net.connectionHealth === 'unstable') {
+            tone = 'warning';
+            text = 'Unstable link';
+        } else if (this.net.connectionStatus === 'disconnected') {
+            tone = 'danger';
+            text = 'Disconnected';
+        } else if (this.net.metrics.latencyMs !== null) {
+            text = `${this.net.metrics.latencyMs} ms, ${this.net.metrics.packetLoss}% loss`;
         }
+
+        // Resolve the handle live: core.ui may have hot-reloaded and rebuilt
+        // the widget while core.network stayed loaded.
+        this.statusWidget?.setStatus(text, tone);
 
         // Mirror status into every open network window.
         document.querySelectorAll('.gn-conn-status').forEach((el) => this._renderStatusInto(el));
@@ -351,26 +351,48 @@ export class NetworkPanel {
     // --- Status widget (top of screen) ---
 
     createStatusWidget() {
-        if (!this.ui?.api || this.statusWidget) return;
+        if (!this.ui?.api || !this.widgetManager) return;
 
-        this.statusWidget = document.createElement('div');
-        this.statusWidget.className = 'gn-status-widget';
-        this.statusWidget.innerHTML = `
-            <div class="gn-widget-dot"></div>
-            <div class="gn-widget-text">
-                <div class="gn-widget-title">Network</div>
-                <div class="gn-widget-sub">Connecting...</div>
-            </div>
-            <div class="gn-widget-actions">
-                <button class="gn-widget-btn primary" id="gn-retry-now">Retry</button>
-                <button class="gn-widget-btn" id="gn-open-diagnostics">Details</button>
-            </div>
-        `;
+        this._hadStatusWidgetLayout = this.widgetManager.hasSavedState(NETWORK_STATUS_WIDGET_ID);
 
-        this.statusWidget.querySelector('#gn-open-diagnostics').onclick = () => this.toggleDiagnostics(true);
-        this.statusWidget.querySelector('#gn-retry-now').onclick = () => this.net.retryConnection();
+        this.widgetManager.registerKind(
+            NETWORK_STATUS_WIDGET_KIND,
+            () => ({
+                title: 'Network',
+                status: { text: 'Connecting...', tone: 'warning' },
+                width: 420,
+                collapsible: false,
+                dismissible: true,
+                onCreate: () => this.updateStatusWidget(),
+                actions: [
+                    {
+                        id: 'retry',
+                        label: 'Retry',
+                        variant: 'primary',
+                        onClick: () => this.net.retryConnection()
+                    },
+                    {
+                        id: 'details',
+                        label: 'Details',
+                        onClick: () => this.toggleDiagnostics(true)
+                    }
+                ]
+            }),
+            {
+                owner: this.grid.moduleId || 'core.network',
+                replace: true,
+                label: 'Network status',
+                description: 'Connection health, latency, retry, and diagnostics.',
+                defaultPlacement: 'top-center',
+                defaultVisible: true
+            }
+        );
 
-        this.ui.api.addElement(this.statusWidget);
+        this.widgetManager.create({
+            id: NETWORK_STATUS_WIDGET_ID,
+            kind: NETWORK_STATUS_WIDGET_KIND,
+            params: {}
+        });
         this.updateStatusWidget();
     }
 
@@ -379,7 +401,11 @@ export class NetworkPanel {
     _applyWidgetSetting() {
         const storage = this.grid.modules.get('core.storage');
         storage?.api?.getUserSettings?.().then((settings) => {
-            this.setWidgetVisible(settings?.showNetworkWidget !== false);
+            // One-time compatibility for installs that predate WidgetManager.
+            // Once a layout entry exists, the manager's per-profile state wins.
+            if (!this._hadStatusWidgetLayout) {
+                this.setWidgetVisible(settings?.showNetworkWidget !== false);
+            }
         }).catch(() => {});
 
         this.grid.modules.on('settings:changed', ({ key, value }) => {
@@ -388,9 +414,7 @@ export class NetworkPanel {
     }
 
     setWidgetVisible(visible) {
-        if (this.statusWidget) {
-            this.statusWidget.style.display = visible ? '' : 'none';
-        }
+        this.widgetManager?.setVisible(NETWORK_STATUS_WIDGET_ID, visible);
     }
 
     // --- Diagnostics window ---
@@ -518,16 +542,12 @@ export class NetworkPanel {
 
     toggleFriends() {
         const ui = this.grid.modules.get('core.ui');
-        if (ui?.friendsList) {
-            ui.friendsList.toggle();
-        }
+        if (!ui?.api?.toggleWidget?.('core.ui:friends')) ui?.friendsList?.toggle();
     }
 
     toggleParty() {
         const ui = this.grid.modules.get('core.ui');
-        if (ui?.partyHUD) {
-            ui.partyHUD.toggle();
-        }
+        if (!ui?.api?.toggleWidget?.('core.ui:party')) ui?.partyHUD?.toggle();
     }
 
     renderQualityBadge(level) {
@@ -796,54 +816,6 @@ export class NetworkPanel {
             .gn-connection-pill:hover {
                 background: rgba(99, 102, 241, 0.2);
                 box-shadow: 0 4px 16px rgba(99, 102, 241, 0.25);
-            }
-
-            .gn-status-widget {
-                position: absolute;
-                top: 20px;
-                left: 50%;
-                transform: translateX(-50%);
-                background: rgba(12, 12, 18, 0.85);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 12px;
-                padding: 10px 14px;
-                display: flex;
-                align-items: center;
-                gap: 10px;
-                color: #fff;
-                font-family: 'Inter', sans-serif;
-                backdrop-filter: blur(16px);
-                box-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
-            }
-
-            .gn-widget-dot {
-                width: 10px;
-                height: 10px;
-                border-radius: 50%;
-                box-shadow: 0 0 10px currentColor;
-            }
-
-            .gn-widget-text {
-                display: flex;
-                flex-direction: column;
-                gap: 2px;
-            }
-
-            .gn-widget-title {
-                font-size: 12px;
-                font-weight: 700;
-                letter-spacing: 0.3px;
-            }
-
-            .gn-widget-sub {
-                font-size: 11px;
-                color: rgba(255, 255, 255, 0.7);
-            }
-
-            .gn-widget-actions {
-                margin-left: auto;
-                display: flex;
-                gap: 8px;
             }
 
             .gn-widget-btn {

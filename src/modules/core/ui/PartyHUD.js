@@ -1,3 +1,6 @@
+const PARTY_WIDGET_KIND = 'core.ui:party';
+const PARTY_WIDGET_ID = 'core.ui:party';
+
 export class PartyHUD {
     // Live module lookups (never cached): hot-swapped modules are always current.
     get party() { return this.grid.modules.get('core.spaces')?.party; }
@@ -7,27 +10,28 @@ export class PartyHUD {
 
     constructor(grid) {
         this.grid = grid;
-        this.uiManager = null;
+        this.widgetManager = null;
         this.uiApi = null;
-        this.container = null;
-        this.header = null;
+        this.widget = null;
         this.list = null;
         this.status = null;
-        this.visible = true;
         this.activeParty = null;
 
         this._onPartyUpdate = this._onPartyUpdate.bind(this);
     }
 
-    init(uiManager, uiApi) {
-        this.uiManager = uiManager;
+    init(widgetManager, uiApi) {
+        this.widgetManager = widgetManager;
         this.uiApi = uiApi;
 
-        if (!this.party) return;
-
-        this._createUI();
-        this._attachListeners();
-        this._render(this.party.getParty());
+        if (this.party) {
+            this._start();
+        } else {
+            // core.ui loads before core.spaces during boot.
+            this.grid.modules.on?.('module:loaded', ({ id }) => {
+                if (id === 'core.spaces') this._start();
+            });
+        }
     }
 
     destroy() {
@@ -36,29 +40,29 @@ export class PartyHUD {
             this.party.off('party:activity', this._onPartyUpdate);
             this.party.off('party:invite', this._onPartyUpdate);
         }
-        if (this.container && this.uiManager) {
-            this.uiManager.removeElement(this.container);
-        }
+        document.getElementById('party-hud-styles')?.remove();
+        this.widgetManager?.unregisterKind(PARTY_WIDGET_KIND);
+        this.widget = null;
+        this.widgetManager = null;
     }
 
     toggle() {
-        if (!this.container) return;
-        this.visible = !this.visible;
-        this.container.style.display = this.visible ? 'flex' : 'none';
+        this.widget?.toggle();
     }
 
     show() {
-        if (this.container) {
-            this.visible = true;
-            this.container.style.display = 'flex';
-        }
+        this.widget?.show();
     }
 
     hide() {
-        if (this.container) {
-            this.visible = false;
-            this.container.style.display = 'none';
-        }
+        this.widget?.hide();
+    }
+
+    _start() {
+        if (this.widget || !this.party || !this.widgetManager) return;
+        this._createUI();
+        this._attachListeners();
+        this._render(this.party.getParty());
     }
 
     _attachListeners() {
@@ -72,55 +76,59 @@ export class PartyHUD {
     }
 
     _createUI() {
-        this.container = document.createElement('div');
-        this.container.className = 'party-hud';
-
-        const header = document.createElement('div');
-        header.className = 'party-hud__header';
-        this.header = header;
-
-        const title = document.createElement('div');
-        title.className = 'party-hud__title';
-        title.textContent = 'Party';
-        header.appendChild(title);
-
-        const actions = document.createElement('div');
-        actions.className = 'party-hud__actions';
-
-        const inviteBtn = document.createElement('button');
-        inviteBtn.className = 'party-hud__btn';
-        inviteBtn.textContent = 'Invite';
-        inviteBtn.onclick = () => this._showInviteMenu(inviteBtn);
-        actions.appendChild(inviteBtn);
-
-        const muteBtn = document.createElement('button');
-        muteBtn.className = 'party-hud__btn';
-        muteBtn.textContent = 'Group Mute';
-        muteBtn.onclick = () => {
-            const enabled = !this.activeParty?.controls?.groupMute;
-            this.party.setGroupMute(enabled);
-        };
-        actions.appendChild(muteBtn);
-
-        header.appendChild(actions);
-
-        const status = document.createElement('div');
-        status.className = 'party-hud__status';
-        this.status = status;
-
-        const list = document.createElement('div');
-        list.className = 'party-hud__list';
-        this.list = list;
-
-        this.container.appendChild(header);
-        this.container.appendChild(status);
-        this.container.appendChild(list);
-
         this._injectStyles();
+        this.widgetManager.registerKind(
+            PARTY_WIDGET_KIND,
+            () => this._buildWidgetOptions(),
+            {
+                owner: this.grid.moduleId || 'core.ui',
+                replace: true,
+                label: 'Party',
+                description: 'Party members, activity, invites, and group voice controls.',
+                defaultPlacement: 'top-left',
+                defaultVisible: true
+            }
+        );
+        this.widget = this.widgetManager.create({
+            id: PARTY_WIDGET_ID,
+            kind: PARTY_WIDGET_KIND,
+            params: {}
+        });
+    }
 
-        if (this.uiManager) {
-            this.uiManager.addElement(this.container);
-        }
+    _buildWidgetOptions() {
+        const content = document.createElement('div');
+        content.className = 'party-hud__content';
+
+        this.status = document.createElement('div');
+        this.status.className = 'party-hud__status';
+        this.list = document.createElement('div');
+        this.list.className = 'party-hud__list';
+        content.append(this.status, this.list);
+
+        return {
+            title: 'Party',
+            content,
+            width: 320,
+            collapsible: true,
+            dismissible: true,
+            className: 'party-hud',
+            actions: [
+                {
+                    id: 'invite',
+                    label: 'Invite',
+                    onClick: (event) => this._showInviteMenu(event.currentTarget)
+                },
+                {
+                    id: 'group-mute',
+                    label: 'Group mute',
+                    onClick: () => {
+                        const enabled = !this.activeParty?.controls?.groupMute;
+                        this.party.setGroupMute(enabled);
+                    }
+                }
+            ]
+        };
     }
 
     _render(party) {
@@ -205,56 +213,6 @@ export class PartyHUD {
         const style = document.createElement('style');
         style.id = 'party-hud-styles';
         style.textContent = `
-            .party-hud {
-                position: absolute;
-                top: 20px;
-                left: 20px;
-                width: 320px;
-                background: rgba(10, 12, 20, 0.7);
-                backdrop-filter: blur(12px);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 12px;
-                padding: 12px;
-                color: #fff;
-                font-family: 'Inter', system-ui, sans-serif;
-                pointer-events: auto;
-                z-index: 1001;
-            }
-
-            .party-hud__header {
-                display: flex;
-                justify-content: space-between;
-                align-items: center;
-                margin-bottom: 8px;
-            }
-
-            .party-hud__title {
-                font-weight: 600;
-                letter-spacing: 0.5px;
-                color: rgba(255, 255, 255, 0.9);
-            }
-
-            .party-hud__actions {
-                display: flex;
-                gap: 6px;
-            }
-
-            .party-hud__btn {
-                background: rgba(255, 255, 255, 0.08);
-                border: 1px solid rgba(255, 255, 255, 0.12);
-                border-radius: 8px;
-                color: #fff;
-                padding: 6px 10px;
-                font-size: 12px;
-                cursor: pointer;
-                transition: all 0.2s ease;
-            }
-
-            .party-hud__btn:hover {
-                border-color: rgba(255, 255, 255, 0.24);
-                background: rgba(255, 255, 255, 0.12);
-            }
-
             .party-hud__status {
                 font-size: 12px;
                 color: rgba(255, 255, 255, 0.7);
