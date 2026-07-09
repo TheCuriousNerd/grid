@@ -2,11 +2,24 @@ import { NetworkManager } from './NetworkManager.js';
 import { RoomChatManager } from './RoomChatManager.js';
 
 export default {
-    async onLoad(grid) {
+    async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.network loading...');
 
         this.manager = new NetworkManager(grid);
+
+        // Hot reload: listeners other modules registered on the previous
+        // manager (presence, voice, files, chat, users, permissions) are
+        // re-attached BEFORE init() so they see the reconnection events.
+        const previous = ctx?.previousState;
+        if (previous?.netListeners) {
+            for (const [event, handlers] of previous.netListeners) {
+                for (const handler of handlers) {
+                    this.manager.on(event, handler);
+                }
+            }
+        }
+
         await this.manager.init();
 
         // Bind all API methods BEFORE initializing ChatManager
@@ -44,8 +57,48 @@ export default {
 
         // Initialize room chat AFTER API methods are bound
         this.chat = new RoomChatManager(grid);
+        if (previous?.chatListeners) {
+            for (const [event, handlers] of previous.chatListeners) {
+                for (const handler of handlers) {
+                    this.chat.on(event, handler);
+                }
+            }
+        }
         await this.chat.init();
         this.api.chat = this.chat.getPublicAPI();
+    },
+
+    // Closes the socket without triggering auto-reconnect and stops
+    // timers. On a hot reload, foreign listeners on the manager's emitter
+    // and the chat emitter are captured (after our own internal handlers
+    // detach) and re-attached by the next instance.
+    onUnload(grid, { reloading } = {}) {
+        // Chat detaches its own manager listeners first, so the captured
+        // sets below contain only foreign handlers.
+        this.chat?.destroy?.();
+
+        let state;
+        if (reloading && this.manager) {
+            state = {
+                netListeners: new Map(
+                    [...this.manager.eventListeners]
+                        .filter(([, handlers]) => handlers.size > 0)
+                        .map(([event, handlers]) => [event, new Set(handlers)])
+                ),
+                chatListeners: this.chat
+                    ? new Map(
+                        [...this.chat.listeners]
+                            .filter(([, handlers]) => handlers.size > 0)
+                            .map(([event, handlers]) => [event, new Set(handlers)])
+                    )
+                    : null,
+            };
+        }
+
+        this.manager?.destroy();
+        this.manager = null;
+        this.chat = null;
+        return state;
     },
 
     api: {

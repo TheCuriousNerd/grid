@@ -66,25 +66,58 @@ export class FileManager {
     }
 
     _setupDragDrop() {
-        // Set up drag and drop on the document
-        document.addEventListener('dragover', (e) => {
-            e.preventDefault();
-            e.dataTransfer.dropEffect = 'copy';
-            this._showDropZone(e);
-        });
-
-        document.addEventListener('dragleave', (e) => {
-            // Only hide if leaving the window
-            if (e.relatedTarget === null) {
+        // Handlers are kept so destroy() can remove them — otherwise a
+        // reloaded module handles every OS file drop twice.
+        this._dropHandlers = {
+            dragover: (e) => {
+                e.preventDefault();
+                e.dataTransfer.dropEffect = 'copy';
+                this._showDropZone(e);
+            },
+            dragleave: (e) => {
+                // Only hide if leaving the window
+                if (e.relatedTarget === null) {
+                    this._hideDropZone();
+                }
+            },
+            drop: async (e) => {
+                e.preventDefault();
                 this._hideDropZone();
+                await this._handleDrop(e);
             }
-        });
+        };
 
-        document.addEventListener('drop', async (e) => {
-            e.preventDefault();
-            this._hideDropZone();
-            await this._handleDrop(e);
-        });
+        for (const [event, handler] of Object.entries(this._dropHandlers)) {
+            document.addEventListener(event, handler);
+        }
+    }
+
+    destroy() {
+        if (this._dropHandlers) {
+            for (const [event, handler] of Object.entries(this._dropHandlers)) {
+                document.removeEventListener(event, handler);
+            }
+            this._dropHandlers = null;
+        }
+
+        const network = this.grid.modules.get('core.network');
+        if (network?.api?.off && this._transferHandlers) {
+            for (const [event, handler] of Object.entries(this._transferHandlers)) {
+                network.api.off(event, handler);
+            }
+        }
+        this._transferHandlers = null;
+
+        clearTimeout(this.gcTimer);
+        // Fail in-flight downloads properly so their file entities don't
+        // stay stuck showing transfer progress.
+        for (const requestId of [...this.transfers.keys()]) {
+            this._failTransfer(requestId, 'files module unloaded');
+        }
+
+        this.dropZone?.remove();
+        this.dropZone = null;
+        this.eventListeners.clear();
     }
 
     _showDropZone(e) {
@@ -576,10 +609,21 @@ export class FileManager {
             return;
         }
 
+        // Handlers are kept so destroy() can unhook them from the network
+        // module's private emitter — a reloaded files module must not
+        // serve every transfer request twice.
+        this._transferHandlers = {};
+
         // Provider side: serve bytes for content we hold, by hash.
-        network.api.on('file-fetch-request', async (data) => {
+        this._transferHandlers['file-fetch-request'] = async (data) => {
             const { requestId, hash, fromPeerId } = data || {};
             if (!requestId || !fromPeerId) return;
+
+            // Resolve live: this handler is carried across core.network
+            // reloads, so the `network` captured at registration time may
+            // belong to a replaced module instance.
+            const net = this.grid.modules.get('core.network');
+            if (!net?.api?.sendMessage) return;
 
             // Memory first, then the persistent blob store (survives restarts).
             let blob = hash ? this.blobsByHash.get(hash) : null;
@@ -588,7 +632,7 @@ export class FileManager {
                 if (blob) this.blobsByHash.set(hash, blob);
             }
             if (!blob) {
-                network.api.sendMessage(fromPeerId, {
+                net.api.sendMessage(fromPeerId, {
                     type: 'file-fetch-response',
                     requestId,
                     ok: false,
@@ -600,7 +644,7 @@ export class FileManager {
             const buffer = new Uint8Array(await blob.arrayBuffer());
             const total = Math.max(1, Math.ceil(buffer.byteLength / TRANSFER_CHUNK_BYTES));
 
-            network.api.sendMessage(fromPeerId, {
+            net.api.sendMessage(fromPeerId, {
                 type: 'file-fetch-response',
                 requestId,
                 ok: true,
@@ -610,7 +654,7 @@ export class FileManager {
 
             for (let seq = 0; seq < total; seq++) {
                 const chunk = buffer.subarray(seq * TRANSFER_CHUNK_BYTES, (seq + 1) * TRANSFER_CHUNK_BYTES);
-                network.api.sendMessage(fromPeerId, {
+                net.api.sendMessage(fromPeerId, {
                     type: 'file-fetch-chunk',
                     requestId,
                     seq,
@@ -618,10 +662,10 @@ export class FileManager {
                     data: this._bytesToBase64(chunk)
                 });
             }
-        });
+        };
 
         // Requester side: header then ordered chunks (WS relay preserves order).
-        network.api.on('file-fetch-response', (data) => {
+        this._transferHandlers['file-fetch-response'] = (data) => {
             const transfer = this.transfers.get(data?.requestId);
             if (!transfer) return;
 
@@ -632,9 +676,9 @@ export class FileManager {
 
             transfer.total = data.total;
             transfer.size = data.size;
-        });
+        };
 
-        network.api.on('file-fetch-chunk', (data) => {
+        this._transferHandlers['file-fetch-chunk'] = (data) => {
             const transfer = this.transfers.get(data?.requestId);
             if (!transfer) return;
 
@@ -652,7 +696,11 @@ export class FileManager {
                     this._failTransfer(data.requestId, 'failed to assemble file');
                 });
             }
-        });
+        };
+
+        for (const [event, handler] of Object.entries(this._transferHandlers)) {
+            network.api.on(event, handler);
+        }
     }
 
     async requestTransfer(fileId, providerPublicKey) {

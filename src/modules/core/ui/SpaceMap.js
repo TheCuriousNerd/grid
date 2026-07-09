@@ -21,7 +21,8 @@ export class SpaceMap {
         const input = this.grid.modules.get('core.input');
         if (input?.api) {
             input.api.bind('KeyM', 'toggleSpaceMap');
-            input.api.on('toggleSpaceMap', () => this.toggle());
+            this._toggleHandler = () => this.toggle();
+            input.api.on('toggleSpaceMap', this._toggleHandler);
         }
 
         this.windowManager?.registerKind?.('space-map', () => this._buildOptions());
@@ -35,6 +36,15 @@ export class SpaceMap {
         this.grid.modules.on('layer:renamed', refresh);
         this.grid.modules.on('context:changed', refresh);
         this.grid.modules.on('space:loaded', refresh);
+    }
+
+    destroy() {
+        const input = this.grid.modules.get('core.input');
+        if (input?.api && this._toggleHandler) {
+            input.api.off('toggleSpaceMap', this._toggleHandler);
+            this._toggleHandler = null;
+        }
+        document.getElementById('space-map-styles')?.remove();
     }
 
     toggle() {

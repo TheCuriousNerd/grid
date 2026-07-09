@@ -1,7 +1,13 @@
 export class ChatPanel {
+    // Live lookup (never cached): survives a core.network hot reload.
+    get chat() {
+        const network = this.grid.modules.get('core.network');
+        if (!network?.chat) return null;
+        return network.chat.getPublicAPI ? network.chat.getPublicAPI() : network.chat;
+    }
+
     constructor(grid) {
         this.grid = grid;
-        this.chat = null;
         this.container = null;
         this.messageList = null;
         this.input = null;
@@ -28,14 +34,24 @@ export class ChatPanel {
     async _waitForChatManager() {
         // UI loads before network, so wait until chat is available
         for (let i = 0; i < 30; i++) {
-            const network = this.grid.modules.get('core.network');
-            if (network?.chat) {
-                this.chat = network.chat.getPublicAPI ? network.chat.getPublicAPI() : network.chat;
-                return;
-            }
+            if (this._destroyed) return;
+            if (this.chat) return;
             await new Promise(res => setTimeout(res, 100));
         }
         console.error('[ChatPanel] Failed to find chat manager after waiting');
+    }
+
+    destroy() {
+        this._destroyed = true; // stops the _waitForChatManager poll
+        if (this._onRoomUpdate) {
+            this.chat?.off?.('room-update', this._onRoomUpdate);
+            this._onRoomUpdate = null;
+        }
+        this.toggleButton?.remove();
+        this.container?.remove();
+        this.toggleButton = null;
+        this.container = null;
+        document.getElementById('chat-panel-styles')?.remove();
     }
 
     _buildToggle() {
@@ -94,13 +110,16 @@ export class ChatPanel {
     }
 
     _bindEvents() {
-        this.chat.on('room-update', ({ message, remote } = {}) => {
+        // Kept so destroy() can unhook it from the chat emitter (which
+        // outlives this panel across ui reloads via listener carry-over).
+        this._onRoomUpdate = ({ message, remote } = {}) => {
             if (!this.expanded && remote) {
                 this.unreadCount++;
                 this._updateUnread();
             }
             this.render();
-        });
+        };
+        this.chat.on('room-update', this._onRoomUpdate);
 
         // Chat room follows the active layer unless the user picked one manually
         this.grid.modules.on('layer:changed', () => {

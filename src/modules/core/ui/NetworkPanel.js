@@ -12,17 +12,17 @@
  * which calls back into this class via thin delegation stubs.
  */
 export class NetworkPanel {
+    // Live module lookups (never cached): hot-swapped modules are always current.
+    get ui() { return this.grid.modules.get('core.ui'); }
+    get windowManager() { return this.ui?.windowManager; }
+
     constructor(networkManager) {
         this.net = networkManager;
         this.grid = networkManager.grid;
-        this.ui = null;
-        this.windowManager = null;
         this.statusWidget = null;
     }
 
     init() {
-        this.ui = this.grid.modules.get('core.ui');
-        this.windowManager = this.ui?.windowManager;
 
         this.injectStyles();
         this.createStatusWidget();
@@ -34,11 +34,17 @@ export class NetworkPanel {
         const input = this.grid.modules.get('core.input');
         if (input?.api) {
             input.api.bind('KeyN', 'toggleNetworkPanel');
-            input.api.on('toggleNetworkPanel', () => this.toggle());
+            this._toggleHandler = () => this.toggle();
+            input.api.on('toggleNetworkPanel', this._toggleHandler);
         }
     }
 
     destroy() {
+        const input = this.grid.modules.get('core.input');
+        if (input?.api && this._toggleHandler) {
+            input.api.off('toggleNetworkPanel', this._toggleHandler);
+            this._toggleHandler = null;
+        }
         this.statusWidget?.remove();
         for (const win of [...(this.windowManager?.windows || [])]) {
             if (win.kind === 'network' || win.kind === 'network-diagnostics') win.close();

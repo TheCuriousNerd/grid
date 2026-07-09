@@ -1,4 +1,13 @@
 export class PartyManager {
+    // Live module lookups (never cached): hot-swapped modules are always current.
+    get network() { return this.grid.modules.get('core.network'); }
+    get users() { return this.grid.modules.get('core.users'); }
+    get ui() { return this.grid.modules.get('core.ui'); }
+    get voice() { return this.grid.modules.get('core.voice'); }
+    get presence() { return this.grid.modules.get('core.presence'); }
+    get spaces() { return this.grid.modules.get('core.spaces'); }
+    get storage() { return this.grid.modules.get('core.storage'); }
+
     constructor(grid) {
         this.grid = grid;
 
@@ -14,18 +23,43 @@ export class PartyManager {
         this._onPresenceUpdate = this._onPresenceUpdate.bind(this);
     }
 
-    async init() {
-        this.network = this.grid.modules.get('core.network');
-        this.users = this.grid.modules.get('core.users');
-        this.ui = this.grid.modules.get('core.ui');
-        this.voice = this.grid.modules.get('core.voice');
-        this.presence = this.grid.modules.get('core.presence');
-        this.spaces = this.grid.modules.get('core.spaces');
-        this.storage = this.grid.modules.get('core.storage');
+    // previous: party state carried across a hot reload — membership and
+    // foreign listeners (e.g. PartyHUD's) survive the swap.
+    async init(previous = null) {
+        if (previous) {
+            this.party = previous.party;
+            this.pendingInvites = previous.pendingInvites;
+            this.eventListeners = previous.eventListeners;
+        }
 
         await this._loadFriends();
         this._bindNetwork();
         this._bindPresence();
+    }
+
+    captureState() {
+        return {
+            party: this.party,
+            pendingInvites: this.pendingInvites,
+            eventListeners: this.eventListeners,
+        };
+    }
+
+    destroy() {
+        if (this._renderTimer) {
+            cancelAnimationFrame(this._renderTimer);
+            this._renderTimer = null;
+        }
+        if (this.network?.api?.off) {
+            this.network.api.off('message', this._onNetworkMessage);
+            this.network.api.off('broadcast', this._onNetworkBroadcast);
+            if (this._onPeerLeft) this.network.api.off('peer-left', this._onPeerLeft);
+        }
+        if (this.presence?.api?.off) {
+            this.presence.api.off('presence-update', this._onPresenceUpdate);
+            this.presence.api.off('user-enter', this._onPresenceUpdate);
+            if (this._onPresenceLeave) this.presence.api.off('user-leave', this._onPresenceLeave);
+        }
     }
 
     // --- Party lifecycle ---
@@ -266,26 +300,28 @@ export class PartyManager {
         if (!this.network?.api) return;
         this.network.api.on('message', this._onNetworkMessage);
         this.network.api.on('broadcast', this._onNetworkBroadcast);
-        this.network.api.on('peer-left', ({ publicKey }) => {
+        this._onPeerLeft = ({ publicKey }) => {
             if (publicKey && this.party?.members?.has(publicKey)) {
                 const member = this.party.members.get(publicKey);
                 this.party.members.set(publicKey, { ...member, online: false, lastSeen: Date.now() });
                 this._scheduleEmit('party:update');
             }
-        });
+        };
+        this.network.api.on('peer-left', this._onPeerLeft);
     }
 
     _bindPresence() {
         if (!this.presence?.api) return;
         this.presence.api.on('presence-update', this._onPresenceUpdate);
         this.presence.api.on('user-enter', this._onPresenceUpdate);
-        this.presence.api.on('user-leave', (presence) => {
+        this._onPresenceLeave = (presence) => {
             if (presence?.publicKey && this.party?.members?.has(presence.publicKey)) {
                 const member = this.party.members.get(presence.publicKey);
                 this.party.members.set(presence.publicKey, { ...member, online: false, lastSeen: Date.now() });
                 this._emit('party:update', this.getParty());
             }
-        });
+        };
+        this.presence.api.on('user-leave', this._onPresenceLeave);
     }
 
     _onPresenceUpdate(presence) {

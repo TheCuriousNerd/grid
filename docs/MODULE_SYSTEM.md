@@ -389,16 +389,19 @@ Settings → Modules → core.physics
 
 ```javascript
 export default {
-  // Called when module is first loaded
-  async onLoad(grid) {
+  // Called when module is first loaded. `ctx` tracks registrations for
+  // auto-cleanup and carries ctx.previousState on hot reload — see
+  // HOT_RELOAD.md, "Writing hot-reload-safe modules".
+  async onLoad(grid, ctx) {
     this.grid = grid;
     
     // Initialize your module
     await this.setup();
   },
   
-  // Called when module is being unloaded
-  async onUnload(grid) {
+  // Called when module is being unloaded. On a hot reload
+  // (reloading=true), return state for the next instance to adopt.
+  async onUnload(grid, { reloading }) {
     // Cleanup resources
     await this.cleanup();
   },
@@ -1030,37 +1033,44 @@ describe('MyModule', () => {
 
 ### Hot Reload
 
-During development:
+Hot loading is implemented — see **[HOT_RELOAD.md](./HOT_RELOAD.md)** for
+the full reference (runtime load/unload/reload, the module context,
+hooks, external modules, and dev HMR).
 
-```bash
-# Watch mode
-grid dev --watch ./my-module
+During development (`npm run dev` / `npm run electron`), editing a core
+module hot-swaps it in the running world:
 
+```
 # Changes trigger:
-# 1. Module unload (onUnload called)
+# 1. Module unload (onUnload(grid, { reloading: true }) called)
 # 2. Code reload
-# 3. Module load (onLoad called)
-# 4. State restoration (if implemented)
+# 3. Module load (onLoad(grid, ctx) called)
+# 4. State restoration via ctx.previousState
 ```
 
 Implement state preservation for hot reload:
 
 ```javascript
 export default {
-  // Save state before unload
-  onUnload(grid) {
-    return {
-      myState: this.importantData,
-      entities: this.trackedEntities.map(e => e.id)
-    };
+  // Save state before unload; tear down fully on a real unload
+  onUnload(grid, { reloading }) {
+    if (reloading) {
+      return {
+        myState: this.importantData,
+        entities: this.trackedEntities.map(e => e.id)
+      };
+    }
+    this.cleanup();
   },
-  
+
   // Restore state after reload
-  onLoad(grid, previousState) {
+  async onLoad(grid, ctx) {
+    const previousState = ctx.previousState;
     if (previousState) {
+      const entities = grid.modules.get('core.entities');
       this.importantData = previousState.myState;
       this.trackedEntities = previousState.entities
-        .map(id => grid.entities.getById(id))
+        .map(id => entities.api.get(id))
         .filter(Boolean);
     }
   }

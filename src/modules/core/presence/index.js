@@ -1,9 +1,15 @@
 import { PresenceManager } from './PresenceManager.js';
+import { AvatarEntity } from './entities/AvatarEntity.js';
 
 export default {
     async onLoad(grid) {
         this.grid = grid;
         console.log('core.presence loading...');
+
+        // This module owns the avatar entity type; registering it here
+        // (not in the Engine) means a hot reload refreshes the class.
+        const entities = grid.modules.get('core.entities');
+        entities?.api?.registerType?.('core:avatar', AvatarEntity, { owner: grid.moduleId, replace: true });
 
         this.manager = new PresenceManager(grid);
         await this.manager.init();

@@ -93,6 +93,27 @@ export class WorldInteractions {
         this.grid.modules.on('file:open-viewer', ({ entityId }) => this._openFileViewer(entityId));
     }
 
+    destroy() {
+        // End any active gesture so its capture-phase window listeners and
+        // scene-graph helpers (gizmos, outlines) don't outlive the module.
+        const enders = [
+            () => this._endFreeTransform(),
+            () => this._endMoveMode(),
+            () => this._endDragMode(),
+            () => this._endRotateMode(),
+            () => this._endBoxSelect(),
+            () => this._clearDropTargetHighlight?.(),
+            () => this._clearSelection(),
+        ];
+        for (const end of enders) {
+            try { end(); } catch (e) { /* gesture wasn't active */ }
+        }
+
+        window.removeEventListener('keydown', this._onGlobalKeyDown);
+        this._modeChip?.remove();
+        this._modeChip = null;
+    }
+
     // Re-anchor held objects every frame so they travel with the camera,
     // and keep selection outlines glued to their entities.
     onUpdate() {

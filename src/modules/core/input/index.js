@@ -1,7 +1,7 @@
 import { InputController } from './InputController.js';
 
 export default {
-    async onLoad(grid) {
+    async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.input loading...');
         this.controller = new InputController();
@@ -11,6 +11,14 @@ export default {
         if (saved && typeof saved === 'object' && Object.keys(saved).length > 0) {
             this.controller.applySavedBindings(saved);
             console.log('[Input] Applied saved keybindings');
+        }
+
+        // Hot reload: other modules' bindings and action listeners were
+        // registered into the previous controller — carry them over so a
+        // reload doesn't silently kill every consumer hotkey.
+        const previous = ctx?.previousState;
+        if (previous) {
+            this.controller.restoreState(previous);
         }
 
         // Bind API methods to maintain correct 'this' context
@@ -27,6 +35,13 @@ export default {
         this.api.getBindings = this.api.getBindings.bind(this);
         this.api.onRightClick = this.api.onRightClick.bind(this);
         this.api.offRightClick = this.api.offRightClick.bind(this);
+    },
+
+    onUnload(grid, { reloading } = {}) {
+        const state = reloading ? this.controller?.captureState() : null;
+        this.controller?.dispose();
+        this.controller = null;
+        if (state) return state;
     },
 
     _saveBindings() {
