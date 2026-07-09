@@ -1,3 +1,6 @@
+const FRIENDS_WIDGET_KIND = 'core.ui:friends';
+const FRIENDS_WIDGET_ID = 'core.ui:friends';
+
 export class FriendsList {
     // Live module lookups (never cached): hot-swapped modules are always current.
     get users() { return this.grid.modules.get('core.users'); }
@@ -6,28 +9,44 @@ export class FriendsList {
     get voice() { return this.grid.modules.get('core.voice'); }
     get spaces() { return this.grid.modules.get('core.spaces'); }
     get chat() { return this.grid.modules.get('core.chat'); }
+    get ui() { return this.grid.modules.get('core.ui'); }
 
     constructor(grid) {
         this.grid = grid;
-        this.container = null;
+        this.widgetManager = null;
+        this.widget = null;
         this.listEl = null;
 
         this._onFriendUpdate = this._onFriendUpdate.bind(this);
         this._onPresenceChange = this._onPresenceChange.bind(this);
     }
 
-    init(uiManager) {
-        this.uiManager = uiManager;
-
-        this._createContainer();
+    init(widgetManager) {
+        this.widgetManager = widgetManager;
         this._injectStyles();
-        this.render();
 
-        // Hidden by default; visibility persists across sessions (toggle with F).
+        this.widgetManager.registerKind(
+            FRIENDS_WIDGET_KIND,
+            () => this._buildWidgetOptions(),
+            {
+                owner: this.grid.moduleId || 'core.ui',
+                replace: true,
+                label: 'Friends',
+                description: 'Online friends, requests, and quick social actions.',
+                defaultPlacement: 'top-right',
+                defaultVisible: false
+            }
+        );
+
         const storage = this.grid.modules.get('core.storage');
-        if (!storage?.api?.get?.('friendsListVisible', false)) {
-            this.hide();
-        }
+        const legacyVisible = !!storage?.api?.get?.('friendsListVisible', false);
+        this.widget = this.widgetManager.create({
+            id: FRIENDS_WIDGET_ID,
+            kind: FRIENDS_WIDGET_KIND,
+            visible: legacyVisible,
+            params: {}
+        });
+        this.render();
 
         const input = this.grid.modules.get('core.input');
         if (input?.api?.bind) {
@@ -56,52 +75,36 @@ export class FriendsList {
         this.users?.friends?.off?.('request-received', this._onFriendUpdate);
         this.presence?.api?.off?.('presence-update', this._onPresenceChange);
         this.presence?.api?.off?.('status-change', this._onPresenceChange);
-        if (this.container && this.uiManager) {
-            this.uiManager.removeElement(this.container);
-        }
+        this.widgetManager?.unregisterKind(FRIENDS_WIDGET_KIND);
+        this.widget = null;
+        this.widgetManager = null;
     }
 
     toggle() {
-        if (!this.container) return;
-        const isVisible = this.container.style.display !== 'none';
-        this.container.style.display = isVisible ? 'none' : 'block';
-        this.grid.modules.get('core.storage')?.api?.set?.('friendsListVisible', !isVisible);
+        if (!this.widget) return;
+        this.widget.toggle();
+        this.grid.modules.get('core.storage')?.api?.set?.('friendsListVisible', this.widget.visible);
     }
 
     show() {
-        if (this.container) {
-            this.container.style.display = 'block';
-        }
+        this.widget?.show();
     }
 
     hide() {
-        if (this.container) {
-            this.container.style.display = 'none';
-        }
+        this.widget?.hide();
     }
 
-    _createContainer() {
-        this.container = document.createElement('div');
-        this.container.className = 'friends-list';
-
-        const header = document.createElement('div');
-        header.className = 'friends-header';
-        header.innerHTML = `<span>Friends</span>`;
-
-        const requestsBadge = document.createElement('span');
-        requestsBadge.className = 'friends-requests';
-        this.requestsBadge = requestsBadge;
-        header.appendChild(requestsBadge);
-
+    _buildWidgetOptions() {
         this.listEl = document.createElement('div');
         this.listEl.className = 'friends-items';
-
-        this.container.appendChild(header);
-        this.container.appendChild(this.listEl);
-
-        if (this.uiManager) {
-            this.uiManager.addElement(this.container);
-        }
+        return {
+            title: 'Friends',
+            content: this.listEl,
+            width: 320,
+            collapsible: true,
+            dismissible: true,
+            className: 'friends-list'
+        };
     }
 
     _injectStyles() {
@@ -109,37 +112,6 @@ export class FriendsList {
         const style = document.createElement('style');
         style.id = 'friends-list-styles';
         style.textContent = `
-            .friends-list {
-                position: absolute;
-                right: 20px;
-                top: 120px;
-                width: 320px;
-                background: rgba(15, 17, 26, 0.7);
-                border: 1px solid rgba(255, 255, 255, 0.08);
-                border-radius: 12px;
-                padding: 12px;
-                color: #fff;
-                font-family: 'Inter', sans-serif;
-                backdrop-filter: blur(20px);
-                pointer-events: auto;
-                z-index: 1200;
-                box-shadow: 0 12px 30px rgba(0,0,0,0.35);
-            }
-            .friends-header {
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
-                font-weight: 600;
-                font-size: 14px;
-                margin-bottom: 10px;
-            }
-            .friends-requests {
-                background: rgba(255,255,255,0.08);
-                padding: 4px 8px;
-                border-radius: 10px;
-                font-size: 11px;
-                color: rgba(255,255,255,0.8);
-            }
             .friend-row {
                 display: flex;
                 align-items: center;
@@ -214,7 +186,7 @@ export class FriendsList {
         const friends = this.users?.api?.getFriends?.() || [];
         const requests = this.users?.api?.getFriendRequests?.() || { incoming: [] };
         const incomingCount = requests.incoming?.length || 0;
-        this.requestsBadge.textContent = incomingCount ? `${incomingCount} requests` : 'No requests';
+        this.widget?.setSubtitle(incomingCount ? `${incomingCount} requests` : 'No requests');
 
         this.listEl.innerHTML = '';
 
