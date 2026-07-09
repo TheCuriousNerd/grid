@@ -1,0 +1,275 @@
+# AGENTS.md - Grid Development Guide
+
+## What Grid Is
+
+Grid is a local-first spatial computing environment. The renderer is a Three.js world in which users place and manipulate entities, files, media, models, and managed DOM windows. It runs in a browser or Electron and synchronizes local spaces over WebSocket and a LAN server mesh.
+
+The repository is native ES modules (`"type": "module"`). The main runtime stack is Node.js 18+, npm 9+, Three.js 0.160, Electron 28 (Chromium 120), Vite 5, Express 5, `ws`, and `pdfjs-dist` 6.
+
+## Sources of Truth
+
+- Read the implementation before assuming an older guide is current.
+- `docs/HOT_RELOAD.md` documents the module behavior that is implemented today.
+- `docs/MODULE_SYSTEM.md` is the larger module specification and contains aspirational behavior as well as implemented behavior.
+- `docs/PERMISSIONS.md` and `docs/EXTENSION_API.md` are the detailed permission and extension references.
+- Do not commit `grid_data/`; it contains per-install identities, spaces, permissions, and blobs.
+
+## Commands
+
+```bash
+npm install             # Install dependencies
+
+npm run dev             # Vite renderer only, http://localhost:5173
+npm run server          # Express/WebSocket/P2P server, starts at port 312
+npm run dev:full        # Server + Vite; normal browser development mode
+npm run electron        # Vite + Electron + embedded server; renderer HMR enabled
+npm run mvp             # Electron with DEV_LOCAL_DATA=true (repo-local grid_data)
+
+npm run smoke:test      # Deterministic server/WebSocket smoke suite
+npm run build           # Browser bundle in dist/, including PDF runtime assets
+npm run preview         # Preview dist/; run the backend separately for full features
+npm run build:mac       # macOS package in dist-electron/
+npm run build:win       # 32-bit Windows portable build in dist-electron/
+npm run build:all       # macOS, then Windows
+```
+
+There is no lint script or broad unit-test suite. For most code changes, run `npm run build` and `npm run smoke:test`, then exercise the affected UI in the browser or Electron. `npm run mvp` uses the packaged/static HTTP path, so keep `dist/` current with `npm run build` when testing that mode.
+
+## Runtime Topology and Data
+
+- `src/main.js` creates `Engine` on `DOMContentLoaded` and exposes it as `window.grid` for devtools and automation.
+- `src/core/Engine.js` loads core modules in dependency order, loads installed external modules, restores the startup space, and starts the update loop.
+- Browser development normally uses Vite on 5173 and `server/server.js` on 312.
+- Electron starts the backend itself. Development loads Vite over HTTP; the packaged/static path serves `dist/` from the backend and loads `http://localhost:<port>/index.html`.
+- Do not change the packaged app back to `file://`. Workers, blob workers, and the PDF WASM/font assets require an HTTP origin.
+- The backend tries port 312 and increments if it is occupied. Electron passes the selected port in `?serverPort=`.
+- Query parameters support local multi-client testing: `profile`, `serverHost`, `serverPort`, and `serverProtocol=ws|wss`. `profile` isolates localStorage identity/preferences on one browser origin.
+- Browser preferences and identity metadata live in namespaced localStorage. Spaces, settings, machine identity, and content-addressed blobs live under the backend data directory.
+- `DEV_LOCAL_DATA=true` places Electron data in this repository's `grid_data/`; production Electron uses its application data directory.
+- `GRID_DISABLE_P2P=true` disables the server mesh. `GRID_P2P_NO_UDP=true` keeps a mesh test from using LAN discovery.
+
+## Repository Map
+
+```text
+src/
+├── main.js                         Browser entry; exposes window.grid
+├── core/
+│   ├── Engine.js                   Module load order, HMR boundary, update loop
+│   ├── ModuleManager.js            Lifecycle, event bus, dependency checks
+│   ├── ModuleContext.js            Tracked cleanup and scoped module facade
+│   ├── HookRegistry.js             Priority hooks with owner cleanup
+│   ├── ModuleLoader.js             Fresh URL/source imports for external modules
+│   └── semver.js                   Manifest dependency range matching
+└── modules/core/
+    ├── storage/                    localStorage + server files/blob store
+    ├── crypto/                     ECDSA identity/signing
+    ├── users/                      Profile, friends, blocking
+    ├── input/                      Rebindable keyboard/mouse actions
+    ├── scene/                      Three.js scene, cameras, renderers
+    ├── audio/                      Shared listener and global/spatial audio
+    ├── assets/                     Asset loading/cache
+    ├── ui/                         Managed windows and world interactions
+    ├── network/                    WebSocket client, room chat, diagnostics
+    ├── chat/                       Direct messages
+    ├── permissions/                Layer capabilities and enforcement
+    ├── entities/                   Entity registry and base/default entities
+    ├── spaces/                     Personal layers, plaza, parties, persistence
+    ├── presence/                   Avatars and colocated presence
+    ├── files/                      File entities, blobs, transfer, media controls
+    ├── voice/                      WebRTC voice, VAD, spatial audio
+    └── console/                    In-world console and module commands
+
+electron/main.js                    Electron process and embedded HTTP server
+server/server.js                    Express storage/static API + WebSocket router
+server/p2p.js                       UDP discovery and inter-server mesh
+vite.config.js                      Build config and PDF runtime asset copying
+public/modules/hello-grid.js        Working external-module example
+scripts/smoke-test.mjs              Server/network smoke checks
+docs/                               Architecture and feature documentation
+```
+
+High-change UI files deserve special attention:
+
+- `ui/WindowManager.js`: desktop windows, CSS3D placement, rebuild-by-kind, scrolling, resize.
+- `ui/WorldInteractions.js`: selection, transforms, undo/redo, context actions, file viewers.
+- `ui/UndoHistory.js`: 100-entry command stack for world edits.
+- `files/entities/FileEntity.js`: file visualization, model loading, media playback.
+- `files/MediaControls.js`: 3D play/pause/scrub UI.
+
+## Module System and Hot Reload
+
+Core load order is defined explicitly in `Engine.js`: foundation (`storage`, `crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`, `ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`, `presence`), files, voice, then installed external modules. Do not reorder it casually.
+
+Supported lifecycle hooks are:
+
+- `onLoad(grid, ctx)`
+- `onReady(grid)`
+- `onUpdate(deltaTime)`
+- `onUnload(grid, { reloading })`
+- `onEnable(grid)` / `onDisable(grid)`
+- `onSpaceEnter(space)` / `onSpaceLeave(space)`
+
+The `grid` supplied to a module is scoped. `grid.modules.on()` registrations are owned by that module; `grid.hooks` is owner-scoped; `grid.moduleId` identifies the owner. `window.grid` remains the raw engine.
+
+### Hot-reload rules
+
+Every new or changed module must survive its own reload and reloads of its dependencies:
+
+1. Register bus listeners through `grid.modules.on`, DOM listeners through `ctx.addDOMListener`, timers/RAF through `ctx`, hooks through `ctx.hooks`, and cleanup functions through `ctx.use`.
+2. Foreign emitters such as `network.api.on`, `users.api.on`, or manager-owned emitters are not context tracked. Store handler references and remove them with `off()` during teardown.
+3. Do not cache another module instance or API in a long-lived field/closure. Resolve it live with `this.grid.modules.get(id)` or a getter, because the dependency may hot-swap.
+4. Make `onLoad` re-runnable. Runtime reload may reuse the definition object; Vite HMR may supply a fresh one.
+5. For reloads, return live state from `onUnload(..., { reloading: true })` and restore it from `ctx.previousState`. For a real unload, destroy resources and world objects.
+6. Guard asynchronous work with `ctx.signal` or a destroyed flag so a dead instance cannot mutate the replacement.
+7. Shared registries must tag registrations by owner, purge unloaded owners, and carry foreign registrations across their own reload. Entity types, commands, keybindings, network listeners, and window kinds already use this pattern.
+8. Never make an irreversible global patch. Store and restore the original value on unload.
+
+The manager serializes lifecycle work at frame boundaries, rolls back failed reloads, validates manifest dependencies, and disables a module after five consecutive `onUpdate` failures. Lifecycle events include `module:loaded`, `module:before-unload`, `module:unloaded`, `module:reloaded`, `module:enabled`, `module:disabled`, `module:error`, and `modules:ready`.
+
+Core hook points currently include the `module:load` filter and `entity:spawn` filter. Hooks can transform a value or veto with `null`.
+
+Use the in-game console (backquote) to test lifecycle behavior:
+
+```text
+mod list
+mod install /modules/hello-grid.js
+mod reload core.ui
+mod disable core.presence
+mod enable core.presence
+mod unload ext.hello-grid
+```
+
+Before shipping module changes, reload the changed module twice and reload `core.network`, `core.ui`, `core.scene`, and `core.entities`. Look for duplicated DOM, handlers, commands, entities, and stale references. Then confirm disable/enable and a real unload clean up correctly.
+
+## Entities, Editing, and Persistence
+
+`Entity` is the base world object and owns position, Euler rotation, scale, `data`, a Three.js object, optional name tag, update behavior, and cleanup. Registered types currently include:
+
+- `core:cube`, `core:sphere`, `core:pyramid`, `core:window`
+- `core:avatar`
+- `core:file`, `core:directory`
+
+Register types with an owner and preserve the unregister disposer:
+
+```javascript
+const entities = grid.modules.get('core.entities');
+ctx.use(entities.api.registerType('example:thing', ThingEntity, {
+  owner: grid.moduleId
+}));
+```
+
+`entities.api.spawn(type, data)` runs the `entity:spawn` hook, stamps an owner when missing, awaits `onCreate`, tags existing meshes for raycasting, adds the object to the scene, and emits `entity:spawned`.
+
+Important entity rules:
+
+- If a subclass adds meshes asynchronously after `spawn()` completes, tag the added meshes with `userData.entityId`; otherwise they will not be picked.
+- Dispose geometry, materials, textures, media nodes, controls, and event listeners in `onDestroy`.
+- Keep `entity.data` serializable. Space persistence and network sync use entity snapshots.
+- Route user-visible world mutations through `WorldInteractions`/`UndoHistory` when possible. History closures must re-resolve entities by id so delete/respawn sequences remain undoable.
+- Transform and property changes must persist/sync at the same commit boundary as the existing move, rotate, scale, rename, duplicate, and delete paths.
+
+## Managed Windows and UI
+
+Use `core.ui.api.createWindow()` rather than inventing a new floating panel. A managed window has standard chrome, focus, drag, resize, scrolling, and a control that places it in 3D as a `core:window` entity.
+
+Any window that can be placed or restored must register a stable kind:
+
+```javascript
+windowManager.registerKind('example-panel', (params) => ({
+  title: 'Example',
+  content: buildFreshContent(params),
+  width: 420,
+  height: 520,
+  resizable: true
+}));
+
+ui.api.createWindow({
+  kind: 'example-panel',
+  params: { recordId },
+  ...buildOptions({ recordId })
+});
+```
+
+`kind` and serializable `params` are stored on the anchor entity so the view can be reconstructed after persistence, sync, or a UI hot reload. Builders must create fresh DOM and tolerate referenced entities/modules not being ready yet. Unknown kinds remain placeholder panels.
+
+Preserve these CSS3D invariants introduced with the in-space viewer work:
+
+- The window's flex layout belongs in the `.grid-window` stylesheet class. Three's CSS3DRenderer writes `element.style.display`; an inline `display:flex` will be erased during placement and content will clip.
+- The frame keeps `overflow:hidden`; the body uses `flex:1`, `min-height:0`, and `overflow:auto` so resized content scrolls.
+- Placed-window wheel input is intercepted in capture phase and re-hit-tested by `WindowManager`. Do not let world zoom/drag handlers consume a wheel aimed at window content.
+- Keep the native resize handle usable for placed windows and verify both desktop and 3D forms.
+- Store UI listener functions and implement `destroy()`; core UI destroys components in reverse creation order during hot reload.
+
+`WorldInteractions` owns object selection, box selection, move/rotate/free-transform, snapping, copy/paste transforms, align/distribute, duplicate, undo/redo, properties, context menus, and file opening. Extend the existing interaction state machines instead of adding competing global input handlers.
+
+## Files, Media, Models, and PDF
+
+File entities synchronize metadata manifests; bytes are keyed by SHA-256, stored locally, transferred in chunks, verified, and re-seeded by downloaders. Never embed large file bytes in entity snapshots.
+
+`FileEntity` supports images, video, audio, documents, code/text, archives, and GLB/GLTF/OBJ/STL/PLY/FBX models. Model parsing is asynchronous, so keep the placeholder and failure fallback valid. Media elements are lazy, and spatial audio uses the listener exposed by `core.audio`.
+
+Text, JSON, and PDF files open in managed `file-viewer` windows through `WorldInteractions`. Images have an in-space visibility toggle; audio/video normally play on their entity with `MediaControls`.
+
+PDF/Electron constraints are deliberate:
+
+- Use `pdfjs-dist/legacy/build/*`; Electron 28's Chromium 120 lacks features required by the modern build.
+- Keep PDF.js dynamically imported so it does not enter the initial renderer bundle.
+- `vite.config.js` copies `cmaps`, `standard_fonts`, `wasm`, and `iccs` to `dist/pdfjs/`. Preserve those URLs or scanned/print PDF images may silently disappear.
+- The production app must stay on HTTP, not `file://`, so workers and runtime assets load.
+- Keep `plugins: true` in Electron while the browser PDF iframe remains the watchdog fallback.
+- Test real PDFs containing images, not only generated text PDFs; verify open, scroll, resize, place in 3D, close/reopen cache, and fallback behavior.
+
+## Storage and Network Server
+
+The Express backend and WebSocket router share one HTTP server. When a static directory is supplied, it also serves the built renderer.
+
+Storage routes:
+
+- `POST /api/storage/save`
+- `GET /api/storage/load/:filename`
+- `GET /api/storage/list`
+- `POST /api/storage/blob/:hash`
+- `GET`/`HEAD /api/storage/blob/:hash`
+- `POST /api/storage/blobs/gc`
+
+Blob hashes are lowercase SHA-256 and uploads are verified. Serve blobs relative to `BLOB_DIR`; absolute `sendFile` paths can fail when a checkout lives under a dotted directory.
+
+WebSocket clients identify before joining the roster. Broadcasts skip unidentified, hidden, and P2P sockets. P2P sockets are tagged `isP2P` and must never re-enter client fan-out, or servers create a broadcast storm. Mesh messages use deduplication, and recent-connection persistence is debounced. Preserve those boundaries when adding message types.
+
+`startServer(preferredPort, dataDir, staticDir)` resolves to `{ server, port, wss, getP2P }`; tests should close upgraded WebSocket/P2P resources as well as the HTTP server when they create them.
+
+## Default Controls
+
+Bindings are user-rebindable; register actions through `core.input` rather than raw keydown handlers.
+
+- W/A/S/D: move; Space: up; Left Ctrl or Z: down; Left Shift: sprint
+- Q/E: rotate; right-drag: look
+- Escape: main menu/cancel active interaction
+- M: Space Map; O: Objects; N: Network; H: Help; backquote: console
+- Ctrl/Cmd+Z: undo; Ctrl/Cmd+Shift+Z or Ctrl+Y: redo; Ctrl/Cmd+D: duplicate
+- Shift during transforms: snap; 1/2/3 during free transform: move/rotate/scale
+
+Input ignores shortcuts while typing in form controls. Keep new actions compatible with saved custom key layouts and surface key conflicts instead of silently overwriting them.
+
+## Verification Matrix
+
+Choose tests based on the changed surface, and report what was not exercised.
+
+| Change | Minimum verification |
+|---|---|
+| Any renderer/module code | `npm run build`; reload the changed module twice |
+| Server/network/storage | `npm run smoke:test`; targeted WebSocket/API behavior |
+| Module lifecycle/registry | Reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
+| Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
+| Managed window | Desktop drag/resize/scroll, place in 3D, wheel, resize, retract, persistence reload |
+| Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, cleanup |
+| PDF or Electron loading | `npm run build`; packaged/static HTTP path; real image-bearing PDF and fallback |
+| Multiplayer/permissions | At least two isolated profiles; owner and visitor behavior; reconnect/reload |
+
+The automated smoke suite covers server boot, peer discovery, room broadcast, direct-message routing, and voice signaling. It is not a UI or Electron end-to-end suite.
+
+## Recent PR Invariants to Preserve
+
+- PR #23 added runtime hot loading, module contexts, hook ownership, dependency checks, HMR, state carry-over, and fault isolation. New code must follow the hot-reload rules above.
+- PR #24 added the in-space PDF/text viewer, HTTP-served packaged app, bundled PDF runtime assets, placed-window scrolling, and placed-window resize. Do not regress the HTTP origin or CSS3D/window input workarounds.
+- PRs #19-#22 expanded transform history, media playback, Help navigation, and general window scrolling. New interactions should participate in undo/redo, and new panels should use `WindowManager`.
