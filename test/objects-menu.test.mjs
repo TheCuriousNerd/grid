@@ -239,7 +239,7 @@ function makeEntity(id, type, {
     };
 }
 
-function createHarness(t, { entities = [], activeIds = [] } = {}) {
+function createHarness(t, { entities = [], activeIds = [], currentUser = null, localPresence = null } = {}) {
     const previousDocument = globalThis.document;
     const previousWindow = globalThis.window;
     const document = new FakeDocument();
@@ -279,6 +279,18 @@ function createHarness(t, { entities = [], activeIds = [] } = {}) {
         ['core.spaces', { api: { getActiveEntityIds: () => new Set(state.activeIds) } }],
         ['core.ui', { api: uiApi }]
     ]);
+    if (currentUser) {
+        modulesById.set('core.users', { api: { getCurrentUser: () => currentUser } });
+    }
+    if (localPresence) {
+        modulesById.set('core.presence', {
+            api: {
+                getLocalPresence: () => localPresence,
+                on() {},
+                off() {}
+            }
+        });
+    }
     const grid = {
         modules: {
             get(id) {
@@ -391,7 +403,7 @@ test('sorting is stable and deterministic by name or type in both directions', (
     );
 });
 
-test('hierarchy filters to active entities, keeps queries per window, and includes players on demand', (t) => {
+test('hierarchy filters to active entities, keeps queries per window, and includes users on demand', (t) => {
     const cube = makeEntity('cube-1', 'core:cube', { name: 'Stage', tags: ['environment'] });
     const extension = makeEntity('light-1', 'ext.lights:spot', { name: 'Key Light', tags: ['lighting'] });
     const inactive = makeEntity('old-1', 'core:file', { name: 'Other layer' });
@@ -422,17 +434,53 @@ test('hierarchy filters to active entities, keeps queries per window, and includ
     assert.equal(second.querySelectorAll('.objects-menu-row').length, 2);
 
     first.querySelector('.objects-menu-view-button').dispatch('click');
-    const playersItem = harness.contextMenus.at(-1).items.find((item) => item.label?.startsWith('Players'));
-    assert.equal(playersItem.label, 'Players (1)');
-    assert.equal(playersItem.role, 'menuitemcheckbox');
-    assert.equal(playersItem.checked, false);
-    playersItem.action();
+    const usersItem = harness.contextMenus.at(-1).items.find((item) => item.label?.startsWith('Users'));
+    assert.equal(usersItem.label, 'Users (1)');
+    assert.equal(usersItem.role, 'menuitemcheckbox');
+    assert.equal(usersItem.checked, false);
+    usersItem.action();
 
     assert.equal(harness.menu.preferences.includePlayers, true);
     assert.equal(harness.storageWrites.at(-1).key, 'objectsMenuView:v1');
     assert.equal(second.querySelectorAll('.objects-menu-row').length, 3);
     assert.equal(firstSearch.value, 'tag:lighting');
     assert.equal(first.querySelectorAll('.objects-menu-row').length, 1);
+});
+
+test('users view includes the local user and labels them as you', (t) => {
+    const remoteUser = makeEntity('avatar-remote', 'core:avatar', { name: 'Remote User' });
+    const harness = createHarness(t, {
+        entities: [remoteUser],
+        currentUser: {
+            id: 'local-id',
+            publicKey: 'local-public-key',
+            name: 'Local User',
+            color: '#123456'
+        },
+        localPresence: {
+            name: 'Local User',
+            publicKey: 'local-public-key',
+            position: { x: 1, y: 2, z: 3 }
+        }
+    });
+    harness.menu._updatePreferences({ includePlayers: true });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+
+    const rows = root.querySelectorAll('.objects-menu-row');
+    assert.deepEqual(rows.map((row) => row.dataset.entityId), [
+        'objects-menu-local-user-local-public-key',
+        'avatar-remote'
+    ]);
+    assert.equal(root.querySelector('.objects-menu-summary-count').textContent, '2 of 2');
+    assert.equal(root.querySelector('.objects-menu-summary-scope').textContent, 'objects + users + other · name ↑');
+    assert.equal(rows[0].querySelector('.objects-menu-row-name').textContent, 'Local User');
+    assert.deepEqual(
+        rows[0].querySelectorAll('.objects-menu-player-badge').map((badge) => badge.textContent),
+        ['USER', 'YOU']
+    );
+    assert.equal(rows[0].querySelector('.objects-menu-position').textContent, '1.0  2.0  3.0');
+    assert.equal(rows[0].querySelector('.objects-menu-row-action').tagName, 'SPAN');
 });
 
 test('tag chips filter their own hierarchy and row actions reuse the entity context event', (t) => {
@@ -493,7 +541,7 @@ test('spawn refresh waits for spaces to record layer membership', async (t) => {
     );
 });
 
-test('presence events refresh colocated player visibility after module load', async (t) => {
+test('presence events refresh colocated user visibility after module load', async (t) => {
     const player = makeEntity('avatar-1', 'core:avatar', { name: 'Nearby', visible: false });
     const harness = createHarness(t, { entities: [player] });
     harness.menu._updatePreferences({ includePlayers: true });
@@ -587,7 +635,7 @@ test('shared context-menu actions are keyboard focusable and return focus', (t) 
     contextMenu.destroy();
 });
 
-test('default hierarchy view preserves the prior non-player listing behavior', () => {
+test('default hierarchy view preserves the prior objects-and-extensions listing', () => {
     assert.deepEqual(DEFAULT_OBJECTS_MENU_VIEW, {
         includeObjects: true,
         includePlayers: false,
