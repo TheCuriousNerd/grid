@@ -126,7 +126,35 @@ test('tabs preserve independent command history and always leave one tab open', 
     manager._closeTab(secondTab.id);
     assert.equal(manager.tabs.length, 1);
     assert.equal(manager.activeTabId, 'console-3');
+    assert.equal(manager._activeTab().title, 'Console 1');
     assert.deepEqual(manager._activeTab().history, []);
+});
+
+test('new tabs reuse the lowest available default title without reusing internal ids', () => {
+    const manager = createManager();
+    manager._openTab();
+    manager._openTab();
+
+    assert.deepEqual(manager.tabs.map((tab) => tab.title), [
+        'Console 1',
+        'Console 2',
+        'Console 3'
+    ]);
+
+    manager._closeTab('console-2');
+    manager._closeTab('console-3');
+    manager._openTab();
+
+    assert.equal(manager._activeTab().id, 'console-4');
+    assert.equal(manager._activeTab().title, 'Console 2');
+
+    assert.equal(manager._renameTab('console-4', 'Network logs'), true);
+    manager._openTab();
+    assert.equal(manager._activeTab().id, 'console-5');
+    assert.equal(manager._activeTab().title, 'Console 2');
+
+    assert.equal(manager._renameTab('console-5', '   '), false);
+    assert.equal(manager._activeTab().title, 'Console 2');
 });
 
 test('captureState snapshots and restores entries, tabs, and id counters', () => {
