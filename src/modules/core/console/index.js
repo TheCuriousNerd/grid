@@ -6,8 +6,9 @@ export default {
         console.log('core.console loading...');
 
         this.manager = new ConsoleManager(grid);
-        // Hot reload: restore commands other modules had registered.
-        this.manager.init(ctx?.previousState?.commands);
+        // Hot reload: restore the bounded log stream, console tabs and
+        // commands other modules had registered.
+        this.manager.init(ctx?.previousState);
 
         // At boot core.input loads after us and the Engine calls
         // setupInput(); on a hot reload input is already there.
@@ -28,19 +29,20 @@ export default {
     },
 
     onUnload(grid, { reloading } = {}) {
-        // Copy before dispose() clears the map.
-        const commands = reloading && this.manager ? new Map(this.manager.commands) : null;
+        // Capture before dispose() closes the managed window and clears the
+        // command registry.
+        const state = reloading && this.manager ? this.manager.captureState() : null;
 
-        // Restores the patched console.* and removes the overlay.
+        // Restores the patched console.* and removes managed console views.
         this.manager?.dispose();
         this.manager = null;
 
-        if (commands) return { commands };
+        if (state) return state;
     },
 
     api: {
-        log(message, color) {
-            this.manager.log(message, color);
+        log(message, color, level) {
+            this.manager.log(message, color, level);
         },
 
         registerCommand(name, callback, help, options) {

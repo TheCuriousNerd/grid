@@ -20,7 +20,10 @@ export class WindowManager {
         this.windows = new Set();
         this.zCounter = 9000;
 
-        // Registered content builders: kind -> (params) => create() options.
+        // Registered content builders: kind -> (params, context) => create()
+        // options. Adoption passes the anchor entity in context so builders
+        // with privacy boundaries can validate authoritative entity data
+        // instead of trusting serializable params alone.
         // A placed window stores its kind+params on the anchor entity, so
         // the live window can be rebuilt from the entity alone — after a
         // reload, or on another user's client.
@@ -138,7 +141,7 @@ export class WindowManager {
         const builder = this.kinds.get(entity.data?.kind);
         if (!builder) return; // unknown content: placeholder panel stays
 
-        const options = builder(entity.data.params || {});
+        const options = builder(entity.data.params || {}, { entity, adopting: true });
         if (!options) {
             // Content prerequisites may spawn later in the same layer load
             // (e.g. the entity a properties window points at) — retry once.
