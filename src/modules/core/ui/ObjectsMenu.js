@@ -1,7 +1,7 @@
 /**
  * ObjectsMenu - a hierarchy-style window (O key) for the current space.
  *
- * The window combines core world objects, optional colocated players, and
+ * The window combines core world objects, optional colocated users, and
  * extension-defined entities in one searchable list. View preferences are
  * local to the user and survive UI reloads; the search query belongs to each
  * window copy so a desktop and placed-in-world hierarchy can be used for
@@ -30,6 +30,7 @@ const TYPE_ICONS = {
 
 export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
     includeObjects: true,
+    // Retain this persisted key so existing view preferences keep working.
     includePlayers: false,
     includeOtherEntities: true,
     showTags: true,
@@ -212,7 +213,10 @@ export class ObjectsMenu {
         this.grid.modules.on('layer:changed', this._refreshHandler);
         this.grid.modules.on('context:changed', this._refreshHandler);
         this.grid.modules.on('module:loaded', ({ id }) => {
-            if (id === 'core.presence') this._bindPresence();
+            if (id === 'core.presence') {
+                this._bindPresence();
+                this._scheduleRefresh();
+            }
         });
         this.grid.modules.on('module:before-unload', ({ id }) => {
             if (id === 'core.presence') this._unbindPresence();
@@ -514,7 +518,7 @@ export class ObjectsMenu {
         search.className = 'objects-menu-search';
         search.type = 'search';
         search.placeholder = 'Search name, type, tag…';
-        search.setAttribute('aria-label', 'Search objects, players, entity types, ids, or tags');
+        search.setAttribute('aria-label', 'Search objects, users, entity types, ids, or tags');
         search.title = 'Search names, types, ids, owners, and tags. Try tag:favorite, type:file, or #interactive.';
         search.addEventListener('input', () => {
             root._objectsMenuState.query = search.value;
@@ -559,7 +563,7 @@ export class ObjectsMenu {
         const list = document.createElement('div');
         list.className = 'objects-menu-list';
         list.setAttribute('role', 'tree');
-        list.setAttribute('aria-label', 'Entities in the current space');
+        list.setAttribute('aria-label', 'Objects and users in the current space');
 
         root.append(toolbar, summary, list);
         // Form controls, rows, and tag/action buttons own their keystrokes.
@@ -666,7 +670,7 @@ export class ObjectsMenu {
                 action: toggle('includeObjects')
             },
             {
-                label: `Players (${counts.player})`,
+                label: `Users (${counts.player})`,
                 icon: checked(this.preferences.includePlayers),
                 role: 'menuitemcheckbox',
                 checked: this.preferences.includePlayers,
@@ -739,9 +743,9 @@ export class ObjectsMenu {
         const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
         const hasActiveSet = activeIds instanceof Set;
 
-        return all.filter((entity) => {
+        const current = all.filter((entity) => {
             // Avatars are transient rather than layer-tracked. Presence owns
-            // their visibility and only reveals colocated remote players.
+            // their visibility and only reveals colocated remote users.
             if (entity.type === 'core:avatar') return entity.mesh?.visible !== false;
 
             // Expanded-folder children are transient views of a tracked
@@ -752,6 +756,45 @@ export class ObjectsMenu {
             if (hasActiveSet) return activeIds.has(entity.id);
             return entity.mesh?.visible !== false;
         });
+
+        // Presence deliberately spawns avatars only for remote users because
+        // the local user occupies the camera. Add a list-only entry so the
+        // Users view represents everyone in the current space, including us.
+        const localUser = this._getLocalUserEntry();
+        const alreadyListed = localUser && current.some((entity) => {
+            if (entity.type !== 'core:avatar') return false;
+            if (localUser.data.publicKey) {
+                return entity.data?.publicKey === localUser.data.publicKey;
+            }
+            return !!localUser.data.userId && entity.data?.userId === localUser.data.userId;
+        });
+        if (localUser && !alreadyListed) {
+            current.push(localUser);
+        }
+
+        return current;
+    }
+
+    _getLocalUserEntry() {
+        const user = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
+        if (!user) return null;
+
+        const presence = this.grid.modules.get('core.presence')?.api?.getLocalPresence?.();
+        const identity = user.publicKey || user.id || 'local';
+        return {
+            id: `objects-menu-local-user-${identity}`,
+            type: 'core:avatar',
+            data: {
+                name: user.name || presence?.name || 'You',
+                userId: user.id || presence?.userId || null,
+                publicKey: user.publicKey || presence?.publicKey || null,
+                owner: user.publicKey || presence?.publicKey || null,
+                color: presence?.color || user.color || null,
+                localUser: true
+            },
+            position: presence?.position || { x: 0, y: 0, z: 0 },
+            mesh: { visible: true }
+        };
     }
 
     _categoryEnabled(category) {
@@ -785,7 +828,7 @@ export class ObjectsMenu {
         count.textContent = `${filtered.length} of ${current.length}`;
         const visibleKinds = [];
         if (this.preferences.includeObjects) visibleKinds.push('objects');
-        if (this.preferences.includePlayers) visibleKinds.push('players');
+        if (this.preferences.includePlayers) visibleKinds.push('users');
         if (this.preferences.includeOtherEntities) visibleKinds.push('other');
         scope.textContent = `${visibleKinds.join(' + ') || 'nothing'} · ${this.preferences.sortBy} ${this.preferences.sortDirection === 'asc' ? '↑' : '↓'}`;
         scope.title = scope.textContent;
@@ -850,7 +893,7 @@ export class ObjectsMenu {
         const detail = document.createElement('div');
         detail.className = 'objects-menu-empty-detail';
         detail.textContent = spaceIsEmpty
-            ? 'Placed objects and nearby players will appear here.'
+            ? 'Placed objects and nearby users will appear here.'
             : hasQuery
                 ? 'Try another name, type, id, or tag.'
                 : 'Turn on another category from View.';
@@ -885,8 +928,14 @@ export class ObjectsMenu {
         if (entity.type === 'core:avatar') {
             const playerBadge = document.createElement('span');
             playerBadge.className = 'objects-menu-player-badge';
-            playerBadge.textContent = 'PLAYER';
+            playerBadge.textContent = 'USER';
             meta.appendChild(playerBadge);
+            if (entity.data?.localUser) {
+                const localBadge = document.createElement('span');
+                localBadge.className = 'objects-menu-player-badge';
+                localBadge.textContent = 'YOU';
+                meta.appendChild(localBadge);
+            }
         }
 
         const type = document.createElement('span');
@@ -928,32 +977,38 @@ export class ObjectsMenu {
         pos.textContent = `${x}  ${y}  ${z}`;
         pos.title = `Position: ${x}, ${y}, ${z}`;
 
-        const action = document.createElement('button');
+        const action = entity.data?.localUser
+            ? document.createElement('span')
+            : document.createElement('button');
         action.className = 'objects-menu-row-action';
-        action.type = 'button';
-        action.textContent = '⋮';
-        action.title = `Actions for ${getEntityLabel(entity)}`;
-        action.setAttribute('aria-label', action.title);
-        action.addEventListener('click', (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            const rect = action.getBoundingClientRect();
-            this._openEntityMenu(entity, rect.right, rect.bottom + 2);
-        });
+        if (!entity.data?.localUser) {
+            action.type = 'button';
+            action.textContent = '⋮';
+            action.title = `Actions for ${getEntityLabel(entity)}`;
+            action.setAttribute('aria-label', action.title);
+            action.addEventListener('click', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                const rect = action.getBoundingClientRect();
+                this._openEntityMenu(entity, rect.right, rect.bottom + 2);
+            });
 
-        row.addEventListener('contextmenu', (event) => {
-            event.preventDefault();
-            event.stopPropagation();
-            this._openEntityMenu(entity, event.clientX, event.clientY);
-        });
-        row.addEventListener('keydown', (event) => {
-            if (event.target !== row) return;
-            if (event.key !== 'Enter' && event.key !== ' ') return;
-            event.preventDefault();
-            event.stopPropagation();
-            const rect = row.getBoundingClientRect();
-            this._openEntityMenu(entity, rect.right, rect.top + 8);
-        });
+            row.addEventListener('contextmenu', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                this._openEntityMenu(entity, event.clientX, event.clientY);
+            });
+            row.addEventListener('keydown', (event) => {
+                if (event.target !== row) return;
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                event.preventDefault();
+                event.stopPropagation();
+                const rect = row.getBoundingClientRect();
+                this._openEntityMenu(entity, rect.right, rect.top + 8);
+            });
+        } else {
+            row.title = 'This is you';
+        }
 
         row.append(icon, main, pos, action);
         return row;
