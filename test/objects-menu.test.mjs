@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as THREE from 'three';
 
 import {
     DEFAULT_OBJECTS_MENU_VIEW,
@@ -11,6 +12,8 @@ import {
     sortObjectMenuEntities
 } from '../src/modules/core/ui/ObjectsMenu.js';
 import { ContextMenu } from '../src/modules/core/ui/ContextMenu.js';
+import { WorldInteractions, getGoToPose } from '../src/modules/core/ui/WorldInteractions.js';
+import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 
 class FakeClassList {
@@ -456,12 +459,18 @@ test('tag chips filter their own hierarchy and row actions reuse the entity cont
     row.dispatch('contextmenu', { clientX: 55, clientY: 66 });
     assert.deepEqual(harness.emitted.at(-1), {
         event: 'entity:rightclicked',
-        payload: { entityId: 'note-1', screenX: 55, screenY: 66 }
+        payload: {
+            entityId: 'note-1',
+            screenX: 55,
+            screenY: 66,
+            source: 'objects-menu'
+        }
     });
 
     row.querySelector('.objects-menu-row-action').dispatch('click');
     assert.equal(harness.emitted.at(-1).event, 'entity:rightclicked');
     assert.equal(harness.emitted.at(-1).payload.entityId, 'note-1');
+    assert.equal(harness.emitted.at(-1).payload.source, 'objects-menu');
 
     const beforeNestedKey = harness.emitted.length;
     row.dispatch('keydown', {
@@ -469,6 +478,91 @@ test('tag chips filter their own hierarchy and row actions reuse the entity cont
         target: row.querySelector('.objects-menu-row-action')
     });
     assert.equal(harness.emitted.length, beforeNestedKey);
+});
+
+test('object and player hierarchy menus expose Go To', () => {
+    const entity = {
+        id: 'cube-1',
+        type: 'core:cube',
+        data: {},
+        position: new THREE.Vector3(4, 1, -2),
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1))
+    };
+    entity.mesh.position.copy(entity.position);
+
+    const shown = [];
+    const navigated = [];
+    const modules = new Map([
+        ['core.entities', { api: { get: (id) => id === entity.id ? entity : null } }],
+        ['core.ui', { api: {
+            showContextMenu: (x, y, items) => shown.push(items),
+            goToEntity: (id) => navigated.push(id)
+        } }],
+        ['core.network', { api: {
+            buildPeerContextMenu: () => ({
+                menuItems: [{ header: 'Alex' }, { separator: true }, { label: 'View Profile' }]
+            })
+        } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+
+    const interactions = new WorldInteractions(grid);
+    interactions.goToEntity = (id) => navigated.push(id);
+    interactions._onEntityRightClick({
+        entityId: entity.id,
+        screenX: 10,
+        screenY: 20,
+        source: 'objects-menu'
+    });
+    const objectGoTo = shown.at(-1).find((item) => item.label === 'Go To');
+    assert.ok(objectGoTo);
+    objectGoTo.action();
+
+    const presence = new PresenceManager(grid);
+    presence._showAvatarContextMenu(10, 20, {
+        publicKey: 'alex-key',
+        presence: { name: 'Alex' },
+        entity: { id: 'avatar-alex' },
+        source: 'objects-menu'
+    });
+    const playerGoTo = shown.at(-1).find((item) => item.label === 'Go To');
+    assert.ok(playerGoTo);
+    playerGoTo.action();
+
+    assert.deepEqual(navigated, ['cube-1', 'avatar-alex']);
+});
+
+test('Go To frames the entity from the current side and looks at its center', () => {
+    const entity = {
+        position: new THREE.Vector3(5, 2, -4),
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(2, 4, 2))
+    };
+    entity.mesh.position.copy(entity.position);
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 1000);
+    camera.position.set(-8, 7, 12);
+    camera.lookAt(entity.position);
+    camera.updateMatrixWorld(true);
+
+    const beforeSide = camera.position.clone().sub(entity.position).normalize();
+    const pose = getGoToPose(entity, camera);
+    assert.ok(pose);
+    assert.ok(pose.distance > 2.25);
+    assert.ok(pose.position.clone().sub(pose.target).normalize().distanceTo(beforeSide) < 1e-9);
+
+    const scene = { camera, velocity: new THREE.Vector3(1, 2, 3), freeLookDelta: { x: 4, y: 5 } };
+    const grid = { modules: { get: (id) => {
+        if (id === 'core.entities') return { api: { get: () => entity } };
+        if (id === 'core.scene') return scene;
+        return null;
+    } } };
+    const interactions = new WorldInteractions(grid);
+    assert.equal(interactions.goToEntity('target'), true);
+
+    const forward = camera.getWorldDirection(new THREE.Vector3());
+    const towardTarget = pose.target.clone().sub(camera.position).normalize();
+    assert.ok(forward.distanceTo(towardTarget) < 1e-9);
+    assert.deepEqual(scene.velocity.toArray(), [0, 0, 0]);
+    assert.deepEqual(scene.freeLookDelta, { x: 0, y: 0 });
 });
 
 test('spawn refresh waits for spaces to record layer membership', async (t) => {
