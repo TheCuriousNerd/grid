@@ -55,9 +55,10 @@ export default {
         this.partyHUD = new PartyHUD(grid);
         this.partyHUD.init(this.widgetManager, this.api);
 
-        // Internal widget producers have now had a chance to replace their
-        // own builders. Restore foreign widgets (notably core.network's
-        // status widget) and apply captured layout to any internal widgets.
+        // Internal producers have now replaced builders captured from the
+        // previous core.ui instance. Restore placed windows and foreign
+        // widgets only after that handoff, so no stale UI closure is used.
+        this.windowManager.restore();
         this.widgetManager.restore();
 
         // Bind API

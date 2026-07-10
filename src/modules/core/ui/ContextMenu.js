@@ -22,6 +22,8 @@ export class ContextMenu {
         this.container = document.createElement('div');
         this.container.id = 'context-menu';
         this.container.className = 'context-menu';
+        this.container.setAttribute('role', 'menu');
+        this.container.setAttribute('aria-hidden', 'true');
 
         Object.assign(this.container.style, {
             position: 'fixed',
@@ -143,19 +145,45 @@ export class ContextMenu {
         document.addEventListener('mousedown', this._onDocMouseDown);
 
         this._onDocKeyDown = (e) => {
-            if (this.visible && e.key === 'Escape') {
+            if (!this.visible) return;
+            const menu = e.target?.closest?.('.context-menu, .context-submenu');
+            if (!menu) return;
+
+            // The menu owns keyboard input while focused; prevent global O,
+            // WASD, and other Grid bindings from firing behind it.
+            e.stopPropagation();
+            if (e.key === 'Escape') {
+                e.preventDefault();
                 this.hide();
+            } else if (e.key === 'Tab') {
+                this.hide();
+            } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(e.key)) {
+                e.preventDefault();
+                this._moveFocus(menu, e.target, e.key);
+            } else if (e.key === 'ArrowLeft' && menu.classList.contains('context-submenu')) {
+                e.preventDefault();
+                const parent = menu._parentItem;
+                this._hideSubmenus(menu._depth ?? 0);
+                parent?.focus?.();
             }
         };
         document.addEventListener('keydown', this._onDocKeyDown);
+
+        this._onDocKeyUp = (e) => {
+            if (!this.visible) return;
+            if (e.target?.closest?.('.context-menu, .context-submenu')) e.stopPropagation();
+        };
+        document.addEventListener('keyup', this._onDocKeyUp);
     }
 
     destroy() {
         this.hide();
         if (this._onDocMouseDown) document.removeEventListener('mousedown', this._onDocMouseDown);
         if (this._onDocKeyDown) document.removeEventListener('keydown', this._onDocKeyDown);
+        if (this._onDocKeyUp) document.removeEventListener('keyup', this._onDocKeyUp);
         this._onDocMouseDown = null;
         this._onDocKeyDown = null;
+        this._onDocKeyUp = null;
         this.container?.remove();
         this.container = null;
         document.getElementById('context-menu-styles')?.remove();
@@ -165,10 +193,11 @@ export class ContextMenu {
      * Show the context menu at a position
      * @param {number} x - X position (screen coordinates)
      * @param {number} y - Y position (screen coordinates)
-     * @param {Array} items - Menu items: { label, icon?, action?, disabled?, separator?, header?, submenu? }
+     * @param {Array} items - Menu items: { label, icon?, action?, disabled?, checked?, role?, separator?, header?, submenu? }
      * @param {Object} context - Optional context data passed to actions
      */
     show(x, y, items, context = {}) {
+        this.returnFocus = document.activeElement;
         // Build menu content
         this.container.innerHTML = '';
         this.activeSubmenus = [];
@@ -177,6 +206,7 @@ export class ContextMenu {
             if (item.separator) {
                 const sep = document.createElement('div');
                 sep.className = 'context-menu-separator';
+                sep.setAttribute('role', 'separator');
                 this.container.appendChild(sep);
                 continue;
             }
@@ -185,14 +215,23 @@ export class ContextMenu {
                 const header = document.createElement('div');
                 header.className = 'context-menu-header';
                 header.textContent = item.header;
+                header.setAttribute('role', 'presentation');
                 this.container.appendChild(header);
                 continue;
             }
 
             const menuItem = document.createElement('div');
             menuItem.className = 'context-menu-item';
+            menuItem.setAttribute('role', item.role || 'menuitem');
+            if (typeof item.checked === 'boolean') {
+                menuItem.setAttribute('aria-checked', String(item.checked));
+            }
             if (item.disabled) {
                 menuItem.classList.add('disabled');
+                menuItem.setAttribute('aria-disabled', 'true');
+                menuItem.tabIndex = -1;
+            } else {
+                menuItem.tabIndex = -1;
             }
 
             if (item.icon) {
@@ -209,6 +248,8 @@ export class ContextMenu {
 
             // Add submenu support
             if (item.submenu && item.submenu.length > 0) {
+                menuItem.setAttribute('aria-haspopup', 'menu');
+                menuItem.setAttribute('aria-expanded', 'false');
                 const arrow = document.createElement('span');
                 arrow.className = 'context-menu-item-arrow';
                 arrow.textContent = '▶';
@@ -218,15 +259,26 @@ export class ContextMenu {
                     menuItem.addEventListener('mouseenter', () => {
                         this._showSubmenu(menuItem, item.submenu, context, 0);
                     });
+                    menuItem.addEventListener('keydown', (e) => {
+                        if (!['Enter', ' ', 'ArrowRight'].includes(e.key)) return;
+                        e.preventDefault();
+                        this._showSubmenu(menuItem, item.submenu, context, 0);
+                        this._focusFirst(this.activeSubmenus.at(-1));
+                    });
                 }
             } else {
                 // Hovering a plain item closes any open submenu chain
                 menuItem.addEventListener('mouseenter', () => this._hideSubmenus(0));
                 if (!item.disabled && item.action) {
-                    menuItem.addEventListener('click', (e) => {
+                    const activate = (e) => {
                         e.stopPropagation();
+                        e.preventDefault?.();
                         this.hide();
                         item.action(context);
+                    };
+                    menuItem.addEventListener('click', activate);
+                    menuItem.addEventListener('keydown', (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') activate(e);
                     });
                 }
             }
@@ -256,6 +308,8 @@ export class ContextMenu {
         this.container.style.top = `${Math.max(10, adjustedY)}px`;
 
         this.visible = true;
+        this.container.setAttribute('aria-hidden', 'false');
+        this._focusFirst(this.container);
     }
 
     _showSubmenu(parentItem, items, context, depth = 0) {
@@ -264,12 +318,16 @@ export class ContextMenu {
 
         const submenu = document.createElement('div');
         submenu.className = 'context-submenu visible';
+        submenu.setAttribute('role', 'menu');
         submenu._depth = depth;
+        submenu._parentItem = parentItem;
+        parentItem.setAttribute('aria-expanded', 'true');
 
         for (const item of items) {
             if (item.separator) {
                 const sep = document.createElement('div');
                 sep.className = 'context-menu-separator';
+                sep.setAttribute('role', 'separator');
                 submenu.appendChild(sep);
                 continue;
             }
@@ -278,14 +336,23 @@ export class ContextMenu {
                 const header = document.createElement('div');
                 header.className = 'context-menu-header';
                 header.textContent = item.header;
+                header.setAttribute('role', 'presentation');
                 submenu.appendChild(header);
                 continue;
             }
 
             const menuItem = document.createElement('div');
             menuItem.className = 'context-menu-item';
+            menuItem.setAttribute('role', item.role || 'menuitem');
+            if (typeof item.checked === 'boolean') {
+                menuItem.setAttribute('aria-checked', String(item.checked));
+            }
             if (item.disabled) {
                 menuItem.classList.add('disabled');
+                menuItem.setAttribute('aria-disabled', 'true');
+                menuItem.tabIndex = -1;
+            } else {
+                menuItem.tabIndex = -1;
             }
 
             if (item.icon) {
@@ -301,6 +368,8 @@ export class ContextMenu {
             menuItem.appendChild(label);
 
             if (item.submenu && item.submenu.length > 0) {
+                menuItem.setAttribute('aria-haspopup', 'menu');
+                menuItem.setAttribute('aria-expanded', 'false');
                 const arrow = document.createElement('span');
                 arrow.className = 'context-menu-item-arrow';
                 arrow.textContent = '▶';
@@ -310,14 +379,25 @@ export class ContextMenu {
                     menuItem.addEventListener('mouseenter', () => {
                         this._showSubmenu(menuItem, item.submenu, context, depth + 1);
                     });
+                    menuItem.addEventListener('keydown', (e) => {
+                        if (!['Enter', ' ', 'ArrowRight'].includes(e.key)) return;
+                        e.preventDefault();
+                        this._showSubmenu(menuItem, item.submenu, context, depth + 1);
+                        this._focusFirst(this.activeSubmenus.at(-1));
+                    });
                 }
             } else {
                 menuItem.addEventListener('mouseenter', () => this._hideSubmenus(depth + 1));
                 if (!item.disabled && item.action) {
-                    menuItem.addEventListener('click', (e) => {
+                    const activate = (e) => {
                         e.stopPropagation();
+                        e.preventDefault?.();
                         this.hide();
                         item.action(context);
+                    };
+                    menuItem.addEventListener('click', activate);
+                    menuItem.addEventListener('keydown', (e) => {
+                        if (e.key === 'Enter' || e.key === ' ') activate(e);
                     });
                 }
             }
@@ -351,6 +431,7 @@ export class ContextMenu {
         if (!this.activeSubmenus) return;
         this.activeSubmenus = this.activeSubmenus.filter(submenu => {
             if ((submenu._depth ?? 0) >= fromDepth) {
+                submenu._parentItem?.setAttribute?.('aria-expanded', 'false');
                 submenu.remove();
                 return false;
             }
@@ -358,10 +439,37 @@ export class ContextMenu {
         });
     }
 
+    _moveFocus(menu, current, key) {
+        const items = [...menu.querySelectorAll('.context-menu-item:not(.disabled)')];
+        if (!items.length) return;
+        let index = items.indexOf(current);
+        if (key === 'Home') index = 0;
+        else if (key === 'End') index = items.length - 1;
+        else if (key === 'ArrowUp') index = index <= 0 ? items.length - 1 : index - 1;
+        else index = index < 0 || index === items.length - 1 ? 0 : index + 1;
+        for (const item of items) item.tabIndex = -1;
+        items[index].tabIndex = 0;
+        items[index].focus?.();
+    }
+
+    _focusFirst(menu) {
+        const first = menu?.querySelector?.('.context-menu-item:not(.disabled)');
+        if (!first) return;
+        first.tabIndex = 0;
+        first.focus?.();
+    }
+
     hide() {
         this._hideSubmenus();
         this.container.style.display = 'none';
+        this.container.setAttribute('aria-hidden', 'true');
         this.visible = false;
+
+        const returnFocus = this.returnFocus;
+        this.returnFocus = null;
+        if (returnFocus?.isConnected && typeof returnFocus.focus === 'function') {
+            returnFocus.focus();
+        }
 
         if (this.onDismiss) {
             this.onDismiss();
