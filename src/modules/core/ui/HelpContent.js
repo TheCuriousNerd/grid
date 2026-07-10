@@ -394,12 +394,17 @@ export const HELP_PAGES = [
         blurb: 'The in-app console for logs and commands.',
         keywords: ['console', 'terminal', 'command', 'log', 'debug', 'backquote', 'tilde'],
         html: `
-            <p>Press <kbd>\`</kbd> (backquote, next to <kbd>1</kbd>) to open the console. It shows system
-            log output and accepts commands typed into the input line at the bottom.</p>
+            <p>Press <kbd>\`</kbd> (backquote, next to <kbd>1</kbd>) to open the developer console in a
+            managed window. It shows system log output and accepts commands typed into the input line at
+            the bottom.</p>
             <ul>
                 <li>The console stays open while you are typing in it — press <kbd>\`</kbd> again after
                     clicking away to close it.</li>
-                <li>Output scrolls automatically as new messages arrive.</li>
+                <li>Use <strong>+</strong> to keep several console tabs in one window. Each tab remembers
+                    its own command history, draft, filters, and cleared output.</li>
+                <li>Open <strong>Filters</strong> to show only logs, info, debug messages, warnings, errors,
+                    or commands. New output continues to be captured while a type is hidden.</li>
+                <li>The window can be dragged, resized, or placed into the world like other Grid windows.</li>
             </ul>
             <p class="help-note">The console is mainly a tool for developers and troubleshooting — you never
             need it for everyday use.</p>

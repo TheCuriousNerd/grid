@@ -1,0 +1,281 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { ConsoleManager } from '../src/modules/core/console/ConsoleManager.js';
+
+const CONSOLE_LEVELS = ['log', 'info', 'debug', 'warn', 'error', 'command'];
+
+function createGrid() {
+    return {
+        modules: {
+            get() {
+                return null;
+            }
+        }
+    };
+}
+
+function createManager(previousState = null) {
+    const manager = new ConsoleManager(createGrid());
+    manager._restoreState(previousState);
+    return manager;
+}
+
+test('log records typed entries and evicts the oldest entries at the bound', () => {
+    const manager = createManager();
+    manager.maxLines = 4;
+
+    for (const [index, level] of CONSOLE_LEVELS.entries()) {
+        manager.log(index + 1, null, level);
+    }
+    const fallback = manager.log('fallback', '#123456', 'trace');
+
+    assert.deepEqual(manager.entries.map((entry) => entry.id), [4, 5, 6, 7]);
+    assert.deepEqual(
+        manager.entries.map((entry) => entry.level),
+        ['warn', 'error', 'command', 'log']
+    );
+    assert.deepEqual(
+        manager.entries.map((entry) => entry.message),
+        ['4', '5', '6', 'fallback']
+    );
+    assert.equal(fallback.color, '#123456');
+    assert.equal(manager.nextEntryId, 8);
+    assert.ok(manager.entries.every((entry) => Number.isFinite(entry.timestamp)));
+});
+
+test('filters and clear markers remain isolated between console tabs', () => {
+    const manager = createManager();
+    const firstTab = manager._activeTab();
+    const oldInfo = manager.log('old info', null, 'info');
+    const oldError = manager.log('old error', null, 'error');
+
+    firstTab.filters = new Set(['error']);
+    manager.clearActiveTab();
+    assert.equal(firstTab.clearedThrough, oldError.id);
+
+    manager._openTab();
+    const secondTab = manager._activeTab();
+    secondTab.filters.delete('info');
+
+    assert.notEqual(secondTab.filters, firstTab.filters);
+    assert.deepEqual([...firstTab.filters], ['error']);
+    assert.equal(secondTab.filters.has('error'), true);
+    assert.equal(secondTab.filters.has('info'), false);
+    assert.equal(manager._entryVisible(oldInfo, secondTab), false);
+    assert.equal(manager._entryVisible(oldError, firstTab), false);
+    assert.equal(manager._entryVisible(oldError, secondTab), true);
+
+    const freshError = manager.log('fresh error', null, 'error');
+    assert.equal(manager._entryVisible(freshError, firstTab), true);
+    assert.equal(manager._entryVisible(freshError, secondTab), true);
+
+    manager.clearActiveTab();
+    assert.equal(secondTab.clearedThrough, freshError.id);
+    assert.equal(firstTab.clearedThrough, oldError.id);
+    assert.equal(manager._entryVisible(freshError, firstTab), true);
+    assert.equal(manager._entryVisible(freshError, secondTab), false);
+});
+
+test('tabs preserve independent command history and always leave one tab open', () => {
+    const manager = createManager();
+    const firstTab = manager._activeTab();
+    firstTab.history = ['prior command'];
+    firstTab.historyIndex = firstTab.history.length;
+    firstTab.draft = 'kept draft';
+
+    manager._openTab();
+    const secondTab = manager._activeTab();
+    assert.equal(secondTab.id, 'console-2');
+    assert.deepEqual(secondTab.history, []);
+    assert.equal(firstTab.draft, 'kept draft');
+
+    let executed = null;
+    manager.executeCommand = async (input) => {
+        executed = input;
+    };
+    const input = { value: 'echo hello' };
+    const root = { _els: { input } };
+
+    manager._handleInput({ key: 'Enter' }, root);
+    assert.equal(executed, 'echo hello');
+    assert.deepEqual(secondTab.history, ['echo hello']);
+    assert.equal(secondTab.historyIndex, 1);
+    assert.equal(secondTab.draft, '');
+    assert.equal(input.value, '');
+    assert.deepEqual(
+        { level: manager.entries.at(-1).level, message: manager.entries.at(-1).message },
+        { level: 'command', message: '> echo hello' }
+    );
+
+    let prevented = 0;
+    manager._handleInput({ key: 'ArrowUp', preventDefault: () => prevented++ }, root);
+    assert.equal(input.value, 'echo hello');
+    assert.equal(secondTab.historyIndex, 0);
+    manager._handleInput({ key: 'ArrowDown', preventDefault: () => prevented++ }, root);
+    assert.equal(input.value, '');
+    assert.equal(secondTab.historyIndex, 1);
+    assert.equal(prevented, 2);
+    assert.deepEqual(firstTab.history, ['prior command']);
+
+    manager._switchTab(firstTab.id);
+    manager._closeTab(firstTab.id);
+    assert.equal(manager.tabs.length, 1);
+    assert.equal(manager.activeTabId, secondTab.id);
+
+    manager._closeTab(secondTab.id);
+    assert.equal(manager.tabs.length, 1);
+    assert.equal(manager.activeTabId, 'console-3');
+    assert.deepEqual(manager._activeTab().history, []);
+});
+
+test('captureState snapshots and restores entries, tabs, and id counters', () => {
+    const manager = createManager();
+    const firstTab = manager._activeTab();
+    firstTab.filters = new Set(['error']);
+    firstTab.history = ['first'];
+    firstTab.historyIndex = 1;
+    firstTab.draft = 'first draft';
+    manager.log('saved error', '#ff0000', 'error');
+
+    manager._openTab();
+    const secondTab = manager._activeTab();
+    secondTab.filters = new Set(['info', 'warn']);
+    secondTab.history = ['second'];
+    secondTab.historyIndex = 1;
+    secondTab.draft = 'second draft';
+    manager.log('saved info', null, 'info');
+
+    const externalCommand = () => {};
+    manager.registerCommand('external', externalCommand, 'External command', {
+        owner: 'ext.example'
+    });
+    const state = manager.captureState();
+
+    assert.equal(state.desktopOpen, false);
+    assert.equal(state.commands.get('external').callback, externalCommand);
+    assert.ok(Array.isArray(state.tabs[0].filters));
+    assert.ok(Array.isArray(state.tabs[0].history));
+
+    manager.entries[0].message = 'mutated after capture';
+    firstTab.filters.add('warn');
+    secondTab.history.push('mutated after capture');
+
+    const restored = createManager(state);
+    assert.deepEqual(
+        restored.entries.map(({ id, level, message, color }) => ({ id, level, message, color })),
+        [
+            { id: 1, level: 'error', message: 'saved error', color: '#ff0000' },
+            { id: 2, level: 'info', message: 'saved info', color: null }
+        ]
+    );
+    assert.equal(restored.activeTabId, secondTab.id);
+    assert.deepEqual([...restored.tabs[0].filters], ['error']);
+    assert.deepEqual(restored.tabs[0].history, ['first']);
+    assert.equal(restored.tabs[0].draft, 'first draft');
+    assert.deepEqual([...restored.tabs[1].filters], ['info', 'warn']);
+    assert.deepEqual(restored.tabs[1].history, ['second']);
+    assert.equal(restored.tabs[1].draft, 'second draft');
+
+    assert.equal(restored.log('next').id, 3);
+    restored._openTab();
+    assert.equal(restored.activeTabId, 'console-3');
+});
+
+test('executeCommand awaits callbacks and records asynchronous failures', async () => {
+    const manager = createManager();
+    let receivedArgs = null;
+    manager.registerCommand('explode', async (args) => {
+        receivedArgs = args;
+        await Promise.resolve();
+        throw new Error('kaboom');
+    }, 'Fail asynchronously', { owner: 'ext.example' });
+
+    await manager.executeCommand('explode alpha beta');
+    assert.deepEqual(receivedArgs, ['alpha', 'beta']);
+    assert.deepEqual(
+        { level: manager.entries.at(-1).level, message: manager.entries.at(-1).message },
+        { level: 'error', message: "Error executing 'explode': kaboom" }
+    );
+
+    await manager.executeCommand('missing');
+    assert.deepEqual(
+        { level: manager.entries.at(-1).level, message: manager.entries.at(-1).message },
+        { level: 'error', message: "Unknown command: 'missing'" }
+    );
+});
+
+test('placed console adoption trusts the anchor owner and rejects duplicate live views', () => {
+    const owner = 'current-user-key';
+    const manager = new ConsoleManager({
+        modules: {
+            get(id) {
+                if (id === 'core.users') {
+                    return { api: { getCurrentUser: () => ({ publicKey: owner }) } };
+                }
+                return null;
+            }
+        }
+    });
+    manager._restoreState();
+    manager._buildContent = () => ({ built: true });
+    manager._findWindow = () => null;
+
+    const spoofed = manager._buildWindowOptions(
+        { owner },
+        { adopting: true, entity: { id: 'remote', data: { owner: 'someone-else' } } }
+    );
+    assert.equal(spoofed, null);
+
+    const owned = manager._buildWindowOptions(
+        { owner },
+        { adopting: true, entity: { id: 'mine', data: { owner } } }
+    );
+    assert.equal(owned.title, 'Developer Console');
+    assert.deepEqual(owned.content, { built: true });
+
+    manager._findWindow = () => ({ entityId: 'existing-console' });
+    const duplicate = manager._buildWindowOptions(
+        { owner },
+        { adopting: true, entity: { id: 'duplicate', data: { owner } } }
+    );
+    assert.equal(duplicate, null);
+});
+
+test('console interception forwards, formats, is idempotent, and restores originals', (t) => {
+    const levels = ['log', 'info', 'debug', 'warn', 'error'];
+    const actualConsole = new Map(levels.map((level) => [level, console[level]]));
+    const calls = new Map(levels.map((level) => [level, []]));
+    const standIns = new Map();
+
+    for (const level of levels) {
+        const standIn = (...args) => calls.get(level).push(args);
+        standIns.set(level, standIn);
+        console[level] = standIn;
+    }
+
+    const manager = createManager();
+    t.after(() => {
+        manager.restoreConsole();
+        for (const [level, original] of actualConsole) console[level] = original;
+    });
+
+    manager.interceptConsole();
+    const wrappers = new Map(levels.map((level) => [level, console[level]]));
+    manager.interceptConsole();
+    for (const level of levels) {
+        assert.equal(console[level], wrappers.get(level));
+        assert.notEqual(console[level], standIns.get(level));
+    }
+
+    const detail = { code: 7 };
+    console.warn('captured', detail, 12n);
+    assert.deepEqual(calls.get('warn'), [['captured', detail, 12n]]);
+    assert.deepEqual(
+        { level: manager.entries.at(-1).level, message: manager.entries.at(-1).message },
+        { level: 'warn', message: 'captured {"code":7} 12n' }
+    );
+
+    manager.restoreConsole();
+    for (const level of levels) assert.equal(console[level], standIns.get(level));
+});
