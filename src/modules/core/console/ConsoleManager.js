@@ -1,5 +1,6 @@
 const CONSOLE_WINDOW_KIND = 'developer-console';
 const CONSOLE_STYLE_ID = 'developer-console-styles';
+const DEFAULT_TAB_TITLE_PATTERN = /^Console\s+([1-9]\d*)$/;
 
 const LEVELS = Object.freeze({
     log: { label: 'Logs', badge: 'LOG', color: '#d7dce5' },
@@ -189,16 +190,29 @@ export class ConsoleManager {
     }
 
     _createTab() {
-        const number = this.nextTabId++;
+        const idNumber = this.nextTabId++;
+        const titleNumber = this._nextAvailableTabNumber();
         return {
-            id: `console-${number}`,
-            title: `Console ${number}`,
+            id: `console-${idNumber}`,
+            title: `Console ${titleNumber}`,
             filters: new Set(FILTER_LEVELS),
             history: [],
             historyIndex: 0,
             draft: '',
             clearedThrough: 0
         };
+    }
+
+    _nextAvailableTabNumber() {
+        const used = new Set();
+        for (const tab of this.tabs) {
+            const number = Number(tab.title?.match(DEFAULT_TAB_TITLE_PATTERN)?.[1]);
+            if (Number.isFinite(number)) used.add(number);
+        }
+
+        let number = 1;
+        while (used.has(number)) number++;
+        return number;
     }
 
     _registerWindowKind() {
@@ -358,8 +372,14 @@ export class ConsoleManager {
                 display:flex; align-items:center; min-width:0; min-height:25px; padding:0 0 0 11px;
                 border:0; outline:0; background:transparent; color:inherit; font:inherit; cursor:pointer;
             }
+            .dev-console-tab-button[hidden] { display:none; }
             .dev-console-tab-button:focus-visible { text-decoration:underline; text-underline-offset:3px; }
             .dev-console-tab-title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+            .dev-console-tab-rename {
+                width:116px; min-width:60px; height:21px; margin-left:5px; padding:0 5px;
+                border:1px solid #818cf8; border-radius:3px; outline:0;
+                background:rgba(4,6,11,0.9); color:#fff; font:inherit; cursor:text;
+            }
             .dev-console-tab-close {
                 display:grid; place-items:center; width:17px; height:17px; padding:0;
                 border:0; border-radius:4px; background:transparent; color:#727d8f;
@@ -581,6 +601,16 @@ export class ConsoleManager {
         this._syncViews({ focusInput: true, scrollToBottom: true });
     }
 
+    _renameTab(tabId, nextTitle) {
+        const tab = this.tabs.find((candidate) => candidate.id === tabId);
+        const title = typeof nextTitle === 'string' ? nextTitle.trim().slice(0, 80) : '';
+        if (!tab || !title) return false;
+
+        tab.title = title;
+        this._syncViews();
+        return true;
+    }
+
     _switchTab(tabId) {
         if (tabId === this.activeTabId || !this.tabs.some((tab) => tab.id === tabId)) return;
         this._saveActiveDraft();
@@ -606,6 +636,7 @@ export class ConsoleManager {
         for (const [index, tab] of this.tabs.entries()) {
             const tabEl = document.createElement('div');
             tabEl.className = `dev-console-tab${tab.id === this.activeTabId ? ' active' : ''}`;
+            tabEl.dataset.tabId = tab.id;
 
             const tabButton = document.createElement('button');
             tabButton.className = 'dev-console-tab-button';
@@ -613,7 +644,7 @@ export class ConsoleManager {
             tabButton.setAttribute('role', 'tab');
             tabButton.setAttribute('aria-selected', String(tab.id === this.activeTabId));
             tabButton.tabIndex = tab.id === this.activeTabId ? 0 : -1;
-            tabButton.title = tab.title;
+            tabButton.title = `${tab.title} (right-click to rename)`;
 
             const title = document.createElement('span');
             title.className = 'dev-console-tab-title';
@@ -632,6 +663,11 @@ export class ConsoleManager {
 
             tabButton.appendChild(title);
             tabButton.addEventListener('click', () => this._switchTab(tab.id));
+            tabButton.addEventListener('contextmenu', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                this._startTabRename(root, tab.id, tabEl, tabButton);
+            });
             tabButton.addEventListener('keydown', (event) => {
                 if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
                 event.preventDefault();
@@ -662,6 +698,45 @@ export class ConsoleManager {
 
         tabstrip.querySelector('.dev-console-tab.active')
             ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+
+    _startTabRename(root, tabId, tabEl, tabButton) {
+        const tab = this.tabs.find((candidate) => candidate.id === tabId);
+        if (!tab || tabEl.querySelector('.dev-console-tab-rename')) return;
+
+        const input = document.createElement('input');
+        input.className = 'dev-console-tab-rename';
+        input.type = 'text';
+        input.value = tab.title;
+        input.maxLength = 80;
+        input.setAttribute('aria-label', `Rename ${tab.title}`);
+
+        let finished = false;
+        const finish = (save) => {
+            if (finished) return;
+            finished = true;
+            if (save && this._renameTab(tabId, input.value)) return;
+            this._renderTabs(root);
+        };
+
+        input.addEventListener('click', (event) => event.stopPropagation());
+        input.addEventListener('contextmenu', (event) => event.stopPropagation());
+        input.addEventListener('keydown', (event) => {
+            event.stopPropagation();
+            if (event.key === 'Enter') {
+                event.preventDefault();
+                finish(true);
+            } else if (event.key === 'Escape') {
+                event.preventDefault();
+                finish(false);
+            }
+        });
+        input.addEventListener('blur', () => finish(true));
+
+        tabButton.hidden = true;
+        tabEl.insertBefore(input, tabButton);
+        input.focus();
+        input.select();
     }
 
     _renderFilters(root) {
