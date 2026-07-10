@@ -253,10 +253,10 @@ export const HELP_PAGES = [
             <h3>Objects menu (<kbd>O</kbd>)</h3>
             <p>Opens a hierarchy of entities in the current space. Search by name, type, id, owner, or tag;
             use <code>tag:favorite</code>, <code>type:file</code>, or <code>#interactive</code> for a focused
-            query. The <strong>View</strong> button includes or hides players, core objects, other extension
+            query. The <strong>View</strong> button includes or hides users, core objects, other extension
             entities, and tag chips, and can sort the list by name or type.</p>
-            <p>Right-click a hierarchy row, press <kbd>ENTER</kbd> on it, or use its ⋮ button to open the same
-            actions available on the object in the world.</p>
+            <p>Right-click an object or another user's hierarchy row, press <kbd>ENTER</kbd> on it, or use its
+            ⋮ button to open the same actions available in the world.</p>
             <h3>Working with objects</h3>
             <ul>
                 <li><strong>Select / interact</strong> — left-click an object.</li>
