@@ -1,32 +1,196 @@
 /**
- * ObjectsMenu - a window (O key) listing every object in the current space.
+ * ObjectsMenu - a hierarchy-style window (O key) for the current space.
  *
- * Each row shows the entity's icon, name and position. Right-clicking a row
- * opens the same entity context menu as right-clicking the object in the
- * world (WorldInteractions listens for 'entity:rightclicked'), so all
- * actions and permission gating are shared. The list refreshes live as
- * entities spawn and despawn.
- *
- * Registered as window kind 'objects-menu' so a placed-in-world copy can be
- * rebuilt after reload or adopted by peers.
+ * The window combines core world objects, optional colocated players, and
+ * extension-defined entities in one searchable list. View preferences are
+ * local to the user and survive UI reloads; the search query belongs to each
+ * window copy so a desktop and placed-in-world hierarchy can be used for
+ * different investigations at the same time.
  */
+const OBJECTS_MENU_VIEW_KEY = 'objectsMenuView:v1';
+
+const CORE_OBJECT_TYPES = new Set([
+    'core:cube',
+    'core:sphere',
+    'core:pyramid',
+    'core:file',
+    'core:directory',
+    'core:window'
+]);
+
 const TYPE_ICONS = {
     'core:cube': '⬛',
     'core:sphere': '⚪',
     'core:pyramid': '🔺',
     'core:file': '📄',
     'core:directory': '📁',
-    'core:window': '🪟'
+    'core:window': '🪟',
+    'core:avatar': '👤'
 };
+
+export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
+    includeObjects: true,
+    includePlayers: false,
+    includeOtherEntities: true,
+    showTags: true,
+    sortBy: 'name',
+    sortDirection: 'asc'
+});
+
+const VALID_SORTS = new Set(['name', 'type']);
+const VALID_DIRECTIONS = new Set(['asc', 'desc']);
+
+function normalizeViewPreferences(value = {}) {
+    return {
+        includeObjects: typeof value.includeObjects === 'boolean'
+            ? value.includeObjects
+            : DEFAULT_OBJECTS_MENU_VIEW.includeObjects,
+        includePlayers: typeof value.includePlayers === 'boolean'
+            ? value.includePlayers
+            : DEFAULT_OBJECTS_MENU_VIEW.includePlayers,
+        includeOtherEntities: typeof value.includeOtherEntities === 'boolean'
+            ? value.includeOtherEntities
+            : DEFAULT_OBJECTS_MENU_VIEW.includeOtherEntities,
+        showTags: typeof value.showTags === 'boolean'
+            ? value.showTags
+            : DEFAULT_OBJECTS_MENU_VIEW.showTags,
+        sortBy: VALID_SORTS.has(value.sortBy)
+            ? value.sortBy
+            : DEFAULT_OBJECTS_MENU_VIEW.sortBy,
+        sortDirection: VALID_DIRECTIONS.has(value.sortDirection)
+            ? value.sortDirection
+            : DEFAULT_OBJECTS_MENU_VIEW.sortDirection
+    };
+}
+
+function compareText(a, b) {
+    return String(a || '').localeCompare(String(b || ''), undefined, {
+        sensitivity: 'base',
+        numeric: true
+    });
+}
+
+function unquote(value) {
+    const text = String(value || '').trim();
+    return text.startsWith('"') && text.endsWith('"')
+        ? text.slice(1, -1)
+        : text;
+}
+
+export function getEntityLabel(entity) {
+    const typeName = String(entity?.type || 'entity').split(':').pop() || 'entity';
+    return entity?.data?.name
+        || entity?.data?.title
+        || typeName.charAt(0).toUpperCase() + typeName.slice(1);
+}
+
+export function getEntityTags(entity) {
+    const rawTags = [];
+    const tags = entity?.data?.tags;
+    if (Array.isArray(tags)) rawTags.push(...tags);
+    else if (typeof tags === 'string') rawTags.push(...tags.split(','));
+
+    const tag = entity?.data?.tag;
+    if (Array.isArray(tag)) rawTags.push(...tag);
+    else if (typeof tag === 'string') rawTags.push(...tag.split(','));
+
+    const unique = new Map();
+    for (const raw of rawTags) {
+        if (typeof raw !== 'string') continue;
+        const clean = raw.trim();
+        if (!clean) continue;
+        const key = clean.toLocaleLowerCase();
+        if (!unique.has(key)) unique.set(key, clean);
+    }
+    return [...unique.values()];
+}
+
+export function getEntityCategory(entity) {
+    if (entity?.type === 'core:avatar') return 'player';
+    if (CORE_OBJECT_TYPES.has(entity?.type)) return 'object';
+    return 'other';
+}
+
+export function matchesEntityQuery(entity, query, label = getEntityLabel(entity)) {
+    const normalized = String(query || '').trim().toLocaleLowerCase();
+    if (!normalized) return true;
+
+    // Supports quoted scoped values such as tag:"level design" as well as
+    // lightweight game-engine filters: tag:interactive, type:file, #favorite.
+    const tokens = normalized.match(/[^\s"]+:"[^"]*"|"[^"]*"|\S+/g) || [];
+    const type = String(entity?.type || '').toLocaleLowerCase();
+    const shortType = type.split(':').pop() || type;
+    const id = String(entity?.id || '').toLocaleLowerCase();
+    const owner = String(entity?.data?.owner || '').toLocaleLowerCase();
+    const tags = getEntityTags(entity).map((tag) => tag.toLocaleLowerCase());
+    const searchable = [label, type, shortType, id, owner, ...tags]
+        .join(' ')
+        .toLocaleLowerCase();
+
+    return tokens.every((rawToken) => {
+        if (rawToken.startsWith('#')) {
+            const value = unquote(rawToken.slice(1));
+            return value ? tags.some((tag) => tag.includes(value)) : tags.length > 0;
+        }
+
+        const separator = rawToken.indexOf(':');
+        if (separator > 0) {
+            const scope = rawToken.slice(0, separator);
+            const value = unquote(rawToken.slice(separator + 1));
+            if (scope === 'tag') {
+                return value ? tags.some((tag) => tag.includes(value)) : tags.length > 0;
+            }
+            if (scope === 'type') {
+                return value ? type.includes(value) || shortType.includes(value) : !!type;
+            }
+            if (scope === 'id') return value ? id.includes(value) : !!id;
+            if (scope === 'owner') return value ? owner.includes(value) : !!owner;
+        }
+
+        const value = unquote(rawToken);
+        return !value || searchable.includes(value);
+    });
+}
+
+export function sortObjectMenuEntities(entities, preferences, labelFor = getEntityLabel) {
+    const direction = preferences?.sortDirection === 'desc' ? -1 : 1;
+    const sortBy = preferences?.sortBy === 'type' ? 'type' : 'name';
+
+    return [...entities].sort((a, b) => {
+        const labelA = labelFor(a);
+        const labelB = labelFor(b);
+        const typeA = String(a?.type || '');
+        const typeB = String(b?.type || '');
+
+        let result = sortBy === 'type'
+            ? compareText(typeA, typeB)
+            : compareText(labelA, labelB);
+        if (result === 0) {
+            result = sortBy === 'type'
+                ? compareText(labelA, labelB)
+                : compareText(typeA, typeB);
+        }
+        if (result === 0) result = compareText(a?.id, b?.id);
+        return result * direction;
+    });
+}
 
 export class ObjectsMenu {
     constructor(grid, windowManager) {
         this.grid = grid;
         this.windowManager = windowManager;
+        this.preferences = { ...DEFAULT_OBJECTS_MENU_VIEW };
+        this._refreshTimer = null;
+        this._presenceApi = null;
     }
 
     init() {
         this._injectStyles();
+
+        const storage = this.grid.modules.get('core.storage');
+        this.preferences = normalizeViewPreferences(
+            storage?.api?.get?.(OBJECTS_MENU_VIEW_KEY, DEFAULT_OBJECTS_MENU_VIEW)
+        );
 
         const input = this.grid.modules.get('core.input');
         if (input?.api) {
@@ -35,34 +199,262 @@ export class ObjectsMenu {
             input.api.on('toggleObjectsMenu', this._toggleHandler);
         }
 
-        this.windowManager?.registerKind?.('objects-menu', () => this._buildOptions());
+        this._disposeKind = this.windowManager?.registerKind?.(
+            'objects-menu', () => this._buildOptions());
 
-        // Refresh every objects-menu list on screen — the desktop copy and
-        // any placed-in-world copies all update together.
-        const refresh = () => {
-            for (const listEl of document.querySelectorAll('.objects-menu-list')) {
-                this._renderList(listEl);
-            }
-        };
-        this.grid.modules.on('entity:spawned', refresh);
-        this.grid.modules.on('entity:removed', refresh);
-        this.grid.modules.on('space:loaded', refresh);
+        // Every copy is refreshed from live entity state. Each root keeps its
+        // own query, so rebuilding rows never destroys search focus or text.
+        this._refreshHandler = () => this._scheduleRefresh();
+        this.grid.modules.on('entity:spawned', this._refreshHandler);
+        this.grid.modules.on('entity:removed', this._refreshHandler);
+        this.grid.modules.on('entity:changed', this._refreshHandler);
+        this.grid.modules.on('space:loaded', this._refreshHandler);
+        this.grid.modules.on('layer:changed', this._refreshHandler);
+        this.grid.modules.on('context:changed', this._refreshHandler);
+        this.grid.modules.on('module:loaded', ({ id }) => {
+            if (id === 'core.presence') this._bindPresence();
+        });
+        this.grid.modules.on('module:before-unload', ({ id }) => {
+            if (id === 'core.presence') this._unbindPresence();
+        });
+        this._bindPresence();
     }
 
-    // Thin, theme-matched scrollbar for the object list. Firefox uses the
-    // scrollbar-* properties; WebKit/Chromium uses the ::-webkit-scrollbar
-    // pseudo-elements, which can't be set inline — hence a stylesheet.
     _injectStyles() {
         if (document.getElementById('objects-menu-styles')) return;
         const style = document.createElement('style');
         style.id = 'objects-menu-styles';
-        style.textContent =
-            '.objects-menu-list{scrollbar-width:thin;scrollbar-color:#555 transparent;}' +
-            '.objects-menu-list::-webkit-scrollbar{width:8px;}' +
-            '.objects-menu-list::-webkit-scrollbar-track{background:transparent;}' +
-            '.objects-menu-list::-webkit-scrollbar-thumb{background:#4a4a58;border-radius:4px;' +
-            'border:2px solid transparent;background-clip:padding-box;}' +
-            '.objects-menu-list::-webkit-scrollbar-thumb:hover{background:#66667a;background-clip:padding-box;}';
+        style.textContent = `
+            .objects-menu-root {
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                height: 100%;
+                min-height: 0;
+                color: #e7e7ee;
+            }
+            .objects-menu-toolbar {
+                display: flex;
+                align-items: center;
+                gap: 7px;
+                flex: 0 0 auto;
+            }
+            .objects-menu-search-wrap {
+                display: flex;
+                align-items: center;
+                flex: 1;
+                min-width: 0;
+                height: 32px;
+                border: 1px solid rgba(255,255,255,0.13);
+                border-radius: 6px;
+                background: rgba(0,0,0,0.24);
+                transition: border-color 120ms ease, box-shadow 120ms ease;
+            }
+            .objects-menu-search-wrap:focus-within {
+                border-color: rgba(68,170,255,0.75);
+                box-shadow: 0 0 0 2px rgba(68,170,255,0.13);
+            }
+            .objects-menu-search-icon {
+                flex: 0 0 auto;
+                width: 14px;
+                height: 14px;
+                margin-left: 9px;
+                color: #858594;
+            }
+            .objects-menu-search-icon svg { display: block; width: 14px; height: 14px; }
+            .objects-menu-search {
+                width: 100%;
+                min-width: 0;
+                height: 100%;
+                box-sizing: border-box;
+                border: 0;
+                outline: 0;
+                padding: 0 9px 0 7px;
+                background: transparent;
+                color: #f3f3f7;
+                font: 12px system-ui, sans-serif;
+            }
+            .objects-menu-search::placeholder { color: #747481; }
+            .objects-menu-search::-webkit-search-cancel-button { cursor: pointer; }
+            .objects-menu-view-button {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                gap: 6px;
+                height: 32px;
+                box-sizing: border-box;
+                padding: 0 9px;
+                border: 1px solid rgba(255,255,255,0.13);
+                border-radius: 6px;
+                background: rgba(255,255,255,0.045);
+                color: #b9b9c5;
+                cursor: pointer;
+                font: 600 11px system-ui, sans-serif;
+            }
+            .objects-menu-view-button:hover,
+            .objects-menu-view-button.active {
+                color: #fff;
+                border-color: rgba(68,170,255,0.58);
+                background: rgba(68,170,255,0.13);
+            }
+            .objects-menu-view-button svg { width: 14px; height: 14px; }
+            .objects-menu-summary {
+                display: flex;
+                justify-content: space-between;
+                align-items: center;
+                gap: 8px;
+                min-height: 16px;
+                padding: 0 2px;
+                color: #858594;
+                font: 10px system-ui, sans-serif;
+                letter-spacing: 0.02em;
+            }
+            .objects-menu-summary-count { color: #a9a9b6; }
+            .objects-menu-summary-scope {
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+                text-align: right;
+            }
+            .objects-menu-list {
+                flex: 1 1 auto;
+                min-height: 100px;
+                overflow-y: auto;
+                margin: 0 -4px;
+                padding: 1px 4px 4px;
+                scrollbar-width: thin;
+                scrollbar-color: #555 transparent;
+            }
+            .objects-menu-list::-webkit-scrollbar { width: 8px; }
+            .objects-menu-list::-webkit-scrollbar-track { background: transparent; }
+            .objects-menu-list::-webkit-scrollbar-thumb {
+                background: #4a4a58;
+                border-radius: 4px;
+                border: 2px solid transparent;
+                background-clip: padding-box;
+            }
+            .objects-menu-list::-webkit-scrollbar-thumb:hover {
+                background: #66667a;
+                background-clip: padding-box;
+            }
+            .objects-menu-row {
+                display: grid;
+                grid-template-columns: 22px minmax(0, 1fr) auto 22px;
+                align-items: center;
+                gap: 7px;
+                min-height: 43px;
+                box-sizing: border-box;
+                margin-bottom: 2px;
+                padding: 5px 5px 5px 7px;
+                border: 1px solid transparent;
+                border-radius: 6px;
+                outline: 0;
+            }
+            .objects-menu-row:hover,
+            .objects-menu-row:focus-visible {
+                border-color: rgba(68,170,255,0.2);
+                background: rgba(68,170,255,0.1);
+            }
+            .objects-menu-row:focus-visible {
+                box-shadow: inset 2px 0 0 #44aaff;
+            }
+            .objects-menu-row-icon {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                width: 20px;
+                height: 20px;
+                border-radius: 5px;
+                background: rgba(255,255,255,0.055);
+                font-size: 12px;
+            }
+            .objects-menu-row-main { min-width: 0; }
+            .objects-menu-row-name {
+                overflow: hidden;
+                color: #eeeeF3;
+                font-size: 12px;
+                line-height: 16px;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .objects-menu-row-meta {
+                display: flex;
+                align-items: center;
+                gap: 5px;
+                min-width: 0;
+                min-height: 15px;
+                overflow: hidden;
+                color: #747481;
+                font-size: 9px;
+                line-height: 13px;
+                white-space: nowrap;
+            }
+            .objects-menu-type {
+                flex: 0 1 auto;
+                overflow: hidden;
+                text-overflow: ellipsis;
+            }
+            .objects-menu-player-badge {
+                flex: 0 0 auto;
+                padding: 0 4px;
+                border-radius: 3px;
+                background: rgba(99,102,241,0.2);
+                color: #aeb0ff;
+                font-size: 8px;
+                font-weight: 700;
+                letter-spacing: 0.05em;
+            }
+            .objects-menu-tag {
+                flex: 0 0 auto;
+                max-width: 88px;
+                overflow: hidden;
+                padding: 0 4px;
+                border: 0;
+                border-radius: 3px;
+                background: rgba(68,170,255,0.12);
+                color: #8bcaff;
+                cursor: pointer;
+                font: 9px/13px system-ui, sans-serif;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .objects-menu-tag:hover { background: rgba(68,170,255,0.24); color: #cce9ff; }
+            .objects-menu-position {
+                color: #6f6f7b;
+                font: 9px/12px ui-monospace, SFMono-Regular, Menlo, monospace;
+                text-align: right;
+                white-space: nowrap;
+            }
+            .objects-menu-row-action {
+                width: 22px;
+                height: 24px;
+                padding: 0;
+                border: 0;
+                border-radius: 4px;
+                background: transparent;
+                color: #777785;
+                cursor: pointer;
+                font-size: 16px;
+                line-height: 20px;
+                opacity: 0.35;
+            }
+            .objects-menu-row:hover .objects-menu-row-action,
+            .objects-menu-row:focus-within .objects-menu-row-action { opacity: 1; }
+            .objects-menu-row-action:hover { background: rgba(255,255,255,0.08); color: #fff; }
+            .objects-menu-empty {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                min-height: 130px;
+                padding: 20px;
+                color: #858594;
+                text-align: center;
+            }
+            .objects-menu-empty-icon { margin-bottom: 8px; font-size: 22px; opacity: 0.65; }
+            .objects-menu-empty-title { color: #babac5; font-size: 12px; }
+            .objects-menu-empty-detail { margin-top: 4px; font-size: 10px; line-height: 1.45; }
+        `;
         document.head.appendChild(style);
     }
 
@@ -72,16 +464,22 @@ export class ObjectsMenu {
             input.api.off('toggleObjectsMenu', this._toggleHandler);
             this._toggleHandler = null;
         }
+        if (this._refreshTimer !== null) {
+            clearTimeout(this._refreshTimer);
+            this._refreshTimer = null;
+        }
+        this._unbindPresence();
+        this._disposeKind?.();
+        this._disposeKind = null;
+        this._refreshHandler = null;
         document.getElementById('objects-menu-styles')?.remove();
     }
 
     toggle() {
-        // O toggles the desktop copy only. A copy placed into 3D space has
-        // an entityId; those are left untouched, so pressing O never
-        // retracts a window someone parked in the world — it just opens a
-        // fresh desktop one alongside it.
+        // O toggles the desktop copy only. A placed copy has an entityId and
+        // remains in the world until explicitly retracted.
         const desktopWin = [...this.windowManager.windows].find(
-            (w) => w.kind === 'objects-menu' && !w.entityId
+            (win) => win.kind === 'objects-menu' && !win.entityId
         );
         if (desktopWin) {
             desktopWin.close();
@@ -90,87 +488,482 @@ export class ObjectsMenu {
 
         this.windowManager.create({
             ...this._buildOptions(),
-            x: window.innerWidth - 320,
-            y: 90,
+            x: window.innerWidth - 430,
+            y: 70,
             kind: 'objects-menu',
             params: {}
         });
     }
 
-    // Window-kind builder: returns create() options with a live list.
     _buildOptions() {
-        const content = document.createElement('div');
-        content.className = 'objects-menu-list';
-        content.style.cssText = 'max-height:320px;overflow-y:auto;margin:-4px -6px;padding-right:2px;';
-        this._renderList(content);
+        const root = document.createElement('div');
+        root.className = 'objects-menu-root';
+        root._objectsMenuState = { query: '' };
+
+        const toolbar = document.createElement('div');
+        toolbar.className = 'objects-menu-toolbar';
+
+        const searchWrap = document.createElement('div');
+        searchWrap.className = 'objects-menu-search-wrap';
+
+        const searchIcon = document.createElement('span');
+        searchIcon.className = 'objects-menu-search-icon';
+        searchIcon.innerHTML = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"/><path d="m20 20-4-4"/></svg>';
+
+        const search = document.createElement('input');
+        search.className = 'objects-menu-search';
+        search.type = 'search';
+        search.placeholder = 'Search name, type, tag…';
+        search.setAttribute('aria-label', 'Search objects, players, entity types, ids, or tags');
+        search.title = 'Search names, types, ids, owners, and tags. Try tag:favorite, type:file, or #interactive.';
+        search.addEventListener('input', () => {
+            root._objectsMenuState.query = search.value;
+            this._renderRoot(root);
+        });
+        search.addEventListener('keydown', (event) => {
+            if (event.key !== 'Escape' || !search.value) return;
+            event.preventDefault();
+            event.stopPropagation();
+            search.value = '';
+            root._objectsMenuState.query = '';
+            this._renderRoot(root);
+        });
+        searchWrap.append(searchIcon, search);
+
+        const viewButton = document.createElement('button');
+        viewButton.className = 'objects-menu-view-button';
+        viewButton.type = 'button';
+        viewButton.title = 'Choose what is listed and how it is sorted';
+        viewButton.setAttribute('aria-label', 'Object list view and sort options');
+        viewButton.innerHTML =
+            '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">' +
+            '<path d="M4 6h10M18 6h2M4 12h2M10 12h10M4 18h6M14 18h6"/>' +
+            '<circle cx="16" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="12" cy="18" r="2"/></svg>' +
+            '<span>View</span>';
+        viewButton.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            this._showViewMenu(viewButton);
+        });
+
+        toolbar.append(searchWrap, viewButton);
+
+        const summary = document.createElement('div');
+        summary.className = 'objects-menu-summary';
+        const count = document.createElement('span');
+        count.className = 'objects-menu-summary-count';
+        const scope = document.createElement('span');
+        scope.className = 'objects-menu-summary-scope';
+        summary.append(count, scope);
+
+        const list = document.createElement('div');
+        list.className = 'objects-menu-list';
+        list.setAttribute('role', 'tree');
+        list.setAttribute('aria-label', 'Entities in the current space');
+
+        root.append(toolbar, summary, list);
+        // Form controls, rows, and tag/action buttons own their keystrokes.
+        // Do not let O/WASD/Space bubble into InputController while this
+        // hierarchy has keyboard focus.
+        root.addEventListener('keydown', (event) => event.stopPropagation());
+        root.addEventListener('keyup', (event) => event.stopPropagation());
+        this._renderRoot(root);
 
         return {
             title: 'Objects',
-            content,
-            width: 280
+            content: root,
+            width: 390,
+            height: 460,
+            minWidth: 320,
+            minHeight: 240
         };
     }
 
-    _entityLabel(entity) {
-        const typeName = entity.type.split(':')[1] || entity.type;
-        return entity.data?.name
-            || entity.data?.title
-            || typeName.charAt(0).toUpperCase() + typeName.slice(1);
+    _refreshAll() {
+        for (const root of document.querySelectorAll('.objects-menu-root')) {
+            this._renderRoot(root);
+        }
     }
 
-    _renderList(listEl) {
-        // Called both at build time (element still detached — fine) and on
-        // live refresh with an on-screen element.
-        if (!listEl) return;
-        listEl.innerHTML = '';
+    _scheduleRefresh() {
+        if (this._refreshTimer !== null) return;
+        // Entity spawning is async and core.spaces records layer membership
+        // after core.ui sees entity:spawned. Waiting one task lets tracking,
+        // remote-delta bookkeeping, and avatar visibility settle first.
+        this._refreshTimer = setTimeout(() => {
+            this._refreshTimer = null;
+            this._refreshAll();
+        }, 0);
+    }
 
+    _bindPresence() {
+        const api = this.grid.modules.get('core.presence')?.api;
+        if (!api?.on || api === this._presenceApi) return;
+        this._unbindPresence();
+        this._presenceApi = api;
+        this._presenceHandler ||= () => this._scheduleRefresh();
+        // Position-only presence broadcasts arrive at 10 Hz per peer. They do
+        // not change hierarchy membership, so avoid rebuilding the DOM for
+        // them; activity/status changes cover layer colocation transitions.
+        for (const event of ['user-enter', 'user-leave', 'status-change']) {
+            api.on(event, this._presenceHandler);
+        }
+    }
+
+    _unbindPresence() {
+        if (!this._presenceApi?.off || !this._presenceHandler) {
+            this._presenceApi = null;
+            return;
+        }
+        for (const event of ['user-enter', 'user-leave', 'status-change']) {
+            try {
+                this._presenceApi.off(event, this._presenceHandler);
+            } catch (error) {
+                // The foreign module may already be partway through unload.
+            }
+        }
+        this._presenceApi = null;
+    }
+
+    _savePreferences() {
+        this.grid.modules.get('core.storage')?.api?.set?.(
+            OBJECTS_MENU_VIEW_KEY,
+            this.preferences
+        );
+    }
+
+    _updatePreferences(patch) {
+        this.preferences = normalizeViewPreferences({ ...this.preferences, ...patch });
+        this._savePreferences();
+        this._refreshAll();
+    }
+
+    _isDefaultView() {
+        return Object.keys(DEFAULT_OBJECTS_MENU_VIEW).every(
+            (key) => this.preferences[key] === DEFAULT_OBJECTS_MENU_VIEW[key]
+        );
+    }
+
+    _showViewMenu(button) {
+        const ui = this.grid.modules.get('core.ui');
+        if (!ui?.api?.showContextMenu) return;
+
+        const counts = { object: 0, player: 0, other: 0 };
+        for (const entity of this._getCurrentEntities()) {
+            counts[getEntityCategory(entity)]++;
+        }
+
+        const checked = (value) => value ? '✓' : '';
+        const toggle = (key) => () => this._updatePreferences({ [key]: !this.preferences[key] });
+        const rect = button.getBoundingClientRect();
+        const items = [
+            { header: 'Show in hierarchy' },
+            {
+                label: `Objects (${counts.object})`,
+                icon: checked(this.preferences.includeObjects),
+                role: 'menuitemcheckbox',
+                checked: this.preferences.includeObjects,
+                action: toggle('includeObjects')
+            },
+            {
+                label: `Players (${counts.player})`,
+                icon: checked(this.preferences.includePlayers),
+                role: 'menuitemcheckbox',
+                checked: this.preferences.includePlayers,
+                action: toggle('includePlayers')
+            },
+            {
+                label: `Other entities (${counts.other})`,
+                icon: checked(this.preferences.includeOtherEntities),
+                role: 'menuitemcheckbox',
+                checked: this.preferences.includeOtherEntities,
+                action: toggle('includeOtherEntities')
+            },
+            {
+                label: 'Show tag chips',
+                icon: checked(this.preferences.showTags),
+                role: 'menuitemcheckbox',
+                checked: this.preferences.showTags,
+                action: toggle('showTags')
+            },
+            { separator: true },
+            { header: 'Sort by' },
+            {
+                label: 'Name',
+                icon: checked(this.preferences.sortBy === 'name'),
+                role: 'menuitemradio',
+                checked: this.preferences.sortBy === 'name',
+                action: () => this._updatePreferences({ sortBy: 'name' })
+            },
+            {
+                label: 'Type',
+                icon: checked(this.preferences.sortBy === 'type'),
+                role: 'menuitemradio',
+                checked: this.preferences.sortBy === 'type',
+                action: () => this._updatePreferences({ sortBy: 'type' })
+            },
+            { separator: true },
+            {
+                label: 'Ascending',
+                icon: checked(this.preferences.sortDirection === 'asc'),
+                role: 'menuitemradio',
+                checked: this.preferences.sortDirection === 'asc',
+                action: () => this._updatePreferences({ sortDirection: 'asc' })
+            },
+            {
+                label: 'Descending',
+                icon: checked(this.preferences.sortDirection === 'desc'),
+                role: 'menuitemradio',
+                checked: this.preferences.sortDirection === 'desc',
+                action: () => this._updatePreferences({ sortDirection: 'desc' })
+            }
+        ];
+
+        if (!this._isDefaultView()) {
+            items.push(
+                { separator: true },
+                {
+                    label: 'Reset view options',
+                    icon: '↺',
+                    action: () => this._updatePreferences(DEFAULT_OBJECTS_MENU_VIEW)
+                }
+            );
+        }
+
+        ui.api.showContextMenu(rect.right, rect.bottom + 4, items, { source: 'objects-menu' });
+    }
+
+    _getCurrentEntities() {
         const entities = this.grid.modules.get('core.entities');
-        const all = (entities?.api?.getAll?.() || [])
-            .filter((entity) => entity.type !== 'core:avatar')
-            .sort((a, b) => this._entityLabel(a).localeCompare(this._entityLabel(b)));
+        const all = entities?.api?.getAll?.() || [];
+        const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+        const hasActiveSet = activeIds instanceof Set;
 
-        if (all.length === 0) {
-            const empty = document.createElement('div');
-            empty.textContent = 'No objects in this space';
-            empty.style.cssText = 'color:#888;padding:8px 6px;text-align:center;';
-            listEl.appendChild(empty);
+        return all.filter((entity) => {
+            // Avatars are transient rather than layer-tracked. Presence owns
+            // their visibility and only reveals colocated remote players.
+            if (entity.type === 'core:avatar') return entity.mesh?.visible !== false;
+
+            // Expanded-folder children are transient views of a tracked
+            // directory. They may still be useful in the hierarchy while
+            // visible, even though they are deliberately not persisted alone.
+            if (entity.data?.transient) return entity.mesh?.visible !== false;
+
+            if (hasActiveSet) return activeIds.has(entity.id);
+            return entity.mesh?.visible !== false;
+        });
+    }
+
+    _categoryEnabled(category) {
+        if (category === 'player') return this.preferences.includePlayers;
+        if (category === 'other') return this.preferences.includeOtherEntities;
+        return this.preferences.includeObjects;
+    }
+
+    _renderRoot(root) {
+        if (!root) return;
+        const list = root.querySelector('.objects-menu-list');
+        const count = root.querySelector('.objects-menu-summary-count');
+        const scope = root.querySelector('.objects-menu-summary-scope');
+        const viewButton = root.querySelector('.objects-menu-view-button');
+        if (!list || !count || !scope) return;
+
+        const activeFocus = this._captureListFocus(list, document.activeElement);
+        const contextMenu = this.grid.modules.get('core.ui')?.contextMenu;
+        const returnFocus = this._captureListFocus(list, contextMenu?.returnFocus);
+        list.innerHTML = '';
+        const query = root._objectsMenuState?.query || '';
+        const current = this._getCurrentEntities();
+        const filtered = sortObjectMenuEntities(
+            current.filter((entity) =>
+                this._categoryEnabled(getEntityCategory(entity))
+                && matchesEntityQuery(entity, query)
+            ),
+            this.preferences
+        );
+
+        count.textContent = `${filtered.length} of ${current.length}`;
+        const visibleKinds = [];
+        if (this.preferences.includeObjects) visibleKinds.push('objects');
+        if (this.preferences.includePlayers) visibleKinds.push('players');
+        if (this.preferences.includeOtherEntities) visibleKinds.push('other');
+        scope.textContent = `${visibleKinds.join(' + ') || 'nothing'} · ${this.preferences.sortBy} ${this.preferences.sortDirection === 'asc' ? '↑' : '↓'}`;
+        scope.title = scope.textContent;
+        viewButton?.classList.toggle('active', !this._isDefaultView());
+
+        if (filtered.length === 0) {
+            this._renderEmptyState(list, current.length === 0, !!query);
             return;
         }
 
-        for (const entity of all) {
-            const row = document.createElement('div');
-            row.style.cssText =
-                'display:flex;align-items:center;gap:8px;padding:5px 6px;border-radius:4px;cursor:context-menu;';
-            row.addEventListener('mouseenter', () => { row.style.background = 'rgba(68,170,255,0.15)'; });
-            row.addEventListener('mouseleave', () => { row.style.background = 'none'; });
-
-            const icon = document.createElement('span');
-            icon.textContent = TYPE_ICONS[entity.type] || '📦';
-            icon.style.cssText = 'font-size:12px;flex-shrink:0;';
-
-            const name = document.createElement('span');
-            name.textContent = this._entityLabel(entity);
-            name.style.cssText = 'flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;';
-
-            const pos = document.createElement('span');
-            const { x, y, z } = entity.position;
-            pos.textContent = `${x.toFixed(1)}, ${y.toFixed(1)}, ${z.toFixed(1)}`;
-            pos.style.cssText = 'color:#777;font-size:11px;flex-shrink:0;';
-
-            row.append(icon, name, pos);
-
-            // Same entity menu as right-clicking the object in the world.
-            row.addEventListener('contextmenu', (e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                this.grid.modules.emit('entity:rightclicked', {
-                    entityId: entity.id,
-                    screenX: e.clientX,
-                    screenY: e.clientY
-                });
-            });
-
-            listEl.appendChild(row);
+        for (const entity of filtered) {
+            list.appendChild(this._buildEntityRow(entity, root));
         }
+        this._restoreListFocus(list, activeFocus, true);
+        if (contextMenu && returnFocus) {
+            contextMenu.returnFocus = this._restoreListFocus(list, returnFocus, false);
+        }
+    }
+
+    _captureListFocus(list, element) {
+        if (!element || !list.contains(element)) return null;
+        const row = element.closest?.('.objects-menu-row');
+        if (!row?.dataset?.entityId) return null;
+        if (element.classList?.contains('objects-menu-row-action')) {
+            return { entityId: row.dataset.entityId, control: 'action' };
+        }
+        if (element.classList?.contains('objects-menu-tag')) {
+            return { entityId: row.dataset.entityId, control: 'tag', tag: element.textContent };
+        }
+        return { entityId: row.dataset.entityId, control: 'row' };
+    }
+
+    _restoreListFocus(list, descriptor, focus) {
+        if (!descriptor) return null;
+        const row = [...list.querySelectorAll('.objects-menu-row')]
+            .find((candidate) => candidate.dataset.entityId === descriptor.entityId);
+        if (!row) return null;
+
+        let target = row;
+        if (descriptor.control === 'action') {
+            target = row.querySelector('.objects-menu-row-action');
+        } else if (descriptor.control === 'tag') {
+            target = [...row.querySelectorAll('.objects-menu-tag')]
+                .find((chip) => chip.textContent === descriptor.tag);
+        }
+        if (focus) target?.focus?.();
+        return target || null;
+    }
+
+    _renderEmptyState(list, spaceIsEmpty, hasQuery) {
+        const empty = document.createElement('div');
+        empty.className = 'objects-menu-empty';
+
+        const icon = document.createElement('div');
+        icon.className = 'objects-menu-empty-icon';
+        icon.textContent = spaceIsEmpty ? '◇' : '⌕';
+
+        const title = document.createElement('div');
+        title.className = 'objects-menu-empty-title';
+        title.textContent = spaceIsEmpty ? 'No entities in this space' : 'No matching entities';
+
+        const detail = document.createElement('div');
+        detail.className = 'objects-menu-empty-detail';
+        detail.textContent = spaceIsEmpty
+            ? 'Placed objects and nearby players will appear here.'
+            : hasQuery
+                ? 'Try another name, type, id, or tag.'
+                : 'Turn on another category from View.';
+
+        empty.append(icon, title, detail);
+        list.appendChild(empty);
+    }
+
+    _buildEntityRow(entity, root) {
+        const row = document.createElement('div');
+        row.className = 'objects-menu-row';
+        row.dataset.entityId = entity.id;
+        row.tabIndex = 0;
+        row.setAttribute('role', 'treeitem');
+        row.setAttribute('aria-label', `${getEntityLabel(entity)}, ${entity.type}`);
+        row.title = 'Right-click or use the menu button for actions';
+
+        const icon = document.createElement('span');
+        icon.className = 'objects-menu-row-icon';
+        icon.textContent = TYPE_ICONS[entity.type] || '📦';
+
+        const main = document.createElement('div');
+        main.className = 'objects-menu-row-main';
+
+        const name = document.createElement('div');
+        name.className = 'objects-menu-row-name';
+        name.textContent = getEntityLabel(entity);
+        name.title = name.textContent;
+
+        const meta = document.createElement('div');
+        meta.className = 'objects-menu-row-meta';
+        if (entity.type === 'core:avatar') {
+            const playerBadge = document.createElement('span');
+            playerBadge.className = 'objects-menu-player-badge';
+            playerBadge.textContent = 'PLAYER';
+            meta.appendChild(playerBadge);
+        }
+
+        const type = document.createElement('span');
+        type.className = 'objects-menu-type';
+        type.textContent = entity.type.split(':').pop() || entity.type;
+        type.title = entity.type;
+        meta.appendChild(type);
+
+        if (this.preferences.showTags) {
+            for (const tag of getEntityTags(entity).slice(0, 3)) {
+                const chip = document.createElement('button');
+                chip.className = 'objects-menu-tag';
+                chip.type = 'button';
+                chip.textContent = tag;
+                chip.title = `Filter this hierarchy by tag: ${tag}`;
+                chip.addEventListener('click', (event) => {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const search = root.querySelector('.objects-menu-search');
+                    const query = `tag:"${tag}"`;
+                    root._objectsMenuState.query = query;
+                    if (search) {
+                        search.value = query;
+                        search.focus();
+                    }
+                    this._renderRoot(root);
+                });
+                meta.appendChild(chip);
+            }
+        }
+
+        main.append(name, meta);
+
+        const pos = document.createElement('span');
+        pos.className = 'objects-menu-position';
+        const x = Number(entity.position?.x || 0).toFixed(1);
+        const y = Number(entity.position?.y || 0).toFixed(1);
+        const z = Number(entity.position?.z || 0).toFixed(1);
+        pos.textContent = `${x}  ${y}  ${z}`;
+        pos.title = `Position: ${x}, ${y}, ${z}`;
+
+        const action = document.createElement('button');
+        action.className = 'objects-menu-row-action';
+        action.type = 'button';
+        action.textContent = '⋮';
+        action.title = `Actions for ${getEntityLabel(entity)}`;
+        action.setAttribute('aria-label', action.title);
+        action.addEventListener('click', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            const rect = action.getBoundingClientRect();
+            this._openEntityMenu(entity, rect.right, rect.bottom + 2);
+        });
+
+        row.addEventListener('contextmenu', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            this._openEntityMenu(entity, event.clientX, event.clientY);
+        });
+        row.addEventListener('keydown', (event) => {
+            if (event.target !== row) return;
+            if (event.key !== 'Enter' && event.key !== ' ') return;
+            event.preventDefault();
+            event.stopPropagation();
+            const rect = row.getBoundingClientRect();
+            this._openEntityMenu(entity, rect.right, rect.top + 8);
+        });
+
+        row.append(icon, main, pos, action);
+        return row;
+    }
+
+    _openEntityMenu(entity, screenX, screenY) {
+        this.grid.modules.emit('entity:rightclicked', {
+            entityId: entity.id,
+            screenX,
+            screenY
+        });
     }
 }

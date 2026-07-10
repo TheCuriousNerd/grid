@@ -30,6 +30,7 @@ export default {
         this.api.getLayers = this.api.getLayers.bind(this);
         this.api.listLayers = this.api.listLayers.bind(this);
         this.api.getActiveLayer = this.api.getActiveLayer.bind(this);
+        this.api.getActiveEntityIds = this.api.getActiveEntityIds.bind(this);
         this.api.switchLayer = this.api.switchLayer.bind(this);
         this.api.unloadLayer = this.api.unloadLayer.bind(this);
         this.api.createLayer = this.api.createLayer.bind(this);
@@ -98,6 +99,13 @@ export default {
 
         getActiveLayer() {
             return this.manager.activeLayer;
+        },
+
+        // Snapshot of the persistent entities that belong to the layer the
+        // user is currently viewing. UI consumers use a copy so they cannot
+        // mutate SpaceManager's tracking registry accidentally.
+        getActiveEntityIds() {
+            return this.manager.getActiveEntityIds();
         },
 
         async switchLayer(layerId) {
