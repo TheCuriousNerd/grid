@@ -67,6 +67,7 @@ export default {
         this.api.removeElement = this.api.removeElement.bind(this);
         this.api.showContextMenu = this.api.showContextMenu.bind(this);
         this.api.hideContextMenu = this.api.hideContextMenu.bind(this);
+        this.api.goToEntity = this.api.goToEntity.bind(this);
         this.api.createWindow = this.api.createWindow.bind(this);
         this.api.registerWindowKind = this.api.registerWindowKind.bind(this);
         this.api.registerWidgetKind = this.api.registerWidgetKind.bind(this);
@@ -147,6 +148,12 @@ export default {
 
         hideContextMenu() {
             this.contextMenu.hide();
+        },
+
+        // Teleport near an entity and face it. Entity lookup happens inside
+        // WorldInteractions so callers remain safe across movement/reloads.
+        goToEntity(entityId) {
+            return this.worldInteractions.goToEntity(entityId);
         },
 
         // Create a managed floating window; see WindowManager.create.

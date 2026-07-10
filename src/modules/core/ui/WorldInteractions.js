@@ -6,6 +6,63 @@ const SNAP_POSITION = 0.5;
 const SNAP_ROTATION = 15; // degrees
 const SNAP_SCALE = 0.1;
 
+const GO_TO_MIN_DISTANCE = 2.25;
+const GO_TO_FRAME_PADDING = 1.15;
+
+/**
+ * Return a camera pose that frames an entity from the player's current side.
+ * Keeping the approach direction stable makes Go To predictable while the
+ * bounding sphere keeps large or unusually shaped objects out of the camera.
+ */
+export function getGoToPose(entity, camera) {
+    if (!entity || !camera?.position) return null;
+
+    const target = new THREE.Vector3();
+    let radius = 0.5;
+    let hasBounds = false;
+
+    if (entity.mesh) {
+        entity.mesh.updateWorldMatrix?.(true, true);
+        const bounds = new THREE.Box3().setFromObject(entity.mesh);
+        if (!bounds.isEmpty()) {
+            const sphere = bounds.getBoundingSphere(new THREE.Sphere());
+            if (Number.isFinite(sphere.radius) && sphere.center.toArray().every(Number.isFinite)) {
+                target.copy(sphere.center);
+                radius = Math.max(0.25, sphere.radius);
+                hasBounds = true;
+            }
+        }
+    }
+
+    if (!hasBounds) {
+        const position = entity.position;
+        if (!position) return null;
+        target.set(Number(position.x), Number(position.y), Number(position.z));
+        if (!target.toArray().every(Number.isFinite)) return null;
+    }
+
+    const approach = camera.position.clone().sub(target);
+    if (approach.lengthSq() < 1e-6) {
+        camera.getWorldDirection?.(approach);
+        approach.multiplyScalar(-1);
+    }
+    if (approach.lengthSq() < 1e-6) approach.set(0, 0.2, 1);
+    approach.normalize();
+
+    const verticalFov = THREE.MathUtils.degToRad(Number(camera.fov) || 75);
+    const aspect = Math.max(0.01, Number(camera.aspect) || 1);
+    const horizontalFov = 2 * Math.atan(Math.tan(verticalFov / 2) * aspect);
+    const framingFov = Math.max(THREE.MathUtils.degToRad(5), Math.min(verticalFov, horizontalFov));
+    const framingDistance = radius / Math.sin(framingFov / 2);
+    const distance = Math.max(GO_TO_MIN_DISTANCE, framingDistance * GO_TO_FRAME_PADDING);
+
+    return {
+        position: target.clone().addScaledVector(approach, distance),
+        target,
+        distance
+    };
+}
+
 /**
  * WorldInteractions - click/right-click behavior for the 3D world.
  *
@@ -462,7 +519,7 @@ export class WorldInteractions {
         }
     }
 
-    _onEntityRightClick({ entityId, screenX, screenY }) {
+    _onEntityRightClick({ entityId, screenX, screenY, source }) {
         if (this.dragState || this.boxState || this.rotateState) return;
         if (this.moveState) {
             this._cancelMove();
@@ -491,6 +548,14 @@ export class WorldInteractions {
         const items = [
             { header: typeName.charAt(0).toUpperCase() + typeName.slice(1) }
         ];
+
+        if (source === 'objects-menu') {
+            items.push({
+                label: 'Go To',
+                icon: '➜',
+                action: () => this.goToEntity(entity.id)
+            });
+        }
 
         if (entity.type === 'core:file') {
             // data.state is upgraded asynchronously when bytes exist in the
@@ -609,6 +674,32 @@ export class WorldInteractions {
     }
 
     // --- Actions ---
+    goToEntity(entityId) {
+        // Resolve at activation time: entities (especially avatars) can move
+        // while their context menu is open.
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        const scene = this.grid.modules.get('core.scene');
+        const pose = getGoToPose(entity, scene?.camera);
+        if (!pose) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                'That object is no longer available', 2000);
+            return false;
+        }
+
+        scene.camera.position.copy(pose.position);
+        scene.camera.lookAt(pose.target);
+        scene.camera.updateMatrixWorld?.(true);
+
+        // Movement is smoothed, so discard pre-teleport momentum rather than
+        // letting it immediately slide the player away from the destination.
+        scene.velocity?.set?.(0, 0, 0);
+        if (scene.freeLookDelta) {
+            scene.freeLookDelta.x = 0;
+            scene.freeLookDelta.y = 0;
+        }
+        return true;
+    }
+
     async _spawn(type, point) {
         const entities = this.grid.modules.get('core.entities');
         if (!entities?.api?.spawn) return;
