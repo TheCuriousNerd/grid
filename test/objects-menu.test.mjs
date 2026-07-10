@@ -1,0 +1,599 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+    DEFAULT_OBJECTS_MENU_VIEW,
+    ObjectsMenu,
+    getEntityCategory,
+    getEntityLabel,
+    getEntityTags,
+    matchesEntityQuery,
+    sortObjectMenuEntities
+} from '../src/modules/core/ui/ObjectsMenu.js';
+import { ContextMenu } from '../src/modules/core/ui/ContextMenu.js';
+import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+
+class FakeClassList {
+    constructor(element) {
+        this.element = element;
+    }
+
+    _tokens() {
+        return new Set(this.element.className.split(/\s+/).filter(Boolean));
+    }
+
+    _write(tokens) {
+        this.element.className = [...tokens].join(' ');
+    }
+
+    contains(name) {
+        return this._tokens().has(name);
+    }
+
+    add(...names) {
+        const tokens = this._tokens();
+        for (const name of names) tokens.add(name);
+        this._write(tokens);
+    }
+
+    toggle(name, force) {
+        const tokens = this._tokens();
+        const enabled = force === undefined ? !tokens.has(name) : !!force;
+        if (enabled) tokens.add(name);
+        else tokens.delete(name);
+        this._write(tokens);
+        return enabled;
+    }
+}
+
+class FakeElement {
+    constructor(tagName, document) {
+        this.tagName = tagName.toUpperCase();
+        this.ownerDocument = document;
+        this.parentNode = null;
+        this.children = [];
+        this.style = {};
+        this.dataset = {};
+        this.attributes = new Map();
+        this.listeners = new Map();
+        this.className = '';
+        this.classList = new FakeClassList(this);
+        this.id = '';
+        this.textContent = '';
+        this.value = '';
+        this.type = '';
+        this.title = '';
+        this.tabIndex = -1;
+        this._innerHTML = '';
+    }
+
+    append(...nodes) {
+        for (const node of nodes) this.appendChild(node);
+    }
+
+    appendChild(node) {
+        if (node.parentNode) node.parentNode.removeChild(node);
+        this.children.push(node);
+        node.parentNode = this;
+        return node;
+    }
+
+    removeChild(node) {
+        const index = this.children.indexOf(node);
+        if (index >= 0) this.children.splice(index, 1);
+        node.parentNode = null;
+        return node;
+    }
+
+    replaceChildren(...nodes) {
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+    }
+
+    remove() {
+        this.parentNode?.removeChild(this);
+    }
+
+    contains(node) {
+        return this === node || this.children.some((child) => child.contains(node));
+    }
+
+    get isConnected() {
+        let node = this;
+        while (node.parentNode) node = node.parentNode;
+        return node === this.ownerDocument.body || node === this.ownerDocument.head;
+    }
+
+    set innerHTML(value) {
+        this._innerHTML = String(value);
+        this.replaceChildren();
+    }
+
+    get innerHTML() {
+        return this._innerHTML;
+    }
+
+    setAttribute(name, value) {
+        this.attributes.set(name, String(value));
+    }
+
+    getAttribute(name) {
+        return this.attributes.get(name) ?? null;
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(listener);
+    }
+
+    dispatch(type, overrides = {}) {
+        const target = overrides.target || this;
+        const event = {
+            key: '',
+            clientX: 0,
+            clientY: 0,
+            preventDefault() {},
+            stopPropagation() {},
+            ...overrides,
+            target,
+            currentTarget: this
+        };
+        for (const listener of this.listeners.get(type) || []) listener(event);
+        return event;
+    }
+
+    matches(selector) {
+        if (selector === '.context-menu-item:not(.disabled)') {
+            return this.classList.contains('context-menu-item') && !this.classList.contains('disabled');
+        }
+        if (selector.startsWith('.')) return this.classList.contains(selector.slice(1));
+        if (selector.startsWith('#')) return this.id === selector.slice(1);
+        return this.tagName === selector.toUpperCase();
+    }
+
+    querySelector(selector) {
+        return this.querySelectorAll(selector)[0] || null;
+    }
+
+    querySelectorAll(selector) {
+        const matches = [];
+        const visit = (node) => {
+            for (const child of node.children) {
+                if (child.matches(selector)) matches.push(child);
+                visit(child);
+            }
+        };
+        visit(this);
+        return matches;
+    }
+
+    closest(selector) {
+        const selectors = selector.split(',').map((part) => part.trim());
+        let node = this;
+        while (node) {
+            if (selectors.some((candidate) => node.matches(candidate))) return node;
+            node = node.parentNode;
+        }
+        return null;
+    }
+
+    getBoundingClientRect() {
+        return { left: 10, top: 20, right: 210, bottom: 52, width: 200, height: 32 };
+    }
+
+    focus() {
+        this.ownerDocument.activeElement = this;
+    }
+}
+
+class FakeDocument {
+    constructor() {
+        this.head = new FakeElement('head', this);
+        this.body = new FakeElement('body', this);
+        this.activeElement = null;
+        this.listeners = new Map();
+    }
+
+    createElement(tagName) {
+        return new FakeElement(tagName, this);
+    }
+
+    getElementById(id) {
+        return this.head.querySelector(`#${id}`) || this.body.querySelector(`#${id}`);
+    }
+
+    querySelectorAll(selector) {
+        return [
+            ...this.head.querySelectorAll(selector),
+            ...this.body.querySelectorAll(selector)
+        ];
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(listener);
+    }
+
+    removeEventListener(type, listener) {
+        this.listeners.get(type)?.delete(listener);
+    }
+}
+
+function makeEntity(id, type, {
+    name = null,
+    title = null,
+    tags = null,
+    tag = null,
+    owner = null,
+    visible = true,
+    transient = false,
+    position = { x: 0, y: 0, z: 0 }
+} = {}) {
+    return {
+        id,
+        type,
+        data: { name, title, tags, tag, owner, transient },
+        position,
+        mesh: { visible }
+    };
+}
+
+function createHarness(t, { entities = [], activeIds = [] } = {}) {
+    const previousDocument = globalThis.document;
+    const previousWindow = globalThis.window;
+    const document = new FakeDocument();
+    globalThis.document = document;
+    globalThis.window = { innerWidth: 1280, innerHeight: 800 };
+
+    const storage = new Map();
+    const storageWrites = [];
+    const contextMenus = [];
+    const emitted = [];
+    const listeners = new Map();
+    const state = { entities, activeIds: new Set(activeIds) };
+
+    const inputApi = {
+        bind() {},
+        on() {},
+        off() {}
+    };
+    const storageApi = {
+        get(key, fallback) {
+            return storage.has(key) ? structuredClone(storage.get(key)) : structuredClone(fallback);
+        },
+        set(key, value) {
+            storage.set(key, structuredClone(value));
+            storageWrites.push({ key, value: structuredClone(value) });
+        }
+    };
+    const uiApi = {
+        showContextMenu(x, y, items, context) {
+            contextMenus.push({ x, y, items, context });
+        }
+    };
+    const modulesById = new Map([
+        ['core.input', { api: inputApi }],
+        ['core.storage', { api: storageApi }],
+        ['core.entities', { api: { getAll: () => state.entities } }],
+        ['core.spaces', { api: { getActiveEntityIds: () => new Set(state.activeIds) } }],
+        ['core.ui', { api: uiApi }]
+    ]);
+    const grid = {
+        modules: {
+            get(id) {
+                return modulesById.get(id) || null;
+            },
+            on(event, listener) {
+                if (!listeners.has(event)) listeners.set(event, new Set());
+                listeners.get(event).add(listener);
+            },
+            emit(event, payload) {
+                emitted.push({ event, payload });
+                for (const listener of listeners.get(event) || []) listener(payload);
+            }
+        }
+    };
+    const windowManager = {
+        windows: new Set(),
+        registerKind(kind, builder) {
+            this.kind = kind;
+            this.builder = builder;
+        },
+        create(options) {
+            this.created = options;
+            return options;
+        }
+    };
+    const menu = new ObjectsMenu(grid, windowManager);
+    menu.init();
+
+    t.after(() => {
+        menu.destroy();
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    return {
+        document,
+        grid,
+        menu,
+        state,
+        storage,
+        storageWrites,
+        contextMenus,
+        emitted,
+        windowManager,
+        modulesById
+    };
+}
+
+test('entity metadata supports core, player, extension, and normalized tags', () => {
+    const titled = makeEntity('note-1', 'ext.notes:sticky-note', {
+        title: 'Sprint plan',
+        tags: [' Planning ', 'favorite', 'FAVORITE'],
+        tag: 'yellow, planning'
+    });
+
+    assert.equal(getEntityLabel(titled), 'Sprint plan');
+    assert.equal(getEntityCategory(titled), 'other');
+    assert.equal(getEntityCategory(makeEntity('cube', 'core:cube')), 'object');
+    assert.equal(getEntityCategory(makeEntity('avatar', 'core:avatar')), 'player');
+    assert.deepEqual(getEntityTags(titled), ['Planning', 'favorite', 'yellow']);
+});
+
+test('search matches names, types, ids, owners, tags, and scoped tokens', () => {
+    const entity = makeEntity('entity-ABC-123', 'ext.notes:sticky-note', {
+        name: 'Launch Checklist',
+        owner: 'owner-public-key',
+        tags: ['Level Design', 'Interactive']
+    });
+
+    for (const query of [
+        'launch',
+        'sticky',
+        'abc-123',
+        'public-key',
+        'interactive',
+        '#inter',
+        'tag:"level design"',
+        'type:notes',
+        'id:abc',
+        'owner:public'
+    ]) {
+        assert.equal(matchesEntityQuery(entity, query), true, query);
+    }
+    assert.equal(matchesEntityQuery(entity, 'launch #interactive type:sticky'), true);
+    assert.equal(matchesEntityQuery(entity, 'launch #missing'), false);
+    assert.equal(matchesEntityQuery(entity, 'type:file'), false);
+});
+
+test('sorting is stable and deterministic by name or type in both directions', () => {
+    const entities = [
+        makeEntity('b', 'core:sphere', { name: 'Item 10' }),
+        makeEntity('c', 'core:cube', { name: 'Alpha' }),
+        makeEntity('a', 'core:sphere', { name: 'Item 2' })
+    ];
+
+    assert.deepEqual(
+        sortObjectMenuEntities(entities, { sortBy: 'name', sortDirection: 'asc' }).map((e) => e.id),
+        ['c', 'a', 'b']
+    );
+    assert.deepEqual(
+        sortObjectMenuEntities(entities, { sortBy: 'name', sortDirection: 'desc' }).map((e) => e.id),
+        ['b', 'a', 'c']
+    );
+    assert.deepEqual(
+        sortObjectMenuEntities(entities, { sortBy: 'type', sortDirection: 'asc' }).map((e) => e.id),
+        ['c', 'a', 'b']
+    );
+});
+
+test('hierarchy filters to active entities, keeps queries per window, and includes players on demand', (t) => {
+    const cube = makeEntity('cube-1', 'core:cube', { name: 'Stage', tags: ['environment'] });
+    const extension = makeEntity('light-1', 'ext.lights:spot', { name: 'Key Light', tags: ['lighting'] });
+    const inactive = makeEntity('old-1', 'core:file', { name: 'Other layer' });
+    const colocatedPlayer = makeEntity('avatar-alex', 'core:avatar', { name: 'Alex' });
+    const remotePlayer = makeEntity('avatar-away', 'core:avatar', { name: 'Away', visible: false });
+    const harness = createHarness(t, {
+        entities: [cube, extension, inactive, colocatedPlayer, remotePlayer],
+        activeIds: ['cube-1', 'light-1']
+    });
+
+    const first = harness.menu._buildOptions().content;
+    const second = harness.menu._buildOptions().content;
+    harness.document.body.append(first, second);
+
+    assert.deepEqual(
+        first.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId),
+        ['light-1', 'cube-1']
+    );
+    assert.equal(first.querySelector('.objects-menu-summary-count').textContent, '2 of 3');
+
+    const firstSearch = first.querySelector('.objects-menu-search');
+    firstSearch.value = 'tag:lighting';
+    firstSearch.dispatch('input');
+    assert.deepEqual(
+        first.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId),
+        ['light-1']
+    );
+    assert.equal(second.querySelectorAll('.objects-menu-row').length, 2);
+
+    first.querySelector('.objects-menu-view-button').dispatch('click');
+    const playersItem = harness.contextMenus.at(-1).items.find((item) => item.label?.startsWith('Players'));
+    assert.equal(playersItem.label, 'Players (1)');
+    assert.equal(playersItem.role, 'menuitemcheckbox');
+    assert.equal(playersItem.checked, false);
+    playersItem.action();
+
+    assert.equal(harness.menu.preferences.includePlayers, true);
+    assert.equal(harness.storageWrites.at(-1).key, 'objectsMenuView:v1');
+    assert.equal(second.querySelectorAll('.objects-menu-row').length, 3);
+    assert.equal(firstSearch.value, 'tag:lighting');
+    assert.equal(first.querySelectorAll('.objects-menu-row').length, 1);
+});
+
+test('tag chips filter their own hierarchy and row actions reuse the entity context event', (t) => {
+    const entity = makeEntity('note-1', 'ext.notes:sticky', {
+        name: 'Review notes',
+        tags: ['needs review'],
+        position: { x: 1, y: 2, z: 3 }
+    });
+    const harness = createHarness(t, { entities: [entity], activeIds: ['note-1'] });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+
+    const chip = root.querySelector('.objects-menu-tag');
+    chip.dispatch('click');
+    const search = root.querySelector('.objects-menu-search');
+    assert.equal(search.value, 'tag:"needs review"');
+    assert.equal(harness.document.activeElement, search);
+    assert.equal(root.querySelectorAll('.objects-menu-row').length, 1);
+
+    const row = root.querySelector('.objects-menu-row');
+    row.dispatch('contextmenu', { clientX: 55, clientY: 66 });
+    assert.deepEqual(harness.emitted.at(-1), {
+        event: 'entity:rightclicked',
+        payload: { entityId: 'note-1', screenX: 55, screenY: 66 }
+    });
+
+    row.querySelector('.objects-menu-row-action').dispatch('click');
+    assert.equal(harness.emitted.at(-1).event, 'entity:rightclicked');
+    assert.equal(harness.emitted.at(-1).payload.entityId, 'note-1');
+
+    const beforeNestedKey = harness.emitted.length;
+    row.dispatch('keydown', {
+        key: 'Enter',
+        target: row.querySelector('.objects-menu-row-action')
+    });
+    assert.equal(harness.emitted.length, beforeNestedKey);
+});
+
+test('spawn refresh waits for spaces to record layer membership', async (t) => {
+    const harness = createHarness(t);
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+
+    const spawned = makeEntity('spawned-1', 'core:cube', { name: 'New Cube' });
+    harness.state.entities.push(spawned);
+    // core.ui registers first in the real load order; core.spaces tracks the
+    // entity later in the same event dispatch.
+    harness.grid.modules.on('entity:spawned', () => {
+        harness.state.activeIds.add(spawned.id);
+    });
+    harness.grid.modules.emit('entity:spawned', { entity: spawned });
+
+    assert.equal(root.querySelectorAll('.objects-menu-row').length, 0);
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId),
+        ['spawned-1']
+    );
+});
+
+test('presence events refresh colocated player visibility after module load', async (t) => {
+    const player = makeEntity('avatar-1', 'core:avatar', { name: 'Nearby', visible: false });
+    const harness = createHarness(t, { entities: [player] });
+    harness.menu._updatePreferences({ includePlayers: true });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    assert.equal(root.querySelectorAll('.objects-menu-row').length, 0);
+
+    const presenceListeners = new Map();
+    harness.modulesById.set('core.presence', {
+        api: {
+            on(event, listener) {
+                if (!presenceListeners.has(event)) presenceListeners.set(event, new Set());
+                presenceListeners.get(event).add(listener);
+            },
+            off(event, listener) {
+                presenceListeners.get(event)?.delete(listener);
+            }
+        }
+    });
+    harness.grid.modules.emit('module:loaded', { id: 'core.presence' });
+
+    player.mesh.visible = true;
+    for (const listener of presenceListeners.get('status-change') || []) listener({});
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId),
+        ['avatar-1']
+    );
+});
+
+test('live refresh preserves row-action and context-menu return focus', async (t) => {
+    const entity = makeEntity('cube-1', 'core:cube', { name: 'Focusable Cube' });
+    const harness = createHarness(t, { entities: [entity], activeIds: ['cube-1'] });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+
+    const oldAction = root.querySelector('.objects-menu-row-action');
+    oldAction.focus();
+    const ui = harness.modulesById.get('core.ui');
+    ui.contextMenu = { returnFocus: oldAction };
+
+    entity.data.name = 'Updated Cube';
+    harness.grid.modules.emit('entity:changed', { id: entity.id, entity });
+    await new Promise((resolve) => setTimeout(resolve, 5));
+
+    const newAction = root.querySelector('.objects-menu-row-action');
+    assert.notEqual(newAction, oldAction);
+    assert.equal(harness.document.activeElement, newAction);
+    assert.equal(ui.contextMenu.returnFocus, newAction);
+    assert.equal(newAction.isConnected, true);
+});
+
+test('active entity ids are returned as a defensive snapshot', () => {
+    const manager = new SpaceManager({});
+    manager.activeLayer = 2;
+    manager.layerEntities.set(2, new Set(['one', 'two']));
+
+    const result = manager.getActiveEntityIds();
+    result.delete('one');
+
+    assert.deepEqual([...manager.getActiveEntityIds()], ['one', 'two']);
+});
+
+test('shared context-menu actions are keyboard focusable and return focus', (t) => {
+    const harness = createHarness(t);
+    const trigger = harness.document.createElement('button');
+    harness.document.body.appendChild(trigger);
+    trigger.focus();
+
+    const contextMenu = new ContextMenu(harness.grid);
+    contextMenu.init();
+
+    let activated = 0;
+    contextMenu.show(20, 30, [
+        { header: 'Sort by' },
+        { label: 'Name', action: () => { activated++; } },
+        { label: 'Disabled', disabled: true }
+    ]);
+
+    const items = contextMenu.container.querySelectorAll('.context-menu-item');
+    assert.equal(contextMenu.container.getAttribute('role'), 'menu');
+    assert.equal(items[0].getAttribute('role'), 'menuitem');
+    assert.equal(items[0].tabIndex, 0);
+    assert.equal(items[1].tabIndex, -1);
+    assert.equal(harness.document.activeElement, items[0]);
+
+    items[0].dispatch('keydown', { key: 'Enter' });
+    assert.equal(activated, 1);
+    assert.equal(contextMenu.visible, false);
+    assert.equal(harness.document.activeElement, trigger);
+    contextMenu.destroy();
+});
+
+test('default hierarchy view preserves the prior non-player listing behavior', () => {
+    assert.deepEqual(DEFAULT_OBJECTS_MENU_VIEW, {
+        includeObjects: true,
+        includePlayers: false,
+        includeOtherEntities: true,
+        showTags: true,
+        sortBy: 'name',
+        sortDirection: 'asc'
+    });
+});

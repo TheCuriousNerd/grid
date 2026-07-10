@@ -66,9 +66,13 @@ export class WindowManager {
         this._onGlobalWheel = this._onGlobalWheel.bind(this);
         window.addEventListener('wheel', this._onGlobalWheel, { passive: false, capture: true });
 
-        // Adopt window entities that already exist — after a ui hot reload
-        // the entities are live but no entity:spawned will fire for them.
-        // (At boot core.entities loads after us, so this is a no-op.)
+    }
+
+    // Called after core.ui's own window producers have registered fresh
+    // builders. Deferring this scan prevents a hot reload from rebuilding a
+    // placed window with a stale core.ui closure carried in previousKinds;
+    // foreign builders remain valid and are restored by this final pass.
+    restore() {
         const entities = this.grid.modules.get('core.entities');
         for (const entity of entities?.api?.getAll?.() || []) {
             if (entity.type === 'core:window') this._maybeAdopt(entity);
@@ -117,11 +121,16 @@ export class WindowManager {
         // Disposer for the registering module's unload: closes this kind's
         // desktop windows and detaches placed views (placeholders stay).
         return () => {
-            if (this.kinds.get(kind) === builder) this.kinds.delete(kind);
-            for (const win of [...this.windows]) {
+            // core.ui can hot-swap while the registering module stays alive.
+            // Resolve the current manager so this disposer never mutates the
+            // destroyed manager it originally closed over.
+            const manager = this.grid.modules.get('core.ui')?.windowManager || this;
+            if (manager.kinds.get(kind) !== builder) return;
+            manager.kinds.delete(kind);
+            for (const win of [...manager.windows]) {
                 if (win.kind !== kind) continue;
-                if (win.entityId) this._detach(win);
-                else this._discard(win);
+                if (win.entityId) manager._detach(win);
+                else manager._discard(win);
             }
         };
     }
