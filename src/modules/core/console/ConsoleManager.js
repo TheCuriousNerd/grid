@@ -185,6 +185,7 @@ export class ConsoleManager {
                 history.length
             ),
             draft: typeof tab?.draft === 'string' ? tab.draft : '',
+            searchQuery: typeof tab?.searchQuery === 'string' ? tab.searchQuery : '',
             clearedThrough: Number.isFinite(tab?.clearedThrough) ? tab.clearedThrough : 0
         };
     }
@@ -199,20 +200,18 @@ export class ConsoleManager {
             history: [],
             historyIndex: 0,
             draft: '',
+            searchQuery: '',
             clearedThrough: 0
         };
     }
 
     _nextAvailableTabNumber() {
-        const used = new Set();
+        let highest = 0;
         for (const tab of this.tabs) {
             const number = Number(tab.title?.match(DEFAULT_TAB_TITLE_PATTERN)?.[1]);
-            if (Number.isFinite(number)) used.add(number);
+            if (Number.isFinite(number)) highest = Math.max(highest, number);
         }
-
-        let number = 1;
-        while (used.has(number)) number++;
-        return number;
+        return highest + 1;
     }
 
     _registerWindowKind() {
@@ -269,6 +268,24 @@ export class ConsoleManager {
         tabstrip.setAttribute('role', 'tablist');
         tabstrip.setAttribute('aria-label', 'Console tabs');
 
+        const search = document.createElement('input');
+        search.className = 'dev-console-search';
+        search.type = 'search';
+        search.placeholder = 'Search output…';
+        search.autocomplete = 'off';
+        search.spellcheck = false;
+        search.setAttribute('aria-label', 'Search console output');
+        search.addEventListener('input', () => {
+            const tab = this._activeTab();
+            if (!tab) return;
+            tab.searchQuery = search.value;
+            this._pruneViews();
+            for (const view of this.views) {
+                if (view !== root) view._els.search.value = tab.searchQuery;
+                this._renderOutput(view);
+            }
+        });
+
         const filterWrap = document.createElement('div');
         filterWrap.className = 'dev-console-filter-wrap';
 
@@ -291,13 +308,17 @@ export class ConsoleManager {
 
         root.addEventListener('pointerdown', (event) => {
             if (!filterWrap.contains(event.target)) this._closeFilterMenu(root);
+            if (!root._tabMenu?.contains(event.target)) this._closeTabMenu(root);
         });
         root.addEventListener('keydown', (event) => {
-            if (event.key === 'Escape') this._closeFilterMenu(root);
+            if (event.key === 'Escape') {
+                this._closeFilterMenu(root);
+                this._closeTabMenu(root);
+            }
         });
 
         filterWrap.append(filterButton, filterMenu);
-        top.append(tabstrip, filterWrap);
+        top.append(tabstrip, search, filterWrap);
 
         const output = document.createElement('div');
         output.className = 'dev-console-output';
@@ -327,7 +348,7 @@ export class ConsoleManager {
 
         inputRow.append(prompt, input);
         root.append(top, output, inputRow);
-        root._els = { tabstrip, filterButton, filterMenu, output, input };
+        root._els = { tabstrip, search, filterButton, filterMenu, output, input };
 
         this.views.add(root);
         this._renderRoot(root, { scrollToBottom: true });
@@ -392,6 +413,16 @@ export class ConsoleManager {
                 font:18px/1 system-ui,sans-serif; cursor:pointer;
             }
             .dev-console-tab-add:hover { background:rgba(255,255,255,0.08); color:#fff; }
+            .dev-console-search {
+                flex:0 1 180px; min-width:90px; height:27px; margin:5px 0; padding:0 8px;
+                border:1px solid rgba(255,255,255,0.14); border-radius:5px; outline:0;
+                background:rgba(255,255,255,0.04); color:#e7ebf2; font:11px system-ui,sans-serif;
+            }
+            .dev-console-search:focus {
+                border-color:rgba(129,140,248,0.65); background:rgba(99,102,241,0.11);
+            }
+            .dev-console-search::placeholder { color:#727d8f; }
+            .dev-console-search::-webkit-search-cancel-button { cursor:pointer; }
             .dev-console-filter-wrap { position:relative; display:flex; align-items:center; padding:5px 7px; }
             .dev-console-filter-button {
                 min-width:78px; height:27px; padding:0 9px; border:1px solid rgba(255,255,255,0.14);
@@ -435,6 +466,20 @@ export class ConsoleManager {
                 background:#6366f1; border-color:#818cf8;
             }
             .dev-console-level-dot { width:7px; height:7px; border-radius:50%; margin-left:auto; }
+            .dev-console-tab-menu {
+                position:absolute; z-index:8; min-width:135px; padding:5px;
+                border:1px solid rgba(255,255,255,0.16); border-radius:7px;
+                background:rgba(24,27,36,0.99); box-shadow:0 10px 30px rgba(0,0,0,0.45);
+                font:12px system-ui,sans-serif;
+            }
+            .dev-console-tab-menu-item {
+                display:block; width:100%; padding:7px 9px; border:0; border-radius:5px;
+                background:transparent; color:#c7cfda; font:inherit; text-align:left; cursor:pointer;
+            }
+            .dev-console-tab-menu-item:hover,
+            .dev-console-tab-menu-item:focus-visible {
+                outline:0; background:rgba(255,255,255,0.08); color:#fff;
+            }
             .dev-console-output {
                 flex:1 1 auto; min-height:0; overflow:auto; overscroll-behavior:contain;
                 padding:5px 0; background:rgba(3,5,9,0.35); scrollbar-width:thin;
@@ -625,11 +670,13 @@ export class ConsoleManager {
         this._renderOutput(root, { scrollToBottom });
 
         const tab = this._activeTab();
+        root._els.search.value = tab?.searchQuery || '';
         root._els.input.value = tab?.draft || '';
         if (focusInput) root._els.input.focus();
     }
 
     _renderTabs(root) {
+        this._closeTabMenu(root);
         const tabstrip = root._els.tabstrip;
         tabstrip.innerHTML = '';
 
@@ -644,7 +691,7 @@ export class ConsoleManager {
             tabButton.setAttribute('role', 'tab');
             tabButton.setAttribute('aria-selected', String(tab.id === this.activeTabId));
             tabButton.tabIndex = tab.id === this.activeTabId ? 0 : -1;
-            tabButton.title = `${tab.title} (right-click to rename)`;
+            tabButton.title = `${tab.title} (right-click for actions)`;
 
             const title = document.createElement('span');
             title.className = 'dev-console-tab-title';
@@ -666,7 +713,7 @@ export class ConsoleManager {
             tabButton.addEventListener('contextmenu', (event) => {
                 event.preventDefault();
                 event.stopPropagation();
-                this._startTabRename(root, tab.id, tabEl, tabButton);
+                this._showTabMenu(root, tab.id, tabEl, tabButton, event);
             });
             tabButton.addEventListener('keydown', (event) => {
                 if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
@@ -698,6 +745,53 @@ export class ConsoleManager {
 
         tabstrip.querySelector('.dev-console-tab.active')
             ?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' });
+    }
+
+    _showTabMenu(root, tabId, tabEl, tabButton, event) {
+        const tab = this.tabs.find((candidate) => candidate.id === tabId);
+        if (!tab) return;
+        this._closeFilterMenu(root);
+        this._closeTabMenu(root);
+
+        const menu = document.createElement('div');
+        menu.className = 'dev-console-tab-menu';
+        menu.setAttribute('role', 'menu');
+        menu.setAttribute('aria-label', `${tab.title} actions`);
+
+        const actions = [
+            ['Rename', () => this._startTabRename(root, tabId, tabEl, tabButton)],
+            ['Clear', () => this._clearTab(tabId)]
+        ];
+        for (const [label, action] of actions) {
+            const item = document.createElement('button');
+            item.className = 'dev-console-tab-menu-item';
+            item.type = 'button';
+            item.setAttribute('role', 'menuitem');
+            item.textContent = label;
+            item.addEventListener('click', () => {
+                this._closeTabMenu(root);
+                action();
+            });
+            menu.appendChild(item);
+        }
+
+        root.appendChild(menu);
+        root._tabMenu = menu;
+        const rootRect = root.getBoundingClientRect();
+        const tabRect = tabButton.getBoundingClientRect();
+        const requestedX = event.clientX || tabRect.left;
+        const requestedY = event.clientY || tabRect.bottom;
+        const left = Math.max(4, Math.min(requestedX - rootRect.left, rootRect.width - 145));
+        const top = Math.max(4, Math.min(requestedY - rootRect.top, rootRect.height - 82));
+        menu.style.left = `${left}px`;
+        menu.style.top = `${top}px`;
+        menu.querySelector('[role="menuitem"]')?.focus();
+    }
+
+    _closeTabMenu(root) {
+        if (!root?._tabMenu) return;
+        root._tabMenu.remove();
+        root._tabMenu = null;
     }
 
     _startTabRename(root, tabId, tabEl, tabButton) {
@@ -828,7 +922,9 @@ export class ConsoleManager {
         if (!visibleCount) {
             const empty = document.createElement('div');
             empty.className = 'dev-console-empty';
-            empty.textContent = tab.filters.size
+            empty.textContent = tab.searchQuery.trim()
+                ? `No output matches “${tab.searchQuery.trim()}”.`
+                : tab.filters.size
                 ? 'No matching output in this tab.'
                 : 'All output types are hidden. Open Filters to select one.';
             fragment.appendChild(empty);
@@ -838,7 +934,13 @@ export class ConsoleManager {
     }
 
     _entryVisible(entry, tab = this._activeTab()) {
-        return !!tab && entry.id > tab.clearedThrough && tab.filters.has(entry.level);
+        if (!tab || entry.id <= tab.clearedThrough || !tab.filters.has(entry.level)) return false;
+        const query = tab.searchQuery.trim().toLocaleLowerCase();
+        if (!query) return true;
+        const meta = LEVELS[entry.level] || LEVELS.log;
+        return `${entry.message} ${entry.level} ${meta.label} ${meta.badge}`
+            .toLocaleLowerCase()
+            .includes(query);
     }
 
     _createLine(entry) {
@@ -930,8 +1032,15 @@ export class ConsoleManager {
     clearActiveTab() {
         const tab = this._activeTab();
         if (!tab) return;
+        this._clearTab(tab.id);
+    }
+
+    _clearTab(tabId) {
+        const tab = this.tabs.find((candidate) => candidate.id === tabId);
+        if (!tab) return false;
         tab.clearedThrough = this.entries.at(-1)?.id || tab.clearedThrough;
         this._syncViews({ scrollToBottom: true });
+        return true;
     }
 
     interceptConsole() {
