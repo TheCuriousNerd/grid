@@ -186,6 +186,10 @@ export class SpaceManager {
         return this.layerInfo.get(layerId) || null;
     }
 
+    getActiveEntityIds() {
+        return new Set(this.layerEntities.get(this.activeLayer) || []);
+    }
+
     // Create a new layer with permissions
     async createLayer(options = {}) {
         const { name, spaceId, owner } = options;
@@ -663,6 +667,12 @@ export class SpaceManager {
 
         this.layerEntities.get(targetLayer).add(entity.id);
 
+        this.grid.modules.emit('entity:changed', {
+            id: entity.id,
+            entity,
+            reason: 'layer-membership'
+        });
+
         if (targetLayer >= 0) {
             this._schedulePersist();
         }
@@ -713,6 +723,12 @@ export class SpaceManager {
 
         const tracked = this.layerEntities.get(this.activeLayer);
         if (!tracked?.has(entityId)) return;
+
+        this.grid.modules.emit('entity:changed', {
+            id: entity.id,
+            entity,
+            reason: 'transform-or-properties'
+        });
 
         if (this.activeLayer >= 0) {
             this._schedulePersist();
@@ -827,6 +843,11 @@ export class SpaceManager {
                 if (entity.mesh) {
                     entity.mesh.visible = layerId === this.activeLayer;
                 }
+                this.grid.modules.emit('entity:changed', {
+                    id: entity.id,
+                    entity,
+                    reason: 'layer-membership'
+                });
             } else if (delta.action === 'remove' && delta.entityId) {
                 if (this.layerEntities.get(layerId)?.has(delta.entityId)) {
                     entitiesModule.api.remove(delta.entityId);
@@ -845,6 +866,11 @@ export class SpaceManager {
                 if (delta.scale) {
                     entity.scale.set(delta.scale.x || 1, delta.scale.y || 1, delta.scale.z || 1);
                 }
+                this.grid.modules.emit('entity:changed', {
+                    id: entity.id,
+                    entity,
+                    reason: 'remote-transform'
+                });
             }
         } finally {
             this._syncSuspendDepth--;
