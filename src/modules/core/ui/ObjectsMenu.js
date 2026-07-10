@@ -963,7 +963,8 @@ export class ObjectsMenu {
         this.grid.modules.emit('entity:rightclicked', {
             entityId: entity.id,
             screenX,
-            screenY
+            screenY,
+            source: 'objects-menu'
         });
     }
 }

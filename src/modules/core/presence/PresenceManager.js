@@ -472,7 +472,7 @@ export class PresenceManager {
     _setupAvatarClickHandling() {
         // Listen for right-click events for permission menu
         this.grid.modules.on('entity:rightclicked', (data) => {
-            const { entityId, screenX, screenY } = data;
+            const { entityId, screenX, screenY, source } = data;
 
             // Check if this is an avatar entity (hidden avatars are in another layer)
             for (const [publicKey, entity] of this.avatarEntities) {
@@ -482,7 +482,8 @@ export class PresenceManager {
                     this._showAvatarContextMenu(screenX, screenY, {
                         publicKey,
                         presence,
-                        entity
+                        entity,
+                        source
                     });
                     return;
                 }
@@ -561,12 +562,20 @@ export class PresenceManager {
 
         if (!ui?.api?.showContextMenu || !network?.api?.buildPeerContextMenu) return;
 
-        const { publicKey, presence } = hit;
+        const { publicKey, presence, entity, source } = hit;
         const name = presence?.name || 'Unknown User';
 
         // Use the centralized peer context menu builder (includes layer permissions)
         const peer = { publicKey, name };
         const result = network.api.buildPeerContextMenu(peer);
+
+        if (source === 'objects-menu') {
+            result.menuItems.splice(1, 0, {
+                label: 'Go To',
+                icon: '➜',
+                action: () => ui.api.goToEntity?.(entity.id)
+            });
+        }
 
         ui.api.showContextMenu(x, y, result.menuItems, { publicKey, presence });
     }
