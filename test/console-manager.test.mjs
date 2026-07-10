@@ -130,7 +130,7 @@ test('tabs preserve independent command history and always leave one tab open', 
     assert.deepEqual(manager._activeTab().history, []);
 });
 
-test('new tabs reuse the lowest available default title without reusing internal ids', () => {
+test('new tabs continue after the highest remaining default title without reusing internal ids', () => {
     const manager = createManager();
     manager._openTab();
     manager._openTab();
@@ -142,19 +142,61 @@ test('new tabs reuse the lowest available default title without reusing internal
     ]);
 
     manager._closeTab('console-2');
-    manager._closeTab('console-3');
     manager._openTab();
 
     assert.equal(manager._activeTab().id, 'console-4');
-    assert.equal(manager._activeTab().title, 'Console 2');
+    assert.equal(manager._activeTab().title, 'Console 4');
 
-    assert.equal(manager._renameTab('console-4', 'Network logs'), true);
+    manager._closeTab('console-3');
+    manager._closeTab('console-4');
     manager._openTab();
+
     assert.equal(manager._activeTab().id, 'console-5');
     assert.equal(manager._activeTab().title, 'Console 2');
 
-    assert.equal(manager._renameTab('console-5', '   '), false);
+    assert.equal(manager._renameTab('console-5', 'Network logs'), true);
+    manager._openTab();
+    assert.equal(manager._activeTab().id, 'console-6');
     assert.equal(manager._activeTab().title, 'Console 2');
+
+    assert.equal(manager._renameTab('console-6', '   '), false);
+    assert.equal(manager._activeTab().title, 'Console 2');
+});
+
+test('search is isolated per tab and combines with level filters', () => {
+    const manager = createManager();
+    const firstTab = manager._activeTab();
+    const connected = manager.log('Network connected', null, 'info');
+    const failed = manager.log('Request failed', null, 'error');
+
+    firstTab.searchQuery = 'network';
+    assert.equal(manager._entryVisible(connected, firstTab), true);
+    assert.equal(manager._entryVisible(failed, firstTab), false);
+
+    manager._openTab();
+    const secondTab = manager._activeTab();
+    assert.equal(secondTab.searchQuery, '');
+    secondTab.searchQuery = 'errors';
+    assert.equal(manager._entryVisible(connected, secondTab), false);
+    assert.equal(manager._entryVisible(failed, secondTab), true);
+
+    secondTab.filters.delete('error');
+    assert.equal(manager._entryVisible(failed, secondTab), false);
+    assert.equal(firstTab.searchQuery, 'network');
+});
+
+test('a tab can be cleared without changing or clearing the active tab', () => {
+    const manager = createManager();
+    const firstTab = manager._activeTab();
+    const entry = manager.log('before clear');
+    manager._openTab();
+    const secondTab = manager._activeTab();
+
+    assert.equal(manager._clearTab(firstTab.id), true);
+    assert.equal(manager.activeTabId, secondTab.id);
+    assert.equal(firstTab.clearedThrough, entry.id);
+    assert.equal(secondTab.clearedThrough, 0);
+    assert.equal(manager._clearTab('missing'), false);
 });
 
 test('captureState snapshots and restores entries, tabs, and id counters', () => {
@@ -164,6 +206,7 @@ test('captureState snapshots and restores entries, tabs, and id counters', () =>
     firstTab.history = ['first'];
     firstTab.historyIndex = 1;
     firstTab.draft = 'first draft';
+    firstTab.searchQuery = 'saved';
     manager.log('saved error', '#ff0000', 'error');
 
     manager._openTab();
@@ -201,6 +244,7 @@ test('captureState snapshots and restores entries, tabs, and id counters', () =>
     assert.deepEqual([...restored.tabs[0].filters], ['error']);
     assert.deepEqual(restored.tabs[0].history, ['first']);
     assert.equal(restored.tabs[0].draft, 'first draft');
+    assert.equal(restored.tabs[0].searchQuery, 'saved');
     assert.deepEqual([...restored.tabs[1].filters], ['info', 'warn']);
     assert.deepEqual(restored.tabs[1].history, ['second']);
     assert.equal(restored.tabs[1].draft, 'second draft');
