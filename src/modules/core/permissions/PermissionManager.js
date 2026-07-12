@@ -36,6 +36,7 @@ export const ActionRequirements = {
     'space:modify': PermissionLevel.ADMIN,
     'space:invite': PermissionLevel.ADMIN,
     'space:kick': PermissionLevel.ADMIN,
+    'space:restore': PermissionLevel.OWNER,
 
     // Layer actions
     'layer:create': PermissionLevel.OWNER,
