@@ -49,6 +49,8 @@ test('browser-native image extensions receive useful MIME types', () => {
 test('generic MIME declarations fall back to the filename', () => {
     assert.equal(resolveMimeType('application/octet-stream', 'animation.gif'), 'image/gif');
     assert.equal(resolveMimeType('', 'photo.webp'), 'image/webp');
+    assert.equal(resolveMimeType(null, 'restored.png'), 'image/png');
+    assert.equal(resolveMimeType(null, 'restored.pdf'), 'application/pdf');
     assert.equal(resolveMimeType('image/custom', 'photo.png'), 'image/custom');
     assert.equal(resolveMimeType('text/plain; charset=utf-8', 'notes.txt'), 'text/plain');
 });
