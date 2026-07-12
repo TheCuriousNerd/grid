@@ -2033,6 +2033,7 @@ export class SpaceManager {
 
         if (manageLock) this._restoringLayers.add(layerId);
         this._persistSuspendDepth++;
+        const hadScheduledPersist = !!this.persistTimer;
         if (this.persistTimer) {
             clearTimeout(this.persistTimer);
             this.persistTimer = null;
@@ -2052,9 +2053,9 @@ export class SpaceManager {
                 console.error('[Spaces] World restore rollback failed:', rollbackError);
             }
         } finally {
-            const persistAgain = this._persistPending
-                && this._persistSuspendDepth === 1
-                && (persist || layerId >= 0);
+            const persistAgain = this._persistSuspendDepth === 1
+                && ((!persist && hadScheduledPersist)
+                    || (this._persistPending && (persist || layerId >= 0)));
             this._persistSuspendDepth--;
             if (this._persistSuspendDepth === 0) this._persistPending = false;
             if (manageLock) this._restoringLayers.delete(layerId);
