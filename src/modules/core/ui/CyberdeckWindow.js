@@ -895,6 +895,9 @@ export class CyberdeckWindow {
         });
         if (entity) {
             spaces?.api?.commitEntityTransform?.(entity.id);
+            // A placed chip is a world spawn like any other: undoable.
+            this.grid.modules.get('core.ui')?.worldInteractions
+                ?._pushSpawnUndo?.('place module chip', [entity]);
             this._notify(`Placed ${payload.moduleId} — double-click it to look inside`, 3000);
         }
     }
@@ -909,37 +912,32 @@ export class CyberdeckWindow {
         if (!chips.length) return; // leave the drop to the world
 
         e.preventDefault(); // consumed: WorldInteractions skips world placement
-        // Stable ids: undo respawns each chip under its original id, so
-        // redo removes exactly those — never a sibling chip that happens
-        // to reference the same module.
-        const snapshots = chips.map((chip) => ({
-            id: chip.id,
-            data: { ...JSON.parse(JSON.stringify(chip.data)), id: chip.id },
-            position: { x: chip.position.x, y: chip.position.y, z: chip.position.z }
-        }));
+        // Canonical undo snapshots (WorldInteractions folds the full
+        // transform into data and keeps stable ids): undo restores each
+        // chip with its rotation/scale under its original id, so redo
+        // removes exactly those — never a sibling chip that happens to
+        // reference the same module.
+        const world = this.grid.modules.get('core.ui')?.worldInteractions;
+        const snapshots = chips
+            .map((chip) => world?._serializeEntity?.(chip))
+            .filter(Boolean);
         e.detail.respondWith?.((async () => {
             for (const chip of chips) {
                 entities.api.remove(chip.id);
             }
-            e.detail.registerUndo?.({
-                label: 'reclaim module chip',
-                undo: async () => {
-                    const live = this.grid.modules.get('core.entities');
-                    const spaces = this.grid.modules.get('core.spaces');
-                    for (const snap of snapshots) {
-                        if (live?.api?.get?.(snap.id)) continue; // already back
-                        const entity = await live?.api?.spawn?.('core:module',
-                            { ...snap.data, position: snap.position });
-                        if (entity) spaces?.api?.commitEntityTransform?.(entity.id);
+            if (snapshots.length) {
+                e.detail.registerUndo?.({
+                    label: 'reclaim module chip',
+                    undo: () => this.grid.modules.get('core.ui')
+                        ?.worldInteractions?._respawnSnapshots?.(snapshots),
+                    redo: () => {
+                        const live = this.grid.modules.get('core.entities');
+                        for (const snap of snapshots) {
+                            live?.api?.remove?.(snap.id);
+                        }
                     }
-                },
-                redo: async () => {
-                    const live = this.grid.modules.get('core.entities');
-                    for (const snap of snapshots) {
-                        live?.api?.remove?.(snap.id);
-                    }
-                }
-            });
+                });
+            }
             this._notify(`Reclaimed ${chips.length} module chip${chips.length === 1 ? '' : 's'}`);
         })());
     }
