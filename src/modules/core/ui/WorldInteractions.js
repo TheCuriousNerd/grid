@@ -97,6 +97,7 @@ export class WorldInteractions {
         this.selection = new Map(); // entityId -> { entity, helper }
         this.transformClipboard = null; // { position, rotation, scale } plain objects
         this.freeTransform = null; // { entity, controls, hud }
+        this._renamePopup = null;
         this.history = new UndoHistory(grid);
 
         this._onFreeTransformKeyDown = this._onFreeTransformKeyDown.bind(this);
@@ -132,6 +133,7 @@ export class WorldInteractions {
             this._deselect(id);
             if (this.freeTransform?.entity.id === id) this._endFreeTransform();
         });
+        this.grid.modules.on('world:before-replace', () => this._prepareForWorldReplacement());
 
         // Global shortcuts: Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z / Ctrl+Y redo,
         // Ctrl/Cmd+D duplicate selection.
@@ -161,6 +163,7 @@ export class WorldInteractions {
             () => this._endBoxSelect(),
             () => this._clearDropTargetHighlight?.(),
             () => this._clearSelection(),
+            () => this._renamePopup?.close?.(),
         ];
         for (const end of enders) {
             try { end(); } catch (e) { /* gesture wasn't active */ }
@@ -169,6 +172,32 @@ export class WorldInteractions {
         window.removeEventListener('keydown', this._onGlobalKeyDown);
         this._modeChip?.remove();
         this._modeChip = null;
+    }
+
+    _prepareForWorldReplacement() {
+        // A restore is a new world boundary: finish/cancel every gesture before
+        // SpaceManager snapshots the rollback state, and prevent old history
+        // closures from resurrecting objects that the restore replaced.
+        this._endFreeTransform();
+        this._cancelMove();
+        this._cancelDrag();
+        this._cancelRotate();
+        this._endBoxSelect();
+        this._clearSelection();
+        this.grid.modules.get('core.ui')?.api?.hideContextMenu?.();
+        this._renamePopup?.close?.();
+
+        // Desktop inspectors capture the current entity instance in their DOM
+        // callbacks. Close them before those instances are destroyed. Placed
+        // inspectors are world entities themselves and are discarded by the
+        // WindowManager when their anchors are replaced.
+        for (const win of [...(this.windowManager?.windows || [])]) {
+            if (!win.entityId && (win.kind === 'entity-properties' || win.kind === 'file-viewer')) {
+                win.close();
+            }
+        }
+        this.propertiesWindow = null;
+        this.history.clear();
     }
 
     // Re-anchor held objects every frame so they travel with the camera,
@@ -782,6 +811,8 @@ export class WorldInteractions {
     }
 
     _beginRename(entity, x, y) {
+        this._renamePopup?.close?.();
+
         const wrap = document.createElement('div');
         wrap.style.cssText =
             `position:fixed;left:${Math.min(x, window.innerWidth - 240)}px;` +
@@ -801,11 +832,15 @@ export class WorldInteractions {
         // Removing the popup blurs the input, which calls close again
         // mid-removal — guard so the second call is a no-op.
         let closed = false;
+        const popup = {};
         const close = () => {
             if (closed) return;
             closed = true;
             wrap.remove();
+            if (this._renamePopup === popup) this._renamePopup = null;
         };
+        popup.close = close;
+        this._renamePopup = popup;
         input.addEventListener('keydown', (e) => {
             e.stopPropagation(); // keep typing away from world hotkeys
             if (e.key === 'Enter') {
@@ -2481,6 +2516,11 @@ export class WorldInteractions {
         if (!this.dragState || event.key !== 'Escape') return;
         event.stopPropagation();
 
+        this._cancelDrag();
+    }
+
+    _cancelDrag() {
+        if (!this.dragState) return;
         if (this.dragState.duplicated) {
             // Cancelling an Alt+drag removes the copies entirely.
             this._removeByIds(this.dragState.members.map(m => m.entity.id));

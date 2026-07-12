@@ -43,6 +43,11 @@ export class UndoHistory {
         this._notify(`Redid ${entry.label}`);
     }
 
+    clear() {
+        this.undoStack.length = 0;
+        this.redoStack.length = 0;
+    }
+
     _notify(text) {
         this.grid.modules.get('core.ui')?.api?.showNotification?.(text, 1800);
     }

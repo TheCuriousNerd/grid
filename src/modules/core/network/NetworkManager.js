@@ -21,6 +21,11 @@ export class NetworkManager {
 
         // Event listeners for network events
         this.eventListeners = new Map(); // event -> Set<callback>
+        // Preserve WebSocket wire order across async work such as signature
+        // verification; later entity deltas must not overtake an earlier
+        // signed full-world replacement.
+        this._messageQueue = Promise.resolve();
+        this._acceptingMessages = true;
 
         // Connection health and metrics
         this.connectionStatus = 'disconnected';
@@ -95,12 +100,18 @@ export class NetworkManager {
         };
 
         this.ws.onmessage = (event) => {
+            if (!this._acceptingMessages) return;
+            let msg;
             try {
-                const msg = JSON.parse(event.data);
-                this._handleMessage(msg);
+                msg = JSON.parse(event.data);
             } catch (err) {
                 console.error('Network error:', err);
+                return;
             }
+
+            this._messageQueue = this._messageQueue
+                .then(() => this._handleMessage(msg))
+                .catch((err) => console.error('Network error:', err));
         };
 
         this.ws.onclose = (event) => {
@@ -127,7 +138,15 @@ export class NetworkManager {
     // auto-reconnect, stop timers, and close the connection. Listeners
     // other modules registered on this manager are carried across a
     // reload by the module's onUnload (copied before this runs).
+    async quiesce() {
+        // Stop extending the queue, then let every message already received
+        // finish while the current listener registry is still intact.
+        this._acceptingMessages = false;
+        await this._messageQueue.catch(() => {});
+    }
+
     destroy() {
+        this._acceptingMessages = false;
         this.panelUI?.destroy?.();
         this.panelUI = null;
         if (this.reconnectTimer) {
@@ -221,6 +240,23 @@ export class NetworkManager {
             signature: signed.signature,
             signer: signed.signer
         });
+    }
+
+    // Send a signed payload through the existing targeted direct-message
+    // route. The outer envelope is transport-only; type/payload/timestamp are
+    // covered by the signature and re-emitted as a verified typed event.
+    async sendSignedToPeer(peerId, type, payload) {
+        if (!this.crypto || !peerId) return false;
+
+        const messageData = { type, payload, timestamp: Date.now() };
+        const signed = await this.crypto.api.sign(messageData);
+        this.sendMessage(peerId, {
+            signed: true,
+            data: signed.data,
+            signature: signed.signature,
+            signer: signed.signer
+        });
+        return true;
     }
 
     // Broadcast a signed message to all peers
@@ -414,13 +450,42 @@ export class NetworkManager {
 
             case 'direct-message':
                 // Handle direct messages from peers
+                if (msg.data?.signed && !msg.data?.type) {
+                    const direct = await this._verifySignedMessage(msg.data);
+                    if (!direct.verified || !this._validateSignerMatchesPeer(msg.from, direct.signer)) {
+                        console.warn('[Network] Received direct message with invalid signature from', msg.from);
+                        break;
+                    }
+
+                    const signedPayload = {
+                        from: msg.from,
+                        data: direct.data,
+                        signer: direct.signer,
+                        verified: true
+                    };
+                    this._emit('signed-message', signedPayload);
+                    if (direct.data?.type && typeof direct.data.type === 'string') {
+                        await this._emitAsync(direct.data.type, {
+                            ...direct.data,
+                            fromPeerId: msg.from,
+                            signer: direct.signer,
+                            verified: true
+                        });
+                    }
+                    break;
+                }
                 if (await this._maybeHandleFriendEvent(msg.from, msg.data)) {
                     break;
                 }
                 this._emit('message', { from: msg.from, data: msg.data });
                 // Also emit typed events for module-specific routing.
                 if (msg.data?.type && typeof msg.data.type === 'string') {
-                    this._emit(msg.data.type, { ...msg.data, fromPeerId: msg.from });
+                    await this._emitAsync(msg.data.type, {
+                        ...msg.data,
+                        fromPeerId: msg.from,
+                        signer: null,
+                        verified: false
+                    });
                 }
                 break;
 
@@ -440,7 +505,7 @@ export class NetworkManager {
                     if (result.verified) {
                         this._emit('broadcast', { from: msg.from, data: result.data, signer: result.signer, verified: true });
                         if (result.data?.type && typeof result.data.type === 'string') {
-                            this._emit(result.data.type, {
+                            await this._emitAsync(result.data.type, {
                                 ...result.data,
                                 fromPeerId: msg.from,
                                 signer: result.signer,
@@ -469,7 +534,7 @@ export class NetworkManager {
                     }
                     this._emit('signed-message', payload);
                     if (verified.data?.type && typeof verified.data.type === 'string') {
-                        this._emit(verified.data.type, {
+                        await this._emitAsync(verified.data.type, {
                             ...verified.data,
                             fromPeerId: msg.from,
                             signer: verified.signer,
@@ -534,6 +599,26 @@ export class NetworkManager {
                     console.error(`[Network] Error in ${event} listener:`, e);
                 }
             });
+        }
+    }
+
+    async _emitAsync(event, data) {
+        const listeners = this.eventListeners.get(event);
+        if (!listeners) return;
+
+        const pending = [];
+        for (const cb of listeners) {
+            try {
+                pending.push(Promise.resolve(cb(data)));
+            } catch (e) {
+                console.error(`[Network] Error in ${event} listener:`, e);
+            }
+        }
+        const results = await Promise.allSettled(pending);
+        for (const result of results) {
+            if (result.status === 'rejected') {
+                console.error(`[Network] Error in async ${event} listener:`, result.reason);
+            }
         }
     }
 
