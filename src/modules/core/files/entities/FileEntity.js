@@ -7,6 +7,7 @@ import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { Entity } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
 import { MediaControls } from '../MediaControls.js';
+import { imageNeedsFrameUpdates, resolveMimeType } from '../FileTypeSupport.js';
 
 /**
  * FileEntity - Visual representation of a file in 3D space
@@ -31,10 +32,15 @@ export class FileEntity extends Entity {
     static name = 'File';
 
     async onCreate() {
+        this._destroyed = false;
+
         // Files hover-bob by default (toggleable in Properties).
         if (this.data.bob === undefined) this.data.bob = true;
 
-        const mimeType = this.data.mimeType || 'application/octet-stream';
+        // Old manifests and some operating systems label otherwise supported
+        // files as generic binary data. Recover the type from the filename.
+        const mimeType = resolveMimeType(this.data.mimeType, this.data.name);
+        this.data.mimeType = mimeType;
 
         // 3D model files render the imported model itself once its bytes are
         // parsed; data.showModel toggles model vs placeholder (Properties).
@@ -170,7 +176,8 @@ export class FileEntity extends Entity {
         const imageGeometry = new THREE.PlaneGeometry(0.55, 0.4);
         const imageMaterial = new THREE.MeshBasicMaterial({
             color: 0x6366f1,
-            side: THREE.DoubleSide
+            side: THREE.DoubleSide,
+            transparent: true
         });
         this.imagePlane = new THREE.Mesh(imageGeometry, imageMaterial);
         this.imagePlane.position.y = 0.03;
@@ -186,9 +193,11 @@ export class FileEntity extends Entity {
 
     async _loadImagePreview() {
         const files = this.grid?.modules?.get('core.files');
-        if (!files || this._previewLoaded || this._previewLoading) return;
+        if (!files || this._destroyed || this._previewLoaded || this._previewLoading) return;
 
         this._previewLoading = true;
+        let texture = null;
+        let keepObjectUrl = false;
         try {
             // ensureBlob restores bytes from the persistent store after a
             // restart — getFileBlob alone only sees this session's memory.
@@ -197,39 +206,122 @@ export class FileEntity extends Entity {
             const blob = files.api.ensureBlob
                 ? await files.api.ensureBlob(this.id, { hash: this.data.hash, mimeType: this.data.mimeType })
                 : files.api.getFileBlob(this.id);
-            if (!blob) return;
+            if (!blob || this._destroyed || !this.imagePlane) return;
 
             const url = URL.createObjectURL(blob);
-            const texture = new THREE.TextureLoader().load(url, () => {
-                URL.revokeObjectURL(url);
-                if (!this.imagePlane) return;
-                this._previewTexture = texture;
-                // Chunky thumbnail for the hidden state (see applyImageHidden).
-                try {
-                    this._lowResTexture = this._makeLowResTexture(texture.image);
-                } catch (e) { /* hidden state falls back to full preview */ }
-                this.applyImageHidden();
+            this._previewObjectUrl = url;
+            const animationCheck = imageNeedsFrameUpdates(blob, {
+                mimeType: this.data.mimeType,
+                name: this.data.name
+            }).catch(() => false);
+
+            texture = await new Promise((resolve, reject) => {
+                this._pendingPreviewTexture = new THREE.TextureLoader().load(
+                    url, resolve, undefined, reject);
             });
+            const needsFrameUpdates = await animationCheck;
+
+            if (this._destroyed || !this.imagePlane) {
+                texture.dispose();
+                return;
+            }
+
+            texture.colorSpace = THREE.SRGBColorSpace;
+            if (needsFrameUpdates) {
+                // Avoid regenerating a mip chain on every animated frame.
+                texture.generateMipmaps = false;
+                texture.minFilter = THREE.LinearFilter;
+                texture.magFilter = THREE.LinearFilter;
+                keepObjectUrl = true;
+            }
+
+            this._previewTexture = texture;
+            this._previewNeedsFrameUpdates = needsFrameUpdates;
+            this._fitImagePlane(texture.image);
+
+            // Chunky thumbnail for the hidden state (see applyImageHidden).
+            try {
+                this._lowResTexture = this._makeLowResTexture(texture.image);
+            } catch (e) { /* hidden state falls back to full preview */ }
+            this.applyImageHidden();
             this._previewLoaded = true;
         } catch (e) {
-            console.warn('[FileEntity] Failed to load image preview:', e);
+            texture?.dispose();
+            this._pendingPreviewTexture?.dispose();
+            if (!this._destroyed) console.warn('[FileEntity] Failed to load image preview:', e);
         } finally {
+            if (!keepObjectUrl && this._previewObjectUrl) {
+                URL.revokeObjectURL(this._previewObjectUrl);
+                this._previewObjectUrl = null;
+            }
+            this._pendingPreviewTexture = null;
             this._previewLoading = false;
         }
+    }
+
+    // Preserve an image's natural proportions while fitting it inside the
+    // existing frame instead of stretching every format to landscape.
+    _fitImagePlane(image) {
+        if (!this.imagePlane) return;
+        const width = image?.naturalWidth || image?.videoWidth || image?.width || 0;
+        const height = image?.naturalHeight || image?.videoHeight || image?.height || 0;
+        if (!width || !height) return;
+
+        const imageAspect = width / height;
+        const frameAspect = 0.55 / 0.4;
+        this.imagePlane.scale.set(
+            Math.min(1, imageAspect / frameAspect),
+            Math.min(1, frameAspect / imageAspect),
+            1
+        );
     }
 
     // A handful-of-pixels copy of the image, upscaled with nearest-filter:
     // recognizable as "there is an image here" without exposing content.
     _makeLowResTexture(image) {
         const canvas = document.createElement('canvas');
-        const aspect = (image.width / image.height) || 1;
+        const width = image.naturalWidth || image.width;
+        const height = image.naturalHeight || image.height;
+        const aspect = (width / height) || 1;
         canvas.width = 14;
         canvas.height = Math.max(2, Math.round(14 / aspect));
         canvas.getContext('2d').drawImage(image, 0, 0, canvas.width, canvas.height);
         const texture = new THREE.CanvasTexture(canvas);
+        texture.generateMipmaps = false;
+        texture.minFilter = THREE.NearestFilter;
         texture.magFilter = THREE.NearestFilter;
         texture.colorSpace = THREE.SRGBColorSpace;
         return texture;
+    }
+
+    _updateAnimatedImageTexture() {
+        if (!this._previewNeedsFrameUpdates || this._destroyed || this.data.imageHidden === true) return;
+        if (!this.mesh?.visible || !this.imagePlane?.visible) return;
+        if (this.imagePlane.material?.map !== this._previewTexture) return;
+
+        // The HTML image decoder has advanced independently; this schedules
+        // its current frame for upload the next time Three renders it.
+        this._previewTexture.needsUpdate = true;
+    }
+
+    _disposeImagePreview() {
+        this._previewNeedsFrameUpdates = false;
+        if (this.imagePlane?.material) {
+            this.imagePlane.material.map = null;
+            this.imagePlane.material.needsUpdate = true;
+        }
+        this._previewTexture?.dispose();
+        this._lowResTexture?.dispose();
+        if (this._pendingPreviewTexture && this._pendingPreviewTexture !== this._previewTexture) {
+            this._pendingPreviewTexture.dispose();
+        }
+        this._previewTexture = null;
+        this._lowResTexture = null;
+        this._pendingPreviewTexture = null;
+        if (this._previewObjectUrl) {
+            URL.revokeObjectURL(this._previewObjectUrl);
+            this._previewObjectUrl = null;
+        }
     }
 
     // Image privacy toggle (data.imageHidden, persisted): hidden images
@@ -1064,6 +1156,8 @@ export class FileEntity extends Entity {
     onUpdate(deltaTime) {
         super.onUpdate(deltaTime); // handles the bob (data.bob)
 
+        this._updateAnimatedImageTexture();
+
         // Rotate 3D model preview
         if (this.modelPreview) {
             this.modelPreview.rotation.y += deltaTime * 0.5;
@@ -1151,6 +1245,8 @@ export class FileEntity extends Entity {
     }
 
     onDestroy() {
+        this._destroyed = true;
+        this._disposeImagePreview();
         this._disposeMedia();
         this.mediaControls?.dispose();
         this.mediaControls = null;
