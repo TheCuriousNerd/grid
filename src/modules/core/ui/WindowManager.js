@@ -7,12 +7,13 @@ import { WINDOW_WORLD_SCALE } from '../entities/default/WindowEntity.js';
  *
  * ui.api.createWindow({ title, content, x, y, width, resizable }) returns a
  * handle. Every window gets the same chrome: a draggable title bar, focus
- * z-ordering, an optional native resize handle, an X close button, and a
- * cube-shaped toggle that places the window into 3D space as a core:window
- * entity — synced like any other entity, so other users see it (as a titled
- * placeholder panel). The placing user keeps the live window, anchored to
- * the entity; dragging its title bar then moves the entity through the
- * normal entity-drag tools.
+ * z-ordering, an optional native resize handle, minimize and close buttons,
+ * and a cube-shaped toggle that places the window into 3D space as a
+ * core:window entity — synced like any other entity, so other users see it
+ * (as a titled placeholder panel). Minimized desktop windows become compact
+ * standalone boxes along the bottom edge; there is deliberately no taskbar.
+ * The placing user keeps the live window, anchored to the entity; dragging
+ * its title bar then moves the entity through the normal entity-drag tools.
  */
 export class WindowManager {
     constructor(grid) {
@@ -33,6 +34,12 @@ export class WindowManager {
         // CSS3D overlay (created lazily on first place-in-world)
         this.cssRenderer = null;
         this.cssScene = null;
+
+        // Invisible flex layout for minimized-window boxes. It is created
+        // lazily and removed again when the final box is restored or closed,
+        // so the UI never gains a visible taskbar/background strip.
+        this.minimizedDock = null;
+        this.styleEl = null;
     }
 
     // previousKinds: window-kind registry carried across a ui hot reload,
@@ -112,6 +119,10 @@ export class WindowManager {
         this.cssRenderer?.domElement?.remove();
         this.cssRenderer = null;
         this.cssScene = null;
+        this.minimizedDock?.remove();
+        this.minimizedDock = null;
+        this.styleEl?.remove();
+        this.styleEl = null;
         this.kinds.clear();
     }
 
@@ -209,12 +220,7 @@ export class WindowManager {
         // drives per-object visibility by writing element.style.display,
         // which would wipe an inline `display:flex` (and silently break
         // the whole layout) the moment the window is placed into 3D.
-        if (!document.getElementById('grid-window-styles')) {
-            const style = document.createElement('style');
-            style.id = 'grid-window-styles';
-            style.textContent = '.grid-window { display: flex; flex-direction: column; }';
-            document.head.appendChild(style);
-        }
+        this._ensureStyles();
 
         const el = document.createElement('div');
         el.className = 'grid-window';
@@ -227,7 +233,7 @@ export class WindowManager {
             `left:${Math.min(x, window.innerWidth - width - 20)}px;` +
             `top:${Math.min(y, window.innerHeight - 200)}px;z-index:${++this.zCounter};`;
 
-        // Title bar: title, place-in-world toggle, close
+        // Title bar: title, place-in-world toggle, minimize, close
         const header = document.createElement('div');
         header.style.cssText =
             'display:flex;flex:0 0 auto;justify-content:space-between;align-items:center;gap:6px;' +
@@ -238,7 +244,9 @@ export class WindowManager {
 
         const chromeBtn = (label) => {
             const btn = document.createElement('button');
+            btn.type = 'button';
             btn.title = label;
+            btn.setAttribute('aria-label', label);
             btn.style.cssText =
                 'background:none;border:none;color:#aaa;cursor:pointer;font-size:14px;padding:0 2px;line-height:1;';
             btn.addEventListener('mouseenter', () => { btn.style.color = '#fff'; });
@@ -250,10 +258,12 @@ export class WindowManager {
         toggle3dBtn.innerHTML =
             '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">' +
             '<path d="M12 2 L21 7 V17 L12 22 L3 17 V7 Z"/><path d="M12 12 L21 7 M12 12 L3 7 M12 12 V22"/></svg>';
+        const minimizeBtn = chromeBtn('Minimize');
+        minimizeBtn.textContent = '−';
         const closeBtn = chromeBtn('Close');
         closeBtn.textContent = '✕';
 
-        header.append(titleEl, toggle3dBtn, closeBtn);
+        header.append(titleEl, toggle3dBtn, minimizeBtn, closeBtn);
         el.appendChild(header);
 
         // Body: caller content goes here. flex + min-height:0 lets it shrink
@@ -276,13 +286,20 @@ export class WindowManager {
             ownsEntity: false,
             cssObj: null,
             prev2D: null,
+            minimized: false,
+            minimizedEl: null,
+            activate: () => this._activate(win),
             close: () => this._close(win),
+            minimize: () => this._minimize(win),
+            restore: () => this._restoreMinimized(win),
             toggle3D: () => this._toggle3D(win)
         };
 
         closeBtn.addEventListener('click', () => win.close());
+        minimizeBtn.addEventListener('click', () => win.minimize());
         toggle3dBtn.addEventListener('click', () => win.toggle3D());
         win.toggle3dBtn = toggle3dBtn;
+        win.minimizeBtn = minimizeBtn;
 
         // Focus on interaction
         el.addEventListener('mousedown', () => {
@@ -292,7 +309,8 @@ export class WindowManager {
         // Title-bar drag: moves the window in 2D; in 3D mode it hands the
         // anchor entity to the normal entity-drag tools instead.
         header.addEventListener('mousedown', (e) => {
-            if (e.button !== 0 || e.target === closeBtn || e.target === toggle3dBtn) return;
+            const chromeButtons = [closeBtn, minimizeBtn, toggle3dBtn];
+            if (e.button !== 0 || chromeButtons.some((btn) => btn.contains(e.target))) return;
             e.preventDefault();
 
             if (win.entityId) {
@@ -323,6 +341,166 @@ export class WindowManager {
         return win;
     }
 
+    _ensureStyles() {
+        let style = document.getElementById('grid-window-styles');
+        if (!style) {
+            style = document.createElement('style');
+            style.id = 'grid-window-styles';
+            document.head.appendChild(style);
+        }
+        this.styleEl = style;
+
+        // Rewrite the owned sheet when used so a hot-reloaded manager never
+        // inherits stale window rules from an earlier generation.
+        style.textContent = `
+            .grid-window { display: flex; flex-direction: column; }
+            .grid-window[hidden] { display: none; }
+            .grid-window-minimized-dock {
+                position: fixed;
+                left: 12px;
+                right: 12px;
+                bottom: 12px;
+                display: flex;
+                flex-wrap: wrap;
+                align-items: flex-end;
+                gap: 8px;
+                pointer-events: none;
+                z-index: 9999;
+            }
+            .grid-window-minimized {
+                box-sizing: border-box;
+                display: flex;
+                flex: 0 1 220px;
+                min-width: 140px;
+                max-width: 220px;
+                height: 36px;
+                overflow: hidden;
+                pointer-events: auto;
+                color: #eee;
+                background: rgba(20, 20, 30, 0.96);
+                border: 1px solid #555;
+                border-radius: 6px;
+                box-shadow: 0 4px 16px rgba(0, 0, 0, 0.5);
+                font: 13px system-ui, sans-serif;
+            }
+            .grid-window-minimized:hover,
+            .grid-window-minimized:focus-within {
+                border-color: #777;
+                background: rgba(30, 30, 43, 0.98);
+            }
+            .grid-window-minimized-restore,
+            .grid-window-minimized-close {
+                border: 0;
+                color: inherit;
+                background: transparent;
+                font: inherit;
+                cursor: pointer;
+            }
+            .grid-window-minimized-restore {
+                flex: 1 1 auto;
+                min-width: 0;
+                overflow: hidden;
+                padding: 0 10px;
+                text-align: left;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .grid-window-minimized-close {
+                flex: 0 0 34px;
+                padding: 0;
+                color: #aaa;
+                font-size: 14px;
+            }
+            .grid-window-minimized-restore:hover,
+            .grid-window-minimized-restore:focus-visible,
+            .grid-window-minimized-close:hover,
+            .grid-window-minimized-close:focus-visible {
+                color: #fff;
+                outline: none;
+                background: rgba(255, 255, 255, 0.08);
+            }
+            @media (max-width: 480px) {
+                .grid-window-minimized { flex-basis: 180px; min-width: 120px; }
+            }
+        `;
+    }
+
+    _ensureMinimizedDock() {
+        if (this.minimizedDock?.parentNode) return this.minimizedDock;
+
+        const dock = document.createElement('div');
+        dock.className = 'grid-window-minimized-dock';
+        dock.setAttribute('aria-label', 'Minimized windows');
+        document.body.appendChild(dock);
+        this.minimizedDock = dock;
+        return dock;
+    }
+
+    // Bring an existing window back into view. Singleton producers use this
+    // instead of manipulating z-index directly so a minimized copy is
+    // restored before it is focused or treated as already open.
+    _activate(win) {
+        if (!this.windows.has(win)) return false;
+
+        if (win.minimized) this._restoreMinimized(win);
+        else win.el.style.zIndex = `${++this.zCounter}`;
+        return true;
+    }
+
+    _minimize(win) {
+        // World windows are shared spatial objects rather than desktop
+        // windows. Their minimize control is hidden while placed, and this
+        // guard also protects callers using the handle programmatically.
+        if (!this.windows.has(win) || win.minimized || win.entityId) return;
+
+        const item = document.createElement('div');
+        item.className = 'grid-window-minimized';
+
+        const restoreBtn = document.createElement('button');
+        restoreBtn.type = 'button';
+        restoreBtn.className = 'grid-window-minimized-restore';
+        restoreBtn.textContent = win.title;
+        restoreBtn.title = `Restore ${win.title}`;
+        restoreBtn.setAttribute('aria-label', `Restore ${win.title}`);
+
+        const closeBtn = document.createElement('button');
+        closeBtn.type = 'button';
+        closeBtn.className = 'grid-window-minimized-close';
+        closeBtn.textContent = '✕';
+        closeBtn.title = `Close ${win.title}`;
+        closeBtn.setAttribute('aria-label', `Close ${win.title}`);
+
+        restoreBtn.addEventListener('click', () => this._restoreMinimized(win));
+        closeBtn.addEventListener('click', () => this._close(win));
+        item.append(restoreBtn, closeBtn);
+        this._ensureMinimizedDock().appendChild(item);
+
+        win.minimized = true;
+        win.minimizedEl = item;
+        win.el.hidden = true;
+        restoreBtn.focus();
+    }
+
+    _restoreMinimized(win, { focus = true } = {}) {
+        if (!this.windows.has(win) || !win.minimized) return;
+
+        this._removeMinimizedEntry(win);
+        win.el.hidden = false;
+        win.el.style.zIndex = `${++this.zCounter}`;
+        if (focus) win.minimizeBtn?.focus();
+    }
+
+    _removeMinimizedEntry(win) {
+        win.minimizedEl?.remove();
+        win.minimizedEl = null;
+        win.minimized = false;
+
+        if (this.minimizedDock && !this.minimizedDock.children.length) {
+            this.minimizedDock.remove();
+            this.minimizedDock = null;
+        }
+    }
+
     _close(win) {
         if (!this.windows.has(win)) return;
 
@@ -345,6 +523,7 @@ export class WindowManager {
 
     // Remove the live window element without touching any entity.
     _discard(win) {
+        this._removeMinimizedEntry(win);
         if (win.cssObj) {
             this.cssScene.remove(win.cssObj);
             win.cssObj = null;
@@ -375,6 +554,11 @@ export class WindowManager {
     }
 
     async _toggle3D(win) {
+        // A minimized window has no useful client rect. Restore it before a
+        // programmatic place-in-world request (the visible button itself is
+        // inaccessible while minimized).
+        if (win.minimized) this._restoreMinimized(win, { focus: false });
+
         if (win.entityId) {
             if (win.ownsEntity) {
                 // Back to the desktop: removing the entity triggers _restoreTo2D.
@@ -424,6 +608,8 @@ export class WindowManager {
     }
 
     _attachTo3D(win, entity) {
+        if (win.minimized) this._restoreMinimized(win, { focus: false });
+
         // The user with the live window sees it instead of the placeholder.
         if (entity.mesh) entity.mesh.visible = false;
 
@@ -441,6 +627,8 @@ export class WindowManager {
         win.el.style.pointerEvents = 'auto';
         win.toggle3dBtn.style.color = '#4af';
         win.toggle3dBtn.title = win.ownsEntity ? 'Bring back to desktop' : 'Close this view (placeholder stays)';
+        win.toggle3dBtn.setAttribute('aria-label', win.toggle3dBtn.title);
+        win.minimizeBtn.hidden = true;
 
         win.cssObj = new CSS3DObject(win.el);
         win.cssObj.position.copy(entity.position);
@@ -502,5 +690,7 @@ export class WindowManager {
         win.el.style.zIndex = `${++this.zCounter}`;
         win.toggle3dBtn.style.color = '#aaa';
         win.toggle3dBtn.title = 'Place in world (visible to others)';
+        win.toggle3dBtn.setAttribute('aria-label', win.toggle3dBtn.title);
+        win.minimizeBtn.hidden = false;
     }
 }

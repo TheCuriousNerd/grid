@@ -486,7 +486,8 @@ export class ObjectsMenu {
             (win) => win.kind === 'objects-menu' && !win.entityId
         );
         if (desktopWin) {
-            desktopWin.close();
+            if (desktopWin.minimized) desktopWin.activate();
+            else desktopWin.close();
             return;
         }
 

@@ -85,7 +85,8 @@ export class InventoryWindow {
         const desktopWin = [...windowManager.windows].find(
             (w) => w.kind === 'inventory' && !w.entityId);
         if (desktopWin) {
-            desktopWin.close();
+            if (desktopWin.minimized) desktopWin.activate();
+            else desktopWin.close();
             return;
         }
         this.open();
@@ -93,8 +94,16 @@ export class InventoryWindow {
 
     open() {
         const ui = this.grid.modules.get('core.ui');
+        const windowManager = ui?.windowManager;
+        const existing = [...(windowManager?.windows || [])].find(
+            (w) => w.kind === 'inventory' && !w.entityId);
+        if (existing) {
+            existing.activate();
+            return existing;
+        }
+
         const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
-        ui?.api?.createWindow?.({
+        return ui?.api?.createWindow?.({
             ...this._buildOptions({ owner: myKey }),
             x: window.innerWidth - 400,
             y: 110,
