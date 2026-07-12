@@ -1,3 +1,5 @@
+import { resolveMimeType } from './FileTypeSupport.js';
+
 const TRANSFER_CHUNK_BYTES = 48 * 1024;
 const TRANSFER_TIMEOUT_MS = 30000;
 // Safety cap when ingesting a dropped OS folder — protects against
@@ -331,7 +333,7 @@ export class FileManager {
             id: fileId,
             name: file.name,
             size: file.size,
-            mimeType: file.type || this._getMimeType(file.name),
+            mimeType: resolveMimeType(file.type, file.name),
             hash: hash,
             lastModified: file.lastModified,
             blob: file // Keep reference to blob for local files
@@ -445,7 +447,7 @@ export class FileManager {
                 name: file.name,
                 isDirectory: false,
                 size: file.size,
-                mimeType: file.type || this._getMimeType(file.name),
+                mimeType: resolveMimeType(file.type, file.name),
                 hash,
                 lastModified: file.lastModified
             });
@@ -499,78 +501,6 @@ export class FileManager {
             console.warn('[Files] Failed to compute file hash:', e);
             return null;
         }
-    }
-
-    _getMimeType(filename) {
-        const ext = filename.split('.').pop()?.toLowerCase();
-        const mimeTypes = {
-            // Documents
-            'pdf': 'application/pdf',
-            'doc': 'application/msword',
-            'docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-            'txt': 'text/plain',
-            'md': 'text/markdown',
-            'rtf': 'application/rtf',
-
-            // Images
-            'jpg': 'image/jpeg',
-            'jpeg': 'image/jpeg',
-            'png': 'image/png',
-            'gif': 'image/gif',
-            'webp': 'image/webp',
-            'svg': 'image/svg+xml',
-            'ico': 'image/x-icon',
-
-            // Video
-            'mp4': 'video/mp4',
-            'webm': 'video/webm',
-            'mov': 'video/quicktime',
-            'avi': 'video/x-msvideo',
-
-            // Audio
-            'mp3': 'audio/mpeg',
-            'wav': 'audio/wav',
-            'ogg': 'audio/ogg',
-            'flac': 'audio/flac',
-
-            // Code
-            'js': 'text/javascript',
-            'ts': 'text/typescript',
-            'py': 'text/x-python',
-            'rs': 'text/x-rust',
-            'go': 'text/x-go',
-            'java': 'text/x-java',
-            'c': 'text/x-c',
-            'cpp': 'text/x-c++',
-            'h': 'text/x-c',
-            'css': 'text/css',
-            'html': 'text/html',
-            'json': 'application/json',
-            'xml': 'application/xml',
-            'yaml': 'text/yaml',
-            'yml': 'text/yaml',
-
-            // 3D
-            'glb': 'model/gltf-binary',
-            'gltf': 'model/gltf+json',
-            'obj': 'model/obj',
-            'fbx': 'model/fbx',
-            'stl': 'model/stl',
-            'ply': 'model/ply',
-
-            // Archives
-            'zip': 'application/zip',
-            'tar': 'application/x-tar',
-            'gz': 'application/gzip',
-            'rar': 'application/vnd.rar',
-
-            // Other
-            'csv': 'text/csv',
-            'xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-            'pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation'
-        };
-
-        return mimeTypes[ext] || 'application/octet-stream';
     }
 
     // Get file blob for local files (falls back to the hash cache so
