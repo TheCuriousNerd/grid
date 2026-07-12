@@ -426,6 +426,49 @@ test('owner restore replaces objects, preserves avatars, and keeps target layer 
     assert.equal(signedReplacement.payload.layerId, PERSONAL_LAYER);
 });
 
+test('a remote replacement preserves an already scheduled personal-layer persist', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    harness.addEntity(makeEntity('remote-old', 'core:cube'));
+
+    // Simulate the debounce timer left by a personal-layer edit immediately
+    // before entering or resyncing the remote visiting layer.
+    const pendingTimer = setTimeout(() => {}, 60_000);
+    harness.manager.persistTimer = pendingTimer;
+    let rescheduled = 0;
+    harness.manager._schedulePersist = () => { rescheduled++; };
+
+    try {
+        const replaced = await harness.manager._replaceLayerTransaction({
+            version: 1,
+            entities: [makeSavedEntity('remote-new', 'core:sphere')]
+        }, VISITING_LAYER, {
+            persist: false,
+            reason: 'remote-layer-sync'
+        });
+
+        assert.equal(replaced, true);
+        assert.equal(rescheduled, 1, 'the pending personal-layer write must remain scheduled');
+        assert.equal(harness.entities.has('remote-old'), false);
+        assert.equal(harness.entities.has('remote-new'), true);
+
+        await harness.manager._replaceLayerTransaction({
+            version: 1,
+            entities: [makeSavedEntity('remote-newer', 'core:cube')]
+        }, VISITING_LAYER, {
+            persist: false,
+            reason: 'remote-layer-resync'
+        });
+        assert.equal(rescheduled, 1, 'remote-only replacement must not schedule a disk write');
+    } finally {
+        clearTimeout(pendingTimer);
+    }
+});
+
 test('a save from another layer remaps global entity ids and nested references', async () => {
     const harness = createHarness();
     harness.addEntity(makeEntity('target-old', 'core:cube'));
