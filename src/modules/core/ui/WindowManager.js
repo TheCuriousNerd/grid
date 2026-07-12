@@ -280,6 +280,7 @@ export class WindowManager {
             prev2D: null,
             minimized: false,
             minimizedEl: null,
+            activate: () => this._activate(win),
             close: () => this._close(win),
             minimize: () => this._minimize(win),
             restore: () => this._restoreMinimized(win),
@@ -425,6 +426,17 @@ export class WindowManager {
         document.body.appendChild(dock);
         this.minimizedDock = dock;
         return dock;
+    }
+
+    // Bring an existing window back into view. Singleton producers use this
+    // instead of manipulating z-index directly so a minimized copy is
+    // restored before it is focused or treated as already open.
+    _activate(win) {
+        if (!this.windows.has(win)) return false;
+
+        if (win.minimized) this._restoreMinimized(win);
+        else win.el.style.zIndex = `${++this.zCounter}`;
+        return true;
     }
 
     _minimize(win) {

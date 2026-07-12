@@ -47,7 +47,8 @@ export class HelpMenu {
             (w) => w.kind === 'help' && !w.entityId
         );
         if (desktopWin) {
-            desktopWin.close();
+            if (desktopWin.minimized) desktopWin.activate();
+            else desktopWin.close();
             return;
         }
 
