@@ -89,7 +89,7 @@ function extensionOf(filename = '') {
 }
 
 function cleanMimeType(mimeType = '') {
-    return String(mimeType).split(';', 1)[0].trim().toLowerCase();
+    return String(mimeType ?? '').split(';', 1)[0].trim().toLowerCase();
 }
 
 export function getMimeType(filename) {
