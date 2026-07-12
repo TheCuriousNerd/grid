@@ -37,6 +37,11 @@ export default {
         this.api.renameLayer = this.api.renameLayer.bind(this);
         this.api.deleteLayer = this.api.deleteLayer.bind(this);
         this.api.getLayerInfo = this.api.getLayerInfo.bind(this);
+        this.api.listWorldSaves = this.api.listWorldSaves.bind(this);
+        this.api.createWorldSave = this.api.createWorldSave.bind(this);
+        this.api.deleteWorldSave = this.api.deleteWorldSave.bind(this);
+        this.api.canRestoreWorldSave = this.api.canRestoreWorldSave.bind(this);
+        this.api.restoreWorldSave = this.api.restoreWorldSave.bind(this);
         this.api.enterUserLayer = this.api.enterUserLayer.bind(this);
         this.api.kickVisitor = this.api.kickVisitor.bind(this);
         this.api.returnToPlaza = this.api.returnToPlaza.bind(this);
@@ -57,7 +62,9 @@ export default {
         this.api.getInviteTargets = this.api.getInviteTargets.bind(this);
     },
 
-    onUnload(grid, { reloading } = {}) {
+    async onUnload(grid, { reloading } = {}) {
+        await this.manager?.quiesce?.();
+
         // Capture before destroy(): FriendsManager-style cleanup clears
         // nothing here, but destroy flushes pending persists and unhooks
         // the network listeners.
@@ -131,6 +138,27 @@ export default {
 
         getLayerInfo(layerId) {
             return this.manager.getLayerInfo(layerId);
+        },
+
+        // Explicit named snapshots shown in Space Map > Saves.
+        listWorldSaves() {
+            return this.manager.listWorldSaves();
+        },
+
+        async createWorldSave(name) {
+            return await this.manager.createWorldSave(name);
+        },
+
+        async deleteWorldSave(saveId) {
+            return await this.manager.deleteWorldSave(saveId);
+        },
+
+        canRestoreWorldSave() {
+            return this.manager.canRestoreWorldSave();
+        },
+
+        async restoreWorldSave(saveId) {
+            return await this.manager.restoreWorldSave(saveId);
         },
 
         // Enter another user's layer

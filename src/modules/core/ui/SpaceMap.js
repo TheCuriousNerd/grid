@@ -1,10 +1,12 @@
 /**
  * SpaceMap - a window (M key) for navigating spaces and managing layers.
  *
- * Two tabs:
+ * Three tabs:
  *  - Map: current context, Plaza/home navigation, switching between layers,
  *    and loading space definitions into a layer.
  *  - Layers: layer management — add new layers, delete existing ones.
+ *  - Saves: per-user world snapshots; everyone can save, only an owner can
+ *    replace the objects in the active space from a snapshot.
  *
  * Registered as window kind 'space-map' so a placed-in-world copy can be
  * rebuilt after reload or adopted by peers.
@@ -16,6 +18,7 @@ export class SpaceMap {
     }
 
     init() {
+        this._destroyed = false;
         this._injectStyles();
 
         const input = this.grid.modules.get('core.input');
@@ -36,9 +39,16 @@ export class SpaceMap {
         this.grid.modules.on('layer:renamed', refresh);
         this.grid.modules.on('context:changed', refresh);
         this.grid.modules.on('space:loaded', refresh);
+        this.grid.modules.on('world-save:created', refresh);
+        this.grid.modules.on('world-save:deleted', refresh);
+        this.grid.modules.on('world-save:restored', refresh);
+        this.grid.modules.on('module:reloaded', ({ id }) => {
+            if (id === 'core.spaces') refresh();
+        });
     }
 
     destroy() {
+        this._destroyed = true;
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
             input.api.off('toggleSpaceMap', this._toggleHandler);
@@ -67,8 +77,28 @@ export class SpaceMap {
     }
 
     _refreshAll() {
+        if (this._destroyed) return;
         for (const body of document.querySelectorAll('.space-map-body')) {
+            const active = document.activeElement;
+            const activeWasInside = !!active && body.contains(active);
+            const restoreSaveInputFocus = activeWasInside
+                && active?.classList?.contains('sm-save-input');
+            const selectionStart = restoreSaveInputFocus ? active.selectionStart : null;
+            const selectionEnd = restoreSaveInputFocus ? active.selectionEnd : null;
+            const selectionDirection = restoreSaveInputFocus ? active.selectionDirection : null;
+            const focusKey = activeWasInside ? active?.dataset?.focusKey : null;
             this._renderBody(body);
+            if (restoreSaveInputFocus) {
+                const input = body.querySelector('.sm-save-input');
+                input?.focus?.();
+                input?.setSelectionRange?.(selectionStart, selectionEnd, selectionDirection);
+            } else if (activeWasInside) {
+                const target = focusKey
+                    ? [...body.querySelectorAll('[data-focus-key]')]
+                        .find((element) => element.dataset.focusKey === focusKey)
+                    : null;
+                (target || body.querySelector('.sm-tab.active'))?.focus?.();
+            }
         }
     }
 
@@ -98,13 +128,20 @@ export class SpaceMap {
         // Tab bar
         const tabs = document.createElement('div');
         tabs.className = 'sm-tabs';
-        for (const [id, label] of [['map', 'Map'], ['layers', 'Layers']]) {
+        tabs.setAttribute('aria-label', 'Space Map sections');
+        for (const [id, label] of [['map', 'Map'], ['layers', 'Layers'], ['saves', 'Saves']]) {
             const btn = document.createElement('button');
             btn.className = `sm-tab ${root.dataset.tab === id ? 'active' : ''}`;
             btn.textContent = label;
+            btn.dataset.tabId = id;
+            btn.dataset.focusKey = `tab-${id}`;
+            btn.setAttribute('aria-pressed', root.dataset.tab === id ? 'true' : 'false');
             btn.onclick = () => {
                 root.dataset.tab = id;
                 this._renderBody(root);
+                queueMicrotask(() => {
+                    root.querySelector(`.sm-tab[data-tab-id="${id}"]`)?.focus?.();
+                });
             };
             tabs.appendChild(btn);
         }
@@ -115,6 +152,8 @@ export class SpaceMap {
 
         if (root.dataset.tab === 'layers') {
             this._renderLayersTab(root, spacesModule);
+        } else if (root.dataset.tab === 'saves') {
+            this._renderSavesTab(root, spacesModule);
         } else {
             this._renderMapTab(root, spacesModule);
         }
@@ -384,6 +423,203 @@ export class SpaceMap {
         root.appendChild(this._buildSection('Manage Layers', list));
     }
 
+    // --- Saves tab ---
+    _renderSavesTab(root, spacesModule) {
+        const status = document.createElement('div');
+        status.className = 'sm-visually-hidden';
+        status.setAttribute('role', 'status');
+        status.setAttribute('aria-live', 'polite');
+        status.setAttribute('aria-atomic', 'true');
+        root.appendChild(status);
+        const announce = (message) => {
+            status.textContent = '';
+            queueMicrotask(() => {
+                if (status.isConnected) status.textContent = message;
+            });
+        };
+
+        const intro = document.createElement('div');
+        intro.className = 'sm-save-note';
+        intro.textContent = 'Save every object in the world as it looks now. People and avatars are never included.';
+        root.appendChild(intro);
+
+        const form = document.createElement('div');
+        form.className = 'sm-save-form';
+
+        const nameInput = document.createElement('input');
+        nameInput.className = 'sm-save-input';
+        nameInput.type = 'text';
+        nameInput.maxLength = 80;
+        nameInput.placeholder = 'Save name (optional)';
+        nameInput.autocomplete = 'off';
+        nameInput.value = root.dataset.saveDraft || '';
+        nameInput.addEventListener('input', () => {
+            root.dataset.saveDraft = nameInput.value;
+        });
+
+        const nameField = document.createElement('label');
+        nameField.className = 'sm-save-name-field';
+        const nameLabel = document.createElement('span');
+        nameLabel.className = 'sm-visually-hidden';
+        nameLabel.textContent = 'World save name';
+        nameField.append(nameLabel, nameInput);
+
+        const saveBtn = document.createElement('button');
+        saveBtn.className = 'sm-btn sm-save-btn';
+        saveBtn.textContent = 'Save Current World';
+        saveBtn.dataset.focusKey = 'save-current';
+
+        const saveCurrentWorld = async () => {
+            if (saveBtn.disabled) return;
+            saveBtn.disabled = true;
+            saveBtn.textContent = 'Saving…';
+            try {
+                const liveSpaces = this.grid.modules.get('core.spaces');
+                const saved = await liveSpaces?.api?.createWorldSave?.(nameInput.value);
+                if (!saved) throw new Error('Save was not created');
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(`Saved “${saved.name}”`, 2200);
+                delete root.dataset.saveDraft;
+                this._refreshAll();
+            } catch (e) {
+                console.error('[SpaceMap] Could not save world:', e);
+                saveBtn.disabled = false;
+                saveBtn.textContent = 'Save Current World';
+                this.grid.modules.get('core.ui')?.api?.showNotification?.('Could not save this world', 2500);
+            }
+        };
+        saveBtn.onclick = saveCurrentWorld;
+        nameInput.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') saveCurrentWorld();
+        });
+        form.append(nameField, saveBtn);
+        root.appendChild(form);
+
+        const canRestore = spacesModule.api.canRestoreWorldSave?.() === true;
+        const ownerNote = document.createElement('div');
+        ownerNote.className = `sm-restore-note ${canRestore ? 'owner' : 'locked'}`;
+        ownerNote.textContent = canRestore
+            ? 'You own this space. Loading a save replaces every object here for everyone; people stay connected.'
+            : 'Only the owner of the current space can load a save here. You can still create and delete your saves.';
+        root.appendChild(ownerNote);
+
+        const list = document.createElement('div');
+        list.className = 'sm-list';
+        const saves = spacesModule.api.listWorldSaves?.() || [];
+
+        if (!saves.length) {
+            const empty = document.createElement('div');
+            empty.className = 'sm-empty';
+            empty.textContent = 'No world saves yet.';
+            list.appendChild(empty);
+        }
+
+        for (const save of saves) {
+            const row = document.createElement('div');
+            row.className = 'sm-save-item';
+
+            const info = document.createElement('div');
+            info.className = 'sm-save-info';
+            const title = document.createElement('span');
+            title.className = 'sm-save-name';
+            title.textContent = save.name;
+            const meta = document.createElement('span');
+            meta.className = 'sm-save-meta';
+            const count = save.objectCount || 0;
+            const source = save.source?.layerName || 'World';
+            meta.textContent = `${count} object${count === 1 ? '' : 's'} · ${source} · ${new Date(save.createdAt).toLocaleString()}`;
+            info.append(title, meta);
+
+            const actions = document.createElement('div');
+            actions.className = 'sm-layer-actions';
+
+            const loadBtn = document.createElement('button');
+            loadBtn.className = 'sm-btn sm-load-save-btn';
+            loadBtn.textContent = 'Load';
+            loadBtn.dataset.focusKey = `load-${save.id}`;
+            loadBtn.disabled = !canRestore;
+            loadBtn.setAttribute('aria-label', `Load ${save.name}`);
+            loadBtn.title = canRestore
+                ? 'Replace every object in this space with this save'
+                : 'Only the space owner can load a save';
+            loadBtn.onclick = async () => {
+                if (!loadBtn.dataset.armed) {
+                    loadBtn.dataset.armed = '1';
+                    loadBtn.textContent = 'Replace all?';
+                    loadBtn.setAttribute('aria-label', `Confirm loading ${save.name}; replace every object`);
+                    announce(`Press again to load ${save.name} and replace every object in this space.`);
+                    loadBtn._armTimer = setTimeout(() => {
+                        delete loadBtn.dataset.armed;
+                        loadBtn.textContent = 'Load';
+                        loadBtn.setAttribute('aria-label', `Load ${save.name}`);
+                        loadBtn._armTimer = null;
+                        announce(`Load confirmation for ${save.name} expired.`);
+                    }, 3000);
+                    return;
+                }
+
+                clearTimeout(loadBtn._armTimer);
+                loadBtn._armTimer = null;
+                delete loadBtn.dataset.armed;
+                loadBtn.disabled = true;
+                loadBtn.textContent = 'Loading…';
+                loadBtn.setAttribute('aria-label', `Loading ${save.name}`);
+                try {
+                    const liveSpaces = this.grid.modules.get('core.spaces');
+                    const restored = await liveSpaces?.api?.restoreWorldSave?.(save.id);
+                    if (!restored) throw new Error('Restore was rejected');
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(`Loaded “${save.name}”`, 2500);
+                    this._refreshAll();
+                } catch (e) {
+                    console.error('[SpaceMap] Could not restore world:', e);
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.('Could not load this save', 2500);
+                    this._refreshAll();
+                }
+            };
+
+            const deleteBtn = document.createElement('button');
+            deleteBtn.className = 'sm-btn danger';
+            deleteBtn.textContent = 'Delete';
+            deleteBtn.dataset.focusKey = `delete-${save.id}`;
+            deleteBtn.setAttribute('aria-label', `Delete ${save.name}`);
+            deleteBtn.onclick = async () => {
+                if (!deleteBtn.dataset.armed) {
+                    deleteBtn.dataset.armed = '1';
+                    deleteBtn.textContent = 'Confirm?';
+                    deleteBtn.setAttribute('aria-label', `Confirm deleting ${save.name}`);
+                    announce(`Press again to permanently delete ${save.name}.`);
+                    deleteBtn._armTimer = setTimeout(() => {
+                        delete deleteBtn.dataset.armed;
+                        deleteBtn.textContent = 'Delete';
+                        deleteBtn.setAttribute('aria-label', `Delete ${save.name}`);
+                        deleteBtn._armTimer = null;
+                        announce(`Delete confirmation for ${save.name} expired.`);
+                    }, 2500);
+                    return;
+                }
+
+                clearTimeout(deleteBtn._armTimer);
+                deleteBtn._armTimer = null;
+                delete deleteBtn.dataset.armed;
+                deleteBtn.disabled = true;
+                try {
+                    const liveSpaces = this.grid.modules.get('core.spaces');
+                    const deleted = await liveSpaces?.api?.deleteWorldSave?.(save.id);
+                    if (!deleted) throw new Error('Delete was rejected');
+                } catch (e) {
+                    console.error('[SpaceMap] Could not delete world save:', e);
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.('Could not delete this save', 2500);
+                }
+                this._refreshAll();
+            };
+
+            actions.append(loadBtn, deleteBtn);
+            row.append(info, actions);
+            list.appendChild(row);
+        }
+
+        root.appendChild(this._buildSection('Your Saves', list));
+    }
+
     // Swap the layer name for an inline input; Enter/blur commits, Escape cancels.
     _startRename(infoEl, layer, spacesModule) {
         const nameEl = infoEl.querySelector('.sm-layer-space');
@@ -593,6 +829,11 @@ export class SpaceMap {
                 font-weight: 500;
             }
             .sm-btn:hover { background: rgba(255,255,255,0.2); }
+            .sm-btn:disabled {
+                opacity: 0.42;
+                cursor: not-allowed;
+            }
+            .sm-btn:disabled:hover { background: rgba(255,255,255,0.1); }
             .sm-btn.danger {
                 background: rgba(220,50,50,0.2);
                 border-color: rgba(220,50,50,0.3);
@@ -625,6 +866,103 @@ export class SpaceMap {
                 margin-top: 2px;
             }
             .sm-add-btn:hover { background: rgba(99,102,241,0.35); }
+
+            .sm-save-note, .sm-restore-note {
+                color: rgba(255,255,255,0.6);
+                font-size: 12px;
+                line-height: 1.45;
+            }
+            .sm-save-form {
+                display: flex;
+                gap: 8px;
+            }
+            .sm-save-name-field {
+                display: flex;
+                min-width: 0;
+                flex: 1;
+            }
+            .sm-save-input {
+                min-width: 0;
+                flex: 1;
+                background: rgba(255,255,255,0.06);
+                border: 1px solid rgba(255,255,255,0.15);
+                border-radius: 6px;
+                color: #fff;
+                font: inherit;
+                font-size: 12px;
+                padding: 7px 9px;
+            }
+            .sm-save-input:focus {
+                outline: none;
+                border-color: rgba(99,102,241,0.75);
+            }
+            .sm-visually-hidden {
+                position: absolute;
+                width: 1px;
+                height: 1px;
+                padding: 0;
+                margin: -1px;
+                overflow: hidden;
+                clip: rect(0, 0, 0, 0);
+                white-space: nowrap;
+                border: 0;
+            }
+            .sm-save-btn {
+                background: rgba(99,102,241,0.25);
+                border-color: rgba(99,102,241,0.45);
+                white-space: nowrap;
+            }
+            .sm-restore-note {
+                padding: 8px 10px;
+                border-radius: 7px;
+            }
+            .sm-restore-note.owner {
+                color: #fde68a;
+                background: rgba(234,179,8,0.11);
+                border: 1px solid rgba(234,179,8,0.22);
+            }
+            .sm-restore-note.locked {
+                background: rgba(255,255,255,0.035);
+                border: 1px solid rgba(255,255,255,0.08);
+            }
+            .sm-save-item {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 10px;
+                padding: 9px 10px;
+                background: rgba(255,255,255,0.03);
+                border-radius: 8px;
+            }
+            .sm-save-info {
+                display: flex;
+                flex-direction: column;
+                min-width: 0;
+                gap: 3px;
+            }
+            .sm-save-name {
+                color: rgba(255,255,255,0.9);
+                font-size: 13px;
+                font-weight: 600;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .sm-save-meta {
+                color: rgba(255,255,255,0.38);
+                font-size: 10px;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .sm-empty {
+                color: rgba(255,255,255,0.38);
+                font-size: 12px;
+                text-align: center;
+                padding: 18px 8px;
+                border: 1px dashed rgba(255,255,255,0.1);
+                border-radius: 8px;
+            }
 
             .sm-error {
                 color: #ff6b6b;

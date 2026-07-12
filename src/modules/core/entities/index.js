@@ -194,6 +194,14 @@ export default {
             const EntityClass = typeEntry.classRef;
             const id = data.id || crypto.randomUUID();
 
+            // Entity IDs are global across every loaded layer. Hooks may
+            // rewrite data.id, so collision protection belongs here, after
+            // the hook chain and immediately before construction/insertion.
+            if (this.entities.has(id)) {
+                console.error(`Entity id '${id}' is already in use`);
+                return null;
+            }
+
             // Stamp ownership so permission checks ('own' capabilities) work.
             if (!data.owner) {
                 const users = this.grid.modules.get('core.users');
@@ -238,12 +246,23 @@ export default {
             return Array.from(this.entities.values());
         },
 
-        remove(id) {
+        remove(id, { reason = null } = {}) {
             const entity = this.entities.get(id);
             if (entity) {
-                entity.onDestroy();
-                this.entities.delete(id);
-                this.grid.modules.emit('entity:removed', { id, type: entity.type, entity });
+                try {
+                    entity.onDestroy();
+                } catch (e) {
+                    // A faulty extension destructor must not poison a bulk
+                    // replacement or make the same entity impossible to
+                    // remove during rollback. Detach its visible root as a
+                    // final safety net, then finish registry cleanup.
+                    console.error(`Entity '${id}' cleanup failed:`, e);
+                    const scene = this.grid.modules.get('core.scene');
+                    if (entity.mesh && scene?.scene) scene.scene.remove(entity.mesh);
+                } finally {
+                    this.entities.delete(id);
+                    this.grid.modules.emit('entity:removed', { id, type: entity.type, entity, reason });
+                }
             }
         },
 

@@ -45,9 +45,17 @@ export class WindowManager {
             }
         }
 
-        this.grid.modules.on('entity:removed', ({ id }) => {
+        this.grid.modules.on('entity:removed', ({ id, reason }) => {
             for (const win of this.windows) {
                 if (win.entityId !== id) continue;
+                // A world restore replaces the anchor from snapshot data. Do
+                // not retract an owned window to desktop just before the new
+                // anchor is spawned and adopted again.
+                if (reason?.startsWith?.('world-save')
+                    || reason?.startsWith?.('remote-world-save')) {
+                    this._discard(win);
+                    continue;
+                }
                 // Your own retracted/deleted window returns to the desktop;
                 // an adopted view of someone else's window just goes away.
                 if (win.ownsEntity) this._restoreTo2D(win);

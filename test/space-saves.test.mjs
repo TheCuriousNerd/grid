@@ -1,0 +1,1101 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import entitiesModuleDefinition from '../src/modules/core/entities/index.js';
+import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
+import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+
+const OWNER_KEY = 'owner-public-key';
+const VISITOR_KEY = 'visitor-public-key';
+const PERSONAL_LAYER = 2;
+const VISITING_LAYER = -2;
+
+function clone(value) {
+    return value === undefined ? undefined : structuredClone(value);
+}
+
+function vector(value = {}, fallback = 0) {
+    return {
+        x: value.x ?? fallback,
+        y: value.y ?? fallback,
+        z: value.z ?? fallback,
+        set(x, y, z) {
+            this.x = x;
+            this.y = y;
+            this.z = z;
+        }
+    };
+}
+
+function makeEntity(id, type = 'core:cube', data = {}) {
+    const entityData = clone(data);
+    delete entityData.position;
+    delete entityData.rotation;
+    delete entityData.scale;
+    delete entityData.id;
+
+    return {
+        id,
+        type,
+        data: entityData,
+        position: vector(data.position),
+        rotation: vector(data.rotation),
+        scale: vector(data.scale, 1),
+        mesh: { visible: true }
+    };
+}
+
+function makeSavedEntity(id, type = 'core:cube', data = {}) {
+    return {
+        id,
+        type,
+        data: {
+            ...clone(data),
+            id,
+            position: clone(data.position || { x: 0, y: 0, z: 0 }),
+            rotation: clone(data.rotation || { x: 0, y: 0, z: 0 }),
+            scale: clone(data.scale || { x: 1, y: 1, z: 1 })
+        }
+    };
+}
+
+function makeSave(id, entities, overrides = {}) {
+    return {
+        id,
+        name: overrides.name || `Save ${id}`,
+        createdAt: overrides.createdAt || 1_750_000_000_000,
+        source: {
+            context: 'personal',
+            ownerPublicKey: OWNER_KEY,
+            layerId: PERSONAL_LAYER,
+            layerName: 'Owned Layer',
+            spaceId: 'home',
+            ...clone(overrides.source || {})
+        },
+        snapshot: overrides.snapshot || {
+            version: 1,
+            entities: clone(entities)
+        }
+    };
+}
+
+function createHarness({
+    currentUserKey = OWNER_KEY,
+    context = { type: 'personal', owner: OWNER_KEY, targetLayer: PERSONAL_LAYER },
+    activeLayer = PERSONAL_LAYER,
+    layerOwner = OWNER_KEY
+} = {}) {
+    let manager;
+    const entities = new Map();
+    const knownTypes = new Set(['core:cube', 'core:sphere', 'core:avatar', 'ext.notes:note']);
+    const events = [];
+    const notifications = [];
+    const storageWrites = [];
+    const preferenceStore = new Map();
+    const broadcasts = [];
+    const signedBroadcasts = [];
+    const networkListeners = new Map();
+    const moduleListeners = new Map();
+    const peers = new Map([
+        ['owner-peer', { id: 'owner-peer', publicKey: OWNER_KEY }],
+        ['visitor-peer', { id: 'visitor-peer', publicKey: VISITOR_KEY }]
+    ]);
+
+    const entityModule = {
+        types: new Map([...knownTypes].map((type) => [type, {}])),
+        api: {
+            get(id) {
+                return entities.get(id) || null;
+            },
+            getAll() {
+                return [...entities.values()];
+            },
+            getTypes() {
+                return [...knownTypes];
+            },
+            async spawn(type, data = {}) {
+                if (!knownTypes.has(type)) return null;
+                const id = data.id || `generated-${entities.size + 1}`;
+                if (entities.has(id)) return null;
+                const entity = makeEntity(id, type, data);
+                entities.set(id, entity);
+                return entity;
+            },
+            remove(id) {
+                entities.delete(id);
+            }
+        }
+    };
+
+    const storageApi = {
+        get(key, fallback = null) {
+            return preferenceStore.has(key) ? clone(preferenceStore.get(key)) : fallback;
+        },
+        set(key, value) {
+            preferenceStore.set(key, clone(value));
+            return true;
+        },
+        async saveFile(filename, content) {
+            storageWrites.push({ filename, content: clone(content) });
+            return { success: true, path: filename };
+        },
+        async readFile() {
+            return null;
+        }
+    };
+
+    const networkApi = {
+        on(event, listener) {
+            if (!networkListeners.has(event)) networkListeners.set(event, new Set());
+            networkListeners.get(event).add(listener);
+        },
+        off(event, listener) {
+            networkListeners.get(event)?.delete(listener);
+        },
+        getConnectionStatus() {
+            return 'connected';
+        },
+        getPeerById(id) {
+            return peers.get(id) || null;
+        },
+        broadcast(payload) {
+            broadcasts.push(clone(payload));
+        },
+        sendMessage() {},
+        async broadcastSigned(type, payload) {
+            signedBroadcasts.push({ type, payload: clone(payload) });
+        }
+    };
+
+    const modulesById = new Map([
+        ['core.entities', entityModule],
+        ['core.storage', { api: storageApi }],
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: currentUserKey, name: 'Test User' }) } }],
+        ['core.permissions', {
+            api: {
+                can() {
+                    const info = manager?.layerInfo.get(manager.activeLayer);
+                    return manager?.context.type === 'personal'
+                        && manager.activeLayer >= 0
+                        && info?.owner === currentUserKey;
+                },
+                canUser() {
+                    return true;
+                }
+            }
+        }],
+        ['core.network', { api: networkApi }],
+        ['core.ui', { api: { showNotification: (message) => notifications.push(message) } }]
+    ]);
+
+    const grid = {
+        modules: {
+            get(id) {
+                return modulesById.get(id) || null;
+            },
+            on(event, listener) {
+                if (!moduleListeners.has(event)) moduleListeners.set(event, new Set());
+                moduleListeners.get(event).add(listener);
+            },
+            emit(event, payload) {
+                events.push({ event, payload });
+                for (const listener of moduleListeners.get(event) || []) listener(payload);
+            }
+        }
+    };
+
+    manager = new SpaceManager(grid);
+    manager.worldSaves = [];
+    manager.activeLayer = activeLayer;
+    manager.context = clone(context);
+    manager.layers.set(activeLayer, activeLayer >= 0 ? 'home' : 'remote-space');
+    manager.layerInfo.set(activeLayer, {
+        id: activeLayer,
+        name: activeLayer >= 0 ? 'Owned Layer' : 'Remote Layer 7',
+        owner: layerOwner,
+        spaceId: activeLayer >= 0 ? 'home' : 'remote-space',
+        created: 12345
+    });
+    manager.layerEntities.set(activeLayer, new Set());
+
+    // Space-state persistence is orthogonal to these focused save tests and
+    // otherwise leaves a 200 ms timer behind after every replacement.
+    manager._schedulePersist = () => {};
+
+    function addEntity(entity, { tracked = true } = {}) {
+        entities.set(entity.id, entity);
+        if (tracked) manager.layerEntities.get(activeLayer).add(entity.id);
+        return entity;
+    }
+
+    return {
+        manager,
+        grid,
+        entities,
+        entityModule,
+        events,
+        notifications,
+        storageWrites,
+        broadcasts,
+        signedBroadcasts,
+        networkListeners,
+        networkApi,
+        addEntity
+    };
+}
+
+function storedSave(manager, id) {
+    return manager.worldSaves.find((save) => save.id === id) || null;
+}
+
+function replacementPayload(snapshot, {
+    revision = Date.now(),
+    replacementId = `replacement-${revision}`
+} = {}) {
+    return {
+        ownerPublicKey: OWNER_KEY,
+        layerId: 7,
+        replacementId,
+        revision,
+        snapshot: clone(snapshot)
+    };
+}
+
+async function deliverSignedReplacement(harness, {
+    verified = true,
+    signer = OWNER_KEY,
+    fromPeerId = 'owner-peer',
+    revision = Date.now(),
+    replacementId,
+    timestamp = Date.now(),
+    snapshot
+}) {
+    harness.manager._setupNetworkListeners();
+    const payload = replacementPayload(snapshot, { revision, replacementId });
+
+    // NetworkManager emits a verified signed broadcast in these two canonical
+    // forms: the generic `broadcast` envelope and the typed event payload.
+    const typedListeners = harness.networkListeners.get('world-snapshot-replaced');
+    let pending = [];
+    if (typedListeners?.size) {
+        const typedMessage = {
+            type: 'world-snapshot-replaced',
+            payload,
+            timestamp,
+            fromPeerId,
+            signer,
+            verified
+        };
+        pending = [...typedListeners].map((listener) => listener(typedMessage));
+    } else {
+        const broadcastListeners = harness.networkListeners.get('broadcast') || [];
+        const envelope = {
+            from: fromPeerId,
+            signer,
+            verified,
+            data: {
+                type: 'world-snapshot-replaced',
+                payload,
+                timestamp
+            }
+        };
+        pending = [...broadcastListeners].map((listener) => listener(envelope));
+    }
+
+    await Promise.all(pending.filter((value) => value && typeof value.then === 'function'));
+    await new Promise((resolve) => setImmediate(resolve));
+}
+
+async function deliverSignedDelta(harness, {
+    verified = true,
+    signer = OWNER_KEY,
+    fromPeerId = 'owner-peer',
+    revision = Date.now(),
+    timestamp = Date.now(),
+    delta
+}) {
+    harness.manager._setupNetworkListeners();
+    const listeners = harness.networkListeners.get('layer-entity') || [];
+    const message = {
+        type: 'layer-entity',
+        payload: { ...clone(delta), revision },
+        timestamp,
+        fromPeerId,
+        signer,
+        verified
+    };
+    await Promise.all([...listeners].map((listener) => listener(message)));
+}
+
+function worldState(harness) {
+    return {
+        entityIds: [...harness.entities.keys()].sort(),
+        trackedIds: [...harness.manager.layerEntities.get(harness.manager.activeLayer)].sort(),
+        layerInfo: clone(harness.manager.layerInfo.get(harness.manager.activeLayer))
+    };
+}
+
+test('a visitor can save the current world while avatars and transient views are excluded', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    const cube = harness.addEntity(makeEntity('cube-1', 'core:cube', {
+        label: 'Original',
+        position: { x: 4, y: 5, z: 6 }
+    }));
+    harness.addEntity(makeEntity('avatar-1', 'core:avatar', { name: 'Owner' }));
+    harness.addEntity(makeEntity('expanded-child-1', 'core:cube', { transient: true }));
+
+    const created = await harness.manager.createWorldSave('Visitor copy');
+    assert.ok(created, 'visitor save should succeed without an owner permission check');
+
+    const listed = await harness.manager.listWorldSaves();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].name, 'Visitor copy');
+    assert.equal(listed[0].objectCount, 1);
+    assert.equal('snapshot' in listed[0], false, 'list results should not expose mutable snapshots');
+
+    const save = storedSave(harness.manager, listed[0].id);
+    assert.ok(save);
+    assert.equal(save.source.context, 'visiting');
+    assert.equal(save.source.ownerPublicKey, OWNER_KEY);
+    assert.deepEqual(save.snapshot.entities.map((entity) => entity.id), ['cube-1']);
+    assert.deepEqual(save.snapshot.entities[0].data.position, { x: 4, y: 5, z: 6 });
+
+    cube.data.label = 'Mutated after save';
+    cube.position.x = 99;
+    assert.equal(save.snapshot.entities[0].data.label, 'Original');
+    assert.equal(save.snapshot.entities[0].data.position.x, 4);
+
+    assert.equal(await harness.manager.deleteWorldSave(save.id), true);
+    assert.deepEqual(await harness.manager.listWorldSaves(), []);
+});
+
+test('restore capability is restricted to the owner of an active personal layer', () => {
+    const harness = createHarness();
+    assert.equal(harness.manager.canRestoreWorldSave(), true);
+
+    harness.manager.context = { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 };
+    assert.equal(harness.manager.canRestoreWorldSave(), false);
+
+    harness.manager.context = { type: 'plaza', owner: null, targetLayer: -1 };
+    assert.equal(harness.manager.canRestoreWorldSave(), false);
+
+    harness.manager.context = { type: 'personal', owner: OWNER_KEY, targetLayer: PERSONAL_LAYER };
+    harness.manager.layerInfo.get(PERSONAL_LAYER).owner = 'different-owner';
+    assert.equal(harness.manager.canRestoreWorldSave(), false);
+});
+
+test('owner restore replaces objects, preserves avatars, and keeps target layer metadata', async () => {
+    const harness = createHarness();
+    harness.addEntity(makeEntity('old-cube', 'core:cube', { label: 'Remove me' }));
+    harness.addEntity(makeEntity('avatar-1', 'core:avatar', { name: 'Present user' }), { tracked: false });
+    const originalLayerInfo = clone(harness.manager.layerInfo.get(PERSONAL_LAYER));
+
+    const save = makeSave('restore-good', [
+        makeSavedEntity('new-sphere', 'core:sphere', {
+            label: 'Restored',
+            owner: VISITOR_KEY,
+            position: { x: 7, y: 8, z: 9 }
+        })
+    ]);
+    harness.manager.worldSaves.push(save);
+
+    assert.equal(await harness.manager.restoreWorldSave(save.id), true);
+    assert.equal(harness.entities.has('old-cube'), false);
+    assert.equal(harness.entities.has('avatar-1'), true);
+    assert.equal(harness.entities.has('new-sphere'), true);
+    assert.deepEqual([...harness.manager.layerEntities.get(PERSONAL_LAYER)], ['new-sphere']);
+    assert.deepEqual(harness.manager.layerInfo.get(PERSONAL_LAYER), originalLayerInfo);
+    assert.equal(harness.manager.layers.get(PERSONAL_LAYER), 'home');
+
+    const restored = harness.entities.get('new-sphere');
+    assert.deepEqual(
+        { x: restored.position.x, y: restored.position.y, z: restored.position.z },
+        { x: 7, y: 8, z: 9 }
+    );
+
+    const signedReplacement = harness.signedBroadcasts.find(
+        (entry) => entry.type === 'world-snapshot-replaced'
+    );
+    assert.ok(signedReplacement, 'successful owner restore should notify current visitors');
+    assert.equal(signedReplacement.payload.ownerPublicKey, OWNER_KEY);
+    assert.equal(signedReplacement.payload.layerId, PERSONAL_LAYER);
+});
+
+test('a remote replacement preserves an already scheduled personal-layer persist', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    harness.addEntity(makeEntity('remote-old', 'core:cube'));
+
+    // Simulate the debounce timer left by a personal-layer edit immediately
+    // before entering or resyncing the remote visiting layer.
+    const pendingTimer = setTimeout(() => {}, 60_000);
+    harness.manager.persistTimer = pendingTimer;
+    let rescheduled = 0;
+    harness.manager._schedulePersist = () => { rescheduled++; };
+
+    try {
+        const replaced = await harness.manager._replaceLayerTransaction({
+            version: 1,
+            entities: [makeSavedEntity('remote-new', 'core:sphere')]
+        }, VISITING_LAYER, {
+            persist: false,
+            reason: 'remote-layer-sync'
+        });
+
+        assert.equal(replaced, true);
+        assert.equal(rescheduled, 1, 'the pending personal-layer write must remain scheduled');
+        assert.equal(harness.entities.has('remote-old'), false);
+        assert.equal(harness.entities.has('remote-new'), true);
+
+        await harness.manager._replaceLayerTransaction({
+            version: 1,
+            entities: [makeSavedEntity('remote-newer', 'core:cube')]
+        }, VISITING_LAYER, {
+            persist: false,
+            reason: 'remote-layer-resync'
+        });
+        assert.equal(rescheduled, 1, 'remote-only replacement must not schedule a disk write');
+    } finally {
+        clearTimeout(pendingTimer);
+    }
+});
+
+test('a save from another layer remaps global entity ids and nested references', async () => {
+    const harness = createHarness();
+    harness.addEntity(makeEntity('target-old', 'core:cube'));
+    harness.addEntity(makeEntity('source-object', 'core:cube'), { tracked: false });
+
+    const save = makeSave('cross-layer', [
+        makeSavedEntity('source-object', 'ext.notes:note', {
+            linkedEntityId: 'source-object'
+        })
+    ], {
+        source: {
+            context: 'personal',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 0,
+            layerName: 'Home'
+        }
+    });
+    harness.manager.worldSaves.push(save);
+
+    assert.equal(await harness.manager.restoreWorldSave(save.id), true);
+    assert.equal(harness.entities.has('source-object'), true, 'source-layer object should remain');
+    assert.equal(harness.entities.has('target-old'), false);
+
+    const [restoredId] = [...harness.manager.layerEntities.get(PERSONAL_LAYER)];
+    assert.notEqual(restoredId, 'source-object');
+    assert.equal(harness.entities.get(restoredId).data.linkedEntityId, restoredId);
+});
+
+test('malformed, colliding, and unknown-type saves are rejected without changing the world', async (t) => {
+    const cases = [
+        {
+            name: 'malformed snapshot',
+            save: makeSave('bad-shape', [], { snapshot: { version: 1, entities: 'not-an-array' } })
+        },
+        {
+            name: 'entity id collides with an untracked avatar',
+            save: makeSave('bad-collision', [makeSavedEntity('avatar-1', 'core:cube')])
+        },
+        {
+            name: 'unknown entity type',
+            save: makeSave('bad-type', [makeSavedEntity('mystery-1', 'ext.missing:thing')])
+        }
+    ];
+
+    for (const item of cases) {
+        await t.test(item.name, async () => {
+            const harness = createHarness();
+            harness.addEntity(makeEntity('old-cube', 'core:cube', { label: 'Keep me' }));
+            harness.addEntity(makeEntity('avatar-1', 'core:avatar', { name: 'Present user' }), { tracked: false });
+            harness.manager.worldSaves.push(item.save);
+            const before = worldState(harness);
+
+            assert.equal(await harness.manager.restoreWorldSave(item.save.id), false);
+            assert.deepEqual(worldState(harness), before);
+            assert.equal(harness.signedBroadcasts.length, 0);
+        });
+    }
+});
+
+test('a restore rolls back when a spawn hook changes an entity id', async () => {
+    const harness = createHarness();
+    harness.addEntity(makeEntity('old-cube', 'core:cube', { label: 'Keep me' }));
+    const save = makeSave('hook-rewrite', [makeSavedEntity('expected-id', 'core:sphere')]);
+    harness.manager.worldSaves.push(save);
+
+    const spawn = harness.entityModule.api.spawn.bind(harness.entityModule.api);
+    harness.entityModule.api.spawn = async (type, data) => {
+        if (data.id === 'expected-id') {
+            const rewritten = makeEntity('hook-rewritten-id', type, data);
+            harness.entities.set(rewritten.id, rewritten);
+            return rewritten;
+        }
+        return await spawn(type, data);
+    };
+
+    assert.equal(await harness.manager.restoreWorldSave(save.id), false);
+    assert.deepEqual([...harness.entities.keys()], ['old-cube']);
+    assert.deepEqual([...harness.manager.layerEntities.get(PERSONAL_LAYER)], ['old-cube']);
+    assert.equal(harness.signedBroadcasts.length, 0);
+});
+
+test('entity removal completes registry cleanup when an extension destructor throws', () => {
+    const removed = [];
+    const detached = [];
+    const entity = {
+        id: 'broken-extension',
+        type: 'ext.broken:thing',
+        mesh: {},
+        onDestroy() {
+            throw new Error('broken cleanup');
+        }
+    };
+    const receiver = {
+        entities: new Map([[entity.id, entity]]),
+        grid: {
+            modules: {
+                get(id) {
+                    return id === 'core.scene'
+                        ? { scene: { remove: (mesh) => detached.push(mesh) } }
+                        : null;
+                },
+                emit(event, payload) {
+                    removed.push({ event, payload });
+                }
+            }
+        }
+    };
+
+    entitiesModuleDefinition.api.remove.call(receiver, entity.id, { reason: 'test' });
+    assert.equal(receiver.entities.has(entity.id), false);
+    assert.deepEqual(detached, [entity.mesh]);
+    assert.equal(removed.length, 1);
+    assert.equal(removed[0].payload.reason, 'test');
+});
+
+test('an in-flight visitor edit is ordered before a queued owner restore', async () => {
+    const harness = createHarness();
+    harness.addEntity(makeEntity('old-cube', 'core:cube'));
+    const save = makeSave('ordered-restore', [makeSavedEntity('saved-cube', 'core:cube')]);
+    harness.manager.worldSaves.push(save);
+
+    let releaseSpawn;
+    const gate = new Promise((resolve) => { releaseSpawn = resolve; });
+    let requestSpawnStarted;
+    const started = new Promise((resolve) => { requestSpawnStarted = resolve; });
+    const spawn = harness.entityModule.api.spawn.bind(harness.entityModule.api);
+    harness.entityModule.api.spawn = async (type, data) => {
+        if (data.id === 'visitor-edit') {
+            requestSpawnStarted();
+            await gate;
+        }
+        return await spawn(type, data);
+    };
+
+    const request = harness.manager._onLayerEntityRequest({
+        type: 'layer-entity-request',
+        action: 'spawn',
+        fromPeerId: 'visitor-peer',
+        ownerPublicKey: OWNER_KEY,
+        layerId: PERSONAL_LAYER,
+        entity: makeSavedEntity('visitor-edit', 'core:cube')
+    });
+    await started;
+    const restore = harness.manager.restoreWorldSave(save.id);
+    releaseSpawn();
+
+    await Promise.all([request, restore]);
+    assert.deepEqual([...harness.manager.layerEntities.get(PERSONAL_LAYER)], ['saved-cube']);
+    assert.deepEqual(
+        harness.signedBroadcasts.map((entry) => entry.type),
+        ['layer-entity', 'world-snapshot-replaced']
+    );
+    assert.ok(
+        harness.signedBroadcasts[0].payload.revision
+            < harness.signedBroadcasts[1].payload.revision,
+        'authoritative messages should carry increasing revisions'
+    );
+});
+
+test('layer responses require a fresh signature from the requested owner', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    const response = harness.manager._waitForLayerResponse('request-1', OWNER_KEY);
+    let settled = false;
+    response.then(() => { settled = true; });
+
+    harness.manager._onLayerResponse({
+        type: 'space-layer-response',
+        payload: {
+            requestId: 'request-1',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            denied: false,
+            worldRevision: Number.MAX_SAFE_INTEGER,
+            snapshot: { entities: [] }
+        },
+        timestamp: Date.now(),
+        fromPeerId: 'visitor-peer',
+        signer: VISITOR_KEY,
+        verified: true
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(settled, false);
+    assert.equal(harness.manager.pendingLayerRequests.has('request-1'), true);
+
+    harness.manager._onLayerResponse({
+        type: 'space-layer-response',
+        payload: {
+            requestId: 'request-1',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            denied: false,
+            worldRevision: 4,
+            snapshot: { entities: [] }
+        },
+        timestamp: Date.now(),
+        fromPeerId: 'owner-peer',
+        signer: OWNER_KEY,
+        verified: true
+    });
+    const accepted = await response;
+    assert.equal(accepted.worldRevision, 4);
+});
+
+test('signed deltas received during layer entry apply after the signed snapshot', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    harness.addEntity(makeEntity('remote-old', 'core:cube'));
+
+    let baseSpawnStarted;
+    const started = new Promise((resolve) => { baseSpawnStarted = resolve; });
+    let releaseBaseSpawn;
+    const gate = new Promise((resolve) => { releaseBaseSpawn = resolve; });
+    const spawn = harness.entityModule.api.spawn.bind(harness.entityModule.api);
+    harness.entityModule.api.spawn = async (type, data) => {
+        if (data.id === 'snapshot-base') {
+            baseSpawnStarted();
+            await gate;
+        }
+        return await spawn(type, data);
+    };
+
+    harness.networkApi.sendToPublicKey = (_publicKey, request) => {
+        queueMicrotask(() => harness.manager._onLayerResponse({
+            type: 'space-layer-response',
+            payload: {
+                requestId: request.requestId,
+                ownerPublicKey: OWNER_KEY,
+                layerId: 7,
+                denied: false,
+                worldRevision: 10,
+                snapshot: {
+                    spaceId: 'remote-space',
+                    entities: [makeSavedEntity('snapshot-base', 'core:cube')]
+                }
+            },
+            timestamp: Date.now(),
+            fromPeerId: 'owner-peer',
+            signer: OWNER_KEY,
+            verified: true
+        }));
+        return true;
+    };
+
+    const entering = harness.manager.enterUserLayer(OWNER_KEY, 7);
+    await started;
+    let saveSettled = false;
+    const saving = harness.manager.createWorldSave('During entry')
+        .then((result) => {
+            saveSettled = true;
+            return result;
+        });
+    await harness.manager._onSignedLayerEntity({
+        type: 'layer-entity',
+        payload: {
+            context: 'layer',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            revision: 11,
+            action: 'spawn',
+            entity: makeSavedEntity('after-snapshot', 'core:sphere')
+        },
+        timestamp: Date.now(),
+        fromPeerId: 'owner-peer',
+        signer: OWNER_KEY,
+        verified: true
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(saveSettled, false, 'save must wait for the entry snapshot and buffered deltas');
+    releaseBaseSpawn();
+
+    assert.equal(await entering, true);
+    const saved = await saving;
+    assert.equal(saved.objectCount, 2);
+    assert.deepEqual(
+        [...harness.manager.layerEntities.get(VISITING_LAYER)].sort(),
+        ['after-snapshot', 'snapshot-base']
+    );
+    assert.equal(harness.manager._getWorldRevision(OWNER_KEY, 7), 11);
+});
+
+test('save waits for a mandatory follow-up resync after layer entry', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+
+    let firstSpawnStarted;
+    const firstStarted = new Promise((resolve) => { firstSpawnStarted = resolve; });
+    let releaseFirstSpawn;
+    const firstGate = new Promise((resolve) => { releaseFirstSpawn = resolve; });
+    const spawn = harness.entityModule.api.spawn.bind(harness.entityModule.api);
+    harness.entityModule.api.spawn = async (type, data) => {
+        if (data.id === 'stale-baseline') {
+            firstSpawnStarted();
+            await firstGate;
+        }
+        return await spawn(type, data);
+    };
+
+    let requestCount = 0;
+    let releaseFreshResponse;
+    const freshResponseGate = new Promise((resolve) => { releaseFreshResponse = resolve; });
+    let secondRequestStarted;
+    const secondStarted = new Promise((resolve) => { secondRequestStarted = resolve; });
+    harness.networkApi.sendToPublicKey = (_publicKey, request) => {
+        requestCount++;
+        if (requestCount === 1) {
+            queueMicrotask(() => harness.manager._onLayerResponse({
+                type: 'space-layer-response',
+                payload: {
+                    requestId: request.requestId,
+                    ownerPublicKey: OWNER_KEY,
+                    layerId: 7,
+                    denied: false,
+                    worldRevision: 10,
+                    snapshot: {
+                        spaceId: 'remote-space',
+                        entities: [makeSavedEntity('stale-baseline', 'core:cube')]
+                    }
+                },
+                timestamp: Date.now(),
+                fromPeerId: 'owner-peer',
+                signer: OWNER_KEY,
+                verified: true
+            }));
+        } else {
+            secondRequestStarted();
+            freshResponseGate.then(() => harness.manager._onLayerResponse({
+                type: 'space-layer-response',
+                payload: {
+                    requestId: request.requestId,
+                    ownerPublicKey: OWNER_KEY,
+                    layerId: 7,
+                    denied: false,
+                    worldRevision: 12,
+                    snapshot: {
+                        spaceId: 'remote-space',
+                        entities: [makeSavedEntity('fresh-baseline', 'core:sphere')]
+                    }
+                },
+                timestamp: Date.now(),
+                fromPeerId: 'owner-peer',
+                signer: OWNER_KEY,
+                verified: true
+            }));
+        }
+        return true;
+    };
+
+    const entering = harness.manager.enterUserLayer(OWNER_KEY, 7);
+    await firstStarted;
+    harness.manager._resyncVisitingLayer();
+    let saveSettled = false;
+    const saving = harness.manager.createWorldSave('After resync').then((save) => {
+        saveSettled = true;
+        return save;
+    });
+    releaseFirstSpawn();
+    await secondStarted;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(saveSettled, false, 'save must wait for the required fresh snapshot');
+    releaseFreshResponse();
+
+    assert.equal(await entering, true);
+    const saved = await saving;
+    assert.equal(saved.objectCount, 1);
+    assert.equal(storedSave(harness.manager, saved.id).snapshot.entities[0].id, 'fresh-baseline');
+    assert.equal(harness.manager._getWorldRevision(OWNER_KEY, 7), 12);
+});
+
+test('visitor edit requests translate remapped local ids back to owner wire ids', () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    harness.manager.remoteEntityIdMap = new Map([
+        ['wire-parent', 'local-parent'],
+        ['wire-child', 'local-child']
+    ]);
+    const requests = [];
+    harness.networkApi.sendToPublicKey = (_publicKey, request) => {
+        requests.push(request);
+        return true;
+    };
+
+    harness.manager._sendEntityRequest('move', {
+        entityId: 'local-parent',
+        position: { x: 1, y: 2, z: 3 }
+    });
+    harness.manager._sendEntityRequest('remove', { entityId: 'local-child' });
+    harness.manager._sendEntityRequest('spawn', {
+        entity: makeSavedEntity('new-local', 'ext.notes:note', {
+            parentId: 'local-parent',
+            links: { 'local-child': 'local-parent' }
+        })
+    });
+
+    assert.equal(requests[0].entityId, 'wire-parent');
+    assert.equal(requests[1].entityId, 'wire-child');
+    assert.equal(requests[2].entity.id, 'new-local');
+    assert.equal(requests[2].entity.data.parentId, 'wire-parent');
+    assert.deepEqual(requests[2].entity.data.links, { 'wire-child': 'wire-parent' });
+});
+
+test('a failed signed delta does not advance the accepted revision', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    harness.entityModule.api.spawn = async () => null;
+    let resyncs = 0;
+    harness.manager._resyncVisitingLayer = () => { resyncs++; };
+
+    await deliverSignedDelta(harness, {
+        revision: 1,
+        delta: {
+            context: 'layer',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            action: 'spawn',
+            entity: makeSavedEntity('will-not-spawn', 'core:cube')
+        }
+    });
+
+    assert.equal(harness.entities.has('will-not-spawn'), false);
+    assert.equal(harness.manager._getWorldRevision(OWNER_KEY, 7), 0);
+    assert.equal(resyncs, 1);
+});
+
+test('network quiescence waits for async verified typed listeners', async () => {
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.crypto') {
+                    return { api: { verify: async () => true } };
+                }
+                return null;
+            }
+        }
+    };
+    const manager = new NetworkManager(grid);
+    manager.peers = [{ id: 'owner-peer', publicKey: OWNER_KEY }];
+
+    let releaseListener;
+    const listenerGate = new Promise((resolve) => { releaseListener = resolve; });
+    manager.on('world-snapshot-replaced', async () => {
+        await listenerGate;
+    });
+
+    manager._messageQueue = manager._handleMessage({
+        type: 'broadcast',
+        from: 'owner-peer',
+        data: {
+            signed: true,
+            data: {
+                type: 'world-snapshot-replaced',
+                payload: {},
+                timestamp: Date.now()
+            },
+            signature: 'signature',
+            signer: OWNER_KEY
+        }
+    });
+
+    let quiesced = false;
+    const quiesce = manager.quiesce().then(() => { quiesced = true; });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(quiesced, false);
+    releaseListener();
+    await quiesce;
+    assert.equal(quiesced, true);
+});
+
+test('remote world replacement applies only when signed by the owner being visited', async (t) => {
+    const replacement = {
+        version: 1,
+        entities: [makeSavedEntity('remote-new', 'core:sphere', { label: 'Authoritative' })]
+    };
+
+    const cases = [
+        { name: 'verified owner signature', verified: true, signer: OWNER_KEY, fromPeerId: 'owner-peer', applies: true },
+        { name: 'unsigned owner claim', verified: false, signer: OWNER_KEY, fromPeerId: 'owner-peer', applies: false },
+        { name: 'owner signature relayed by visitor', verified: true, signer: OWNER_KEY, fromPeerId: 'visitor-peer', applies: false },
+        { name: 'verified different signer', verified: true, signer: VISITOR_KEY, fromPeerId: 'visitor-peer', applies: false }
+    ];
+
+    for (const item of cases) {
+        await t.test(item.name, async () => {
+            const harness = createHarness({
+                currentUserKey: VISITOR_KEY,
+                context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+                activeLayer: VISITING_LAYER,
+                layerOwner: OWNER_KEY
+            });
+            harness.addEntity(makeEntity('remote-old', 'core:cube'));
+            harness.addEntity(makeEntity('avatar-1', 'core:avatar'), { tracked: false });
+            const originalLayerInfo = clone(harness.manager.layerInfo.get(VISITING_LAYER));
+
+            await deliverSignedReplacement(harness, { ...item, snapshot: replacement });
+
+            assert.equal(harness.entities.has('avatar-1'), true);
+            assert.deepEqual(harness.manager.layerInfo.get(VISITING_LAYER), originalLayerInfo);
+            if (item.applies) {
+                assert.equal(harness.entities.has('remote-old'), false);
+                assert.equal(harness.entities.has('remote-new'), true);
+                assert.deepEqual([...harness.manager.layerEntities.get(VISITING_LAYER)], ['remote-new']);
+            } else {
+                assert.equal(harness.entities.has('remote-old'), true);
+                assert.equal(harness.entities.has('remote-new'), false);
+                assert.deepEqual([...harness.manager.layerEntities.get(VISITING_LAYER)], ['remote-old']);
+            }
+        });
+    }
+});
+
+test('remote replacements and deltas reject replays, stale signatures, and unsigned owner claims', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    harness.addEntity(makeEntity('remote-old', 'core:cube'));
+
+    const revision = Date.now();
+    const firstSnapshot = {
+        version: 1,
+        entities: [makeSavedEntity('remote-new', 'core:sphere')]
+    };
+    await deliverSignedReplacement(harness, { snapshot: firstSnapshot, revision });
+    assert.equal(harness.entities.has('remote-new'), true);
+
+    await deliverSignedDelta(harness, {
+        revision: revision + 1,
+        delta: {
+            context: 'layer',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            action: 'spawn',
+            entity: makeSavedEntity('post-restore', 'core:cube')
+        }
+    });
+    await deliverSignedReplacement(harness, { snapshot: firstSnapshot, revision });
+    assert.equal(harness.entities.has('post-restore'), true, 'same-revision replay must be ignored');
+
+    await deliverSignedDelta(harness, {
+        revision: revision + 2,
+        delta: {
+            context: 'layer',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            action: 'remove',
+            entityId: 'post-restore'
+        }
+    });
+    assert.equal(harness.entities.has('post-restore'), false);
+
+    await deliverSignedDelta(harness, {
+        revision: revision + 3,
+        delta: {
+            context: 'layer',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            action: 'spawn',
+            entity: makeSavedEntity('after-delta', 'core:cube')
+        }
+    });
+    await deliverSignedDelta(harness, {
+        revision: revision + 3,
+        delta: {
+            context: 'layer',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            action: 'remove',
+            entityId: 'after-delta'
+        }
+    });
+    assert.equal(harness.entities.has('after-delta'), true, 'same-revision delta replay must be ignored');
+
+    let resyncs = 0;
+    harness.manager._resyncVisitingLayer = () => { resyncs++; };
+    await deliverSignedDelta(harness, {
+        revision: revision + 5,
+        delta: {
+            context: 'layer',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            action: 'remove',
+            entityId: 'after-delta'
+        }
+    });
+    assert.equal(harness.entities.has('after-delta'), true, 'a revision gap must not apply atop stale state');
+    assert.equal(resyncs, 1);
+
+    const broadcastListeners = harness.networkListeners.get('broadcast') || [];
+    await Promise.all([...broadcastListeners].map((listener) => listener({
+        from: 'visitor-peer',
+        data: {
+            type: 'layer-entity',
+            context: 'layer',
+            ownerPublicKey: OWNER_KEY,
+            layerId: 7,
+            action: 'remove',
+            entityId: 'after-delta'
+        }
+    })));
+    assert.equal(harness.entities.has('after-delta'), true, 'unsigned personal-layer delta must be ignored');
+
+    await deliverSignedReplacement(harness, {
+        snapshot: { version: 1, entities: [] },
+        revision: revision + 4,
+        timestamp: Date.now() - 10 * 60 * 1000
+    });
+    assert.equal(harness.entities.has('after-delta'), true, 'stale signed replacement must be ignored');
+});
