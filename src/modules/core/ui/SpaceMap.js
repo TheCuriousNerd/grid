@@ -63,7 +63,8 @@ export class SpaceMap {
             (w) => w.kind === 'space-map' && !w.entityId
         );
         if (desktopWin) {
-            desktopWin.close();
+            if (desktopWin.minimized) desktopWin.activate();
+            else desktopWin.close();
             return;
         }
 

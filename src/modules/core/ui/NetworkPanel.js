@@ -67,7 +67,8 @@ export class NetworkPanel {
             (w) => w.kind === 'network' && !w.entityId
         );
         if (desktopWin) {
-            desktopWin.close();
+            if (desktopWin.minimized) desktopWin.activate();
+            else desktopWin.close();
             return;
         }
 
@@ -425,7 +426,7 @@ export class NetworkPanel {
         const existing = [...this.windowManager.windows].find(
             (w) => w.kind === 'network-diagnostics' && !w.entityId
         );
-        const shouldShow = show ?? !existing;
+        const shouldShow = show ?? (!existing || existing.minimized);
 
         if (!shouldShow) {
             existing?.close();
@@ -433,8 +434,9 @@ export class NetworkPanel {
         }
 
         if (existing) {
-            // Already open: refresh and bring to front.
-            existing.el.style.zIndex = `${++this.windowManager.zCounter}`;
+            // A regular toggle restores a minimized window; an explicitly
+            // requested show also activates an existing visible copy.
+            existing.activate();
             this.renderDiagnostics();
             return;
         }

@@ -1,0 +1,332 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import * as THREE from 'three';
+
+import { ConsoleManager } from '../src/modules/core/console/ConsoleManager.js';
+import { InventoryWindow } from '../src/modules/core/inventory/InventoryWindow.js';
+import { HelpMenu } from '../src/modules/core/ui/HelpMenu.js';
+import { NetworkPanel } from '../src/modules/core/ui/NetworkPanel.js';
+import { ObjectsMenu } from '../src/modules/core/ui/ObjectsMenu.js';
+import { SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
+import { WindowManager } from '../src/modules/core/ui/WindowManager.js';
+import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
+
+class FakeElement {
+    constructor(tagName, document) {
+        this.tagName = tagName.toUpperCase();
+        this.ownerDocument = document;
+        this.parentNode = null;
+        this.children = [];
+        this.listeners = new Map();
+        this.attributes = new Map();
+        this.style = {};
+        this.className = '';
+        this.id = '';
+        this.textContent = '';
+        this.title = '';
+        this.type = '';
+        this.hidden = false;
+        this._innerHTML = '';
+    }
+
+    append(...nodes) {
+        for (const node of nodes) this.appendChild(node);
+    }
+
+    appendChild(node) {
+        if (node.parentNode) node.parentNode.removeChild(node);
+        this.children.push(node);
+        node.parentNode = this;
+        return node;
+    }
+
+    removeChild(node) {
+        const index = this.children.indexOf(node);
+        if (index >= 0) this.children.splice(index, 1);
+        node.parentNode = null;
+        return node;
+    }
+
+    remove() {
+        this.parentNode?.removeChild(this);
+    }
+
+    contains(node) {
+        return this === node || this.children.some((child) => child.contains(node));
+    }
+
+    set innerHTML(value) {
+        this._innerHTML = String(value);
+    }
+
+    get innerHTML() {
+        return this._innerHTML;
+    }
+
+    setAttribute(name, value) {
+        this.attributes.set(name, String(value));
+    }
+
+    getAttribute(name) {
+        return this.attributes.get(name) ?? null;
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(listener);
+    }
+
+    dispatch(type, overrides = {}) {
+        const event = {
+            button: 0,
+            clientX: 0,
+            clientY: 0,
+            preventDefault() {},
+            stopPropagation() {},
+            target: this,
+            currentTarget: this,
+            ...overrides
+        };
+        for (const listener of this.listeners.get(type) || []) listener(event);
+        return event;
+    }
+
+    focus() {
+        this.ownerDocument.activeElement = this;
+    }
+}
+
+class FakeDocument {
+    constructor() {
+        this.head = new FakeElement('head', this);
+        this.body = new FakeElement('body', this);
+        this.activeElement = null;
+    }
+
+    createElement(tagName) {
+        return new FakeElement(tagName, this);
+    }
+
+    getElementById(id) {
+        const find = (node) => {
+            if (node.id === id) return node;
+            for (const child of node.children) {
+                const match = find(child);
+                if (match) return match;
+            }
+            return null;
+        };
+        return find(this.head) || find(this.body);
+    }
+}
+
+function createHarness(t) {
+    const previousDocument = globalThis.document;
+    const previousWindow = globalThis.window;
+    const document = new FakeDocument();
+    const window = {
+        innerWidth: 1280,
+        innerHeight: 720,
+        addEventListener() {},
+        removeEventListener() {}
+    };
+    globalThis.document = document;
+    globalThis.window = window;
+
+    const listeners = new Map();
+    const grid = {
+        modules: {
+            get() { return null; },
+            on(event, listener) {
+                if (!listeners.has(event)) listeners.set(event, new Set());
+                listeners.get(event).add(listener);
+            },
+            emit(event, payload) {
+                for (const listener of listeners.get(event) || []) listener(payload);
+            }
+        }
+    };
+
+    const manager = new WindowManager(grid);
+    manager.init();
+
+    t.after(() => {
+        manager.destroy();
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    return { document, manager };
+}
+
+test('minimize creates a standalone bottom box and restore reopens the window', (t) => {
+    const { document, manager } = createHarness(t);
+    const win = manager.create({ title: 'Objects' });
+
+    assert.match(
+        document.getElementById('grid-window-styles').textContent,
+        /\.grid-window\[hidden\]\s*\{\s*display:\s*none;/
+    );
+
+    win.minimizeBtn.dispatch('click');
+
+    assert.equal(win.minimized, true);
+    assert.equal(win.el.hidden, true);
+    assert.equal(manager.minimizedDock.parentNode, document.body);
+    assert.equal(manager.minimizedDock.className, 'grid-window-minimized-dock');
+    assert.equal(manager.minimizedDock.children.length, 1);
+
+    const [restoreBtn, closeBtn] = win.minimizedEl.children;
+    assert.equal(restoreBtn.textContent, 'Objects');
+    assert.equal(restoreBtn.getAttribute('aria-label'), 'Restore Objects');
+    assert.equal(closeBtn.textContent, '✕');
+    assert.equal(closeBtn.getAttribute('aria-label'), 'Close Objects');
+
+    restoreBtn.dispatch('click');
+
+    assert.equal(win.minimized, false);
+    assert.equal(win.el.hidden, false);
+    assert.equal(manager.minimizedDock, null);
+    assert.equal(manager.windows.has(win), true);
+    assert.equal(document.activeElement, win.minimizeBtn);
+});
+
+test('minimized boxes share layout and each close button closes only its window', (t) => {
+    const { manager } = createHarness(t);
+    const first = manager.create({ title: 'First' });
+    const second = manager.create({ title: 'Second' });
+
+    first.minimize();
+    second.minimize();
+    const dock = manager.minimizedDock;
+
+    assert.equal(dock.children.length, 2);
+    first.minimizedEl.children[1].dispatch('click');
+
+    assert.equal(manager.windows.has(first), false);
+    assert.equal(first.el.parentNode, null);
+    assert.equal(manager.windows.has(second), true);
+    assert.equal(manager.minimizedDock, dock);
+    assert.equal(dock.children.length, 1);
+
+    second.minimizedEl.children[1].dispatch('click');
+    assert.equal(manager.windows.size, 0);
+    assert.equal(manager.minimizedDock, null);
+});
+
+test('activating an existing minimized window restores and raises it', (t) => {
+    const { document, manager } = createHarness(t);
+    const win = manager.create({ title: 'Existing' });
+    win.minimize();
+    const minimizedZ = Number(win.el.style.zIndex || 0);
+
+    assert.equal(win.activate(), true);
+
+    assert.equal(win.minimized, false);
+    assert.equal(win.el.hidden, false);
+    assert.equal(manager.minimizedDock, null);
+    assert.ok(Number(win.el.style.zIndex) > minimizedZ);
+    assert.equal(document.activeElement, win.minimizeBtn);
+
+    const activeZ = Number(win.el.style.zIndex);
+    assert.equal(win.activate(), true);
+    assert.ok(Number(win.el.style.zIndex) > activeZ);
+
+    win.close();
+    assert.equal(win.activate(), false);
+});
+
+test('existing-window entry points restore minimized desktop windows', (t) => {
+    const { manager } = createHarness(t);
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.ui') return { windowManager: manager };
+                return null;
+            }
+        }
+    };
+    const network = new NetworkPanel({ grid });
+    network.renderDiagnostics = () => {};
+    const inventory = new InventoryWindow(grid, {});
+    const consoleManager = new ConsoleManager(grid);
+    consoleManager._focusInput = () => {};
+    const world = new WorldInteractions(grid, manager);
+
+    const entryPoints = [
+        ['space-map', {}, () => new SpaceMap(grid, manager).toggle()],
+        ['objects-menu', {}, () => new ObjectsMenu(grid, manager).toggle()],
+        ['help', {}, () => new HelpMenu(grid, manager).toggle()],
+        ['network', {}, () => network.toggle()],
+        ['network-diagnostics', {}, () => network.toggleDiagnostics()],
+        ['inventory', {}, () => inventory.toggle()],
+        ['developer-console', {}, () => consoleManager.toggle()],
+        ['file-viewer', { entityId: 'file-1' }, () => world._openFileViewer('file-1')]
+    ];
+
+    for (const [kind, params, invoke] of entryPoints) {
+        const win = manager.create({ title: kind, kind, params });
+        win.minimize();
+
+        invoke();
+
+        assert.equal(win.minimized, false, `${kind} should be restored`);
+        assert.equal(win.el.hidden, false, `${kind} should be visible`);
+        assert.equal(manager.windows.has(win), true, `${kind} should remain open`);
+        win.close();
+    }
+});
+
+test('world-placed windows cannot create desktop minimize boxes', (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({ title: 'Placed' });
+    win.entityId = 'window-entity';
+
+    win.minimize();
+
+    assert.equal(win.minimized, false);
+    assert.equal(win.el.hidden, false);
+    assert.equal(manager.minimizedDock, null);
+});
+
+test('placing a window hides minimize until it returns to the desktop', (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({ title: 'Placed' });
+    const entity = {
+        id: 'window-entity',
+        mesh: { visible: true },
+        position: new THREE.Vector3(1, 2, 3),
+        rotation: new THREE.Euler(0, 0.5, 0),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene = { add() {}, remove() {} };
+    };
+
+    manager._attachTo3D(win, entity);
+
+    assert.equal(win.entityId, entity.id);
+    assert.equal(entity.mesh.visible, false);
+    assert.equal(win.minimizeBtn.hidden, true);
+    win.minimize();
+    assert.equal(manager.minimizedDock, null);
+
+    manager._restoreTo2D(win);
+    assert.equal(win.minimizeBtn.hidden, false);
+    assert.equal(win.entityId, null);
+});
+
+test('manager teardown removes minimized chrome and its owned stylesheet', (t) => {
+    const { document, manager } = createHarness(t);
+    const win = manager.create({ title: 'Temporary' });
+    win.minimize();
+
+    manager.destroy();
+
+    assert.equal(manager.windows.size, 0);
+    assert.equal(manager.minimizedDock, null);
+    assert.equal(document.getElementById('grid-window-styles'), null);
+    assert.equal(document.body.children.length, 0);
+});
