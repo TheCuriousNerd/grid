@@ -8,6 +8,7 @@ import { WindowManager } from './WindowManager.js';
 import { WidgetManager } from './WidgetManager.js';
 import { ObjectsMenu } from './ObjectsMenu.js';
 import { HelpMenu } from './HelpMenu.js';
+import { CyberdeckWindow } from './CyberdeckWindow.js';
 import { FriendsList } from './FriendsList.js';
 import { PartyHUD } from './PartyHUD.js';
 
@@ -49,6 +50,9 @@ export default {
         this.helpMenu = new HelpMenu(grid, this.windowManager);
         this.helpMenu.init();
 
+        this.cyberdeck = new CyberdeckWindow(grid, this.windowManager);
+        this.cyberdeck.init();
+
         this.friendsList = new FriendsList(grid);
         this.friendsList.init(this.widgetManager);
 
@@ -67,6 +71,8 @@ export default {
         this.api.removeElement = this.api.removeElement.bind(this);
         this.api.showContextMenu = this.api.showContextMenu.bind(this);
         this.api.hideContextMenu = this.api.hideContextMenu.bind(this);
+        this.api.showUserProfile = this.api.showUserProfile.bind(this);
+        this.api.openCyberdeck = this.api.openCyberdeck.bind(this);
         this.api.goToEntity = this.api.goToEntity.bind(this);
         this.api.createWindow = this.api.createWindow.bind(this);
         this.api.registerWindowKind = this.api.registerWindowKind.bind(this);
@@ -90,6 +96,13 @@ export default {
         }
     },
 
+    onReady(grid) {
+        // core.entities loads after core.ui, so entity types owned by UI
+        // components register here — before the startup space (which may
+        // hold persisted core:module chips) loads.
+        this.cyberdeck?.registerEntityType?.();
+    },
+
     onUpdate(deltaTime) {
         // Keeps dragged/held objects anchored to the camera while moving.
         this.worldInteractions?.onUpdate?.(deltaTime);
@@ -109,7 +122,8 @@ export default {
         // Reverse creation order; each destroy is isolated so one broken
         // component can't leave the rest of the UI half-alive.
         const components = [
-            this.partyHUD, this.friendsList, this.helpMenu, this.objectsMenu,
+            this.partyHUD, this.friendsList, this.cyberdeck, this.helpMenu,
+            this.objectsMenu,
             this.worldInteractions, this.chatPanel, this.contextMenu,
             this.spaceMap, this.widgetManager, this.windowManager,
             this.mainMenu, this.manager,
@@ -121,7 +135,7 @@ export default {
                 console.error('[UI] Error destroying component:', e);
             }
         }
-        this.partyHUD = this.friendsList = this.helpMenu = this.objectsMenu = null;
+        this.partyHUD = this.friendsList = this.cyberdeck = this.helpMenu = this.objectsMenu = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
         this.spaceMap = this.widgetManager = this.windowManager = null;
         this.mainMenu = this.manager = null;
@@ -148,6 +162,17 @@ export default {
 
         hideContextMenu() {
             this.contextMenu.hide();
+        },
+
+        // Open the Cyberdeck (C key) for a user: own editable deck when
+        // key is omitted or matches, read-only profile view otherwise.
+        showUserProfile(userKey = null, tab = null) {
+            return this.cyberdeck?.open?.(userKey, tab) || null;
+        },
+
+        // Open your own deck on a specific tab ('profile'|'avatar'|'modules').
+        openCyberdeck(tab = null) {
+            return this.cyberdeck?.open?.(null, tab) || null;
         },
 
         // Teleport near an entity and face it. Entity lookup happens inside

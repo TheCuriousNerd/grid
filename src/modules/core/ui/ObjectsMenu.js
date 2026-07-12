@@ -25,7 +25,8 @@ const TYPE_ICONS = {
     'core:file': '📄',
     'core:directory': '📁',
     'core:window': '🪟',
-    'core:avatar': '👤'
+    'core:avatar': '👤',
+    'core:module': '🧩'
 };
 
 export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
@@ -790,7 +791,10 @@ export class ObjectsMenu {
                 publicKey: user.publicKey || presence?.publicKey || null,
                 owner: user.publicKey || presence?.publicKey || null,
                 color: presence?.color || user.color || null,
-                localUser: true
+                localUser: true,
+                // Not a real entity — no actions menu can target it. The
+                // third-person self avatar is localUser but NOT listOnly.
+                listOnly: true
             },
             position: presence?.position || { x: 0, y: 0, z: 0 },
             mesh: { visible: true }
@@ -977,11 +981,11 @@ export class ObjectsMenu {
         pos.textContent = `${x}  ${y}  ${z}`;
         pos.title = `Position: ${x}, ${y}, ${z}`;
 
-        const action = entity.data?.localUser
+        const action = entity.data?.listOnly
             ? document.createElement('span')
             : document.createElement('button');
         action.className = 'objects-menu-row-action';
-        if (!entity.data?.localUser) {
+        if (!entity.data?.listOnly) {
             action.type = 'button';
             action.textContent = '⋮';
             action.title = `Actions for ${getEntityLabel(entity)}`;

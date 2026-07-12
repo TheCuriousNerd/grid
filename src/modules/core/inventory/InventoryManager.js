@@ -322,6 +322,9 @@ export class InventoryManager {
         if (!entity || (entity.type !== 'core:file' && entity.type !== 'core:directory')) {
             return false;
         }
+        // Generated views (module-chip info files) have memory-only bytes —
+        // a stored copy would be permanently unopenable.
+        if (entity.data?.generated) return false;
         if (!this._isVisiting()) return true;
         const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
         return !!myKey && entity.data?.owner === myKey;
