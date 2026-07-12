@@ -2,7 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 
+import { ConsoleManager } from '../src/modules/core/console/ConsoleManager.js';
+import { InventoryWindow } from '../src/modules/core/inventory/InventoryWindow.js';
+import { HelpMenu } from '../src/modules/core/ui/HelpMenu.js';
+import { NetworkPanel } from '../src/modules/core/ui/NetworkPanel.js';
+import { ObjectsMenu } from '../src/modules/core/ui/ObjectsMenu.js';
+import { SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
 import { WindowManager } from '../src/modules/core/ui/WindowManager.js';
+import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
 
 class FakeElement {
     constructor(tagName, document) {
@@ -207,6 +214,69 @@ test('minimized boxes share layout and each close button closes only its window'
     second.minimizedEl.children[1].dispatch('click');
     assert.equal(manager.windows.size, 0);
     assert.equal(manager.minimizedDock, null);
+});
+
+test('activating an existing minimized window restores and raises it', (t) => {
+    const { document, manager } = createHarness(t);
+    const win = manager.create({ title: 'Existing' });
+    win.minimize();
+    const minimizedZ = Number(win.el.style.zIndex || 0);
+
+    assert.equal(win.activate(), true);
+
+    assert.equal(win.minimized, false);
+    assert.equal(win.el.hidden, false);
+    assert.equal(manager.minimizedDock, null);
+    assert.ok(Number(win.el.style.zIndex) > minimizedZ);
+    assert.equal(document.activeElement, win.minimizeBtn);
+
+    const activeZ = Number(win.el.style.zIndex);
+    assert.equal(win.activate(), true);
+    assert.ok(Number(win.el.style.zIndex) > activeZ);
+
+    win.close();
+    assert.equal(win.activate(), false);
+});
+
+test('existing-window entry points restore minimized desktop windows', (t) => {
+    const { manager } = createHarness(t);
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.ui') return { windowManager: manager };
+                return null;
+            }
+        }
+    };
+    const network = new NetworkPanel({ grid });
+    network.renderDiagnostics = () => {};
+    const inventory = new InventoryWindow(grid, {});
+    const consoleManager = new ConsoleManager(grid);
+    consoleManager._focusInput = () => {};
+    const world = new WorldInteractions(grid, manager);
+
+    const entryPoints = [
+        ['space-map', {}, () => new SpaceMap(grid, manager).toggle()],
+        ['objects-menu', {}, () => new ObjectsMenu(grid, manager).toggle()],
+        ['help', {}, () => new HelpMenu(grid, manager).toggle()],
+        ['network', {}, () => network.toggle()],
+        ['network-diagnostics', {}, () => network.toggleDiagnostics()],
+        ['inventory', {}, () => inventory.toggle()],
+        ['developer-console', {}, () => consoleManager.toggle()],
+        ['file-viewer', { entityId: 'file-1' }, () => world._openFileViewer('file-1')]
+    ];
+
+    for (const [kind, params, invoke] of entryPoints) {
+        const win = manager.create({ title: kind, kind, params });
+        win.minimize();
+
+        invoke();
+
+        assert.equal(win.minimized, false, `${kind} should be restored`);
+        assert.equal(win.el.hidden, false, `${kind} should be visible`);
+        assert.equal(manager.windows.has(win), true, `${kind} should remain open`);
+        win.close();
+    }
 });
 
 test('world-placed windows cannot create desktop minimize boxes', (t) => {

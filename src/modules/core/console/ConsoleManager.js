@@ -525,6 +525,11 @@ export class ConsoleManager {
     toggle() {
         const win = this._findWindow();
         if (win) {
+            if (win.minimized) {
+                win.activate();
+                this._focusInput();
+                return;
+            }
             // Keep the console open while typing so Backquote can be entered
             // into the command field just like any other character.
             if ([...this.views].some((root) => document.activeElement === root._els?.input)) return;
@@ -539,6 +544,7 @@ export class ConsoleManager {
         if (!this._registerWindowKind()) return null;
         const existing = this._findWindow();
         if (existing) {
+            existing.activate();
             this._focusInput();
             return existing;
         }

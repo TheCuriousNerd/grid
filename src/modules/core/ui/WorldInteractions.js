@@ -1831,7 +1831,7 @@ export class WorldInteractions {
         const existing = [...this.windowManager.windows].find(
             (w) => w.kind === 'file-viewer' && w.params?.entityId === entityId && !w.entityId);
         if (existing) {
-            existing.el.style.zIndex = `${++this.windowManager.zCounter}`;
+            existing.activate();
             return;
         }
 
