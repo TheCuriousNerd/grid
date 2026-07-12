@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { Entity } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
+import { resolveMimeType } from '../FileTypeSupport.js';
 
 /**
  * DirectoryEntity - Visual representation of a folder in 3D space
@@ -337,7 +338,7 @@ export class DirectoryEntity extends Entity {
                     entity = await entities.api.spawn('core:file', {
                         ...common,
                         size: child.size,
-                        mimeType: child.mimeType || this._getMimeType(child.name),
+                        mimeType: resolveMimeType(child.mimeType, child.name),
                         hash: child.hash || null,
                         lastModified: child.lastModified
                     });
@@ -376,23 +377,6 @@ export class DirectoryEntity extends Entity {
             entities.api.remove(entityId);
         }
         this.childEntities = [];
-    }
-
-    _getMimeType(filename) {
-        const ext = filename.split('.').pop()?.toLowerCase();
-        const mimeTypes = {
-            'jpg': 'image/jpeg', 'jpeg': 'image/jpeg', 'png': 'image/png',
-            'gif': 'image/gif', 'webp': 'image/webp', 'svg': 'image/svg+xml',
-            'mp4': 'video/mp4', 'webm': 'video/webm', 'mov': 'video/quicktime',
-            'mp3': 'audio/mpeg', 'wav': 'audio/wav', 'ogg': 'audio/ogg',
-            'pdf': 'application/pdf', 'doc': 'application/msword',
-            'txt': 'text/plain', 'md': 'text/markdown',
-            'js': 'text/javascript', 'ts': 'text/typescript',
-            'py': 'text/x-python', 'json': 'application/json',
-            'glb': 'model/gltf-binary', 'gltf': 'model/gltf+json',
-            'zip': 'application/zip', 'tar': 'application/x-tar'
-        };
-        return mimeTypes[ext] || 'application/octet-stream';
     }
 
     _emit(event, data) {

@@ -1938,6 +1938,7 @@ export class WorldInteractions {
                 const url = URL.createObjectURL(blob);
                 img.src = url;
                 img.addEventListener('load', () => URL.revokeObjectURL(url));
+                img.addEventListener('error', () => URL.revokeObjectURL(url));
                 img.style.cssText = 'max-width:100%;max-height:100%;margin:auto;object-fit:contain;border-radius:4px;';
                 content.appendChild(img);
             } else {
