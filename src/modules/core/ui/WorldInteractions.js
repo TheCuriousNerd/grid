@@ -425,6 +425,9 @@ export class WorldInteractions {
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
         const spawned = [];
+        // Generated views (module-chip info files) have memory-only bytes;
+        // a copy would be a permanently unopenable husk.
+        targets = targets.filter((t) => !t.data?.generated);
         for (const target of targets) {
             const copy = await entities?.api?.spawn?.(target.type, this._cloneData(target, offset));
             if (copy) {
@@ -613,6 +616,39 @@ export class WorldInteractions {
                 icon: entity.expanded ? '📁' : '📂',
                 action: () => entity.toggleExpanded?.()
             });
+        }
+
+        if (entity.type === 'core:module') {
+            const moduleId = entity.data?.moduleId;
+            const state = this.grid.modules.getState?.(moduleId);
+            items.push(
+                {
+                    label: entity.expanded ? 'Close It Up' : 'Look Inside',
+                    icon: entity.expanded ? '📕' : '📖',
+                    action: () => entity.toggleExpanded?.()
+                },
+                {
+                    label: 'Open in Cyberdeck',
+                    icon: '🖥️',
+                    action: () => this.grid.modules.get('core.ui')?.api?.openCyberdeck?.('modules')
+                }
+            );
+            if (state === 'active' || state === 'disabled') {
+                items.push(
+                    {
+                        label: state === 'active' ? 'Disable Module' : 'Enable Module',
+                        icon: state === 'active' ? '⏸️' : '▶️',
+                        action: () => this.grid.modules.setEnabled?.(moduleId, state !== 'active')
+                    },
+                    {
+                        label: 'Reload Module',
+                        icon: '♻️',
+                        action: () => this.grid.modules.reloadModule?.(moduleId).catch((e) =>
+                            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                                `Reload failed: ${e.message}`, 4000))
+                    }
+                );
+            }
         }
 
         const inventoryApi = this.grid.modules.get('core.inventory')?.api;
@@ -2555,10 +2591,10 @@ export class WorldInteractions {
     // (preventDefault) claims the entities; respondWith lets the handler's
     // async work finish before survivors are committed.
     async _handleDomDrop(event, members, duplicated) {
-        if (!members.some((m) => this._isFolderDroppable(m.entity))) return false;
+        if (!members.some((m) => this._isDomDroppable(m.entity))) return false;
         const dropEl = document.elementFromPoint(event.clientX, event.clientY)
             ?.closest?.('[data-grid-entity-drop]');
-        if (!dropEl) return false;
+        if (!dropEl || !this._domDropAccepts(dropEl, members)) return false;
 
         const detail = {
             entityIds: members.map((m) => m.entity.id),
@@ -2593,10 +2629,12 @@ export class WorldInteractions {
     // folder drop-target outline.
     _updateDomDropHover() {
         const drag = this.dragState;
-        const droppable = drag?.active && drag.members.some((m) => this._isFolderDroppable(m.entity));
-        const el = droppable
+        const droppable = drag?.active && drag.members.some((m) => this._isDomDroppable(m.entity));
+        let el = droppable
             ? document.elementFromPoint(drag.lastX, drag.lastY)?.closest?.('[data-grid-entity-drop]')
             : null;
+        // Only promise the drop when the target actually takes these types.
+        if (el && !this._domDropAccepts(el, drag.members)) el = null;
         if (el === this._domDropHover) return;
         this._domDropHover?.classList.remove('grid-entity-drop-hover');
         this._domDropHover = el || null;
@@ -2605,7 +2643,27 @@ export class WorldInteractions {
 
     // --- Folder drag-in / drag-out ---
     _isFolderDroppable(entity) {
+        // Generated views (module-chip info files) are byteless projections
+        // — storing or re-parenting them would create unopenable husks.
+        if (entity.data?.generated) return false;
         return entity.type === 'core:file' || entity.type === 'core:directory';
+    }
+
+    // Entities that DOM drop targets ([data-grid-entity-drop]) may accept:
+    // files/folders (inventory) and module chips (the Cyberdeck).
+    _isDomDroppable(entity) {
+        return this._isFolderDroppable(entity) || entity.type === 'core:module';
+    }
+
+    // A drop target's dataset value may declare the entity types it accepts
+    // ('core:module', 'core:file core:directory'); '1' means the legacy
+    // accept-files-and-folders behavior.
+    _domDropAccepts(el, members) {
+        const spec = el?.dataset?.gridEntityDrop;
+        if (!spec) return false;
+        if (spec === '1') return members.some((m) => this._isFolderDroppable(m.entity));
+        const types = new Set(spec.split(/\s+/));
+        return members.some((m) => types.has(m.entity.type));
     }
 
     // Folders that cannot accept this drag: the dragged entities themselves

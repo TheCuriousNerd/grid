@@ -1058,7 +1058,13 @@ export class NetworkManager {
                 label: 'View Profile',
                 icon: '👤',
                 action: () => {
-                    ui?.showNotification?.(`Profile: ${peerName}`, 3000);
+                    // Live lookup: core.ui can hot-swap under this closure.
+                    const liveUi = this.grid.modules.get('core.ui')?.api;
+                    if (liveUi?.showUserProfile) {
+                        liveUi.showUserProfile(publicKey);
+                    } else {
+                        ui?.showNotification?.(`Profile: ${peerName}`, 3000);
+                    }
                     onAction?.('view-profile');
                 }
             },

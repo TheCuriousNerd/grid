@@ -102,14 +102,15 @@ export class FileManager {
     _setupDragDrop() {
         // Handlers are kept so destroy() can remove them — otherwise a
         // reloaded module handles every OS file drop twice.
-        // Inventory-item drags are handled by core.inventory, not the OS
-        // file drop zone.
-        const isInventoryDrag = (e) =>
-            e.dataTransfer?.types?.includes?.('application/x-grid-inventory');
+        // Grid-internal drags (inventory items, cyberdeck module rows) are
+        // handled by their own modules, not the OS file drop zone.
+        const isGridDrag = (e) =>
+            ['application/x-grid-inventory', 'application/x-grid-module']
+                .some((type) => e.dataTransfer?.types?.includes?.(type));
 
         this._dropHandlers = {
             dragover: (e) => {
-                if (isInventoryDrag(e)) return;
+                if (isGridDrag(e)) return;
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'copy';
                 this._showDropZone(e);
@@ -121,7 +122,7 @@ export class FileManager {
                 }
             },
             drop: async (e) => {
-                if (isInventoryDrag(e)) return;
+                if (isGridDrag(e)) return;
                 e.preventDefault();
                 this._hideDropZone();
                 await this._handleDrop(e);

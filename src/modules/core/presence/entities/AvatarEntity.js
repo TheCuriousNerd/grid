@@ -28,7 +28,11 @@ export class AvatarEntity extends Entity {
     static name = 'User Avatar';
 
     async onCreate() {
-        const color = new THREE.Color(this.data.color || '#6366f1');
+        // Current appearance; setName/setColor keep these in sync so live
+        // profile edits can be diffed against them.
+        this._name = this.data.name || 'User';
+        this._color = this.data.color || '#6366f1';
+        const color = new THREE.Color(this._color);
 
         // Create main group
         this.mesh = new THREE.Group();
@@ -122,23 +126,15 @@ export class AvatarEntity extends Entity {
     createNameLabel(name) {
         // Create a canvas for the text
         const canvas = document.createElement('canvas');
-        const context = canvas.getContext('2d');
         canvas.width = 256;
         canvas.height = 64;
+        this._drawNameLabel(canvas, name);
 
-        // Draw text
-        context.fillStyle = 'rgba(0, 0, 0, 0)';
-        context.fillRect(0, 0, canvas.width, canvas.height);
-
-        context.font = 'bold 24px Inter, sans-serif';
-        context.fillStyle = 'white';
-        context.textAlign = 'center';
-        context.textBaseline = 'middle';
-        context.fillText(name, canvas.width / 2, canvas.height / 2);
-
-        // Create texture and sprite
+        // Create texture and sprite (kept so setName can redraw in place)
         const texture = new THREE.CanvasTexture(canvas);
         texture.needsUpdate = true;
+        this._nameCanvas = canvas;
+        this._nameTexture = texture;
 
         // Depth-tested like every other label: user names shouldn't bleed
         // through media or objects between you and the avatar.
@@ -153,6 +149,42 @@ export class AvatarEntity extends Entity {
         sprite.scale.set(0.5, 0.125, 1);
 
         return sprite;
+    }
+
+    _drawNameLabel(canvas, name) {
+        const context = canvas.getContext('2d');
+        context.clearRect(0, 0, canvas.width, canvas.height);
+        context.font = 'bold 24px Inter, sans-serif';
+        context.fillStyle = 'white';
+        context.textAlign = 'center';
+        context.textBaseline = 'middle';
+        context.fillText(name, canvas.width / 2, canvas.height / 2);
+    }
+
+    // Live rename: redraw the existing label texture in place.
+    setName(name) {
+        if (!name || name === this._name) return;
+        this._name = name;
+        this.data.name = name;
+        if (!this._nameCanvas || !this._nameTexture) return;
+        this._drawNameLabel(this._nameCanvas, name);
+        this._nameTexture.needsUpdate = true;
+    }
+
+    // Live recolor: retint every material that carries the user color,
+    // without rebuilding any meshes.
+    setColor(color) {
+        if (!color || color === this._color) return;
+        this._color = color;
+        this.data.color = color; // enableVideo re-reads it for the border
+        const c = new THREE.Color(color);
+        this.ring?.material?.color?.copy(c);
+        this.notch?.material?.color?.copy(c);
+        this.gazeRay?.material?.color?.copy(c);
+        for (const ring of this.speakingRings?.children || []) {
+            ring.material?.color?.copy(c);
+        }
+        this.videoBorder?.material?.color?.copy(c);
     }
 
     createGazeRay(color) {
@@ -231,6 +263,10 @@ export class AvatarEntity extends Entity {
     }
 
     setPresence(presence) {
+        // Presence broadcasts carry name/color on every tick; apply live
+        // profile edits (both no-ops when unchanged).
+        if (presence.name) this.setName(presence.name);
+        if (presence.color) this.setColor(presence.color);
         if (presence.position) {
             // Store previous target to calculate velocity
             this.previousTargetPosition.copy(this.targetPosition);
@@ -302,12 +338,13 @@ export class AvatarEntity extends Entity {
         // Position above disc
         this.videoPanel.position.y = 0.55;
 
-        // Add border ring
+        // Add border ring (kept so setColor can retint it)
         const borderGeometry = new THREE.RingGeometry(0.12, 0.14, 32);
         const borderMaterial = new THREE.MeshBasicMaterial({
             color: new THREE.Color(this.data.color || '#6366f1')
         });
         const border = new THREE.Mesh(borderGeometry, borderMaterial);
+        this.videoBorder = border;
         this.videoPanel.add(border);
 
         this.mesh.add(this.videoPanel);
@@ -320,6 +357,7 @@ export class AvatarEntity extends Entity {
             this.videoPanel.material.map?.dispose();
             this.videoPanel.material.dispose();
             this.videoPanel = null;
+            this.videoBorder = null;
         }
     }
 

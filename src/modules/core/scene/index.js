@@ -45,6 +45,28 @@ export default {
             this.camera.lookAt(0, 0, 0);
         }
 
+        // Camera mode: 'first' (camera is the player) or 'third' (your
+        // avatar disc floats getPlayerPose() ahead of the camera; presence
+        // and the self avatar follow that pose). Movement, picking, and
+        // rendering always use this.camera in both modes.
+        this.cameraMode = ctx?.previousState?.cameraMode || 'first';
+        this.thirdPersonDistance = 4;
+        if (!ctx?.previousState?.cameraMode) {
+            // Cold boot: restore the persisted choice (hot reload keeps its own).
+            this.grid.modules.get('core.storage')?.api?.getUserSettings?.()
+                .then((s) => {
+                    if (s?.cameraMode === 'third') this.api.setCameraMode('third');
+                })
+                .catch(() => {});
+        }
+
+        // Bind API methods
+        for (const key in this.api) {
+            if (typeof this.api[key] === 'function') {
+                this.api[key] = this.api[key].bind(this);
+            }
+        }
+
         // Movement state (units/second; velocity is smoothed toward the
         // input direction for fluid starts/stops)
         this.moveSpeed = 6;
@@ -143,7 +165,46 @@ export default {
                     position: this.camera.position.clone(),
                     quaternion: this.camera.quaternion.clone(),
                 },
+                cameraMode: this.cameraMode,
             };
+        }
+    },
+
+    api: {
+        getCameraMode() {
+            return this.cameraMode;
+        },
+
+        // Switch between first and third person. Persisted, and announced
+        // on the bus so core.presence can show/hide the self avatar and UI
+        // buttons can update.
+        setCameraMode(mode) {
+            if (mode !== 'first' && mode !== 'third') return this.cameraMode;
+            if (mode === this.cameraMode) return mode;
+            this.cameraMode = mode;
+            this.grid.modules.get('core.storage')?.api?.setUserSetting?.('cameraMode', mode);
+            this.grid.modules.emit('camera:mode-changed', { mode });
+            return mode;
+        },
+
+        toggleCameraMode() {
+            return this.api.setCameraMode(this.cameraMode === 'first' ? 'third' : 'first');
+        },
+
+        // Where the player "is" for presence, avatars, and spatial features:
+        // the camera itself in first person, the point the third-person
+        // avatar occupies ahead of the camera otherwise.
+        getPlayerPose() {
+            if (!this.camera) return null;
+            const rotation = { y: this.camera.rotation.y };
+            if (this.cameraMode !== 'third') {
+                const p = this.camera.position;
+                return { position: { x: p.x, y: p.y, z: p.z }, rotation };
+            }
+            const dir = new THREE.Vector3();
+            this.camera.getWorldDirection(dir);
+            const p = this.camera.position.clone().addScaledVector(dir, this.thirdPersonDistance);
+            return { position: { x: p.x, y: p.y, z: p.z }, rotation };
         }
     },
 
