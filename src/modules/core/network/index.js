@@ -34,6 +34,7 @@ export default {
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
         this.api.sendMessage = this.api.sendMessage.bind(this);
+        this.api.sendSignedToPeer = this.api.sendSignedToPeer.bind(this);
         this.api.broadcast = this.api.broadcast.bind(this);
         this.api.sendSigned = this.api.sendSigned.bind(this);
         this.api.broadcastSigned = this.api.broadcastSigned.bind(this);
@@ -72,7 +73,9 @@ export default {
     // timers. On a hot reload, foreign listeners on the manager's emitter
     // and the chat emitter are captured (after our own internal handlers
     // detach) and re-attached by the next instance.
-    onUnload(grid, { reloading } = {}) {
+    async onUnload(grid, { reloading } = {}) {
+        await this.manager?.quiesce?.();
+
         // Chat detaches its own manager listeners first, so the captured
         // sets below contain only foreign handlers.
         this.chat?.destroy?.();
@@ -147,6 +150,10 @@ export default {
 
         sendMessage(peerId, data) {
             this.manager.sendMessage(peerId, data);
+        },
+
+        async sendSignedToPeer(peerId, type, payload) {
+            return await this.manager.sendSignedToPeer(peerId, type, payload);
         },
 
         broadcast(data) {
