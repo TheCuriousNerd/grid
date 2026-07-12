@@ -1,0 +1,1294 @@
+import { ModuleEntity } from './ModuleEntity.js';
+
+export const MODULE_MIME = 'application/x-grid-module';
+
+/**
+ * CyberdeckWindow - your deck (C key, rebindable as 'toggleCyberdeck').
+ *
+ * Three tabs for yourself:
+ * - Profile: editable display name, bio, identity key.
+ * - Avatar: avatar color (presets, picker, identity reset), display name,
+ *   and first/third-person camera switching.
+ * - Modules: the runtime module manager — every loaded module with its
+ *   live state, core modules marked ⬢, enable/disable/reload controls,
+ *   uninstall for external modules, and install-from-URL. Rows drag out
+ *   into the space as core:module "chips" (ModuleEntity) that behave like
+ *   regular objects; drag a chip back onto the tab to reclaim it.
+ *
+ * Opened for another user (View Profile anywhere) it shows their profile
+ * read-only, built from the roster and live presence.
+ *
+ * Registered as window kind 'cyberdeck' with params { user, tab }, so a
+ * placed-in-world copy rebuilds after reload — and peers adopting it see
+ * a read-only profile of the same user, never their own data in it.
+ */
+
+// Preset avatar colors offered in the Avatar tab.
+const AVATAR_PRESETS = [
+    '#6366f1', '#8b5cf6', '#ec4899', '#ef4444', '#f97316', '#f59e0b',
+    '#facc15', '#22c55e', '#10b981', '#06b6d4', '#3b82f6', '#e5e7eb'
+];
+
+const AVAILABILITY = {
+    online: { label: 'Online', color: '#22c55e' },
+    away: { label: 'Away', color: '#f59e0b' },
+    dnd: { label: 'Do Not Disturb', color: '#ef4444' },
+    offline: { label: 'Offline', color: '#777' }
+};
+
+const MODULE_STATE_META = {
+    active: { label: 'active', color: '#22c55e' },
+    disabled: { label: 'disabled', color: '#f59e0b' },
+    loading: { label: 'loading', color: '#60a5fa' },
+    unloading: { label: 'unloading', color: '#60a5fa' },
+    error: { label: 'error', color: '#ef4444' },
+    missing: { label: 'not loaded', color: '#777' }
+};
+
+export class CyberdeckWindow {
+    constructor(grid, windowManager) {
+        this.grid = grid;
+        this.windowManager = windowManager;
+        this._moduleErrors = new Map(); // moduleId -> last error message
+    }
+
+    init() {
+        this._injectStyles();
+
+        const input = this.grid.modules.get('core.input');
+        if (input?.api) {
+            input.api.bind('KeyC', 'toggleCyberdeck');
+            // Modified presses stay with the browser: Ctrl/Cmd+C is copy.
+            this._toggleHandler = (e) => {
+                if (e?.ctrlKey || e?.metaKey || e?.altKey) return;
+                this.toggle();
+            };
+            input.api.on('toggleCyberdeck', this._toggleHandler);
+        }
+
+        this.windowManager?.registerKind?.('cyberdeck', (params) => this._buildOptions(params));
+
+        // Open windows re-render when profiles or presence change. These are
+        // foreign private emitters, so the handlers are kept for destroy().
+        this._refreshHandler = () => this._refreshAll();
+        const users = this.grid.modules.get('core.users');
+        if (users?.api?.on) {
+            for (const event of ['profile-updated', 'user-joined', 'user-updated', 'user-left']) {
+                users.api.on(event, this._refreshHandler);
+            }
+        }
+
+        // core.presence loads AFTER core.ui (and its listener map resets on
+        // its hot reload), so its subscription binds via the module bus —
+        // same pattern as ObjectsMenu. Bus registrations are auto-removed
+        // when core.ui unloads.
+        this._bindPresence();
+        this.grid.modules.on('module:loaded', ({ id }) => {
+            if (id === 'core.presence') {
+                this._bindPresence();
+                this._refreshAll(); // catch up windows opened before presence loaded
+            }
+        });
+        this.grid.modules.on('module:before-unload', ({ id }) => {
+            if (id === 'core.presence') this._unbindPresence();
+        });
+
+        this.grid.modules.on('camera:mode-changed', () => this._refreshAll());
+
+        // Modules tab live refresh + error capture (bus, auto-cleaned).
+        for (const event of ['module:loaded', 'module:unloaded', 'module:reloaded',
+            'module:enabled', 'module:disabled', 'modules:ready']) {
+            this.grid.modules.on(event, this._refreshHandler);
+        }
+        this.grid.modules.on('module:error', ({ id, error, phase }) => {
+            this._moduleErrors.set(id, `${phase}: ${error?.message || error}`);
+            this._refreshAll();
+        });
+        // A module that loads, reloads, or re-enables cleanly has recovered.
+        for (const event of ['module:loaded', 'module:reloaded', 'module:enabled']) {
+            this.grid.modules.on(event, ({ id }) => this._moduleErrors.delete(id));
+        }
+
+        // Module rows drag out via HTML5 DnD; drops land anywhere on the
+        // 3D canvas (document-level, like the inventory).
+        this._onDocDragOver = (e) => {
+            if (!e.dataTransfer?.types?.includes(MODULE_MIME)) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'copy';
+        };
+        this._onDocDrop = (e) => {
+            if (!e.dataTransfer?.types?.includes(MODULE_MIME)) return;
+            e.preventDefault();
+            if (e.target?.closest?.('.cyb-root')) return; // internal drop
+            this._dropModuleIntoWorld(e);
+        };
+        document.addEventListener('dragover', this._onDocDragOver);
+        document.addEventListener('drop', this._onDocDrop);
+    }
+
+    // Called from the ui module's onReady: core.entities loads after
+    // core.ui, so the chip type registers once every module is up (and
+    // again after a core.ui hot reload — replace:true refreshes the class).
+    registerEntityType() {
+        this.grid.modules.get('core.entities')?.api?.registerType?.(
+            'core:module', ModuleEntity, { owner: 'core.ui', replace: true });
+    }
+
+    destroy() {
+        const input = this.grid.modules.get('core.input');
+        if (input?.api && this._toggleHandler) {
+            input.api.off('toggleCyberdeck', this._toggleHandler);
+            this._toggleHandler = null;
+        }
+        if (this._refreshHandler) {
+            const users = this.grid.modules.get('core.users');
+            if (users?.api?.off) {
+                for (const event of ['profile-updated', 'user-joined', 'user-updated', 'user-left']) {
+                    users.api.off(event, this._refreshHandler);
+                }
+            }
+            this._unbindPresence();
+            this._refreshHandler = null;
+        }
+        document.removeEventListener('dragover', this._onDocDragOver);
+        document.removeEventListener('drop', this._onDocDrop);
+        document.getElementById('cyberdeck-styles')?.remove();
+    }
+
+    _bindPresence() {
+        const presence = this.grid.modules.get('core.presence');
+        if (!presence?.api?.on || !this._refreshHandler) return;
+        for (const event of ['user-enter', 'user-leave', 'status-change']) {
+            presence.api.on(event, this._refreshHandler);
+        }
+    }
+
+    _unbindPresence() {
+        const presence = this.grid.modules.get('core.presence');
+        if (!presence?.api?.off || !this._refreshHandler) return;
+        for (const event of ['user-enter', 'user-leave', 'status-change']) {
+            presence.api.off(event, this._refreshHandler);
+        }
+    }
+
+    // C toggles the desktop copy of YOUR deck; placed copies and other
+    // users' profile windows stay.
+    toggle() {
+        const me = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
+        const myKey = me?.publicKey || me?.id || null;
+        const desktopWin = [...this.windowManager.windows].find(
+            (w) => w.kind === 'cyberdeck' && !w.entityId && w.params?.user === myKey);
+        if (desktopWin) {
+            desktopWin.close();
+            return;
+        }
+        this.open();
+    }
+
+    // Open the deck: own (all tabs) by default, or any user's read-only
+    // profile by public key (falls back to user id for peers without one).
+    open(userKey = null, tab = null) {
+        const me = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
+        const key = userKey || me?.publicKey || me?.id || null;
+        if (!key) return null;
+
+        // One desktop window per user: re-focus instead of stacking copies.
+        const existing = [...this.windowManager.windows].find(
+            (w) => w.kind === 'cyberdeck' && !w.entityId && w.params?.user === key);
+        if (existing) {
+            existing.el.dispatchEvent(new MouseEvent('mousedown')); // bring to front
+            if (tab) {
+                const root = existing.el.querySelector('.cyb-root');
+                if (root?._cyb) {
+                    root._cyb.tab = tab;
+                    this._render(root);
+                }
+            }
+            return existing;
+        }
+
+        const params = { user: key, tab: tab || 'profile' };
+        return this.windowManager.create({
+            ...this._buildOptions(params),
+            x: Math.max(20, Math.round(window.innerWidth / 2 - 210)),
+            y: 90,
+            kind: 'cyberdeck',
+            params
+        });
+    }
+
+    // Window-kind builder. params.user is always a concrete key, so a copy
+    // placed into the world shows the same user on every client.
+    _buildOptions(params = {}) {
+        const root = document.createElement('div');
+        root.className = 'cyb-root';
+        root._cyb = { user: params.user || null, tab: params.tab || 'profile' };
+        root._paramsRef = params;
+        this._render(root);
+
+        const info = this._resolveUser(root._cyb.user);
+        return {
+            title: info.isSelf ? 'Cyberdeck' : `Profile — ${info.name}`,
+            content: root,
+            width: 420,
+            height: 500,
+            minWidth: 340,
+            minHeight: 360
+        };
+    }
+
+    // Gather everything known about a user from the users roster and live
+    // presence. Tolerates unknown keys (peer left, never announced).
+    _resolveUser(key) {
+        const users = this.grid.modules.get('core.users')?.api;
+        const presenceApi = this.grid.modules.get('core.presence')?.api;
+        const me = users?.getCurrentUser?.();
+
+        if (me && (key === me.publicKey || key === me.id)) {
+            return {
+                isSelf: true,
+                key: me.publicKey || me.id,
+                profile: me,
+                presence: presenceApi?.getLocalPresence?.() || null,
+                name: me.name || 'You',
+                online: true
+            };
+        }
+
+        const profile = (users?.getRemoteUsers?.() || []).find(
+            (u) => u.publicKey === key || u.id === key) || null;
+        const presence = presenceApi?.getPresence?.(key) || null;
+        return {
+            isSelf: false,
+            key,
+            profile,
+            presence,
+            // Live presence beats the roster: renames ride the presence
+            // ticks, while the roster only refreshes on the change diff.
+            name: presence?.name || profile?.name || `User ${String(key).slice(0, 8)}`,
+            online: !!presence
+        };
+    }
+
+    _color(info) {
+        if (info.isSelf) return info.profile?.color || '#6366f1';
+        return info.presence?.color || info.profile?.color || '#6366f1';
+    }
+
+    // --- Rendering ---
+
+    // Re-render every open deck window (they share no state). Skipped for
+    // windows the user is currently typing in — those refresh on the next
+    // event after the field commits on blur. Debounced with a timeout, not
+    // rAF: the engine keeps running while the page is hidden, and rAF
+    // wouldn't fire there.
+    _refreshAll() {
+        // ctx.setTimeout: auto-cleared on unload, so a refresh queued by a
+        // continuation that outlives this instance (e.g. reloading core.ui
+        // from its own Modules tab) can't re-render with dead closures.
+        if (this._refreshQueued || this.grid.ctx?.disposed) return;
+        this._refreshQueued = true;
+        const schedule = this.grid.ctx?.setTimeout?.bind(this.grid.ctx) || setTimeout;
+        schedule(() => {
+            this._refreshQueued = false;
+            for (const root of document.querySelectorAll('.cyb-root')) {
+                const active = document.activeElement;
+                if (active && root.contains(active) &&
+                    (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA')) {
+                    continue;
+                }
+                this._render(root);
+            }
+        }, 50);
+    }
+
+    _render(root) {
+        const state = root._cyb;
+        if (!state) return;
+        const info = this._resolveUser(state.user);
+
+        const tabs = info.isSelf
+            ? [['profile', '👤 Profile'], ['avatar', '🎨 Avatar'], ['modules', '🧩 Modules']]
+            : [['profile', '👤 Profile']];
+        if (!tabs.some(([id]) => id === state.tab)) state.tab = 'profile';
+        this._syncParams(root);
+
+        root.innerHTML = '';
+
+        if (tabs.length > 1) {
+            const strip = document.createElement('div');
+            strip.className = 'cyb-tabs';
+            for (const [id, label] of tabs) {
+                const tab = document.createElement('div');
+                tab.className = 'cyb-tab' + (state.tab === id ? ' active' : '');
+                tab.textContent = label;
+                tab.onclick = () => {
+                    state.tab = id;
+                    this._render(root);
+                };
+                strip.appendChild(tab);
+            }
+            root.appendChild(strip);
+        }
+
+        const pane = document.createElement('div');
+        pane.className = 'cyb-pane';
+        root.appendChild(pane);
+
+        if (state.tab === 'avatar' && info.isSelf) {
+            this._renderAvatarPane(pane, info);
+        } else if (state.tab === 'modules' && info.isSelf) {
+            this._renderModulesPane(pane);
+        } else {
+            this._renderProfilePane(pane, info);
+        }
+    }
+
+    _syncParams(root) {
+        if (!root._paramsRef) return;
+        root._paramsRef.user = root._cyb.user;
+        root._paramsRef.tab = root._cyb.tab;
+    }
+
+    // --- Profile tab ---
+
+    _renderProfilePane(pane, info) {
+        pane.appendChild(this._buildHeader(info));
+
+        const form = document.createElement('div');
+        form.className = 'cyb-fields';
+
+        if (info.isSelf) {
+            form.appendChild(this._buildNameField(info));
+            form.appendChild(this._buildBioField(info));
+        } else {
+            const availability = info.presence?.availability || info.presence?.status
+                || (info.online ? 'online' : 'offline');
+            form.appendChild(this._readonlyField('Status', this._availabilityLabel(availability)));
+            if (info.presence?.activity?.label) {
+                form.appendChild(this._readonlyField('Activity', info.presence.activity.label));
+            }
+            const bio = info.presence?.bio || info.profile?.bio;
+            if (bio) form.appendChild(this._readonlyField('Bio', bio, { multiline: true }));
+            if (!info.online && info.profile?.lastSeen) {
+                form.appendChild(this._readonlyField('Last seen', this._formatWhen(info.profile.lastSeen)));
+            }
+        }
+
+        form.appendChild(this._buildIdentityField(info));
+        if (info.profile?.created) {
+            form.appendChild(this._readonlyField('Member since', this._formatWhen(info.profile.created)));
+        }
+
+        pane.appendChild(form);
+
+        if (info.isSelf) {
+            const hint = document.createElement('div');
+            hint.className = 'cyb-hint';
+            hint.textContent = 'Changes save automatically and update your avatar for everyone in the space.';
+            pane.appendChild(hint);
+        } else if (!info.online) {
+            const hint = document.createElement('div');
+            hint.className = 'cyb-hint';
+            hint.textContent = 'This user is not currently connected — showing the last known profile.';
+            pane.appendChild(hint);
+        }
+    }
+
+    _buildHeader(info) {
+        const header = document.createElement('div');
+        header.className = 'cyb-header';
+
+        header.appendChild(this._avatarPreview(this._color(info), 64));
+
+        const idBlock = document.createElement('div');
+        idBlock.className = 'cyb-header-id';
+
+        const name = document.createElement('div');
+        name.className = 'cyb-header-name';
+        name.textContent = info.name;
+        name.title = info.name;
+
+        const status = document.createElement('div');
+        status.className = 'cyb-header-status';
+        const availability = info.isSelf
+            ? (info.presence?.availability || 'online')
+            : (info.presence?.availability || info.presence?.status || (info.online ? 'online' : 'offline'));
+        const meta = AVAILABILITY[availability] || AVAILABILITY.online;
+        const dot = document.createElement('span');
+        dot.className = 'cyb-status-dot';
+        dot.style.background = meta.color;
+        status.append(dot, document.createTextNode(info.isSelf ? `${meta.label} (you)` : meta.label));
+
+        idBlock.append(name, status);
+        header.appendChild(idBlock);
+        return header;
+    }
+
+    // Disc-avatar likeness: colored ring with a facing notch, seen at an angle.
+    // The color can come from a remote peer's broadcast, so it is validated
+    // before being interpolated into markup.
+    _avatarPreview(color, size = 64) {
+        const safe = /^#[0-9a-fA-F]{3,8}$/.test(color) ? color : '#6366f1';
+        const wrap = document.createElement('div');
+        wrap.className = 'cyb-avatar';
+        wrap.style.width = `${size}px`;
+        wrap.style.height = `${size}px`;
+        wrap.innerHTML =
+            `<svg viewBox="0 0 120 120" width="${size}" height="${size}">` +
+            '<ellipse cx="60" cy="66" rx="46" ry="18" fill="none" ' +
+            `stroke="${safe}" stroke-width="6" opacity="0.9"/>` +
+            '<ellipse cx="60" cy="66" rx="37" ry="13.5" fill="#111122" opacity="0.85"/>' +
+            `<circle cx="60" cy="51" r="5" fill="${safe}"/>` +
+            '</svg>';
+        return wrap;
+    }
+
+    _buildNameField(info) {
+        const row = this._fieldRow('Display name');
+        const input = document.createElement('input');
+        input.className = 'cyb-input';
+        input.type = 'text';
+        input.maxLength = 32;
+        input.value = info.profile?.name || '';
+        input.placeholder = 'Display name';
+
+        input.addEventListener('keydown', (e) => {
+            e.stopPropagation(); // keep typing away from world hotkeys
+            if (e.key === 'Enter') input.blur();
+            if (e.key === 'Escape') {
+                input.value = info.profile?.name || '';
+                input.blur();
+            }
+        });
+        input.addEventListener('blur', () => {
+            const name = input.value.trim();
+            if (!name || name === info.profile?.name) {
+                input.value = info.profile?.name || '';
+                return;
+            }
+            this._commit({ name });
+        });
+
+        row.appendChild(input);
+        return row;
+    }
+
+    _buildBioField(info) {
+        const row = this._fieldRow('Bio');
+        const input = document.createElement('textarea');
+        input.className = 'cyb-input cyb-textarea';
+        input.maxLength = 200;
+        input.rows = 3;
+        input.value = info.profile?.bio || '';
+        input.placeholder = 'Say something about yourself…';
+
+        input.addEventListener('keydown', (e) => {
+            e.stopPropagation();
+            if (e.key === 'Escape') {
+                input.value = info.profile?.bio || '';
+                input.blur();
+            }
+        });
+        input.addEventListener('blur', () => {
+            const bio = input.value.trim();
+            if (bio === (info.profile?.bio || '')) return;
+            this._commit({ bio });
+        });
+
+        row.appendChild(input);
+        return row;
+    }
+
+    _buildIdentityField(info) {
+        const row = this._fieldRow('Identity');
+        const line = document.createElement('div');
+        line.className = 'cyb-identity';
+
+        const key = document.createElement('code');
+        key.className = 'cyb-key';
+        const keyText = String(info.key || '');
+        key.textContent = keyText.length > 20
+            ? `${keyText.slice(0, 12)}…${keyText.slice(-6)}`
+            : keyText;
+        key.title = keyText;
+
+        const copy = document.createElement('button');
+        copy.className = 'cyb-btn cyb-btn-small';
+        copy.textContent = '⧉ Copy';
+        copy.title = 'Copy full public key';
+        copy.onclick = () => {
+            navigator.clipboard?.writeText(keyText).then(() => {
+                this.grid.modules.get('core.ui')?.api?.showNotification?.('Public key copied', 2000);
+            }).catch(() => {});
+        };
+
+        line.append(key, copy);
+        row.appendChild(line);
+        return row;
+    }
+
+    // --- Avatar tab ---
+
+    _renderAvatarPane(pane, info) {
+        const color = this._color(info);
+
+        // Live preview: swatch clicks and picker drags update it before commit.
+        const preview = document.createElement('div');
+        preview.className = 'cyb-avatar-stage';
+        preview.appendChild(this._avatarPreview(color, 96));
+        const previewName = document.createElement('div');
+        previewName.className = 'cyb-avatar-stage-name';
+        previewName.textContent = info.name;
+        preview.appendChild(previewName);
+        pane.appendChild(preview);
+
+        const repaint = (value) => {
+            const svg = preview.querySelector('svg');
+            svg?.querySelector('ellipse')?.setAttribute('stroke', value);
+            svg?.querySelector('circle')?.setAttribute('fill', value);
+        };
+
+        const form = document.createElement('div');
+        form.className = 'cyb-fields';
+
+        form.appendChild(this._buildNameField(info));
+
+        // Color: preset swatches + free picker + identity reset.
+        const colorRow = this._fieldRow('Avatar color');
+
+        const swatches = document.createElement('div');
+        swatches.className = 'cyb-swatches';
+        for (const preset of AVATAR_PRESETS) {
+            const swatch = document.createElement('button');
+            swatch.className = 'cyb-swatch' + (preset.toLowerCase() === color.toLowerCase() ? ' active' : '');
+            swatch.style.background = preset;
+            swatch.title = preset;
+            swatch.onclick = () => {
+                repaint(preset);
+                this._commit({ color: preset });
+            };
+            swatches.appendChild(swatch);
+        }
+        colorRow.appendChild(swatches);
+
+        const pickerLine = document.createElement('div');
+        pickerLine.className = 'cyb-picker-line';
+
+        const picker = document.createElement('input');
+        picker.type = 'color';
+        picker.className = 'cyb-color-picker';
+        picker.value = /^#[0-9a-fA-F]{6}$/.test(color) ? color : '#6366f1';
+        picker.title = 'Pick a custom color';
+        picker.addEventListener('input', () => repaint(picker.value)); // live preview while dragging
+        picker.addEventListener('change', () => this._commit({ color: picker.value }));
+
+        const reset = document.createElement('button');
+        reset.className = 'cyb-btn cyb-btn-small';
+        reset.textContent = '↺ Identity color';
+        reset.title = 'Back to the color derived from your public key';
+        reset.onclick = () => {
+            const derived = this.grid.modules.get('core.crypto')?.api
+                ?.generateColorFromKey?.(info.profile?.publicKey);
+            if (!derived) return;
+            repaint(derived);
+            this._commit({ color: derived });
+        };
+
+        pickerLine.append(picker, reset);
+        colorRow.appendChild(pickerLine);
+        form.appendChild(colorRow);
+
+        // Camera: first vs third person view of your avatar.
+        const camRow = this._fieldRow('Camera');
+        const sceneApi = this.grid.modules.get('core.scene')?.api;
+        const mode = sceneApi?.getCameraMode?.() || 'first';
+
+        const camButtons = document.createElement('div');
+        camButtons.className = 'cyb-cam-buttons';
+        for (const [value, label] of [['first', '🧿 First Person'], ['third', '🛸 Third Person']]) {
+            const btn = document.createElement('button');
+            btn.className = 'cyb-btn cyb-cam-btn' + (mode === value ? ' active' : '');
+            btn.textContent = label;
+            btn.disabled = !sceneApi?.setCameraMode;
+            // Live lookup: core.scene can hot-swap under this closure.
+            btn.onclick = () =>
+                this.grid.modules.get('core.scene')?.api?.setCameraMode?.(value); // camera:mode-changed re-renders
+            camButtons.appendChild(btn);
+        }
+        camRow.appendChild(camButtons);
+
+        const camHint = document.createElement('div');
+        camHint.className = 'cyb-hint';
+        camHint.textContent = 'Third person shows your own avatar disc ahead of the camera — the view others have of you.';
+        camRow.appendChild(camHint);
+        form.appendChild(camRow);
+
+        pane.appendChild(form);
+    }
+
+    // --- Modules tab ---
+
+    // Loaded modules from the manager, merged with installed-but-not-loaded
+    // externals from storage (their boot load may have failed).
+    _moduleRows() {
+        const loaded = this.grid.modules.list?.() || [];
+        const loadedIds = new Set(loaded.map((m) => m.id));
+        const installed = this.grid.modules.get('core.storage')
+            ?.api?.get?.('installedModules', []) || [];
+
+        const rows = loaded.map(({ id, state, manifest }) => ({
+            id,
+            state,
+            manifest,
+            isCore: manifest?.type === 'core',
+            source: manifest?.source || installed.find((e) => e.id === id)?.url || null,
+            installed: installed.some((e) => e.id === id)
+        }));
+        for (const entry of installed) {
+            if (loadedIds.has(entry.id)) continue;
+            rows.push({
+                id: entry.id, state: null, manifest: null,
+                isCore: false, source: entry.url, installed: true
+            });
+        }
+        return rows;
+    }
+
+    _renderModulesPane(pane) {
+        pane.classList.add('cyb-pane-modules');
+
+        // Install bar.
+        const bar = document.createElement('div');
+        bar.className = 'cyb-mod-bar';
+
+        const urlInput = document.createElement('input');
+        urlInput.className = 'cyb-input cyb-mod-url';
+        urlInput.type = 'text';
+        urlInput.placeholder = 'Module URL (e.g. /modules/hello-grid.js)';
+        urlInput.addEventListener('keydown', (e) => {
+            e.stopPropagation();
+            if (e.key === 'Enter') installBtn.click();
+            if (e.key === 'Escape') urlInput.blur();
+        });
+
+        const installBtn = document.createElement('button');
+        installBtn.className = 'cyb-btn';
+        installBtn.textContent = '+ Install';
+        installBtn.title = 'Load the module now and on every boot';
+        installBtn.onclick = async () => {
+            const url = urlInput.value.trim();
+            if (!url) return;
+            installBtn.disabled = true;
+            try {
+                const resolved = new URL(url, window.location.origin).href;
+                const module = await this.grid.modules.install(resolved);
+                this._notify(module ? 'Module installed' : 'Module load was vetoed');
+            } catch (e) {
+                this._notify(`Install failed: ${e.message}`, 4000);
+            } finally {
+                installBtn.disabled = false;
+                this._refreshAll();
+            }
+        };
+
+        bar.append(urlInput, installBtn);
+        pane.appendChild(bar);
+
+        // Module list: accepts module chips dragged back from the world
+        // (the dataset value declares the accepted entity types).
+        const list = document.createElement('div');
+        list.className = 'cyb-mod-list';
+        list.dataset.gridEntityDrop = 'core:module';
+        list.addEventListener('grid:entity-drop', (e) => this._onChipDrop(e));
+
+        const rows = this._moduleRows();
+        for (const row of rows) {
+            list.appendChild(this._buildModuleRow(row));
+        }
+        pane.appendChild(list);
+
+        const hint = document.createElement('div');
+        hint.className = 'cyb-hint';
+        hint.textContent = `${rows.length} modules · drag one into the space to inspect it as an object; drag the chip back here to reclaim it.`;
+        pane.appendChild(hint);
+    }
+
+    _buildModuleRow(row) {
+        const el = document.createElement('div');
+        el.className = 'cyb-mod-row';
+        el.draggable = true;
+
+        el.addEventListener('dragstart', (e) => {
+            e.dataTransfer.setData(MODULE_MIME, JSON.stringify({
+                moduleId: row.id,
+                moduleType: row.isCore ? 'core' : 'user',
+                source: row.source,
+                version: row.manifest?.version || null
+            }));
+            e.dataTransfer.effectAllowed = 'copy';
+        });
+
+        const meta = MODULE_STATE_META[row.state] || MODULE_STATE_META.missing;
+        const dot = document.createElement('span');
+        dot.className = 'cyb-mod-dot';
+        dot.style.background = meta.color;
+        dot.title = meta.label;
+
+        const main = document.createElement('div');
+        main.className = 'cyb-mod-main';
+
+        const nameLine = document.createElement('div');
+        nameLine.className = 'cyb-mod-name';
+        nameLine.textContent = row.id;
+        nameLine.title = row.source ? `${row.id} — ${row.source}` : row.id;
+
+        if (row.isCore) {
+            const badge = document.createElement('span');
+            badge.className = 'cyb-mod-badge cyb-mod-badge-core';
+            badge.textContent = '⬢ core';
+            badge.title = 'Built-in core module';
+            nameLine.appendChild(badge);
+        } else {
+            const badge = document.createElement('span');
+            badge.className = 'cyb-mod-badge';
+            badge.textContent = row.installed ? 'installed' : 'ext';
+            badge.title = row.source || 'External module';
+            nameLine.appendChild(badge);
+        }
+        if (row.manifest?.version) {
+            const version = document.createElement('span');
+            version.className = 'cyb-mod-version';
+            version.textContent = `v${row.manifest.version}`;
+            nameLine.appendChild(version);
+        }
+
+        const sub = document.createElement('div');
+        sub.className = 'cyb-mod-sub';
+        const error = this._moduleErrors.get(row.id);
+        if (error) {
+            sub.textContent = `⚠ ${error}`;
+            sub.classList.add('cyb-mod-error');
+            sub.title = error;
+        } else {
+            sub.textContent = meta.label;
+        }
+
+        main.append(nameLine, sub);
+
+        const actions = document.createElement('div');
+        actions.className = 'cyb-mod-actions';
+
+        const actionBtn = (label, title, handler) => {
+            const btn = document.createElement('button');
+            btn.className = 'cyb-btn cyb-btn-icon';
+            btn.textContent = label;
+            btn.title = title;
+            btn.onclick = (e) => {
+                e.stopPropagation();
+                handler(btn);
+            };
+            return btn;
+        };
+
+        if (row.state === 'active' || row.state === 'disabled') {
+            actions.appendChild(actionBtn(
+                row.state === 'active' ? '⏸' : '▶',
+                row.state === 'active' ? 'Disable (pause updates)' : 'Enable',
+                () => this._moduleOp(() =>
+                    this.grid.modules.setEnabled(row.id, row.state !== 'active'))
+            ));
+            actions.appendChild(actionBtn('↺', 'Reload (hot swap)', (btn) => {
+                btn.disabled = true;
+                this._moduleOp(() => this.grid.modules.reloadModule(row.id));
+            }));
+        } else if (!row.state && row.source) {
+            actions.appendChild(actionBtn('▶', 'Load now', () =>
+                this._moduleOp(() => this.grid.modules.loadFromURL(row.source, { id: row.id }))));
+        }
+
+        if (!row.isCore) {
+            // Uninstall drops the persisted entry too; a loaded-but-not-
+            // installed external is just unloaded.
+            actions.appendChild(actionBtn('🗑', row.installed ? 'Uninstall' : 'Unload', (btn) => {
+                const rect = btn.getBoundingClientRect();
+                this.grid.modules.get('core.ui')?.api?.showContextMenu?.(rect.left, rect.bottom + 4, [
+                    {
+                        label: row.installed ? `Uninstall ${row.id}` : `Unload ${row.id}`,
+                        icon: '⚠️',
+                        action: () => this._moduleOp(() => row.installed
+                            ? this.grid.modules.uninstall(row.id)
+                            : this.grid.modules.unloadModule(row.id))
+                    }
+                ]);
+            }));
+        }
+
+        el.append(dot, main, actions);
+        return el;
+    }
+
+    // Run a module lifecycle op; errors (dependents, fetch failures) go to
+    // a notification. Bus events refresh the rows either way.
+    async _moduleOp(fn) {
+        try {
+            await fn();
+        } catch (e) {
+            this._notify(e?.message || String(e), 4000);
+        }
+        this._refreshAll();
+    }
+
+    _notify(text, duration = 2500) {
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(text, duration);
+    }
+
+    // --- Module chips: drag out / drag in ---
+
+    // Drop point on the ground plane under the cursor (the inventory's
+    // approach); falls back to just in front of the camera.
+    _dropPosition(clientX, clientY) {
+        const scene = this.grid.modules.get('core.scene');
+        const THREE = window.THREE;
+        if (scene?.camera && scene?.renderer && THREE) {
+            const rect = scene.renderer.domElement.getBoundingClientRect();
+            const x = ((clientX - rect.left) / rect.width) * 2 - 1;
+            const y = -((clientY - rect.top) / rect.height) * 2 + 1;
+            const raycaster = new THREE.Raycaster();
+            raycaster.setFromCamera({ x, y }, scene.camera);
+            const hit = new THREE.Vector3();
+            if (raycaster.ray.intersectPlane(
+                new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hit)) {
+                return { x: hit.x, y: 0.6, z: hit.z };
+            }
+            const dir = scene.camera.getWorldDirection(new THREE.Vector3());
+            const p = scene.camera.position.clone().addScaledVector(dir, 3);
+            return { x: p.x, y: Math.max(0.6, p.y), z: p.z };
+        }
+        return { x: 0, y: 0.6, z: 0 };
+    }
+
+    async _dropModuleIntoWorld(e) {
+        let payload = null;
+        try {
+            payload = JSON.parse(e.dataTransfer.getData(MODULE_MIME));
+        } catch (err) { /* not ours */ }
+        if (!payload?.moduleId) return;
+
+        const permissions = this.grid.modules.get('core.permissions');
+        const spaces = this.grid.modules.get('core.spaces');
+        const visiting = spaces?.api?.getContext?.()?.type === 'visiting';
+        if (!visiting && permissions?.api?.can &&
+            !permissions.api.can('entity:spawn', { layerId: spaces?.api?.getActiveLayer?.() })) {
+            this._notify('You cannot place objects here', 3000);
+            return;
+        }
+
+        const entities = this.grid.modules.get('core.entities');
+        const entity = await entities?.api?.spawn?.('core:module', {
+            position: this._dropPosition(e.clientX, e.clientY),
+            moduleId: payload.moduleId,
+            name: payload.moduleId,
+            moduleType: payload.moduleType || 'user',
+            source: payload.source || null,
+            version: payload.version || null
+        });
+        if (entity) {
+            spaces?.api?.commitEntityTransform?.(entity.id);
+            // A placed chip is a world spawn like any other: undoable.
+            this.grid.modules.get('core.ui')?.worldInteractions
+                ?._pushSpawnUndo?.('place module chip', [entity]);
+            this._notify(`Placed ${payload.moduleId} — double-click it to look inside`, 3000);
+        }
+    }
+
+    // A world entity was dropped on the modules list: reclaim module chips
+    // (the module itself is always listed — the chip is just its handle).
+    _onChipDrop(e) {
+        const entities = this.grid.modules.get('core.entities');
+        const chips = (e.detail?.entityIds || [])
+            .map((id) => entities?.api?.get?.(id))
+            .filter((entity) => entity?.type === 'core:module');
+        if (!chips.length) return; // leave the drop to the world
+
+        e.preventDefault(); // consumed: WorldInteractions skips world placement
+        // Canonical undo snapshots (WorldInteractions folds the full
+        // transform into data and keeps stable ids): undo restores each
+        // chip with its rotation/scale under its original id, so redo
+        // removes exactly those — never a sibling chip that happens to
+        // reference the same module.
+        const world = this.grid.modules.get('core.ui')?.worldInteractions;
+        const snapshots = chips
+            .map((chip) => world?._serializeEntity?.(chip))
+            .filter(Boolean);
+        e.detail.respondWith?.((async () => {
+            for (const chip of chips) {
+                entities.api.remove(chip.id);
+            }
+            if (snapshots.length) {
+                e.detail.registerUndo?.({
+                    label: 'reclaim module chip',
+                    undo: () => this.grid.modules.get('core.ui')
+                        ?.worldInteractions?._respawnSnapshots?.(snapshots),
+                    redo: () => {
+                        const live = this.grid.modules.get('core.entities');
+                        for (const snap of snapshots) {
+                            live?.api?.remove?.(snap.id);
+                        }
+                    }
+                });
+            }
+            this._notify(`Reclaimed ${chips.length} module chip${chips.length === 1 ? '' : 's'}`);
+        })());
+    }
+
+    // --- Shared helpers ---
+
+    _fieldRow(label) {
+        const row = document.createElement('div');
+        row.className = 'cyb-field';
+        const labelEl = document.createElement('label');
+        labelEl.className = 'cyb-label';
+        labelEl.textContent = label;
+        row.appendChild(labelEl);
+        return row;
+    }
+
+    _readonlyField(label, value, { multiline = false } = {}) {
+        const row = this._fieldRow(label);
+        const el = document.createElement('div');
+        el.className = 'cyb-value' + (multiline ? ' cyb-value-multiline' : '');
+        el.textContent = value;
+        row.appendChild(el);
+        return row;
+    }
+
+    _availabilityLabel(availability) {
+        return (AVAILABILITY[availability] || AVAILABILITY.online).label;
+    }
+
+    _formatWhen(timestamp) {
+        try {
+            return new Date(timestamp).toLocaleDateString(undefined, {
+                year: 'numeric', month: 'short', day: 'numeric'
+            });
+        } catch (e) {
+            return '';
+        }
+    }
+
+    // Persist profile fields; the users module emits 'profile-updated',
+    // which refreshes every open window and (via core.presence) pushes the
+    // change into the live broadcast so peers see it immediately.
+    _commit(fields) {
+        this.grid.modules.get('core.users')?.api?.updateProfile?.(fields);
+    }
+
+    _injectStyles() {
+        if (document.getElementById('cyberdeck-styles')) return;
+
+        const style = document.createElement('style');
+        style.id = 'cyberdeck-styles';
+        style.textContent = `
+            .cyb-root {
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                height: 100%;
+                font-family: 'Inter', system-ui, sans-serif;
+            }
+
+            .cyb-tabs {
+                display: flex;
+                gap: 4px;
+                flex-shrink: 0;
+                border-bottom: 1px solid rgba(255,255,255,0.1);
+                padding-bottom: 6px;
+            }
+            .cyb-tab {
+                color: rgba(255,255,255,0.55);
+                font-size: 12px;
+                font-weight: 600;
+                padding: 5px 12px;
+                border-radius: 6px;
+                cursor: pointer;
+                user-select: none;
+            }
+            .cyb-tab:hover { background: rgba(255,255,255,0.08); color: #fff; }
+            .cyb-tab.active {
+                background: rgba(99,102,241,0.25);
+                color: #c7d2fe;
+            }
+
+            .cyb-pane {
+                flex: 1 1 auto;
+                min-height: 0;
+                overflow-y: auto;
+                scrollbar-width: thin;
+                scrollbar-color: #555 transparent;
+                padding-right: 4px;
+            }
+            .cyb-pane::-webkit-scrollbar { width: 5px; }
+            .cyb-pane::-webkit-scrollbar-thumb { background: #555; border-radius: 3px; }
+            .cyb-pane-modules { display: flex; flex-direction: column; overflow: hidden; }
+
+            .cyb-header {
+                display: flex;
+                align-items: center;
+                gap: 14px;
+                padding: 6px 2px 12px 2px;
+                border-bottom: 1px solid rgba(255,255,255,0.08);
+                margin-bottom: 10px;
+            }
+            .cyb-avatar { flex-shrink: 0; }
+            .cyb-header-id { min-width: 0; }
+            .cyb-header-name {
+                font-size: 16px;
+                font-weight: 600;
+                color: #fff;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .cyb-header-status {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                margin-top: 4px;
+                font-size: 12px;
+                color: rgba(255,255,255,0.6);
+            }
+            .cyb-status-dot {
+                width: 8px;
+                height: 8px;
+                border-radius: 50%;
+                flex-shrink: 0;
+            }
+
+            .cyb-fields { display: flex; flex-direction: column; gap: 12px; }
+            .cyb-field { display: flex; flex-direction: column; gap: 5px; }
+            .cyb-label {
+                font-size: 11px;
+                text-transform: uppercase;
+                letter-spacing: 1px;
+                color: rgba(255,255,255,0.4);
+            }
+            .cyb-value {
+                font-size: 13px;
+                color: rgba(255,255,255,0.85);
+            }
+            .cyb-value-multiline { white-space: pre-wrap; line-height: 1.5; }
+
+            .cyb-input {
+                background: rgba(255,255,255,0.06);
+                border: 1px solid rgba(255,255,255,0.2);
+                border-radius: 6px;
+                color: #fff;
+                font-size: 13px;
+                font-family: inherit;
+                padding: 6px 10px;
+            }
+            .cyb-input:focus {
+                outline: none;
+                border-color: rgba(99,102,241,0.6);
+            }
+            .cyb-input::placeholder { color: rgba(255,255,255,0.3); }
+            .cyb-textarea { resize: vertical; min-height: 48px; }
+
+            .cyb-identity {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+            }
+            .cyb-key {
+                background: rgba(255,255,255,0.08);
+                border-radius: 4px;
+                padding: 3px 7px;
+                font-size: 12px;
+                color: rgba(255,255,255,0.75);
+            }
+
+            .cyb-btn {
+                background: rgba(255,255,255,0.06);
+                border: 1px solid rgba(255,255,255,0.15);
+                color: rgba(255,255,255,0.75);
+                border-radius: 6px;
+                cursor: pointer;
+                font-size: 12px;
+                font-family: inherit;
+                padding: 6px 12px;
+            }
+            .cyb-btn:hover:not(:disabled) {
+                background: rgba(255,255,255,0.15);
+                color: #fff;
+            }
+            .cyb-btn:disabled { opacity: 0.4; cursor: default; }
+            .cyb-btn-small { padding: 3px 9px; flex-shrink: 0; }
+            .cyb-btn-icon { padding: 3px 7px; font-size: 12px; line-height: 1.4; }
+
+            .cyb-avatar-stage {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                gap: 4px;
+                padding: 10px 0 14px 0;
+                margin-bottom: 12px;
+                background: rgba(255,255,255,0.03);
+                border: 1px solid rgba(255,255,255,0.08);
+                border-radius: 10px;
+            }
+            .cyb-avatar-stage-name {
+                font-size: 13px;
+                font-weight: 600;
+                color: #fff;
+            }
+
+            .cyb-swatches {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 6px;
+            }
+            .cyb-swatch {
+                width: 24px;
+                height: 24px;
+                border-radius: 6px;
+                border: 2px solid transparent;
+                cursor: pointer;
+                padding: 0;
+            }
+            .cyb-swatch:hover { transform: scale(1.12); }
+            .cyb-swatch.active {
+                border-color: #fff;
+                box-shadow: 0 0 0 2px rgba(99,102,241,0.7);
+            }
+
+            .cyb-picker-line {
+                display: flex;
+                align-items: center;
+                gap: 8px;
+                margin-top: 6px;
+            }
+            .cyb-color-picker {
+                width: 42px;
+                height: 28px;
+                padding: 0;
+                border: 1px solid rgba(255,255,255,0.2);
+                border-radius: 6px;
+                background: transparent;
+                cursor: pointer;
+            }
+
+            .cyb-cam-buttons { display: flex; gap: 8px; }
+            .cyb-cam-btn { flex: 1; }
+            .cyb-cam-btn.active {
+                background: rgba(99,102,241,0.25);
+                border-color: rgba(99,102,241,0.6);
+                color: #c7d2fe;
+            }
+
+            .cyb-hint {
+                margin-top: 10px;
+                font-size: 11px;
+                line-height: 1.5;
+                color: rgba(255,255,255,0.4);
+                flex-shrink: 0;
+            }
+
+            /* Modules tab */
+            .cyb-mod-bar {
+                display: flex;
+                gap: 6px;
+                flex-shrink: 0;
+                margin-bottom: 8px;
+            }
+            .cyb-mod-url { flex: 1; min-width: 0; }
+            .cyb-mod-list {
+                flex: 1 1 auto;
+                min-height: 0;
+                overflow-y: auto;
+                scrollbar-width: thin;
+                scrollbar-color: #555 transparent;
+                display: flex;
+                flex-direction: column;
+                gap: 3px;
+                padding: 2px;
+                border-radius: 8px;
+            }
+            .cyb-mod-list::-webkit-scrollbar { width: 5px; }
+            .cyb-mod-list::-webkit-scrollbar-thumb { background: #555; border-radius: 3px; }
+            .cyb-mod-list.grid-entity-drop-hover {
+                outline: 2px dashed #6366f1;
+                outline-offset: -3px;
+                background: rgba(99,102,241,0.08);
+            }
+            .cyb-mod-row {
+                display: flex;
+                align-items: center;
+                gap: 9px;
+                padding: 6px 8px;
+                border-radius: 7px;
+                background: rgba(255,255,255,0.03);
+                border: 1px solid rgba(255,255,255,0.06);
+                cursor: grab;
+                user-select: none;
+            }
+            .cyb-mod-row:hover {
+                background: rgba(99,102,241,0.1);
+                border-color: rgba(99,102,241,0.4);
+            }
+            .cyb-mod-row:active { cursor: grabbing; }
+            .cyb-mod-dot {
+                width: 9px;
+                height: 9px;
+                border-radius: 50%;
+                flex-shrink: 0;
+                box-shadow: 0 0 6px currentColor;
+            }
+            .cyb-mod-main { flex: 1; min-width: 0; }
+            .cyb-mod-name {
+                display: flex;
+                align-items: center;
+                gap: 7px;
+                font-size: 12px;
+                font-weight: 600;
+                color: #eee;
+                overflow: hidden;
+                white-space: nowrap;
+            }
+            .cyb-mod-badge {
+                font-size: 9px;
+                font-weight: 700;
+                text-transform: uppercase;
+                letter-spacing: 0.5px;
+                padding: 1px 6px;
+                border-radius: 4px;
+                background: rgba(6,182,212,0.15);
+                color: #67e8f9;
+                flex-shrink: 0;
+            }
+            .cyb-mod-badge-core {
+                background: rgba(99,102,241,0.2);
+                color: #c7d2fe;
+            }
+            .cyb-mod-version {
+                font-size: 10px;
+                color: rgba(255,255,255,0.4);
+                flex-shrink: 0;
+            }
+            .cyb-mod-sub {
+                font-size: 10px;
+                color: rgba(255,255,255,0.4);
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .cyb-mod-error { color: #fca5a5; }
+            .cyb-mod-actions {
+                display: flex;
+                gap: 4px;
+                flex-shrink: 0;
+            }
+        `;
+        document.head.appendChild(style);
+    }
+}

@@ -6,6 +6,7 @@ export class PresenceManager {
         this.localPresence = null;
         this.remotePresences = new Map(); // publicKey -> presence data
         this.avatarEntities = new Map(); // publicKey -> entity instance
+        this.selfAvatar = null; // own avatar entity, shown in third person
 
         this.broadcastRate = 10; // Hz
         this._lastBroadcastAt = 0;
@@ -23,6 +24,7 @@ export class PresenceManager {
             publicKey: currentUser?.publicKey || null,
             name: currentUser?.name || 'Unknown',
             color: currentUser?.color || '#6366f1',
+            bio: currentUser?.bio || '',
             availability: 'online',
             position: { x: 0, y: 0.3, z: 0 },
             rotation: { y: 0 },
@@ -45,7 +47,89 @@ export class PresenceManager {
         // Set up avatar click handling
         this._setupAvatarClickHandling();
 
+        // Live profile edits (User window): keep the broadcast presence —
+        // and the third-person self avatar — in sync. Foreign private
+        // emitter, so the handler is kept for destroy().
+        this._profileUpdatedHandler = (profile) => this._onProfileUpdated(profile);
+        users?.api?.on?.('profile-updated', this._profileUpdatedHandler);
+
+        // Third person shows your own avatar disc at the player pose.
+        // Module-bus registration: auto-removed when core.presence unloads.
+        this.grid.modules.on('camera:mode-changed', ({ mode }) => {
+            if (mode === 'third') this._ensureSelfAvatar();
+            else this._removeSelfAvatar();
+        });
+        // The scene may already be in third person (hot reload, persisted
+        // setting restored before this module loaded).
+        if (this.grid.modules.get('core.scene')?.api?.getCameraMode?.() === 'third') {
+            this._ensureSelfAvatar();
+        }
+
         console.log('[Presence] Initialized');
+    }
+
+    _onProfileUpdated(profile) {
+        if (!profile || !this.localPresence) return;
+        if (profile.name) this.localPresence.name = profile.name;
+        if (profile.color) this.localPresence.color = profile.color;
+        if (profile.bio !== undefined) this.localPresence.bio = profile.bio;
+        this.localPresence.lastUpdate = Date.now();
+        // Peers pick the change up from the 10 Hz broadcast; the local
+        // self avatar updates immediately.
+        this.selfAvatar?.setPresence?.({
+            name: this.localPresence.name,
+            color: this.localPresence.color
+        });
+    }
+
+    // --- Third-person self avatar ---
+
+    async _ensureSelfAvatar() {
+        if (this.selfAvatar || this._spawningSelfAvatar) return;
+        const entities = this.grid.modules.get('core.entities');
+        if (!entities?.api?.spawn || !this.localPresence) return;
+
+        const pose = this.grid.modules.get('core.scene')?.api?.getPlayerPose?.();
+        this._spawningSelfAvatar = true;
+        try {
+            const entity = await entities.api.spawn('core:avatar', {
+                id: 'avatar-local-self',
+                position: pose?.position || this.localPresence.position,
+                rotation: pose?.rotation || { y: 0 },
+                userId: this.localPresence.userId,
+                publicKey: this.localPresence.publicKey,
+                name: this.localPresence.name,
+                color: this.localPresence.color,
+                localUser: true
+            });
+            if (entity?.mesh) {
+                // Your own avatar is scenery, not an interactive target:
+                // without entityId markers, click/hover raycasts pass
+                // straight through it instead of hitting you in the back.
+                entity.mesh.traverse((object) => {
+                    if (object.userData?.entityId) delete object.userData.entityId;
+                });
+            }
+            this.selfAvatar = entity || null;
+        } catch (e) {
+            console.warn('[Presence] Failed to spawn self avatar:', e);
+        } finally {
+            this._spawningSelfAvatar = false;
+        }
+
+        // The mode may have flipped back — or the manager been destroyed —
+        // while the spawn was in flight.
+        if (this.selfAvatar &&
+            (this._destroyed ||
+             this.grid.modules.get('core.scene')?.api?.getCameraMode?.() !== 'third')) {
+            this._removeSelfAvatar();
+        }
+    }
+
+    _removeSelfAvatar() {
+        if (!this.selfAvatar) return;
+        this.grid.modules.get('core.entities')?.api?.remove?.(this.selfAvatar.id);
+        this.selfAvatar = null;
     }
 
     _setupNetworkListeners() {
@@ -154,6 +238,15 @@ export class PresenceManager {
     update() {
         if (!this.localPresence) return;
 
+        // Third-person self avatar glides after the player pose every frame
+        // (setPresence interpolates toward the target).
+        if (this.selfAvatar) {
+            const pose = this.grid.modules.get('core.scene')?.api?.getPlayerPose?.();
+            if (pose) {
+                this.selfAvatar.setPresence({ position: pose.position, rotation: pose.rotation });
+            }
+        }
+
         const now = performance.now();
         if (now - this._lastBroadcastAt >= 1000 / this.broadcastRate) {
             this._lastBroadcastAt = now;
@@ -190,22 +283,26 @@ export class PresenceManager {
         const scene = this.grid.modules.get('core.scene');
         if (!scene?.camera) return;
 
-        const camera = scene.camera;
-        this.localPresence.position = {
-            x: camera.position.x,
-            y: camera.position.y,
-            z: camera.position.z
-        };
-        this.localPresence.rotation = {
-            y: camera.rotation.y
-        };
+        // Peers should see you where your avatar is: the camera in first
+        // person, the third-person avatar spot otherwise.
+        const pose = scene.api?.getPlayerPose?.();
+        if (pose) {
+            this.localPresence.position = pose.position;
+            this.localPresence.rotation = { y: pose.rotation.y };
+        } else {
+            const camera = scene.camera;
+            this.localPresence.position = {
+                x: camera.position.x,
+                y: camera.position.y,
+                z: camera.position.z
+            };
+            this.localPresence.rotation = {
+                y: camera.rotation.y
+            };
+        }
 
         // Update gaze from camera direction
-        const direction = { x: 0, y: 0, z: -1 };
-        // Apply camera rotation to get look direction
-        const yaw = camera.rotation.y;
-        const pitch = camera.rotation.x;
-        this.localPresence.gaze.pitch = pitch;
+        this.localPresence.gaze.pitch = scene.camera.rotation.x;
     }
 
     // Lean {id, name} list of our personal layers, broadcast with presence.
@@ -283,6 +380,37 @@ export class PresenceManager {
             // Update existing avatar
             this._updateAvatar(publicKey, presence);
             this._emit('presence-update', presence);
+        }
+
+        // Identify only announces the profile once at connect; live renames
+        // and recolors ride the presence ticks. Fold them back into the
+        // users roster (addRemoteUser emits 'user-updated' for the UIs) —
+        // only when something actually changed, not at the broadcast rate.
+        // The roster is keyed by the SERVER connection id (fromPeerId), not
+        // the crypto userId in the presence payload; publicKey is the
+        // portable fallback.
+        {
+            const known = (fromPeerId && users?.api?.getRemoteUser?.(fromPeerId))
+                || (users?.api?.getRemoteUsers?.() || []).find(u => u.publicKey === publicKey)
+                || null;
+            if (known && (
+                (presence.name && known.name !== presence.name) ||
+                (presence.color && known.color !== presence.color) ||
+                (presence.bio !== undefined && known.bio !== presence.bio))) {
+                users.api.addRemoteUser({
+                    ...known,
+                    name: presence.name || known.name,
+                    color: presence.color || known.color,
+                    bio: presence.bio !== undefined ? presence.bio : known.bio
+                });
+                // The peer record feeds roster reconciliation on every
+                // join/leave — refresh it too or it reverts the rename.
+                const peerRecord = network?.manager?.getPeerByPublicKey?.(presence.publicKey);
+                if (peerRecord) {
+                    if (presence.name) peerRecord.name = presence.name;
+                    if (presence.color) peerRecord.color = presence.color;
+                }
+            }
         }
 
         const availabilityChanged = previous?.availability !== presence.availability;
@@ -474,6 +602,27 @@ export class PresenceManager {
         this.grid.modules.on('entity:rightclicked', (data) => {
             const { entityId, screenX, screenY, source } = data;
 
+            // Your own third-person avatar (reachable via the Objects menu;
+            // world raycasts skip it): offer your own profile.
+            if (this.selfAvatar && entityId === this.selfAvatar.id) {
+                const ui = this.grid.modules.get('core.ui');
+                ui?.api?.showContextMenu?.(screenX, screenY, [
+                    { header: `${this.localPresence?.name || 'You'} (you)` },
+                    { separator: true },
+                    {
+                        label: 'View Profile',
+                        icon: '👤',
+                        action: () => ui.api.showUserProfile?.(this.localPresence?.publicKey)
+                    },
+                    {
+                        label: 'Customize Avatar',
+                        icon: '🎨',
+                        action: () => ui.api.showUserProfile?.(this.localPresence?.publicKey, 'avatar')
+                    }
+                ]);
+                return;
+            }
+
             // Check if this is an avatar entity (hidden avatars are in another layer)
             for (const [publicKey, entity] of this.avatarEntities) {
                 if (entity.id === entityId) {
@@ -582,6 +731,9 @@ export class PresenceManager {
 
     // Cleanup
     destroy() {
+        // Lets an in-flight self-avatar spawn know to despawn on landing.
+        this._destroyed = true;
+
         // Unhook from the network module's emitter so this manager can't
         // keep reacting to broadcasts (and re-spawning avatars) after unload.
         const network = this.grid.modules.get('core.network');
@@ -592,7 +744,14 @@ export class PresenceManager {
         }
         this._networkHandlers = null;
 
+        // Unhook from the users module's emitter likewise.
+        if (this._profileUpdatedHandler) {
+            this.grid.modules.get('core.users')?.api?.off?.('profile-updated', this._profileUpdatedHandler);
+            this._profileUpdatedHandler = null;
+        }
+
         // Remove all avatars
+        this._removeSelfAvatar();
         for (const publicKey of this.avatarEntities.keys()) {
             this._despawnAvatar(publicKey);
         }

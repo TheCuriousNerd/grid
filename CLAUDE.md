@@ -115,6 +115,7 @@ Entities are game objects with position, rotation, scale, and custom behavior:
 - **Escape** - Main menu
 - **H** - Help window (docs, controls, features)
 - **I** - Inventory window (per-user file/folder stash)
+- **C** - Cyberdeck (edit profile/bio, avatar color, first/third-person camera, module manager; drag modules into the space as inspectable chips)
 
 ### Storage API (Port 312)
 
