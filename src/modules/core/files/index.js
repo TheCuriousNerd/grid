@@ -3,7 +3,7 @@ import { FileEntity } from './entities/FileEntity.js';
 import { DirectoryEntity } from './entities/DirectoryEntity.js';
 
 export default {
-    async onLoad(grid) {
+    async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.files loading...');
 
@@ -14,6 +14,13 @@ export default {
         entities?.api?.registerType?.('core:directory', DirectoryEntity, { owner: grid.moduleId, replace: true });
 
         this.manager = new FileManager(grid);
+        // Hot reload: memory-only bytes (session files, module-chip docs)
+        // must survive the manager swap or their entities go dead.
+        const previous = ctx?.previousState;
+        if (previous) {
+            if (previous.files) this.manager.files = previous.files;
+            if (previous.blobsByHash) this.manager.blobsByHash = previous.blobsByHash;
+        }
         await this.manager.init();
 
         // Bind API methods
@@ -30,8 +37,14 @@ export default {
         this.api.off = this.api.off.bind(this);
     },
 
-    onUnload(grid) {
+    onUnload(grid, { reloading } = {}) {
+        // Capture before destroy (which leaves the maps intact).
+        const state = reloading && this.manager
+            ? { files: this.manager.files, blobsByHash: this.manager.blobsByHash }
+            : null;
         this.manager?.destroy?.();
+        this.manager = null;
+        if (state) return state;
     },
 
     api: {

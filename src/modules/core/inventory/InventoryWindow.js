@@ -193,7 +193,7 @@ export class InventoryWindow {
         list.className = 'ginv-list';
         // WorldInteractions dispatches 'grid:entity-drop' here when a
         // carried world entity is released over the element.
-        list.dataset.gridEntityDrop = '1';
+        list.dataset.gridEntityDrop = 'core:file core:directory';
         list.addEventListener('grid:entity-drop', (e) => this._onEntityDrop(e, root));
 
         // Background interactions: click clears selection, right-click
