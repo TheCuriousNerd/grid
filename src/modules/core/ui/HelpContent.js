@@ -229,8 +229,8 @@ export const HELP_PAGES = [
             you permission.</p>
             <h3>The Space Map (<kbd>M</kbd>)</h3>
             <ul>
-                <li><strong>Map tab</strong> — see where you are, jump to the Plaza or back home, switch
-                    between your layers, and load saved space definitions into a layer.</li>
+                <li><strong>Map tab</strong> — show or hide the live minimap, see where you are, jump to the
+                    Plaza or back home, switch between your layers, and load saved space definitions into a layer.</li>
                 <li><strong>Layers tab</strong> — create new layers, rename them, clear their contents, or
                     delete ones you no longer need.</li>
             </ul>
@@ -239,7 +239,8 @@ export const HELP_PAGES = [
             each — from <em>Viewer</em> (look but don't touch) through <em>Editor</em> and <em>Admin</em>
             to <em>Owner</em>. Locked layers need the owner to grant you access.</p>
             <p class="help-note">You can choose whether Grid starts in the Plaza or in your home layer from
-            the main menu (<kbd>ESC</kbd>).</p>
+            the main menu (<kbd>ESC</kbd>). Under <strong>Settings → Widgets</strong>, you can also show,
+            hide, or reposition the minimap.</p>
         `
     },
     {

@@ -16,6 +16,9 @@ export class MainMenu {
         this.setupInput();
         this.createInterface();
         this.injectStyles();
+        this.grid.modules.on('widget:visibility-changed', ({ id, visible }) => {
+            this._syncWidgetVisibility(id, visible);
+        });
     }
 
     setupInput() {
@@ -238,6 +241,7 @@ export class MainMenu {
 
             const placement = document.createElement('select');
             placement.title = `Placement for ${widget.label}`;
+            placement.setAttribute('aria-label', `Placement for ${widget.label}`);
             placement.style.cssText =
                 'background:#171923;color:#eee;border:1px solid #3f3f46;border-radius:6px;padding:5px;';
             for (const value of [
@@ -258,6 +262,9 @@ export class MainMenu {
             box.type = 'checkbox';
             box.checked = widget.visible;
             box.title = `Show ${widget.label}`;
+            box.setAttribute('aria-label', `Show ${widget.label}`);
+            box.className = 'mm-widget-visibility-toggle';
+            box.dataset.widgetId = widget.id;
             box.style.cursor = 'pointer';
             box.addEventListener('change', () => {
                 this.ui?.api?.setWidgetVisible?.(widget.id, box.checked);
@@ -265,6 +272,12 @@ export class MainMenu {
 
             row.append(text, placement, box);
             widgets.appendChild(row);
+        }
+    }
+
+    _syncWidgetVisibility(id, visible) {
+        for (const box of this.container?.querySelectorAll?.('.mm-widget-visibility-toggle') || []) {
+            if (box.dataset.widgetId === id) box.checked = visible === true;
         }
     }
 
