@@ -1,5 +1,202 @@
 import { NetworkManager } from './NetworkManager.js';
 import { RoomChatManager } from './RoomChatManager.js';
+import { resolveUserTarget } from '../console/CommandUtils.js';
+
+const CONSOLE_COLORS = {
+    info: '#67d8ef',
+    success: '#5ee6a8',
+    muted: '#b9c2cc',
+    error: '#ff7272'
+};
+
+function shortId(value) {
+    const text = String(value || '');
+    return text.length > 12 ? `${text.slice(0, 8)}...` : text;
+}
+
+function formatPeer(peer) {
+    const name = peer?.name || 'Unknown user';
+    const peerId = shortId(peer?.id || peer?.machineId);
+    const publicKey = shortId(peer?.publicKey);
+    const identifiers = [peerId, publicKey].filter(Boolean).join(' · ');
+    return identifiers ? `${name} · ${identifiers}` : name;
+}
+
+function formatMetrics(metrics = {}) {
+    const latency = metrics.latencyMs == null ? '--' : `${metrics.latencyMs} ms`;
+    const jitter = metrics.jitterMs == null ? '--' : `${metrics.jitterMs} ms`;
+    const loss = metrics.packetLoss == null ? '--' : `${metrics.packetLoss}%`;
+    return `${metrics.health || 'unknown'} · latency ${latency} · jitter ${jitter} · loss ${loss}`;
+}
+
+function resolveActivePeer(grid, query, api) {
+    const target = resolveUserTarget(grid, query);
+    const peers = api.getPeers?.() || [];
+    const peer = target.peer
+        || peers.find((candidate) => candidate.id === target.peerId)
+        || peers.find((candidate) => candidate.publicKey && candidate.publicKey === target.publicKey)
+        || peers.find((candidate) => candidate.id === target.userId || candidate.id === target.id);
+    if (!peer?.id) {
+        throw new Error(`${target.name || query} is not connected.`);
+    }
+    return { ...target, peer, peerId: peer.id };
+}
+
+function registerOwnedCommand(consoleApi, ctx, name, callback, help, options) {
+    const unregister = consoleApi.registerCommand(name, callback, help, options);
+    ctx?.use?.(unregister);
+}
+
+export function registerNetworkConsoleCommands(module, ctx = null) {
+    const grid = module.grid;
+    const consoleApi = grid.modules.get('core.console')?.api;
+    if (!consoleApi?.registerCommand) return false;
+
+    const owner = grid.moduleId || 'core.network';
+    const getConsole = () => grid.modules.get('core.console')?.api;
+    const getNetwork = () => grid.modules.get('core.network')?.api || module.api;
+    const log = (message, kind = 'info') => {
+        getConsole()?.log?.(
+            message,
+            CONSOLE_COLORS[kind] || CONSOLE_COLORS.info,
+            kind === 'error' ? 'error' : 'info'
+        );
+    };
+
+    registerOwnedCommand(consoleApi, ctx, 'net', async (args) => {
+        const api = getNetwork();
+        if (!api) {
+            log('net: Network services are unavailable.', 'error');
+            return;
+        }
+
+        const subcommand = String(args[0] || 'status').toLowerCase();
+        try {
+            switch (subcommand) {
+                case 'status': {
+                    const peers = api.getPeers?.() || [];
+                    const metrics = api.getMetrics?.() || {};
+                    const status = api.getConnectionStatus?.() || 'unknown';
+                    const discoverable = api.getDiscoverable?.() ? 'on' : 'off';
+                    log(`Network: ${status} · health ${metrics.health || api.getConnectionHealth?.() || 'unknown'} · peers ${peers.length} · discoverable ${discoverable}`);
+                    const clientId = api.getClientId?.();
+                    if (clientId) log(`  client ${clientId}`, 'muted');
+                    break;
+                }
+                case 'peers': {
+                    const peers = api.getPeers?.() || [];
+                    log(`Connected peers (${peers.length}):`);
+                    if (!peers.length) log('  none', 'muted');
+                    for (const peer of peers) log(`  ${formatPeer(peer)}`, 'muted');
+                    break;
+                }
+                case 'recent': {
+                    const recent = api.getRecentConnections?.() || [];
+                    log(`Recent connections (${recent.length}):`);
+                    if (!recent.length) log('  none', 'muted');
+                    for (const peer of recent) {
+                        const seen = Number.isFinite(peer.lastSeen)
+                            ? new Date(peer.lastSeen).toLocaleString()
+                            : 'unknown time';
+                        log(`  ${formatPeer(peer)} · last seen ${seen}`, 'muted');
+                    }
+                    break;
+                }
+                case 'ping': {
+                    if (!args[1]) throw new Error('Usage: net ping <target>');
+                    const target = resolveActivePeer(grid, args.slice(1).join(' '), api);
+                    const sent = await api.pingPeer?.(target.peerId);
+                    if (sent !== true) throw new Error(`Could not ping ${target.name || target.peer.name || args[1]}.`);
+                    log(`Ping sent to ${target.name || target.peer.name || shortId(target.peerId)}.`, 'success');
+                    break;
+                }
+                case 'quality': {
+                    if (args[1]) {
+                        const target = resolveActivePeer(grid, args.slice(1).join(' '), api);
+                        const quality = api.getPeerQuality?.(target.peerId);
+                        if (!quality) {
+                            log(`No quality sample is available for ${target.name || target.peer.name || shortId(target.peerId)}.`, 'muted');
+                            break;
+                        }
+                        const details = quality.metrics && Object.keys(quality.metrics).length
+                            ? ` · ${formatMetrics(quality.metrics)}`
+                            : '';
+                        log(`${target.name || target.peer.name || shortId(target.peerId)}: ${quality.quality || 'unknown'}${details}`);
+                        break;
+                    }
+
+                    log(`Connection quality: ${formatMetrics(api.getMetrics?.() || {})}`);
+                    const qualities = api.getPeerQuality?.() || [];
+                    const peers = api.getPeers?.() || [];
+                    for (const quality of qualities) {
+                        const peer = peers.find((candidate) => candidate.id === quality.peerId);
+                        log(`  ${peer?.name || shortId(quality.peerId)}: ${quality.quality || 'unknown'}`, 'muted');
+                    }
+                    break;
+                }
+                case 'diagnostics': {
+                    const diagnostics = api.getDiagnostics?.() || {};
+                    log(`Diagnostics: ${formatMetrics(diagnostics.metrics || {})}`);
+                    const entries = Array.isArray(diagnostics.log) ? diagnostics.log.slice(0, 10) : [];
+                    log(`Recent network events (${entries.length} shown):`, 'muted');
+                    if (!entries.length) log('  none', 'muted');
+                    for (const entry of entries) {
+                        const timestamp = Number.isFinite(entry.timestamp)
+                            ? new Date(entry.timestamp).toLocaleTimeString()
+                            : '--';
+                        const detail = entry.message || entry.reason || entry.type || 'event';
+                        log(`  ${timestamp} · ${entry.type || 'event'} · ${detail}`, 'muted');
+                    }
+                    break;
+                }
+                case 'retry': {
+                    const retried = await api.retryConnection?.();
+                    if (retried !== true) throw new Error('Could not retry the connection.');
+                    log('Network reconnect requested.', 'success');
+                    break;
+                }
+                case 'discoverable': {
+                    const setting = String(args[1] || '').toLowerCase();
+                    if (!['on', 'off'].includes(setting)) {
+                        throw new Error('Usage: net discoverable on | off');
+                    }
+                    const value = setting === 'on';
+                    const updated = await api.setDiscoverable?.(value);
+                    if (updated !== true) throw new Error(`Could not turn discoverability ${setting}.`);
+                    log(`Network discoverability is ${setting}.`, 'success');
+                    break;
+                }
+                case 'disconnect': {
+                    if (args.length < 2) throw new Error('Usage: net disconnect <target> --yes');
+                    if (args.at(-1) !== '--yes') {
+                        throw new Error('Disconnecting removes the active peer session. Re-run with --yes.');
+                    }
+                    const query = args.slice(1, -1).join(' ').trim();
+                    if (!query) throw new Error('Usage: net disconnect <target> --yes');
+                    const target = resolveActivePeer(grid, query, api);
+                    const disconnected = await api.disconnectPeer?.(target.peerId);
+                    if (disconnected !== true) {
+                        throw new Error(`Could not disconnect ${target.name || target.peer.name || query}.`);
+                    }
+                    log(`Disconnected ${target.name || target.peer.name || shortId(target.peerId)}.`, 'success');
+                    break;
+                }
+                default:
+                    throw new Error('Usage: net status | peers | recent | ping <target> | quality [target] | diagnostics | retry | discoverable on|off | disconnect <target> --yes');
+            }
+        } catch (error) {
+            log(`net: ${error.message}`, 'error');
+        }
+    }, 'Inspect and control Grid network connections.', {
+        owner,
+        usage: 'net status | peers | recent | ping <target> | quality [target] | diagnostics | retry | discoverable on|off | disconnect <target> --yes',
+        examples: ['net status', 'net peers', 'net ping "Alex"', 'net discoverable off'],
+        category: 'Network',
+        aliases: ['network']
+    });
+
+    return true;
+}
 
 export default {
     async onLoad(grid, ctx) {
@@ -55,6 +252,8 @@ export default {
         this.api.getConnectionHealth = this.api.getConnectionHealth.bind(this);
         this.api.getPeerQuality = this.api.getPeerQuality.bind(this);
         this.api.openDiagnostics = this.api.openDiagnostics.bind(this);
+
+        registerNetworkConsoleCommands(this, ctx);
 
         // Initialize room chat AFTER API methods are bound
         this.chat = new RoomChatManager(grid);
@@ -119,9 +318,9 @@ export default {
 
         pingPeer(peerId) {
             const peer = this.manager.peers.find(p => p.id === peerId);
-            if (peer) {
-                this.manager._pingPeer(peer);
-            }
+            if (!peer) return false;
+            this.manager._pingPeer(peer);
+            return true;
         },
 
         getDiscoverable() {
@@ -130,6 +329,7 @@ export default {
 
         async setDiscoverable(value) {
             await this.manager.setDiscoverable(value);
+            return this.manager.discoverable === value;
         },
 
         getClientId() {
@@ -189,7 +389,9 @@ export default {
         },
 
         disconnectPeer(peerId) {
+            if (!this.manager.getPeerById(peerId)) return false;
             this.manager.disconnectPeer(peerId);
+            return true;
         },
 
         getRecentConnections() {
@@ -224,7 +426,7 @@ export default {
         },
 
         retryConnection() {
-            this.manager.retryConnection();
+            return this.manager.retryConnection() === true;
         },
 
         getConnectionHealth() {

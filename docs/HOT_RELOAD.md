@@ -26,6 +26,9 @@ await modules.uninstall(id);           // unload + unpersist
 
 From the in-game console (backquote key):
 
+See [CONSOLE_COMMANDS.md](CONSOLE_COMMANDS.md) for the complete built-in command
+reference, aliases, argument rules, and extension registration metadata.
+
 ```
 mod list
 mod install /modules/hello-grid.js

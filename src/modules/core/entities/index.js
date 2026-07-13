@@ -3,6 +3,11 @@ import { Entity } from './Entity.js';
 import { CubeEntity } from './default/CubeEntity.js';
 import { PrimitiveEntity } from './default/PrimitiveEntity.js';
 import { WindowEntity } from './default/WindowEntity.js';
+import {
+    getEntityDisplayName,
+    isEntityNavigable,
+    resolveEntityTarget
+} from '../console/CommandUtils.js';
 
 export default {
     async onLoad(grid, ctx) {
@@ -56,7 +61,7 @@ export default {
             }
         });
 
-        this._registerConsoleCommands();
+        this._registerConsoleCommands(grid, ctx);
     },
 
     onUnload(grid, { reloading } = {}) {
@@ -68,26 +73,45 @@ export default {
         this.api.clear();
     },
 
-    _registerConsoleCommands() {
-        const consoleApi = this.grid.modules.get('core.console')?.api;
+    _registerConsoleCommands(grid, ctx) {
+        const consoleApi = grid.modules.get('core.console')?.api;
         if (!consoleApi?.registerCommand) return;
-        const owner = { owner: 'core.entities' };
+        const register = (name, callback, help, metadata) => {
+            const dispose = consoleApi.registerCommand(name, callback, help, {
+                owner: grid.moduleId,
+                ...metadata
+            });
+            if (dispose) ctx?.use?.(dispose);
+        };
+        const say = (message, color = '#cbd5e1', level = 'log') =>
+            grid.modules.get('core.console')?.api?.log?.(message, color, level);
 
-        consoleApi.registerCommand('spawn', async (args) => {
+        register('spawn', async (args) => {
+            if (![0, 1, 4].includes(args.length)) {
+                say('Usage: spawn [type] | spawn <type> <x> <y> <z>', '#67d8ef', 'info');
+                return;
+            }
             const shorthand = (args[0] || 'cube').toLowerCase();
             const type = shorthand.includes(':') ? shorthand : `core:${shorthand}`;
+            const entities = grid.modules.get('core.entities')?.api;
+            const types = entities?.getTypes?.() || [];
 
-            if (!this.types.has(type)) {
-                consoleApi.log(`Unknown entity type: ${type}. Registered: ${[...this.types.keys()].join(', ')}`, '#f55');
+            if (!types.includes(type)) {
+                say(`Unknown entity type: ${type}. Registered: ${types.join(', ')}`, '#ff7272', 'error');
                 return;
             }
 
             // Default position: 5 units in front of the camera
             let position = { x: 0, y: 1, z: 0 };
-            if (args.length >= 4) {
-                position = { x: Number(args[1]) || 0, y: Number(args[2]) || 0, z: Number(args[3]) || 0 };
+            if (args.length === 4) {
+                const coordinates = args.slice(1, 4).map(Number);
+                if (!coordinates.every(Number.isFinite)) {
+                    say('Usage: spawn <type> <x> <y> <z> (all coordinates must be finite numbers)', '#67d8ef', 'info');
+                    return;
+                }
+                position = { x: coordinates[0], y: coordinates[1], z: coordinates[2] };
             } else {
-                const scene = this.grid.modules.get('core.scene');
+                const scene = grid.modules.get('core.scene');
                 if (scene?.camera) {
                     const dir = scene.camera.getWorldDirection(new THREE.Vector3());
                     position = {
@@ -98,22 +122,88 @@ export default {
                 }
             }
 
-            const entity = await this.api.spawn(type, { position });
+            const entity = await grid.modules.get('core.ui')?.api?.spawnEntity?.(type, position);
             if (entity) {
-                consoleApi.log(`Spawned ${type} (${entity.id}) at ${position.x.toFixed(1)}, ${position.y.toFixed(1)}, ${position.z.toFixed(1)}`, '#0f8');
+                say(`Spawned ${type} (${entity.id}) at ${position.x.toFixed(1)}, ${position.y.toFixed(1)}, ${position.z.toFixed(1)}`, '#5ee6a8');
+            } else {
+                say(`Could not spawn ${type}; the action was unavailable or denied.`, '#ffbd66', 'warn');
             }
-        }, 'Spawn an entity: spawn <type> [x y z] (e.g. spawn cube, spawn sphere 0 1 -3)', owner);
+        }, 'Spawn a registered entity type', {
+            usage: 'spawn [type] | spawn <type> <x> <y> <z>',
+            examples: ['spawn cube', 'spawn sphere 0 1 -3'],
+            category: 'Entities'
+        });
 
-        consoleApi.registerCommand('entities', () => {
-            const counts = {};
-            for (const entity of this.entities.values()) {
-                counts[entity.type] = (counts[entity.type] || 0) + 1;
+        register('entity', (args) => {
+            const entities = grid.modules.get('core.entities')?.api;
+            const all = entities?.getAll?.() || [];
+            const subcommand = String(args[0] || 'counts').toLocaleLowerCase();
+
+            if (subcommand === 'types') {
+                const types = (entities?.getTypes?.() || []).sort((a, b) => a.localeCompare(b));
+                say(`${types.length} registered entity types`, '#67d8ef', 'info');
+                for (const type of types) say(`  ${type}`);
+                return;
             }
-            consoleApi.log(`${this.entities.size} entities`, '#0ff');
-            for (const [type, count] of Object.entries(counts)) {
-                consoleApi.log(`  ${type}: ${count}`, '#ccc');
+
+            if (subcommand === 'list') {
+                const query = args.slice(1).join(' ').trim();
+                const matches = all
+                    .filter((entity) => matchesEntitySearch(entity, query))
+                    .sort((a, b) => getEntityDisplayName(a).localeCompare(
+                        getEntityDisplayName(b), undefined, { sensitivity: 'base', numeric: true }
+                    ));
+                say(`${matches.length}${query ? ` matching '${query}'` : ''} entities`, '#67d8ef', 'info');
+                for (const entity of matches) {
+                    const position = formatEntityVector(entity.position);
+                    const location = isEntityNavigable(grid, entity) ? 'current' : 'inactive/hidden';
+                    say(`  ${getEntityDisplayName(entity)} [${entity.type}] ${entity.id} @ ${position} (${location})`);
+                }
+                return;
             }
-        }, 'List entity counts by type', owner);
+
+            if (subcommand === 'info') {
+                try {
+                    const entity = resolveEntityTarget(grid, args.slice(1).join(' '));
+                    const activeIds = grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+                    const active = entity.type === 'core:avatar' || entity.data?.transient
+                        ? entity.mesh?.visible !== false
+                        : activeIds instanceof Set ? activeIds.has(entity.id) : null;
+                    say(`${getEntityDisplayName(entity)} (${entity.id})`, '#67d8ef', 'info');
+                    say(`  Type: ${entity.type || 'unknown'}`);
+                    say(`  Position: ${formatEntityVector(entity.position)}`);
+                    say(`  Rotation: ${formatEntityVector(entity.rotation)}`);
+                    say(`  Scale: ${formatEntityVector(entity.scale)}`);
+                    say(`  Current layer: ${active === null ? 'unknown' : active ? 'yes' : 'no'}`);
+                    say(`  Visible: ${entity.mesh ? entity.mesh.visible !== false ? 'yes' : 'no' : 'no mesh'}`);
+                    if (entity.data?.owner) say(`  Owner: ${entity.data.owner}`);
+                    const tags = collectEntityTags(entity);
+                    if (tags.length) say(`  Tags: ${tags.join(', ')}`);
+                } catch (error) {
+                    say(error.message, '#ff7272', 'error');
+                }
+                return;
+            }
+
+            if (subcommand === 'counts') {
+                const counts = new Map();
+                for (const entity of all) {
+                    counts.set(entity.type, (counts.get(entity.type) || 0) + 1);
+                }
+                say(`${all.length} entities`, '#67d8ef', 'info');
+                for (const [type, count] of [...counts].sort(([a], [b]) => a.localeCompare(b))) {
+                    say(`  ${type}: ${count}`);
+                }
+                return;
+            }
+
+            say('Usage: entity types | list [query] | info <id|name> | counts', '#67d8ef', 'info');
+        }, 'Inspect registered types and live entities without modifying them', {
+            usage: 'entity types | entity list [query] | entity info <id|name> | entity counts',
+            examples: ['entity types', 'entity list project', 'entity info cube-123', 'entities'],
+            category: 'Entities',
+            aliases: ['entities']
+        });
     },
 
     onUpdate(deltaTime) {
@@ -274,3 +364,31 @@ export default {
         }
     }
 };
+
+function formatEntityVector(vector) {
+    if (!vector) return 'unknown';
+    const values = [vector.x, vector.y, vector.z].map((value) => Number(value));
+    if (!values.every(Number.isFinite)) return 'unknown';
+    return values.map((value) => value.toFixed(2)).join(', ');
+}
+
+function collectEntityTags(entity) {
+    const values = [];
+    for (const raw of [entity?.data?.tags, entity?.data?.tag]) {
+        if (Array.isArray(raw)) values.push(...raw);
+        else if (typeof raw === 'string') values.push(...raw.split(','));
+    }
+    return [...new Set(values.map((tag) => String(tag).trim()).filter(Boolean))];
+}
+
+function matchesEntitySearch(entity, query) {
+    const folded = String(query || '').trim().toLocaleLowerCase();
+    if (!folded) return true;
+    return [
+        getEntityDisplayName(entity),
+        entity?.id,
+        entity?.type,
+        entity?.data?.owner,
+        ...collectEntityTags(entity)
+    ].some((value) => String(value || '').toLocaleLowerCase().includes(folded));
+}

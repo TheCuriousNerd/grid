@@ -277,6 +277,239 @@ test('executeCommand awaits callbacks and records asynchronous failures', async 
     );
 });
 
+test('command tokenizer supports quotes, empty arguments, and escapes with clear errors', async () => {
+    const manager = createManager();
+    let receivedArgs = null;
+    manager.registerCommand('capture', (args) => {
+        receivedArgs = args;
+    }, 'Capture arguments');
+
+    await manager.executeCommand(String.raw`CAPTURE "two words" 'single quoted' escaped\ value "" "quote \"inside\""`);
+    assert.deepEqual(receivedArgs, [
+        'two words',
+        'single quoted',
+        'escaped value',
+        '',
+        'quote "inside"'
+    ]);
+
+    await manager.executeCommand('capture "unfinished');
+    assert.deepEqual(
+        { level: manager.entries.at(-1).level, message: manager.entries.at(-1).message },
+        { level: 'error', message: 'Command parse error: Unterminated double-quoted string.' }
+    );
+
+    await manager.executeCommand('capture trailing' + '\\');
+    assert.deepEqual(
+        { level: manager.entries.at(-1).level, message: manager.entries.at(-1).message },
+        { level: 'error', message: 'Command parse error: Trailing escape character.' }
+    );
+});
+
+test('command metadata, aliases, collisions, and unregister cleanup are owner-safe', async () => {
+    const manager = createManager();
+    const calls = [];
+    const firstDispose = manager.registerCommand('Launch', (args) => calls.push(['first', args]), {
+        description: 'Launch something',
+        owner: 'ext.launcher',
+        aliases: ['GO', 'run', 'go'],
+        usage: 'launch <target>',
+        examples: 'launch plaza',
+        category: 'Travel'
+    });
+
+    assert.equal(typeof firstDispose, 'function');
+    assert.deepEqual(manager.commands.get('launch'), {
+        name: 'launch',
+        callback: manager.commands.get('launch').callback,
+        help: 'Launch something',
+        owner: 'ext.launcher',
+        aliases: ['go', 'run'],
+        usage: 'launch <target>',
+        examples: ['launch plaza'],
+        category: 'Travel'
+    });
+    await manager.executeCommand('gO Home');
+    assert.deepEqual(calls, [['first', ['Home']]]);
+
+    const refused = manager.registerCommand('other', () => {}, 'Other command', {
+        owner: 'ext.other',
+        aliases: ['GO']
+    });
+    assert.equal(refused, null);
+    assert.equal(manager._resolveCommand('go').name, 'launch');
+    assert.match(manager.entries.at(-1).message, /alias 'go'.*ext\.launcher.*ext\.other.*refused/);
+
+    const replacementDispose = manager.registerCommand('LAUNCH', (args) => calls.push(['second', args]),
+        'Replacement', { owner: 'ext.launcher', aliases: ['start'] });
+    assert.equal(typeof replacementDispose, 'function');
+    assert.equal(firstDispose(), false);
+    assert.equal(manager._resolveCommand('go'), null);
+    await manager.executeCommand('START now');
+    assert.deepEqual(calls.at(-1), ['second', ['now']]);
+
+    assert.equal(manager.unregisterCommand('StArT'), true);
+    assert.equal(manager.commands.has('launch'), false);
+    assert.equal(manager.aliases.has('start'), false);
+    assert.equal(replacementDispose(), false);
+});
+
+test('foreign command metadata and aliases survive console state carry-over', async () => {
+    const manager = createManager();
+    manager._registerDefaultCommands();
+    let calls = 0;
+    manager.registerCommand('external', () => calls++, 'External command', {
+        owner: 'ext.example',
+        aliases: ['ec'],
+        usage: 'external',
+        examples: ['ec'],
+        category: 'Extensions'
+    });
+    const state = manager.captureState();
+
+    const restored = createManager(state);
+    restored._restoreForeignCommands(state.commands);
+    restored._registerDefaultCommands();
+
+    assert.equal(restored._resolveCommand('?').name, 'help');
+    assert.equal(restored._resolveCommand('EC').name, 'external');
+    assert.equal(restored.commands.get('external').category, 'Extensions');
+    await restored.executeCommand('ec');
+    assert.equal(calls, 1);
+
+    restored.purgeCommandsByOwner('ext.example');
+    assert.equal(restored._resolveCommand('external'), null);
+    assert.equal(restored._resolveCommand('ec'), null);
+    assert.equal(restored._resolveCommand('help').name, 'help');
+});
+
+test('new built-in aliases do not replace carried extension command names', async () => {
+    const previous = createManager();
+    let calls = 0;
+    previous.registerCommand('cls', () => calls++, 'Extension clear command', {
+        owner: 'ext.legacy'
+    });
+    const state = previous.captureState();
+
+    const restored = createManager(state);
+    restored._restoreForeignCommands(state.commands);
+    restored._registerDefaultCommands();
+
+    assert.equal(restored._resolveCommand('cls').command.owner, 'ext.legacy');
+    assert.equal(restored._resolveCommand('clear').name, 'clear');
+    assert.deepEqual(restored.commands.get('clear').aliases, []);
+    await restored.executeCommand('cls');
+    assert.equal(calls, 1);
+});
+
+test('help lists commands by category and resolves detailed alias help', async () => {
+    const manager = createManager();
+    manager._registerDefaultCommands();
+    manager.registerCommand('travel', () => {}, 'Move to a destination', {
+        owner: 'ext.travel',
+        aliases: ['go'],
+        usage: 'travel <destination>',
+        examples: ['travel plaza'],
+        category: 'World'
+    });
+
+    await manager.executeCommand('? MODULES');
+    assert.deepEqual(manager.entries.map((entry) => entry.message), [
+        'mod: Manage modules at runtime',
+        '  Category: Modules',
+        '  Usage: mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id>',
+        '  Aliases: module, modules',
+        '  Examples:',
+        '    mod list (alias: mod ls)',
+        '    mod remove ext.hello-grid',
+        '    mod reload core.ui',
+        '    module disable core.presence'
+    ]);
+
+    manager.entries = [];
+    await manager.executeCommand('help');
+    const listing = manager.entries.map((entry) => entry.message);
+    assert.equal(listing[0], "Available commands (use 'help <command>' for details):");
+    assert.ok(listing.indexOf('General:') < listing.indexOf('Modules:'));
+    assert.ok(listing.indexOf('Modules:') < listing.indexOf('World:'));
+    assert.ok(listing.includes('  clear (cls): Clear output in the active console tab'));
+    assert.ok(listing.includes('  travel (go): Move to a destination'));
+});
+
+test('default aliases and mod subcommand aliases are case-insensitive and validate arguments', async () => {
+    const calls = [];
+    const modules = {
+        get() {
+            return null;
+        },
+        list() {
+            calls.push(['list']);
+            return [];
+        },
+        async uninstall(target) {
+            calls.push(['uninstall', target]);
+        },
+        async reloadModule(target) {
+            calls.push(['reload', target]);
+        }
+    };
+    const manager = new ConsoleManager({ modules });
+    manager._restoreState();
+    manager._registerDefaultCommands();
+
+    assert.equal(manager._resolveCommand('?').name, 'help');
+    assert.equal(manager._resolveCommand('CLS').name, 'clear');
+    assert.equal(manager._resolveCommand('refresh').name, 'reload');
+    assert.equal(manager._resolveCommand('module').name, 'mod');
+    assert.equal(manager._resolveCommand('MODULES').name, 'mod');
+
+    await manager.executeCommand('MODULE LS');
+    await manager.executeCommand('modules remove ext.example');
+    assert.deepEqual(calls, [['list'], ['uninstall', 'ext.example']]);
+
+    await manager.executeCommand('mod reload');
+    assert.equal(manager.entries.at(-1).message, 'Usage: mod reload <id>');
+    await manager.executeCommand('mod list extra');
+    assert.equal(manager.entries.at(-1).message, 'Usage: mod list');
+    await manager.executeCommand('mod reload one two');
+    assert.equal(manager.entries.at(-1).message, 'Usage: mod reload <id>');
+    await manager.executeCommand('mod unknown');
+    assert.equal(manager.entries.at(-2).message, "Unknown mod subcommand: 'unknown'.");
+    assert.deepEqual(calls, [['list'], ['uninstall', 'ext.example']]);
+});
+
+test('Tab completes or suggests registered first-token command names and aliases', () => {
+    const manager = createManager();
+    manager._registerDefaultCommands();
+    const input = {
+        value: 'ec',
+        selectionStart: 2,
+        setSelectionRange(start) {
+            this.selectionStart = start;
+        }
+    };
+    const root = { _els: { input } };
+    let prevented = 0;
+
+    manager._handleInput({ key: 'Tab', preventDefault: () => prevented++ }, root);
+    assert.equal(input.value, 'echo ');
+    assert.equal(manager._activeTab().draft, 'echo ');
+
+    input.value = 'mo';
+    input.selectionStart = 2;
+    manager._handleInput({ key: 'Tab', preventDefault: () => prevented++ }, root);
+    assert.equal(input.value, 'mod');
+    manager._handleInput({ key: 'Tab', preventDefault: () => prevented++ }, root);
+    assert.equal(input.value, 'mod ');
+
+    input.value = 'cl';
+    input.selectionStart = 2;
+    manager._handleInput({ key: 'Tab', preventDefault: () => prevented++ }, root);
+    assert.equal(input.value, 'cl');
+    assert.equal(manager.entries.at(-1).message, 'Command suggestions: clear, cls');
+    assert.equal(prevented, 4);
+});
+
 test('placed console adoption trusts the anchor owner and rejects duplicate live views', () => {
     const owner = 'current-user-key';
     const manager = new ConsoleManager({

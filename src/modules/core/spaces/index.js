@@ -3,6 +3,247 @@ import { HomeSpace } from './default/home.js';
 import { VoidSpace } from './default/void.js';
 import { PlazaSpace } from './default/plaza.js';
 import { PartyManager } from './PartyManager.js';
+import { collectUserRecords, resolveUserTarget } from '../console/CommandUtils.js';
+
+const CONSOLE_COLORS = {
+    info: '#67d8ef',
+    success: '#5ee6a8',
+    muted: '#b9c2cc',
+    error: '#ff7272'
+};
+
+function parseLayerId(value, { required = true } = {}) {
+    if ((value === undefined || value === '') && !required) return 0;
+    if (value === undefined || value === '') {
+        throw new Error('A layer ID is required.');
+    }
+
+    const raw = String(value).trim();
+    if (!/^\d+$/.test(raw)) {
+        throw new Error(`Invalid layer ID '${raw}'. Layer IDs are non-negative integers.`);
+    }
+
+    const layerId = Number(raw);
+    if (!Number.isSafeInteger(layerId)) {
+        throw new Error(`Invalid layer ID '${raw}'.`);
+    }
+    return layerId;
+}
+
+function shortKey(value) {
+    const text = String(value || '');
+    return text.length > 12 ? `${text.slice(0, 8)}...` : text;
+}
+
+function userLabel(grid, publicKey) {
+    const record = collectUserRecords(grid)
+        .find((candidate) => candidate.publicKey === publicKey);
+    return record?.name || shortKey(publicKey) || 'Unknown user';
+}
+
+function requireLayer(api, layerId) {
+    const layer = (api.listLayers?.() || []).find((candidate) => candidate.id === layerId);
+    if (!layer) throw new Error(`Layer ${layerId} does not exist.`);
+    return layer;
+}
+
+function registerOwnedCommand(consoleApi, ctx, name, callback, help, options) {
+    const unregister = consoleApi.registerCommand(name, callback, help, options);
+    ctx?.use?.(unregister);
+}
+
+export function registerSpaceConsoleCommands(module, ctx = null) {
+    const grid = module.grid;
+    const consoleApi = grid.modules.get('core.console')?.api;
+    if (!consoleApi?.registerCommand) return false;
+
+    const owner = grid.moduleId || 'core.spaces';
+    const getConsole = () => grid.modules.get('core.console')?.api;
+    const getSpaces = () => grid.modules.get('core.spaces')?.api || module.api;
+    const log = (message, kind = 'info') => {
+        getConsole()?.log?.(
+            message,
+            CONSOLE_COLORS[kind] || CONSOLE_COLORS.info,
+            kind === 'error' ? 'error' : 'info'
+        );
+    };
+
+    registerOwnedCommand(consoleApi, ctx, 'space', async (args) => {
+        const api = getSpaces();
+        if (!api) {
+            log('space: Spaces are unavailable.', 'error');
+            return;
+        }
+
+        const subcommand = String(args[0] || 'status').toLowerCase();
+        try {
+            switch (subcommand) {
+                case 'status': {
+                    const context = api.getContext?.() || { type: 'personal' };
+                    const activeLayer = api.getActiveLayer?.();
+                    if (context.type === 'plaza') {
+                        log('Space: Plaza (public)');
+                    } else if (context.type === 'visiting') {
+                        const ownerName = userLabel(grid, context.owner);
+                        log(`Space: visiting ${ownerName} · layer ${context.targetLayer ?? 0}`);
+                    } else {
+                        const layerId = context.targetLayer ?? activeLayer ?? 0;
+                        const info = api.getLayerInfo?.(layerId);
+                        log(`Space: personal · layer ${layerId} (${info?.name || `Layer ${layerId}`})`);
+                    }
+                    break;
+                }
+                case 'list': {
+                    const spaces = api.getSpaces?.() || [];
+                    log(`Available spaces (${spaces.length}): ${spaces.join(', ') || 'none'}`);
+                    break;
+                }
+                case 'plaza': {
+                    const changed = await api.returnToPlaza?.();
+                    if (changed !== true) throw new Error('Could not enter the Plaza.');
+                    log('Entered the Plaza.', 'success');
+                    break;
+                }
+                case 'home': {
+                    const layerId = parseLayerId(args[1], { required: false });
+                    const layer = requireLayer(api, layerId);
+                    const changed = await api.returnHome?.(layerId);
+                    if (changed !== true) throw new Error(`Could not enter layer ${layerId}.`);
+                    log(`Returned home to ${layer.name || `Layer ${layerId}`} (${layerId}).`, 'success');
+                    break;
+                }
+                case 'visit': {
+                    if (!args[1]) throw new Error('Usage: space visit <user> [layer]');
+                    const target = resolveUserTarget(grid, args[1]);
+                    if (!target.publicKey) {
+                        throw new Error(`${target.name || args[1]} does not have a public identity key.`);
+                    }
+                    const currentKey = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+                    if (currentKey && target.publicKey === currentKey) {
+                        throw new Error('Use space home [layer] to enter one of your own layers.');
+                    }
+                    const layerId = parseLayerId(args[2], { required: false });
+                    const entered = await api.enterUserLayer?.(target.publicKey, layerId);
+                    if (entered !== true) {
+                        throw new Error(`Could not enter ${target.name || shortKey(target.publicKey)}'s layer ${layerId}.`);
+                    }
+                    log(`Visiting ${target.name || shortKey(target.publicKey)} · layer ${layerId}.`, 'success');
+                    break;
+                }
+                default:
+                    throw new Error('Usage: space status | list | plaza | home [layer] | visit <user> [layer]');
+            }
+        } catch (error) {
+            log(`space: ${error.message}`, 'error');
+        }
+    }, 'Inspect spaces and travel between the Plaza, home, and user layers.', {
+        owner,
+        usage: 'space status | list | plaza | home [layer] | visit <user> [layer]',
+        examples: ['space status', 'space home 2', 'space visit "Alex" 0'],
+        category: 'Spaces',
+        aliases: ['spaces']
+    });
+
+    registerOwnedCommand(consoleApi, ctx, 'layer', async (args) => {
+        const api = getSpaces();
+        if (!api) {
+            log('layer: Spaces are unavailable.', 'error');
+            return;
+        }
+
+        const subcommand = String(args[0] || 'list').toLowerCase();
+        try {
+            switch (subcommand) {
+                case 'list': {
+                    const context = api.getContext?.() || { type: 'personal' };
+                    const activeLayer = api.getActiveLayer?.();
+                    const layers = api.listLayers?.() || [];
+                    log(`Personal layers (${layers.length}):`);
+                    for (const layer of layers) {
+                        const active = context.type === 'personal' && layer.id === activeLayer;
+                        const details = [
+                            layer.loaded ? 'loaded' : 'unloaded',
+                            layer.spaceId || 'empty'
+                        ].join(', ');
+                        log(`  ${active ? '*' : ' '} ${layer.id}: ${layer.name || `Layer ${layer.id}`} (${details})`, active ? 'success' : 'muted');
+                    }
+                    break;
+                }
+                case 'switch': {
+                    const layerId = parseLayerId(args[1]);
+                    const layer = requireLayer(api, layerId);
+                    const context = api.getContext?.() || { type: 'personal' };
+                    const changed = context.type === 'personal'
+                        ? await api.switchLayer?.(layerId)
+                        : await api.returnHome?.(layerId);
+                    if (changed !== true) throw new Error(`Could not switch to layer ${layerId}.`);
+                    log(`Switched to ${layer.name || `Layer ${layerId}`} (${layerId}).`, 'success');
+                    break;
+                }
+                case 'create': {
+                    const name = args.slice(1).join(' ').trim();
+                    const layerId = await api.createLayer?.(name ? { name } : {});
+                    if (!Number.isSafeInteger(layerId) || layerId < 0) {
+                        throw new Error('Layer creation failed.');
+                    }
+                    const layer = api.getLayerInfo?.(layerId);
+                    log(`Created ${layer?.name || name || `Layer ${layerId}`} (${layerId}).`, 'success');
+                    break;
+                }
+                case 'rename': {
+                    const layerId = parseLayerId(args[1]);
+                    requireLayer(api, layerId);
+                    const name = args.slice(2).join(' ').trim();
+                    if (!name) throw new Error('Usage: layer rename <id> <name>');
+                    const renamed = await api.renameLayer?.(layerId, name);
+                    if (renamed !== true) throw new Error(`Could not rename layer ${layerId}.`);
+                    log(`Renamed layer ${layerId} to ${name.slice(0, 40)}.`, 'success');
+                    break;
+                }
+                case 'clear': {
+                    const layerId = parseLayerId(args[1]);
+                    const layer = requireLayer(api, layerId);
+                    if (args.length === 2) {
+                        throw new Error(`Clearing '${layer.name}' removes its saved objects. Re-run: layer clear ${layerId} --yes`);
+                    }
+                    if (args.length !== 3 || args[2] !== '--yes') {
+                        throw new Error('Usage: layer clear <id> --yes');
+                    }
+                    const cleared = await api.unloadLayer?.(layerId);
+                    if (cleared !== true) throw new Error(`Could not clear layer ${layerId}.`);
+                    log(`Cleared ${layer.name || `Layer ${layerId}`} (${layerId}).`, 'success');
+                    break;
+                }
+                case 'delete': {
+                    const layerId = parseLayerId(args[1]);
+                    const layer = requireLayer(api, layerId);
+                    if (args.length === 2) {
+                        throw new Error(`Deleting '${layer.name}' cannot be undone. Re-run: layer delete ${layerId} --yes`);
+                    }
+                    if (args.length !== 3 || args[2] !== '--yes') {
+                        throw new Error('Usage: layer delete <id> --yes');
+                    }
+                    const deleted = await api.deleteLayer?.(layerId);
+                    if (deleted !== true) throw new Error(`Could not delete layer ${layerId}. It may be active or protected.`);
+                    log(`Deleted ${layer.name || `Layer ${layerId}`} (${layerId}).`, 'success');
+                    break;
+                }
+                default:
+                    throw new Error('Usage: layer list | switch <id> | create [name] | rename <id> <name> | clear <id> --yes | delete <id> --yes');
+            }
+        } catch (error) {
+            log(`layer: ${error.message}`, 'error');
+        }
+    }, 'List and manage your personal layers.', {
+        owner,
+        usage: 'layer list | switch <id> | create [name] | rename <id> <name> | clear <id> --yes | delete <id> --yes',
+        examples: ['layer list', 'layer create "Workshop"', 'layer switch 2', 'layer clear 2 --yes'],
+        category: 'Spaces',
+        aliases: ['layers']
+    });
+
+    return true;
+}
 
 export default {
     async onLoad(grid, ctx) {
@@ -45,6 +286,7 @@ export default {
         this.api.enterUserLayer = this.api.enterUserLayer.bind(this);
         this.api.kickVisitor = this.api.kickVisitor.bind(this);
         this.api.returnToPlaza = this.api.returnToPlaza.bind(this);
+        this.api.returnHome = this.api.returnHome.bind(this);
         this.api.getContext = this.api.getContext.bind(this);
         this.api.commitEntityTransform = this.api.commitEntityTransform.bind(this);
         this.api.getStartupPreference = this.api.getStartupPreference.bind(this);
@@ -60,6 +302,8 @@ export default {
         this.api.setGroupMute = this.api.setGroupMute.bind(this);
         this.api.addWaypoint = this.api.addWaypoint.bind(this);
         this.api.getInviteTargets = this.api.getInviteTargets.bind(this);
+
+        registerSpaceConsoleCommands(this, ctx);
     },
 
     async onUnload(grid, { reloading } = {}) {
@@ -116,12 +360,14 @@ export default {
         },
 
         async switchLayer(layerId) {
-            return await this.manager.switchLayer(layerId);
+            await this.manager.switchLayer(layerId);
+            return this.manager.activeLayer === layerId;
         },
 
         // User-facing "clear layer": unloads AND drops the persisted snapshot.
-        unloadLayer(layerId) {
-            return this.manager.unloadLayer(layerId, { clearPersisted: true });
+        async unloadLayer(layerId) {
+            await this.manager.unloadLayer(layerId, { clearPersisted: true });
+            return true;
         },
 
         async createLayer(options = {}) {
@@ -174,6 +420,11 @@ export default {
         // Return to the public Plaza
         async returnToPlaza() {
             return await this.manager.returnToPlaza();
+        },
+
+        // Return from the Plaza or a visit to one of our personal layers.
+        async returnHome(layerId = 0) {
+            return await this.manager.loadPersonalLayer(layerId);
         },
 
         // Get current context (plaza, personal, or visiting)
