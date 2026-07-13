@@ -11,6 +11,11 @@ import { HelpMenu } from './HelpMenu.js';
 import { CyberdeckWindow } from './CyberdeckWindow.js';
 import { FriendsList } from './FriendsList.js';
 import { PartyHUD } from './PartyHUD.js';
+import {
+    getEntityDisplayName,
+    resolveEntityTarget,
+    resolveUserTarget
+} from '../console/CommandUtils.js';
 
 export default {
     async onLoad(grid, ctx) {
@@ -74,6 +79,8 @@ export default {
         this.api.showUserProfile = this.api.showUserProfile.bind(this);
         this.api.openCyberdeck = this.api.openCyberdeck.bind(this);
         this.api.goToEntity = this.api.goToEntity.bind(this);
+        this.api.teleportTo = this.api.teleportTo.bind(this);
+        this.api.spawnEntity = this.api.spawnEntity.bind(this);
         this.api.createWindow = this.api.createWindow.bind(this);
         this.api.registerWindowKind = this.api.registerWindowKind.bind(this);
         this.api.registerWidgetKind = this.api.registerWidgetKind.bind(this);
@@ -94,6 +101,122 @@ export default {
                 this.api.showNotification(`Entered Space: ${data.name}`);
             });
         }
+
+        this._registerConsoleCommands(grid, ctx);
+    },
+
+    _registerConsoleCommands(grid, ctx) {
+        const consoleApi = grid.modules.get('core.console')?.api;
+        if (!consoleApi?.registerCommand) return;
+
+        const register = (name, callback, help, metadata) => {
+            const dispose = consoleApi.registerCommand(name, callback, help, {
+                owner: grid.moduleId,
+                ...metadata
+            });
+            if (dispose) ctx?.use?.(dispose);
+        };
+        const say = (message, color = '#cbd5e1', level = 'log') =>
+            grid.modules.get('core.console')?.api?.log?.(message, color, level);
+        const finiteCoordinates = (values) => values.length === 3
+            && values.every((value) => cleanCoordinate(value) !== null);
+        const teleportCoordinates = (values) => {
+            const [x, y, z] = values.map(cleanCoordinate);
+            const ui = grid.modules.get('core.ui')?.api;
+            if (!ui?.teleportTo?.({ x, y, z })) {
+                say('Teleport failed because the scene camera is unavailable.', '#ff7272', 'error');
+                return;
+            }
+            say(`Moved your local camera to ${formatCoordinate(x)}, ${formatCoordinate(y)}, ${formatCoordinate(z)}.`, '#5ee6a8');
+        };
+
+        register('goto', (args) => {
+            if (finiteCoordinates(args)) {
+                teleportCoordinates(args);
+                return;
+            }
+
+            try {
+                if (String(args[0] || '').toLocaleLowerCase() === 'user') {
+                    const target = resolveUserTarget(grid, args.slice(1).join(' '));
+                    if (target.local) {
+                        say('That is you; your local camera is already at your position.', '#ffbd66', 'warn');
+                        return;
+                    }
+                    if (!target.colocated || !target.avatar?.id) {
+                        say(
+                            `${target.name} is not visible in this space. Use 'space visit <user>' to enter their layer.`,
+                            '#ffbd66',
+                            'warn'
+                        );
+                        return;
+                    }
+                    const moved = grid.modules.get('core.ui')?.api?.goToEntity?.(target.avatar.id);
+                    if (moved) {
+                        say(`Moved your local camera near ${target.name}; the remote user was not moved.`, '#5ee6a8');
+                    }
+                    return;
+                }
+
+                const entity = resolveEntityTarget(grid, args.join(' '), { navigableOnly: true });
+                const moved = grid.modules.get('core.ui')?.api?.goToEntity?.(entity.id);
+                if (moved) {
+                    say(`Moved your local camera near ${getEntityDisplayName(entity)} (${entity.id}).`, '#5ee6a8');
+                }
+            } catch (error) {
+                say(error.message, '#ff7272', 'error');
+            }
+        }, 'Move your local camera near an active entity or colocated user', {
+            usage: 'goto <entity-id|name> | goto user <name|public-key> | goto <x> <y> <z>',
+            examples: ['goto Project Board', 'goto user Alex', 'goto 0 2 -5'],
+            category: 'Navigation',
+            aliases: ['go', 'teleport']
+        });
+
+        register('tp', (args) => {
+            if (!finiteCoordinates(args)) {
+                say('Usage: tp <x> <y> <z> (all coordinates must be finite numbers)', '#67d8ef', 'info');
+                return;
+            }
+            teleportCoordinates(args);
+        }, 'Move your local camera to exact world coordinates', {
+            usage: 'tp <x> <y> <z>',
+            examples: ['tp 0 2 -5'],
+            category: 'Navigation'
+        });
+
+        register('where', () => {
+            const scene = grid.modules.get('core.scene');
+            const camera = scene?.camera;
+            if (!camera?.position) {
+                say('The scene camera is unavailable.', '#ff7272', 'error');
+                return;
+            }
+
+            say(
+                `Camera: ${formatCoordinate(camera.position.x)}, ${formatCoordinate(camera.position.y)}, ${formatCoordinate(camera.position.z)}`,
+                '#67d8ef',
+                'info'
+            );
+
+            const spaces = grid.modules.get('core.spaces')?.api;
+            const context = spaces?.getContext?.();
+            const layerId = context?.targetLayer ?? spaces?.getActiveLayer?.();
+            const layer = Number.isFinite(layerId) && layerId >= 0
+                ? spaces?.getLayerInfo?.(layerId)
+                : null;
+            const layerText = Number.isFinite(layerId) && layerId >= 0
+                ? ` | Layer ${layerId}${layer?.name ? ` (${layer.name})` : ''}`
+                : '';
+            const ownerText = context?.type === 'visiting' && context.owner
+                ? ` | Owner ${context.owner}`
+                : '';
+            say(`Context: ${context?.type || 'unknown'}${layerText}${ownerText}`, '#cbd5e1');
+        }, 'Show your local camera coordinates and current space/layer context', {
+            usage: 'where',
+            examples: ['where'],
+            category: 'Navigation'
+        });
     },
 
     onReady(grid) {
@@ -181,6 +304,17 @@ export default {
             return this.worldInteractions.goToEntity(entityId);
         },
 
+        // Teleport to exact coordinates while preserving camera orientation.
+        // Movement smoothing is reset by WorldInteractions just like Go To.
+        teleportTo(position, options) {
+            return this.worldInteractions.teleportTo(position, options);
+        },
+
+        // Permission-aware, undoable spawn path shared by UI and console.
+        spawnEntity(type, position) {
+            return this.worldInteractions.spawnEntity(type, position);
+        },
+
         // Create a managed floating window; see WindowManager.create.
         createWindow(options) {
             return this.windowManager.create(options);
@@ -240,3 +374,13 @@ export default {
         }
     }
 };
+
+function cleanCoordinate(value) {
+    if (typeof value === 'string' && !value.trim()) return null;
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+}
+
+function formatCoordinate(value) {
+    return Number(value).toFixed(2);
+}

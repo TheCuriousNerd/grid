@@ -1,8 +1,9 @@
 import { PresenceManager } from './PresenceManager.js';
 import { AvatarEntity } from './entities/AvatarEntity.js';
+import { collectUserRecords, formatUserRecord } from '../console/CommandUtils.js';
 
 export default {
-    async onLoad(grid) {
+    async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.presence loading...');
 
@@ -27,6 +28,60 @@ export default {
         this.api.setBroadcastRate = this.api.setBroadcastRate.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
+
+        this._registerConsoleCommands(grid, ctx);
+    },
+
+    _registerConsoleCommands(grid, ctx) {
+        const consoleApi = grid.modules.get('core.console')?.api;
+        if (!consoleApi?.registerCommand) return;
+
+        const register = (name, callback, help, metadata) => {
+            const dispose = consoleApi.registerCommand(name, callback, help, {
+                owner: grid.moduleId,
+                ...metadata
+            });
+            if (dispose) ctx?.use?.(dispose);
+        };
+        const say = (message, color = '#cbd5e1', level = 'log') =>
+            grid.modules.get('core.console')?.api?.log?.(message, color, level);
+
+        register('who', (args) => {
+            const query = args.join(' ').trim();
+            const records = collectUserRecords(grid)
+                .filter((record) => matchesUserSearch(record, query));
+            say(`${records.length}${query ? ` matching '${query}'` : ''} known users`, '#67d8ef', 'info');
+            for (const record of records) {
+                const availability = record.presence?.availability
+                    || record.presence?.status
+                    || record.peer?.status
+                    || 'unknown';
+                const activity = record.presence?.activity?.label;
+                say(`  ${formatUserRecord(record)} | ${availability}${activity ? ` | ${activity}` : ''}`);
+            }
+        }, 'List local and known remote users, including whether they are in this space', {
+            usage: 'who [query]',
+            examples: ['who', 'who alex'],
+            category: 'Users'
+        });
+
+        register('me', () => {
+            const record = collectUserRecords(grid).find((candidate) => candidate.local);
+            if (!record) {
+                say('Your local user profile is unavailable.', '#ff7272', 'error');
+                return;
+            }
+            say(record.name, '#67d8ef', 'info');
+            if (record.userId || record.id) say(`  User ID: ${record.userId || record.id}`);
+            if (record.publicKey) say(`  Public key: ${record.publicKey}`);
+            const availability = record.presence?.availability || record.presence?.status;
+            if (availability) say(`  Availability: ${availability}`);
+            if (record.presence?.activity?.label) say(`  Activity: ${record.presence.activity.label}`);
+        }, 'Show your local user identity and presence status', {
+            usage: 'me',
+            examples: ['me'],
+            category: 'Users'
+        });
     },
 
     // Broadcasting rides the engine loop (worker-backed while hidden)
@@ -100,3 +155,18 @@ export default {
         }
     }
 };
+
+function matchesUserSearch(record, query) {
+    const folded = String(query || '').trim().toLocaleLowerCase();
+    if (!folded) return true;
+    return [
+        record?.name,
+        record?.publicKey,
+        record?.peerId,
+        record?.userId,
+        record?.id,
+        record?.presence?.availability,
+        record?.presence?.status,
+        record?.presence?.activity?.label
+    ].some((value) => String(value || '').toLocaleLowerCase().includes(folded));
+}

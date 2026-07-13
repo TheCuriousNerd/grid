@@ -393,11 +393,15 @@ export const HELP_PAGES = [
         icon: '⌨️',
         title: 'Console',
         blurb: 'The in-app console for logs and commands.',
-        keywords: ['console', 'terminal', 'command', 'log', 'debug', 'backquote', 'tilde'],
+        keywords: ['console', 'terminal', 'command', 'log', 'debug', 'backquote', 'tilde',
+            'goto', 'teleport', 'who', 'entity', 'space', 'layer', 'network'],
         html: `
             <p>Press <kbd>\`</kbd> (backquote, next to <kbd>1</kbd>) to open the developer console in a
             managed window. It shows system log output and accepts commands typed into the input line at
             the bottom.</p>
+            <p>Type <code>help</code> to browse commands, or <code>help &lt;command&gt;</code> for usage,
+            aliases, and examples. Command names are case-insensitive, quoted names are supported, and
+            <kbd>Tab</kbd> completes command names.</p>
             <ul>
                 <li>The console stays open while you are typing in it — press <kbd>\`</kbd> again after
                     clicking away to close it.</li>
@@ -407,6 +411,9 @@ export const HELP_PAGES = [
                     or commands. New output continues to be captured while a type is hidden.</li>
                 <li>The window can be dragged, resized, or placed into the world like other Grid windows.</li>
             </ul>
+            <p>Useful starting points include <code>goto</code>, <code>where</code>, <code>who</code>,
+            <code>entity</code>, <code>space</code>, <code>layer</code>, <code>net</code>, and
+            <code>mod</code>.</p>
             <p class="help-note">The console is mainly a tool for developers and troubleshooting — you never
             need it for everyday use.</p>
         `
