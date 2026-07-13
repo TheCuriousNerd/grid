@@ -13,6 +13,7 @@
         "mvp": "npm run electron:dev",
         "smoke:test": "GRID_DISABLE_P2P=true node scripts/smoke-test.mjs",
         "test:console": "node --test test/console-manager.test.mjs",
+        "test:minimap": "node --test test/minimap.test.mjs",
         "test:widgets": "node --test test/widget-manager.test.mjs",
         "test:windows": "node --test test/window-manager.test.mjs",
         "test:objects": "node --test test/objects-menu.test.mjs",
