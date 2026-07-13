@@ -11,6 +11,8 @@
  * Registered as window kind 'space-map' so a placed-in-world copy can be
  * rebuilt after reload or adopted by peers.
  */
+import { MINIMAP_WIDGET_ID } from './Minimap.js';
+
 export class SpaceMap {
     constructor(grid, windowManager) {
         this.grid = grid;
@@ -42,6 +44,9 @@ export class SpaceMap {
         this.grid.modules.on('world-save:created', refresh);
         this.grid.modules.on('world-save:deleted', refresh);
         this.grid.modules.on('world-save:restored', refresh);
+        this.grid.modules.on('widget:visibility-changed', ({ id }) => {
+            if (id === MINIMAP_WIDGET_ID) refresh();
+        });
         this.grid.modules.on('module:reloaded', ({ id }) => {
             if (id === 'core.spaces') refresh();
         });
@@ -186,6 +191,8 @@ export class SpaceMap {
     _renderMapTab(root, spacesModule) {
         const context = spacesModule.api.getContext?.() || { type: 'personal' };
         const inPlaza = context.type === 'plaza';
+
+        root.appendChild(this._buildMinimapToggle());
 
         // Navigation
         const nav = document.createElement('div');
@@ -621,6 +628,45 @@ export class SpaceMap {
         root.appendChild(this._buildSection('Your Saves', list));
     }
 
+    _buildMinimapToggle() {
+        const widget = this.grid.modules.get('core.ui')?.api?.getWidget?.(MINIMAP_WIDGET_ID);
+        const label = document.createElement('label');
+        label.className = 'sm-minimap-toggle';
+
+        const text = document.createElement('span');
+        text.className = 'sm-minimap-toggle-text';
+        const title = document.createElement('span');
+        title.className = 'sm-minimap-toggle-title';
+        title.textContent = 'Minimap widget';
+        const description = document.createElement('span');
+        description.className = 'sm-minimap-toggle-description';
+        description.textContent = 'Show nearby objects, files, and people while you move.';
+        text.append(title, description);
+
+        const box = document.createElement('input');
+        box.type = 'checkbox';
+        box.checked = widget?.visible === true;
+        box.dataset.focusKey = 'toggle-minimap';
+        box.setAttribute('role', 'switch');
+        box.setAttribute('aria-label', 'Show minimap widget');
+        box.addEventListener('change', () => {
+            this.grid.modules.get('core.ui')?.api?.setWidgetVisible?.(
+                MINIMAP_WIDGET_ID,
+                box.checked
+            );
+        });
+
+        const control = document.createElement('span');
+        control.className = 'sm-toggle-control';
+        control.appendChild(box);
+        const track = document.createElement('span');
+        track.className = 'sm-toggle-track';
+        control.appendChild(track);
+
+        label.append(text, control);
+        return label;
+    }
+
     // Swap the layer name for an inline input; Enter/blur commits, Escape cancels.
     _startRename(infoEl, layer, spacesModule) {
         const nameEl = infoEl.querySelector('.sm-layer-space');
@@ -713,6 +759,76 @@ export class SpaceMap {
             .sm-context-info.personal {
                 background: linear-gradient(90deg, rgba(34,197,94,0.15), rgba(74,222,128,0.15));
                 color: #bbf7d0;
+            }
+
+            .sm-minimap-toggle {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 14px;
+                padding: 9px 11px;
+                border: 1px solid rgba(99, 102, 241, 0.22);
+                border-radius: 8px;
+                background: rgba(99, 102, 241, 0.08);
+                cursor: pointer;
+            }
+            .sm-minimap-toggle-text {
+                display: flex;
+                flex-direction: column;
+                min-width: 0;
+                gap: 2px;
+            }
+            .sm-minimap-toggle-title {
+                color: rgba(255,255,255,0.9);
+                font-size: 13px;
+                font-weight: 600;
+            }
+            .sm-minimap-toggle-description {
+                color: rgba(255,255,255,0.48);
+                font-size: 11px;
+                line-height: 1.35;
+            }
+            .sm-toggle-control {
+                position: relative;
+                display: inline-flex;
+                flex: 0 0 auto;
+                width: 36px;
+                height: 20px;
+            }
+            .sm-toggle-control input {
+                position: absolute;
+                width: 1px;
+                height: 1px;
+                opacity: 0;
+            }
+            .sm-toggle-track {
+                width: 100%;
+                height: 100%;
+                border-radius: 999px;
+                background: rgba(255,255,255,0.16);
+                transition: background 120ms ease;
+            }
+            .sm-toggle-track::after {
+                content: '';
+                position: absolute;
+                top: 3px;
+                left: 3px;
+                width: 14px;
+                height: 14px;
+                border-radius: 50%;
+                background: rgba(255,255,255,0.78);
+                transition: transform 120ms ease, background 120ms ease;
+            }
+            .sm-toggle-control input:checked + .sm-toggle-track {
+                background: #6366f1;
+            }
+            .sm-toggle-control input:checked + .sm-toggle-track::after {
+                background: #fff;
+                transform: translateX(16px);
+            }
+            .sm-toggle-control input:focus-visible + .sm-toggle-track {
+                outline: 2px solid #a5b4fc;
+                outline-offset: 2px;
             }
 
             .sm-section h3 {

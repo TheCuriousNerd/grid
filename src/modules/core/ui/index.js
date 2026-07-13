@@ -6,6 +6,7 @@ import { ChatPanel } from './ChatPanel.js';
 import { WorldInteractions } from './WorldInteractions.js';
 import { WindowManager } from './WindowManager.js';
 import { WidgetManager } from './WidgetManager.js';
+import { Minimap } from './Minimap.js';
 import { ObjectsMenu } from './ObjectsMenu.js';
 import { HelpMenu } from './HelpMenu.js';
 import { CyberdeckWindow } from './CyberdeckWindow.js';
@@ -36,6 +37,9 @@ export default {
         // Hot reload: foreign widget builders and live instance descriptors
         // survive, but their DOM is always rebuilt under the fresh ui root.
         this.widgetManager.init(ctx?.previousState?.widgetState);
+
+        this.minimap = new Minimap(grid, this.widgetManager);
+        this.minimap.init();
 
         this.spaceMap = new SpaceMap(grid, this.windowManager);
         this.spaceMap.init();
@@ -231,6 +235,8 @@ export default {
         this.worldInteractions?.onUpdate?.(deltaTime);
         // Renders windows placed into 3D space.
         this.windowManager?.onUpdate?.(deltaTime);
+        // Lightweight Canvas2D redraw, throttled internally and skipped while hidden.
+        this.minimap?.update?.(deltaTime);
     },
 
     onUnload(grid, { reloading } = {}) {
@@ -248,7 +254,7 @@ export default {
             this.partyHUD, this.friendsList, this.cyberdeck, this.helpMenu,
             this.objectsMenu,
             this.worldInteractions, this.chatPanel, this.contextMenu,
-            this.spaceMap, this.widgetManager, this.windowManager,
+            this.spaceMap, this.minimap, this.widgetManager, this.windowManager,
             this.mainMenu, this.manager,
         ];
         for (const component of components) {
@@ -260,7 +266,7 @@ export default {
         }
         this.partyHUD = this.friendsList = this.cyberdeck = this.helpMenu = this.objectsMenu = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
-        this.spaceMap = this.widgetManager = this.windowManager = null;
+        this.spaceMap = this.minimap = this.widgetManager = this.windowManager = null;
         this.mainMenu = this.manager = null;
 
         if (windowKinds || widgetState) return { windowKinds, widgetState };

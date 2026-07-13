@@ -1,0 +1,376 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import * as THREE from 'three';
+
+import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
+import {
+    collectMinimapEntities,
+    getMinimapMarkerKind,
+    MINIMAP_WIDGET_ID,
+    MINIMAP_WIDGET_KIND,
+    Minimap,
+    normalizeMinimapHeading,
+    projectWorldToMinimap
+} from '../src/modules/core/ui/Minimap.js';
+import { SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
+
+class FakeText {
+    constructor(text) {
+        this.textContent = String(text);
+        this.parentNode = null;
+    }
+}
+
+class FakeElement {
+    constructor(tagName, context = null) {
+        this.tagName = String(tagName).toUpperCase();
+        this.parentNode = null;
+        this.children = [];
+        this.listeners = new Map();
+        this.attributes = new Map();
+        this.dataset = {};
+        this.style = {};
+        this.className = '';
+        this.id = '';
+        this.textContent = '';
+        this.type = '';
+        this.checked = false;
+        this.width = 0;
+        this.height = 0;
+        this.clientWidth = 216;
+        this._context = context;
+    }
+
+    append(...nodes) {
+        for (const node of nodes) this.appendChild(
+            typeof node === 'string' ? new FakeText(node) : node
+        );
+    }
+
+    appendChild(node) {
+        if (node.parentNode) node.parentNode.removeChild(node);
+        this.children.push(node);
+        node.parentNode = this;
+        return node;
+    }
+
+    removeChild(node) {
+        const index = this.children.indexOf(node);
+        if (index >= 0) this.children.splice(index, 1);
+        node.parentNode = null;
+        return node;
+    }
+
+    remove() {
+        this.parentNode?.removeChild(this);
+    }
+
+    setAttribute(name, value) {
+        this.attributes.set(name, String(value));
+    }
+
+    getAttribute(name) {
+        return this.attributes.get(name) ?? null;
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(listener);
+    }
+
+    dispatch(type) {
+        for (const listener of this.listeners.get(type) || []) {
+            listener({ type, target: this, currentTarget: this });
+        }
+    }
+
+    getContext() {
+        return this._context;
+    }
+
+    getBoundingClientRect() {
+        return { width: this.clientWidth, height: this.clientWidth };
+    }
+}
+
+function createCanvasContext() {
+    const calls = { clearRect: 0, setTransform: [], arc: 0, rect: 0, translate: 0, fill: 0 };
+    const context = {
+        calls,
+        clearRect() { calls.clearRect += 1; },
+        setTransform(...args) { calls.setTransform.push(args); },
+        save() {},
+        restore() {},
+        beginPath() {},
+        closePath() {},
+        arc() { calls.arc += 1; },
+        clip() {},
+        fillRect() {},
+        moveTo() {},
+        lineTo() {},
+        stroke() {},
+        fill() { calls.fill += 1; },
+        translate() { calls.translate += 1; },
+        rotate() {},
+        rect() { calls.rect += 1; },
+        fillText() {}
+    };
+    return context;
+}
+
+function installFakeDOM(t, context = createCanvasContext()) {
+    const previousDocument = globalThis.document;
+    const previousWindow = globalThis.window;
+    const head = new FakeElement('head', context);
+    const body = new FakeElement('body', context);
+    const document = {
+        head,
+        body,
+        visibilityState: 'visible',
+        createElement(tagName) {
+            return new FakeElement(tagName, context);
+        },
+        getElementById(id) {
+            const find = (node) => {
+                if (node.id === id) return node;
+                for (const child of node.children || []) {
+                    const result = find(child);
+                    if (result) return result;
+                }
+                return null;
+            };
+            return find(head) || find(body);
+        },
+        addEventListener() {},
+        removeEventListener() {}
+    };
+    globalThis.document = document;
+    globalThis.window = { devicePixelRatio: 2 };
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    return { context, document };
+}
+
+function findByTag(root, tagName) {
+    if (root.tagName === tagName.toUpperCase()) return root;
+    for (const child of root.children || []) {
+        const result = findByTag(child, tagName);
+        if (result) return result;
+    }
+    return null;
+}
+
+test('world X/Z projection is north-up and clips to the circular range', () => {
+    const center = { x: 10, z: 20 };
+    assert.deepEqual(
+        projectWorldToMinimap({ x: 20, z: 10 }, center, 20, 200),
+        { x: 150, y: 50, distance: Math.sqrt(200), visible: true }
+    );
+    assert.equal(projectWorldToMinimap({ x: 10, z: -1 }, center, 20, 200).visible, false);
+    assert.equal(projectWorldToMinimap({ x: undefined, z: 0 }, center), null);
+
+    assert.deepEqual(normalizeMinimapHeading({ x: 0, z: -4 }), { x: 0, y: -1 });
+    assert.deepEqual(normalizeMinimapHeading({ x: 3, z: 4 }), { x: 0.6, y: 0.8 });
+    assert.deepEqual(normalizeMinimapHeading({ x: 0, z: 0 }), { x: 0, y: -1 });
+});
+
+test('marker collection follows active-layer and transient visibility rules', () => {
+    const entities = [
+        { id: 'active', type: 'core:cube', position: { x: 1, z: 1 }, mesh: { visible: false } },
+        { id: 'inactive', type: 'core:cube', position: { x: 2, z: 2 }, mesh: { visible: true } },
+        { id: 'avatar', type: 'core:avatar', position: { x: 3, z: 3 }, mesh: { visible: true } },
+        { id: 'hidden-avatar', type: 'core:avatar', position: { x: 4, z: 4 }, mesh: { visible: false } },
+        { id: 'folder-child', type: 'core:file', data: { transient: true }, position: { x: 5, z: 5 }, mesh: { visible: true } },
+        { id: 'local', type: 'core:avatar', data: { localUser: true }, position: { x: 0, z: 0 }, mesh: { visible: true } },
+        { id: 'invalid', type: 'core:file', position: { x: 1 }, mesh: { visible: true } }
+    ];
+
+    assert.deepEqual(
+        collectMinimapEntities(entities, new Set(['active'])).map(({ id }) => id),
+        ['active', 'avatar', 'folder-child']
+    );
+    assert.equal(getMinimapMarkerKind(entities[2]), 'player');
+    assert.equal(getMinimapMarkerKind(entities[4]), 'file');
+    assert.equal(getMinimapMarkerKind(entities[0]), 'object');
+});
+
+test('minimap registers one configurable widget and skips canvas work while hidden', (t) => {
+    const { context, document } = installFakeDOM(t);
+    const listeners = new Map();
+    const modules = new Map();
+    let directionReads = 0;
+    modules.set('core.scene', {
+        camera: {
+            position: new THREE.Vector3(2, 5, 4),
+            getWorldDirection(target) {
+                directionReads += 1;
+                return target.set(0, 0, -1);
+            }
+        }
+    });
+    modules.set('core.entities', {
+        api: {
+            getAll: () => [
+                { id: 'object', type: 'core:cube', position: { x: 4, z: 0 }, mesh: { visible: true } },
+                { id: 'file', type: 'core:file', position: { x: -4, z: 0 }, mesh: { visible: true } },
+                { id: 'person', type: 'core:avatar', position: { x: 0, z: -4 }, mesh: { visible: true } }
+            ]
+        }
+    });
+    modules.set('core.spaces', {
+        api: { getActiveEntityIds: () => new Set(['object', 'file']) }
+    });
+
+    const grid = {
+        moduleId: 'core.ui',
+        modules: {
+            get(id) { return modules.get(id) || null; },
+            on(event, listener) {
+                if (!listeners.has(event)) listeners.set(event, []);
+                listeners.get(event).push(listener);
+            }
+        }
+    };
+
+    const widgetManager = {
+        entry: null,
+        widget: null,
+        unregistered: false,
+        registerKind(kind, builder, options) {
+            this.entry = { kind, builder, options };
+            return () => {
+                this.widget?._definition?.onDestroy?.();
+                this.widget = null;
+                this.unregistered = true;
+            };
+        },
+        create({ id, kind }) {
+            const definition = this.entry.builder({});
+            this.widget = {
+                id,
+                kind,
+                visible: true,
+                collapsed: false,
+                _definition: definition
+            };
+            definition.onCreate?.(this.widget);
+            return this.widget;
+        },
+        get(id) {
+            return this.widget?.id === id ? this.widget : null;
+        }
+    };
+
+    const minimap = new Minimap(grid, widgetManager);
+    minimap.init();
+
+    assert.equal(widgetManager.entry.kind, MINIMAP_WIDGET_KIND);
+    assert.equal(widgetManager.entry.options.configurable, true);
+    assert.equal(widgetManager.entry.options.defaultPlacement, 'bottom-right');
+    assert.equal(widgetManager.widget.id, MINIMAP_WIDGET_ID);
+    assert.equal(context.calls.clearRect, 1);
+    assert.deepEqual(context.calls.setTransform.at(-1), [2, 0, 0, 2, 0, 0]);
+    assert.equal(minimap.canvas.width, 432);
+    assert.equal(directionReads, 1);
+    assert.ok(context.calls.rect >= 2, 'object and file markers should be drawn');
+    assert.ok(context.calls.translate >= 4, 'three markers and the local-player arrow should be positioned');
+    assert.ok(context.calls.fill >= 4, 'all markers and the local-player arrow should be filled');
+
+    minimap.update(0.01);
+    assert.equal(context.calls.clearRect, 1, 'redraws should be throttled');
+
+    widgetManager.widget.visible = false;
+    minimap.update(1);
+    assert.equal(context.calls.clearRect, 1);
+
+    widgetManager.widget.visible = true;
+    widgetManager.widget.collapsed = true;
+    minimap.update(1);
+    assert.equal(context.calls.clearRect, 1);
+
+    widgetManager.widget.collapsed = false;
+    minimap.update(1);
+    assert.equal(context.calls.clearRect, 2);
+    assert.equal(directionReads, 2);
+
+    document.visibilityState = 'hidden';
+    minimap.update(1);
+    assert.equal(context.calls.clearRect, 2, 'hidden pages should not redraw');
+
+    document.visibilityState = 'visible';
+    globalThis.window.devicePixelRatio = 1.5;
+    minimap.canvas.clientWidth = 180;
+    minimap.update(1);
+    assert.equal(minimap.canvas.width, 270);
+    assert.deepEqual(context.calls.setTransform.at(-1), [1.5, 0, 0, 1.5, 0, 0]);
+
+    minimap.destroy();
+    assert.equal(widgetManager.unregistered, true);
+    assert.equal(document.getElementById('grid-minimap-styles'), null);
+});
+
+test('Space Map and Settings controls synchronize the same minimap widget id', (t) => {
+    installFakeDOM(t);
+    const changes = [];
+    const eventListeners = new Map();
+    const widget = { visible: false };
+    let spaceMapRefreshes = 0;
+    const grid = {
+        modules: {
+            get(id) {
+                if (id !== 'core.ui') return null;
+                return {
+                    api: {
+                        getWidget: () => widget,
+                        setWidgetVisible: (widgetId, visible) => {
+                            changes.push({ widgetId, visible });
+                            widget.visible = visible;
+                            grid.modules.emit('widget:visibility-changed', { id: widgetId, visible });
+                        }
+                    }
+                };
+            },
+            on(event, listener) {
+                if (!eventListeners.has(event)) eventListeners.set(event, new Set());
+                eventListeners.get(event).add(listener);
+            },
+            emit(event, payload) {
+                for (const listener of eventListeners.get(event) || []) listener(payload);
+            }
+        }
+    };
+
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    spaceMap._injectStyles = () => {};
+    spaceMap._refreshAll = () => { spaceMapRefreshes += 1; };
+    spaceMap.init();
+
+    const minimapBox = { dataset: { widgetId: MINIMAP_WIDGET_ID }, checked: false };
+    const otherBox = { dataset: { widgetId: 'other' }, checked: true };
+    const menu = new MainMenu(grid);
+    menu.setupInput = () => {};
+    menu.createInterface = () => {};
+    menu.injectStyles = () => {};
+    menu.container = { querySelectorAll: () => [minimapBox, otherBox] };
+    menu.init();
+
+    const toggle = spaceMap._buildMinimapToggle();
+    const box = findByTag(toggle, 'input');
+    assert.equal(box.checked, false);
+    assert.equal(box.dataset.focusKey, 'toggle-minimap');
+    box.checked = true;
+    box.dispatch('change');
+    assert.deepEqual(changes, [{ widgetId: MINIMAP_WIDGET_ID, visible: true }]);
+    assert.equal(spaceMapRefreshes, 1);
+    assert.equal(minimapBox.checked, true);
+
+    grid.modules.get('core.ui').api.setWidgetVisible(MINIMAP_WIDGET_ID, false);
+    assert.equal(spaceMapRefreshes, 2);
+    assert.equal(minimapBox.checked, false);
+    assert.equal(otherBox.checked, true);
+    assert.equal(findByTag(spaceMap._buildMinimapToggle(), 'input').checked, false);
+});
