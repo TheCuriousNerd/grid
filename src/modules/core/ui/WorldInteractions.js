@@ -751,9 +751,35 @@ export class WorldInteractions {
             return false;
         }
 
-        scene.camera.position.copy(pose.position);
-        scene.camera.lookAt(pose.target);
-        scene.camera.updateMatrixWorld?.(true);
+        return this.teleportTo(pose.position, { lookAt: pose.target });
+    }
+
+    // Move the local camera to an exact finite position. Coordinate
+    // teleports preserve the current view direction unless an explicit,
+    // distinct lookAt target is supplied (Go To supplies the entity center).
+    teleportTo(position, { lookAt = null } = {}) {
+        const scene = this.grid.modules.get('core.scene');
+        const camera = scene?.camera;
+        const coordinates = [position?.x, position?.y, position?.z];
+        if (!camera?.position || !coordinates.every(
+            (value) => typeof value === 'number' && Number.isFinite(value)
+        )) return false;
+        const [x, y, z] = coordinates;
+
+        camera.position.set(x, y, z);
+
+        const target = lookAt && {
+            x: Number(lookAt.x),
+            y: Number(lookAt.y),
+            z: Number(lookAt.z)
+        };
+        if (target && [target.x, target.y, target.z].every(Number.isFinite)) {
+            const distanceSquared = (target.x - x) ** 2
+                + (target.y - y) ** 2
+                + (target.z - z) ** 2;
+            if (distanceSquared > 1e-10) camera.lookAt(target.x, target.y, target.z);
+        }
+        camera.updateMatrixWorld?.(true);
 
         // Movement is smoothed, so discard pre-teleport momentum rather than
         // letting it immediately slide the player away from the destination.
@@ -766,18 +792,39 @@ export class WorldInteractions {
     }
 
     async _spawn(type, point) {
+        return await this.spawnEntity(type, {
+            x: point.x,
+            y: point.y + 0.5,
+            z: point.z
+        });
+    }
+
+    async spawnEntity(type, position) {
+        if (!this._canLocally('entity:spawn')) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                'You do not have permission to spawn entities here', 2500);
+            return null;
+        }
+
+        const coordinates = [position?.x, position?.y, position?.z];
+        if (typeof type !== 'string' || !type.trim()
+            || !coordinates.every((value) => typeof value === 'number' && Number.isFinite(value))) {
+            return null;
+        }
+
         const entities = this.grid.modules.get('core.entities');
-        if (!entities?.api?.spawn) return;
+        if (!entities?.api?.spawn) return null;
 
         const entity = await entities.api.spawn(type, {
-            position: { x: point.x, y: point.y + 0.5, z: point.z }
+            position: { x: position.x, y: position.y, z: position.z }
         });
 
         if (!entity) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(`Could not spawn ${type}`, 2500);
-            return;
+            return null;
         }
         this._pushSpawnUndo('spawn', [entity]);
+        return entity;
     }
 
     async _clone(entity) {

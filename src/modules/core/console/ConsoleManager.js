@@ -1,6 +1,7 @@
 const CONSOLE_WINDOW_KIND = 'developer-console';
 const CONSOLE_STYLE_ID = 'developer-console-styles';
 const DEFAULT_TAB_TITLE_PATTERN = /^Console\s+([1-9]\d*)$/;
+const MOD_USAGE = 'mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id>';
 
 const LEVELS = Object.freeze({
     log: { label: 'Logs', badge: 'LOG', color: '#d7dce5' },
@@ -21,6 +22,7 @@ export class ConsoleManager {
     constructor(grid) {
         this.grid = grid;
         this.commands = new Map();
+        this.aliases = new Map();
         this.entries = [];
         this.tabs = [];
         this.activeTabId = null;
@@ -40,16 +42,12 @@ export class ConsoleManager {
     init(previousState = null) {
         this._restoreState(previousState);
         this._injectStyles();
-        this._registerDefaultCommands();
 
         // Hot reload: commands other modules contributed survive the swap.
-        // Our own defaults were re-registered fresh above (the carried
-        // copies would reference the previous manager instance).
-        for (const [name, cmd] of previousState?.commands || []) {
-            if (cmd.owner !== 'core.console' && !this.commands.has(name)) {
-                this.commands.set(name, cmd);
-            }
-        }
+        // Restore them before defaults so a newly introduced built-in alias
+        // cannot displace an older extension's canonical command name.
+        this._restoreForeignCommands(previousState?.commands);
+        this._registerDefaultCommands();
 
         // core.console boots before core.ui so startup logs can be captured.
         // Attach the managed window kind once UI arrives, and repeat this
@@ -103,7 +101,11 @@ export class ConsoleManager {
     captureState() {
         this._saveActiveDraft();
         return {
-            commands: new Map(this.commands),
+            commands: new Map([...this.commands].map(([name, command]) => [name, {
+                ...command,
+                aliases: [...(command.aliases || [])],
+                examples: [...(command.examples || [])]
+            }])),
             entries: this.entries.map((entry) => ({ ...entry })),
             tabs: this.tabs.map((tab) => ({
                 ...tab,
@@ -132,6 +134,7 @@ export class ConsoleManager {
         this.views.clear();
         document.getElementById(CONSOLE_STYLE_ID)?.remove();
         this.commands.clear();
+        this.aliases.clear();
     }
 
     _restoreState(previousState) {
@@ -589,7 +592,9 @@ export class ConsoleManager {
         const tab = this._activeTab();
         if (!tab) return;
 
-        if (event.key === 'Enter') {
+        if (event.key === 'Tab') {
+            if (this._completeCommand(input)) event.preventDefault();
+        } else if (event.key === 'Enter') {
             const command = input.value.trim();
             if (!command) return;
             this.log(`> ${command}`, LEVELS.command.color, 'command');
@@ -618,6 +623,60 @@ export class ConsoleManager {
         } else if (event.key === 'Escape') {
             this._closeFilterMenu(root);
         }
+    }
+
+    _completeCommand(input) {
+        const value = String(input?.value || '');
+        const cursor = Number.isFinite(input?.selectionStart) ? input.selectionStart : value.length;
+        const tokenStart = value.search(/\S/);
+        const start = tokenStart === -1 ? value.length : tokenStart;
+        const whitespaceOffset = value.slice(start).search(/\s/);
+        const tokenEnd = whitespaceOffset === -1 ? value.length : start + whitespaceOffset;
+
+        // Completion is intentionally limited to the first, unquoted token.
+        if (cursor < start || cursor > tokenEnd) return false;
+        const prefix = value.slice(start, cursor);
+        if (/["'\\]/.test(prefix)) return false;
+
+        const normalizedPrefix = prefix.toLowerCase();
+        const identifiers = this._commandIdentifiers();
+        const matches = identifiers.filter((identifier) => identifier.startsWith(normalizedPrefix));
+        if (!matches.length) {
+            this.log(`No command completions for '${prefix}'.`, '#ffbd66', 'warn');
+            return true;
+        }
+
+        const exact = matches.find((identifier) => identifier === normalizedPrefix);
+        if (exact) {
+            this._replaceCompletedToken(input, value, start, tokenEnd, exact, tokenEnd === value.length);
+            return true;
+        }
+
+        if (matches.length === 1) {
+            this._replaceCompletedToken(input, value, start, tokenEnd, matches[0], tokenEnd === value.length);
+            return true;
+        }
+
+        const commonPrefix = matches.reduce((common, candidate) => {
+            let index = 0;
+            while (index < common.length && common[index] === candidate[index]) index++;
+            return common.slice(0, index);
+        });
+        if (commonPrefix.length > normalizedPrefix.length) {
+            this._replaceCompletedToken(input, value, start, tokenEnd, commonPrefix, false);
+        } else {
+            this.log(`Command suggestions: ${matches.join(', ')}`, '#67d8ef', 'info');
+        }
+        return true;
+    }
+
+    _replaceCompletedToken(input, value, start, end, completion, appendSpace) {
+        const replacement = appendSpace ? `${completion} ` : completion;
+        input.value = `${value.slice(0, start)}${replacement}${value.slice(end)}`;
+        const cursor = start + replacement.length;
+        input.setSelectionRange?.(cursor, cursor);
+        const tab = this._activeTab();
+        if (tab) tab.draft = input.value;
     }
 
     _activeTab() {
@@ -1097,27 +1156,59 @@ export class ConsoleManager {
     }
 
     _registerDefaultCommands() {
-        this.registerCommand('help', () => {
-            this.log('Available commands:', '#67d8ef', 'info');
-            this.commands.forEach((cmd, name) => {
-                this.log(`  ${name}: ${cmd.help}`, '#cbd5e1', 'log');
+        const registerDefault = (name, callback, help, metadata = {}) => {
+            const requestedAliases = Array.isArray(metadata.aliases)
+                ? metadata.aliases
+                : metadata.aliases == null ? [] : [metadata.aliases];
+            const aliases = requestedAliases.filter((alias) => {
+                const normalized = this._normalizeCommandIdentifier(alias);
+                return !normalized || !this._identifierCollision(normalized);
             });
-        }, 'List all available commands', { owner: 'core.console' });
+            return this.registerCommand(name, callback, help, { ...metadata, aliases });
+        };
 
-        this.registerCommand('clear', () => {
+        registerDefault('help', (args) => {
+            this._showCommandHelp(args);
+        }, 'List commands or show detailed help for one command', {
+            owner: 'core.console',
+            aliases: ['?'],
+            usage: 'help [command]',
+            examples: ['help', 'help mod', '? echo'],
+            category: 'General'
+        });
+
+        registerDefault('clear', () => {
             this.clearActiveTab();
-        }, 'Clear output in the active console tab', { owner: 'core.console' });
+        }, 'Clear output in the active console tab', {
+            owner: 'core.console',
+            aliases: ['cls'],
+            usage: 'clear',
+            category: 'General'
+        });
 
-        this.registerCommand('echo', (args) => {
+        registerDefault('echo', (args) => {
             this.log(args.join(' '));
-        }, 'Print text to the console', { owner: 'core.console' });
+        }, 'Print text to the console', {
+            owner: 'core.console',
+            usage: 'echo [text...]',
+            examples: ['echo hello', 'echo "hello world"'],
+            category: 'General'
+        });
 
-        this.registerCommand('reload', () => {
+        registerDefault('reload', () => {
             location.reload();
-        }, 'Reload the page', { owner: 'core.console' });
+        }, 'Reload the page', {
+            owner: 'core.console',
+            aliases: ['refresh'],
+            usage: 'reload',
+            category: 'General'
+        });
 
-        this.registerCommand('mod', async (args) => {
-            const [sub, ...rest] = args;
+        registerDefault('mod', async (args) => {
+            const [rawSub, ...rest] = args;
+            const subAliases = { ls: 'list', remove: 'uninstall' };
+            const requestedSub = String(rawSub || '').toLowerCase();
+            const sub = subAliases[requestedSub] || requestedSub;
             const modules = this.grid.modules;
             const target = rest[0];
 
@@ -1125,6 +1216,28 @@ export class ConsoleManager {
             // report outcomes through whichever manager is live afterwards.
             const say = (msg, color, level = 'log') =>
                 (this.grid.modules.get('core.console')?.manager ?? this).log(msg, color, level);
+
+            const targetCommands = new Set([
+                'install', 'uninstall', 'load', 'unload', 'reload', 'enable', 'disable'
+            ]);
+            if (!sub) {
+                say(`Usage: ${MOD_USAGE}`, '#67d8ef', 'info');
+                return;
+            }
+            if (sub !== 'list' && !targetCommands.has(sub)) {
+                say(`Unknown mod subcommand: '${rawSub}'.`, '#ff7272', 'error');
+                say(`Usage: ${MOD_USAGE}`, '#67d8ef', 'info');
+                return;
+            }
+            if (sub === 'list' && rest.length) {
+                say('Usage: mod list', '#ff7272', 'error');
+                return;
+            }
+            if (targetCommands.has(sub) && (rest.length !== 1 || !String(target || '').trim())) {
+                const targetLabel = ['install', 'load'].includes(sub) ? '<url>' : '<id>';
+                say(`Usage: mod ${sub} ${targetLabel}`, '#ff7272', 'error');
+                return;
+            }
 
             try {
                 switch (sub) {
@@ -1163,61 +1276,320 @@ export class ConsoleManager {
                         await modules.setEnabled(target, false);
                         say(`Disabled ${target}`, '#5ee6a8');
                         break;
-                    default:
-                        say('Usage: mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id>', '#67d8ef', 'info');
                 }
             } catch (e) {
-                say(`mod ${sub || ''}: ${e.message}`, '#ff7272', 'error');
+                say(`mod ${sub}: ${e.message}`, '#ff7272', 'error');
             }
-        }, 'Manage modules at runtime: mod list | install <url> | unload <id> | reload <id> | ...', { owner: 'core.console' });
+        }, 'Manage modules at runtime', {
+            owner: 'core.console',
+            aliases: ['module', 'modules'],
+            usage: MOD_USAGE,
+            examples: [
+                'mod list (alias: mod ls)',
+                'mod remove ext.hello-grid',
+                'mod reload core.ui',
+                'module disable core.presence'
+            ],
+            category: 'Modules'
+        });
+    }
+
+    _showCommandHelp(args = []) {
+        if (args.length > 1) {
+            this.log('Usage: help [command]', '#ff7272', 'error');
+            return;
+        }
+
+        const requested = args[0];
+        if (requested) {
+            const resolved = this._resolveCommand(requested);
+            if (!resolved) {
+                this.log(`No help found for '${requested}'.`, '#ff7272', 'error');
+                return;
+            }
+
+            const { name, command } = resolved;
+            this.log(`${name}: ${command.help}`, '#67d8ef', 'info');
+            this.log(`  Category: ${command.category}`, '#cbd5e1', 'log');
+            this.log(`  Usage: ${command.usage}`, '#cbd5e1', 'log');
+            if (command.aliases.length) {
+                this.log(`  Aliases: ${command.aliases.join(', ')}`, '#cbd5e1', 'log');
+            }
+            if (command.examples.length) {
+                this.log('  Examples:', '#cbd5e1', 'log');
+                for (const example of command.examples) {
+                    this.log(`    ${example}`, '#cbd5e1', 'log');
+                }
+            }
+            return;
+        }
+
+        this.log("Available commands (use 'help <command>' for details):", '#67d8ef', 'info');
+        const byCategory = new Map();
+        for (const command of this.commands.values()) {
+            if (!byCategory.has(command.category)) byCategory.set(command.category, []);
+            byCategory.get(command.category).push(command);
+        }
+
+        const categories = [...byCategory.keys()].sort((a, b) => {
+            if (a === b) return 0;
+            if (a === 'General') return -1;
+            if (b === 'General') return 1;
+            if (a === 'Other') return 1;
+            if (b === 'Other') return -1;
+            return a.localeCompare(b);
+        });
+        for (const category of categories) {
+            this.log(`${category}:`, '#b6a2ff', 'info');
+            const commands = byCategory.get(category).sort((a, b) => a.name.localeCompare(b.name));
+            for (const command of commands) {
+                const aliases = command.aliases.length ? ` (${command.aliases.join(', ')})` : '';
+                this.log(`  ${command.name}${aliases}: ${command.help}`, '#cbd5e1', 'log');
+            }
+        }
     }
 
     // Register a console command. Pass { owner: '<module id>' } so the
     // command is purged automatically when that module unloads. A command
     // owned by a different module is not silently overwritten.
     // Returns an unregister function (null if refused).
-    registerCommand(name, callback, help = 'No description', { owner = null } = {}) {
-        const existing = this.commands.get(name);
-        if (existing && (existing.owner ?? null) !== (owner ?? null)) {
-            this.log(
-                `Command '${name}' already registered by '${existing.owner || 'core.console'}'; ` +
-                `registration by '${owner || 'unknown'}' refused`,
-                '#ffbd66',
-                'warn'
-            );
+    registerCommand(name, callback, help = 'No description', options = {}) {
+        const normalized = this._normalizeCommandRegistration(name, callback, help, options);
+        if (!normalized) return null;
+
+        const existing = this.commands.get(normalized.name);
+        if (existing && (existing.owner ?? null) !== (normalized.owner ?? null)) {
+            this._logRegistrationRefusal(normalized.name, existing, normalized.owner);
             return null;
         }
-        this.commands.set(name, { callback, help, owner });
-        return () => this.unregisterCommand(name);
+
+        const excludedCanonical = existing ? normalized.name : null;
+        for (const identifier of [normalized.name, ...normalized.aliases]) {
+            const collision = this._identifierCollision(identifier, excludedCanonical);
+            if (collision) {
+                this._logRegistrationRefusal(identifier, collision, normalized.owner);
+                return null;
+            }
+        }
+
+        if (existing) this._removeCommand(normalized.name);
+        this.commands.set(normalized.name, normalized);
+        for (const alias of normalized.aliases) this.aliases.set(alias, normalized.name);
+
+        // A disposer from an older same-owner registration must not remove a
+        // newer replacement that now occupies the canonical name.
+        return () => {
+            if (this.commands.get(normalized.name) !== normalized) return false;
+            return this._removeCommand(normalized.name);
+        };
     }
 
     unregisterCommand(name) {
-        this.commands.delete(name);
+        const resolved = this._resolveCommand(name);
+        return resolved ? this._removeCommand(resolved.name) : false;
     }
 
     // Drop every command a module contributed (invoked on module unload).
     purgeCommandsByOwner(owner) {
         if (!owner) return;
         for (const [name, cmd] of [...this.commands]) {
-            if (cmd.owner === owner) this.commands.delete(name);
+            if (cmd.owner === owner) this._removeCommand(name);
         }
     }
 
-    async executeCommand(input) {
-        const parts = input.trim().split(/\s+/);
-        const name = parts[0];
-        const args = parts.slice(1);
-        const command = this.commands.get(name);
+    _normalizeCommandRegistration(name, callback, help, options) {
+        const canonical = this._normalizeCommandIdentifier(name);
+        if (!canonical) {
+            this.log(`Invalid command name: '${String(name)}'.`, '#ffbd66', 'warn');
+            return null;
+        }
+        if (typeof callback !== 'function') {
+            this.log(`Command '${canonical}' requires a callback.`, '#ffbd66', 'warn');
+            return null;
+        }
 
-        if (!command) {
-            this.log(`Unknown command: '${name}'`, '#ff7272', 'error');
+        const objectHelp = help && typeof help === 'object' && !Array.isArray(help);
+        const metadata = {
+            ...(objectHelp ? help : {}),
+            ...(options && typeof options === 'object' ? options : {})
+        };
+        const description = objectHelp
+            ? metadata.help ?? metadata.description ?? 'No description'
+            : metadata.help ?? help ?? 'No description';
+
+        const rawAliases = metadata.aliases == null
+            ? []
+            : Array.isArray(metadata.aliases) ? metadata.aliases : [metadata.aliases];
+        const aliases = [];
+        for (const rawAlias of rawAliases) {
+            const alias = this._normalizeCommandIdentifier(rawAlias);
+            if (!alias) {
+                this.log(`Invalid alias '${String(rawAlias)}' for command '${canonical}'.`, '#ffbd66', 'warn');
+                return null;
+            }
+            if (alias !== canonical && !aliases.includes(alias)) aliases.push(alias);
+        }
+
+        const rawExamples = metadata.examples == null
+            ? []
+            : Array.isArray(metadata.examples) ? metadata.examples : [metadata.examples];
+        const examples = rawExamples
+            .map((example) => String(example).trim())
+            .filter(Boolean);
+        const usage = String(metadata.usage || canonical).trim() || canonical;
+        const category = String(metadata.category || 'Other').trim() || 'Other';
+
+        return {
+            name: canonical,
+            callback,
+            help: String(description),
+            owner: metadata.owner ?? null,
+            aliases,
+            usage,
+            examples,
+            category
+        };
+    }
+
+    _normalizeCommandIdentifier(identifier) {
+        if (typeof identifier !== 'string') return null;
+        const normalized = identifier.trim().toLowerCase();
+        if (!normalized || /\s|["'\\]/.test(normalized)) return null;
+        return normalized;
+    }
+
+    _identifierCollision(identifier, excludedCanonical = null) {
+        const direct = this.commands.get(identifier);
+        if (direct && identifier !== excludedCanonical) return direct;
+        const aliasTarget = this.aliases.get(identifier);
+        if (aliasTarget && aliasTarget !== excludedCanonical) return this.commands.get(aliasTarget) || null;
+        return null;
+    }
+
+    _logRegistrationRefusal(identifier, existing, requestedOwner) {
+        this.log(
+            `Command name or alias '${identifier}' already registered by ` +
+            `'${existing.owner || 'core.console'}'; registration by ` +
+            `'${requestedOwner || 'unknown'}' refused`,
+            '#ffbd66',
+            'warn'
+        );
+    }
+
+    _removeCommand(canonical) {
+        const command = this.commands.get(canonical);
+        if (!command) return false;
+        this.commands.delete(canonical);
+        for (const [alias, target] of [...this.aliases]) {
+            if (target === canonical) this.aliases.delete(alias);
+        }
+        return true;
+    }
+
+    _resolveCommand(identifier) {
+        const normalized = this._normalizeCommandIdentifier(identifier);
+        if (!normalized) return null;
+        const name = this.commands.has(normalized) ? normalized : this.aliases.get(normalized);
+        const command = name ? this.commands.get(name) : null;
+        return command ? { name, command } : null;
+    }
+
+    _commandIdentifiers() {
+        return [...new Set([...this.commands.keys(), ...this.aliases.keys()])]
+            .sort((a, b) => a.localeCompare(b));
+    }
+
+    _restoreForeignCommands(commands) {
+        for (const [name, command] of commands || []) {
+            if (!command || command.owner === 'core.console' || typeof command.callback !== 'function') {
+                continue;
+            }
+            this.registerCommand(name, command.callback, command.help, {
+                owner: command.owner,
+                aliases: command.aliases,
+                usage: command.usage,
+                examples: command.examples,
+                category: command.category
+            });
+        }
+    }
+
+    _tokenizeCommand(input) {
+        const tokens = [];
+        let token = '';
+        let tokenStarted = false;
+        let quote = null;
+        let escaping = false;
+
+        for (const character of String(input)) {
+            if (escaping) {
+                token += character;
+                tokenStarted = true;
+                escaping = false;
+                continue;
+            }
+            if (quote) {
+                if (character === quote) {
+                    quote = null;
+                    tokenStarted = true;
+                } else if (character === '\\' && quote === '"') {
+                    escaping = true;
+                } else {
+                    token += character;
+                    tokenStarted = true;
+                }
+                continue;
+            }
+            if (/\s/.test(character)) {
+                if (tokenStarted) {
+                    tokens.push(token);
+                    token = '';
+                    tokenStarted = false;
+                }
+            } else if (character === '"' || character === "'") {
+                quote = character;
+                tokenStarted = true;
+            } else if (character === '\\') {
+                escaping = true;
+                tokenStarted = true;
+            } else {
+                token += character;
+                tokenStarted = true;
+            }
+        }
+
+        if (escaping) throw new Error('Trailing escape character.');
+        if (quote) {
+            const label = quote === '"' ? 'double' : 'single';
+            throw new Error(`Unterminated ${label}-quoted string.`);
+        }
+        if (tokenStarted) tokens.push(token);
+        return tokens;
+    }
+
+    async executeCommand(input) {
+        let parts;
+        try {
+            parts = this._tokenizeCommand(input);
+        } catch (e) {
+            this.log(`Command parse error: ${e.message}`, '#ff7272', 'error');
+            return;
+        }
+        if (!parts.length) return;
+
+        const requestedName = parts[0];
+        const args = parts.slice(1);
+        const resolved = this._resolveCommand(requestedName);
+
+        if (!resolved) {
+            this.log(`Unknown command: '${requestedName}'`, '#ff7272', 'error');
             return;
         }
 
         try {
-            await command.callback(args);
+            await resolved.command.callback(args);
         } catch (e) {
-            this.log(`Error executing '${name}': ${e.message}`, '#ff7272', 'error');
+            this.log(`Error executing '${resolved.name}': ${e.message}`, '#ff7272', 'error');
         }
     }
 }

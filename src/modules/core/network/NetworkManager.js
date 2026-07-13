@@ -779,6 +779,13 @@ export class NetworkManager {
     }
 
     retryConnection() {
+        const closedState = globalThis.WebSocket?.CLOSED ?? 3;
+        if (this.ws && this.ws.readyState !== closedState) {
+            this._logDiagnostic('manual-retry-skipped', {
+                message: 'Connection is already active or still changing state'
+            });
+            return false;
+        }
         if (this.reconnectTimer) {
             clearTimeout(this.reconnectTimer);
             this.reconnectTimer = null;
@@ -786,6 +793,7 @@ export class NetworkManager {
         this._setStatus('reconnecting', { skipHealth: true });
         this._logDiagnostic('manual-retry', { message: 'User requested immediate retry' });
         this._connect();
+        return true;
     }
 
     _startLatencySampling() {
