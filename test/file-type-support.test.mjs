@@ -17,6 +17,7 @@ import {
     imageNeedsFrameUpdates,
     isGifType,
     isLoopableAnimationType,
+    normalizeAnimationSpeed,
     normalizeModelUpAxis,
     resolveModelUpAxis,
     resolveMimeType
@@ -98,6 +99,13 @@ test('only videos and GIFs expose animation looping', () => {
     assert.equal(isLoopableAnimationType('audio/mpeg', 'song.mp3'), false);
     assert.equal(isLoopableAnimationType('image/png', 'still.png'), false);
     assert.equal(isGifType('application/octet-stream', 'animation.gif'), true);
+});
+
+test('GIF speed normalization keeps playback multipliers within safe bounds', () => {
+    assert.equal(normalizeAnimationSpeed(undefined), 1);
+    assert.equal(normalizeAnimationSpeed(0.01), 0.1);
+    assert.equal(normalizeAnimationSpeed('2.5'), 2.5);
+    assert.equal(normalizeAnimationSpeed(20), 8);
 });
 
 test('GIF loop configuration forces infinite replay or a single pass', async () => {
@@ -250,6 +258,25 @@ test('inventory capture converts a pure legacy world correction into portable me
     assert.equal(meta.modelUpAxis, 'z-up');
 });
 
+test('inventory capture preserves non-default GIF speed and bezel settings', () => {
+    const inventory = Object.create(InventoryManager.prototype);
+    const meta = inventory.metaFromEntity({
+        id: 'styled-gif',
+        type: 'core:file',
+        data: {
+            name: 'animation.gif',
+            mimeType: 'image/gif',
+            size: 10,
+            animationSpeed: 2,
+            showBezel: false,
+            hash: 'b'.repeat(64)
+        },
+        rotation: new THREE.Euler()
+    });
+    assert.equal(meta.animationSpeed, 2);
+    assert.equal(meta.showBezel, false);
+});
+
 test('animated GIF, WebP, APNG, and AVIF sequences request frame uploads', async () => {
     assert.equal(await imageNeedsFrameUpdates(
         new Blob(['GIF89a'], { type: 'image/gif' }), { name: 'animation.gif' }), true);
@@ -339,6 +366,60 @@ test('world GIF preview scheduling advances decoded frames and respects looping'
     assert.deepEqual(decoded, [0], 'single-pass GIFs stop on their final frame');
 });
 
+test('world GIF preview scheduling scales authored frame durations by playback speed', () => {
+    const texture = new THREE.Texture();
+    const decoded = [];
+    const entity = Object.create(FileEntity.prototype);
+    entity.data = { loopAnimation: true, animationSpeed: 2 };
+    entity.mesh = { visible: true };
+    entity.imagePlane = { visible: true, material: { map: texture } };
+    entity._previewTexture = texture;
+    entity._previewNeedsFrameUpdates = true;
+    entity._destroyed = false;
+    entity._animatedImageDecoder = {};
+    entity._animatedImageDecodePending = false;
+    entity._animatedImageFrameCount = 2;
+    entity._animatedImageFrameIndex = 0;
+    entity._animatedImageFrameDuration = 0.1;
+    entity._animatedImageElapsed = 0;
+    entity._decodeAnimatedImageFrame = (frame) => decoded.push(frame);
+
+    entity._updateAnimatedImageTexture(0.025);
+    assert.deepEqual(decoded, []);
+    entity._updateAnimatedImageTexture(0.025);
+    assert.deepEqual(decoded, [1], '2x speed reaches a 100ms frame after 50ms');
+});
+
+test('bezel-free image and video surfaces remain double-sided', () => {
+    for (const surfaceKey of ['imagePlane', 'screenMesh']) {
+        const entity = Object.create(FileEntity.prototype);
+        entity.data = { showBezel: false };
+        entity.bezelMesh = { visible: true };
+        entity[surfaceKey] = { material: { side: THREE.FrontSide } };
+
+        entity.applyBezelVisibility();
+        assert.equal(entity.bezelMesh.visible, false);
+        assert.equal(entity[surfaceKey].material.side, THREE.DoubleSide);
+
+        entity.data.showBezel = true;
+        entity.applyBezelVisibility();
+        assert.equal(entity.bezelMesh.visible, true);
+    }
+
+    const legacy = Object.create(FileEntity.prototype);
+    legacy.data = { showBezel: false };
+    const group = new THREE.Group();
+    const oldFrame = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 0.1));
+    legacy.imagePlane = new THREE.Mesh(
+        new THREE.PlaneGeometry(1, 1),
+        new THREE.MeshBasicMaterial({ side: THREE.FrontSide })
+    );
+    group.add(oldFrame, legacy.imagePlane);
+    legacy.applyBezelVisibility();
+    assert.equal(legacy.bezelMesh, oldFrame, 'hot reload recovers an existing untagged frame');
+    assert.equal(oldFrame.visible, false);
+});
+
 test('hot reload refreshes the complete GIF preview lifecycle surface', () => {
     const stale = () => {};
     const entity = {
@@ -353,7 +434,11 @@ test('hot reload refreshes the complete GIF preview lifecycle surface', () => {
     assert.equal(entity._updateAnimatedImageTexture, FileEntity.prototype._updateAnimatedImageTexture);
     assert.equal(entity._createAnimatedWorldTexture, FileEntity.prototype._createAnimatedWorldTexture);
     assert.equal(entity._decodeAnimatedImageFrame, FileEntity.prototype._decodeAnimatedImageFrame);
+    assert.equal(entity.animationSpeed, FileEntity.prototype.animationSpeed);
+    assert.equal(entity.applyBezelVisibility, FileEntity.prototype.applyBezelVisibility);
     assert.equal(entity.data.loopAnimation, false);
+    assert.equal(entity.data.animationSpeed, 1);
+    assert.equal(entity.data.showBezel, true);
 });
 
 test('video loop preference applies to existing and future media elements', () => {

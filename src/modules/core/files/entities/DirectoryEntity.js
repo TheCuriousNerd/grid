@@ -15,7 +15,8 @@ import { getDefaultModelUpAxis, resolveMimeType } from '../FileTypeSupport.js';
  *   space's blob store rather than on disk somewhere.
  *
  * Contents live in data.children (persisted with the entity): an array of
- * { cid, name, isDirectory, size, mimeType, modelUpAxis, loopAnimation, hash, lastModified, children }.
+ * { cid, name, isDirectory, size, mimeType, modelUpAxis, loopAnimation,
+ *   animationSpeed, showBezel, hash, lastModified, children }.
  * Expanding spawns transient child entities from that metadata; they are
  * never tracked as layer content themselves.
  *
@@ -351,6 +352,10 @@ export class DirectoryEntity extends Entity {
                             ? { modelUpAxis: child.modelUpAxis }
                             : {}),
                         ...(child.loopAnimation === true ? { loopAnimation: true } : {}),
+                        ...(child.animationSpeed !== undefined
+                            ? { animationSpeed: child.animationSpeed }
+                            : {}),
+                        ...(child.showBezel === false ? { showBezel: false } : {}),
                         hash: child.hash || null,
                         lastModified: child.lastModified
                     });
