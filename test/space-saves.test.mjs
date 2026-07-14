@@ -921,6 +921,37 @@ test('model up-axis property patches share the transform persistence boundary', 
     assert.equal(orientationUpdates, 2);
 });
 
+test('animation loop property patches share the transform persistence boundary', async () => {
+    const harness = createHarness();
+    const video = makeEntity('video-file', 'core:file', {
+        name: 'clip.mp4',
+        mimeType: 'video/mp4',
+        loopAnimation: true
+    });
+    let loopUpdates = 0;
+    video.applyAnimationLoop = () => { loopUpdates++; };
+    harness.addEntity(video);
+
+    let outgoing = null;
+    harness.manager._broadcastEntityDelta = (action, payload) => {
+        outgoing = { action, payload: clone(payload) };
+    };
+    harness.manager.commitEntityTransform(video.id);
+    assert.equal(outgoing.action, 'move');
+    assert.deepEqual(outgoing.payload.properties, {
+        modelUpAxis: null,
+        loopAnimation: true
+    });
+
+    await harness.manager._applyDeltaLive({
+        action: 'move',
+        entityId: video.id,
+        properties: { loopAnimation: false }
+    }, PERSONAL_LAYER);
+    assert.equal(video.data.loopAnimation, false);
+    assert.equal(loopUpdates, 1);
+});
+
 test('a failed signed delta does not advance the accepted revision', async () => {
     const harness = createHarness({
         currentUserKey: VISITOR_KEY,

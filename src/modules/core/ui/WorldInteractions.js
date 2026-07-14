@@ -6,6 +6,7 @@ import {
     getModelOrientationCorrection,
     getPortableModelUpAxis,
     is3DModelType,
+    isLoopableAnimationType,
     normalizeModelUpAxis,
     resolveModelUpAxis
 } from '../files/FileTypeSupport.js';
@@ -1720,6 +1721,41 @@ export class WorldInteractions {
             addRow('Volume', volume, readout, ticks);
         }
 
+        // Videos and GIFs can opt into continuous replay. GIF looping is
+        // applied by rewriting its decoder loop extension before previewing.
+        if (entity.type === 'core:file'
+            && isLoopableAnimationType(entity.data?.mimeType, entity.data?.name)) {
+            const loopBox = document.createElement('input');
+            loopBox.type = 'checkbox';
+            loopBox.checked = entity.animationLoops?.() === true;
+            loopBox.disabled = !canModify;
+            loopBox.style.cursor = 'pointer';
+            loopBox.title = 'Continuously repeat this video or GIF animation';
+            loopBox.addEventListener('change', () => {
+                entity.data.loopAnimation = loopBox.checked;
+                const applied = this.grid.modules.get('core.files')
+                    ?.api?.applyAnimationLoop?.(entity.id);
+                if (!applied) entity.applyAnimationLoop?.();
+
+                // Expanded-folder children are transient views. Mirror the
+                // preference into their durable child metadata and commit the
+                // outer tracked folder instead of the transient entity.
+                const entities = this.grid.modules.get('core.entities');
+                const parent = entity.data.parentDir
+                    ? entities?.api?.get?.(entity.data.parentDir)
+                    : null;
+                const meta = parent?.children?.find?.((child) => child.cid === entity.data.childId);
+                if (meta) {
+                    if (loopBox.checked) meta.loopAnimation = true;
+                    else delete meta.loopAnimation;
+                    parent._commitRoot?.();
+                } else {
+                    commit();
+                }
+            });
+            addRow('Loop', loopBox);
+        }
+
         // Double-click behavior for files: which action a double left click
         // performs, per object. Options depend on what the file can do.
         if (entity.type === 'core:file') {
@@ -3198,6 +3234,7 @@ export class WorldInteractions {
                 entity.rotation
             );
             if (modelUpAxis) meta.modelUpAxis = modelUpAxis;
+            if (data.loopAnimation === true) meta.loopAnimation = true;
             meta.hash = data.hash || null;
             meta.lastModified = data.lastModified;
         }
