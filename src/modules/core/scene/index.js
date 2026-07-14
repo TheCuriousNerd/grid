@@ -370,7 +370,8 @@ export default {
             // a movable cursor, so it's skipped while the pointer is locked).
             this.grid.modules.emit('world:mousedown', {
                 screenX: event.clientX,
-                screenY: event.clientY
+                screenY: event.clientY,
+                shift: event.shiftKey
             });
         }
     },
