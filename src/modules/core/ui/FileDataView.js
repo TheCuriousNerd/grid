@@ -1,6 +1,7 @@
 const KIB = 1024;
 const MIB = KIB * 1024;
 const GIB = MIB * 1024;
+const MAX_MODEL_PREVIEW_MIB = 512;
 const CHUNK_MAP_BINS = 256;
 const POLL_INTERVAL_MS = 750;
 const SPACE_FILES_PAGE_SIZE = 75;
@@ -203,11 +204,87 @@ function normalizePolicy(raw = {}) {
         remoteCacheCap: firstNumber(raw.remoteCacheCapBytes, raw.remoteCacheCap,
             raw.storageCap, raw.maxRemoteCacheBytes, 5 * GIB),
         cleanupAfterDays: firstNumber(raw.cleanupAfterDays, raw.maxUnusedDays, 30),
+        modelPreviewMaxBytes: firstNumber(raw.modelPreviewMaxBytes, 16 * MIB),
         referenceLargeLocalFiles: raw.referenceLargeLocalFiles === true,
         localReferenceThresholdBytes: firstNumber(
             raw.localReferenceThresholdBytes,
             GIB)
     };
+}
+
+function createPreviewSettingsPane(grid, notify) {
+    const pane = document.createElement('div');
+    pane.className = 'file-data-manager-pane';
+    pane._grid = grid;
+
+    const section = document.createElement('section');
+    section.className = 'file-data-section';
+    section.innerHTML = '<h3>In-world 3D models</h3>';
+    const limit = document.createElement('input');
+    limit.type = 'number';
+    limit.min = '0';
+    limit.max = String(MAX_MODEL_PREVIEW_MIB);
+    limit.step = '1';
+    limit.className = 'file-data-input';
+    limit.addEventListener('keydown', (event) => event.stopPropagation());
+    section.appendChild(field('Preview limit (MiB)', limit,
+        `Models with source files above this size stay as lightweight placeholders; 0 disables automatic model previews. Raising the limit can use several times more renderer and GPU memory. Maximum ${MAX_MODEL_PREVIEW_MIB} MiB; a separate geometry-complexity safeguard still applies.`));
+
+    const actions = document.createElement('div');
+    actions.className = 'file-data-actions';
+    const status = document.createElement('div');
+    status.className = 'file-data-message';
+    let busy = false;
+    let dirty = false;
+    const save = button('Save preview limit', 'Apply this limit to current and future model files', async () => {
+        const api = filesApi(grid);
+        if (busy || typeof api?.setDownloadCachePolicy !== 'function') return;
+        busy = true;
+        save.disabled = true;
+        try {
+            const current = typeof api.getDownloadCachePolicy === 'function'
+                ? await api.getDownloadCachePolicy() || {} : {};
+            const modelPreviewMaxBytes = clamp(
+                firstNumber(limit.value, 16), 0, MAX_MODEL_PREVIEW_MIB) * MIB;
+            await api.setDownloadCachePolicy(
+                { ...current, modelPreviewMaxBytes },
+                { enforceCap: false });
+            dirty = false;
+            status.textContent = 'Preview limit saved. Existing model placeholders are being refreshed.';
+            status.classList.remove('error');
+            notify?.('Model preview limit saved');
+        } catch (error) {
+            status.textContent = error?.message || 'Could not save the preview limit.';
+            status.classList.add('error');
+        } finally {
+            busy = false;
+            save.disabled = typeof filesApi(grid)?.setDownloadCachePolicy !== 'function';
+        }
+    }, { primary: true });
+    actions.appendChild(save);
+    section.appendChild(actions);
+    pane.append(section, status);
+
+    for (const event of ['input', 'change']) {
+        limit.addEventListener(event, () => { dirty = true; });
+    }
+    startPolling(pane, async () => {
+        const api = filesApi(grid);
+        const supported = typeof api?.getDownloadCachePolicy === 'function'
+            && typeof api?.setDownloadCachePolicy === 'function';
+        save.disabled = busy || !supported;
+        if (!supported) {
+            if (!dirty) status.textContent = 'Preview settings will be available when the file service is ready.';
+            return;
+        }
+        if (dirty) return;
+        const policy = normalizePolicy(await api.getDownloadCachePolicy() || {});
+        if (!pane.isConnected) return;
+        limit.value = String(Math.round((policy.modelPreviewMaxBytes / MIB) * 100) / 100);
+        if (!status.classList.contains('error')) status.textContent = '';
+    }, 1500);
+
+    return pane;
 }
 
 function normalizeLocalStorageStatus(raw, locallyAvailable = false) {
@@ -1157,6 +1234,7 @@ export function createDataManagerView(grid, {
     const tabs = [
         ['overview', 'Overview'],
         ['space-files', 'Space Files'],
+        ['previews', 'Previews'],
         ['storage-rules', 'Storage Rules']
     ];
     let current = tabs.some(([id]) => id === initialTab) ? initialTab : 'overview';
@@ -1178,6 +1256,7 @@ export function createDataManagerView(grid, {
         }
         body.firstElementChild?._disposeFileDataView?.();
         if (current === 'space-files') body.replaceChildren(createSpaceFilesPane(grid));
+        else if (current === 'previews') body.replaceChildren(createPreviewSettingsPane(grid, notify));
         else if (current === 'storage-rules') body.replaceChildren(createStorageRulesPane(grid, notify));
         else body.replaceChildren(createOverviewPane(grid));
         onTabChange?.(current);

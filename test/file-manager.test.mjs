@@ -11,6 +11,7 @@ import {
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
+const MIB = 1024 * 1024;
 
 function rangesFor(values) {
     const sorted = [...values].sort((a, b) => a - b);
@@ -315,6 +316,7 @@ test('file data policy normalization is bounded and preserves explicit zero caps
         autoDownloadMaxBytes: 0,
         remoteCacheCapBytes: 0,
         cleanupAfterDays: 0,
+        modelPreviewMaxBytes: 16 * MIB,
         referenceLargeLocalFiles: false,
         localReferenceThresholdBytes: 1024 * 1024 * 1024
     });
@@ -325,12 +327,14 @@ test('file data policy normalization is bounded and preserves explicit zero caps
         autoDownload: 'always',
         autoDownloadMaxBytes: 12.9,
         remoteCacheCapBytes: 34.8,
-        cleanupAfterDays: 2.7
+        cleanupAfterDays: 2.7,
+        modelPreviewMaxBytes: Number.MAX_SAFE_INTEGER
     }), {
         autoDownload: 'always',
         autoDownloadMaxBytes: 12,
         remoteCacheCapBytes: 34,
         cleanupAfterDays: 2,
+        modelPreviewMaxBytes: 512 * MIB,
         referenceLargeLocalFiles: false,
         localReferenceThresholdBytes: 1024 * 1024 * 1024
     });
@@ -342,6 +346,90 @@ test('file data policy normalization is bounded and preserves explicit zero caps
         referenceLargeLocalFiles: true,
         localReferenceThresholdBytes: 12
     });
+});
+
+test('file data policy persists model preview limits and refreshes live file entities', async () => {
+    const applied = [];
+    const entity = {
+        id: 'model-id',
+        type: 'core:file',
+        modelGroup: {},
+        applyModelPreviewLimit(limit) {
+            applied.push(limit);
+            return true;
+        }
+    };
+    const storage = makeStorage();
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        entity,
+        userKey: 'local-key'
+    }));
+
+    const updated = await manager.setDownloadCachePolicy(
+        { modelPreviewMaxBytes: 32 * MIB },
+        { enforceCap: false });
+    assert.equal(updated.modelPreviewMaxBytes, 32 * MIB);
+    assert.equal(manager.getModelPreviewLimitBytes(), 32 * MIB);
+    assert.deepEqual(applied, [32 * MIB]);
+
+    await manager.setDownloadCachePolicy(
+        { modelPreviewMaxBytes: 32 * MIB },
+        { enforceCap: false });
+    assert.deepEqual(applied, [32 * MIB]);
+});
+
+test('model preview limit skips, retries, and unloads an existing preview', async () => {
+    const sourceSize = 30 * MIB;
+    let configuredLimit = 16 * MIB;
+    let parseCalls = 0;
+    const files = {
+        api: {
+            async getAuthoritativeFileSize() { return sourceSize; },
+            getModelPreviewLimitBytes() { return configuredLimit; },
+            async ensureBlob() { return new Blob([new Uint8Array([1, 2, 3])], { type: 'model/stl' }); }
+        }
+    };
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'large-model',
+        type: 'core:file',
+        data: {
+            name: 'large-model.stl',
+            mimeType: 'model/stl',
+            size: sourceSize,
+            showModel: true
+        },
+        grid: { modules: { get: (id) => id === 'core.files' ? files : null } },
+        mesh: new THREE.Group(),
+        modelGroup: new THREE.Group(),
+        placeholderGroup: new THREE.Group(),
+        async _parseModelBlob() {
+            parseCalls++;
+            return new THREE.Mesh(
+                new THREE.BoxGeometry(1, 1, 1),
+                new THREE.MeshBasicMaterial());
+        }
+    });
+    entity.mesh.add(entity.placeholderGroup, entity.modelGroup);
+
+    await entity._load3DModelPreview();
+    assert.equal(parseCalls, 0);
+    assert.equal(entity._modelLoaded, undefined);
+
+    configuredLimit = 32 * MIB;
+    assert.equal(await entity.applyModelPreviewLimit(configuredLimit), true);
+    assert.equal(parseCalls, 1);
+    assert.equal(entity._modelLoaded, true);
+    assert.equal(entity.modelGroup.visible, true);
+    assert.equal(entity.placeholderGroup.visible, false);
+
+    configuredLimit = 16 * MIB;
+    assert.equal(await entity.applyModelPreviewLimit(configuredLimit), false);
+    assert.equal(entity._modelLoaded, false);
+    assert.equal(entity.modelGroup.children.length, 0);
+    assert.equal(entity.modelGroup.visible, false);
+    assert.equal(entity.placeholderGroup.visible, true);
 });
 
 test('double-click starts a remote placeholder download and opens preparing-file data', () => {

@@ -296,6 +296,8 @@ export const HELP_PAGES = [
             <p>Your Cyberdeck has a private <strong>Data</strong> tab for upload/download usage, current-space
             files, automatic download rules, the remote-cache cap, and clearing old remote data. Other users
             viewing your Cyberdeck never see these local metrics or settings.</p>
+            <p><strong>Data → Previews</strong> controls the largest 3D model file Grid will automatically parse
+            in-world. Higher limits can use several times more renderer and GPU memory.</p>
             <p>In the desktop app, <strong>Data → Storage Rules</strong> can reference a large local file dropped
             directly into Grid instead of making a second managed copy. This still reads the whole file once
             to calculate its content hash. During a folder import, each file at or above the reference threshold
