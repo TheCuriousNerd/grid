@@ -14,6 +14,7 @@ const WORLD_REVISIONS_KEY = 'worldRevisions:v2';
 const WORLD_REPLACEMENT_MAX_AGE_MS = 5 * 60 * 1000;
 const WORLD_REPLACEMENT_MAX_FUTURE_MS = 60 * 1000;
 const REMOTE_REQUEST_TIMEOUT_MS = 10000;
+const MODEL_UP_AXIS_VALUES = new Set(['auto', 'y-up', 'z-up']);
 
 // How long remove-tombstones for plaza entities are kept. They block stale
 // peers from resurrecting deleted entities during sync merges.
@@ -1239,6 +1240,66 @@ export class SpaceManager {
 
     // Called after an entity's transform was changed locally (e.g. move tool)
     // so the change is persisted and synced.
+    _entityPropertyPatch(entity) {
+        if (entity?.type === 'core:directory') {
+            return {
+                directoryChildren: JSON.parse(JSON.stringify(
+                    entity.children || entity.data?.children || []
+                ))
+            };
+        }
+        if (entity?.type !== 'core:file') return null;
+        return {
+            modelUpAxis: Object.prototype.hasOwnProperty.call(entity.data || {}, 'modelUpAxis')
+                ? entity.data.modelUpAxis
+                : null,
+            ...(Object.prototype.hasOwnProperty.call(entity.data || {}, 'loopAnimation')
+                ? { loopAnimation: entity.data.loopAnimation === true }
+                : {})
+        };
+    }
+
+    _applyEntityPropertyPatch(entity, properties) {
+        if (!entity?.data || !properties) return false;
+
+        if (entity.type === 'core:directory') {
+            if (!Object.prototype.hasOwnProperty.call(properties, 'directoryChildren')
+                || !Array.isArray(properties.directoryChildren)) {
+                return false;
+            }
+            const children = JSON.parse(JSON.stringify(properties.directoryChildren));
+            if (typeof entity.setChildren === 'function') {
+                entity.setChildren(children);
+            } else {
+                entity.data.children = children;
+            }
+            return true;
+        }
+
+        if (entity.type !== 'core:file') return false;
+
+        let applied = false;
+        if (Object.prototype.hasOwnProperty.call(properties, 'modelUpAxis')) {
+            const value = properties.modelUpAxis;
+            if (value === null) {
+                delete entity.data.modelUpAxis;
+                applied = true;
+            } else if (MODEL_UP_AXIS_VALUES.has(value)) {
+                entity.data.modelUpAxis = value;
+                applied = true;
+            }
+            if (applied) entity.applyModelOrientation?.();
+        }
+
+        if (Object.prototype.hasOwnProperty.call(properties, 'loopAnimation')
+            && typeof properties.loopAnimation === 'boolean') {
+            entity.data.loopAnimation = properties.loopAnimation;
+            entity.applyAnimationLoop?.();
+            applied = true;
+        }
+        return applied;
+    }
+
     commitEntityTransform(entityId) {
         const entitiesModule = this.grid.modules.get('core.entities');
         const entity = entitiesModule?.api?.get?.(entityId);
@@ -1261,7 +1322,8 @@ export class SpaceManager {
             entityId,
             position: { x: entity.position.x, y: entity.position.y, z: entity.position.z },
             rotation: { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z },
-            scale: { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z }
+            scale: { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z },
+            properties: this._entityPropertyPatch(entity)
         };
 
         if (this.context.type === 'visiting') {
@@ -1593,6 +1655,7 @@ export class SpaceManager {
                     if (delta.scale) {
                         entity.scale.set(delta.scale.x || 1, delta.scale.y || 1, delta.scale.z || 1);
                     }
+                    this._applyEntityPropertyPatch(entity, delta.properties);
                     this.grid.modules.emit('entity:changed', {
                         id: entity.id,
                         entity,
@@ -1644,6 +1707,7 @@ export class SpaceManager {
                 if (delta.position) target.data.position = delta.position;
                 if (delta.rotation) target.data.rotation = delta.rotation;
                 if (delta.scale) target.data.scale = delta.scale;
+                this._applyEntityPropertyPatch(target, delta.properties);
             }
         }
 
@@ -1773,7 +1837,8 @@ export class SpaceManager {
             entityId: data.entityId,
             position: data.position,
             rotation: data.rotation,
-            scale: data.scale
+            scale: data.scale,
+            properties: data.properties
         };
 
         const applied = this.layerEntities.has(layerId)
@@ -1791,7 +1856,8 @@ export class SpaceManager {
             entityId: delta.entityId,
             position: delta.position,
             rotation: delta.rotation,
-            scale: delta.scale
+            scale: delta.scale,
+            properties: delta.properties
         }, {
             context: 'layer',
             ownerPublicKey: myPublicKey,
@@ -2537,12 +2603,14 @@ export class SpaceManager {
                 if (delta.position) target.data.position = delta.position;
                 if (delta.rotation) target.data.rotation = delta.rotation;
                 if (delta.scale) target.data.scale = delta.scale;
+                this._applyEntityPropertyPatch(target, delta.properties);
             } else {
                 // Baseline entity from the space definition — keep a transform override.
                 state.overrides[delta.entityId] = {
                     position: delta.position || state.overrides[delta.entityId]?.position,
                     rotation: delta.rotation || state.overrides[delta.entityId]?.rotation,
-                    scale: delta.scale || state.overrides[delta.entityId]?.scale
+                    scale: delta.scale || state.overrides[delta.entityId]?.scale,
+                    properties: delta.properties || state.overrides[delta.entityId]?.properties
                 };
             }
         } else {
@@ -2596,6 +2664,7 @@ export class SpaceManager {
                 if (t?.scale) {
                     entity.scale.set(t.scale.x || 1, t.scale.y || 1, t.scale.z || 1);
                 }
+                this._applyEntityPropertyPatch(entity, t?.properties);
             }
         } finally {
             this._syncSuspendDepth--;

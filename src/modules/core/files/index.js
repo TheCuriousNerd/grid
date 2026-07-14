@@ -1,6 +1,35 @@
 import { FileManager } from './FileManager.js';
 import { FileEntity } from './entities/FileEntity.js';
 import { DirectoryEntity } from './entities/DirectoryEntity.js';
+import { applyModelOrientationToEntity, isLoopableAnimationType } from './FileTypeSupport.js';
+
+const LOOP_METHODS = [
+    'supportsAnimationLoop',
+    'animationLoops',
+    'applyAnimationLoop',
+    '_reloadImagePreview',
+    '_loadImagePreview',
+    '_createAnimatedWorldTexture',
+    '_mountAnimatedImageSource',
+    '_updateAnimatedImageTexture',
+    '_decodeAnimatedImageFrame',
+    '_disposeImagePreview'
+];
+
+// File entities intentionally survive a core.files reload. Refresh the small
+// method surface needed by the loop feature so already-spawned videos/GIFs do
+// not keep the previous module definition's behavior.
+export function refreshAnimationLoopBehavior(entity) {
+    if (entity?.type !== 'core:file') return false;
+    for (const method of LOOP_METHODS) {
+        entity[method] = FileEntity.prototype[method];
+    }
+    if (isLoopableAnimationType(entity.data?.mimeType, entity.data?.name)
+        && entity.data.loopAnimation === undefined) {
+        entity.data.loopAnimation = false;
+    }
+    return true;
+}
 
 export default {
     async onLoad(grid, ctx) {
@@ -55,6 +84,21 @@ export default {
                 { automatic: transfer.automatic === true });
         }
 
+        // File entities intentionally survive a core.files hot reload. Apply
+        // the current axis policy to those stale instances now and whenever
+        // a synchronized property patch changes their metadata.
+        this._orientationChanged = ({ entity } = {}) => {
+            if (entity?.type === 'core:file') applyModelOrientationToEntity(entity);
+        };
+        grid.modules.on('entity:changed', this._orientationChanged);
+        for (const entity of entities?.api?.getAll?.() || []) {
+            if (entity?.type === 'core:file') {
+                applyModelOrientationToEntity(entity);
+                refreshAnimationLoopBehavior(entity);
+                if (!entity._previewLoading) entity.applyAnimationLoop();
+            }
+        }
+
         // Bind API methods
         this.api.spawnFileEntity = this.api.spawnFileEntity.bind(this);
         this.api.spawnDirectoryEntity = this.api.spawnDirectoryEntity.bind(this);
@@ -80,6 +124,7 @@ export default {
         this.api.clearOldRemoteData = this.api.clearOldRemoteData.bind(this);
         this.api.getDownloadCachePolicy = this.api.getDownloadCachePolicy.bind(this);
         this.api.setDownloadCachePolicy = this.api.setDownloadCachePolicy.bind(this);
+        this.api.applyAnimationLoop = this.api.applyAnimationLoop.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
     },
@@ -107,6 +152,7 @@ export default {
             : null;
         this.manager?.destroy?.({ reloading });
         this.manager = null;
+        this._orientationChanged = null;
         if (state) return state;
     },
 
@@ -210,6 +256,15 @@ export default {
 
         async setDownloadCachePolicy(policy, options = {}) {
             return await this.manager.setDownloadCachePolicy(policy, options);
+        },
+
+        // Apply with the current module definition even when the entity itself
+        // survived a core.files hot reload with an older prototype.
+        applyAnimationLoop(fileId) {
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+            if (!refreshAnimationLoopBehavior(entity)) return false;
+            entity.applyAnimationLoop();
+            return true;
         },
 
         // Event listeners

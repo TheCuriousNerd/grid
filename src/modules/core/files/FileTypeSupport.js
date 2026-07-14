@@ -5,6 +5,28 @@ const GENERIC_MIME_TYPES = new Set([
     'binary/octet-stream'
 ]);
 
+export const MODEL_UP_AXES = Object.freeze(['auto', 'y-up', 'z-up']);
+const MODEL_UP_AXIS_SET = new Set(MODEL_UP_AXES);
+const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'fbx', 'stl', 'ply']);
+// glTF is Y-up by specification and Three's FBX loader expects the file's
+// authored transforms. These axisless mesh formats are commonly Z-up in the
+// CAD/content pipeline used with Grid, so Auto applies the historical -90°
+// correction only to them. The Properties override handles exceptions.
+const AUTO_Z_UP_MODEL_EXTENSIONS = new Set(['obj', 'stl', 'ply']);
+const AUTO_Z_UP_MODEL_MIME_TYPES = new Set(['model/obj', 'model/stl', 'model/ply']);
+const AUTO_Y_UP_MODEL_MIME_TYPES = new Set([
+    'model/gltf-binary',
+    'model/gltf+json',
+    'model/fbx'
+]);
+
+const GIF_LOOP_APPLICATION_IDS = new Set(['NETSCAPE2.0', 'ANIMEXTS1.0']);
+const GIF_INFINITE_LOOP_EXTENSION = Uint8Array.from([
+    0x21, 0xff, 0x0b,
+    ...new TextEncoder().encode('NETSCAPE2.0'),
+    0x03, 0x01, 0x00, 0x00, 0x00
+]);
+
 const MIME_TYPES_BY_EXTENSION = Object.freeze({
     // Documents
     pdf: 'application/pdf',
@@ -104,6 +126,93 @@ export function resolveMimeType(mimeType, filename) {
     return GENERIC_MIME_TYPES.has(declared) ? getMimeType(filename) : declared;
 }
 
+export function isGifType(mimeType, filename) {
+    return resolveMimeType(mimeType, filename) === 'image/gif' || extensionOf(filename) === 'gif';
+}
+
+export function isLoopableAnimationType(mimeType, filename) {
+    return resolveMimeType(mimeType, filename).startsWith('video/') || isGifType(mimeType, filename);
+}
+
+export function is3DModelType(mimeType, filename) {
+    const resolved = resolveMimeType(mimeType, filename);
+    return resolved.startsWith('model/') || MODEL_EXTENSIONS.has(extensionOf(filename));
+}
+
+// New imports opt into model-local normalization. Missing modelUpAxis is
+// intentionally distinct from Auto: it identifies legacy entities whose
+// saved world rotation may already contain the manual -90° correction.
+export function getDefaultModelUpAxis(mimeType, filename) {
+    return is3DModelType(mimeType, filename) ? 'auto' : null;
+}
+
+export function normalizeModelUpAxis(value) {
+    return MODEL_UP_AXIS_SET.has(value) ? value : 'auto';
+}
+
+export function resolveModelUpAxis(mimeType, filename, value = 'auto') {
+    if (!is3DModelType(mimeType, filename)) return null;
+    const requested = normalizeModelUpAxis(value);
+    if (requested !== 'auto') return requested;
+    const resolvedMimeType = resolveMimeType(mimeType, filename);
+    if (AUTO_Z_UP_MODEL_MIME_TYPES.has(resolvedMimeType)) return 'z-up';
+    if (AUTO_Y_UP_MODEL_MIME_TYPES.has(resolvedMimeType)) return 'y-up';
+    return AUTO_Z_UP_MODEL_EXTENSIONS.has(extensionOf(filename)) ? 'z-up' : 'y-up';
+}
+
+function anglesEquivalent(a, b, epsilon = 1e-5) {
+    const delta = Math.atan2(Math.sin((a || 0) - (b || 0)), Math.cos((a || 0) - (b || 0)));
+    return Math.abs(delta) <= epsilon;
+}
+
+// Folder/inventory metadata does not carry a world transform. When moving a
+// legacy model into one of those containers, preserve the common manual axis
+// correction as explicit metadata instead of losing it on the next spawn.
+export function getPortableModelUpAxis(mimeType, filename, modelUpAxis, rotation = null) {
+    if (!is3DModelType(mimeType, filename)) return null;
+    if (modelUpAxis !== undefined && modelUpAxis !== null) {
+        return normalizeModelUpAxis(modelUpAxis);
+    }
+    if (rotation
+        && anglesEquivalent(rotation.y, 0)
+        && anglesEquivalent(rotation.z, 0)) {
+        if (anglesEquivalent(rotation.x, -Math.PI / 2)) return 'z-up';
+        if (anglesEquivalent(rotation.x, 0)) return 'y-up';
+    }
+    return 'auto';
+}
+
+// Return the hidden asset-space transform, never the entity/world transform.
+// Undefined/null means legacy data and deliberately receives no correction.
+export function getModelOrientationCorrection(mimeType, filename, modelUpAxis) {
+    if (modelUpAxis === undefined || modelUpAxis === null) return null;
+    const resolved = resolveModelUpAxis(mimeType, filename, modelUpAxis);
+    if (!resolved) return null;
+    return {
+        x: resolved === 'z-up' ? -Math.PI / 2 : 0,
+        y: 0,
+        z: 0
+    };
+}
+
+// Keep this usable from core.files and core.ui so hot-reload-surviving file
+// entities can receive the current policy even when their prototype is stale.
+export function applyModelOrientationToEntity(entity) {
+    if (!entity?.modelGroup) return null;
+    const correction = getModelOrientationCorrection(
+        entity.data?.mimeType,
+        entity.data?.name,
+        entity.data?.modelUpAxis
+    );
+    entity.modelGroup.rotation.set(
+        correction?.x || 0,
+        correction?.y || 0,
+        correction?.z || 0
+    );
+    entity.nameTag?.refreshBounds?.(entity.mesh);
+    return correction;
+}
+
 function isPngSignature(bytes) {
     const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
     return signature.every((byte, index) => bytes[index] === byte);
@@ -111,6 +220,117 @@ function isPngSignature(bytes) {
 
 function fourCC(bytes, offset) {
     return String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
+}
+
+function skipGifSubBlocks(bytes, offset) {
+    while (offset < bytes.length) {
+        const size = bytes[offset++];
+        if (size === 0) return offset;
+        if (offset + size > bytes.length) return null;
+        offset += size;
+    }
+    return null;
+}
+
+// Locate the GIF block stream and any recognized animation-loop extensions.
+// Parsing block boundaries avoids accidentally matching NETSCAPE2.0 inside
+// compressed image bytes.
+function inspectGifLoopExtensions(bytes) {
+    if (bytes.length < 13 || fourCC(bytes, 0) !== 'GIF8') return null;
+
+    const packed = bytes[10];
+    const globalColorTableSize = (packed & 0x80)
+        ? 3 * (2 ** ((packed & 0x07) + 1))
+        : 0;
+    const dataOffset = 13 + globalColorTableSize;
+    if (dataOffset > bytes.length) return null;
+
+    const loopExtensions = [];
+    let offset = dataOffset;
+    while (offset < bytes.length) {
+        const marker = bytes[offset];
+        if (marker === 0x3b) break; // trailer
+
+        if (marker === 0x21) { // extension
+            if (offset + 2 >= bytes.length) return null;
+            const label = bytes[offset + 1];
+            const firstBlockOffset = offset + 2;
+            const firstBlockSize = bytes[firstBlockOffset];
+            if (label === 0xff && firstBlockSize === 11
+                && firstBlockOffset + 12 <= bytes.length) {
+                const idOffset = firstBlockOffset + 1;
+                const id = String.fromCharCode(...bytes.subarray(idOffset, idOffset + 11));
+                const loopBlockOffset = idOffset + 11;
+                if (GIF_LOOP_APPLICATION_IDS.has(id)
+                    && loopBlockOffset + 4 < bytes.length
+                    && bytes[loopBlockOffset] >= 3
+                    && bytes[loopBlockOffset + 1] === 1) {
+                    loopExtensions.push({
+                        idOffset,
+                        countOffset: loopBlockOffset + 2
+                    });
+                }
+            }
+
+            offset = skipGifSubBlocks(bytes, firstBlockOffset);
+            if (offset === null) return null;
+            continue;
+        }
+
+        if (marker === 0x2c) { // image descriptor
+            if (offset + 10 > bytes.length) return null;
+            const imagePacked = bytes[offset + 9];
+            const localColorTableSize = (imagePacked & 0x80)
+                ? 3 * (2 ** ((imagePacked & 0x07) + 1))
+                : 0;
+            const imageDataOffset = offset + 10 + localColorTableSize;
+            if (imageDataOffset >= bytes.length) return null;
+            offset = skipGifSubBlocks(bytes, imageDataOffset + 1); // skip LZW minimum code size
+            if (offset === null) return null;
+            continue;
+        }
+
+        return null;
+    }
+
+    return { dataOffset, loopExtensions };
+}
+
+// Browsers do not expose a loop property for HTMLImageElement. Rewrite only
+// the GIF application extension so the browser decoder either repeats forever
+// or ignores the source file's loop instruction and plays it once.
+export async function configureGifLoop(blob, shouldLoop) {
+    if (!blob) return blob;
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const inspected = inspectGifLoopExtensions(bytes);
+    if (!inspected) return blob;
+
+    if (shouldLoop) {
+        if (inspected.loopExtensions.length) {
+            for (const extension of inspected.loopExtensions) {
+                bytes[extension.countOffset] = 0;
+                bytes[extension.countOffset + 1] = 0;
+            }
+            return new Blob([bytes], { type: blob.type || 'image/gif' });
+        }
+
+        // Application extensions were added in GIF89a. Upgrade an otherwise
+        // valid GIF87a header before inserting the loop block.
+        if (bytes[4] === 0x37) bytes[4] = 0x39;
+        return new Blob([
+            bytes.subarray(0, inspected.dataOffset),
+            GIF_INFINITE_LOOP_EXTENSION,
+            bytes.subarray(inspected.dataOffset)
+        ], { type: blob.type || 'image/gif' });
+    }
+
+    if (!inspected.loopExtensions.length) return blob;
+    for (const extension of inspected.loopExtensions) {
+        // Keep block sizes and offsets intact, but make the application id
+        // unknown so native GIF decoders perform their default single pass.
+        bytes[extension.idOffset] = 0x58; // X
+    }
+    return new Blob([bytes], { type: blob.type || 'image/gif' });
 }
 
 async function isAnimatedPng(blob) {
@@ -175,7 +395,7 @@ export async function imageNeedsFrameUpdates(blob, { mimeType, name } = {}) {
         : fromManifest;
     const extension = extensionOf(name);
 
-    if (resolved === 'image/gif' || extension === 'gif') return true;
+    if (isGifType(resolved, name)) return true;
     if (resolved === 'image/apng' || extension === 'apng') return true;
     if (resolved === 'image/avif-sequence' || extension === 'avifs') return true;
     if (resolved === 'image/webp' || extension === 'webp') return isAnimatedWebP(blob);

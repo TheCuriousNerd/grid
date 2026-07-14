@@ -2,6 +2,15 @@ import * as THREE from 'three';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { UndoHistory } from './UndoHistory.js';
 import { createFileDataView } from './FileDataView.js';
+import {
+    applyModelOrientationToEntity,
+    getModelOrientationCorrection,
+    getPortableModelUpAxis,
+    is3DModelType,
+    isLoopableAnimationType,
+    normalizeModelUpAxis,
+    resolveModelUpAxis
+} from '../files/FileTypeSupport.js';
 
 const SNAP_POSITION = 0.5;
 const SNAP_ROTATION = 15; // degrees
@@ -9,6 +18,11 @@ const SNAP_SCALE = 0.1;
 
 const GO_TO_MIN_DISTANCE = 2.25;
 const GO_TO_FRAME_PADDING = 1.15;
+
+function anglesEquivalent(a, b, epsilon = 1e-5) {
+    const delta = Math.atan2(Math.sin((a || 0) - (b || 0)), Math.cos((a || 0) - (b || 0)));
+    return Math.abs(delta) <= epsilon;
+}
 
 /**
  * Return a camera pose that frames an entity from the player's current side.
@@ -64,6 +78,54 @@ export function getGoToPose(entity, camera) {
     };
 }
 
+const MODEL_FILE_EXTENSIONS = ['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx'];
+
+// Keep double-click policy independent of the live FileEntity prototype.
+// Existing entities survive core.files hot reloads, so they may still carry
+// methods from the previous class definition until the space is rebuilt.
+export function is3DModelFileEntity(entity) {
+    if (entity?.type !== 'core:file') return false;
+    if (entity.is3DModelFile?.()) return true;
+    const mime = (entity.data?.mimeType || '').toLowerCase();
+    const name = (entity.data?.name || '').toLowerCase();
+    return MODEL_FILE_EXTENSIONS.some((ext) =>
+        mime.includes(ext) || name.endsWith(`.${ext}`));
+}
+
+export function getDefaultFileDoubleClickAction(entity) {
+    if (is3DModelFileEntity(entity)) return 'none';
+    const mime = (entity?.data?.mimeType || '').toLowerCase();
+    if (mime.startsWith('image/')) return 'hide';
+    if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/pdf') {
+        return 'viewer';
+    }
+    return 'none';
+}
+
+export function getFileDoubleClickActions(entity) {
+    if (is3DModelFileEntity(entity)) return ['none', 'toggle-model', 'viewer', 'external'];
+    const mime = (entity?.data?.mimeType || '').toLowerCase();
+    const actions = ['none'];
+    if (mime.startsWith('image/')) actions.push('hide');
+    if (mime.startsWith('image/') || mime.startsWith('text/') ||
+        mime === 'application/json' || mime === 'application/pdf') {
+        actions.push('viewer');
+    }
+    if (entity?.isMediaFile?.() || mime.startsWith('audio/') || mime.startsWith('video/')) {
+        actions.push('play');
+    }
+    actions.push('external');
+    return actions;
+}
+
+export function getFileDoubleClickAction(entity) {
+    const actions = getFileDoubleClickActions(entity);
+    const configured = entity?.data?.dblClickAction;
+    return actions.includes(configured)
+        ? configured
+        : getDefaultFileDoubleClickAction(entity);
+}
+
 /**
  * WorldInteractions - click/right-click behavior for the 3D world.
  *
@@ -93,7 +155,7 @@ export class WorldInteractions {
         this.windowManager = windowManager;
         this.moveState = null; // { entity, originalPosition, stage: 'horizontal' | 'vertical', lastX, lastY }
         this.dragState = null; // { entity, members: [{entity, offset, original}], distance, active, lastX, lastY }
-        this.boxState = null;  // { startX, startY, lastX, lastY, active, el }
+        this.boxState = null;  // { startX, startY, lastX, lastY, active, el, toggle }
         this.rotateState = null; // { entity, originalRotation }
         this.selection = new Map(); // entityId -> { entity, helper }
         this.transformClipboard = null; // { position, rotation, scale } plain objects
@@ -606,9 +668,9 @@ export class WorldInteractions {
             items.push({
                 label: isLocal ? 'Open' : 'Download',
                 icon: isLocal ? '📄' : '⬇️',
-                action: () => isLocal
-                    ? entity.open?.()
-                    : entity.onInteract?.({ type: 'dblclick' })
+                // This is an explicit action, independent of the object's
+                // configured/default double-click behavior.
+                action: () => entity.open?.()
             });
         }
 
@@ -737,7 +799,37 @@ export class WorldInteractions {
 
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
+        // Resolve file behavior here instead of through FileEntity.onInteract:
+        // live file instances survive core.files reloads and may retain the old
+        // defaults that played media or opened generic files automatically.
+        if (entity.type === 'core:file') {
+            this._onFileDoubleClick(entity);
+            return;
+        }
         entity.onInteract?.({ type: 'dblclick' });
+    }
+
+    _onFileDoubleClick(entity) {
+        const action = getFileDoubleClickAction(entity);
+        if (action === 'toggle-model') {
+            entity.data.showModel = entity.data.showModel === false;
+            entity.applyModelVisibility?.();
+            this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+            return;
+        }
+        if (action === 'hide') {
+            if (entity.imagePlane) entity.toggleImageHidden?.();
+            return;
+        }
+        if (action === 'viewer') {
+            this.grid.modules.emit?.('file:open-viewer', { entityId: entity.id });
+            return;
+        }
+        if (action === 'play') {
+            entity.togglePlayback?.();
+            return;
+        }
+        if (action === 'external') entity.open?.();
     }
 
     // --- Actions ---
@@ -1426,6 +1518,83 @@ export class WorldInteractions {
     }
 
     // Properties tab: editable transform, color and behavior flags.
+    _captureModelOrientationState(entity) {
+        return {
+            hasModelUpAxis: Object.prototype.hasOwnProperty.call(entity.data || {}, 'modelUpAxis'),
+            modelUpAxis: entity.data?.modelUpAxis,
+            rotation: {
+                x: entity.rotation.x,
+                y: entity.rotation.y,
+                z: entity.rotation.z
+            }
+        };
+    }
+
+    _applyModelOrientationState(entityId, state) {
+        const entities = this.grid.modules.get('core.entities');
+        const entity = entities?.api?.get?.(entityId);
+        if (!entity || entity.type !== 'core:file') return;
+
+        if (state.hasModelUpAxis) {
+            entity.data.modelUpAxis = normalizeModelUpAxis(state.modelUpAxis);
+        } else {
+            delete entity.data.modelUpAxis;
+        }
+        entity.rotation.set(state.rotation.x, state.rotation.y, state.rotation.z);
+        entity.mesh?.rotation?.copy?.(entity.rotation);
+        applyModelOrientationToEntity(entity);
+
+        // Expanded-folder children are transient views. Mirror the setting to
+        // their persisted metadata before committing the outer folder.
+        const parent = entity.data.parentDir
+            ? entities?.api?.get?.(entity.data.parentDir)
+            : null;
+        const meta = parent?.children?.find?.((child) => child.cid === entity.data.childId);
+        if (meta) {
+            if (state.hasModelUpAxis) meta.modelUpAxis = entity.data.modelUpAxis;
+            else delete meta.modelUpAxis;
+            parent._commitRoot?.();
+        }
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+    }
+
+    _setModelUpAxis(entity, requested) {
+        const before = this._captureModelOrientationState(entity);
+        const next = {
+            hasModelUpAxis: requested !== 'legacy',
+            modelUpAxis: requested === 'legacy' ? undefined : normalizeModelUpAxis(requested),
+            rotation: { ...before.rotation }
+        };
+
+        // Explicitly converting a legacy model absorbs the familiar pure
+        // -90°/270° X correction when it exactly matches the new local axis.
+        // More complex legacy transforms are left untouched rather than
+        // guessing at user intent.
+        if (!before.hasModelUpAxis && next.hasModelUpAxis) {
+            const correction = getModelOrientationCorrection(
+                entity.data?.mimeType,
+                entity.data?.name,
+                next.modelUpAxis
+            );
+            if (correction
+                && anglesEquivalent(before.rotation.x, correction.x)
+                && anglesEquivalent(before.rotation.y, 0)
+                && anglesEquivalent(before.rotation.z, 0)) {
+                next.rotation = { x: 0, y: 0, z: 0 };
+            }
+        }
+
+        this._applyModelOrientationState(entity.id, next);
+        const after = this._captureModelOrientationState(
+            this.grid.modules.get('core.entities')?.api?.get?.(entity.id) || entity);
+        if (JSON.stringify(before) === JSON.stringify(after)) return;
+        this.history.push({
+            label: 'model orientation',
+            undo: () => this._applyModelOrientationState(entity.id, before),
+            redo: () => this._applyModelOrientationState(entity.id, after)
+        });
+    }
+
     _buildPropertiesPane(entity) {
         const canModify = this._canLocally('entity:modify', entity.data?.owner);
         // Persists the layer (entity data included) and nudges peers with
@@ -1574,33 +1743,61 @@ export class WorldInteractions {
             addRow('Volume', volume, readout, ticks);
         }
 
+        // Videos and GIFs can opt into continuous replay. GIF looping is
+        // applied by rewriting its decoder loop extension before previewing.
+        if (entity.type === 'core:file'
+            && isLoopableAnimationType(entity.data?.mimeType, entity.data?.name)) {
+            const loopBox = document.createElement('input');
+            loopBox.type = 'checkbox';
+            loopBox.checked = entity.animationLoops?.() === true;
+            loopBox.disabled = !canModify;
+            loopBox.style.cursor = 'pointer';
+            loopBox.title = 'Continuously repeat this video or GIF animation';
+            loopBox.addEventListener('change', () => {
+                entity.data.loopAnimation = loopBox.checked;
+                const applied = this.grid.modules.get('core.files')
+                    ?.api?.applyAnimationLoop?.(entity.id);
+                if (!applied) entity.applyAnimationLoop?.();
+
+                // Expanded-folder children are transient views. Mirror the
+                // preference into their durable child metadata and commit the
+                // outer tracked folder instead of the transient entity.
+                const entities = this.grid.modules.get('core.entities');
+                const parent = entity.data.parentDir
+                    ? entities?.api?.get?.(entity.data.parentDir)
+                    : null;
+                const meta = parent?.children?.find?.((child) => child.cid === entity.data.childId);
+                if (meta) {
+                    if (loopBox.checked) meta.loopAnimation = true;
+                    else delete meta.loopAnimation;
+                    parent._commitRoot?.();
+                } else {
+                    commit();
+                }
+            });
+            addRow('Loop', loopBox);
+        }
+
         // Double-click behavior for files: which action a double left click
         // performs, per object. Options depend on what the file can do.
-        if (entity.type === 'core:file' && typeof entity.defaultDblClickAction === 'function') {
-            const mime = (entity.data.mimeType || '').toLowerCase();
+        if (entity.type === 'core:file') {
             const labels = {
+                none: 'Do nothing',
                 hide: 'Hide / show image',
+                'toggle-model': 'Show model / placeholder',
                 viewer: 'Open in space',
                 play: 'Play / pause',
                 external: 'Open externally'
             };
-            const actions = [];
-            if (mime.startsWith('image/')) actions.push('hide');
-            if (mime.startsWith('image/') || mime.startsWith('text/') ||
-                mime === 'application/json' || mime === 'application/pdf') {
-                actions.push('viewer');
-            }
-            if (entity.isMediaFile?.()) actions.push('play');
-            actions.push('external');
-
-            const fallback = entity.defaultDblClickAction();
+            const actions = getFileDoubleClickActions(entity);
+            const fallback = getDefaultFileDoubleClickAction(entity);
             const select = document.createElement('select');
             for (const action of actions) {
                 const option = new Option(
                     action === fallback ? `${labels[action]} (default)` : labels[action], action);
                 select.appendChild(option);
             }
-            select.value = entity.data.dblClickAction || fallback;
+            select.value = getFileDoubleClickAction(entity);
             select.disabled = !canModify;
             select.style.cssText =
                 'flex:1;min-width:0;background:#222;color:#eee;border:1px solid #555;' +
@@ -1627,6 +1824,34 @@ export class WorldInteractions {
                 commit();
             });
             addRow('Show model', modelBox);
+        }
+
+        if (entity.type === 'core:file'
+            && is3DModelType(entity.data.mimeType, entity.data.name)) {
+            const upAxis = document.createElement('select');
+            const legacy = entity.data.modelUpAxis === undefined;
+            if (legacy) {
+                upAxis.appendChild(new Option('Current (legacy)', 'legacy'));
+            }
+            const autoAxis = resolveModelUpAxis(
+                entity.data.mimeType,
+                entity.data.name,
+                'auto'
+            );
+            upAxis.appendChild(new Option(
+                `Auto (${autoAxis === 'z-up' ? 'Z-up' : 'Y-up'})`, 'auto'));
+            upAxis.appendChild(new Option('Y-up', 'y-up'));
+            upAxis.appendChild(new Option('Z-up', 'z-up'));
+            upAxis.value = legacy ? 'legacy' : normalizeModelUpAxis(entity.data.modelUpAxis);
+            upAxis.disabled = !canModify || entity.data.transient === true;
+            upAxis.title = entity.data.transient
+                ? 'Move this model out of its folder before changing its source up axis.'
+                : 'Source model up axis. The correction stays inside the model so object rotation can remain zero.';
+            upAxis.style.cssText =
+                'flex:1;min-width:0;background:#222;color:#eee;border:1px solid #555;' +
+                'border-radius:3px;padding:2px 4px;font:inherit;cursor:pointer;';
+            upAxis.addEventListener('change', () => this._setModelUpAxis(entity, upAxis.value));
+            addRow('Model up', upAxis);
         }
 
         // Name tag: objects with a floating name label (files, directories)
@@ -1779,6 +2004,9 @@ export class WorldInteractions {
                     makeAction(
                         () => (entity.isMediaPlaying?.() ? '⏸️ Pause' : '▶️ Play'),
                         () => entity.togglePlayback?.());
+                } else if (is3DModelFileEntity(entity)) {
+                    makeAction('🧊 Open in Space', () =>
+                        this.grid.modules.emit('file:open-viewer', { entityId: entity.id }));
                 } else if (mime.startsWith('image/') || mime.startsWith('text/') ||
                     mime === 'application/json' || mime === 'application/pdf') {
                     makeAction('🖼 Open in Space', () =>
@@ -2008,6 +2236,7 @@ export class WorldInteractions {
 
         const data = entity.data || {};
         const mime = (data.mimeType || '').toLowerCase();
+        const isModel = is3DModelFileEntity(entity);
 
         const content = document.createElement('div');
         content.style.cssText = 'display:flex;flex-direction:column;flex:1;min-height:0;height:100%;';
@@ -2057,7 +2286,14 @@ export class WorldInteractions {
             }
             const currentData = currentEntity.data || data;
             const files = getFiles();
-            const localBlob = files?.api?.getFileBlob?.(entityId) || null;
+            const currentIsModel = is3DModelFileEntity(currentEntity);
+            let localBlob = files?.api?.getFileBlob?.(entityId) || null;
+            if (currentIsModel && !localBlob) {
+                localBlob = await files?.api?.ensureBlob?.(entityId, {
+                    hash: currentData.hash,
+                    mimeType: currentData.mimeType
+                }) || null;
+            }
             const available = !!localBlob || await files?.api?.hasBlobFor?.(currentData.hash);
 
             if (!available) {
@@ -2108,12 +2344,16 @@ export class WorldInteractions {
             }
 
             clearTransferListeners();
-            content.replaceChildren();
             const directUrl = files?.api?.getBlobUrl?.(currentData.hash) || null;
             const authoritativeSize = await files?.api?.getAuthoritativeFileSize?.(entityId, currentData);
             const displaySize = authoritativeSize ?? currentData.size;
             const currentMime = (currentData.mimeType || mime).toLowerCase();
-            if (currentMime === 'application/pdf') {
+            if (currentIsModel) {
+                content.replaceChildren(status);
+                status.textContent = 'Preparing 3D preview…';
+                await this._mountModelViewer(content, currentEntity, localBlob);
+            } else if (currentMime === 'application/pdf') {
+                content.replaceChildren();
                 // Rendered with pdf.js onto canvases rather than an <iframe>:
                 // the browser's built-in PDF plugin blanks out inside CSS 3D
                 // transforms, so an iframe viewer breaks the moment the
@@ -2132,6 +2372,7 @@ export class WorldInteractions {
                     note.textContent = `Could not render PDF: ${e.message}`;
                 });
             } else if (currentMime.startsWith('image/')) {
+                content.replaceChildren();
                 if (Number(displaySize) > 64 * 1024 * 1024) {
                     const note = document.createElement('div');
                     note.textContent =
@@ -2151,6 +2392,7 @@ export class WorldInteractions {
                 img.style.cssText = 'max-width:100%;max-height:100%;margin:auto;object-fit:contain;border-radius:4px;';
                 content.appendChild(img);
             } else {
+                content.replaceChildren();
                 // Text-ish: show up to 256 KB so a giant log can't lock the UI.
                 const CAP = 256 * 1024;
                 const pre = document.createElement('pre');
@@ -2195,12 +2437,235 @@ export class WorldInteractions {
         return {
             title: data.name || 'File',
             content,
-            width: isDoc ? 560 : 480,
-            height: isDoc ? 680 : 520,
+            width: isDoc || isModel ? 560 : 480,
+            height: isDoc ? 680 : isModel ? 560 : 520,
             resizable: true,
             minWidth: 280,
             minHeight: 220
         };
+    }
+
+    async _mountModelViewer(content, entity, blob) {
+        let model = null;
+        let ownsModel = false;
+        let modelGroupClone = false;
+        if (typeof entity._parseModelBlob === 'function') {
+            model = await entity._parseModelBlob(blob);
+            ownsModel = true;
+        } else if (entity.modelGroup) {
+            // A hot-reload-surviving entity may lack the current parser but
+            // still have its already-loaded scene graph. Clone it without
+            // taking ownership of the shared geometry/material resources.
+            model = entity.modelGroup.clone(true);
+            modelGroupClone = true;
+        }
+        if (!model) throw new Error('This model could not be parsed');
+        model.visible = true;
+        // Center raw parses before the axis wrapper. The center then remains
+        // stable when an already-open viewer switches between Y-up and Z-up.
+        // modelGroup clones were centered during FileEntity preview loading.
+        if (!modelGroupClone) {
+            const rawBounds = new THREE.Box3().setFromObject(model);
+            if (!rawBounds.isEmpty()) {
+                model.position.sub(rawBounds.getCenter(new THREE.Vector3()));
+            }
+        }
+        content.replaceChildren();
+
+        const shell = document.createElement('div');
+        shell.style.cssText =
+            'position:relative;flex:1;min-height:0;overflow:hidden;border-radius:4px;' +
+            'background:radial-gradient(circle at 50% 35%,#25283a 0%,#0b0c12 70%);';
+        const canvas = document.createElement('canvas');
+        canvas.style.cssText = 'display:block;width:100%;height:100%;touch-action:none;cursor:grab;';
+        canvas.setAttribute('aria-label', `Interactive 3D preview of ${entity.data?.name || 'model'}`);
+        canvas.setAttribute('data-grid-window-wheel-control', 'true');
+        shell.appendChild(canvas);
+
+        let autoSpin = true;
+        const spinButton = document.createElement('button');
+        spinButton.type = 'button';
+        spinButton.style.cssText =
+            'position:absolute;right:10px;top:10px;padding:5px 9px;border-radius:4px;' +
+            'border:1px solid rgba(255,255,255,0.24);background:rgba(0,0,0,0.6);' +
+            'color:#ddd;font:11px/1.3 Inter,sans-serif;cursor:pointer;';
+        const syncSpinButton = () => {
+            spinButton.textContent = `Auto-spin: ${autoSpin ? 'On' : 'Off'}`;
+            spinButton.setAttribute('aria-pressed', String(autoSpin));
+        };
+        spinButton.addEventListener('click', (event) => {
+            event.stopPropagation();
+            autoSpin = !autoSpin;
+            syncSpinButton();
+        });
+        syncSpinButton();
+        shell.appendChild(spinButton);
+
+        const hint = document.createElement('div');
+        hint.textContent = 'Drag to rotate · Scroll to zoom';
+        hint.style.cssText =
+            'position:absolute;left:50%;bottom:10px;transform:translateX(-50%);' +
+            'padding:4px 8px;border-radius:12px;background:rgba(0,0,0,0.55);' +
+            'color:#bbb;font:11px/1.3 Inter,sans-serif;pointer-events:none;white-space:nowrap;';
+        shell.appendChild(hint);
+        content.appendChild(shell);
+
+        let renderer;
+        try {
+            renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+        } catch (error) {
+            if (ownsModel) this._disposeModelViewerObject(model);
+            throw error;
+        }
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 100);
+        camera.position.set(0, 0, 3.2);
+        scene.add(new THREE.HemisphereLight(0xffffff, 0x24263a, 0.7));
+        const key = new THREE.DirectionalLight(0xffffff, 1.5);
+        key.position.set(3, 4, 5);
+        scene.add(key);
+        const rim = new THREE.DirectionalLight(0x8aa4ff, 0.6);
+        rim.position.set(-4, 1, -3);
+        scene.add(rim);
+
+        // Fresh parses are raw and need an asset-space wrapper. A hot-reload
+        // fallback clone of modelGroup already owns that local transform, so
+        // the clone itself is the target and must not be corrected twice.
+        const assetOrientation = modelGroupClone ? model : new THREE.Group();
+        if (!modelGroupClone) assetOrientation.add(model);
+
+        // Explicitly normalized models show the upright asset independent of
+        // world placement. Legacy models keep the former viewer behavior and
+        // use their saved world rotation, which may hold the manual -90° fix.
+        const orientation = new THREE.Group();
+        orientation.add(assetOrientation);
+        const syncViewerOrientation = () => {
+            const legacy = entity.data?.modelUpAxis === undefined;
+            const correction = getModelOrientationCorrection(
+                entity.data?.mimeType,
+                entity.data?.name,
+                entity.data?.modelUpAxis
+            );
+            assetOrientation.rotation.set(
+                correction?.x || 0,
+                correction?.y || 0,
+                correction?.z || 0
+            );
+            orientation.rotation.set(
+                legacy ? (Number(entity.rotation?.x) || 0) : 0,
+                legacy ? (Number(entity.rotation?.y) || 0) : 0,
+                legacy ? (Number(entity.rotation?.z) || 0) : 0
+            );
+        };
+        syncViewerOrientation();
+        const pivot = new THREE.Group();
+        pivot.add(orientation);
+        scene.add(pivot);
+        const bounds = new THREE.Box3().setFromObject(orientation);
+        let cameraDistance = 3.2;
+        if (!bounds.isEmpty()) {
+            const size = bounds.getSize(new THREE.Vector3());
+            const radius = bounds.getBoundingSphere(new THREE.Sphere()).radius;
+            const maxDimension = Math.max(size.x, size.y, size.z);
+            if (maxDimension > 0) {
+                const scale = 2 / maxDimension;
+                pivot.scale.setScalar(scale);
+                const halfFov = THREE.MathUtils.degToRad(camera.fov / 2);
+                cameraDistance = Math.max(1.5, (radius * scale) / Math.sin(halfFov) * 1.15);
+            }
+        }
+        camera.position.z = cameraDistance;
+        const minimumDistance = Math.max(1.2, cameraDistance * 0.45);
+        const maximumDistance = cameraDistance * 3;
+
+        let dragging = false;
+        let previousX = 0;
+        let previousY = 0;
+        const onPointerDown = (event) => {
+            dragging = true;
+            previousX = event.clientX;
+            previousY = event.clientY;
+            canvas.style.cursor = 'grabbing';
+            canvas.setPointerCapture?.(event.pointerId);
+        };
+        const onPointerMove = (event) => {
+            if (!dragging) return;
+            pivot.rotation.y += (event.clientX - previousX) * 0.01;
+            pivot.rotation.x = THREE.MathUtils.clamp(
+                pivot.rotation.x + (event.clientY - previousY) * 0.01,
+                -Math.PI / 2,
+                Math.PI / 2
+            );
+            previousX = event.clientX;
+            previousY = event.clientY;
+        };
+        const onPointerUp = (event) => {
+            dragging = false;
+            canvas.style.cursor = 'grab';
+            canvas.releasePointerCapture?.(event.pointerId);
+        };
+        const onWheel = (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            camera.position.z = THREE.MathUtils.clamp(
+                camera.position.z + event.deltaY * 0.004,
+                minimumDistance,
+                maximumDistance
+            );
+        };
+        canvas.addEventListener('pointerdown', onPointerDown);
+        canvas.addEventListener('pointermove', onPointerMove);
+        canvas.addEventListener('pointerup', onPointerUp);
+        canvas.addEventListener('pointercancel', onPointerUp);
+        canvas.addEventListener('wheel', onWheel, { passive: false });
+
+        const resize = () => {
+            const width = Math.max(1, shell.clientWidth);
+            const height = Math.max(1, shell.clientHeight);
+            renderer.setSize(width, height, false);
+            camera.aspect = width / height;
+            camera.updateProjectionMatrix();
+        };
+        const observer = new ResizeObserver(resize);
+        observer.observe(shell);
+        resize();
+
+        let frame = 0;
+        let cleaned = false;
+        const cleanup = () => {
+            if (cleaned) return;
+            cleaned = true;
+            cancelAnimationFrame(frame);
+            observer.disconnect();
+            renderer.dispose();
+            if (ownsModel) this._disposeModelViewerObject(model);
+        };
+        const animate = () => {
+            if (!shell.isConnected) {
+                cleanup();
+                return;
+            }
+            syncViewerOrientation();
+            if (autoSpin && !dragging) pivot.rotation.y += 0.003;
+            renderer.render(scene, camera);
+            frame = requestAnimationFrame(animate);
+        };
+        frame = requestAnimationFrame(animate);
+    }
+
+    _disposeModelViewerObject(model) {
+        model?.traverse?.((object) => {
+            object.geometry?.dispose?.();
+            const materials = Array.isArray(object.material) ? object.material : [object.material];
+            for (const material of materials) {
+                if (!material) continue;
+                for (const value of Object.values(material)) value?.isTexture && value.dispose?.();
+                material.dispose?.();
+            }
+        });
     }
 
     // Render PDF pages onto canvases with pdf.js (dynamically imported so
@@ -2981,6 +3446,14 @@ export class WorldInteractions {
         } else {
             meta.size = data.size;
             meta.mimeType = data.mimeType;
+            const modelUpAxis = getPortableModelUpAxis(
+                data.mimeType,
+                meta.name,
+                data.modelUpAxis,
+                entity.rotation
+            );
+            if (modelUpAxis) meta.modelUpAxis = modelUpAxis;
+            if (data.loopAnimation === true) meta.loopAnimation = true;
             meta.hash = data.hash || null;
             meta.lastModified = data.lastModified;
         }
@@ -3309,7 +3782,7 @@ export class WorldInteractions {
     }
 
     // --- Box selection: left-drag on empty space selects entities ---
-    _onWorldMouseDown({ screenX, screenY }) {
+    _onWorldMouseDown({ screenX, screenY, shift = false }) {
         if (this.moveState || this.dragState || this.boxState || this.rotateState || this._gizmoBusy()) return;
 
         this.boxState = {
@@ -3318,7 +3791,8 @@ export class WorldInteractions {
             lastX: screenX,
             lastY: screenY,
             active: false,
-            el: null
+            el: null,
+            toggle: shift
         };
 
         window.addEventListener('mousemove', this._onBoxMouseMove);
@@ -3356,10 +3830,12 @@ export class WorldInteractions {
 
         const box = this.boxState;
         this._endBoxSelect();
+        const toggle = box.toggle || event.shiftKey === true;
 
         if (!box.active) {
-            // Plain click on empty space drops the current selection.
-            this._clearSelection();
+            // Plain click on empty space drops the current selection; a
+            // Shift-click preserves it when a marquee never activates.
+            if (!toggle) this._clearSelection();
             return;
         }
 
@@ -3371,7 +3847,8 @@ export class WorldInteractions {
             Math.min(box.startX, box.lastX),
             Math.min(box.startY, box.lastY),
             Math.max(box.startX, box.lastX),
-            Math.max(box.startY, box.lastY)
+            Math.max(box.startY, box.lastY),
+            { toggle }
         );
     }
 
@@ -3389,8 +3866,8 @@ export class WorldInteractions {
         window.removeEventListener('keydown', this._onBoxKeyDown, true);
     }
 
-    _selectInRect(minX, minY, maxX, maxY) {
-        this._clearSelection();
+    _selectInRect(minX, minY, maxX, maxY, { toggle = false } = {}) {
+        if (!toggle) this._clearSelection();
 
         const scene = this.grid.modules.get('core.scene');
         const entities = this.grid.modules.get('core.entities');
@@ -3406,6 +3883,11 @@ export class WorldInteractions {
             const sx = (v.x + 1) / 2 * window.innerWidth;
             const sy = (-v.y + 1) / 2 * window.innerHeight;
             if (sx < minX || sx > maxX || sy < minY || sy > maxY) continue;
+
+            if (toggle && this.selection.has(entity.id)) {
+                this._deselect(entity.id);
+                continue;
+            }
 
             const helper = new THREE.BoxHelper(entity.mesh, 0x44aaff);
             scene.scene.add(helper);

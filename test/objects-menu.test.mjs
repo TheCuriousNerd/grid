@@ -14,9 +14,16 @@ import {
     sortObjectMenuEntities
 } from '../src/modules/core/ui/ObjectsMenu.js';
 import { ContextMenu } from '../src/modules/core/ui/ContextMenu.js';
-import { WorldInteractions, getGoToPose } from '../src/modules/core/ui/WorldInteractions.js';
+import {
+    WorldInteractions,
+    getDefaultFileDoubleClickAction,
+    getFileDoubleClickAction,
+    getFileDoubleClickActions,
+    getGoToPose
+} from '../src/modules/core/ui/WorldInteractions.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 
 class FakeClassList {
     constructor(element) {
@@ -710,6 +717,334 @@ test('Go To frames the entity from the current side and looks at its center', ()
     assert.ok(forward.distanceTo(towardTarget) < 1e-9);
     assert.deepEqual(scene.velocity.toArray(), [0, 0, 0]);
     assert.deepEqual(scene.freeLookDelta, { x: 0, y: 0 });
+});
+
+test('shift box selection toggles selected objects while adding unselected objects', async (t) => {
+    const harness = createHarness(t);
+    globalThis.window.innerWidth = 100;
+    globalThis.window.innerHeight = 100;
+    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1000);
+    camera.position.set(0, 0, 10);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+
+    const scene = new THREE.Scene();
+    const makeSelectable = (id, x) => {
+        const position = new THREE.Vector3(x, 0, 0);
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+        mesh.position.copy(position);
+        scene.add(mesh);
+        return { id, type: 'core:cube', data: {}, position, mesh };
+    };
+    const left = makeSelectable('left', -2);
+    const middle = makeSelectable('middle', 0);
+    const right = makeSelectable('right', 2);
+    harness.state.entities.push(left, middle, right);
+    harness.modulesById.set('core.scene', { camera, scene });
+
+    const screenX = (entity) => (entity.position.clone().project(camera).x + 1) * 50;
+    const interactions = new WorldInteractions(harness.grid);
+    globalThis.window.addEventListener = () => {};
+    globalThis.window.removeEventListener = () => {};
+
+    interactions._selectInRect(screenX(left) - 2, 0, screenX(middle) + 2, 100);
+    assert.deepEqual([...interactions.selection.keys()], ['left', 'middle']);
+
+    // The gesture remembers Shift from mouse-down, so releasing the key just
+    // before mouse-up still applies toggle semantics to the completed box.
+    interactions._onWorldMouseDown({
+        screenX: screenX(middle) - 2,
+        screenY: 0,
+        shift: true
+    });
+    interactions._onBoxMouseMove({ clientX: screenX(right) + 2, clientY: 100 });
+    interactions._onBoxMouseUp({ button: 0, shiftKey: false });
+    assert.deepEqual([...interactions.selection.keys()], ['left', 'right']);
+
+    interactions._clearSelection();
+    for (const entity of [left, middle, right]) entity.mesh.geometry.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+});
+
+test('model double-click policy exposes deliberate actions and bypasses stale methods', () => {
+    const calls = { stale: 0, visibility: 0, commits: 0, viewer: 0, open: 0 };
+    const model = {
+        id: 'legacy-model',
+        type: 'core:file',
+        data: {
+            name: 'legacy.glb',
+            mimeType: 'model/gltf-binary',
+            showModel: true
+        },
+        applyModelVisibility: () => { calls.visibility += 1; },
+        open: () => { calls.open += 1; }
+    };
+
+    assert.deepEqual(
+        getFileDoubleClickActions(model),
+        ['none', 'toggle-model', 'viewer', 'external']
+    );
+    assert.equal(getDefaultFileDoubleClickAction(model), 'none');
+    assert.equal(getFileDoubleClickAction(model), 'none');
+
+    model.onInteract = () => { calls.stale += 1; };
+    const folder = {
+        id: 'folder',
+        type: 'core:directory',
+        data: {},
+        onInteract: () => { folder.interactions += 1; },
+        interactions: 0
+    };
+    let current = model;
+    const interactions = new WorldInteractions({
+        modules: {
+            get: (id) => {
+                if (id === 'core.entities') return { api: { get: () => current } };
+                if (id === 'core.spaces') {
+                    return { api: { commitEntityTransform: () => { calls.commits += 1; } } };
+                }
+                return null;
+            },
+            emit: () => { calls.viewer += 1; }
+        }
+    });
+
+    interactions._onEntityDoubleClick({ entityId: model.id });
+    model.data.dblClickAction = 'toggle-model';
+    interactions._onEntityDoubleClick({ entityId: model.id });
+    model.data.dblClickAction = 'viewer';
+    interactions._onEntityDoubleClick({ entityId: model.id });
+    model.data.dblClickAction = 'external';
+    interactions._onEntityDoubleClick({ entityId: model.id });
+    assert.deepEqual(calls, { stale: 0, visibility: 1, commits: 1, viewer: 1, open: 1 });
+    assert.equal(model.data.showModel, false);
+
+    current = folder;
+    interactions._onEntityDoubleClick({ entityId: folder.id });
+    assert.equal(folder.interactions, 1);
+});
+
+test('model up-axis property absorbs a legacy correction and undo restores both layers', async (t) => {
+    const harness = createHarness(t);
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(text, value) {
+        const option = harness.document.createElement('option');
+        option.textContent = text;
+        option.value = value;
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+
+    const model = {
+        id: 'legacy-model',
+        type: 'core:file',
+        data: {
+            name: 'legacy.obj',
+            mimeType: 'model/obj'
+        },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(-Math.PI / 2, 0, 0),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group(),
+        modelGroup: new THREE.Group(),
+        applyModelVisibility() {}
+    };
+    model.mesh.add(model.modelGroup);
+    let commits = 0;
+    harness.modulesById.get('core.entities').api.get = () => model;
+    harness.modulesById.set('core.spaces', {
+        api: {
+            commitEntityTransform() { commits++; }
+        }
+    });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(model);
+    const axisRow = pane.children.find((row) => row.children[0]?.textContent === 'Model up');
+    assert.ok(axisRow);
+    const select = axisRow.children[1];
+    assert.deepEqual(select.children.map((option) => option.textContent), [
+        'Current (legacy)', 'Auto (Z-up)', 'Y-up', 'Z-up'
+    ]);
+
+    select.value = 'auto';
+    select.dispatch('change');
+    assert.equal(model.data.modelUpAxis, 'auto');
+    assert.ok(Math.abs(model.rotation.x) < 1e-9);
+    assert.equal(model.modelGroup.rotation.x, -Math.PI / 2);
+    assert.equal(commits, 1);
+
+    await interactions.history.undo();
+    assert.equal(Object.prototype.hasOwnProperty.call(model.data, 'modelUpAxis'), false);
+    assert.equal(model.rotation.x, -Math.PI / 2);
+    assert.ok(Math.abs(model.modelGroup.rotation.x) < 1e-9);
+
+    await interactions.history.redo();
+    assert.equal(model.data.modelUpAxis, 'auto');
+    assert.ok(Math.abs(model.rotation.x) < 1e-9);
+    assert.equal(model.modelGroup.rotation.x, -Math.PI / 2);
+});
+
+test('GIF properties expose a persisted loop toggle', (t) => {
+    const harness = createHarness(t);
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(text, value) {
+        const option = harness.document.createElement('option');
+        option.textContent = text;
+        option.value = value;
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+
+    let loopUpdates = 0;
+    const commits = [];
+    const gifEntity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'animation-gif',
+        type: 'core:file',
+        data: {
+            name: 'animation.gif',
+            mimeType: 'image/gif',
+            loopAnimation: false
+        },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group(),
+        applyAnimationLoop() { loopUpdates++; }
+    });
+    harness.modulesById.set('core.spaces', {
+        api: {
+            commitEntityTransform(entityId, properties) {
+                commits.push({ entityId, properties });
+            }
+        }
+    });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(gifEntity);
+    const loopRow = pane.children.find((row) => row.children[0]?.textContent === 'Loop');
+    assert.ok(loopRow);
+    const checkbox = loopRow.children[1];
+    assert.equal(checkbox.checked, false);
+
+    checkbox.checked = true;
+    checkbox.dispatch('change');
+    assert.equal(gifEntity.data.loopAnimation, true);
+    assert.equal(loopUpdates, 1);
+    assert.equal(commits.length, 1);
+    assert.equal(commits[0].entityId, gifEntity.id);
+
+    const childMeta = { cid: 'child-gif', name: 'animation.gif', loopAnimation: true };
+    const parent = {
+        id: 'folder',
+        data: {},
+        children: [childMeta],
+        _commitRoot() {
+            harness.modulesById.get('core.spaces').api.commitEntityTransform(this.id);
+        }
+    };
+    gifEntity.data.parentDir = parent.id;
+    gifEntity.data.childId = childMeta.cid;
+    harness.modulesById.get('core.entities').api.get = (id) => id === parent.id ? parent : null;
+
+    checkbox.checked = false;
+    checkbox.dispatch('change');
+    assert.equal(Object.prototype.hasOwnProperty.call(childMeta, 'loopAnimation'), false);
+    assert.equal(commits.length, 2);
+    assert.equal(commits[1].entityId, parent.id);
+});
+
+test('runtime double-click policy bypasses stale file defaults', () => {
+    const calls = [];
+    const makeFile = (data, methods = {}) => ({
+        id: data.name,
+        type: 'core:file',
+        data,
+        // Simulate the pre-change instance method that survived core.files HMR.
+        onInteract: () => calls.push(`stale:${data.name}`),
+        ...methods
+    });
+    const media = makeFile({ name: 'song.mp3', mimeType: 'audio/mpeg' }, {
+        togglePlayback: () => calls.push('play')
+    });
+    const generic = makeFile({ name: 'archive.zip', mimeType: 'application/zip' }, {
+        open: () => calls.push('open')
+    });
+    const external = makeFile({
+        name: 'explicit.zip',
+        mimeType: 'application/zip',
+        dblClickAction: 'external'
+    }, { open: () => calls.push('external') });
+    let current = media;
+    const interactions = new WorldInteractions({
+        modules: {
+            get: () => ({ api: { get: () => current } }),
+            emit: () => calls.push('viewer')
+        }
+    });
+
+    interactions._onEntityDoubleClick({ entityId: media.id });
+    current = generic;
+    interactions._onEntityDoubleClick({ entityId: generic.id });
+    current = external;
+    interactions._onEntityDoubleClick({ entityId: external.id });
+
+    assert.deepEqual(calls, ['external']);
+});
+
+test('stale file objects still receive type-appropriate double-click choices', () => {
+    const media = {
+        type: 'core:file',
+        data: { name: 'clip.mp4', mimeType: 'video/mp4' }
+    };
+    const generic = {
+        type: 'core:file',
+        data: { name: 'archive.zip', mimeType: 'application/zip' }
+    };
+
+    assert.deepEqual(getFileDoubleClickActions(media), ['none', 'play', 'external']);
+    assert.equal(getFileDoubleClickAction(media), 'none');
+    assert.deepEqual(getFileDoubleClickActions(generic), ['none', 'external']);
+    assert.equal(getFileDoubleClickAction(generic), 'none');
+});
+
+test('model file viewers route local bytes through the interactive 3D preview', async (t) => {
+    const model = {
+        id: 'model-file',
+        type: 'core:file',
+        data: {
+            name: 'preview.obj',
+            mimeType: 'model/obj',
+            hash: 'abc123'
+        }
+    };
+    const harness = createHarness(t, { entities: [model], activeIds: [model.id] });
+    harness.modulesById.get('core.entities').api.get = () => model;
+    const blob = new Blob(['o Preview\nv 0 0 0\n'], { type: 'model/obj' });
+    harness.modulesById.set('core.files', {
+        api: { ensureBlob: async () => blob }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    let mounted = null;
+    interactions._mountModelViewer = async (content, entity, receivedBlob) => {
+        mounted = { content, entity, blob: receivedBlob };
+    };
+
+    const options = interactions._buildFileViewerOptions(model.id);
+    harness.document.body.appendChild(options.content);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(options.width, 560);
+    assert.equal(options.height, 560);
+    assert.equal(mounted?.entity, model);
+    assert.equal(mounted?.blob, blob);
 });
 
 test('spawn refresh waits for spaces to record layer membership', async (t) => {

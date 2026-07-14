@@ -655,6 +655,13 @@ export class WindowManager {
 
         for (const win of this.windows) {
             if (!win.entityId || !win.el.contains(hit)) continue;
+            // Interactive controls such as the 3D model viewer own their
+            // wheel gesture. Prevent the browser default here but let the
+            // event reach the target, whose handler stops it before the world.
+            if (hit.getAttribute?.('data-grid-window-wheel-control') === 'true') {
+                e.preventDefault();
+                return;
+            }
             let node = hit;
             while (node && node !== win.el.parentElement) {
                 if (node.scrollHeight > node.clientHeight + 1 &&
