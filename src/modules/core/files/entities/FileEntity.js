@@ -13,6 +13,7 @@ import {
     imageNeedsFrameUpdates,
     isGifType,
     isLoopableAnimationType,
+    normalizeAnimationSpeed,
     normalizeModelUpAxis,
     resolveMimeType
 } from '../FileTypeSupport.js';
@@ -59,6 +60,12 @@ export class FileEntity extends Entity {
         this.data.mimeType = mimeType;
         if (this.supportsAnimationLoop() && this.data.loopAnimation === undefined) {
             this.data.loopAnimation = false;
+        }
+        if (isGifType(mimeType, this.data.name)) {
+            this.data.animationSpeed = normalizeAnimationSpeed(this.data.animationSpeed);
+        }
+        if (this.supportsBezel() && this.data.showBezel === undefined) {
+            this.data.showBezel = true;
         }
 
         // 3D model files render the imported model itself once its bytes are
@@ -218,6 +225,8 @@ export class FileEntity extends Entity {
             roughness: 0.5
         });
         const frame = new THREE.Mesh(frameGeometry, frameMaterial);
+        frame.userData.fileBezel = true;
+        this.bezelMesh = frame;
         group.add(frame);
 
         // Image placeholder (will be replaced with actual image if available)
@@ -231,6 +240,7 @@ export class FileEntity extends Entity {
         this.imagePlane.position.y = 0.03;
         this.imagePlane.rotation.x = -Math.PI / 2;
         group.add(this.imagePlane);
+        this.applyBezelVisibility();
 
         // Try to load actual image
         this._loadImagePreview();
@@ -470,7 +480,9 @@ export class FileEntity extends Entity {
 
         if (this._animatedImageDecoder) {
             if (this._animatedImageDecodePending) return;
-            this._animatedImageElapsed += Number.isFinite(deltaTime) ? Math.max(deltaTime, 0) : 0;
+            this._animatedImageElapsed += Number.isFinite(deltaTime)
+                ? Math.max(deltaTime, 0) * this.animationSpeed()
+                : 0;
             if (this._animatedImageElapsed < this._animatedImageFrameDuration) return;
 
             let nextFrame = this._animatedImageFrameIndex + 1;
@@ -606,6 +618,8 @@ export class FileEntity extends Entity {
             new THREE.BoxGeometry(0.94, 0.57, 0.05),
             new THREE.MeshStandardMaterial({ color: 0x15151d, roughness: 0.4, metalness: 0.2 })
         );
+        frame.userData.fileBezel = true;
+        this.bezelMesh = frame;
         group.add(frame);
 
         // Screen (front face); the video texture lands here on first play.
@@ -615,6 +629,7 @@ export class FileEntity extends Entity {
         );
         this.screenMesh.position.z = 0.028;
         group.add(this.screenMesh);
+        this.applyBezelVisibility();
 
         // Big translucent play affordance, hidden while playing.
         const playShape = new THREE.Shape();
@@ -736,6 +751,41 @@ export class FileEntity extends Entity {
 
     animationLoops() {
         return this.data.loopAnimation === true;
+    }
+
+    animationSpeed() {
+        return normalizeAnimationSpeed(this.data.animationSpeed);
+    }
+
+    supportsBezel() {
+        const mimeType = resolveMimeType(this.data.mimeType, this.data.name);
+        return mimeType.startsWith('image/') || mimeType.startsWith('video/');
+    }
+
+    bezelVisible() {
+        return this.data.showBezel !== false;
+    }
+
+    applyBezelVisibility() {
+        // A bezel-free object is the textured plane itself. DoubleSide keeps
+        // the reverse face visible; viewing the shared UVs from behind gives
+        // the requested horizontally flipped image/video rather than a blank
+        // or opaque backing plate.
+        const surface = this.imagePlane || this.screenMesh;
+        if (!this.bezelMesh && surface?.parent) {
+            // Entities survive core.files hot reloads. Recover the untagged
+            // frame created by an older FileEntity definition so the new
+            // property also works without respawning the object.
+            this.bezelMesh = surface.parent.children.find(
+                (child) => child.userData?.fileBezel === true
+            ) || surface.parent.children.find(
+                (child) => child !== surface && child.isMesh
+                    && child.geometry?.type === 'BoxGeometry'
+            ) || null;
+        }
+        if (this.bezelMesh) this.bezelMesh.visible = this.bezelVisible();
+        if (surface?.material) surface.material.side = THREE.DoubleSide;
+        this.nameTag?.refreshBounds?.(this.mesh);
     }
 
     applyAnimationLoop() {
