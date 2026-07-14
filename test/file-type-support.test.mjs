@@ -177,15 +177,43 @@ test('explicit non-model double-click actions still override the inert default',
     assert.equal(archive.calls.play, 0);
 });
 
-test('3D models ignore persisted double-click overrides', () => {
-    const model = makeInteractionEntity({
+test('3D models support deliberate placeholder, in-space, and external actions', () => {
+    const external = makeInteractionEntity({
         name: 'scene.glb',
         mimeType: 'model/gltf-binary',
         dblClickAction: 'external'
     });
+    external.entity.onInteract({ type: 'dblclick' });
+    assert.equal(external.calls.open, 1);
 
-    model.entity.onInteract({ type: 'dblclick' });
-    assert.deepEqual(model.calls, { open: 0, play: 0, emitted: [] });
+    const viewer = makeInteractionEntity({
+        name: 'scene.glb',
+        mimeType: 'model/gltf-binary',
+        dblClickAction: 'viewer'
+    });
+    viewer.entity.onInteract({ type: 'dblclick' });
+    assert.deepEqual(viewer.calls.emitted, [{
+        event: 'file:open-viewer',
+        payload: { entityId: 'file-1' }
+    }]);
+
+    const toggle = makeInteractionEntity({
+        name: 'scene.glb',
+        mimeType: 'model/gltf-binary',
+        dblClickAction: 'toggle-model',
+        showModel: true
+    });
+    let visibilityUpdates = 0;
+    let commits = 0;
+    toggle.entity.applyModelVisibility = () => { visibilityUpdates += 1; };
+    toggle.entity.grid.modules.get = (id) => id === 'core.spaces'
+        ? { api: { commitEntityTransform: () => { commits += 1; } } }
+        : null;
+
+    toggle.entity.onInteract({ type: 'dblclick' });
+    assert.equal(toggle.entity.data.showModel, false);
+    assert.equal(visibilityUpdates, 1);
+    assert.equal(commits, 1);
 });
 
 test('unknown explicit double-click actions are inert', () => {

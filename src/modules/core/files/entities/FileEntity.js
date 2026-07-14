@@ -46,9 +46,10 @@ export class FileEntity extends Entity {
         // parsed; data.showModel toggles model vs placeholder (Properties).
         if (this.is3DModelFile()) {
             if (this.data.showModel === undefined) this.data.showModel = true;
-            // Models never activate on double-click. Normalize overrides
-            // persisted by older builds so Properties reflects that policy.
-            if (this.data.dblClickAction && this.data.dblClickAction !== 'none') {
+            // Keep legacy/invalid choices inert while preserving the deliberate
+            // model actions exposed by Properties.
+            const modelActions = ['none', 'toggle-model', 'viewer', 'external'];
+            if (this.data.dblClickAction && !modelActions.includes(this.data.dblClickAction)) {
                 this.data.dblClickAction = 'none';
             }
         }
@@ -1182,8 +1183,8 @@ export class FileEntity extends Entity {
     // (data.dblClickAction, settable in Properties). Only file types with a
     // deliberate in-world double-click affordance get a default: images
     // toggle their privacy state and viewable documents open in a window.
-    // Media has its own controls and other files remain inert unless the user
-    // explicitly chooses an action. Models are always inert on double-click.
+    // Media, models, and other files remain inert unless the user explicitly
+    // chooses an action.
     defaultDblClickAction() {
         const mime = (this.data.mimeType || '').toLowerCase();
         if (mime.startsWith('image/')) return 'hide';
@@ -1195,14 +1196,20 @@ export class FileEntity extends Entity {
 
     canOpenInViewer() {
         const mime = (this.data.mimeType || '').toLowerCase();
-        return mime.startsWith('image/') || mime.startsWith('text/') ||
+        return this.is3DModelFile() || mime.startsWith('image/') || mime.startsWith('text/') ||
             mime === 'application/json' || mime === 'application/pdf';
     }
 
     onInteract(event) {
-        if (event.type !== 'dblclick' || this.is3DModelFile()) return;
+        if (event.type !== 'dblclick') return;
 
         const action = this.data.dblClickAction || this.defaultDblClickAction();
+        if (action === 'toggle-model' && this.is3DModelFile()) {
+            this.data.showModel = this.data.showModel === false;
+            this.applyModelVisibility();
+            this.grid?.modules?.get('core.spaces')?.api?.commitEntityTransform?.(this.id);
+            return;
+        }
         if (action === 'hide' && this.imagePlane) {
             this.toggleImageHidden();
             return;
