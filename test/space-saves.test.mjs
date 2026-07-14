@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import entitiesModuleDefinition from '../src/modules/core/entities/index.js';
+import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 
@@ -87,13 +88,16 @@ function createHarness({
 } = {}) {
     let manager;
     const entities = new Map();
-    const knownTypes = new Set(['core:cube', 'core:sphere', 'core:avatar', 'ext.notes:note']);
+    const knownTypes = new Set([
+        'core:cube', 'core:sphere', 'core:avatar', 'core:file', 'core:directory', 'ext.notes:note'
+    ]);
     const events = [];
     const notifications = [];
     const storageWrites = [];
     const preferenceStore = new Map();
     const broadcasts = [];
     const signedBroadcasts = [];
+    const directMessages = [];
     const networkListeners = new Map();
     const moduleListeners = new Map();
     const peers = new Map([
@@ -161,7 +165,9 @@ function createHarness({
         broadcast(payload) {
             broadcasts.push(clone(payload));
         },
-        sendMessage() {},
+        sendMessage(peerId, payload) {
+            directMessages.push({ peerId, payload: clone(payload) });
+        },
         async broadcastSigned(type, payload) {
             signedBroadcasts.push({ type, payload: clone(payload) });
         }
@@ -238,6 +244,7 @@ function createHarness({
         storageWrites,
         broadcasts,
         signedBroadcasts,
+        directMessages,
         networkListeners,
         networkApi,
         addEntity
@@ -372,6 +379,217 @@ test('a visitor can save the current world while avatars and transient views are
 
     assert.equal(await harness.manager.deleteWorldSave(save.id), true);
     assert.deepEqual(await harness.manager.listWorldSaves(), []);
+});
+
+test('a preparing local file keeps its original layer until its hash is ready', () => {
+    const harness = createHarness();
+    const pending = harness.addEntity(makeEntity('large-local-file', 'core:file', {
+        name: 'archive.bin',
+        size: 1024 ** 4,
+        hash: null,
+        transient: true,
+        preparing: true,
+        owner: OWNER_KEY
+    }), { tracked: false });
+
+    const captured = harness.manager.registerPendingEntity(pending.id);
+    assert.equal(captured.layerId, PERSONAL_LAYER);
+    assert.equal(harness.manager.getActiveEntityIds().has(pending.id), true);
+
+    harness.manager.activeLayer = PERSONAL_LAYER + 1;
+    harness.manager.layerEntities.set(PERSONAL_LAYER + 1, new Set());
+    harness.manager.context = {
+        type: 'personal', owner: OWNER_KEY, targetLayer: PERSONAL_LAYER + 1
+    };
+    harness.manager._refreshPendingEntityVisibility();
+    assert.equal(pending.mesh.visible, false);
+    assert.equal(harness.manager.getActiveEntityIds().has(pending.id), false);
+
+    pending.data.hash = 'a'.repeat(64);
+    pending.data.preparing = false;
+    delete pending.data.transient;
+    assert.equal(harness.manager.commitPendingEntity(pending.id), true);
+    assert.equal(harness.manager.layerEntities.get(PERSONAL_LAYER).has(pending.id), true);
+    assert.equal(harness.manager.layerEntities.get(PERSONAL_LAYER + 1).has(pending.id), false);
+    assert.equal(pending.mesh.visible, false);
+});
+
+test('a deleted layer retires its pending ingest generation and cannot be recreated by stale completion', async () => {
+    const harness = createHarness();
+    const pending = harness.addEntity(makeEntity('pending-delete', 'core:file', {
+        name: 'large.bin',
+        preparing: true,
+        transient: true,
+        owner: OWNER_KEY
+    }), { tracked: false });
+    harness.manager.registerPendingEntity(pending.id);
+    const stale = clone(harness.manager.pendingLocalEntities.get(pending.id));
+
+    const nextLayer = PERSONAL_LAYER + 1;
+    harness.manager.activeLayer = nextLayer;
+    harness.manager.context = { type: 'personal', owner: OWNER_KEY, targetLayer: nextLayer };
+    harness.manager.layerInfo.set(nextLayer, {
+        id: nextLayer, name: 'Next', owner: OWNER_KEY, spaceId: null, created: 12346
+    });
+    harness.manager.layerEntities.set(nextLayer, new Set());
+
+    assert.equal(await harness.manager.deleteLayer(PERSONAL_LAYER), true);
+    assert.equal(harness.manager.pendingLocalEntities.has(pending.id), false);
+    assert.equal(harness.entities.has(pending.id), false);
+    assert.ok(harness.manager.layerGenerations.get(stale.layerKey) > stale.generation);
+
+    // Model an already-resolved async callback retaining stale references.
+    // The generation check must consume it without recreating the layer.
+    harness.entities.set(pending.id, pending);
+    harness.manager.pendingLocalEntities.set(pending.id, stale);
+    assert.equal(harness.manager.commitPendingEntity(pending.id), true);
+    assert.equal(harness.manager.layerEntities.has(PERSONAL_LAYER), false);
+    assert.equal(harness.entities.has(pending.id), false);
+});
+
+test('a destructive layer replacement invalidates pending ingests from the old incarnation', async () => {
+    const harness = createHarness();
+    const pending = harness.addEntity(makeEntity('pending-replace', 'core:directory', {
+        name: 'Archive',
+        children: [],
+        preparing: true,
+        transient: true,
+        owner: OWNER_KEY
+    }), { tracked: false });
+    harness.manager.registerPendingEntity(pending.id);
+    const record = clone(harness.manager.pendingLocalEntities.get(pending.id));
+
+    assert.equal(await harness.manager._replaceLayerTransaction({
+        version: 1,
+        entities: [makeSavedEntity('replacement-cube', 'core:cube')]
+    }, PERSONAL_LAYER, { persist: false, reason: 'test-replacement' }), true);
+
+    assert.equal(harness.manager.pendingLocalEntities.has(pending.id), false);
+    assert.equal(harness.entities.has(pending.id), false);
+    assert.ok(harness.manager.layerGenerations.get(record.layerKey) > record.generation);
+    assert.deepEqual([...harness.manager.layerEntities.get(PERSONAL_LAYER)], ['replacement-cube']);
+});
+
+test('a visiting-space ingest survives resync when its owner send fails and retries on peer join', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    const pending = harness.addEntity(makeEntity('visitor-file', 'core:file', {
+        name: 'shared.bin',
+        hash: 'a'.repeat(64),
+        preparing: false,
+        owner: VISITOR_KEY
+    }), { tracked: false });
+    harness.manager.registerPendingEntity(pending.id);
+
+    const requests = [];
+    let reachable = false;
+    harness.networkApi.sendToPublicKey = (_publicKey, request) => {
+        requests.push(clone(request));
+        return reachable;
+    };
+    let resyncs = 0;
+    harness.manager._resyncVisitingLayer = () => { resyncs++; };
+
+    assert.equal(harness.manager.commitPendingEntity(pending.id), true);
+    assert.equal(harness.manager.pendingLocalEntities.get(pending.id)?.ready, true);
+    assert.equal(harness.manager.layerEntities.get(VISITING_LAYER).has(pending.id), false);
+
+    assert.equal(await harness.manager._replaceLayerTransaction({
+        version: 1,
+        entities: []
+    }, VISITING_LAYER, {
+        persist: false,
+        reason: 'remote-layer-sync',
+        invalidatePending: false
+    }), true);
+    assert.equal(harness.manager.pendingLocalEntities.has(pending.id), true);
+
+    reachable = true;
+    harness.manager._onPeerJoined({ id: 'owner-peer', publicKey: OWNER_KEY });
+    assert.equal(requests.length, 2);
+    assert.equal(harness.manager.pendingLocalEntities.has(pending.id), false);
+    assert.equal(harness.manager.layerEntities.get(VISITING_LAYER).has(pending.id), true);
+    assert.equal(resyncs, 0);
+});
+
+test('accepted visitor directory spawns are stamped to the authenticated requester recursively', async () => {
+    const harness = createHarness();
+    const forged = makeSavedEntity('visitor-directory', 'core:directory', {
+        owner: OWNER_KEY,
+        children: [{
+            cid: 'nested',
+            name: 'Nested',
+            isDirectory: true,
+            owner: OWNER_KEY,
+            children: [{
+                cid: 'file',
+                name: 'secret.bin',
+                isDirectory: false,
+                hash: 'b'.repeat(64),
+                owner: OWNER_KEY
+            }]
+        }]
+    });
+
+    await harness.manager._processLayerEntityRequest({
+        type: 'layer-entity-request',
+        action: 'spawn',
+        fromPeerId: 'visitor-peer',
+        ownerPublicKey: OWNER_KEY,
+        layerId: PERSONAL_LAYER,
+        entity: forged
+    });
+
+    const entity = harness.entities.get('visitor-directory');
+    assert.equal(entity.data.owner, VISITOR_KEY);
+    assert.equal(entity.data.children[0].owner, VISITOR_KEY);
+    assert.equal(entity.data.children[0].children[0].owner, VISITOR_KEY);
+    const rebroadcast = harness.signedBroadcasts.at(-1)?.payload?.entity;
+    assert.equal(rebroadcast.data.owner, VISITOR_KEY);
+    assert.equal(rebroadcast.data.children[0].children[0].owner, VISITOR_KEY);
+});
+
+test('non-serializable visitor spawn payloads are denied before apply or rebroadcast', async () => {
+    const harness = createHarness();
+    const entity = makeSavedEntity('cyclic-spawn', 'core:cube');
+    entity.data.self = entity.data;
+
+    await harness.manager._processLayerEntityRequest({
+        type: 'layer-entity-request',
+        action: 'spawn',
+        fromPeerId: 'visitor-peer',
+        ownerPublicKey: OWNER_KEY,
+        layerId: PERSONAL_LAYER,
+        entity
+    });
+
+    assert.equal(harness.entities.has('cyclic-spawn'), false);
+    assert.equal(harness.signedBroadcasts.length, 0);
+    assert.equal(harness.directMessages.at(-1)?.payload?.reason, 'malformed spawn payload');
+});
+
+test('destroying a directory placeholder cancels its FileManager ingest', () => {
+    const removed = [];
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.files') {
+                    return { api: { removeFile: (fileId) => removed.push(fileId) } };
+                }
+                return null;
+            }
+        }
+    };
+    const directory = new DirectoryEntity('preparing-directory', 'core:directory', {}, grid);
+    directory.childEntities = [];
+
+    directory.onDestroy();
+
+    assert.deepEqual(removed, ['preparing-directory']);
 });
 
 test('restore capability is restricted to the owner of an active personal layer', () => {

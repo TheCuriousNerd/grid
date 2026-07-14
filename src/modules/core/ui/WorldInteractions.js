@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { UndoHistory } from './UndoHistory.js';
+import { createFileDataView } from './FileDataView.js';
 
 const SNAP_POSITION = 0.5;
 const SNAP_ROTATION = 15; // degrees
@@ -142,7 +143,7 @@ export class WorldInteractions {
         // Window kind so placed/persisted properties windows can be rebuilt
         // live from their anchor entity (on reload, or by other users).
         this.windowManager?.registerKind?.('entity-properties', (params) =>
-            this._buildPropertiesOptions(params?.entityId, params?.tab));
+            this._buildPropertiesOptions(params?.entityId, params?.tab, params));
 
         // In-space file viewer (text/PDF/image content in a window; can be
         // placed into 3D like any window). Opened by double-clicking
@@ -150,6 +151,7 @@ export class WorldInteractions {
         this.windowManager?.registerKind?.('file-viewer', (params) =>
             this._buildFileViewerOptions(params?.entityId));
         this.grid.modules.on('file:open-viewer', ({ entityId }) => this._openFileViewer(entityId));
+        this.grid.modules.on('file:show-data', ({ entityId }) => this._openFileDataProperties(entityId));
     }
 
     destroy() {
@@ -1336,29 +1338,43 @@ export class WorldInteractions {
         this._closeProperties();
         if (!this.windowManager) return;
 
-        const options = this._buildPropertiesOptions(entity.id, tab);
+        const params = { entityId: entity.id, tab: tab || 'Properties' };
+        const options = this._buildPropertiesOptions(entity.id, params.tab, params);
         if (!options) return;
 
         this.propertiesWindow = this.windowManager.create({
             ...options,
             x, y,
             kind: 'entity-properties',
-            params: { entityId: entity.id, tab }
+            params
         });
+    }
+
+    _openFileDataProperties(entityId) {
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        if (entity?.type !== 'core:file') return;
+        this._showProperties(
+            entity,
+            Math.max(20, Math.round(window.innerWidth / 2 - 170)),
+            Math.max(40, Math.round(window.innerHeight / 2 - 240)),
+            'Data'
+        );
     }
 
     // Window-kind builder: returns create() options for an entity's
     // properties window, or null when the entity doesn't exist (yet).
-    _buildPropertiesOptions(entityId, initialTab = null) {
+    _buildPropertiesOptions(entityId, initialTab = null, paramsRef = null) {
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity) return null;
 
         const typeName = entity.type.split(':')[1] || entity.type;
         const content = document.createElement('div');
 
-        // Tabs: Properties (editable transform/flags) and Info (read-only
-        // details, macOS Get Info style). Panes are rebuilt on every switch
-        // so Info always reflects current values.
+        // Tabs: Properties (editable transform/flags), Info (read-only
+        // details, macOS Get Info style), and a file-only local Data view.
+        // Panes are rebuilt on every switch so they always reflect current
+        // values. The selected tab is written back to serializable params;
+        // transfer state itself remains local to core.files.
         const tabBar = document.createElement('div');
         tabBar.style.cssText = 'display:flex;gap:2px;margin-bottom:10px;border-bottom:1px solid #444;';
         const pane = document.createElement('div');
@@ -1368,14 +1384,20 @@ export class WorldInteractions {
             Properties: () => this._buildPropertiesPane(entity),
             Info: () => this._buildInfoPane(entity)
         };
+        if (entity.type === 'core:file') {
+            panes.Data = () => createFileDataView(this.grid, entity.id);
+        }
         const tabs = new Map();
         const select = (name) => {
+            const selected = panes[name] ? name : 'Properties';
             for (const [tabName, btn] of tabs) {
-                const active = tabName === name;
+                const active = tabName === selected;
                 btn.style.color = active ? '#fff' : '#999';
                 btn.style.borderBottomColor = active ? '#6366f1' : 'transparent';
             }
-            pane.replaceChildren(panes[name]());
+            pane.firstElementChild?._disposeFileDataView?.();
+            pane.replaceChildren(panes[selected]());
+            if (paramsRef) paramsRef.tab = selected;
         };
         for (const name of Object.keys(panes)) {
             const btn = document.createElement('button');
@@ -1395,10 +1417,10 @@ export class WorldInteractions {
         return {
             title: `${typeName.charAt(0).toUpperCase() + typeName.slice(1)} Properties`,
             content,
-            width: 270,
+            width: entity.type === 'core:file' ? 340 : 270,
             height: 480,
             resizable: true,
-            minWidth: 250,
+            minWidth: entity.type === 'core:file' ? 280 : 250,
             minHeight: 240
         };
     }
@@ -1808,16 +1830,30 @@ export class WorldInteractions {
         const mime = entity.data?.mimeType || '';
         if (entity.type !== 'core:file' || !mime.startsWith('image/')) return;
 
-        const files = this.grid.modules.get('core.files');
-        files?.api?.ensureBlob?.(entity.id, { hash: entity.data.hash, mimeType: mime })
-            .then((blob) => {
-                if (!blob || !preview.isConnected) return;
+        const hash = entity.data?.hash;
+        const getFiles = () => this.grid.modules.get('core.files');
+        // A thumbnail should never materialize a giant image in renderer
+        // memory. Use storage's real byte count rather than peer-controlled
+        // manifest metadata when it is available.
+        Promise.resolve(getFiles()?.api?.getAuthoritativeFileSize?.(entity.id, entity.data))
+            .then((size) => {
+                if (Number(size ?? entity.data?.size) > 16 * 1024 * 1024) return false;
+                return getFiles()?.api?.hasBlobFor?.(hash);
+            })
+            .then((available) => {
+                if (!available || !preview.isConnected) return;
+                const files = getFiles();
                 const img = document.createElement('img');
-                const url = URL.createObjectURL(blob);
+                const localBlob = files?.api?.getFileBlob?.(entity.id);
+                const url = files?.api?.getBlobUrl?.(hash) ||
+                    (localBlob ? URL.createObjectURL(localBlob) : null);
+                if (!url) return;
                 img.src = url;
                 img.style.cssText = 'max-width:100%;max-height:120px;border-radius:4px;';
-                img.addEventListener('load', () => URL.revokeObjectURL(url));
-                img.addEventListener('error', () => URL.revokeObjectURL(url));
+                if (url.startsWith('blob:')) {
+                    img.addEventListener('load', () => URL.revokeObjectURL(url));
+                    img.addEventListener('error', () => URL.revokeObjectURL(url));
+                }
                 preview.replaceChildren(img);
             })
             .catch(() => {});
@@ -1965,12 +2001,13 @@ export class WorldInteractions {
     }
 
     _buildFileViewerOptions(entityId) {
-        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        const getEntity = () => this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        const getFiles = () => this.grid.modules.get('core.files');
+        const entity = getEntity();
         if (!entity || entity.type !== 'core:file') return null;
 
         const data = entity.data || {};
         const mime = (data.mimeType || '').toLowerCase();
-        const files = this.grid.modules.get('core.files');
 
         const content = document.createElement('div');
         content.style.cssText = 'display:flex;flex-direction:column;flex:1;min-height:0;height:100%;';
@@ -1979,27 +2016,104 @@ export class WorldInteractions {
         status.textContent = 'Loading…';
         status.style.cssText = 'color:#999;padding:20px;text-align:center;';
         content.appendChild(status);
+        const showViewerError = (error) => {
+            status.textContent = `Could not load file: ${error?.message || error}`;
+            if (!content.contains(status)) content.replaceChildren(status);
+        };
+
+        const transferListeners = [];
+        const clearTransferListeners = () => {
+            for (const { api, event, listener } of transferListeners.splice(0)) {
+                api?.off?.(event, listener);
+            }
+        };
+        let moduleReloadHandler = null;
+        const clearViewerBindings = () => {
+            clearTransferListeners();
+            if (moduleReloadHandler) {
+                this.grid.modules.off('module:reloaded', moduleReloadHandler);
+                moduleReloadHandler = null;
+            }
+        };
+        const matchesTransfer = (info) => info?.fileId === entityId ||
+            info?.fileIds?.includes?.(entityId) ||
+            (!!getEntity()?.data?.hash && info?.hash === getEntity().data.hash);
+        const detachObserver = typeof MutationObserver === 'function'
+            ? new MutationObserver(() => {
+                if (!content.isConnected) {
+                    clearViewerBindings();
+                    detachObserver.disconnect();
+                }
+            })
+            : null;
+        if (detachObserver && document.body) {
+            detachObserver.observe(document.body, { childList: true, subtree: true });
+        }
 
         const fill = async () => {
-            const blob = await files?.api?.ensureBlob?.(entityId, { hash: data.hash, mimeType: data.mimeType });
-            if (!content.isConnected && !blob) return;
+            const currentEntity = getEntity();
+            if (!currentEntity || currentEntity.type !== 'core:file') {
+                throw new Error('file entity is no longer available');
+            }
+            const currentData = currentEntity.data || data;
+            const files = getFiles();
+            const localBlob = files?.api?.getFileBlob?.(entityId) || null;
+            const available = !!localBlob || await files?.api?.hasBlobFor?.(currentData.hash);
 
-            if (!blob) {
+            if (!available) {
                 // Bytes live on a peer: start the download and refresh this
                 // window when it lands.
                 status.textContent = 'Downloading from provider…';
-                entity.requestTransfer?.();
+                clearTransferListeners();
                 const onComplete = (info) => {
-                    if (info?.fileId !== entityId) return;
-                    files?.api?.off?.('transfer-complete', onComplete);
-                    fill();
+                    if (!matchesTransfer(info)) return;
+                    clearTransferListeners();
+                    if (content.isConnected) void fill().catch(showViewerError);
                 };
-                files?.api?.on?.('transfer-complete', onComplete);
+                const onTerminal = (info) => {
+                    if (!matchesTransfer(info)) return;
+                    clearTransferListeners();
+                    if (!content.isConnected) return;
+                    const reason = info?.error || info?.reason || 'download did not complete';
+                    status.textContent = `Could not download file: ${reason}`;
+                };
+                const api = getFiles()?.api;
+                transferListeners.push({ api, event: 'transfer-complete', listener: onComplete });
+                for (const event of [
+                    'transfer-failed', 'transfer-cancelled', 'transfer-blocked',
+                    'transfer-unavailable'
+                ]) transferListeners.push({ api, event, listener: onTerminal });
+                for (const binding of transferListeners) binding.api?.on?.(binding.event, binding.listener);
+                Promise.resolve(currentEntity.requestTransfer?.())
+                    .then((result) => {
+                        if (result?.cached) {
+                            clearTransferListeners();
+                            if (content.isConnected) void fill().catch(showViewerError);
+                            return;
+                        }
+                        if (result === false || result == null || result?.ok === false) {
+                            onTerminal({
+                                fileId: entityId,
+                                hash: currentData.hash,
+                                reason: result?.reason || 'download could not be started'
+                            });
+                        }
+                    })
+                    .catch((error) => onTerminal({
+                        fileId: entityId,
+                        hash: currentData.hash,
+                        error: error?.message || String(error)
+                    }));
                 return;
             }
 
+            clearTransferListeners();
             content.replaceChildren();
-            if (mime === 'application/pdf') {
+            const directUrl = files?.api?.getBlobUrl?.(currentData.hash) || null;
+            const authoritativeSize = await files?.api?.getAuthoritativeFileSize?.(entityId, currentData);
+            const displaySize = authoritativeSize ?? currentData.size;
+            const currentMime = (currentData.mimeType || mime).toLowerCase();
+            if (currentMime === 'application/pdf') {
                 // Rendered with pdf.js onto canvases rather than an <iframe>:
                 // the browser's built-in PDF plugin blanks out inside CSS 3D
                 // transforms, so an iframe viewer breaks the moment the
@@ -2013,35 +2127,69 @@ export class WorldInteractions {
                 note.style.cssText = 'color:#999;padding:20px;text-align:center;';
                 scroller.appendChild(note);
                 content.appendChild(scroller);
-                this._renderPdfPages(blob, scroller, note, data.hash || entityId).catch((e) => {
+                const source = directUrl || localBlob;
+                this._renderPdfPages(source, scroller, note, currentData.hash || entityId).catch((e) => {
                     note.textContent = `Could not render PDF: ${e.message}`;
                 });
-            } else if (mime.startsWith('image/')) {
+            } else if (currentMime.startsWith('image/')) {
+                if (Number(displaySize) > 64 * 1024 * 1024) {
+                    const note = document.createElement('div');
+                    note.textContent =
+                        `This ${this._formatSize(displaySize)} image is too large for a safe inline preview. Use Open External.`;
+                    note.style.cssText = 'color:#bbb;padding:20px;text-align:center;';
+                    content.appendChild(note);
+                    return;
+                }
                 const img = document.createElement('img');
-                const url = URL.createObjectURL(blob);
+                const url = directUrl || (localBlob ? URL.createObjectURL(localBlob) : null);
+                if (!url) throw new Error('local image URL is unavailable');
                 img.src = url;
-                img.addEventListener('load', () => URL.revokeObjectURL(url));
-                img.addEventListener('error', () => URL.revokeObjectURL(url));
+                if (url.startsWith('blob:')) {
+                    img.addEventListener('load', () => URL.revokeObjectURL(url));
+                    img.addEventListener('error', () => URL.revokeObjectURL(url));
+                }
                 img.style.cssText = 'max-width:100%;max-height:100%;margin:auto;object-fit:contain;border-radius:4px;';
                 content.appendChild(img);
             } else {
                 // Text-ish: show up to 256 KB so a giant log can't lock the UI.
                 const CAP = 256 * 1024;
                 const pre = document.createElement('pre');
-                pre.textContent = await blob.slice(0, CAP).text();
+                if (localBlob) {
+                    pre.textContent = await localBlob.slice(0, CAP).text();
+                } else if (directUrl) {
+                    const response = await fetch(directUrl, {
+                        headers: { Range: `bytes=0-${CAP - 1}` }
+                    });
+                    if (!response.ok) throw new Error(`preview request failed (${response.status})`);
+                    if (Number(displaySize) > CAP && response.status !== 206) {
+                        await response.body?.cancel?.();
+                        throw new Error('server did not honor the bounded preview range');
+                    }
+                    pre.textContent = await response.text();
+                } else {
+                    throw new Error('local file URL is unavailable');
+                }
                 pre.style.cssText =
                     'flex:1;min-height:0;margin:0;overflow:auto;white-space:pre-wrap;word-break:break-word;' +
                     'font:12px/1.5 Monaco,monospace;color:#ddd;';
                 content.appendChild(pre);
-                if (blob.size > CAP) {
+                if (Number(displaySize) > CAP) {
                     const note = document.createElement('div');
-                    note.textContent = `Showing first 256 KB of ${this._formatSize(blob.size)} — use Open External for the full file`;
+                    note.textContent = `Showing first 256 KB of ${this._formatSize(displaySize)} — use Open External for the full file`;
                     note.style.cssText = 'color:#999;font-size:11px;padding-top:6px;flex:0 0 auto;';
                     content.appendChild(note);
                 }
             }
         };
-        fill().catch((e) => { status.textContent = `Could not load file: ${e.message}`; });
+        moduleReloadHandler = ({ id }) => {
+            if (id !== 'core.files' || !content.isConnected) return;
+            clearTransferListeners();
+            void fill().catch((error) => {
+                showViewerError(error);
+            });
+        };
+        this.grid.modules.on('module:reloaded', moduleReloadHandler);
+        fill().catch(showViewerError);
 
         const isDoc = mime === 'application/pdf';
         return {
@@ -2060,7 +2208,7 @@ export class WorldInteractions {
     // Rendered pages are cached per content hash: in the packaged app
     // pdf.js runs on the main thread (file:// can't spawn workers), so
     // re-parsing the document on every open is what made reopening slow.
-    async _renderPdfPages(blob, scroller, note, cacheKey = null) {
+    async _renderPdfPages(source, scroller, note, cacheKey = null) {
         if (!this._pdfRenderCache) this._pdfRenderCache = new Map();
         const cached = cacheKey ? this._pdfRenderCache.get(cacheKey) : null;
         if (cached) {
@@ -2079,13 +2227,25 @@ export class WorldInteractions {
 
         let task = null;
         let doc;
+        let setupAbandoned = false;
+        let setupTaskDestroyed = false;
+        let watchdogId = null;
+        const destroySetupTask = async () => {
+            if (!task || setupTaskDestroyed) return;
+            setupTaskDestroyed = true;
+            await task.destroy?.();
+        };
         try {
             // Watchdog around the whole pdf.js bring-up — the module import
             // itself can stall (e.g. a dev server mid-reoptimization), not
             // just the worker — so every step must race the timer or the
             // viewer sits on "Rendering PDF…" forever.
-            const timeout = new Promise((resolve, reject) =>
-                setTimeout(() => reject(new Error('pdf.js did not start')), 12000));
+            const timeout = new Promise((_, reject) => {
+                watchdogId = setTimeout(() => {
+                    setupAbandoned = true;
+                    reject(new Error('pdf.js did not start'));
+                }, 12000);
+            });
             doc = await Promise.race([
                 (async () => {
                     // Legacy build on purpose: the modern build needs newer
@@ -2113,15 +2273,27 @@ export class WorldInteractions {
                     const assetBase = import.meta.env.DEV
                         ? '/node_modules/pdfjs-dist/'
                         : new URL('pdfjs/', document.baseURI).href;
+                    const input = typeof source === 'string'
+                        ? { url: source, disableAutoFetch: true, rangeChunkSize: 256 * 1024 }
+                        : { data: await source.arrayBuffer() };
                     task = pdfjs.getDocument({
-                        data: await blob.arrayBuffer(),
+                        ...input,
                         cMapUrl: `${assetBase}cmaps/`,
                         cMapPacked: true,
                         standardFontDataUrl: `${assetBase}standard_fonts/`,
                         wasmUrl: `${assetBase}wasm/`,
                         iccUrl: `${assetBase}iccs/`
                     });
-                    return task.promise;
+                    if (setupAbandoned) {
+                        await destroySetupTask();
+                        throw new Error('pdf.js startup was abandoned');
+                    }
+                    const loaded = await task.promise;
+                    if (setupAbandoned) {
+                        await destroySetupTask();
+                        throw new Error('pdf.js startup was abandoned');
+                    }
+                    return loaded;
                 })(),
                 timeout
             ]);
@@ -2131,52 +2303,94 @@ export class WorldInteractions {
             // browser's built-in viewer. It works on the desktop; it only
             // blanks out when the window is placed into 3D.
             console.warn('[Viewer] Inline PDF renderer unavailable, using iframe fallback:', e);
-            task?.destroy?.();
-            this._renderPdfFallback(blob, scroller);
+            setupAbandoned = true;
+            await destroySetupTask();
+            this._renderPdfFallback(source, scroller);
             return;
+        } finally {
+            clearTimeout(watchdogId);
         }
         const MAX_PAGES = 40;
+        const MAX_CANVAS_DIMENSION = 4096;
+        const MAX_PAGE_PIXELS = 4_000_000;
+        const MAX_DOCUMENT_PIXELS = 16_000_000;
+        const MAX_CACHE_PIXELS = 24_000_000;
         const pageCount = Math.min(doc.numPages, MAX_PAGES);
         const canvases = [];
+        let renderedPixels = 0;
 
-        for (let i = 1; i <= pageCount; i++) {
-            if (!scroller.isConnected && i > 1) break; // window closed mid-render
-            note.textContent = `Rendering page ${i} of ${pageCount}…`;
-            const page = await doc.getPage(i);
-            // 1.5x supersampling: still crisp at typical window sizes but
-            // ~half the pixels of 2x — noticeable when the engine and
-            // pdf.js share the main thread (packaged app). CSS keeps the
-            // page fit-to-width.
-            const viewport = page.getViewport({ scale: 1.5 });
-            const canvas = document.createElement('canvas');
-            canvas.width = viewport.width;
-            canvas.height = viewport.height;
-            canvas.style.cssText = 'width:100%;height:auto;background:#fff;border-radius:4px;flex-shrink:0;';
-            await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
-            scroller.insertBefore(canvas, note);
-            canvases.push(canvas);
-        }
+        let taskDestroyed = false;
+        const destroyTask = async () => {
+            if (taskDestroyed) return;
+            taskDestroyed = true;
+            await task?.destroy?.();
+        };
 
-        let truncatedText = null;
-        if (doc.numPages > MAX_PAGES) {
-            truncatedText =
-                `Showing first ${MAX_PAGES} of ${doc.numPages} pages — use Open External for the full document`;
-            note.textContent = truncatedText;
-            note.style.padding = '4px';
-        } else {
-            note.remove();
-        }
-        // v6 API: destroy lives on the loading task (frees the doc and
-        // terminates its worker; the painted canvases stay).
-        task.destroy();
-
-        if (cacheKey && canvases.length === pageCount) {
-            this._pdfRenderCache.set(cacheKey, { canvases, truncatedText });
-            while (this._pdfRenderCache.size > 4) {
-                this._pdfRenderCache.delete(this._pdfRenderCache.keys().next().value);
+        try {
+            for (let i = 1; i <= pageCount; i++) {
+                if (!scroller.isConnected && i > 1) break; // window closed mid-render
+                note.textContent = `Rendering page ${i} of ${pageCount}…`;
+                const page = await doc.getPage(i);
+                try {
+                    // Supersample when it is cheap, but cap both individual canvas
+                    // dimensions and the document's aggregate RGBA allocation.
+                    const baseViewport = page.getViewport({ scale: 1 });
+                    const basePixels = Math.max(1, baseViewport.width * baseViewport.height);
+                    const scale = Math.min(
+                        1.5,
+                        MAX_CANVAS_DIMENSION / Math.max(1, baseViewport.width),
+                        MAX_CANVAS_DIMENSION / Math.max(1, baseViewport.height),
+                        Math.sqrt(MAX_PAGE_PIXELS / basePixels)
+                    );
+                    if (!Number.isFinite(scale) || scale <= 0) {
+                        throw new Error('PDF page dimensions are invalid');
+                    }
+                    const viewport = page.getViewport({ scale });
+                    const canvasWidth = Math.max(1, Math.floor(viewport.width));
+                    const canvasHeight = Math.max(1, Math.floor(viewport.height));
+                    const pagePixels = canvasWidth * canvasHeight;
+                    if (renderedPixels + pagePixels > MAX_DOCUMENT_PIXELS) break;
+                    const canvas = document.createElement('canvas');
+                    canvas.width = canvasWidth;
+                    canvas.height = canvasHeight;
+                    canvas.style.cssText =
+                        'width:100%;height:auto;background:#fff;border-radius:4px;flex-shrink:0;';
+                    await page.render({ canvasContext: canvas.getContext('2d'), viewport }).promise;
+                    scroller.insertBefore(canvas, note);
+                    canvases.push(canvas);
+                    renderedPixels += pagePixels;
+                } finally {
+                    page.cleanup?.();
+                }
             }
+
+            let truncatedText = null;
+            if (doc.numPages > canvases.length) {
+                truncatedText =
+                    `Showing first ${canvases.length} of ${doc.numPages} pages — use Open External for the full document`;
+                note.textContent = truncatedText;
+                note.style.padding = '4px';
+            } else {
+                note.remove();
+            }
+            // v6 API: destroy lives on the loading task (frees the doc and
+            // terminates its worker; the painted canvases stay).
+            await destroyTask();
+
+            if (cacheKey && canvases.length > 0) {
+                this._pdfRenderCache.delete(cacheKey);
+                this._pdfRenderCache.set(cacheKey, { canvases, truncatedText, pixels: renderedPixels });
+                const cachePixels = () => [...this._pdfRenderCache.values()]
+                    .reduce((sum, entry) => sum + (entry.pixels || 0), 0);
+                while (this._pdfRenderCache.size > 2 || cachePixels() > MAX_CACHE_PIXELS) {
+                    this._pdfRenderCache.delete(this._pdfRenderCache.keys().next().value);
+                }
+            }
+            this._shrinkViewerToContent(scroller);
+        } catch (error) {
+            await destroyTask();
+            throw error;
         }
-        this._shrinkViewerToContent(scroller);
     }
 
     // Cached canvases normally just move into the new window; if one is
@@ -2213,12 +2427,12 @@ export class WorldInteractions {
     // Browser-plugin PDF viewer, used only when pdf.js can't run. Fully
     // functional on the desktop; the plugin can't draw inside CSS 3D
     // transforms, so it blanks out if the window is placed into the world.
-    _renderPdfFallback(blob, scroller) {
+    _renderPdfFallback(source, scroller) {
         scroller.replaceChildren();
         scroller.style.overflow = 'hidden'; // the plugin scrolls itself
 
         const frame = document.createElement('iframe');
-        frame.src = URL.createObjectURL(blob);
+        frame.src = typeof source === 'string' ? source : URL.createObjectURL(source);
         frame.style.cssText =
             'flex:1;width:100%;min-height:0;border:none;background:#fff;border-radius:4px;';
         scroller.appendChild(frame);

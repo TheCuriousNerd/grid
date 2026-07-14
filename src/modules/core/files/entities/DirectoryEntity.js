@@ -410,6 +410,11 @@ export class DirectoryEntity extends Entity {
     }
 
     onDestroy() {
+        // Preparing directory imports run in FileManager's bounded ingest
+        // queue. Removing the placeholder must abort that background walk
+        // instead of continuing to read and store the entire directory.
+        this.grid?.modules?.get('core.files')?.api?.removeFile?.(this.id);
+
         // Despawn all children
         this.despawnChildren();
         this._disposePlatform();

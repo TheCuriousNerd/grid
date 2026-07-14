@@ -20,8 +20,40 @@ export default {
         if (previous) {
             if (previous.files) this.manager.files = previous.files;
             if (previous.blobsByHash) this.manager.blobsByHash = previous.blobsByHash;
+            if (previous.metrics) this.manager.metrics = previous.metrics;
+            if (previous.policy) this.manager.policy = previous.policy;
+            if (previous.localIngests instanceof Map) {
+                // Keep the exact records: they own the active AbortController,
+                // raw storage/directory Promise, progress state, and rollback
+                // generations. The replacement manager only reattaches UI and
+                // commit handlers; it must not restart the bytes operation.
+                this.manager.localIngests = previous.localIngests;
+                for (const ingest of this.manager.localIngests.values()) {
+                    if (!['queued', 'preparing'].includes(ingest?.state)) continue;
+                    ingest.state = 'queued';
+                    ingest.progressListener = null;
+                    ingest.updatedAt = Date.now();
+                }
+            }
+            if (previous.pendingDirectorySpawns instanceof Map) {
+                this.manager.pendingDirectorySpawns = previous.pendingDirectorySpawns;
+            }
+            for (const queued of previous.autoDownloadQueue || []) {
+                if (!queued?.fileId) continue;
+                this.manager.autoDownloadQueue.set(queued.fileId, {
+                    ...queued,
+                    state: 'queued',
+                    updatedAt: Date.now()
+                });
+            }
         }
         await this.manager.init();
+        for (const transfer of previous?.resumeTransfers || []) {
+            void this.manager.requestTransfer(
+                transfer.fileId,
+                transfer.provider,
+                { automatic: transfer.automatic === true });
+        }
 
         // Bind API methods
         this.api.spawnFileEntity = this.api.spawnFileEntity.bind(this);
@@ -30,9 +62,24 @@ export default {
         this.api.ensureBlob = this.api.ensureBlob.bind(this);
         this.api.getFileInfo = this.api.getFileInfo.bind(this);
         this.api.hasBlobFor = this.api.hasBlobFor.bind(this);
+        this.api.getLocalStorageStatus = this.api.getLocalStorageStatus.bind(this);
+        this.api.prepareManifestForCurrentSpace =
+            this.api.prepareManifestForCurrentSpace.bind(this);
+        this.api.getBlobUrl = this.api.getBlobUrl.bind(this);
         this.api.removeFile = this.api.removeFile.bind(this);
         this.api.renameFile = this.api.renameFile.bind(this);
         this.api.requestTransfer = this.api.requestTransfer.bind(this);
+        this.api.pauseTransfer = this.api.pauseTransfer.bind(this);
+        this.api.resumeTransfer = this.api.resumeTransfer.bind(this);
+        this.api.cancelTransfer = this.api.cancelTransfer.bind(this);
+        this.api.maybeAutoDownload = this.api.maybeAutoDownload.bind(this);
+        this.api.getTransferSnapshot = this.api.getTransferSnapshot.bind(this);
+        this.api.getAuthoritativeFileSize = this.api.getAuthoritativeFileSize.bind(this);
+        this.api.getDataUsageSnapshot = this.api.getDataUsageSnapshot.bind(this);
+        this.api.listCurrentSpaceFiles = this.api.listCurrentSpaceFiles.bind(this);
+        this.api.clearOldRemoteData = this.api.clearOldRemoteData.bind(this);
+        this.api.getDownloadCachePolicy = this.api.getDownloadCachePolicy.bind(this);
+        this.api.setDownloadCachePolicy = this.api.setDownloadCachePolicy.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
     },
@@ -40,9 +87,25 @@ export default {
     onUnload(grid, { reloading } = {}) {
         // Capture before destroy (which leaves the maps intact).
         const state = reloading && this.manager
-            ? { files: this.manager.files, blobsByHash: this.manager.blobsByHash }
+            ? {
+                files: this.manager.files,
+                blobsByHash: this.manager.blobsByHash,
+                metrics: this.manager.metrics,
+                policy: this.manager.policy,
+                localIngests: this.manager.localIngests,
+                pendingDirectorySpawns: this.manager.pendingDirectorySpawns,
+                autoDownloadQueue: [...this.manager.autoDownloadQueue.values()]
+                    .map((queued) => ({ ...queued })),
+                resumeTransfers: [...this.manager.transfers.values()]
+                    .filter((transfer) => ['queued', 'downloading', 'verifying'].includes(transfer.state))
+                    .map((transfer) => ({
+                        fileId: transfer.fileId,
+                        provider: transfer.provider,
+                        automatic: transfer.automatic === true
+                    }))
+            }
             : null;
-        this.manager?.destroy?.();
+        this.manager?.destroy?.({ reloading });
         this.manager = null;
         if (state) return state;
     },
@@ -78,6 +141,18 @@ export default {
             return await this.manager.hasBlobFor(hash);
         },
 
+        async getLocalStorageStatus(hash) {
+            return await this.manager.getLocalStorageStatus(hash);
+        },
+
+        async prepareManifestForCurrentSpace(manifest) {
+            return await this.manager.prepareManifestForCurrentSpace(manifest);
+        },
+
+        getBlobUrl(hash, options = {}) {
+            return this.manager.getBlobUrl(hash, options);
+        },
+
         // Remove file from tracking
         removeFile(fileId) {
             this.manager.removeFile(fileId);
@@ -89,8 +164,52 @@ export default {
         },
 
         // Request file transfer from peer
-        async requestTransfer(fileId, fromPeerId) {
-            return await this.manager.requestTransfer(fileId, fromPeerId);
+        async requestTransfer(fileId, fromPeerId, options = {}) {
+            return await this.manager.requestTransfer(fileId, fromPeerId, options);
+        },
+
+        async pauseTransfer(fileId) {
+            return await this.manager.pauseTransfer(fileId);
+        },
+
+        async resumeTransfer(fileId) {
+            return await this.manager.resumeTransfer(fileId);
+        },
+
+        async cancelTransfer(fileId) {
+            return await this.manager.cancelTransfer(fileId);
+        },
+
+        async maybeAutoDownload(fileId) {
+            return await this.manager.maybeAutoDownload(fileId);
+        },
+
+        getTransferSnapshot(fileId) {
+            return this.manager.getTransferSnapshot(fileId);
+        },
+
+        async getAuthoritativeFileSize(fileId, meta = null) {
+            return await this.manager.getAuthoritativeFileSize(fileId, meta);
+        },
+
+        async getDataUsageSnapshot() {
+            return await this.manager.getDataUsageSnapshot();
+        },
+
+        async listCurrentSpaceFiles() {
+            return await this.manager.listCurrentSpaceFiles();
+        },
+
+        async clearOldRemoteData(options = {}) {
+            return await this.manager.clearOldRemoteData(options);
+        },
+
+        getDownloadCachePolicy() {
+            return this.manager.getDownloadCachePolicy();
+        },
+
+        async setDownloadCachePolicy(policy, options = {}) {
+            return await this.manager.setDownloadCachePolicy(policy, options);
         },
 
         // Event listeners

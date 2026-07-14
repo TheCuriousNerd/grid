@@ -8,34 +8,258 @@ import { fileURLToPath } from 'url';
 import { WebSocketServer } from 'ws';
 import os from 'os'; // Added for os.tmpdir()
 import crypto from 'crypto';
+import { Transform } from 'stream';
+import { pipeline } from 'stream/promises';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const DATA_DIR_LOCK_FILE = '.grid-server.lock';
+const DATA_DIR_LOCK_INITIALIZATION_GRACE_MS = 30_000;
+const HTTP_HEADERS_TIMEOUT_MS = 60_000;
+const HTTP_REQUEST_INACTIVITY_TIMEOUT_MS = 2 * 60_000;
+const HTTP_STANDARD_REQUEST_TIMEOUT_MS = 5 * 60_000;
 
+function resolveDataDirectory(customDataDir) {
+    let dataDir = customDataDir || path.join(process.cwd(), 'grid_data');
+    try {
+        fs.mkdirSync(dataDir, { recursive: true });
+        return dataDir;
+    } catch (error) {
+        if (customDataDir) throw error;
+        dataDir = path.join(os.tmpdir(), 'grid_data');
+        console.warn(`Failed to create the default data directory; falling back to ${dataDir}`);
+        fs.mkdirSync(dataDir, { recursive: true });
+        return dataDir;
+    }
+}
 
-export function startServer(preferredPort = 312, customDataDir = null, staticDir = null) {
-    const app = express();
+function processIsAlive(pid) {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+    try {
+        process.kill(pid, 0);
+        return true;
+    } catch (error) {
+        return error?.code === 'EPERM';
+    }
+}
 
-    // Determine data directory
-    const DATA_DIR = customDataDir || path.join(process.cwd(), 'grid_data');
+function acquireDataDirectoryLock(dataDir) {
+    const lockPath = path.join(dataDir, DATA_DIR_LOCK_FILE);
+    const instanceId = crypto.randomUUID();
+    const ownerName = `owner-${instanceId}.json`;
+    const ownerPath = path.join(lockPath, ownerName);
+    const value = { pid: process.pid, instanceId, createdAt: Date.now() };
+    const inUseError = (ownerPid = null, detail = '') => Object.assign(
+        new Error(`Grid data directory is already in use: ${dataDir}${detail}`),
+        { code: 'EGRIDDATAINUSE', dataDir, ownerPid }
+    );
 
-    // Ensure data dir exists
-    if (!fs.existsSync(DATA_DIR)) {
+    let acquired = false;
+    for (let attempt = 0; attempt < 8; attempt++) {
+        let descriptor;
+        let createdDirectory = false;
         try {
-            fs.mkdirSync(DATA_DIR, { recursive: true });
-        } catch (e) {
-            console.error(`Failed to create data directory at ${DATA_DIR}:`, e);
-            // Fallback to temp dir if cwd fails (e.g. read-only fs)
-            if (!customDataDir) {
-                const fallback = path.join(os.tmpdir(), 'grid_data');
-                console.log(`Falling back to ${fallback}`);
-                fs.mkdirSync(fallback, { recursive: true });
+            // A non-empty directory is the ownership primitive. Reclaimers
+            // remove only the exact stale owner filename they observed, then
+            // rmdir(). If another contender has acquired the directory in the
+            // meantime, its different owner file makes rmdir fail instead of
+            // allowing a stale reclaimer to unlink the fresh lock.
+            fs.mkdirSync(lockPath, { mode: 0o700 });
+            createdDirectory = true;
+            descriptor = fs.openSync(ownerPath, 'wx', 0o600);
+            fs.writeFileSync(descriptor, JSON.stringify(value));
+            fs.fsyncSync(descriptor);
+            fs.closeSync(descriptor);
+            descriptor = undefined;
+            acquired = true;
+            break;
+        } catch (error) {
+            if (descriptor !== undefined) {
+                try { fs.closeSync(descriptor); } catch { /* already closed */ }
+            }
+            if (createdDirectory) {
+                try { fs.unlinkSync(ownerPath); } catch { /* best effort after failed initialization */ }
+                try { fs.rmdirSync(lockPath); } catch { /* best effort after failed initialization */ }
+            }
+            // A stale reclaimer may have observed the previous lock directory,
+            // then removed our freshly-created replacement during the tiny
+            // mkdir-to-owner-file window. No ownership was published, so this
+            // contender can safely retry instead of crashing with ENOENT.
+            if (createdDirectory && error?.code === 'ENOENT') continue;
+            if (error?.code !== 'EEXIST') throw error;
+
+            let stat;
+            let entries;
+            try {
+                stat = fs.statSync(lockPath);
+                if (!stat.isDirectory()) {
+                    // This protects upgrades from the short-lived file-lock
+                    // format without attempting an unsafe check-then-unlink.
+                    throw inUseError(null, '; remove the stale legacy lock file after confirming no Grid server is running');
+                }
+                entries = fs.readdirSync(lockPath);
+            } catch (inspectError) {
+                if (inspectError?.code === 'ENOENT') continue;
+                throw inspectError;
+            }
+
+            const ageMs = Date.now() - stat.mtimeMs;
+            if (entries.length === 0) {
+                // mkdir() and the owner-file fsync are separate operations.
+                // A fresh empty directory is an initializing live contender;
+                // an old empty directory is residue from a crashed contender.
+                if (ageMs < DATA_DIR_LOCK_INITIALIZATION_GRACE_MS) {
+                    throw inUseError();
+                }
+                try {
+                    fs.rmdirSync(lockPath);
+                } catch (removeError) {
+                    if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(removeError?.code)) throw removeError;
+                }
+                continue;
+            }
+
+            const staleOwnerPaths = [];
+            let initializing = false;
+            for (const entry of entries) {
+                if (!/^owner-[0-9a-f-]+\.json$/i.test(entry)) {
+                    throw inUseError(null, `; unexpected lock entry ${entry}`);
+                }
+                const observedOwnerPath = path.join(lockPath, entry);
+                let owner = null;
+                try { owner = JSON.parse(fs.readFileSync(observedOwnerPath, 'utf8')); } catch { /* possibly initializing */ }
+                if (owner && processIsAlive(owner.pid)) {
+                    throw inUseError(owner.pid);
+                }
+                if (!owner && ageMs < DATA_DIR_LOCK_INITIALIZATION_GRACE_MS) {
+                    initializing = true;
+                } else {
+                    staleOwnerPaths.push(observedOwnerPath);
+                }
+            }
+            if (initializing) throw inUseError();
+
+            // Exact, instance-specific names are critical: a contender that
+            // observed the old directory can never remove a new owner's file.
+            for (const staleOwnerPath of staleOwnerPaths) {
+                try { fs.unlinkSync(staleOwnerPath); } catch (unlinkError) {
+                    if (unlinkError?.code !== 'ENOENT') throw unlinkError;
+                }
+            }
+            try {
+                fs.rmdirSync(lockPath);
+            } catch (removeError) {
+                if (!['ENOENT', 'ENOTEMPTY', 'EEXIST'].includes(removeError?.code)) throw removeError;
             }
         }
     }
+    if (!acquired) {
+        throw Object.assign(
+            new Error(`Could not acquire the Grid data-directory lock: ${dataDir}`),
+            { code: 'EGRIDDATAINUSE', dataDir }
+        );
+    }
 
-    app.use(cors());
+    let released = false;
+    const release = () => {
+        if (released) return;
+        released = true;
+        process.off('exit', release);
+        try {
+            const owner = JSON.parse(fs.readFileSync(ownerPath, 'utf8'));
+            if (owner?.instanceId !== instanceId) return;
+            fs.unlinkSync(ownerPath);
+            fs.rmdirSync(lockPath);
+        } catch (error) {
+            if (error?.code !== 'ENOENT') {
+                console.warn(`[Storage] Could not release data-directory lock: ${error.message}`);
+            }
+        }
+    };
+    process.once('exit', release);
+    return { lockPath, release };
+}
+
+export function startServer(preferredPort = 312, customDataDir = null, staticDir = null) {
+    const dataDir = resolveDataDirectory(customDataDir);
+    const dataDirLock = acquireDataDirectoryLock(dataDir);
+    try {
+        const starting = startServerLocked(preferredPort, dataDir, staticDir, dataDirLock.release);
+        return Promise.resolve(starting).catch((error) => {
+            dataDirLock.release();
+            throw error;
+        });
+    } catch (error) {
+        dataDirLock.release();
+        throw error;
+    }
+}
+
+function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLock) {
+    const app = express();
+
+    const isLoopbackAddress = (address = '') => (
+        address === '::1' || address === '127.0.0.1' ||
+        address.startsWith('::ffff:127.')
+    );
+    const isTrustedBrowserOrigin = (origin = '') => {
+        try {
+            const url = new URL(origin);
+            return (url.protocol === 'http:' || url.protocol === 'https:') &&
+                ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+        } catch {
+            return false;
+        }
+    };
+
+    // Storage contains private local bytes. Browser access is limited to the
+    // local Grid renderer; server-to-server mesh traffic uses WebSockets and
+    // does not need these HTTP routes. This also makes CORS preflights stop an
+    // arbitrary web page from filling or deleting localhost storage.
+    app.use(cors({
+        origin(origin, callback) {
+            callback(null, !origin || isTrustedBrowserOrigin(origin));
+        }
+    }));
+    app.use('/api/storage', (req, res, next) => {
+        const origin = req.get('origin');
+        const fetchSite = req.get('sec-fetch-site');
+        // Origin/Host headers are attacker-controlled. The storage API is for
+        // the renderer running on this machine, so a LAN client never gets to
+        // these routes even if it forges a same-origin-looking request.
+        if (!isLoopbackAddress(req.socket.remoteAddress)) {
+            return res.status(403).json({ error: 'Local Grid storage access only' });
+        }
+        // Never trust Origin merely because it matches Host: both values use
+        // the attacker's hostname during a DNS-rebinding request to loopback.
+        const trustedBrowser = origin && isTrustedBrowserOrigin(origin);
+        const trustedLocalTool = !origin &&
+            (!fetchSite || ['same-origin', 'same-site', 'none'].includes(fetchSite));
+        if (trustedBrowser || trustedLocalTool) return next();
+        return res.status(403).json({ error: 'Local Grid storage access only' });
+    });
+    app.use((req, res, next) => {
+        const isLongBlobIngest = req.method === 'POST' &&
+            /^\/api\/storage\/blob(?:\/[a-f0-9]{64})?\/?$/.test(req.path) &&
+            req.is('application/octet-stream');
+        if (isLongBlobIngest) return next();
+
+        // Replacing Node's global parser deadline must not make ordinary JSON
+        // or unknown routes unbounded. Only the loopback-authorized streaming
+        // blob endpoints above are exempt from this absolute body deadline.
+        const timer = setTimeout(() => {
+            if (!res.headersSent) {
+                res.status(408).set('Connection', 'close').end();
+            }
+            req.destroy();
+        }, HTTP_STANDARD_REQUEST_TIMEOUT_MS);
+        timer.unref?.();
+        const clear = () => clearTimeout(timer);
+        req.once('end', clear);
+        req.once('aborted', clear);
+        res.once('close', clear);
+        next();
+    });
     app.use(bodyParser.json({ limit: '50mb' }));
-    app.use(bodyParser.raw({ limit: '50mb', type: 'application/octet-stream' }));
 
     // Serve the built app (packaged Electron passes dist/). Loading over
     // http instead of file:// keeps the whole web platform available —
@@ -47,6 +271,25 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
     }
 
     // API Routes
+    // Generic document storage is intentionally separate from server-owned
+    // catalogs. In particular, blob_references.json contains private absolute
+    // source paths and fingerprints and must never be readable, listable, or
+    // writable through the renderer-facing filename API.
+    const RESERVED_STORAGE_FILES = new Set([
+        'blob_metadata.json',
+        'blob_references.json'
+    ]);
+    const publicStorageName = (value) => {
+        if (typeof value !== 'string' || value.length === 0 || value.length > 255) return null;
+        const safeName = path.basename(value);
+        if (safeName !== value || safeName.startsWith('.')) return null;
+        const normalized = safeName.toLowerCase();
+        for (const reserved of RESERVED_STORAGE_FILES) {
+            if (normalized === reserved || normalized.startsWith(`${reserved}.`)) return null;
+        }
+        return safeName;
+    };
+
     app.post('/api/storage/save', (req, res) => {
         const { filename, content, type } = req.body;
 
@@ -54,7 +297,8 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
             return res.status(400).json({ error: 'Missing filename or content' });
         }
 
-        const safeName = path.basename(filename);
+        const safeName = publicStorageName(filename);
+        if (!safeName) return res.status(403).json({ error: 'Filename is reserved' });
         const filePath = path.join(DATA_DIR, safeName);
 
         try {
@@ -68,10 +312,13 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
     });
 
     app.get('/api/storage/load/:filename', (req, res) => {
-        const safeName = path.basename(req.params.filename);
+        const safeName = publicStorageName(req.params.filename);
+        if (!safeName) return res.status(404).json({ error: 'File not found' });
         const filePath = path.join(DATA_DIR, safeName);
 
-        if (!fs.existsSync(filePath)) {
+        let stat = null;
+        try { stat = fs.lstatSync(filePath); } catch { /* handled as missing */ }
+        if (!stat?.isFile()) {
             return res.status(404).json({ error: 'File not found' });
         }
 
@@ -89,7 +336,9 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
 
     app.get('/api/storage/list', (req, res) => {
         try {
-            const files = fs.readdirSync(DATA_DIR);
+            const files = fs.readdirSync(DATA_DIR, { withFileTypes: true })
+                .filter((entry) => entry.isFile() && publicStorageName(entry.name))
+                .map((entry) => entry.name);
             res.json(files);
         } catch (err) {
             res.status(500).json({ error: err.message });
@@ -97,101 +346,1828 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
     });
 
     // --- Content-addressed blob store (shared file bytes, keyed by SHA-256) ---
+    // Blob request bodies intentionally bypass body-parser. They are streamed to
+    // disk so the renderer and server never need a file-sized Buffer allocation.
     const BLOB_DIR = path.join(DATA_DIR, 'blobs');
+    const PARTIAL_DIR = path.join(DATA_DIR, 'partials');
+    const BLOB_METADATA_FILE = path.join(DATA_DIR, 'blob_metadata.json');
+    // Absolute source paths are private local-machine data. Keep them in a
+    // catalog that is never returned by an HTTP endpoint or synchronized in a
+    // space manifest; public blob metadata remains path-free.
+    const BLOB_REFERENCES_FILE = path.join(DATA_DIR, 'blob_references.json');
     const isValidHash = (hash) => /^[a-f0-9]{64}$/.test(hash);
     const blobPath = (hash) => path.join(BLOB_DIR, hash);
+    const partialPath = (hash) => path.join(PARTIAL_DIR, `${hash}.part`);
+    const partialMetadataPath = (hash) => path.join(PARTIAL_DIR, `${hash}.json`);
+    const MAX_PARTIAL_CHUNKS = 100_000_000;
+    const MAX_PARTIAL_CHUNK_BYTES = 64 * 1024 * 1024;
+    const METADATA_TOUCH_WRITE_MS = 30_000;
+    const PARTIAL_SYNC_BYTES = 256 * 1024 * 1024;
+    const PARTIAL_SYNC_INTERVAL_MS = 5_000;
+    const PARTIAL_SESSION_TOMBSTONE_MS = 24 * 60 * 60 * 1000;
+    const MAX_PARTIAL_SESSION_TOMBSTONE_HASHES = 10_000;
+    const MAX_PARTIAL_SESSION_TOMBSTONES_PER_HASH = 32;
+    const REFERENCE_TOKEN_TTL_MS = 5 * 60 * 1000;
+    const REFERENCE_JOB_RETENTION_MS = 60 * 60 * 1000;
+    const MAX_REFERENCE_TOKENS = 1024;
+    const MAX_REFERENCE_JOBS = 1024;
+    const GC_GRACE_MS = 60 * 60 * 1000;
+    const ROLLBACK_CAPABILITY_TTL_MS = GC_GRACE_MS;
+    const MAX_ROLLBACK_CAPABILITIES = 100_000;
+    // A 4 MiB file chunk expands to about 5.34 MiB in base64. Keep room for
+    // the signed/direct-message envelope without accepting ws's 100 MiB default.
+    const MAX_WEBSOCKET_PAYLOAD_BYTES = 8 * 1024 * 1024;
+    const partialLocks = new Map();
+    const activePartialSessions = new Map();
+    const partialSyncStates = new Map();
+    const cancelledPartialSessions = new Map();
+    const blobMetadataFlushTimes = new Map();
+    const referenceMetadataFlushTimes = new Map();
+    const referenceTokens = new Map();
+    const referenceJobs = new Map();
+    // Rollback is a short-lived capability for one exact storage generation,
+    // never a hash-level delete permission. A later ingest of the same hash
+    // invalidates the prior generation before that adopter receives a response.
+    const rollbackCapabilities = new Map();
+    const rollbackGenerations = new Map();
 
-    app.post('/api/storage/blob/:hash', (req, res) => {
-        const { hash } = req.params;
-        if (!isValidHash(hash)) {
-            return res.status(400).json({ error: 'Invalid hash' });
+    const forgetRollbackCapability = (token) => {
+        const capability = rollbackCapabilities.get(token);
+        if (!capability) return;
+        rollbackCapabilities.delete(token);
+        const current = rollbackGenerations.get(capability.hash);
+        if (current?.token === token && current.generation === capability.generation) {
+            rollbackGenerations.delete(capability.hash);
         }
-        if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
-            return res.status(400).json({ error: 'Expected raw octet-stream body' });
+    };
+    const invalidateRollbackGeneration = (hash) => {
+        const current = rollbackGenerations.get(hash);
+        if (current) forgetRollbackCapability(current.token);
+    };
+    const pruneRollbackCapabilities = () => {
+        const now = Date.now();
+        for (const [token, capability] of rollbackCapabilities) {
+            if (capability.expiresAt <= now) forgetRollbackCapability(token);
+        }
+        while (rollbackCapabilities.size >= MAX_ROLLBACK_CAPABILITIES) {
+            const oldest = rollbackCapabilities.keys().next().value;
+            if (!oldest) break;
+            forgetRollbackCapability(oldest);
+        }
+    };
+    const issueRollbackCapability = (hash, storageKind) => {
+        invalidateRollbackGeneration(hash);
+        pruneRollbackCapabilities();
+        const token = crypto.randomBytes(32).toString('base64url');
+        const generation = crypto.randomUUID();
+        const capability = {
+            token,
+            hash,
+            storageKind,
+            generation,
+            expiresAt: Date.now() + ROLLBACK_CAPABILITY_TTL_MS
+        };
+        rollbackCapabilities.set(token, capability);
+        rollbackGenerations.set(hash, capability);
+        return token;
+    };
+    const authorizeRollback = (hash, token) => {
+        if (typeof token !== 'string') return null;
+        const capability = rollbackCapabilities.get(token);
+        if (!capability || capability.hash !== hash) return null;
+        if (capability.expiresAt <= Date.now()) {
+            forgetRollbackCapability(token);
+            return null;
+        }
+        const current = rollbackGenerations.get(hash);
+        if (!current || current.token !== token ||
+            current.generation !== capability.generation ||
+            current.storageKind !== capability.storageKind) return null;
+        return capability;
+    };
+
+    const ensureDirectory = (directory) => {
+        if (!fs.existsSync(directory)) fs.mkdirSync(directory, { recursive: true });
+    };
+
+    const writeJsonAtomic = (filePath, value) => {
+        ensureDirectory(path.dirname(filePath));
+        const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+        try {
+            fs.writeFileSync(tempPath, JSON.stringify(value, null, 2));
+            fs.renameSync(tempPath, filePath);
+        } catch (err) {
+            try { fs.unlinkSync(tempPath); } catch { /* already absent */ }
+            throw err;
+        }
+    };
+
+    const writePrivateJsonAtomic = (filePath, value) => {
+        ensureDirectory(path.dirname(filePath));
+        const tempPath = `${filePath}.${process.pid}.${crypto.randomUUID()}.tmp`;
+        try {
+            fs.writeFileSync(tempPath, JSON.stringify(value, null, 2), { mode: 0o600 });
+            fs.renameSync(tempPath, filePath);
+            // rename preserves the temporary file's mode, but chmod also
+            // repairs catalogs created by an older build with a broader umask.
+            try { fs.chmodSync(filePath, 0o600); } catch { /* ignored on filesystems without POSIX modes */ }
+        } catch (err) {
+            try { fs.unlinkSync(tempPath); } catch { /* already absent */ }
+            throw err;
+        }
+    };
+
+    const readJson = (filePath, fallback) => {
+        try {
+            return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+        } catch {
+            return fallback;
+        }
+    };
+
+    // A process can disappear after streaming hundreds of GiB but before the
+    // atomic rename/final cleanup. These names are private implementation
+    // details and never valid user blobs or resumable partials, so remove
+    // exact matches when the single-writer storage backend starts again.
+    const scavengeTemporaryStorageFiles = () => {
+        const candidates = [
+            {
+                directory: BLOB_DIR,
+                matches: (name) => /^\.upload-[0-9a-f-]+\.tmp$/i.test(name)
+            },
+            {
+                directory: PARTIAL_DIR,
+                matches: (name) => /^\.[a-f0-9]{64}-\d+-[0-9a-f-]+\.chunk$/i.test(name) ||
+                    /^[a-f0-9]{64}\.json\.\d+\.[0-9a-f-]+\.tmp$/i.test(name)
+            },
+            {
+                directory: DATA_DIR,
+                matches: (name) => /^blob_metadata\.json\.\d+\.[0-9a-f-]+\.tmp$/i.test(name) ||
+                    /^blob_references\.json\.\d+\.[0-9a-f-]+\.tmp$/i.test(name)
+            }
+        ];
+        let removed = 0;
+        for (const { directory, matches } of candidates) {
+            if (!fs.existsSync(directory)) continue;
+            for (const name of fs.readdirSync(directory)) {
+                if (!matches(name)) continue;
+                try {
+                    const filePath = path.join(directory, name);
+                    if (!fs.statSync(filePath).isFile()) continue;
+                    fs.unlinkSync(filePath);
+                    removed++;
+                } catch (err) {
+                    if (err.code !== 'ENOENT') {
+                        console.warn(`[Storage] Could not remove temporary file ${name}:`, err);
+                    }
+                }
+            }
+        }
+        if (removed > 0) console.log(`[Storage] Removed ${removed} interrupted temporary file(s)`);
+        return removed;
+    };
+
+    let blobMetadata = readJson(BLOB_METADATA_FILE, {});
+    if (!blobMetadata || typeof blobMetadata !== 'object' || Array.isArray(blobMetadata)) {
+        blobMetadata = {};
+    }
+    const blobStatsCache = new Map();
+    const invalidateBlobStats = () => blobStatsCache.clear();
+    const normalizeOrigin = (origin) => (
+        origin === 'owned' || origin === 'remote' ? origin : 'unknown'
+    );
+
+    const normalizeSpaceKey = (spaceKey) => (
+        typeof spaceKey === 'string' && spaceKey.length > 0
+            ? spaceKey.slice(0, 512)
+            : null
+    );
+
+    const canonicalDataDirectory = fs.realpathSync(DATA_DIR);
+    const isPathInsideDataDirectory = (candidate) => {
+        const relative = path.relative(canonicalDataDirectory, candidate);
+        return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) &&
+            !path.isAbsolute(relative));
+    };
+    const descriptorFingerprint = (descriptor) => {
+        const stat = fs.fstatSync(descriptor, { bigint: true });
+        if (!stat.isFile() || stat.size < 0n || stat.size > BigInt(Number.MAX_SAFE_INTEGER)) return null;
+        return {
+            dev: String(stat.dev),
+            ino: String(stat.ino),
+            size: String(stat.size),
+            mtimeNs: String(stat.mtimeNs),
+            ctimeNs: String(stat.ctimeNs)
+        };
+    };
+    const normalizeFingerprint = (value) => {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+        const normalized = {};
+        for (const key of ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']) {
+            if (typeof value[key] !== 'string' || !/^\d+$/.test(value[key])) return null;
+            normalized[key] = value[key];
+        }
+        return normalized;
+    };
+    const fingerprintsEqual = (left, right) => (
+        !!left && !!right && ['dev', 'ino', 'size', 'mtimeNs', 'ctimeNs']
+            .every((key) => left[key] === right[key])
+    );
+    const safeReferencePath = (sourcePath) => {
+        if (typeof sourcePath !== 'string' || sourcePath.length < 1 || sourcePath.length > 32768 ||
+            !path.isAbsolute(sourcePath)) return null;
+        let initial;
+        try { initial = fs.lstatSync(sourcePath); } catch { return null; }
+        // A final-component symlink can be atomically retargeted after the user
+        // grants it. Resolve parent-directory aliases, but reject the source
+        // itself when it is a symlink.
+        if (initial.isSymbolicLink()) return null;
+        let canonical;
+        try { canonical = fs.realpathSync.native?.(sourcePath) || fs.realpathSync(sourcePath); } catch { return null; }
+        if (isPathInsideDataDirectory(canonical)) return null;
+        return canonical;
+    };
+    const openReadOnlyNoFollow = (sourcePath) => {
+        const noFollow = Number.isInteger(fs.constants.O_NOFOLLOW) ? fs.constants.O_NOFOLLOW : 0;
+        return fs.openSync(sourcePath, fs.constants.O_RDONLY | noFollow);
+    };
+
+    const rawReferenceDocument = readJson(BLOB_REFERENCES_FILE, {});
+    const rawReferences = rawReferenceDocument?.version === 1 &&
+        rawReferenceDocument.references && typeof rawReferenceDocument.references === 'object'
+        ? rawReferenceDocument.references
+        : rawReferenceDocument;
+    let blobReferences = {};
+    if (rawReferences && typeof rawReferences === 'object' && !Array.isArray(rawReferences)) {
+        for (const [hash, value] of Object.entries(rawReferences)) {
+            const fingerprint = normalizeFingerprint(value?.fingerprint);
+            if (!isValidHash(hash) || !fingerprint || typeof value?.sourcePath !== 'string' ||
+                !path.isAbsolute(value.sourcePath) || isPathInsideDataDirectory(value.sourcePath)) continue;
+            const size = Number(value.size);
+            if (!Number.isSafeInteger(size) || size < 0 || fingerprint.size !== String(size)) continue;
+            blobReferences[hash] = {
+                sourcePath: value.sourcePath,
+                size,
+                fingerprint,
+                origin: 'owned',
+                spaceKey: normalizeSpaceKey(value.spaceKey),
+                createdAt: Number.isFinite(value.createdAt) ? value.createdAt : Date.now(),
+                lastAccessAt: Number.isFinite(value.lastAccessAt) ? value.lastAccessAt : Date.now()
+            };
+        }
+    }
+    const writeReferenceCatalog = () => {
+        writePrivateJsonAtomic(BLOB_REFERENCES_FILE, { version: 1, references: blobReferences });
+        invalidateBlobStats();
+    };
+    const referenceFailureReason = (error) => {
+        if (['ENOENT', 'ENOTDIR'].includes(error?.code)) return 'source-missing';
+        if (['EACCES', 'EPERM'].includes(error?.code)) return 'source-unreadable';
+        if (error?.code === 'ELOOP') return 'source-changed';
+        return 'source-unavailable';
+    };
+    const openBlobReference = (hash) => {
+        const reference = blobReferences[hash];
+        if (!reference) return { reference: null, descriptor: null, reason: 'not-found' };
+        let descriptor;
+        try {
+            descriptor = openReadOnlyNoFollow(reference.sourcePath);
+            const fingerprint = descriptorFingerprint(descriptor);
+            if (!fingerprint || !fingerprintsEqual(fingerprint, reference.fingerprint)) {
+                fs.closeSync(descriptor);
+                return { reference, descriptor: null, reason: 'source-changed' };
+            }
+            return { reference, descriptor, fingerprint, reason: null };
+        } catch (error) {
+            if (descriptor !== undefined) {
+                try { fs.closeSync(descriptor); } catch { /* already closed */ }
+            }
+            return { reference, descriptor: null, reason: referenceFailureReason(error) };
+        }
+    };
+    const inspectBlobReference = (hash) => {
+        const inspection = openBlobReference(hash);
+        if (inspection.descriptor !== null) {
+            try { fs.closeSync(inspection.descriptor); } catch { /* already closed */ }
+            inspection.descriptor = null;
+        }
+        return inspection;
+    };
+    const touchReferenceMetadata = (hash) => {
+        const reference = blobReferences[hash];
+        if (!reference) return;
+        const now = Date.now();
+        reference.lastAccessAt = now;
+        const lastFlush = referenceMetadataFlushTimes.get(hash) ?? 0;
+        if (now - lastFlush >= METADATA_TOUCH_WRITE_MS) {
+            writeReferenceCatalog();
+            referenceMetadataFlushTimes.set(hash, now);
+        }
+    };
+    const sanitizedReferenceEntry = (hash, reference, inspection = null) => {
+        const checked = inspection || inspectBlobReference(hash);
+        const managed = fs.existsSync(blobPath(hash));
+        const available = managed || checked.reason === null;
+        const broken = !managed && !available;
+        return {
+            hash,
+            size: reference.size,
+            origin: 'owned',
+            spaceKey: normalizeSpaceKey(reference.spaceKey),
+            createdAt: reference.createdAt,
+            lastAccessAt: reference.lastAccessAt,
+            storageKind: available ? (managed ? 'copy' : 'reference') : 'missing',
+            referenced: true,
+            available,
+            broken,
+            reason: broken ? checked.reason : null
+        };
+    };
+
+    const metadataFromRequest = (req, fallbackOrigin = 'unknown') => {
+        const rawSpaceKey = req.get('x-grid-space-key');
+        return {
+            origin: normalizeOrigin(req.get('x-grid-blob-origin') || fallbackOrigin),
+            spaceKey: rawSpaceKey === undefined ? undefined : normalizeSpaceKey(rawSpaceKey)
+        };
+    };
+
+    const mergeBlobMetadata = (hash, size, incoming = {}) => {
+        // Every successful upload/finalize adopts this content hash. Revoke a
+        // creator's rollback right before publishing the adopting response so
+        // a cancelled earlier ingest cannot remove the adopted generation.
+        invalidateRollbackGeneration(hash);
+        const now = Date.now();
+        const previous = blobMetadata[hash] || {};
+        const requestedOrigin = normalizeOrigin(incoming.origin);
+        let origin = normalizeOrigin(previous.origin);
+        // Once bytes are known to be locally owned, a later remote download of
+        // the same content must never downgrade them into evictable cache data.
+        if (origin !== 'owned') {
+            origin = requestedOrigin === 'owned'
+                ? 'owned'
+                : (requestedOrigin === 'remote' || origin === 'remote' ? 'remote' : 'unknown');
         }
 
-        // Content-addressed: verify the bytes actually match the claimed hash.
-        const actual = crypto.createHash('sha256').update(req.body).digest('hex');
-        if (actual !== hash) {
-            return res.status(400).json({ error: 'Content does not match hash' });
+        blobMetadata[hash] = {
+            size,
+            origin,
+            spaceKey: incoming.spaceKey !== undefined
+                ? normalizeSpaceKey(incoming.spaceKey)
+                : normalizeSpaceKey(previous.spaceKey),
+            createdAt: Number.isFinite(previous.createdAt) ? previous.createdAt : now,
+            lastAccessAt: now
+        };
+        writeJsonAtomic(BLOB_METADATA_FILE, blobMetadata);
+        invalidateBlobStats();
+        // The first subsequent GET is persisted immediately; later range GETs
+        // are throttled by touchBlobMetadata.
+        blobMetadataFlushTimes.delete(hash);
+        return blobMetadata[hash];
+    };
+
+    const touchBlobMetadata = (hash) => {
+        const filePath = blobPath(hash);
+        if (!fs.existsSync(filePath)) return;
+        const stat = fs.statSync(filePath);
+        const previous = blobMetadata[hash] || {};
+        const now = Date.now();
+        blobMetadata[hash] = {
+            size: stat.size,
+            origin: normalizeOrigin(previous.origin),
+            spaceKey: normalizeSpaceKey(previous.spaceKey),
+            createdAt: Number.isFinite(previous.createdAt)
+                ? previous.createdAt
+                : (stat.birthtimeMs || stat.mtimeMs),
+            lastAccessAt: now
+        };
+        // Range-serving a large file can issue hundreds of thousands of GETs.
+        // Keep every touch in memory, but bound durable metadata churn.
+        const lastFlush = blobMetadataFlushTimes.get(hash) ?? 0;
+        if (now - lastFlush >= METADATA_TOUCH_WRITE_MS) {
+            writeJsonAtomic(BLOB_METADATA_FILE, blobMetadata);
+            blobMetadataFlushTimes.set(hash, now);
         }
+    };
+
+    const reconcileBlobMetadata = () => {
+        const previousMetadata = blobMetadata;
+        const next = {};
+        if (fs.existsSync(BLOB_DIR)) {
+            for (const hash of fs.readdirSync(BLOB_DIR)) {
+                if (!isValidHash(hash)) continue;
+                const stat = fs.statSync(blobPath(hash));
+                if (!stat.isFile()) continue;
+                const previous = blobMetadata[hash] || {};
+                next[hash] = {
+                    size: stat.size,
+                    origin: normalizeOrigin(previous.origin),
+                    spaceKey: normalizeSpaceKey(previous.spaceKey),
+                    createdAt: Number.isFinite(previous.createdAt)
+                        ? previous.createdAt
+                        : (stat.birthtimeMs || stat.mtimeMs),
+                    lastAccessAt: Number.isFinite(previous.lastAccessAt)
+                        ? previous.lastAccessAt
+                        : stat.mtimeMs
+                };
+            }
+        }
+        const previousHashes = Object.keys(previousMetadata);
+        const nextHashes = Object.keys(next);
+        const changed = previousHashes.length !== nextHashes.length || nextHashes.some((hash) => {
+            const before = previousMetadata[hash];
+            const after = next[hash];
+            return !before || before.size !== after.size || before.origin !== after.origin ||
+                before.spaceKey !== after.spaceKey || before.createdAt !== after.createdAt ||
+                before.lastAccessAt !== after.lastAccessAt;
+        });
+        blobMetadata = next;
+        if (changed) {
+            writeJsonAtomic(BLOB_METADATA_FILE, blobMetadata);
+            const flushedAt = Date.now();
+            for (const hash of Object.keys(blobMetadata)) blobMetadataFlushTimes.set(hash, flushedAt);
+        }
+    };
+
+    const requestError = (message, status = 400) => Object.assign(new Error(message), { status });
+    const isValidPartialSession = (session) => (
+        typeof session === 'string' && /^[A-Za-z0-9._~-]{16,128}$/.test(session)
+    );
+    const partialSessionFromRequest = (req) => (
+        req.get('x-grid-partial-session') || req.query?.session || req.body?.session || null
+    );
+    const pruneCancelledPartialSessions = (hash) => {
+        const sessions = cancelledPartialSessions.get(hash);
+        if (!sessions) return null;
+        const active = activePartialSessions.get(hash);
+        const now = Date.now();
+        for (const [session, expiresAt] of sessions) {
+            // A cancellation is a correctness fence, not merely cache data.
+            // Keep it pinned while a PUT/finalize using that generation is
+            // active, even if hashing an enormous file outlives the TTL.
+            if (expiresAt <= now && !active?.has(session)) sessions.delete(session);
+        }
+        if (sessions.size === 0) {
+            cancelledPartialSessions.delete(hash);
+            return null;
+        }
+        return sessions;
+    };
+    const isPartialSessionCancelled = (hash, session) => (
+        !!pruneCancelledPartialSessions(hash)?.has(session)
+    );
+    const cancelPartialSession = (hash, session) => {
+        let sessions = pruneCancelledPartialSessions(hash);
+        if (!sessions) {
+            if (cancelledPartialSessions.size >= MAX_PARTIAL_SESSION_TOMBSTONE_HASHES) {
+                for (const candidateHash of cancelledPartialSessions.keys()) {
+                    if (activePartialSessions.has(candidateHash)) continue;
+                    cancelledPartialSessions.delete(candidateHash);
+                    break;
+                }
+            }
+            sessions = new Map();
+        }
+        const active = activePartialSessions.get(hash);
+        if (!sessions.has(session) &&
+            sessions.size >= MAX_PARTIAL_SESSION_TOMBSTONES_PER_HASH) {
+            for (const candidateSession of sessions.keys()) {
+                if (active?.has(candidateSession)) continue;
+                sessions.delete(candidateSession);
+                break;
+            }
+        }
+        sessions.set(session, Date.now() + PARTIAL_SESSION_TOMBSTONE_MS);
+        cancelledPartialSessions.set(hash, sessions);
+    };
+    const requireActivePartialSession = (hash, session) => {
+        if (!isValidPartialSession(session)) {
+            throw requestError('A valid partial session token is required', 400);
+        }
+        if (isPartialSessionCancelled(hash, session)) {
+            throw requestError('Partial session has been cancelled or retired', 410);
+        }
+    };
+
+    const streamRequestToFile = async (req, destination, expectedSize = null) => {
+        let size = 0;
+        const digest = crypto.createHash('sha256');
+        const counter = new Transform({
+            transform(chunk, _encoding, callback) {
+                size += chunk.length;
+                if (expectedSize !== null && size > expectedSize) {
+                    callback(requestError(`Chunk exceeds expected size of ${expectedSize} bytes`));
+                    return;
+                }
+                digest.update(chunk);
+                callback(null, chunk);
+            }
+        });
 
         try {
-            if (!fs.existsSync(BLOB_DIR)) {
-                fs.mkdirSync(BLOB_DIR, { recursive: true });
+            await pipeline(req, counter, fs.createWriteStream(destination, { flags: 'wx' }));
+            if (expectedSize !== null && size !== expectedSize) {
+                throw requestError(`Expected ${expectedSize} bytes, received ${size}`);
             }
-            if (!fs.existsSync(blobPath(hash))) {
-                fs.writeFileSync(blobPath(hash), req.body);
-                console.log(`Stored blob ${hash.slice(0, 12)}... (${req.body.length} bytes)`);
+            return { size, hash: digest.digest('hex') };
+        } catch (err) {
+            try { fs.unlinkSync(destination); } catch { /* already absent */ }
+            throw err;
+        }
+    };
+
+    const streamRequestToPosition = async (req, destination, start, expectedSize) => {
+        let size = 0;
+        const counter = new Transform({
+            transform(chunk, _encoding, callback) {
+                size += chunk.length;
+                if (size > expectedSize) {
+                    callback(requestError(`Chunk exceeds expected size of ${expectedSize} bytes`));
+                    return;
+                }
+                callback(null, chunk);
             }
-            res.json({ success: true, hash, size: req.body.length });
+        });
+
+        await pipeline(
+            req,
+            counter,
+            fs.createWriteStream(destination, { flags: 'r+', start })
+        );
+        if (size !== expectedSize) {
+            throw requestError(`Expected ${expectedSize} bytes, received ${size}`);
+        }
+        return size;
+    };
+
+    const consumeRequest = async (req, expectedSize) => {
+        let size = 0;
+        for await (const chunk of req) {
+            size += chunk.length;
+            if (size > expectedSize) {
+                throw requestError(`Chunk exceeds expected size of ${expectedSize} bytes`);
+            }
+        }
+        if (size !== expectedSize) {
+            throw requestError(`Expected ${expectedSize} bytes, received ${size}`);
+        }
+    };
+
+    const checkpointPartialData = (hash, addedBytes = 0, force = false) => {
+        const now = Date.now();
+        const state = partialSyncStates.get(hash) || { bytes: 0, at: now };
+        state.bytes += addedBytes;
+        const shouldSync = force || state.bytes >= PARTIAL_SYNC_BYTES ||
+            now - state.at >= PARTIAL_SYNC_INTERVAL_MS;
+        if (!shouldSync) {
+            partialSyncStates.set(hash, state);
+            return;
+        }
+        const descriptor = fs.openSync(partialPath(hash), 'r');
+        try { fs.fdatasyncSync(descriptor); } finally { fs.closeSync(descriptor); }
+        partialSyncStates.set(hash, { bytes: 0, at: now });
+    };
+
+    const flushPartialCheckpoints = () => {
+        for (const hash of partialSyncStates.keys()) {
+            if (!fs.existsSync(partialPath(hash))) continue;
+            try { checkpointPartialData(hash, 0, true); } catch (error) {
+                console.warn(`[Storage] Could not checkpoint partial ${hash.slice(0, 12)}:`, error.message);
+            }
+        }
+    };
+
+    const hashFile = async (filePath) => {
+        const digest = crypto.createHash('sha256');
+        for await (const chunk of fs.createReadStream(filePath)) digest.update(chunk);
+        return digest.digest('hex');
+    };
+
+    const commitUploadedBlob = (tempPath, hash, size, metadata) => {
+        ensureDirectory(BLOB_DIR);
+        const destination = blobPath(hash);
+        const created = !fs.existsSync(destination);
+        // The temporary file has just been verified against `hash`. Replacing
+        // the destination also repairs a truncated/bit-rotted file that happens
+        // to retain the expected content-addressed filename.
+        fs.renameSync(tempPath, destination);
+        console.log(`Stored blob ${hash.slice(0, 12)}... (${size} bytes)`);
+        const merged = mergeBlobMetadata(hash, fs.statSync(destination).size, metadata);
+        const rollbackToken = created && normalizeOrigin(merged.origin) !== 'remote'
+            ? issueRollbackCapability(hash, 'copy')
+            : null;
+        return { created, rollbackToken };
+    };
+
+    const requireOctetStream = (req, res) => {
+        if (req.is('application/octet-stream')) return true;
+        res.status(415).json({ error: 'Expected application/octet-stream body' });
+        return false;
+    };
+
+    const parseSafeInteger = (value, { min = 0, max = Number.MAX_SAFE_INTEGER } = {}) => {
+        if (typeof value !== 'string' && typeof value !== 'number') return null;
+        const parsed = Number(value);
+        return Number.isSafeInteger(parsed) && parsed >= min && parsed <= max ? parsed : null;
+    };
+
+    const pruneReferenceState = () => {
+        const now = Date.now();
+        pruneRollbackCapabilities();
+        for (const [token, capability] of referenceTokens) {
+            if (capability.expiresAt <= now) referenceTokens.delete(token);
+        }
+        for (const [jobId, job] of referenceJobs) {
+            if (['queued', 'hashing'].includes(job.state)) continue;
+            if ((job.finishedAt || job.updatedAt || job.createdAt) + REFERENCE_JOB_RETENTION_MS <= now) {
+                referenceJobs.delete(jobId);
+            }
+        }
+        if (referenceJobs.size >= MAX_REFERENCE_JOBS) {
+            for (const [jobId, job] of referenceJobs) {
+                if (['queued', 'hashing'].includes(job.state)) continue;
+                referenceJobs.delete(jobId);
+                if (referenceJobs.size < MAX_REFERENCE_JOBS) break;
+            }
+        }
+    };
+    const referenceStateTimer = setInterval(pruneReferenceState, 60_000);
+    referenceStateTimer.unref?.();
+    let referenceStateStopped = false;
+    const stopReferenceState = () => {
+        if (referenceStateStopped) return;
+        referenceStateStopped = true;
+        clearInterval(referenceStateTimer);
+        referenceTokens.clear();
+        rollbackCapabilities.clear();
+        rollbackGenerations.clear();
+        for (const job of referenceJobs.values()) {
+            if (['queued', 'hashing'].includes(job.state)) job.controller?.abort?.();
+        }
+        try { writeReferenceCatalog(); } catch (error) {
+            console.warn('[Storage] Could not flush file reference catalog:', error?.code || 'error');
+        }
+    };
+
+    // This authority is returned directly by startServer() and is deliberately
+    // not mounted as an HTTP route. Electron can exchange a user-selected path
+    // for a short-lived opaque capability; localhost HTTP clients never submit
+    // or receive an absolute source path.
+    const createFileReferenceToken = (sourcePath, {
+        expectedSize = undefined,
+        expectedLastModified = undefined
+    } = {}) => {
+        pruneReferenceState();
+        if (referenceTokens.size >= MAX_REFERENCE_TOKENS) {
+            for (const token of referenceTokens.keys()) {
+                referenceTokens.delete(token);
+                if (referenceTokens.size < MAX_REFERENCE_TOKENS) break;
+            }
+        }
+        const canonical = safeReferencePath(sourcePath);
+        if (!canonical) throw requestError('Selected file cannot be referenced', 400);
+        let descriptor;
+        try {
+            descriptor = openReadOnlyNoFollow(canonical);
+            const fingerprint = descriptorFingerprint(descriptor);
+            if (!fingerprint) throw requestError('Selected file is not a regular file', 400);
+            const size = Number(fingerprint.size);
+            const parsedExpectedSize = expectedSize === undefined || expectedSize === null
+                ? null
+                : parseSafeInteger(expectedSize);
+            if (parsedExpectedSize === null && expectedSize !== undefined && expectedSize !== null) {
+                throw requestError('Selected file size is invalid', 400);
+            }
+            if (parsedExpectedSize !== null && parsedExpectedSize !== size) {
+                throw requestError('Selected file changed before it could be referenced', 409);
+            }
+            if (expectedLastModified !== undefined && expectedLastModified !== null) {
+                const expected = Number(expectedLastModified);
+                const actual = Number(BigInt(fingerprint.mtimeNs) / 1_000_000n);
+                if (!Number.isFinite(expected) || Math.abs(Math.trunc(expected) - actual) > 1) {
+                    throw requestError('Selected file changed before it could be referenced', 409);
+                }
+            }
+            const token = crypto.randomBytes(32).toString('base64url');
+            referenceTokens.set(token, {
+                sourcePath: canonical,
+                fingerprint,
+                size,
+                createdAt: Date.now(),
+                expiresAt: Date.now() + REFERENCE_TOKEN_TTL_MS
+            });
+            return { token, size };
+        } catch (error) {
+            if (error?.status) throw error;
+            throw requestError('Selected file cannot be referenced', 400);
+        } finally {
+            if (descriptor !== undefined) {
+                try { fs.closeSync(descriptor); } catch { /* already closed */ }
+            }
+        }
+    };
+
+    const sanitizedReferenceJob = (job) => {
+        const rollbackToken = job.hash && job.rollbackToken &&
+            authorizeRollback(job.hash, job.rollbackToken)
+            ? job.rollbackToken
+            : null;
+        return {
+            jobId: job.id,
+            state: job.state,
+            receivedBytes: job.receivedBytes,
+            totalBytes: job.totalBytes,
+            hash: job.hash || null,
+            size: job.size ?? null,
+            storageKind: job.storageKind || null,
+            referenced: job.storageKind === 'reference',
+            available: job.state === 'complete',
+            broken: false,
+            created: job.created === true,
+            ...(rollbackToken ? { rollbackToken } : {}),
+            error: job.error || null
+        };
+    };
+
+    const runReferenceJob = async (job) => {
+        let descriptor;
+        let stream;
+        const abort = () => stream?.destroy?.(Object.assign(new Error('cancelled'), { code: 'ABORT_ERR' }));
+        try {
+            if (job.controller.signal.aborted) {
+                throw Object.assign(new Error('cancelled'), { code: 'ABORT_ERR' });
+            }
+            job.state = 'hashing';
+            job.updatedAt = Date.now();
+            descriptor = openReadOnlyNoFollow(job.sourcePath);
+            const before = descriptorFingerprint(descriptor);
+            if (!before || !fingerprintsEqual(before, job.fingerprint)) {
+                throw Object.assign(new Error('source changed'), { code: 'EREFERENCECHANGED' });
+            }
+            const digest = crypto.createHash('sha256');
+            stream = fs.createReadStream(job.sourcePath, {
+                fd: descriptor,
+                autoClose: false,
+                highWaterMark: 4 * 1024 * 1024
+            });
+            job.controller.signal.addEventListener('abort', abort, { once: true });
+            if (job.controller.signal.aborted) abort();
+            for await (const chunk of stream) {
+                if (job.controller.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'ABORT_ERR' });
+                digest.update(chunk);
+                job.receivedBytes += chunk.length;
+                job.updatedAt = Date.now();
+            }
+            if (job.controller.signal.aborted) throw Object.assign(new Error('cancelled'), { code: 'ABORT_ERR' });
+            const after = descriptorFingerprint(descriptor);
+            if (!after || !fingerprintsEqual(before, after) || job.receivedBytes !== job.totalBytes) {
+                throw Object.assign(new Error('source changed'), { code: 'EREFERENCECHANGED' });
+            }
+
+            const hash = digest.digest('hex');
+            const now = Date.now();
+            if (fs.existsSync(blobPath(hash))) {
+                mergeBlobMetadata(hash, fs.statSync(blobPath(hash)).size, {
+                    origin: 'owned',
+                    spaceKey: job.spaceKey
+                });
+                job.storageKind = 'copy';
+                job.created = false;
+                job.rollbackToken = null;
+            } else {
+                // A same-hash reference is an adoption of the existing
+                // generation. Invalidate its rollback capability even when
+                // this job merely replaces/repairs the private source record.
+                invalidateRollbackGeneration(hash);
+                const previous = blobReferences[hash];
+                blobReferences[hash] = {
+                    sourcePath: job.sourcePath,
+                    size: job.totalBytes,
+                    fingerprint: after,
+                    origin: 'owned',
+                    spaceKey: normalizeSpaceKey(job.spaceKey),
+                    createdAt: Number.isFinite(previous?.createdAt) ? previous.createdAt : now,
+                    lastAccessAt: now
+                };
+                writeReferenceCatalog();
+                referenceMetadataFlushTimes.delete(hash);
+                job.storageKind = 'reference';
+                job.created = !previous;
+                job.rollbackToken = !previous
+                    ? issueRollbackCapability(hash, 'reference')
+                    : null;
+            }
+            job.hash = hash;
+            job.size = job.totalBytes;
+            job.receivedBytes = job.totalBytes;
+            job.state = 'complete';
+            job.error = null;
+        } catch (error) {
+            if (job.controller.signal.aborted || error?.code === 'ABORT_ERR') {
+                job.state = 'cancelled';
+                job.error = 'cancelled';
+            } else if (error?.code === 'EREFERENCECHANGED') {
+                job.state = 'failed';
+                job.error = 'source-changed';
+            } else if (['ENOENT', 'ENOTDIR'].includes(error?.code)) {
+                job.state = 'failed';
+                job.error = 'source-missing';
+            } else if (['EACCES', 'EPERM'].includes(error?.code)) {
+                job.state = 'failed';
+                job.error = 'source-unreadable';
+            } else {
+                console.warn('[Storage] File reference hashing failed:', error?.code || error?.name || 'error');
+                job.state = 'failed';
+                job.error = 'storage-error';
+            }
+        } finally {
+            job.controller.signal.removeEventListener('abort', abort);
+            // Destroying an already-ended fs.ReadStream closes its supplied fd
+            // even with autoClose:false. Leave a clean EOF alone, otherwise a
+            // later manual close produces an asynchronous EBADF error.
+            if (stream && !stream.readableEnded && !stream.destroyed) stream.destroy();
+            if (descriptor !== undefined) {
+                try { fs.closeSync(descriptor); } catch { /* already closed */ }
+            }
+            job.updatedAt = Date.now();
+            job.finishedAt = Date.now();
+            delete job.sourcePath;
+            delete job.fingerprint;
+            delete job.controller;
+        }
+    };
+
+    const runPartialLocked = async (hash, operation) => {
+        const previous = partialLocks.get(hash) || Promise.resolve();
+        const current = previous.catch(() => {}).then(operation);
+        partialLocks.set(hash, current);
+        try {
+            return await current;
+        } finally {
+            if (partialLocks.get(hash) === current) partialLocks.delete(hash);
+        }
+    };
+
+    const runPartialSessionLocked = async (hash, session, operation) => {
+        let sessions = activePartialSessions.get(hash);
+        if (!sessions) {
+            sessions = new Map();
+            activePartialSessions.set(hash, sessions);
+        }
+        sessions.set(session, (sessions.get(session) || 0) + 1);
+        try {
+            return await runPartialLocked(hash, operation);
+        } finally {
+            const remaining = (sessions.get(session) || 1) - 1;
+            if (remaining > 0) sessions.set(session, remaining);
+            else sessions.delete(session);
+            if (sessions.size === 0) activePartialSessions.delete(hash);
+        }
+    };
+
+    const bitCounts = Uint8Array.from({ length: 256 }, (_, value) => {
+        let count = 0;
+        for (let bits = value; bits; bits >>>= 1) count += bits & 1;
+        return count;
+    });
+
+    const readPartialMetadata = (hash) => {
+        const metadata = readJson(partialMetadataPath(hash), null);
+        if (!metadata || metadata.hash !== hash ||
+            !Number.isSafeInteger(metadata.totalChunks) || metadata.totalChunks < 1 ||
+            metadata.totalChunks > MAX_PARTIAL_CHUNKS ||
+            !Number.isSafeInteger(metadata.totalSize) || metadata.totalSize < 0 ||
+            !Number.isSafeInteger(metadata.chunkSize) || metadata.chunkSize < 1 ||
+            metadata.chunkSize > MAX_PARTIAL_CHUNK_BYTES ||
+            Math.max(1, Math.ceil(metadata.totalSize / metadata.chunkSize)) !== metadata.totalChunks ||
+            !Number.isSafeInteger(metadata.completedChunks) || metadata.completedChunks < 0 ||
+            metadata.completedChunks > metadata.totalChunks ||
+            !Number.isSafeInteger(metadata.downloadedBytes) || metadata.downloadedBytes < 0 ||
+            metadata.downloadedBytes > metadata.totalSize ||
+            typeof metadata.bitmap !== 'string' ||
+            (metadata.session != null && !isValidPartialSession(metadata.session))) {
+            return null;
+        }
+        const bitmap = Buffer.from(metadata.bitmap, 'base64');
+        if (bitmap.length !== Math.ceil(metadata.totalChunks / 8)) return null;
+
+        const trailingBits = metadata.totalChunks % 8;
+        if (trailingBits !== 0) {
+            const validMask = (1 << trailingBits) - 1;
+            if ((bitmap[bitmap.length - 1] & ~validMask) !== 0) return null;
+        }
+
+        let completedChunks = 0;
+        for (const byte of bitmap) completedChunks += bitCounts[byte];
+        const lastSeq = metadata.totalChunks - 1;
+        const lastComplete = (bitmap[Math.floor(lastSeq / 8)] & (1 << (lastSeq % 8))) !== 0;
+        const nonFinalChunks = completedChunks - (lastComplete ? 1 : 0);
+        const finalChunkBytes = metadata.totalSize - (lastSeq * metadata.chunkSize);
+        const downloadedBytes = (nonFinalChunks * metadata.chunkSize) +
+            (lastComplete ? finalChunkBytes : 0);
+        if (completedChunks !== metadata.completedChunks ||
+            downloadedBytes !== metadata.downloadedBytes) {
+            return null;
+        }
+        return metadata;
+    };
+
+    const reconcilePartialStorage = () => {
+        if (!fs.existsSync(PARTIAL_DIR)) return 0;
+        const hashes = new Set();
+        for (const name of fs.readdirSync(PARTIAL_DIR)) {
+            const match = /^([a-f0-9]{64})\.(?:part|json)$/.exec(name);
+            if (match) hashes.add(match[1]);
+        }
+
+        let removed = 0;
+        for (const hash of hashes) {
+            const hasPart = fs.existsSync(partialPath(hash));
+            const hasMetadata = fs.existsSync(partialMetadataPath(hash));
+            const metadata = hasPart && hasMetadata ? readPartialMetadata(hash) : null;
+            let valid = !!metadata;
+            if (valid) {
+                try {
+                    const stat = fs.statSync(partialPath(hash));
+                    valid = stat.isFile() && stat.size === metadata.totalSize;
+                } catch {
+                    valid = false;
+                }
+            }
+            if (valid) continue;
+            removePartialFiles(hash);
+            removed++;
+        }
+        if (removed > 0) {
+            console.log(`[Storage] Removed ${removed} orphaned or corrupt partial download(s)`);
+        }
+        return removed;
+    };
+
+    const bitmapToRanges = (encoded, total, limit = 1_000_000) => {
+        const bitmap = Buffer.from(encoded || '', 'base64');
+        const ranges = [];
+        let start = null;
+        let truncated = false;
+        for (let seq = 0; seq < total; seq++) {
+            const complete = (bitmap[Math.floor(seq / 8)] & (1 << (seq % 8))) !== 0;
+            if (complete && start === null) start = seq;
+            if (!complete && start !== null) {
+                ranges.push([start, seq - 1]);
+                start = null;
+                if (ranges.length >= limit) {
+                    truncated = true;
+                    break;
+                }
+            }
+        }
+        if (!truncated && start !== null) ranges.push([start, total - 1]);
+        return { ranges, truncated };
+    };
+
+    const partialStatus = (metadata, includeRanges = true) => {
+        const completed = includeRanges
+            ? bitmapToRanges(metadata.bitmap, metadata.totalChunks)
+            : { ranges: [], truncated: false };
+        return {
+            hash: metadata.hash,
+            total: metadata.totalChunks,
+            totalChunks: metadata.totalChunks,
+            size: metadata.totalSize,
+            totalSize: metadata.totalSize,
+            totalBytes: metadata.totalSize,
+            chunkSize: metadata.chunkSize,
+            completedChunks: metadata.completedChunks,
+            downloadedBytes: metadata.downloadedBytes,
+            receivedBytes: metadata.downloadedBytes,
+            bitmap: metadata.bitmap,
+            chunkBitmap: metadata.bitmap,
+            completedBitmap: metadata.bitmap,
+            completedRanges: completed.ranges,
+            rangesTruncated: completed.truncated,
+            origin: normalizeOrigin(metadata.origin),
+            spaceKey: metadata.spaceKey ?? null,
+            session: metadata.session ?? null,
+            createdAt: metadata.createdAt,
+            updatedAt: metadata.updatedAt,
+            complete: metadata.completedChunks === metadata.totalChunks
+        };
+    };
+
+    const removePartialFiles = (hash) => {
+        for (const filePath of [partialPath(hash), partialMetadataPath(hash)]) {
+            try { fs.unlinkSync(filePath); } catch (err) {
+                if (err.code !== 'ENOENT') throw err;
+            }
+        }
+        partialSyncStates.delete(hash);
+        invalidateBlobStats();
+    };
+
+    // Reconcile legacy/on-disk blobs once at boot. All mutations after this
+    // point flow through the routes below and update the in-memory catalog.
+    scavengeTemporaryStorageFiles();
+    reconcilePartialStorage();
+    reconcileBlobMetadata();
+
+    // Electron first exchanges a user-selected source path for an opaque,
+    // short-lived capability through the direct startServer authority. HTTP
+    // only ever receives that token; paths and filesystem fingerprints remain
+    // private to this process and the mode-0600 reference catalog.
+    app.post('/api/storage/references/jobs', (req, res) => {
+        pruneReferenceState();
+        const token = req.get('x-grid-reference-token');
+        const capability = typeof token === 'string' ? referenceTokens.get(token) : null;
+        if (!capability || capability.expiresAt <= Date.now()) {
+            if (token) referenceTokens.delete(token);
+            return res.status(401).json({ error: 'Invalid or expired file reference token' });
+        }
+        // Consume before allocating the job so replay can never launch a second
+        // full-disk hash of the same user grant.
+        referenceTokens.delete(token);
+        if (referenceJobs.size >= MAX_REFERENCE_JOBS) {
+            return res.status(503).json({ error: 'Too many file reference jobs' });
+        }
+        const jobId = crypto.randomUUID();
+        const requestMetadata = metadataFromRequest(req, 'owned');
+        const job = {
+            id: jobId,
+            state: 'queued',
+            sourcePath: capability.sourcePath,
+            fingerprint: capability.fingerprint,
+            spaceKey: requestMetadata.spaceKey,
+            receivedBytes: 0,
+            totalBytes: capability.size,
+            hash: null,
+            size: null,
+            storageKind: null,
+            rollbackToken: null,
+            error: null,
+            controller: new AbortController(),
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            finishedAt: null
+        };
+        referenceJobs.set(jobId, job);
+        res.status(202).json({ jobId });
+        setImmediate(() => { void runReferenceJob(job); });
+    });
+
+    app.get('/api/storage/references/jobs/:jobId', (req, res) => {
+        pruneReferenceState();
+        const job = referenceJobs.get(req.params.jobId);
+        if (!job) return res.status(404).json({ error: 'File reference job not found' });
+        res.json(sanitizedReferenceJob(job));
+    });
+
+    app.delete('/api/storage/references/jobs/:jobId', (req, res) => {
+        const job = referenceJobs.get(req.params.jobId);
+        if (!job) return res.status(404).json({ error: 'File reference job not found' });
+        if (['queued', 'hashing'].includes(job.state)) job.controller?.abort?.();
+        res.json({ success: true, jobId: job.id });
+    });
+
+    // Hash-unknown ingest: stream once, compute SHA-256, and atomically promote.
+    app.post('/api/storage/blob', async (req, res) => {
+        if (!requireOctetStream(req, res)) return;
+        ensureDirectory(BLOB_DIR);
+        const tempPath = path.join(BLOB_DIR, `.upload-${crypto.randomUUID()}.tmp`);
+        try {
+            const { hash, size } = await streamRequestToFile(req, tempPath);
+            const committed = commitUploadedBlob(
+                tempPath, hash, size, metadataFromRequest(req, 'unknown'));
+            res.json({
+                success: true,
+                hash,
+                size,
+                created: committed.created,
+                ...(committed.rollbackToken ? { rollbackToken: committed.rollbackToken } : {})
+            });
         } catch (err) {
             console.error('Blob store error:', err);
-            res.status(500).json({ error: err.message });
+            if (!res.headersSent) res.status(err.status || 500).json({ error: err.message });
+        } finally {
+            try { fs.unlinkSync(tempPath); } catch { /* promoted or already absent */ }
         }
     });
 
-    // Garbage-collect blobs not referenced by any file entity. The client
-    // sends the set of hashes still in use; anything else older than the
-    // grace period is deleted (recent blobs are spared so in-flight uploads
-    // and not-yet-persisted drops can't be swept).
-    const GC_GRACE_MS = 60 * 60 * 1000;
+    // Known-hash ingest remains backward compatible, but verifies while streaming.
+    app.post('/api/storage/blob/:hash', async (req, res) => {
+        const { hash } = req.params;
+        if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
+        if (!requireOctetStream(req, res)) return;
+
+        ensureDirectory(BLOB_DIR);
+        const tempPath = path.join(BLOB_DIR, `.upload-${crypto.randomUUID()}.tmp`);
+        try {
+            const streamed = await streamRequestToFile(req, tempPath);
+            if (streamed.hash !== hash) {
+                fs.unlinkSync(tempPath);
+                return res.status(400).json({ error: 'Content does not match hash' });
+            }
+            const committed = commitUploadedBlob(
+                tempPath, hash, streamed.size, metadataFromRequest(req, 'unknown'));
+            res.json({
+                success: true,
+                hash,
+                size: streamed.size,
+                created: committed.created,
+                ...(committed.rollbackToken ? { rollbackToken: committed.rollbackToken } : {})
+            });
+        } catch (err) {
+            console.error('Blob store error:', err);
+            if (!res.headersSent) res.status(err.status || 500).json({ error: err.message });
+        } finally {
+            try { fs.unlinkSync(tempPath); } catch { /* promoted or already absent */ }
+        }
+    });
+
+    // Garbage-collect blobs not referenced by any file entity. This preserves
+    // the original keep-list + one-hour mtime grace behavior.
     app.post('/api/storage/blobs/gc', (req, res) => {
         const keepList = Array.isArray(req.body?.keep) ? req.body.keep : null;
-        if (!keepList) {
-            return res.status(400).json({ error: 'Expected { keep: [hashes] }' });
-        }
+        if (!keepList) return res.status(400).json({ error: 'Expected { keep: [hashes] }' });
 
         const keep = new Set(keepList.filter(isValidHash));
-        let deleted = 0, kept = 0, skippedRecent = 0;
+        pruneRollbackCapabilities();
+        const rollback = new Map();
+        for (const candidate of Array.isArray(req.body?.rollback) ? req.body.rollback : []) {
+            if (!candidate || typeof candidate !== 'object' ||
+                !isValidHash(candidate.hash) || keep.has(candidate.hash)) continue;
+            const authorized = authorizeRollback(candidate.hash, candidate.rollbackToken);
+            if (authorized) rollback.set(candidate.hash, authorized);
+        }
+        let deleted = 0, deletedBlobs = 0, deletedReferences = 0;
+        let kept = 0, skippedRecent = 0, skippedRemote = 0;
 
         try {
-            if (!fs.existsSync(BLOB_DIR)) {
-                return res.json({ deleted, kept, skippedRecent });
+            if (fs.existsSync(BLOB_DIR)) {
+                for (const file of fs.readdirSync(BLOB_DIR)) {
+                    if (!isValidHash(file)) continue;
+                    if (keep.has(file)) {
+                        kept++;
+                        continue;
+                    }
+                    const rollbackGeneration = rollback.get(file);
+                    const rollbackNow = rollbackGeneration?.storageKind === 'copy' &&
+                        blobMetadata[file]?.origin !== 'remote';
+
+                    // Remote-cache expiry is policy-driven (age, cap, current
+                    // space protections) through /blobs/cleanup. The legacy
+                    // orphan GC must not silently evict another space's cache on
+                    // startup just because its filesystem mtime is old.
+                    if (blobMetadata[file]?.origin === 'remote') {
+                        skippedRemote++;
+                        continue;
+                    }
+
+                    const filePath = blobPath(file);
+                    if (!rollbackNow && Date.now() - fs.statSync(filePath).mtimeMs < GC_GRACE_MS) {
+                        skippedRecent++;
+                        continue;
+                    }
+
+                    fs.unlinkSync(filePath);
+                    delete blobMetadata[file];
+                    blobMetadataFlushTimes.delete(file);
+                    if (rollbackNow) forgetRollbackCapability(rollbackGeneration.token);
+                    else invalidateRollbackGeneration(file);
+                    deleted++;
+                    deletedBlobs++;
+                }
             }
 
-            for (const file of fs.readdirSync(BLOB_DIR)) {
-                if (!isValidHash(file)) continue;
-                if (keep.has(file)) {
+            // A reference owns only the catalog record. Orphan collection must
+            // never unlink, truncate, chmod, or otherwise mutate the user's
+            // original source file.
+            for (const [hash, reference] of Object.entries(blobReferences)) {
+                if (keep.has(hash)) {
                     kept++;
                     continue;
                 }
-
-                const filePath = blobPath(file);
-                if (Date.now() - fs.statSync(filePath).mtimeMs < GC_GRACE_MS) {
+                const newestUse = Math.max(reference.createdAt || 0, reference.lastAccessAt || 0);
+                const rollbackGeneration = rollback.get(hash);
+                const rollbackNow = rollbackGeneration?.storageKind === 'reference';
+                if (!rollbackNow && Date.now() - newestUse < GC_GRACE_MS) {
                     skippedRecent++;
                     continue;
                 }
-
-                fs.unlinkSync(filePath);
+                delete blobReferences[hash];
+                referenceMetadataFlushTimes.delete(hash);
+                if (rollbackNow) forgetRollbackCapability(rollbackGeneration.token);
+                else invalidateRollbackGeneration(hash);
                 deleted++;
+                deletedReferences++;
             }
 
+            writeJsonAtomic(BLOB_METADATA_FILE, blobMetadata);
+            writeReferenceCatalog();
+            invalidateBlobStats();
             if (deleted > 0) {
                 console.log(`Blob GC: deleted ${deleted}, kept ${kept}, skipped ${skippedRecent} recent`);
             }
-            res.json({ deleted, kept, skippedRecent });
+            res.json({
+                deleted,
+                deletedBlobs,
+                deletedReferences,
+                kept,
+                skippedRecent,
+                skippedRemote
+            });
         } catch (err) {
             console.error('Blob GC error:', err);
             res.status(500).json({ error: err.message });
         }
     });
 
-    // GET also answers HEAD (express handles HEAD on GET routes) for existence checks.
-    app.get('/api/storage/blob/:hash', (req, res) => {
-        const { hash } = req.params;
-        if (!isValidHash(hash)) {
-            return res.status(400).json({ error: 'Invalid hash' });
+    app.get('/api/storage/blobs/stats', (req, res) => {
+        try {
+            const includeDetails = req.query.details === '1' || req.query.details === 'true';
+            const cacheKey = includeDetails ? 'details' : 'summary';
+            const cached = blobStatsCache.get(cacheKey);
+            if (cached && Date.now() - cached.at < 2000) return res.json(cached.value);
+            const byOrigin = {
+                owned: { count: 0, bytes: 0 },
+                remote: { count: 0, bytes: 0 },
+                unknown: { count: 0, bytes: 0 }
+            };
+            const bySpace = Object.create(null);
+            const blobs = Object.entries(blobMetadata).map(([hash, metadata]) => {
+                const origin = normalizeOrigin(metadata.origin);
+                byOrigin[origin].count++;
+                byOrigin[origin].bytes += metadata.size;
+                if (metadata.spaceKey) {
+                    bySpace[metadata.spaceKey] ||= { count: 0, bytes: 0 };
+                    bySpace[metadata.spaceKey].count++;
+                    bySpace[metadata.spaceKey].bytes += metadata.size;
+                }
+                return {
+                    hash,
+                    ...metadata,
+                    origin,
+                    storageKind: 'copy',
+                    referenced: false,
+                    available: true,
+                    broken: false,
+                    reason: null
+                };
+            });
+
+            // References include only sanitized state. Absolute source paths
+            // and descriptor fingerprints never cross the storage boundary.
+            const references = Object.entries(blobReferences)
+                .map(([hash, reference]) => sanitizedReferenceEntry(hash, reference));
+            const availableReferences = references.filter((entry) =>
+                entry.available && entry.storageKind === 'reference');
+            const brokenReferences = references.filter((entry) => entry.broken);
+            const entries = [...blobs, ...availableReferences];
+
+            const partials = [];
+            let partialBytes = 0;
+            let partialRemoteBytes = 0;
+            let partialAllocatedBytes = 0;
+            if (fs.existsSync(PARTIAL_DIR)) {
+                for (const file of fs.readdirSync(PARTIAL_DIR)) {
+                    const match = /^([a-f0-9]{64})\.json$/.exec(file);
+                    if (!match) continue;
+                    const metadata = readPartialMetadata(match[1]);
+                    if (!metadata || !fs.existsSync(partialPath(match[1]))) continue;
+                    partials.push(partialStatus(metadata, includeDetails));
+                    partialBytes += metadata.downloadedBytes;
+                    if (normalizeOrigin(metadata.origin) !== 'owned') {
+                        partialRemoteBytes += metadata.downloadedBytes;
+                    }
+                    const stat = fs.statSync(partialPath(match[1]));
+                    partialAllocatedBytes += Number.isFinite(stat.blocks) ? stat.blocks * 512 : metadata.downloadedBytes;
+                }
+            }
+
+            const totalBytes = blobs.reduce((sum, item) => sum + item.size, 0);
+            const referencedBytes = availableReferences.reduce((sum, item) => sum + item.size, 0);
+            const value = {
+                count: entries.length,
+                totalCount: new Set([
+                    ...blobs.map((entry) => entry.hash),
+                    ...references.map((entry) => entry.hash)
+                ]).size,
+                totalBytes,
+                ownedBytes: byOrigin.owned.bytes,
+                referencedBytes,
+                referenceCount: availableReferences.length,
+                brokenReferenceCount: brokenReferences.length,
+                // Legacy blobs predate provenance metadata. Treat them as
+                // protected unknown data instead of risking deletion of a
+                // user's original file during a cache cleanup.
+                remoteBytes: byOrigin.remote.bytes,
+                remoteCacheBytes: byOrigin.remote.bytes + partialRemoteBytes,
+                byOrigin,
+                bySpace,
+                partialCount: partials.length,
+                partialBytes,
+                partialAllocatedBytes,
+                entries: includeDetails ? entries : undefined,
+                blobs: includeDetails ? blobs : undefined,
+                references: includeDetails ? references : undefined,
+                partials: includeDetails ? partials : undefined
+            };
+            blobStatsCache.set(cacheKey, { at: Date.now(), value });
+            res.json(value);
+        } catch (err) {
+            console.error('Blob stats error:', err);
+            res.status(500).json({ error: err.message });
         }
-        if (!fs.existsSync(blobPath(hash))) {
-            return res.status(404).json({ error: 'Blob not found' });
+    });
+
+    // Metadata-aware cleanup for the Data manager. Only confirmed remote cache
+    // bytes are evictable; owned and legacy-unknown blobs are protected.
+    app.post('/api/storage/blobs/cleanup', (req, res) => {
+        const keepList = req.body?.keep ?? [];
+        const olderThanMs = req.body?.olderThanMs ?? 0;
+        const requestedTarget = req.body?.targetRemoteBytes;
+        if (!Array.isArray(keepList)) return res.status(400).json({ error: 'keep must be an array' });
+        const age = parseSafeInteger(olderThanMs);
+        const target = requestedTarget === undefined
+            ? 0
+            : parseSafeInteger(requestedTarget);
+        if (age === null) return res.status(400).json({ error: 'olderThanMs must be a non-negative integer' });
+        if (target === null) return res.status(400).json({ error: 'targetRemoteBytes must be a non-negative integer' });
+
+        try {
+            reconcileBlobMetadata();
+            const keep = new Set(keepList.filter(isValidHash));
+            const cutoff = Date.now() - age;
+            let kept = 0, skippedOwned = 0, skippedRecent = 0;
+            let remoteBytes = 0;
+            const eligible = [];
+
+            for (const [hash, metadata] of Object.entries(blobMetadata)) {
+                if (metadata.origin !== 'remote') {
+                    skippedOwned++;
+                    continue;
+                }
+                remoteBytes += metadata.size;
+                if (keep.has(hash)) {
+                    kept++;
+                } else if (metadata.lastAccessAt > cutoff) {
+                    skippedRecent++;
+                } else {
+                    eligible.push({ kind: 'blob', hash, ...metadata });
+                }
+            }
+
+            if (fs.existsSync(PARTIAL_DIR)) {
+                for (const file of fs.readdirSync(PARTIAL_DIR)) {
+                    const match = /^([a-f0-9]{64})\.json$/.exec(file);
+                    if (!match) continue;
+                    const hash = match[1];
+                    const metadata = readPartialMetadata(hash);
+                    if (!metadata || !fs.existsSync(partialPath(hash))) continue;
+                    const size = Number.isSafeInteger(metadata.downloadedBytes)
+                        ? metadata.downloadedBytes
+                        : 0;
+                    if (normalizeOrigin(metadata.origin) === 'owned') {
+                        skippedOwned++;
+                        continue;
+                    }
+                    remoteBytes += size;
+                    if (partialLocks.has(hash)) {
+                        kept++;
+                        continue;
+                    }
+                    if (keep.has(hash)) {
+                        kept++;
+                    } else if ((metadata.updatedAt || metadata.createdAt || 0) > cutoff) {
+                        skippedRecent++;
+                    } else {
+                        eligible.push({
+                            kind: 'partial',
+                            hash,
+                            size,
+                            lastAccessAt: metadata.updatedAt || metadata.createdAt || 0,
+                            createdAt: metadata.createdAt || 0
+                        });
+                    }
+                }
+            }
+
+            eligible.sort((a, b) => a.lastAccessAt - b.lastAccessAt || a.createdAt - b.createdAt || a.hash.localeCompare(b.hash));
+            let deleted = 0, deletedBlobs = 0, deletedPartials = 0, deletedBytes = 0;
+            for (const metadata of eligible) {
+                if (remoteBytes <= target) break;
+                if (metadata.kind === 'partial') {
+                    removePartialFiles(metadata.hash);
+                    deletedPartials++;
+                } else {
+                    try {
+                        fs.unlinkSync(blobPath(metadata.hash));
+                    } catch (err) {
+                        if (err.code !== 'ENOENT') throw err;
+                    }
+                    delete blobMetadata[metadata.hash];
+                    blobMetadataFlushTimes.delete(metadata.hash);
+                    invalidateRollbackGeneration(metadata.hash);
+                    deletedBlobs++;
+                }
+                remoteBytes -= metadata.size;
+                deletedBytes += metadata.size;
+                deleted++;
+            }
+            writeJsonAtomic(BLOB_METADATA_FILE, blobMetadata);
+            invalidateBlobStats();
+            res.json({
+                deleted,
+                deletedBlobs,
+                deletedPartials,
+                deletedBytes,
+                count: deleted,
+                removed: deleted,
+                freedBytes: deletedBytes,
+                bytesFreed: deletedBytes,
+                bytes: deletedBytes,
+                remainingRemoteBytes: remoteBytes,
+                targetRemoteBytes: target,
+                kept,
+                skippedOwned,
+                skippedRecent
+            });
+        } catch (err) {
+            console.error('Blob cleanup error:', err);
+            res.status(500).json({ error: err.message });
+        }
+    });
+
+    app.get('/api/storage/partial/:hash', (req, res) => {
+        const { hash } = req.params;
+        if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
+        const metadata = readPartialMetadata(hash);
+        if (!metadata || !fs.existsSync(partialPath(hash))) {
+            return res.status(404).json({ error: 'Partial download not found' });
+        }
+        res.json(partialStatus(metadata));
+    });
+
+    app.put('/api/storage/partial/:hash/:seq', async (req, res) => {
+        const { hash } = req.params;
+        if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
+        if (!requireOctetStream(req, res)) return;
+        const session = partialSessionFromRequest(req);
+        try {
+            requireActivePartialSession(hash, session);
+        } catch (error) {
+            return res.status(error.status || 400).json({ error: error.message });
         }
 
+        const seq = parseSafeInteger(req.params.seq);
+        const total = parseSafeInteger(req.query.total ?? req.get('x-grid-total-chunks'), { min: 1, max: MAX_PARTIAL_CHUNKS });
+        const totalSize = parseSafeInteger(req.query.size ?? req.get('x-grid-total-size'));
+        const chunkSize = parseSafeInteger(req.query.chunkSize ?? req.get('x-grid-chunk-size'), { min: 1, max: MAX_PARTIAL_CHUNK_BYTES });
+        if (seq === null || total === null || totalSize === null || chunkSize === null || seq >= total) {
+            return res.status(400).json({ error: 'Invalid partial chunk metadata' });
+        }
+        if (Math.max(1, Math.ceil(totalSize / chunkSize)) !== total) {
+            return res.status(400).json({ error: 'total does not match size and chunkSize' });
+        }
+
+        const expectedSize = seq === total - 1
+            ? totalSize - (seq * chunkSize)
+            : chunkSize;
+        const contentLength = req.get('content-length');
+        if (contentLength !== undefined && parseSafeInteger(contentLength) !== expectedSize) {
+            return res.status(400).json({ error: `Expected ${expectedSize} chunk bytes` });
+        }
+
+        try {
+            const result = await runPartialSessionLocked(hash, session, async () => {
+                requireActivePartialSession(hash, session);
+                ensureDirectory(PARTIAL_DIR);
+                let metadata = readPartialMetadata(hash);
+                if (metadata && !fs.existsSync(partialPath(hash))) {
+                    try { fs.unlinkSync(partialMetadataPath(hash)); } catch { /* already absent */ }
+                    metadata = null;
+                }
+                if (metadata && (
+                    metadata.totalChunks !== total ||
+                    metadata.totalSize !== totalSize ||
+                    metadata.chunkSize !== chunkSize
+                )) {
+                    throw requestError('Partial metadata does not match existing download', 409);
+                }
+                if (metadata?.session && metadata.session !== session) {
+                    throw requestError('Partial belongs to a different session', 409);
+                }
+
+                if (!metadata) {
+                    const now = Date.now();
+                    const requestMetadata = metadataFromRequest(req, 'remote');
+                    metadata = {
+                        hash,
+                        totalChunks: total,
+                        totalSize,
+                        chunkSize,
+                        completedChunks: 0,
+                        downloadedBytes: 0,
+                        bitmap: Buffer.alloc(Math.ceil(total / 8)).toString('base64'),
+                        session,
+                        origin: requestMetadata.origin === 'owned' ? 'owned' : 'remote',
+                        spaceKey: requestMetadata.spaceKey ?? null,
+                        createdAt: now,
+                        updatedAt: now
+                    };
+                    const descriptor = fs.openSync(partialPath(hash), 'w');
+                    try { fs.ftruncateSync(descriptor, totalSize); } finally { fs.closeSync(descriptor); }
+                    writeJsonAtomic(partialMetadataPath(hash), metadata);
+                } else if (!metadata.session) {
+                    // Claim resumable metadata written by a pre-session server.
+                    metadata.session = session;
+                    metadata.updatedAt = Date.now();
+                    writeJsonAtomic(partialMetadataPath(hash), metadata);
+                }
+
+                const bitmap = Buffer.from(metadata.bitmap, 'base64');
+                const mask = 1 << (seq % 8);
+                const alreadyComplete = (bitmap[Math.floor(seq / 8)] & mask) !== 0;
+                if (alreadyComplete) {
+                    // Preserve idempotency without letting a duplicate request
+                    // overwrite a chunk whose durable bitmap bit is already set.
+                    await consumeRequest(req, expectedSize);
+                } else {
+                    // A failed/short write leaves the bitmap untouched, so a retry
+                    // safely overwrites the same bounded range. This avoids a full
+                    // extra temp-file write and copy for every 4 MiB chunk.
+                    await streamRequestToPosition(
+                        req,
+                        partialPath(hash),
+                        seq * chunkSize,
+                        expectedSize
+                    );
+                    requireActivePartialSession(hash, session);
+                    const completing = metadata.completedChunks + 1 === metadata.totalChunks;
+                    checkpointPartialData(hash, expectedSize, completing);
+                    bitmap[Math.floor(seq / 8)] |= mask;
+                    metadata.bitmap = bitmap.toString('base64');
+                    metadata.completedChunks++;
+                    metadata.downloadedBytes += expectedSize;
+                    metadata.updatedAt = Date.now();
+                    writeJsonAtomic(partialMetadataPath(hash), metadata);
+                    invalidateBlobStats();
+                }
+                requireActivePartialSession(hash, session);
+                return partialStatus(metadata, false);
+            });
+            res.json(result);
+        } catch (err) {
+            console.error('Partial chunk store error:', err);
+            if (!res.headersSent) res.status(err.status || 500).json({ error: err.message });
+        }
+    });
+
+    app.post('/api/storage/partial/:hash/finalize', async (req, res) => {
+        const { hash } = req.params;
+        if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
+        const session = partialSessionFromRequest(req);
+        try {
+            requireActivePartialSession(hash, session);
+        } catch (error) {
+            return res.status(error.status || 400).json({ error: error.message });
+        }
+
+        try {
+            const result = await runPartialSessionLocked(hash, session, async () => {
+                requireActivePartialSession(hash, session);
+                const metadata = readPartialMetadata(hash);
+                if (!metadata || !fs.existsSync(partialPath(hash))) {
+                    throw requestError('Partial download not found', 404);
+                }
+                if (metadata.session && metadata.session !== session) {
+                    throw requestError('Partial belongs to a different session', 409);
+                }
+                if (!metadata.session) {
+                    metadata.session = session;
+                    metadata.updatedAt = Date.now();
+                    writeJsonAtomic(partialMetadataPath(hash), metadata);
+                }
+                if (metadata.completedChunks !== metadata.totalChunks) {
+                    throw requestError('Partial download is incomplete', 409);
+                }
+                const completed = bitmapToRanges(metadata.bitmap, metadata.totalChunks, 2);
+                if (completed.truncated || completed.ranges.length !== 1 ||
+                    completed.ranges[0][0] !== 0 || completed.ranges[0][1] !== metadata.totalChunks - 1) {
+                    throw requestError('Partial chunk bitmap is incomplete', 409);
+                }
+                const stat = fs.statSync(partialPath(hash));
+                if (stat.size !== metadata.totalSize) {
+                    throw requestError('Partial file size does not match manifest', 409);
+                }
+                checkpointPartialData(hash, 0, true);
+                const actualHash = await hashFile(partialPath(hash));
+                requireActivePartialSession(hash, session);
+                if (actualHash !== hash) {
+                    // A complete-but-corrupt partial can never succeed on
+                    // Retry. Discard it so the next request starts clean.
+                    cancelPartialSession(hash, session);
+                    removePartialFiles(hash);
+                    throw requestError('Partial content does not match hash', 400);
+                }
+
+                ensureDirectory(BLOB_DIR);
+                // The partial has just passed a full SHA-256 verification. An
+                // atomic replacement repairs an existing corrupt destination.
+                fs.renameSync(partialPath(hash), blobPath(hash));
+                cancelPartialSession(hash, session);
+                try { fs.unlinkSync(partialMetadataPath(hash)); } catch { /* already absent */ }
+                partialSyncStates.delete(hash);
+
+                const bodyMetadata = req.body && typeof req.body === 'object' ? req.body : {};
+                mergeBlobMetadata(hash, fs.statSync(blobPath(hash)).size, {
+                    origin: ['owned', 'remote', 'unknown'].includes(bodyMetadata.origin)
+                        ? bodyMetadata.origin
+                        : (metadata.origin || 'remote'),
+                    spaceKey: bodyMetadata.spaceKey !== undefined
+                        ? normalizeSpaceKey(bodyMetadata.spaceKey)
+                        : normalizeSpaceKey(metadata.spaceKey)
+                });
+                return { success: true, hash, size: metadata.totalSize };
+            });
+            res.json(result);
+        } catch (err) {
+            console.error('Partial finalize error:', err);
+            res.status(err.status || 500).json({ error: err.message });
+        }
+    });
+
+    app.delete('/api/storage/partial/:hash', async (req, res) => {
+        const { hash } = req.params;
+        if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
+        const session = partialSessionFromRequest(req);
+        if (!isValidPartialSession(session)) {
+            return res.status(400).json({ error: 'A valid partial session token is required' });
+        }
+        const observedMetadata = readPartialMetadata(hash);
+        if (observedMetadata?.session && observedMetadata.session !== session) {
+            return res.status(409).json({ error: 'Partial belongs to a different session' });
+        }
+        // Tombstone synchronously, before waiting behind an in-flight PUT or
+        // finalize. Those operations re-check after every await and cannot
+        // publish progress or promote bytes once cancellation has been seen.
+        cancelPartialSession(hash, session);
+        try {
+            const removed = await runPartialLocked(hash, async () => {
+                const metadata = readPartialMetadata(hash);
+                if (metadata?.session && metadata.session !== session) {
+                    throw requestError('Partial belongs to a different session', 409);
+                }
+                const existed = fs.existsSync(partialPath(hash)) ||
+                    fs.existsSync(partialMetadataPath(hash));
+                removePartialFiles(hash);
+                return existed;
+            });
+            res.json({ success: true, hash, session, removed });
+        } catch (err) {
+            console.error('Partial delete error:', err);
+            res.status(500).json({ error: err.message });
+        }
+    });
+
+    const applyBlobDownloadHeader = (req, res) => {
+        if (typeof req.query.download !== 'string' || req.query.download.length === 0) return;
+        const safeName = path.basename(req.query.download)
+            .replace(/[\r\n"]/g, '_')
+            .slice(0, 255) || 'file';
+        res.attachment(safeName);
+    };
+    const parseReferenceRange = (header, size) => {
+        if (!header) return { start: 0, end: Math.max(0, size - 1), partial: false };
+        if (typeof header !== 'string' || header.includes(',')) return null;
+        const match = /^bytes=(\d*)-(\d*)$/.exec(header.trim());
+        if (!match || size <= 0 || (!match[1] && !match[2])) return null;
+        let start;
+        let end;
+        if (!match[1]) {
+            const suffix = Number(match[2]);
+            if (!Number.isSafeInteger(suffix) || suffix <= 0) return null;
+            start = Math.max(0, size - suffix);
+            end = size - 1;
+        } else {
+            start = Number(match[1]);
+            end = match[2] ? Number(match[2]) : size - 1;
+            if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 ||
+                start >= size || end < start) return null;
+            end = Math.min(end, size - 1);
+        }
+        return { start, end, partial: true };
+    };
+    const serveBlobReference = (req, res, hash, inspection) => {
+        const { reference, descriptor } = inspection;
+        const range = parseReferenceRange(req.get('range'), reference.size);
+        if (!range) {
+            try { fs.closeSync(descriptor); } catch { /* already closed */ }
+            res.status(416).set('Content-Range', `bytes */${reference.size}`).end();
+            return;
+        }
+        try { touchReferenceMetadata(hash); } catch (error) {
+            console.warn('[Storage] Could not persist reference access metadata:', error?.code || 'error');
+        }
+        res.status(range.partial ? 206 : 200);
         res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Accept-Ranges', 'bytes');
+        res.setHeader('Content-Length', reference.size === 0 ? 0 : range.end - range.start + 1);
+        res.setHeader('ETag', `"${hash}"`);
+        if (range.partial) {
+            res.setHeader('Content-Range', `bytes ${range.start}-${range.end}/${reference.size}`);
+        }
+        applyBlobDownloadHeader(req, res);
+        if (req.method === 'HEAD' || reference.size === 0) {
+            try { fs.closeSync(descriptor); } catch { /* already closed */ }
+            res.end();
+            return;
+        }
+
+        const stream = fs.createReadStream(reference.sourcePath, {
+            fd: descriptor,
+            autoClose: true,
+            start: range.start,
+            end: range.end
+        });
+        stream.once('error', (error) => {
+            console.warn('[Storage] Referenced blob read failed:', error?.code || 'error');
+            if (!res.headersSent) res.status(500).json({ error: 'Blob read failed' });
+            else res.destroy();
+        });
+        stream.once('end', () => {
+            try {
+                const after = descriptorFingerprint(descriptor);
+                if (!fingerprintsEqual(after, reference.fingerprint)) invalidateBlobStats();
+            } catch { invalidateBlobStats(); }
+        });
+        res.once('close', () => {
+            if (!stream.destroyed) stream.destroy();
+        });
+        stream.pipe(res);
+    };
+
+    app.get('/api/storage/blob/:hash/status', (req, res) => {
+        const { hash } = req.params;
+        if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
+        if (fs.existsSync(blobPath(hash))) {
+            const metadata = blobMetadata[hash] || {};
+            return res.json({
+                hash,
+                size: fs.statSync(blobPath(hash)).size,
+                storageKind: 'copy',
+                referenced: false,
+                available: true,
+                broken: false,
+                reason: null,
+                origin: normalizeOrigin(metadata.origin),
+                spaceKey: normalizeSpaceKey(metadata.spaceKey)
+            });
+        }
+        const reference = blobReferences[hash];
+        if (!reference) {
+            return res.json({
+                hash,
+                size: null,
+                storageKind: 'missing',
+                referenced: false,
+                available: false,
+                broken: false,
+                reason: 'not-found'
+            });
+        }
+        res.json(sanitizedReferenceEntry(hash, reference));
+    });
+
+    // GET also answers HEAD (Express dispatches HEAD to GET handlers). Managed
+    // copies retain sendFile's range handling; when no copy exists, a validated
+    // descriptor for the private reference is streamed instead.
+    app.get('/api/storage/blob/:hash', (req, res) => {
+        const { hash } = req.params;
+        if (!isValidHash(hash)) return res.status(400).json({ error: 'Invalid hash' });
+        if (!fs.existsSync(blobPath(hash))) {
+            const inspection = openBlobReference(hash);
+            if (inspection.descriptor === null) {
+                const status = inspection.reference ? 410 : 404;
+                return res.status(status).json({
+                    error: inspection.reference ? 'Referenced source is unavailable' : 'Blob not found',
+                    reason: inspection.reference ? inspection.reason : 'not-found'
+                });
+            }
+            serveBlobReference(req, res, hash, inspection);
+            return;
+        }
+
+        try {
+            touchBlobMetadata(hash);
+        } catch (err) {
+            console.error('Blob access metadata error:', err);
+        }
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Accept-Ranges', 'bytes');
+        applyBlobDownloadHeader(req, res);
         // Serve relative to BLOB_DIR: with an absolute path, sendFile treats
         // any dotted directory in it (e.g. a .claude worktree checkout) as a
         // hidden file and 404s the blob.
-        res.sendFile(hash, { root: BLOB_DIR }, (err) => {
+        res.sendFile(hash, { root: BLOB_DIR, acceptRanges: true }, (err) => {
             if (err && !res.headersSent) {
                 res.status(err.status || 500).json({ error: 'Blob read failed' });
             }
@@ -199,7 +2175,10 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
     });
 
     // WebSocket Server
-    const wss = new WebSocketServer({ noServer: true });
+    const wss = new WebSocketServer({
+        noServer: true,
+        maxPayload: MAX_WEBSOCKET_PAYLOAD_BYTES
+    });
     const clients = new Map();
 
     // Machine ID Persistence
@@ -218,6 +2197,21 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
     console.log(`Machine ID: ${machineId}`);
 
     let p2pManager;
+    let shuttingDown = false;
+    const stopP2P = () => {
+        shuttingDown = true;
+        try { p2pManager?.stop?.(); } catch (error) {
+            console.warn('[P2P] Shutdown failed:', error.message);
+        }
+    };
+    const closeWss = wss.close.bind(wss);
+    wss.close = (callback) => {
+        // noServer WebSocket instances outlive the HTTP listener. Stop mesh
+        // sockets before ws waits for all clients, otherwise close() can hang
+        // indefinitely on an upgraded P2P connection.
+        stopP2P();
+        return closeWss(callback);
+    };
 
     // Users connected to OTHER servers on the mesh, learned via relayed
     // peer-joined/peer-left events. Included in the welcome peer list so
@@ -227,7 +2221,17 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
 
     const tryListen = (port) => {
         return new Promise((resolve, reject) => {
-            const server = http.createServer(app);
+            // Large local blob ingests may remain actively streaming for many
+            // hours, so an absolute parser deadline would reject valid TiB
+            // files. Header parsing remains bounded, and the socket-level
+            // inactivity timeout below resets whenever traffic makes progress.
+            const server = http.createServer({
+                requestTimeout: 0,
+                headersTimeout: HTTP_HEADERS_TIMEOUT_MS
+            }, app);
+            server.setTimeout(HTTP_REQUEST_INACTIVITY_TIMEOUT_MS, (socket) => {
+                socket.destroy();
+            });
 
             server.on('error', (e) => {
                 if (e.code === 'EADDRINUSE') {
@@ -255,6 +2259,11 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
                         ws.isAlive = true;
                         ws.on('pong', () => { ws.isAlive = true; });
                         p2pManager.handleConnection(ws, request);
+                    } else if (isP2P) {
+                        // Dynamic mesh initialization is brief. Do not let an
+                        // early server link fall through as an unidentified
+                        // renderer client; discovery will reconnect it.
+                        ws.close(1013, 'Mesh is still starting');
                     } else {
                         wss.emit('connection', ws, request);
                     }
@@ -264,12 +2273,19 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
             server.listen(port, () => {
                 console.log(`Grid Server running on port ${port}`);
                 console.log(`Storage backend: ${DATA_DIR}`);
+                server.once('close', () => {
+                    stopP2P();
+                    stopReferenceState();
+                    flushPartialCheckpoints();
+                    releaseDataDirLock();
+                });
 
                 // Start P2P Manager once port is confirmed (unless disabled for tests/tools)
                 if (process.env.GRID_DISABLE_P2P === 'true') {
                     console.log('[P2P] Disabled by GRID_DISABLE_P2P');
                 } else {
                     import('./p2p.js').then(({ P2PManager }) => {
+                        if (shuttingDown) return;
                         p2pManager = new P2PManager(machineId, port, DATA_DIR);
 
                         p2pManager.on('message', (msg, info) => {
@@ -329,14 +2345,26 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
                                 });
                         });
 
-                        p2pManager.start();
+                        p2pManager.start().catch((error) => {
+                            console.error('[P2P] Failed to initialize:', error);
+                            stopP2P();
+                        });
+                        if (shuttingDown) stopP2P();
+                    }).catch((error) => {
+                        console.error('[P2P] Failed to start:', error);
                     });
                 }
 
                 // wss and the p2p manager are exposed so embedders/tests can
                 // reach sockets that outlive server.close() (upgraded
                 // connections detach from the http server's tracking).
-                resolve({ server, port, wss, getP2P: () => p2pManager });
+                resolve({
+                    server,
+                    port,
+                    wss,
+                    getP2P: () => p2pManager,
+                    createFileReferenceToken
+                });
             });
         });
     };
@@ -346,12 +2374,24 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
 
         ws.isAlive = true;
         ws.on('pong', () => { ws.isAlive = true; });
+        ws.on('error', (error) => {
+            console.warn(`[WebSocket] Client ${clientId} error:`, error.message);
+        });
 
         ws.on('message', (data) => {
             try {
                 const msg = JSON.parse(data);
 
+                if (!clients.has(ws) && msg.type !== 'identify') {
+                    ws.close(1008, 'Identify before sending messages');
+                    return;
+                }
+
                 if (msg.type === 'identify') {
+                    if (!msg.payload || typeof msg.payload !== 'object' || Array.isArray(msg.payload)) {
+                        ws.close(1008, 'Invalid identify payload');
+                        return;
+                    }
                     // Use discoverable from payload if provided, default to true
                     const clientDiscoverable = msg.payload.discoverable !== undefined
                         ? msg.payload.discoverable
@@ -470,14 +2510,27 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
                                 data: msg.data
                             }));
                         } else if (p2pManager) {
-                            // Target is not local — relay across the mesh so
-                            // direct messages work between servers.
-                            p2pManager.broadcastToMesh({
+                            // Target is not local. Prefer the server link that
+                            // announced this peer; flooding is only a fallback
+                            // for an incomplete/stale roster route.
+                            const meshMessage = {
                                 type: 'direct-message',
                                 targetId: msg.targetId,
                                 from: clientId,
                                 data: msg.data
-                            });
+                            };
+                            const route = remotePeers.get(msg.targetId)?.via;
+                            const directType = msg.data?.type || msg.data?.data?.type || '';
+                            const isFileTransfer = typeof directType === 'string' &&
+                                directType.startsWith('file-fetch-');
+                            const routed = !!route && p2pManager.sendToPeer(route, meshMessage);
+                            if (!routed) {
+                                if (isFileTransfer) {
+                                    console.warn(`[P2P] Dropping unroutable ${directType}; file payloads are never mesh-flooded`);
+                                } else {
+                                    p2pManager.broadcastToMesh(meshMessage);
+                                }
+                            }
                         }
                     }
                 } else if (msg.type === 'broadcast') {
@@ -529,6 +2582,13 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
                     }
                 }
             } catch (e) {
+                // A malformed frame is still a pre-identification message.
+                // Do not leave anonymous sockets alive simply because JSON
+                // parsing (or shape access) failed before the type check.
+                if (!clients.has(ws)) {
+                    ws.close(1008, 'Identify before sending messages');
+                    return;
+                }
                 console.error('Failed to parse message:', e);
             }
         });
@@ -558,6 +2618,7 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
 
     wss.on('close', () => {
         clearInterval(interval);
+        stopP2P();
     });
 
 

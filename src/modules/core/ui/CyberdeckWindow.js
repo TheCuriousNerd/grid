@@ -1,11 +1,15 @@
 import { ModuleEntity } from './ModuleEntity.js';
+import {
+    createDataManagerView,
+    removeFileDataStyles
+} from './FileDataView.js';
 
 export const MODULE_MIME = 'application/x-grid-module';
 
 /**
  * CyberdeckWindow - your deck (C key, rebindable as 'toggleCyberdeck').
  *
- * Three tabs for yourself:
+ * Four tabs for yourself:
  * - Profile: editable display name, bio, identity key.
  * - Avatar: avatar color (presets, picker, identity reset), display name,
  *   and first/third-person camera switching.
@@ -14,11 +18,13 @@ export const MODULE_MIME = 'application/x-grid-module';
  *   uninstall for external modules, and install-from-URL. Rows drag out
  *   into the space as core:module "chips" (ModuleEntity) that behave like
  *   regular objects; drag a chip back onto the tab to reclaim it.
+ * - Data: local-only traffic, storage, current-space file progress, cache
+ *   cleanup, and automatic download/storage-cap settings.
  *
  * Opened for another user (View Profile anywhere) it shows their profile
  * read-only, built from the roster and live presence.
  *
- * Registered as window kind 'cyberdeck' with params { user, tab }, so a
+ * Registered as window kind 'cyberdeck' with params { user, tab, dataTab }, so a
  * placed-in-world copy rebuilds after reload — and peers adopting it see
  * a read-only profile of the same user, never their own data in it.
  */
@@ -66,7 +72,8 @@ export class CyberdeckWindow {
             input.api.on('toggleCyberdeck', this._toggleHandler);
         }
 
-        this.windowManager?.registerKind?.('cyberdeck', (params) => this._buildOptions(params));
+        this.windowManager?.registerKind?.('cyberdeck', (params, context) =>
+            this._buildOptions(params, context));
 
         // Open windows re-render when profiles or presence change. These are
         // foreign private emitters, so the handlers are kept for destroy().
@@ -153,6 +160,7 @@ export class CyberdeckWindow {
         document.removeEventListener('dragover', this._onDocDragOver);
         document.removeEventListener('drop', this._onDocDrop);
         document.getElementById('cyberdeck-styles')?.remove();
+        removeFileDataStyles();
     }
 
     _bindPresence() {
@@ -207,7 +215,7 @@ export class CyberdeckWindow {
             return existing;
         }
 
-        const params = { user: key, tab: tab || 'profile' };
+        const params = { user: key, tab: tab || 'profile', dataTab: 'overview' };
         return this.windowManager.create({
             ...this._buildOptions(params),
             x: Math.max(20, Math.round(window.innerWidth / 2 - 210)),
@@ -219,16 +227,28 @@ export class CyberdeckWindow {
 
     // Window-kind builder. params.user is always a concrete key, so a copy
     // placed into the world shows the same user on every client.
-    _buildOptions(params = {}) {
+    _buildOptions(params = {}, context = {}) {
+        const me = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
+        const myKeys = new Set([me?.publicKey, me?.id].filter(Boolean));
+        // A peer-controlled placed window must never gain private tabs by
+        // setting params.user to this client's public key. Adopted windows
+        // show private data only when their authoritative anchor is ours.
+        const privateTabs = !context.adopting || myKeys.has(context.entity?.data?.owner);
         const root = document.createElement('div');
         root.className = 'cyb-root';
-        root._cyb = { user: params.user || null, tab: params.tab || 'profile' };
-        root._paramsRef = params;
+        root._cyb = {
+            user: params.user || null,
+            tab: params.tab || 'profile',
+            dataTab: params.dataTab || 'overview',
+            privateTabs
+        };
+        // Read-only peer adoptions never rewrite the serialized owner view.
+        root._paramsRef = privateTabs ? params : null;
         this._render(root);
 
         const info = this._resolveUser(root._cyb.user);
         return {
-            title: info.isSelf ? 'Cyberdeck' : `Profile — ${info.name}`,
+            title: info.isSelf && privateTabs ? 'Cyberdeck' : `Profile — ${info.name}`,
             content: root,
             width: 420,
             height: 500,
@@ -307,24 +327,43 @@ export class CyberdeckWindow {
         if (!state) return;
         const info = this._resolveUser(state.user);
 
-        const tabs = info.isSelf
-            ? [['profile', '👤 Profile'], ['avatar', '🎨 Avatar'], ['modules', '🧩 Modules']]
+        const tabs = info.isSelf && state.privateTabs
+            ? [['profile', '👤 Profile'], ['avatar', '🎨 Avatar'],
+                ['modules', '🧩 Modules'], ['data', '💾 Data']]
             : [['profile', '👤 Profile']];
         if (!tabs.some(([id]) => id === state.tab)) state.tab = 'profile';
         this._syncParams(root);
 
+        root.querySelector('.file-data-manager')?._disposeFileDataView?.();
         root.innerHTML = '';
 
         if (tabs.length > 1) {
             const strip = document.createElement('div');
             strip.className = 'cyb-tabs';
+            strip.setAttribute('role', 'tablist');
+            strip.setAttribute('aria-label', 'Cyberdeck views');
             for (const [id, label] of tabs) {
-                const tab = document.createElement('div');
+                const tab = document.createElement('button');
+                tab.type = 'button';
+                tab.setAttribute('role', 'tab');
+                tab.setAttribute('aria-selected', String(state.tab === id));
+                tab.tabIndex = state.tab === id ? 0 : -1;
                 tab.className = 'cyb-tab' + (state.tab === id ? ' active' : '');
                 tab.textContent = label;
                 tab.onclick = () => {
                     state.tab = id;
                     this._render(root);
+                };
+                tab.onkeydown = (event) => {
+                    if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                    event.preventDefault();
+                    const buttons = [...strip.querySelectorAll('[role="tab"]')];
+                    const index = buttons.indexOf(tab);
+                    const nextIndex = event.key === 'Home' ? 0
+                        : event.key === 'End' ? buttons.length - 1
+                            : (index + (event.key === 'ArrowRight' ? 1 : -1) + buttons.length) % buttons.length;
+                    buttons[nextIndex]?.click();
+                    queueMicrotask(() => root.querySelector('[role="tab"][aria-selected="true"]')?.focus());
                 };
                 strip.appendChild(tab);
             }
@@ -335,10 +374,12 @@ export class CyberdeckWindow {
         pane.className = 'cyb-pane';
         root.appendChild(pane);
 
-        if (state.tab === 'avatar' && info.isSelf) {
+        if (state.tab === 'avatar' && info.isSelf && state.privateTabs) {
             this._renderAvatarPane(pane, info);
-        } else if (state.tab === 'modules' && info.isSelf) {
+        } else if (state.tab === 'modules' && info.isSelf && state.privateTabs) {
             this._renderModulesPane(pane);
+        } else if (state.tab === 'data' && info.isSelf && state.privateTabs) {
+            this._renderDataPane(pane, root);
         } else {
             this._renderProfilePane(pane, info);
         }
@@ -348,6 +389,21 @@ export class CyberdeckWindow {
         if (!root._paramsRef) return;
         root._paramsRef.user = root._cyb.user;
         root._paramsRef.tab = root._cyb.tab;
+        root._paramsRef.dataTab = root._cyb.dataTab;
+    }
+
+    // --- Data tab ---
+
+    _renderDataPane(pane, root) {
+        pane.classList.add('cyb-pane-data');
+        pane.appendChild(createDataManagerView(this.grid, {
+            initialTab: root._cyb.dataTab,
+            onTabChange: (dataTab) => {
+                root._cyb.dataTab = dataTab;
+                this._syncParams(root);
+            },
+            notify: (message) => this._notify(message)
+        }));
     }
 
     // --- Profile tab ---
@@ -1006,6 +1062,9 @@ export class CyberdeckWindow {
                 padding-bottom: 6px;
             }
             .cyb-tab {
+                appearance: none;
+                border: 0;
+                background: transparent;
                 color: rgba(255,255,255,0.55);
                 font-size: 12px;
                 font-weight: 600;
