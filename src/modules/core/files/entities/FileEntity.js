@@ -22,8 +22,15 @@ const INLINE_IMAGE_PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
 // Model parsers often expand source bytes several-fold into strings, typed
 // arrays, geometry and GPU buffers. Keep automatic world previews deliberately
 // conservative; larger models remain usable as placeholders/external files.
-const INLINE_MODEL_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+const DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
 const INLINE_MODEL_PREVIEW_MAX_VERTICES = 2_000_000;
+
+function modelPreviewLimit(files, override = undefined) {
+    const configured = Number(override ?? files?.api?.getModelPreviewLimitBytes?.());
+    return Number.isFinite(configured) && configured >= 0
+        ? Math.floor(configured)
+        : DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES;
+}
 
 /**
  * FileEntity - Visual representation of a file in 3D space
@@ -1117,11 +1124,12 @@ export class FileEntity extends Entity {
 
     async _load3DModelPreview() {
         const files = this.grid?.modules?.get('core.files');
-        if (!files || this._modelLoaded || this._modelLoading) return;
+        if (!files || this._destroyed || this._modelLoaded || this._modelLoading) return;
+        const generation = this._modelPreviewGeneration || 0;
         this._modelLoading = true;
         try {
             const authoritativeSize = await files.api.getAuthoritativeFileSize?.(this.id, this.data);
-            if (Number(authoritativeSize ?? this.data.size) > INLINE_MODEL_PREVIEW_MAX_BYTES) return;
+            if (Number(authoritativeSize ?? this.data.size) > modelPreviewLimit(files)) return;
             // ensureBlob restores bytes from the persistent store after a
             // restart (see _loadImagePreview).
             const blob = files.api.ensureBlob
@@ -1131,17 +1139,17 @@ export class FileEntity extends Entity {
 
             const model = await this._parseModelBlob(blob);
             if (!model || !this.modelGroup) return;
+            if (this._destroyed || generation !== (this._modelPreviewGeneration || 0)) {
+                this._disposeModelObject(model);
+                return;
+            }
 
             let vertexCount = 0;
             model.traverse((object) => {
                 vertexCount += object.geometry?.attributes?.position?.count || 0;
             });
             if (vertexCount > INLINE_MODEL_PREVIEW_MAX_VERTICES) {
-                model.traverse((object) => {
-                    object.geometry?.dispose?.();
-                    const materials = Array.isArray(object.material) ? object.material : [object.material];
-                    for (const material of materials) material?.dispose?.();
-                });
+                this._disposeModelObject(model);
                 console.warn(`[FileEntity] Skipping complex model preview (${vertexCount.toLocaleString()} vertices)`);
                 return;
             }
@@ -1183,6 +1191,39 @@ export class FileEntity extends Entity {
         } finally {
             this._modelLoading = false;
         }
+    }
+
+    _disposeModelObject(object) {
+        object?.traverse?.((child) => {
+            child.geometry?.dispose?.();
+            const materials = Array.isArray(child.material) ? child.material : [child.material];
+            for (const material of materials) material?.dispose?.();
+        });
+        object?.removeFromParent?.();
+    }
+
+    _dispose3DModelPreview() {
+        if (this.modelGroup) {
+            for (const child of [...this.modelGroup.children]) this._disposeModelObject(child);
+        }
+        this._modelLoaded = false;
+    }
+
+    async applyModelPreviewLimit(limitBytes = undefined) {
+        if (!this.modelGroup || this._destroyed) return false;
+        const files = this.grid?.modules?.get('core.files');
+        if (!files) return false;
+        const authoritativeSize = await files.api.getAuthoritativeFileSize?.(this.id, this.data);
+        if (this._destroyed) return false;
+        const limit = modelPreviewLimit(files, limitBytes);
+        if (Number(authoritativeSize ?? this.data.size) > limit) {
+            this._modelPreviewGeneration = (this._modelPreviewGeneration || 0) + 1;
+            this._dispose3DModelPreview();
+            this.applyModelVisibility();
+            return false;
+        }
+        if (!this._modelLoaded) await this._load3DModelPreview();
+        return this._modelLoaded === true;
     }
 
     async _parseModelBlob(blob) {
@@ -1608,6 +1649,7 @@ export class FileEntity extends Entity {
         this._autoDownloadTimer = null;
         this._previewReloadPending = false;
         this._disposeImagePreview();
+        this._dispose3DModelPreview();
         this._disposeMedia();
         this.mediaControls?.dispose();
         this.mediaControls = null;
