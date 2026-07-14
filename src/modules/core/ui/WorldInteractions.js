@@ -2164,6 +2164,25 @@ export class WorldInteractions {
         canvas.setAttribute('data-grid-window-wheel-control', 'true');
         shell.appendChild(canvas);
 
+        let autoSpin = true;
+        const spinButton = document.createElement('button');
+        spinButton.type = 'button';
+        spinButton.style.cssText =
+            'position:absolute;right:10px;top:10px;padding:5px 9px;border-radius:4px;' +
+            'border:1px solid rgba(255,255,255,0.24);background:rgba(0,0,0,0.6);' +
+            'color:#ddd;font:11px/1.3 Inter,sans-serif;cursor:pointer;';
+        const syncSpinButton = () => {
+            spinButton.textContent = `Auto-spin: ${autoSpin ? 'On' : 'Off'}`;
+            spinButton.setAttribute('aria-pressed', String(autoSpin));
+        };
+        spinButton.addEventListener('click', (event) => {
+            event.stopPropagation();
+            autoSpin = !autoSpin;
+            syncSpinButton();
+        });
+        syncSpinButton();
+        shell.appendChild(spinButton);
+
         const hint = document.createElement('div');
         hint.textContent = 'Drag to rotate · Scroll to zoom';
         hint.style.cssText =
@@ -2283,7 +2302,7 @@ export class WorldInteractions {
                 cleanup();
                 return;
             }
-            if (!dragging) pivot.rotation.y += 0.003;
+            if (autoSpin && !dragging) pivot.rotation.y += 0.003;
             renderer.render(scene, camera);
             frame = requestAnimationFrame(animate);
         };
