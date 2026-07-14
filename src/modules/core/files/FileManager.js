@@ -1,4 +1,4 @@
-import { resolveMimeType } from './FileTypeSupport.js';
+import { getDefaultFileRotation, resolveMimeType } from './FileTypeSupport.js';
 
 const TRANSFER_CHUNK_BYTES = 48 * 1024;
 const TRANSFER_TIMEOUT_MS = 30000;
@@ -345,9 +345,11 @@ export class FileManager {
 
         // Spawn entity
         try {
+            const rotation = getDefaultFileRotation(fileData.mimeType, file.name);
             const entity = await entities.api.spawn('core:file', {
                 id: fileId,
                 position,
+                ...(rotation ? { rotation } : {}),
                 name: file.name,
                 size: file.size,
                 mimeType: fileData.mimeType,

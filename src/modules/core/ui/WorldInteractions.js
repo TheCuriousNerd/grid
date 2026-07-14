@@ -2213,16 +2213,26 @@ export class WorldInteractions {
         rim.position.set(-4, 1, -3);
         scene.add(rim);
 
+        // Match the entity's saved world orientation before applying the
+        // viewer's independent auto-spin. Existing models that users already
+        // corrected to -90° therefore appear upright here too.
+        const orientation = new THREE.Group();
+        orientation.rotation.set(
+            Number(entity.rotation?.x) || 0,
+            Number(entity.rotation?.y) || 0,
+            Number(entity.rotation?.z) || 0
+        );
+        orientation.add(model);
         const pivot = new THREE.Group();
-        pivot.add(model);
+        pivot.add(orientation);
         scene.add(pivot);
-        const bounds = new THREE.Box3().setFromObject(model);
+        const bounds = new THREE.Box3().setFromObject(orientation);
         let cameraDistance = 3.2;
         if (!bounds.isEmpty()) {
             const center = bounds.getCenter(new THREE.Vector3());
             const size = bounds.getSize(new THREE.Vector3());
             const radius = bounds.getBoundingSphere(new THREE.Sphere()).radius;
-            model.position.sub(center);
+            orientation.position.sub(center);
             const maxDimension = Math.max(size.x, size.y, size.z);
             if (maxDimension > 0) {
                 const scale = 2 / maxDimension;
