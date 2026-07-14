@@ -1,4 +1,4 @@
-import { resolveMimeType } from './FileTypeSupport.js';
+import { getDefaultModelUpAxis, resolveMimeType } from './FileTypeSupport.js';
 
 // Large enough to keep per-file chunk maps compact (a 1 TiB file is ~262k
 // chunks) while keeping each in-flight allocation bounded. The transport is
@@ -651,9 +651,11 @@ export class FileManager {
         // frame-boundary reload can then adopt the pending spawn without the
         // old manager deleting state now shared with its replacement.
         try {
+            const modelUpAxis = getDefaultModelUpAxis(fileData.mimeType, file.name);
             const spawnPromise = Promise.resolve(entities.api.spawn('core:file', {
                 id: fileId,
                 position,
+                ...(modelUpAxis ? { modelUpAxis } : {}),
                 name: file.name,
                 size: file.size,
                 mimeType: fileData.mimeType,
@@ -1264,17 +1266,19 @@ export class FileManager {
                     rollbackToken: stored.rollbackToken
                 });
             }
+            const mimeType = resolveMimeType(file.type, file.name);
+            const modelUpAxis = getDefaultModelUpAxis(mimeType, file.name);
             const child = {
                 cid: crypto.randomUUID(),
                 name: file.name,
                 isDirectory: false,
                 size: file.size,
-                mimeType: resolveMimeType(file.type, file.name),
+                mimeType,
+                ...(modelUpAxis ? { modelUpAxis } : {}),
                 hash,
                 owner: options.owner || null,
                 lastModified: file.lastModified
             };
-            if (referencePath) options.completedByPath?.set?.(referencePath, { ...child });
             child.shareCapability = await this._createShareCapability(
                 hash, options.owner, options.shareSpace);
             children.push(child);

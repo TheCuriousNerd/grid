@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { Entity } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
-import { resolveMimeType } from '../FileTypeSupport.js';
+import { getDefaultModelUpAxis, resolveMimeType } from '../FileTypeSupport.js';
 
 /**
  * DirectoryEntity - Visual representation of a folder in 3D space
@@ -15,7 +15,7 @@ import { resolveMimeType } from '../FileTypeSupport.js';
  *   space's blob store rather than on disk somewhere.
  *
  * Contents live in data.children (persisted with the entity): an array of
- * { cid, name, isDirectory, size, mimeType, hash, lastModified, children }.
+ * { cid, name, isDirectory, size, mimeType, modelUpAxis, loopAnimation, hash, lastModified, children }.
  * Expanding spawns transient child entities from that metadata; they are
  * never tracked as layer content themselves.
  *
@@ -335,10 +335,22 @@ export class DirectoryEntity extends Entity {
                         expanded: false
                     });
                 } else {
+                    const mimeType = resolveMimeType(child.mimeType, child.name);
+                    // Folder metadata never stored a child world rotation, so
+                    // missing axis data cannot use standalone legacy semantics.
+                    // Backfill Auto when an older folder is first expanded.
+                    if (child.modelUpAxis === undefined) {
+                        const modelUpAxis = getDefaultModelUpAxis(mimeType, child.name);
+                        if (modelUpAxis) child.modelUpAxis = modelUpAxis;
+                    }
                     entity = await entities.api.spawn('core:file', {
                         ...common,
                         size: child.size,
-                        mimeType: resolveMimeType(child.mimeType, child.name),
+                        mimeType,
+                        ...(child.modelUpAxis !== undefined
+                            ? { modelUpAxis: child.modelUpAxis }
+                            : {}),
+                        ...(child.loopAnimation === true ? { loopAnimation: true } : {}),
                         hash: child.hash || null,
                         lastModified: child.lastModified
                     });

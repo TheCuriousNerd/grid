@@ -7,7 +7,15 @@ import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { Entity } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
 import { MediaControls } from '../MediaControls.js';
-import { imageNeedsFrameUpdates, resolveMimeType } from '../FileTypeSupport.js';
+import {
+    applyModelOrientationToEntity,
+    configureGifLoop,
+    imageNeedsFrameUpdates,
+    isGifType,
+    isLoopableAnimationType,
+    normalizeModelUpAxis,
+    resolveMimeType
+} from '../FileTypeSupport.js';
 
 const DIRECT_BLOB_URL_MIN_BYTES = 256 * 1024 * 1024;
 const INLINE_IMAGE_PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
@@ -49,11 +57,26 @@ export class FileEntity extends Entity {
         // files as generic binary data. Recover the type from the filename.
         const mimeType = resolveMimeType(this.data.mimeType, this.data.name);
         this.data.mimeType = mimeType;
+        if (this.supportsAnimationLoop() && this.data.loopAnimation === undefined) {
+            this.data.loopAnimation = false;
+        }
 
         // 3D model files render the imported model itself once its bytes are
         // parsed; data.showModel toggles model vs placeholder (Properties).
-        if (this.is3DModelFile() && this.data.showModel === undefined) {
-            this.data.showModel = true;
+        if (this.is3DModelFile()) {
+            if (this.data.showModel === undefined) this.data.showModel = true;
+            // Presence of this field opts into the new model-local axis
+            // normalization. Missing means legacy, whose world rotation may
+            // already contain the manual -90° correction.
+            if (this.data.modelUpAxis !== undefined) {
+                this.data.modelUpAxis = normalizeModelUpAxis(this.data.modelUpAxis);
+            }
+            // Keep legacy/invalid choices inert while preserving the deliberate
+            // model actions exposed by Properties.
+            const modelActions = ['none', 'toggle-model', 'viewer', 'external'];
+            if (this.data.dblClickAction && !modelActions.includes(this.data.dblClickAction)) {
+                this.data.dblClickAction = 'none';
+            }
         }
 
         // Derive state from whether we actually hold the bytes: entities that
@@ -236,6 +259,20 @@ export class FileEntity extends Entity {
             }
             if (!url || this._destroyed || !this.imagePlane) return;
 
+            let previewBlob = blob;
+            if (!previewBlob && isGifType(this.data.mimeType, this.data.name)) {
+                previewBlob = await files.api.ensureBlob?.(this.id, {
+                    hash: this.data.hash,
+                    mimeType: this.data.mimeType
+                });
+            }
+            if (previewBlob && isGifType(this.data.mimeType, this.data.name)) {
+                previewBlob = await configureGifLoop(previewBlob, this.animationLoops());
+                if (this._destroyed || !this.imagePlane) return;
+                if (this._previewObjectUrl) URL.revokeObjectURL(this._previewObjectUrl);
+                url = URL.createObjectURL(previewBlob);
+                this._previewObjectUrl = url;
+            }
             const animationCheck = blob
                 ? imageNeedsFrameUpdates(blob, {
                     mimeType: this.data.mimeType,
@@ -261,15 +298,29 @@ export class FileEntity extends Entity {
                 texture.minFilter = THREE.LinearFilter;
                 texture.magFilter = THREE.LinearFilter;
                 keepObjectUrl = true;
+
+                // A detached HTMLImageElement is allowed to stop advancing in
+                // Chromium even though a viewer <img> continues to animate.
+                // Decode GIF frames explicitly into a canvas-backed texture
+                // for the world mesh. ImageDecoder is available in Grid's
+                // supported Chromium runtimes; the DOM source is a fallback.
+                if (isGifType(this.data.mimeType, this.data.name)) {
+                    const worldTexture = await this._createAnimatedWorldTexture(texture.image, previewBlob);
+                    if (worldTexture) {
+                        texture.dispose();
+                        texture = worldTexture;
+                    }
+                }
             }
 
             this._previewTexture = texture;
             this._previewNeedsFrameUpdates = needsFrameUpdates;
-            this._fitImagePlane(texture.image);
+            const previewSource = this._animatedImageSource || texture.image;
+            this._fitImagePlane(previewSource);
 
             // Chunky thumbnail for the hidden state (see applyImageHidden).
             try {
-                this._lowResTexture = this._makeLowResTexture(texture.image);
+                this._lowResTexture = this._makeLowResTexture(previewSource);
             } catch (e) { /* hidden state falls back to full preview */ }
             this.applyImageHidden();
             this._previewLoaded = true;
@@ -284,7 +335,21 @@ export class FileEntity extends Entity {
             }
             this._pendingPreviewTexture = null;
             this._previewLoading = false;
+            if (this._previewReloadPending && !this._destroyed) {
+                this._previewReloadPending = false;
+                queueMicrotask(() => this._reloadImagePreview());
+            }
         }
+    }
+
+    _reloadImagePreview() {
+        if (!this.imagePlane || this._destroyed) return;
+        if (this._previewLoading) {
+            this._previewReloadPending = true;
+            return;
+        }
+        this._disposeImagePreview();
+        this._loadImagePreview();
     }
 
     // Preserve an image's natural proportions while fitting it inside the
@@ -322,18 +387,177 @@ export class FileEntity extends Entity {
         return texture;
     }
 
-    _updateAnimatedImageTexture() {
+    async _createAnimatedWorldTexture(image, blob) {
+        const width = image?.naturalWidth || image?.width || 0;
+        const height = image?.naturalHeight || image?.height || 0;
+        const documentRef = globalThis.document;
+        if (!width || !height || !documentRef?.createElement) return null;
+
+        const canvas = documentRef.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d');
+        if (!context) return null;
+        context.drawImage(image, 0, 0, width, height);
+
+        const Decoder = globalThis.ImageDecoder;
+        if (Decoder && blob?.arrayBuffer) {
+            let decoder = null;
+            try {
+                decoder = new Decoder({
+                    data: await blob.arrayBuffer(),
+                    type: blob.type || 'image/gif'
+                });
+                await decoder.tracks.ready;
+                const track = decoder.tracks.selectedTrack;
+                if (track?.frameCount > 1) {
+                    const result = await decoder.decode({ frameIndex: 0 });
+                    if (this._destroyed) {
+                        result.image.close();
+                        decoder.close();
+                        return null;
+                    }
+                    context.drawImage(result.image, 0, 0, width, height);
+                    this._animatedImageDecoder = decoder;
+                    this._animatedImageFrameCount = track.frameCount;
+                    this._animatedImageFrameIndex = 0;
+                    this._animatedImageFrameDuration = Math.max(
+                        Number(result.image.duration) / 1_000_000 || 0.1,
+                        0.02
+                    );
+                    result.image.close();
+                    decoder = null;
+                }
+            } catch (e) {
+                // Fall through to the live DOM source on older/non-WebCodecs
+                // runtimes or malformed files that the browser <img> accepts.
+            } finally {
+                decoder?.close?.();
+            }
+        }
+
+        const texture = new THREE.CanvasTexture(canvas);
+        texture.generateMipmaps = false;
+        texture.minFilter = THREE.LinearFilter;
+        texture.magFilter = THREE.LinearFilter;
+        texture.colorSpace = THREE.SRGBColorSpace;
+
+        this._animatedImageSource = image;
+        this._animatedImageCanvas = canvas;
+        this._animatedImageContext = context;
+        this._animatedImageElapsed = 0;
+        if (!this._animatedImageDecoder) this._mountAnimatedImageSource(image);
+        return texture;
+    }
+
+    _mountAnimatedImageSource(image) {
+        const body = globalThis.document?.body;
+        if (!image || !body?.appendChild || image.isConnected) return;
+        image.setAttribute?.('aria-hidden', 'true');
+        image.setAttribute?.('data-grid-animated-preview', this.id);
+        if (image.style) {
+            image.style.cssText =
+                'position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0.001;' +
+                'pointer-events:none;z-index:-1;';
+        }
+        body.appendChild(image);
+    }
+
+    _updateAnimatedImageTexture(deltaTime = 0) {
         if (!this._previewNeedsFrameUpdates || this._destroyed || this.data.imageHidden === true) return;
         if (!this.mesh?.visible || !this.imagePlane?.visible) return;
         if (this.imagePlane.material?.map !== this._previewTexture) return;
 
-        // The HTML image decoder has advanced independently; this schedules
-        // its current frame for upload the next time Three renders it.
+        if (this._animatedImageDecoder) {
+            if (this._animatedImageDecodePending) return;
+            this._animatedImageElapsed += Number.isFinite(deltaTime) ? Math.max(deltaTime, 0) : 0;
+            if (this._animatedImageElapsed < this._animatedImageFrameDuration) return;
+
+            let nextFrame = this._animatedImageFrameIndex + 1;
+            if (nextFrame >= this._animatedImageFrameCount) {
+                if (!this.animationLoops()) {
+                    this._animatedImageElapsed = 0;
+                    return;
+                }
+                nextFrame = 0;
+            }
+            this._animatedImageElapsed %= this._animatedImageFrameDuration;
+            this._decodeAnimatedImageFrame(nextFrame);
+            return;
+        }
+
+        if (this._animatedImageSource && this._animatedImageContext && this._animatedImageCanvas) {
+            // GIFs rarely exceed 30 fps. Avoid a full canvas copy on every
+            // high-refresh display frame while keeping their authored cadence.
+            if (Number.isFinite(deltaTime) && deltaTime > 0) {
+                this._animatedImageElapsed += deltaTime;
+                if (this._animatedImageElapsed < 1 / 30) return;
+                this._animatedImageElapsed %= 1 / 30;
+            }
+            try {
+                this._animatedImageContext.drawImage(
+                    this._animatedImageSource,
+                    0,
+                    0,
+                    this._animatedImageCanvas.width,
+                    this._animatedImageCanvas.height
+                );
+            } catch (e) {
+                return; // decoder/source disappeared during teardown
+            }
+        }
+
+        // Schedule the current decoded/canvas frame for upload to the world.
         this._previewTexture.needsUpdate = true;
+    }
+
+    async _decodeAnimatedImageFrame(frameIndex) {
+        const decoder = this._animatedImageDecoder;
+        if (!decoder || this._animatedImageDecodePending) return;
+
+        this._animatedImageDecodePending = true;
+        let frame = null;
+        try {
+            const result = await decoder.decode({ frameIndex });
+            frame = result.image;
+            if (this._destroyed || decoder !== this._animatedImageDecoder) return;
+            this._animatedImageContext.drawImage(
+                frame,
+                0,
+                0,
+                this._animatedImageCanvas.width,
+                this._animatedImageCanvas.height
+            );
+            this._animatedImageFrameIndex = frameIndex;
+            this._animatedImageFrameDuration = Math.max(
+                Number(frame.duration) / 1_000_000 || 0.1,
+                0.02
+            );
+            this._previewTexture.needsUpdate = true;
+        } catch (e) {
+            // Closing/reloading an entity can reject an in-flight decode.
+        } finally {
+            frame?.close?.();
+            if (decoder === this._animatedImageDecoder) {
+                this._animatedImageDecodePending = false;
+            }
+        }
     }
 
     _disposeImagePreview() {
         this._previewNeedsFrameUpdates = false;
+        this._previewLoaded = false;
+        this._animatedImageSource?.remove?.();
+        this._animatedImageSource = null;
+        this._animatedImageCanvas = null;
+        this._animatedImageContext = null;
+        this._animatedImageElapsed = 0;
+        this._animatedImageDecoder?.close?.();
+        this._animatedImageDecoder = null;
+        this._animatedImageDecodePending = false;
+        this._animatedImageFrameCount = 0;
+        this._animatedImageFrameIndex = 0;
+        this._animatedImageFrameDuration = 0;
         if (this.imagePlane?.material) {
             this.imagePlane.material.map = null;
             this.imagePlane.material.needsUpdate = true;
@@ -506,6 +730,23 @@ export class FileEntity extends Entity {
         return mimeType.startsWith('audio/') || mimeType.startsWith('video/');
     }
 
+    supportsAnimationLoop() {
+        return isLoopableAnimationType(this.data.mimeType, this.data.name);
+    }
+
+    animationLoops() {
+        return this.data.loopAnimation === true;
+    }
+
+    applyAnimationLoop() {
+        if (this.mediaKind === 'video' && this._media?.el) {
+            this._media.el.loop = this.animationLoops();
+        }
+        if (isGifType(this.data.mimeType, this.data.name)) {
+            this._reloadImagePreview();
+        }
+    }
+
     isMediaPlaying() {
         const el = this._media?.el;
         return !!(el && !el.paused && !el.ended);
@@ -663,6 +904,7 @@ export class FileEntity extends Entity {
             el.src = url;
             el.preload = 'auto';
             el.playsInline = true;
+            if (this.mediaKind === 'video') el.loop = this.animationLoops();
 
             // Proximity audio: same spatial model as voice chat (inverse
             // falloff), anchored to the entity so it moves with it.
@@ -865,6 +1107,7 @@ export class FileEntity extends Entity {
         // The imported model is parsed asynchronously into this group.
         this.modelGroup = new THREE.Group();
         group.add(this.modelGroup);
+        this.applyModelOrientation();
 
         this._load3DModelPreview();
 
@@ -993,6 +1236,10 @@ export class FileEntity extends Entity {
         // Placeholder and model have different extents — re-derive how far
         // below the object the name tag must hang.
         this.nameTag?.refreshBounds(this.mesh);
+    }
+
+    applyModelOrientation() {
+        return applyModelOrientationToEntity(this);
     }
 
     createCodeMesh() {
@@ -1224,7 +1471,7 @@ export class FileEntity extends Entity {
     onUpdate(deltaTime) {
         super.onUpdate(deltaTime); // handles the bob (data.bob)
 
-        this._updateAnimatedImageTexture();
+        this._updateAnimatedImageTexture(deltaTime);
 
         // Rotate 3D model preview
         if (this.modelPreview) {
@@ -1242,17 +1489,24 @@ export class FileEntity extends Entity {
     }
 
     // What double-click does when the object carries no explicit choice
-    // (data.dblClickAction, settable in Properties): images toggle their
-    // low-res privacy state, in-space-viewable documents open in a window,
-    // media plays in-world, everything else opens in a browser tab.
+    // (data.dblClickAction, settable in Properties). Only file types with a
+    // deliberate in-world double-click affordance get a default: images
+    // toggle their privacy state and viewable documents open in a window.
+    // Media, models, and other files remain inert unless the user explicitly
+    // chooses an action.
     defaultDblClickAction() {
         const mime = (this.data.mimeType || '').toLowerCase();
         if (mime.startsWith('image/')) return 'hide';
         if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/pdf') {
             return 'viewer';
         }
-        if (this.isMediaFile()) return 'play';
-        return 'external';
+        return 'none';
+    }
+
+    canOpenInViewer() {
+        const mime = (this.data.mimeType || '').toLowerCase();
+        return this.is3DModelFile() || mime.startsWith('image/') || mime.startsWith('text/') ||
+            mime === 'application/json' || mime === 'application/pdf';
     }
 
     onInteract(event) {
@@ -1269,17 +1523,23 @@ export class FileEntity extends Entity {
         // Metadata-only entities are intentional placeholders. A double-click
         // always means “get the bytes” first, regardless of the eventual file
         // action (image visibility, media playback, viewer, or external open).
-        if (this.data.state !== 'local') {
+        if (this.data.state && this.data.state !== 'local') {
             void this.requestTransfer();
             return;
         }
 
         const action = this.data.dblClickAction || this.defaultDblClickAction();
+        if (action === 'toggle-model' && this.is3DModelFile()) {
+            this.data.showModel = this.data.showModel === false;
+            this.applyModelVisibility();
+            this.grid?.modules?.get('core.spaces')?.api?.commitEntityTransform?.(this.id);
+            return;
+        }
         if (action === 'hide' && this.imagePlane) {
             this.toggleImageHidden();
             return;
         }
-        if (action === 'viewer') {
+        if (action === 'viewer' && this.canOpenInViewer()) {
             // The viewer window resolves the bytes itself (and starts a
             // peer download when they're not held locally).
             this.grid?.modules?.emit('file:open-viewer', { entityId: this.id });
@@ -1289,12 +1549,12 @@ export class FileEntity extends Entity {
             this.togglePlayback();
             return;
         }
-        // External: open() resolves bytes from memory or the persistent
-        // store and falls back to a peer transfer — so a file whose bytes
-        // we already hold (e.g. a folder child before its async state
-        // upgrade lands) opens on the first double-click. Genuinely remote
-        // files start downloading instead.
-        this.open();
+        if (action === 'external') {
+            // open() resolves bytes from memory or the persistent store and
+            // falls back to a peer transfer. This only runs when external
+            // opening was explicitly selected for this object.
+            this.open();
+        }
     }
 
     async open() {
@@ -1346,6 +1606,7 @@ export class FileEntity extends Entity {
         this._destroyed = true;
         clearTimeout(this._autoDownloadTimer);
         this._autoDownloadTimer = null;
+        this._previewReloadPending = false;
         this._disposeImagePreview();
         this._disposeMedia();
         this.mediaControls?.dispose();
