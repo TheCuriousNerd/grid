@@ -5,6 +5,7 @@ import * as THREE from 'three';
 import { FileManager } from '../src/modules/core/files/FileManager.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
+import { refreshAnimationLoopBehavior } from '../src/modules/core/files/index.js';
 import { InventoryManager } from '../src/modules/core/inventory/InventoryManager.js';
 import {
     applyModelOrientationToEntity,
@@ -283,6 +284,76 @@ test('animated preview textures refresh only while the full image is visible', (
     entity.imagePlane.material.map = new THREE.Texture();
     entity._updateAnimatedImageTexture();
     assert.equal(texture.version, initialVersion + 1);
+});
+
+test('world GIF previews copy live decoder frames into their canvas texture', () => {
+    const texture = new THREE.Texture();
+    let draws = 0;
+    const entity = Object.create(FileEntity.prototype);
+    entity.data = {};
+    entity.mesh = { visible: true };
+    entity.imagePlane = { visible: true, material: { map: texture } };
+    entity._previewTexture = texture;
+    entity._previewNeedsFrameUpdates = true;
+    entity._destroyed = false;
+    entity._animatedImageSource = {};
+    entity._animatedImageCanvas = { width: 20, height: 10 };
+    entity._animatedImageContext = { drawImage: () => { draws++; } };
+    entity._animatedImageElapsed = 0;
+
+    const initialVersion = texture.version;
+    entity._updateAnimatedImageTexture(1 / 60);
+    assert.equal(draws, 0, 'canvas copies are capped at 30 fps');
+    entity._updateAnimatedImageTexture(1 / 60);
+    assert.equal(draws, 1);
+    assert.equal(texture.version, initialVersion + 1);
+});
+
+test('world GIF preview scheduling advances decoded frames and respects looping', () => {
+    const texture = new THREE.Texture();
+    const decoded = [];
+    const entity = Object.create(FileEntity.prototype);
+    entity.data = { loopAnimation: true };
+    entity.mesh = { visible: true };
+    entity.imagePlane = { visible: true, material: { map: texture } };
+    entity._previewTexture = texture;
+    entity._previewNeedsFrameUpdates = true;
+    entity._destroyed = false;
+    entity._animatedImageDecoder = {};
+    entity._animatedImageDecodePending = false;
+    entity._animatedImageFrameCount = 2;
+    entity._animatedImageFrameIndex = 1;
+    entity._animatedImageFrameDuration = 0.1;
+    entity._animatedImageElapsed = 0;
+    entity._decodeAnimatedImageFrame = (frame) => decoded.push(frame);
+
+    entity._updateAnimatedImageTexture(0.05);
+    assert.deepEqual(decoded, []);
+    entity._updateAnimatedImageTexture(0.05);
+    assert.deepEqual(decoded, [0], 'looping wraps the final frame to the first');
+
+    entity.data.loopAnimation = false;
+    entity._animatedImageFrameIndex = 1;
+    entity._animatedImageElapsed = 0;
+    entity._updateAnimatedImageTexture(0.1);
+    assert.deepEqual(decoded, [0], 'single-pass GIFs stop on their final frame');
+});
+
+test('hot reload refreshes the complete GIF preview lifecycle surface', () => {
+    const stale = () => {};
+    const entity = {
+        type: 'core:file',
+        data: { name: 'animation.gif', mimeType: 'image/gif' },
+        _disposeImagePreview: stale,
+        _updateAnimatedImageTexture: stale
+    };
+
+    assert.equal(refreshAnimationLoopBehavior(entity), true);
+    assert.equal(entity._disposeImagePreview, FileEntity.prototype._disposeImagePreview);
+    assert.equal(entity._updateAnimatedImageTexture, FileEntity.prototype._updateAnimatedImageTexture);
+    assert.equal(entity._createAnimatedWorldTexture, FileEntity.prototype._createAnimatedWorldTexture);
+    assert.equal(entity._decodeAnimatedImageFrame, FileEntity.prototype._decodeAnimatedImageFrame);
+    assert.equal(entity.data.loopAnimation, false);
 });
 
 test('video loop preference applies to existing and future media elements', () => {
