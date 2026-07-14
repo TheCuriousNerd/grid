@@ -1,6 +1,7 @@
 import { FileManager } from './FileManager.js';
 import { FileEntity } from './entities/FileEntity.js';
 import { DirectoryEntity } from './entities/DirectoryEntity.js';
+import { applyModelOrientationToEntity } from './FileTypeSupport.js';
 
 export default {
     async onLoad(grid, ctx) {
@@ -23,6 +24,17 @@ export default {
         }
         await this.manager.init();
 
+        // File entities intentionally survive a core.files hot reload. Apply
+        // the current axis policy to those stale instances now and whenever
+        // a synchronized property patch changes their metadata.
+        this._orientationChanged = ({ entity } = {}) => {
+            if (entity?.type === 'core:file') applyModelOrientationToEntity(entity);
+        };
+        grid.modules.on('entity:changed', this._orientationChanged);
+        for (const entity of entities?.api?.getAll?.() || []) {
+            if (entity?.type === 'core:file') applyModelOrientationToEntity(entity);
+        }
+
         // Bind API methods
         this.api.spawnFileEntity = this.api.spawnFileEntity.bind(this);
         this.api.spawnDirectoryEntity = this.api.spawnDirectoryEntity.bind(this);
@@ -44,6 +56,7 @@ export default {
             : null;
         this.manager?.destroy?.();
         this.manager = null;
+        this._orientationChanged = null;
         if (state) return state;
     },
 

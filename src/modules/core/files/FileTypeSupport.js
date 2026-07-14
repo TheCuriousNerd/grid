@@ -5,6 +5,21 @@ const GENERIC_MIME_TYPES = new Set([
     'binary/octet-stream'
 ]);
 
+export const MODEL_UP_AXES = Object.freeze(['auto', 'y-up', 'z-up']);
+const MODEL_UP_AXIS_SET = new Set(MODEL_UP_AXES);
+const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'fbx', 'stl', 'ply']);
+// glTF is Y-up by specification and Three's FBX loader expects the file's
+// authored transforms. These axisless mesh formats are commonly Z-up in the
+// CAD/content pipeline used with Grid, so Auto applies the historical -90°
+// correction only to them. The Properties override handles exceptions.
+const AUTO_Z_UP_MODEL_EXTENSIONS = new Set(['obj', 'stl', 'ply']);
+const AUTO_Z_UP_MODEL_MIME_TYPES = new Set(['model/obj', 'model/stl', 'model/ply']);
+const AUTO_Y_UP_MODEL_MIME_TYPES = new Set([
+    'model/gltf-binary',
+    'model/gltf+json',
+    'model/fbx'
+]);
+
 const MIME_TYPES_BY_EXTENSION = Object.freeze({
     // Documents
     pdf: 'application/pdf',
@@ -102,6 +117,85 @@ export function getMimeType(filename) {
 export function resolveMimeType(mimeType, filename) {
     const declared = cleanMimeType(mimeType);
     return GENERIC_MIME_TYPES.has(declared) ? getMimeType(filename) : declared;
+}
+
+export function is3DModelType(mimeType, filename) {
+    const resolved = resolveMimeType(mimeType, filename);
+    return resolved.startsWith('model/') || MODEL_EXTENSIONS.has(extensionOf(filename));
+}
+
+// New imports opt into model-local normalization. Missing modelUpAxis is
+// intentionally distinct from Auto: it identifies legacy entities whose
+// saved world rotation may already contain the manual -90° correction.
+export function getDefaultModelUpAxis(mimeType, filename) {
+    return is3DModelType(mimeType, filename) ? 'auto' : null;
+}
+
+export function normalizeModelUpAxis(value) {
+    return MODEL_UP_AXIS_SET.has(value) ? value : 'auto';
+}
+
+export function resolveModelUpAxis(mimeType, filename, value = 'auto') {
+    if (!is3DModelType(mimeType, filename)) return null;
+    const requested = normalizeModelUpAxis(value);
+    if (requested !== 'auto') return requested;
+    const resolvedMimeType = resolveMimeType(mimeType, filename);
+    if (AUTO_Z_UP_MODEL_MIME_TYPES.has(resolvedMimeType)) return 'z-up';
+    if (AUTO_Y_UP_MODEL_MIME_TYPES.has(resolvedMimeType)) return 'y-up';
+    return AUTO_Z_UP_MODEL_EXTENSIONS.has(extensionOf(filename)) ? 'z-up' : 'y-up';
+}
+
+function anglesEquivalent(a, b, epsilon = 1e-5) {
+    const delta = Math.atan2(Math.sin((a || 0) - (b || 0)), Math.cos((a || 0) - (b || 0)));
+    return Math.abs(delta) <= epsilon;
+}
+
+// Folder/inventory metadata does not carry a world transform. When moving a
+// legacy model into one of those containers, preserve the common manual axis
+// correction as explicit metadata instead of losing it on the next spawn.
+export function getPortableModelUpAxis(mimeType, filename, modelUpAxis, rotation = null) {
+    if (!is3DModelType(mimeType, filename)) return null;
+    if (modelUpAxis !== undefined && modelUpAxis !== null) {
+        return normalizeModelUpAxis(modelUpAxis);
+    }
+    if (rotation
+        && anglesEquivalent(rotation.y, 0)
+        && anglesEquivalent(rotation.z, 0)) {
+        if (anglesEquivalent(rotation.x, -Math.PI / 2)) return 'z-up';
+        if (anglesEquivalent(rotation.x, 0)) return 'y-up';
+    }
+    return 'auto';
+}
+
+// Return the hidden asset-space transform, never the entity/world transform.
+// Undefined/null means legacy data and deliberately receives no correction.
+export function getModelOrientationCorrection(mimeType, filename, modelUpAxis) {
+    if (modelUpAxis === undefined || modelUpAxis === null) return null;
+    const resolved = resolveModelUpAxis(mimeType, filename, modelUpAxis);
+    if (!resolved) return null;
+    return {
+        x: resolved === 'z-up' ? -Math.PI / 2 : 0,
+        y: 0,
+        z: 0
+    };
+}
+
+// Keep this usable from core.files and core.ui so hot-reload-surviving file
+// entities can receive the current policy even when their prototype is stale.
+export function applyModelOrientationToEntity(entity) {
+    if (!entity?.modelGroup) return null;
+    const correction = getModelOrientationCorrection(
+        entity.data?.mimeType,
+        entity.data?.name,
+        entity.data?.modelUpAxis
+    );
+    entity.modelGroup.rotation.set(
+        correction?.x || 0,
+        correction?.y || 0,
+        correction?.z || 0
+    );
+    entity.nameTag?.refreshBounds?.(entity.mesh);
+    return correction;
 }
 
 function isPngSignature(bytes) {
