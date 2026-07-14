@@ -677,6 +677,70 @@ test('model double-click policy exposes deliberate actions and bypasses stale me
     assert.equal(folder.interactions, 1);
 });
 
+test('model up-axis property absorbs a legacy correction and undo restores both layers', async (t) => {
+    const harness = createHarness(t);
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(text, value) {
+        const option = harness.document.createElement('option');
+        option.textContent = text;
+        option.value = value;
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+
+    const model = {
+        id: 'legacy-model',
+        type: 'core:file',
+        data: {
+            name: 'legacy.obj',
+            mimeType: 'model/obj'
+        },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(-Math.PI / 2, 0, 0),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group(),
+        modelGroup: new THREE.Group(),
+        applyModelVisibility() {}
+    };
+    model.mesh.add(model.modelGroup);
+    let commits = 0;
+    harness.modulesById.get('core.entities').api.get = () => model;
+    harness.modulesById.set('core.spaces', {
+        api: {
+            commitEntityTransform() { commits++; }
+        }
+    });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(model);
+    const axisRow = pane.children.find((row) => row.children[0]?.textContent === 'Model up');
+    assert.ok(axisRow);
+    const select = axisRow.children[1];
+    assert.deepEqual(select.children.map((option) => option.textContent), [
+        'Current (legacy)', 'Auto (Z-up)', 'Y-up', 'Z-up'
+    ]);
+
+    select.value = 'auto';
+    select.dispatch('change');
+    assert.equal(model.data.modelUpAxis, 'auto');
+    assert.ok(Math.abs(model.rotation.x) < 1e-9);
+    assert.equal(model.modelGroup.rotation.x, -Math.PI / 2);
+    assert.equal(commits, 1);
+
+    await interactions.history.undo();
+    assert.equal(Object.prototype.hasOwnProperty.call(model.data, 'modelUpAxis'), false);
+    assert.equal(model.rotation.x, -Math.PI / 2);
+    assert.ok(Math.abs(model.modelGroup.rotation.x) < 1e-9);
+
+    await interactions.history.redo();
+    assert.equal(model.data.modelUpAxis, 'auto');
+    assert.ok(Math.abs(model.rotation.x) < 1e-9);
+    assert.equal(model.modelGroup.rotation.x, -Math.PI / 2);
+});
+
 test('runtime double-click policy bypasses stale file defaults', () => {
     const calls = [];
     const makeFile = (data, methods = {}) => ({

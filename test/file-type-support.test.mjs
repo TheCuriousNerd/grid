@@ -2,12 +2,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import * as THREE from 'three';
+import { FileManager } from '../src/modules/core/files/FileManager.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
+import { InventoryManager } from '../src/modules/core/inventory/InventoryManager.js';
 import {
-    getDefaultFileRotation,
+    applyModelOrientationToEntity,
+    getDefaultModelUpAxis,
     getMimeType,
+    getModelOrientationCorrection,
+    getPortableModelUpAxis,
     imageNeedsFrameUpdates,
+    normalizeModelUpAxis,
+    resolveModelUpAxis,
     resolveMimeType
 } from '../src/modules/core/files/FileTypeSupport.js';
 
@@ -57,18 +64,133 @@ test('generic MIME declarations fall back to the filename', () => {
     assert.equal(resolveMimeType('text/plain; charset=utf-8', 'notes.txt'), 'text/plain');
 });
 
-test('new model files start with the Grid Y-up orientation correction', () => {
-    assert.deepEqual(getDefaultFileRotation('model/gltf-binary', 'scene.glb'), {
+test('model up-axis policy is format-aware and keeps legacy data distinct', () => {
+    assert.equal(getDefaultModelUpAxis('model/gltf-binary', 'scene.glb'), 'auto');
+    assert.equal(getDefaultModelUpAxis('image/png', 'photo.png'), null);
+    assert.equal(resolveModelUpAxis('model/gltf-binary', 'scene.glb', 'auto'), 'y-up');
+    assert.equal(resolveModelUpAxis('model/fbx', 'rig.fbx', 'auto'), 'y-up');
+    assert.equal(resolveModelUpAxis('model/obj', 'mesh.obj', 'auto'), 'z-up');
+    assert.equal(resolveModelUpAxis('model/obj', 'renamed.glb', 'auto'), 'z-up');
+    assert.equal(resolveModelUpAxis('model/obj', 'renamed', 'auto'), 'z-up');
+    assert.equal(resolveModelUpAxis('model/gltf-binary', 'renamed.obj', 'auto'), 'y-up');
+    assert.equal(resolveModelUpAxis('model/stl', 'part.stl', 'auto'), 'z-up');
+    assert.equal(resolveModelUpAxis('model/ply', 'scan.ply', 'auto'), 'z-up');
+    assert.equal(resolveModelUpAxis('model/obj', 'mesh.obj', 'y-up'), 'y-up');
+    assert.equal(normalizeModelUpAxis('not-real'), 'auto');
+
+    assert.equal(getModelOrientationCorrection('model/obj', 'mesh.obj', undefined), null);
+    assert.deepEqual(getModelOrientationCorrection('model/obj', 'mesh.obj', 'auto'), {
         x: -Math.PI / 2,
         y: 0,
         z: 0
     });
-    assert.deepEqual(getDefaultFileRotation('application/octet-stream', 'mesh.obj'), {
-        x: -Math.PI / 2,
+    assert.deepEqual(getModelOrientationCorrection('model/gltf-binary', 'scene.glb', 'auto'), {
+        x: 0,
         y: 0,
         z: 0
     });
-    assert.equal(getDefaultFileRotation('image/png', 'photo.png'), null);
+    assert.equal(getPortableModelUpAxis(
+        'model/gltf-binary', 'legacy.glb', undefined, { x: -Math.PI / 2, y: 0, z: 0 }
+    ), 'z-up');
+    assert.equal(getPortableModelUpAxis(
+        'model/obj', 'legacy.obj', undefined, { x: 0, y: 0, z: 0 }
+    ), 'y-up');
+});
+
+test('model orientation changes only the hidden asset group', () => {
+    const entity = {
+        data: { name: 'mesh.obj', mimeType: 'model/obj', modelUpAxis: 'auto' },
+        rotation: new THREE.Euler(0, 0, 0),
+        modelGroup: new THREE.Group()
+    };
+
+    applyModelOrientationToEntity(entity);
+    assert.equal(entity.modelGroup.rotation.x, -Math.PI / 2);
+    assert.deepEqual(entity.rotation.toArray().slice(0, 3), [0, 0, 0]);
+
+    entity.data.modelUpAxis = 'y-up';
+    applyModelOrientationToEntity(entity);
+    assert.equal(entity.modelGroup.rotation.x, 0);
+    assert.deepEqual(entity.rotation.toArray().slice(0, 3), [0, 0, 0]);
+
+    delete entity.data.modelUpAxis;
+    applyModelOrientationToEntity(entity);
+    assert.equal(entity.modelGroup.rotation.x, 0, 'legacy models receive no hidden correction');
+});
+
+test('new direct model imports use Auto while world rotation remains zero', async () => {
+    let spawnedData = null;
+    const manager = new FileManager({
+        modules: {
+            get(id) {
+                if (id === 'core.entities') {
+                    return { api: { spawn: async (_type, data) => (spawnedData = data) } };
+                }
+                if (id === 'core.users') {
+                    return { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } };
+                }
+                return null;
+            }
+        }
+    });
+    manager._storeFileBlob = async () => 'a'.repeat(64);
+    const file = {
+        name: 'mesh.obj',
+        type: 'model/obj',
+        size: 12,
+        lastModified: 123
+    };
+
+    await manager.spawnFileEntity(file, { x: 1, y: 2, z: 3 });
+    assert.equal(spawnedData.modelUpAxis, 'auto');
+    assert.equal(Object.prototype.hasOwnProperty.call(spawnedData, 'rotation'), false);
+});
+
+test('expanded folder models preserve explicit axis metadata without adding world rotation', async () => {
+    const spawned = [];
+    const directory = Object.create(DirectoryEntity.prototype);
+    directory.id = 'folder-1';
+    directory.data = { owner: 'owner' };
+    directory.position = new THREE.Vector3();
+    directory.children = [
+        { cid: 'new', name: 'new.obj', mimeType: 'model/obj', modelUpAxis: 'auto' },
+        { cid: 'legacy', name: 'old.obj', mimeType: 'model/obj' }
+    ];
+    directory.childEntities = [];
+    directory.grid = {
+        modules: {
+            get: () => ({
+                api: {
+                    spawn: async (type, data) => {
+                        spawned.push({ type, data });
+                        return { id: `spawned-${spawned.length}` };
+                    }
+                }
+            })
+        }
+    };
+
+    await directory.spawnChildren();
+    assert.equal(spawned[0].data.modelUpAxis, 'auto');
+    assert.equal(Object.prototype.hasOwnProperty.call(spawned[0].data, 'rotation'), false);
+    assert.equal(spawned[1].data.modelUpAxis, 'auto');
+    assert.equal(directory.children[1].modelUpAxis, 'auto');
+});
+
+test('inventory capture converts a pure legacy world correction into portable metadata', () => {
+    const inventory = Object.create(InventoryManager.prototype);
+    const meta = inventory.metaFromEntity({
+        id: 'legacy-model',
+        type: 'core:file',
+        data: {
+            name: 'legacy.glb',
+            mimeType: 'model/gltf-binary',
+            size: 10,
+            hash: 'a'.repeat(64)
+        },
+        rotation: new THREE.Euler(-Math.PI / 2, 0, 0)
+    });
+    assert.equal(meta.modelUpAxis, 'z-up');
 });
 
 test('animated GIF, WebP, APNG, and AVIF sequences request frame uploads', async () => {

@@ -7,7 +7,12 @@ import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { Entity } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
 import { MediaControls } from '../MediaControls.js';
-import { imageNeedsFrameUpdates, resolveMimeType } from '../FileTypeSupport.js';
+import {
+    applyModelOrientationToEntity,
+    imageNeedsFrameUpdates,
+    normalizeModelUpAxis,
+    resolveMimeType
+} from '../FileTypeSupport.js';
 
 /**
  * FileEntity - Visual representation of a file in 3D space
@@ -46,6 +51,12 @@ export class FileEntity extends Entity {
         // parsed; data.showModel toggles model vs placeholder (Properties).
         if (this.is3DModelFile()) {
             if (this.data.showModel === undefined) this.data.showModel = true;
+            // Presence of this field opts into the new model-local axis
+            // normalization. Missing means legacy, whose world rotation may
+            // already contain the manual -90° correction.
+            if (this.data.modelUpAxis !== undefined) {
+                this.data.modelUpAxis = normalizeModelUpAxis(this.data.modelUpAxis);
+            }
             // Keep legacy/invalid choices inert while preserving the deliberate
             // model actions exposed by Properties.
             const modelActions = ['none', 'toggle-model', 'viewer', 'external'];
@@ -826,6 +837,7 @@ export class FileEntity extends Entity {
         // The imported model is parsed asynchronously into this group.
         this.modelGroup = new THREE.Group();
         group.add(this.modelGroup);
+        this.applyModelOrientation();
 
         this._load3DModelPreview();
 
@@ -939,6 +951,10 @@ export class FileEntity extends Entity {
         // Placeholder and model have different extents — re-derive how far
         // below the object the name tag must hang.
         this.nameTag?.refreshBounds(this.mesh);
+    }
+
+    applyModelOrientation() {
+        return applyModelOrientationToEntity(this);
     }
 
     createCodeMesh() {

@@ -1,4 +1,4 @@
-import { getDefaultFileRotation, resolveMimeType } from './FileTypeSupport.js';
+import { getDefaultModelUpAxis, resolveMimeType } from './FileTypeSupport.js';
 
 const TRANSFER_CHUNK_BYTES = 48 * 1024;
 const TRANSFER_TIMEOUT_MS = 30000;
@@ -345,11 +345,11 @@ export class FileManager {
 
         // Spawn entity
         try {
-            const rotation = getDefaultFileRotation(fileData.mimeType, file.name);
+            const modelUpAxis = getDefaultModelUpAxis(fileData.mimeType, file.name);
             const entity = await entities.api.spawn('core:file', {
                 id: fileId,
                 position,
-                ...(rotation ? { rotation } : {}),
+                ...(modelUpAxis ? { modelUpAxis } : {}),
                 name: file.name,
                 size: file.size,
                 mimeType: fileData.mimeType,
@@ -447,12 +447,15 @@ export class FileManager {
 
             stats.files++;
             const hash = await this._storeFileBlob(file);
+            const mimeType = resolveMimeType(file.type, file.name);
+            const modelUpAxis = getDefaultModelUpAxis(mimeType, file.name);
             children.push({
                 cid: crypto.randomUUID(),
                 name: file.name,
                 isDirectory: false,
                 size: file.size,
-                mimeType: resolveMimeType(file.type, file.name),
+                mimeType,
+                ...(modelUpAxis ? { modelUpAxis } : {}),
                 hash,
                 lastModified: file.lastModified
             });
