@@ -21,6 +21,7 @@ import {
 } from '../src/modules/core/ui/WorldInteractions.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 
 class FakeClassList {
     constructor(element) {
@@ -739,6 +740,71 @@ test('model up-axis property absorbs a legacy correction and undo restores both 
     assert.equal(model.data.modelUpAxis, 'auto');
     assert.ok(Math.abs(model.rotation.x) < 1e-9);
     assert.equal(model.modelGroup.rotation.x, -Math.PI / 2);
+});
+
+test('GIF properties expose a persisted loop toggle', (t) => {
+    const harness = createHarness(t);
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(text, value) {
+        const option = harness.document.createElement('option');
+        option.textContent = text;
+        option.value = value;
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+
+    let loopUpdates = 0;
+    let commits = 0;
+    const gifEntity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'animation-gif',
+        type: 'core:file',
+        data: {
+            name: 'animation.gif',
+            mimeType: 'image/gif',
+            loopAnimation: false
+        },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group(),
+        applyAnimationLoop() { loopUpdates++; }
+    });
+    harness.modulesById.set('core.spaces', {
+        api: { commitEntityTransform() { commits++; } }
+    });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(gifEntity);
+    const loopRow = pane.children.find((row) => row.children[0]?.textContent === 'Loop');
+    assert.ok(loopRow);
+    const checkbox = loopRow.children[1];
+    assert.equal(checkbox.checked, false);
+
+    checkbox.checked = true;
+    checkbox.dispatch('change');
+    assert.equal(gifEntity.data.loopAnimation, true);
+    assert.equal(loopUpdates, 1);
+    assert.equal(commits, 1);
+
+    let folderCommits = 0;
+    const childMeta = { cid: 'child-gif', name: 'animation.gif', loopAnimation: true };
+    const parent = {
+        id: 'folder',
+        children: [childMeta],
+        _commitRoot() { folderCommits++; }
+    };
+    gifEntity.data.parentDir = parent.id;
+    gifEntity.data.childId = childMeta.cid;
+    harness.modulesById.get('core.entities').api.get = (id) => id === parent.id ? parent : null;
+
+    checkbox.checked = false;
+    checkbox.dispatch('change');
+    assert.equal(Object.prototype.hasOwnProperty.call(childMeta, 'loopAnimation'), false);
+    assert.equal(folderCommits, 1);
+    assert.equal(commits, 1, 'transient child changes commit through the tracked folder');
 });
 
 test('runtime double-click policy bypasses stale file defaults', () => {

@@ -8,11 +8,14 @@ import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import { InventoryManager } from '../src/modules/core/inventory/InventoryManager.js';
 import {
     applyModelOrientationToEntity,
+    configureGifLoop,
     getDefaultModelUpAxis,
     getMimeType,
     getModelOrientationCorrection,
     getPortableModelUpAxis,
     imageNeedsFrameUpdates,
+    isGifType,
+    isLoopableAnimationType,
     normalizeModelUpAxis,
     resolveModelUpAxis,
     resolveMimeType
@@ -47,6 +50,28 @@ function avif(majorBrand) {
     return new Blob([bytes], { type: 'image/avif' });
 }
 
+function gif({ loopCount = null } = {}) {
+    const header = new Uint8Array(13);
+    ascii(header, 0, 'GIF89a');
+    header.set([1, 0, 1, 0, 0, 0, 0], 6);
+    const trailer = Uint8Array.of(0x3b);
+    if (loopCount === null) return new Blob([header, trailer], { type: 'image/gif' });
+
+    const extension = Uint8Array.from([
+        0x21, 0xff, 0x0b,
+        ...new TextEncoder().encode('NETSCAPE2.0'),
+        0x03, 0x01, loopCount & 0xff, (loopCount >> 8) & 0xff, 0x00
+    ]);
+    return new Blob([header, extension, trailer], { type: 'image/gif' });
+}
+
+function findAscii(bytes, text) {
+    const target = new TextEncoder().encode(text);
+    return bytes.findIndex((_value, offset) =>
+        offset + target.length <= bytes.length
+        && target.every((byte, index) => bytes[offset + index] === byte));
+}
+
 test('browser-native image extensions receive useful MIME types', () => {
     assert.equal(getMimeType('photo.avif'), 'image/avif');
     assert.equal(getMimeType('animation.apng'), 'image/apng');
@@ -62,6 +87,37 @@ test('generic MIME declarations fall back to the filename', () => {
     assert.equal(resolveMimeType(null, 'restored.pdf'), 'application/pdf');
     assert.equal(resolveMimeType('image/custom', 'photo.png'), 'image/custom');
     assert.equal(resolveMimeType('text/plain; charset=utf-8', 'notes.txt'), 'text/plain');
+});
+
+test('only videos and GIFs expose animation looping', () => {
+    assert.equal(isLoopableAnimationType('video/mp4', 'clip.mp4'), true);
+    assert.equal(isLoopableAnimationType('application/octet-stream', 'clip.webm'), true);
+    assert.equal(isLoopableAnimationType('image/gif', 'animation.bin'), true);
+    assert.equal(isLoopableAnimationType('application/octet-stream', 'animation.gif'), true);
+    assert.equal(isLoopableAnimationType('audio/mpeg', 'song.mp3'), false);
+    assert.equal(isLoopableAnimationType('image/png', 'still.png'), false);
+    assert.equal(isGifType('application/octet-stream', 'animation.gif'), true);
+});
+
+test('GIF loop configuration forces infinite replay or a single pass', async () => {
+    const withoutLoop = gif();
+    const looping = await configureGifLoop(withoutLoop, true);
+    const loopingBytes = new Uint8Array(await looping.arrayBuffer());
+    const insertedId = findAscii(loopingBytes, 'NETSCAPE2.0');
+    assert.ok(insertedId >= 0);
+    assert.deepEqual(Array.from(loopingBytes.subarray(insertedId + 12, insertedId + 15)), [1, 0, 0]);
+
+    const finite = gif({ loopCount: 7 });
+    const forcedLoop = await configureGifLoop(finite, true);
+    const forcedBytes = new Uint8Array(await forcedLoop.arrayBuffer());
+    const forcedId = findAscii(forcedBytes, 'NETSCAPE2.0');
+    assert.ok(forcedId >= 0);
+    assert.deepEqual(Array.from(forcedBytes.subarray(forcedId + 12, forcedId + 15)), [1, 0, 0]);
+
+    const once = await configureGifLoop(finite, false);
+    const onceBytes = new Uint8Array(await once.arrayBuffer());
+    assert.equal(findAscii(onceBytes, 'NETSCAPE2.0'), -1);
+    assert.equal(once.size, finite.size, 'disabling loop preserves GIF block offsets');
 });
 
 test('model up-axis policy is format-aware and keeps legacy data distinct', () => {
@@ -227,6 +283,22 @@ test('animated preview textures refresh only while the full image is visible', (
     entity.imagePlane.material.map = new THREE.Texture();
     entity._updateAnimatedImageTexture();
     assert.equal(texture.version, initialVersion + 1);
+});
+
+test('video loop preference applies to existing and future media elements', () => {
+    const entity = Object.create(FileEntity.prototype);
+    entity.data = { name: 'clip.mp4', mimeType: 'video/mp4', loopAnimation: true };
+    entity.mediaKind = 'video';
+    entity._media = { el: { loop: false } };
+
+    assert.equal(entity.supportsAnimationLoop(), true);
+    assert.equal(entity.animationLoops(), true);
+    entity.applyAnimationLoop();
+    assert.equal(entity._media.el.loop, true);
+
+    entity.data.loopAnimation = false;
+    entity.applyAnimationLoop();
+    assert.equal(entity._media.el.loop, false);
 });
 
 test('image planes contain portrait and landscape images without stretching', () => {

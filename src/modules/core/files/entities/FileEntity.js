@@ -9,7 +9,10 @@ import { NameTag } from '../../entities/NameTag.js';
 import { MediaControls } from '../MediaControls.js';
 import {
     applyModelOrientationToEntity,
+    configureGifLoop,
     imageNeedsFrameUpdates,
+    isGifType,
+    isLoopableAnimationType,
     normalizeModelUpAxis,
     resolveMimeType
 } from '../FileTypeSupport.js';
@@ -46,6 +49,9 @@ export class FileEntity extends Entity {
         // files as generic binary data. Recover the type from the filename.
         const mimeType = resolveMimeType(this.data.mimeType, this.data.name);
         this.data.mimeType = mimeType;
+        if (this.supportsAnimationLoop() && this.data.loopAnimation === undefined) {
+            this.data.loopAnimation = false;
+        }
 
         // 3D model files render the imported model itself once its bytes are
         // parsed; data.showModel toggles model vs placeholder (Properties).
@@ -225,7 +231,11 @@ export class FileEntity extends Entity {
                 : files.api.getFileBlob(this.id);
             if (!blob || this._destroyed || !this.imagePlane) return;
 
-            const url = URL.createObjectURL(blob);
+            const previewBlob = isGifType(this.data.mimeType, this.data.name)
+                ? await configureGifLoop(blob, this.animationLoops())
+                : blob;
+            if (this._destroyed || !this.imagePlane) return;
+            const url = URL.createObjectURL(previewBlob);
             this._previewObjectUrl = url;
             const animationCheck = imageNeedsFrameUpdates(blob, {
                 mimeType: this.data.mimeType,
@@ -273,7 +283,21 @@ export class FileEntity extends Entity {
             }
             this._pendingPreviewTexture = null;
             this._previewLoading = false;
+            if (this._previewReloadPending && !this._destroyed) {
+                this._previewReloadPending = false;
+                queueMicrotask(() => this._reloadImagePreview());
+            }
         }
+    }
+
+    _reloadImagePreview() {
+        if (!this.imagePlane || this._destroyed) return;
+        if (this._previewLoading) {
+            this._previewReloadPending = true;
+            return;
+        }
+        this._disposeImagePreview();
+        this._loadImagePreview();
     }
 
     // Preserve an image's natural proportions while fitting it inside the
@@ -323,6 +347,7 @@ export class FileEntity extends Entity {
 
     _disposeImagePreview() {
         this._previewNeedsFrameUpdates = false;
+        this._previewLoaded = false;
         if (this.imagePlane?.material) {
             this.imagePlane.material.map = null;
             this.imagePlane.material.needsUpdate = true;
@@ -495,6 +520,23 @@ export class FileEntity extends Entity {
         return mimeType.startsWith('audio/') || mimeType.startsWith('video/');
     }
 
+    supportsAnimationLoop() {
+        return isLoopableAnimationType(this.data.mimeType, this.data.name);
+    }
+
+    animationLoops() {
+        return this.data.loopAnimation === true;
+    }
+
+    applyAnimationLoop() {
+        if (this.mediaKind === 'video' && this._media?.el) {
+            this._media.el.loop = this.animationLoops();
+        }
+        if (isGifType(this.data.mimeType, this.data.name)) {
+            this._reloadImagePreview();
+        }
+    }
+
     isMediaPlaying() {
         const el = this._media?.el;
         return !!(el && !el.paused && !el.ended);
@@ -635,6 +677,7 @@ export class FileEntity extends Entity {
             el.src = url;
             el.preload = 'auto';
             el.playsInline = true;
+            if (this.mediaKind === 'video') el.loop = this.animationLoops();
 
             // Proximity audio: same spatial model as voice chat (inverse
             // falloff), anchored to the entity so it moves with it.
@@ -1281,6 +1324,7 @@ export class FileEntity extends Entity {
 
     onDestroy() {
         this._destroyed = true;
+        this._previewReloadPending = false;
         this._disposeImagePreview();
         this._disposeMedia();
         this.mediaControls?.dispose();
