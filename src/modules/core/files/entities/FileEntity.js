@@ -17,6 +17,14 @@ import {
     resolveMimeType
 } from '../FileTypeSupport.js';
 
+const DIRECT_BLOB_URL_MIN_BYTES = 256 * 1024 * 1024;
+const INLINE_IMAGE_PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
+// Model parsers often expand source bytes several-fold into strings, typed
+// arrays, geometry and GPU buffers. Keep automatic world previews deliberately
+// conservative; larger models remain usable as placeholders/external files.
+const INLINE_MODEL_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+const INLINE_MODEL_PREVIEW_MAX_VERTICES = 2_000_000;
+
 /**
  * FileEntity - Visual representation of a file in 3D space
  *
@@ -103,9 +111,26 @@ export class FileEntity extends Entity {
         // This runs after the mesh/preview plane exist so the 'local'
         // upgrade path can load the image preview.
         if (!hasBlob && this.data.hash && files?.api?.hasBlobFor) {
-            files.api.hasBlobFor(this.data.hash).then((stored) => {
+            files.api.hasBlobFor(this.data.hash).then(async (stored) => {
                 if (stored && this.mesh) {
                     this.updateVisualState('local');
+                } else if (!stored && !this._destroyed) {
+                    const localStatus = await files.api.getLocalStorageStatus?.(this.data.hash);
+                    if (this._destroyed) return;
+                    if (localStatus?.referenced && localStatus?.available === false) {
+                        // A missing/changed owned source is not a peer
+                        // placeholder. Keep it visibly unavailable and let the
+                        // Data view explain how to restore the reference.
+                        this.updateVisualState('unavailable');
+                        return;
+                    }
+                    // The entity is registered immediately after onCreate
+                    // resolves. Defer policy evaluation one task so optional
+                    // small-file auto-download can resolve it by id.
+                    this._autoDownloadTimer = setTimeout(() => {
+                        this._autoDownloadTimer = null;
+                        if (!this._destroyed) files.api.maybeAutoDownload?.(this.id);
+                    }, 0);
                 }
             }).catch(() => {});
         }
@@ -217,30 +242,43 @@ export class FileEntity extends Entity {
     async _loadImagePreview() {
         const files = this.grid?.modules?.get('core.files');
         if (!files || this._destroyed || this._previewLoaded || this._previewLoading) return;
-
         this._previewLoading = true;
         let texture = null;
         let keepObjectUrl = false;
         try {
-            // ensureBlob restores bytes from the persistent store after a
-            // restart — getFileBlob alone only sees this session's memory.
-            // Pass our own metadata so this works even before the entity is
-            // registered in the entity registry (mid-onCreate).
-            const blob = files.api.ensureBlob
-                ? await files.api.ensureBlob(this.id, { hash: this.data.hash, mimeType: this.data.mimeType })
-                : files.api.getFileBlob(this.id);
-            if (!blob || this._destroyed || !this.imagePlane) return;
+            const authoritativeSize = await files.api.getAuthoritativeFileSize?.(this.id, this.data);
+            if (Number(authoritativeSize ?? this.data.size) > INLINE_IMAGE_PREVIEW_MAX_BYTES) return;
+            const blob = files.api.getFileBlob?.(this.id) || null;
+            let url = null;
+            if (this.data.hash && await files.api.hasBlobFor?.(this.data.hash)) {
+                url = files.api.getBlobUrl?.(this.data.hash) || null;
+            }
+            if (!url && blob) {
+                url = URL.createObjectURL(blob);
+                this._previewObjectUrl = url;
+            }
+            if (!url || this._destroyed || !this.imagePlane) return;
 
-            const previewBlob = isGifType(this.data.mimeType, this.data.name)
-                ? await configureGifLoop(blob, this.animationLoops())
-                : blob;
-            if (this._destroyed || !this.imagePlane) return;
-            const url = URL.createObjectURL(previewBlob);
-            this._previewObjectUrl = url;
-            const animationCheck = imageNeedsFrameUpdates(blob, {
-                mimeType: this.data.mimeType,
-                name: this.data.name
-            }).catch(() => false);
+            let previewBlob = blob;
+            if (!previewBlob && isGifType(this.data.mimeType, this.data.name)) {
+                previewBlob = await files.api.ensureBlob?.(this.id, {
+                    hash: this.data.hash,
+                    mimeType: this.data.mimeType
+                });
+            }
+            if (previewBlob && isGifType(this.data.mimeType, this.data.name)) {
+                previewBlob = await configureGifLoop(previewBlob, this.animationLoops());
+                if (this._destroyed || !this.imagePlane) return;
+                if (this._previewObjectUrl) URL.revokeObjectURL(this._previewObjectUrl);
+                url = URL.createObjectURL(previewBlob);
+                this._previewObjectUrl = url;
+            }
+            const animationCheck = blob
+                ? imageNeedsFrameUpdates(blob, {
+                    mimeType: this.data.mimeType,
+                    name: this.data.name
+                }).catch(() => false)
+                : Promise.resolve(/(?:gif|webp)/i.test(this.data.mimeType || this.data.name || ''));
 
             texture = await new Promise((resolve, reject) => {
                 this._pendingPreviewTexture = new THREE.TextureLoader().load(
@@ -827,25 +865,42 @@ export class FileEntity extends Entity {
     async _createMedia() {
         try {
             const files = this.grid?.modules?.get('core.files');
-            const blob = await files?.api?.ensureBlob?.(this.id, {
-                hash: this.data.hash,
-                mimeType: this.data.mimeType
-            });
-            if (!blob) {
+            let url = null;
+            let revokeUrl = false;
+            if (this.data.hash && await files?.api?.hasBlobFor?.(this.data.hash)) {
+                // Stream media from the local HTTP blob store. This preserves
+                // Range requests and avoids materializing a large movie/audio
+                // file as a renderer-owned Blob after a resumed download.
+                url = files.api.getBlobUrl?.(this.data.hash) || null;
+            }
+            if (!url) {
+                const blob = await files?.api?.ensureBlob?.(this.id, {
+                    hash: this.data.hash,
+                    mimeType: this.data.mimeType
+                });
+                if (blob) {
+                    url = URL.createObjectURL(blob);
+                    revokeUrl = true;
+                }
+            }
+            if (!url) {
                 // Bytes live on a peer — start the download; play again when done.
                 this.grid?.modules?.get('core.ui')?.api?.showNotification?.(
                     `Downloading ${this.data.name || 'media'}…`, 2500);
                 this.requestTransfer();
                 return false;
             }
-            if (!this.mesh) return false;
+            if (!this.mesh) {
+                if (revokeUrl) URL.revokeObjectURL(url);
+                return false;
+            }
 
             // We hold the bytes — reflect that (folder children may still
             // carry a stale 'remote' state before the async upgrade lands).
             if (this.data.state !== 'local') this.updateVisualState('local');
 
-            const url = URL.createObjectURL(blob);
             const el = document.createElement(this.mediaKind === 'video' ? 'video' : 'audio');
+            if (!revokeUrl) el.crossOrigin = 'anonymous';
             el.src = url;
             el.preload = 'auto';
             el.playsInline = true;
@@ -889,7 +944,7 @@ export class FileEntity extends Entity {
                 });
             }
 
-            this._media = { el, url, audioNode, analyser, texture };
+            this._media = { el, url, revokeUrl, audioNode, analyser, texture };
             this.applyVolume();
             return true;
         } catch (e) {
@@ -900,13 +955,13 @@ export class FileEntity extends Entity {
 
     _disposeMedia() {
         if (!this._media) return;
-        const { el, url, audioNode, texture } = this._media;
+        const { el, url, revokeUrl, audioNode, texture } = this._media;
         this._media = null;
 
         try { el.pause(); } catch (e) { /* already gone */ }
         el.removeAttribute('src');
         el.load?.();
-        URL.revokeObjectURL(url);
+        if (revokeUrl) URL.revokeObjectURL(url);
         if (audioNode) {
             try { audioNode.disconnect(); } catch (e) { /* not connected */ }
             audioNode.removeFromParent();
@@ -1063,9 +1118,10 @@ export class FileEntity extends Entity {
     async _load3DModelPreview() {
         const files = this.grid?.modules?.get('core.files');
         if (!files || this._modelLoaded || this._modelLoading) return;
-
         this._modelLoading = true;
         try {
+            const authoritativeSize = await files.api.getAuthoritativeFileSize?.(this.id, this.data);
+            if (Number(authoritativeSize ?? this.data.size) > INLINE_MODEL_PREVIEW_MAX_BYTES) return;
             // ensureBlob restores bytes from the persistent store after a
             // restart (see _loadImagePreview).
             const blob = files.api.ensureBlob
@@ -1075,6 +1131,20 @@ export class FileEntity extends Entity {
 
             const model = await this._parseModelBlob(blob);
             if (!model || !this.modelGroup) return;
+
+            let vertexCount = 0;
+            model.traverse((object) => {
+                vertexCount += object.geometry?.attributes?.position?.count || 0;
+            });
+            if (vertexCount > INLINE_MODEL_PREVIEW_MAX_VERTICES) {
+                model.traverse((object) => {
+                    object.geometry?.dispose?.();
+                    const materials = Array.isArray(object.material) ? object.material : [object.material];
+                    for (const material of materials) material?.dispose?.();
+                });
+                console.warn(`[FileEntity] Skipping complex model preview (${vertexCount.toLocaleString()} vertices)`);
+                return;
+            }
 
             // Normalize to icon scale: fit inside ~0.6 units, centered on the
             // group origin (users can scale up via Properties).
@@ -1268,6 +1338,7 @@ export class FileEntity extends Entity {
 
         const mainMesh = this.mesh.children[0];
         if (!mainMesh) return;
+        if (state !== 'unavailable') this._setMeshGrayscale(false);
 
         switch (state) {
             case 'local':
@@ -1302,6 +1373,8 @@ export class FileEntity extends Entity {
             case 'unavailable':
                 this._setMeshOpacity(0.3);
                 this.mesh.castShadow = false;
+                this._removeOwnerIndicator();
+                this._removeProgressRing();
                 this._setMeshGrayscale(true);
                 break;
         }
@@ -1325,10 +1398,15 @@ export class FileEntity extends Entity {
     _setMeshGrayscale(grayscale) {
         this.mesh.traverse((child) => {
             if (child.material && child.material.color) {
+                if (child.material.userData._fileOriginalColor === undefined) {
+                    child.material.userData._fileOriginalColor = child.material.color.getHex();
+                }
                 if (grayscale) {
-                    const color = child.material.color;
+                    const color = new THREE.Color(child.material.userData._fileOriginalColor);
                     const gray = (color.r + color.g + color.b) / 3;
                     child.material.color.setRGB(gray, gray, gray);
+                } else {
+                    child.material.color.setHex(child.material.userData._fileOriginalColor);
                 }
             }
         });
@@ -1434,6 +1512,22 @@ export class FileEntity extends Entity {
     onInteract(event) {
         if (event.type !== 'dblclick') return;
 
+        // Local ingest placeholders already have their source bytes and are
+        // being hashed/stored. Treating them as remote would issue a P2P
+        // request with no hash; show their real progress instead.
+        if (this.data.preparing) {
+            this.grid.modules.emit('file:show-data', { entityId: this.id });
+            return;
+        }
+
+        // Metadata-only entities are intentional placeholders. A double-click
+        // always means “get the bytes” first, regardless of the eventual file
+        // action (image visibility, media playback, viewer, or external open).
+        if (this.data.state && this.data.state !== 'local') {
+            void this.requestTransfer();
+            return;
+        }
+
         const action = this.data.dblClickAction || this.defaultDblClickAction();
         if (action === 'toggle-model' && this.is3DModelFile()) {
             this.data.showModel = this.data.showModel === false;
@@ -1466,6 +1560,20 @@ export class FileEntity extends Entity {
     async open() {
         const files = this.grid?.modules?.get('core.files');
         const meta = { hash: this.data.hash, mimeType: this.data.mimeType };
+        const authoritativeSize = await files?.api?.getAuthoritativeFileSize?.(this.id, this.data);
+        const size = Number(authoritativeSize ?? this.data.size);
+
+        // A fetched Blob can become renderer-owned memory/disk state. For very
+        // large files, hand the browser the local streaming endpoint instead.
+        if (Number.isFinite(size) && size >= DIRECT_BLOB_URL_MIN_BYTES &&
+            this.data.hash && await files?.api?.hasBlobFor?.(this.data.hash)) {
+            const directUrl = files.api.getBlobUrl?.(this.data.hash);
+            if (directUrl) {
+                if (this.data.state !== 'local') this.updateVisualState('local');
+                window.open(directUrl, '_blank');
+                return;
+            }
+        }
         // ensureBlob also fixes the MIME type on blobs restored from the
         // store, so browsers preview inline instead of downloading.
         let blob = await files?.api?.ensureBlob?.(this.id, meta);
@@ -1496,6 +1604,8 @@ export class FileEntity extends Entity {
 
     onDestroy() {
         this._destroyed = true;
+        clearTimeout(this._autoDownloadTimer);
+        this._autoDownloadTimer = null;
         this._previewReloadPending = false;
         this._disposeImagePreview();
         this._disposeMedia();

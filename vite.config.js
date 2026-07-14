@@ -17,11 +17,47 @@ const copyPdfjsAssets = () => ({
     },
 });
 
+// DEV_LOCAL_DATA intentionally puts identities, spaces, blobs, and the
+// private absolute-path reference catalog under this checkout. Vite's root is
+// also the checkout, so deny both normal and /@fs/ requests before any static
+// middleware can expose grid_data during browser/Electron development.
+const denyPrivateGridData = () => ({
+    name: 'deny-private-grid-data',
+    configureServer(server) {
+        server.middlewares.use((req, res, next) => {
+            let pathname = '';
+            try {
+                pathname = new URL(req.url || '/', 'http://localhost').pathname;
+                // Vite and its downstream static middleware may decode URL
+                // components again. Normalize nested encodings here too so a
+                // double-encoded "grid_data" cannot fall through to them.
+                for (let pass = 0; pass < 8; pass++) {
+                    const decoded = decodeURIComponent(pathname);
+                    if (decoded === pathname) break;
+                    pathname = decoded;
+                }
+            } catch {
+                res.statusCode = 400;
+                res.end('Bad request');
+                return;
+            }
+            const normalized = pathname.replaceAll('\\', '/');
+            if (/(^|\/)grid_data(?:\/|$)/i.test(normalized)) {
+                res.statusCode = 404;
+                res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+                res.end('Not found');
+                return;
+            }
+            next();
+        });
+    }
+});
+
 export default defineConfig({
     root: '.',
     base: './',
     publicDir: 'public',
-    plugins: [copyPdfjsAssets()],
+    plugins: [denyPrivateGridData(), copyPdfjsAssets()],
     build: {
         outDir: 'dist',
         emptyOutDir: true,

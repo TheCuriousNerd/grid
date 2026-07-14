@@ -39,7 +39,7 @@ export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
     sortDirection: 'asc'
 });
 
-const VALID_SORTS = new Set(['name', 'type']);
+const VALID_SORTS = new Set(['name', 'type', 'size']);
 const VALID_DIRECTIONS = new Set(['asc', 'desc']);
 
 function normalizeViewPreferences(value = {}) {
@@ -70,6 +70,30 @@ function compareText(a, b) {
         sensitivity: 'base',
         numeric: true
     });
+}
+
+export function getEntityFileSize(entity) {
+    if (entity?.type !== 'core:file') return null;
+    const size = entity?.data?.size;
+    return typeof size === 'number' && Number.isFinite(size) && size >= 0
+        ? size
+        : null;
+}
+
+export function formatFileSize(bytes) {
+    if (typeof bytes !== 'number' || !Number.isFinite(bytes) || bytes < 0) return '';
+    if (bytes < 1024) return `${bytes} B`;
+
+    const units = ['KB', 'MB', 'GB', 'TB', 'PB'];
+    let value = bytes;
+    let unit = -1;
+    do {
+        value /= 1024;
+        unit++;
+    } while (value >= 1024 && unit < units.length - 1);
+
+    const rounded = value >= 100 ? Math.round(value) : +value.toFixed(1);
+    return `${rounded} ${units[unit]}`;
 }
 
 function unquote(value) {
@@ -156,13 +180,31 @@ export function matchesEntityQuery(entity, query, label = getEntityLabel(entity)
 
 export function sortObjectMenuEntities(entities, preferences, labelFor = getEntityLabel) {
     const direction = preferences?.sortDirection === 'desc' ? -1 : 1;
-    const sortBy = preferences?.sortBy === 'type' ? 'type' : 'name';
+    const sortBy = VALID_SORTS.has(preferences?.sortBy) ? preferences.sortBy : 'name';
 
     return [...entities].sort((a, b) => {
         const labelA = labelFor(a);
         const labelB = labelFor(b);
         const typeA = String(a?.type || '');
         const typeB = String(b?.type || '');
+
+        if (sortBy === 'size') {
+            const sizeA = getEntityFileSize(a);
+            const sizeB = getEntityFileSize(b);
+            const hasSizeA = sizeA !== null;
+            const hasSizeB = sizeB !== null;
+
+            // Unknown sizes and non-file entities stay after sized files in
+            // either direction, so descending does not surface unrelated
+            // objects above the largest files.
+            if (hasSizeA !== hasSizeB) return hasSizeA ? -1 : 1;
+            if (hasSizeA && sizeA !== sizeB) return (sizeA - sizeB) * direction;
+
+            let result = compareText(labelA, labelB);
+            if (result === 0) result = compareText(typeA, typeB);
+            if (result === 0) result = compareText(a?.id, b?.id);
+            return result * direction;
+        }
 
         let result = sortBy === 'type'
             ? compareText(typeA, typeB)
@@ -398,6 +440,11 @@ export class ObjectsMenu {
                 flex: 0 1 auto;
                 overflow: hidden;
                 text-overflow: ellipsis;
+            }
+            .objects-menu-file-size {
+                flex: 0 0 auto;
+                color: #9494a1;
+                font-variant-numeric: tabular-nums;
             }
             .objects-menu-player-badge {
                 flex: 0 0 auto;
@@ -708,6 +755,13 @@ export class ObjectsMenu {
                 checked: this.preferences.sortBy === 'type',
                 action: () => this._updatePreferences({ sortBy: 'type' })
             },
+            {
+                label: 'File size',
+                icon: checked(this.preferences.sortBy === 'size'),
+                role: 'menuitemradio',
+                checked: this.preferences.sortBy === 'size',
+                action: () => this._updatePreferences({ sortBy: 'size' })
+            },
             { separator: true },
             {
                 label: 'Ascending',
@@ -835,7 +889,8 @@ export class ObjectsMenu {
         if (this.preferences.includeObjects) visibleKinds.push('objects');
         if (this.preferences.includePlayers) visibleKinds.push('users');
         if (this.preferences.includeOtherEntities) visibleKinds.push('other');
-        scope.textContent = `${visibleKinds.join(' + ') || 'nothing'} · ${this.preferences.sortBy} ${this.preferences.sortDirection === 'asc' ? '↑' : '↓'}`;
+        const sortLabel = this.preferences.sortBy === 'size' ? 'file size' : this.preferences.sortBy;
+        scope.textContent = `${visibleKinds.join(' + ') || 'nothing'} · ${sortLabel} ${this.preferences.sortDirection === 'asc' ? '↑' : '↓'}`;
         scope.title = scope.textContent;
         viewButton?.classList.toggle('active', !this._isDefaultView());
 
@@ -949,6 +1004,15 @@ export class ObjectsMenu {
         type.title = entity.type;
         meta.appendChild(type);
 
+        const fileSize = getEntityFileSize(entity);
+        if (fileSize !== null) {
+            const size = document.createElement('span');
+            size.className = 'objects-menu-file-size';
+            size.textContent = formatFileSize(fileSize);
+            size.title = `${fileSize.toLocaleString()} bytes`;
+            meta.appendChild(size);
+        }
+
         if (this.preferences.showTags) {
             for (const tag of getEntityTags(entity).slice(0, 3)) {
                 const chip = document.createElement('button');
@@ -982,11 +1046,13 @@ export class ObjectsMenu {
         pos.textContent = `${x}  ${y}  ${z}`;
         pos.title = `Position: ${x}, ${y}, ${z}`;
 
-        const action = entity.data?.listOnly
-            ? document.createElement('span')
-            : document.createElement('button');
+        const syntheticLocalUser = !!entity.data?.listOnly && !!entity.data?.localUser;
+        const actionable = !entity.data?.listOnly || syntheticLocalUser;
+        const action = actionable
+            ? document.createElement('button')
+            : document.createElement('span');
         action.className = 'objects-menu-row-action';
-        if (!entity.data?.listOnly) {
+        if (actionable) {
             action.type = 'button';
             action.textContent = '⋮';
             action.title = `Actions for ${getEntityLabel(entity)}`;
@@ -1020,10 +1086,43 @@ export class ObjectsMenu {
     }
 
     _openEntityMenu(entity, screenX, screenY) {
+        if (entity.data?.listOnly && entity.data?.localUser) {
+            this._openLocalUserMenu(entity, screenX, screenY);
+            return;
+        }
         this.grid.modules.emit('entity:rightclicked', {
             entityId: entity.id,
             screenX,
             screenY,
+            source: 'objects-menu'
+        });
+    }
+
+    _openLocalUserMenu(entity, screenX, screenY) {
+        const ui = this.grid.modules.get('core.ui');
+        if (!ui?.api?.showContextMenu) return;
+
+        const userKey = entity.data?.publicKey || entity.data?.userId || entity.data?.owner || null;
+        const openProfile = (tab) => {
+            const liveUi = this.grid.modules.get('core.ui')?.api;
+            liveUi?.showUserProfile?.(userKey, tab);
+        };
+        ui.api.showContextMenu(screenX, screenY, [
+            { header: `${getEntityLabel(entity)} (you)` },
+            { separator: true },
+            {
+                label: 'View Profile',
+                icon: '👤',
+                action: () => openProfile()
+            },
+            {
+                label: 'Customize Avatar',
+                icon: '🎨',
+                action: () => openProfile('avatar')
+            }
+        ], {
+            publicKey: userKey,
+            localUser: true,
             source: 'objects-menu'
         });
     }

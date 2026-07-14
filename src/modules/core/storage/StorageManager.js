@@ -98,18 +98,280 @@ export class StorageManager {
 
     // --- Blob Storage (content-addressed by SHA-256, Server API) ---
 
-    async saveBlob(hash, blob) {
-        try {
-            const response = await fetch(`${this.apiBase}/blob/${hash}`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/octet-stream' },
-                body: blob
+    _blobHeaders(meta = {}) {
+        const headers = { 'Content-Type': 'application/octet-stream' };
+        if (meta.origin === 'owned' || meta.origin === 'remote' || meta.origin === 'unknown') {
+            headers['X-Grid-Blob-Origin'] = meta.origin;
+        }
+        if (meta.spaceKey !== undefined && meta.spaceKey !== null) {
+            // Header values cannot contain control characters. Space keys are
+            // normally ASCII ids, but sanitize defensively before fetch/XHR.
+            headers['X-Grid-Space-Key'] = String(meta.spaceKey)
+                .replace(/[^\x20-\x7e]/g, '?')
+                .slice(0, 512);
+        }
+        return headers;
+    }
+
+    async _uploadRaw(url, body, headers, onProgress = null, signal = null) {
+        if (typeof onProgress === 'function' && typeof XMLHttpRequest !== 'undefined') {
+            return await new Promise((resolve, reject) => {
+                const xhr = new XMLHttpRequest();
+                const abort = () => xhr.abort();
+                xhr.open('POST', url);
+                for (const [name, value] of Object.entries(headers)) {
+                    xhr.setRequestHeader(name, value);
+                }
+                xhr.responseType = 'json';
+                xhr.upload.onprogress = (event) => {
+                    const total = event.lengthComputable ? event.total : (body?.size ?? null);
+                    onProgress({
+                        loaded: event.loaded,
+                        total,
+                        progress: total ? event.loaded / total : null
+                    });
+                };
+                xhr.onload = () => {
+                    signal?.removeEventListener?.('abort', abort);
+                    const payload = xhr.response || {};
+                    if (xhr.status >= 200 && xhr.status < 300) {
+                        resolve(payload);
+                    } else {
+                        reject(new Error(payload.error || `Upload failed (${xhr.status})`));
+                    }
+                };
+                xhr.onerror = () => {
+                    signal?.removeEventListener?.('abort', abort);
+                    reject(new Error('Upload failed'));
+                };
+                xhr.onabort = () => {
+                    signal?.removeEventListener?.('abort', abort);
+                    reject(new DOMException('Upload aborted', 'AbortError'));
+                };
+                if (signal?.aborted) {
+                    reject(new DOMException('Upload aborted', 'AbortError'));
+                    return;
+                }
+                signal?.addEventListener?.('abort', abort, { once: true });
+                xhr.send(body);
             });
-            return response.ok;
+        }
+
+        const response = await fetch(url, {
+            method: 'POST',
+            headers,
+            body,
+            signal
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(payload.error || `Upload failed (${response.status})`);
+        return payload;
+    }
+
+    // Stream a Blob/File without first computing its hash in the renderer.
+    // Returns { success, hash, size } from the server, or null on failure.
+    async storeBlob(blob, meta = {}, onProgress = null, signal = null) {
+        if (typeof meta === 'function') {
+            onProgress = meta;
+            meta = {};
+        }
+        try {
+            return await this._uploadRaw(
+                `${this.apiBase}/blob`,
+                blob,
+                this._blobHeaders(meta),
+                onProgress,
+                signal
+            );
+        } catch (e) {
+            console.error('Blob store error:', e);
+            return null;
+        }
+    }
+
+    // Backward-compatible known-hash form. Metadata is optional and the
+    // boolean return value is preserved for existing callers.
+    async saveBlob(hash, blob, meta = {}, onProgress = null, signal = null) {
+        if (typeof meta === 'function') {
+            onProgress = meta;
+            meta = {};
+        }
+        try {
+            await this._uploadRaw(
+                `${this.apiBase}/blob/${hash}`,
+                blob,
+                this._blobHeaders(meta),
+                onProgress,
+                signal
+            );
+            return true;
         } catch (e) {
             console.error('Blob save error:', e);
             return false;
         }
+    }
+
+    _electronFileBridge(file = null, referencePath = null, grantId = null, captureKey = null) {
+        try {
+            const exposed = globalThis.window?.gridDesktop;
+            if (exposed?.prepareFileReference) {
+                return {
+                    prepare: () => exposed.prepareFileReference(
+                        file, referencePath, grantId, captureKey),
+                    release: (resolvedGrantId = grantId) =>
+                        exposed.releaseFileReference?.(
+                            file, referencePath, resolvedGrantId, captureKey),
+                    cancel: (resolvedGrantId = grantId) =>
+                        exposed.cancelFileReference?.(
+                            file, referencePath, resolvedGrantId, captureKey)
+                };
+            }
+            return null;
+        } catch {
+            return null;
+        }
+    }
+
+    canReferenceLocalFile(file, meta = {}) {
+        return !!this._electronFileBridge(
+            file,
+            meta.referencePath || null,
+            meta.referenceGrantId || null,
+            meta.referenceCaptureKey || null);
+    }
+
+    releaseLocalFileReference(file, meta = {}) {
+        try {
+            return this._electronFileBridge(
+                file,
+                meta.referencePath || null,
+                meta.referenceGrantId || meta.referenceState?.referenceGrantId || null,
+                meta.referenceCaptureKey || meta.referenceState?.referenceCaptureKey || null
+            )?.release?.() === true;
+        } catch {
+            return false;
+        }
+    }
+
+    cancelLocalFileReference(file, meta = {}) {
+        try {
+            return this._electronFileBridge(
+                file,
+                meta.referencePath || null,
+                meta.referenceGrantId || meta.referenceState?.referenceGrantId || null,
+                meta.referenceCaptureKey || meta.referenceState?.referenceCaptureKey || null
+            )?.cancel?.() === true;
+        } catch {
+            return false;
+        }
+    }
+
+    async _waitForReferencePoll(delayMs, signal) {
+        if (signal?.aborted) throw new DOMException('Reference registration aborted', 'AbortError');
+        await new Promise((resolve, reject) => {
+            let timer;
+            const cleanup = () => signal?.removeEventListener?.('abort', abort);
+            const abort = () => {
+                clearTimeout(timer);
+                cleanup();
+                reject(new DOMException('Reference registration aborted', 'AbortError'));
+            };
+            timer = setTimeout(() => {
+                cleanup();
+                resolve();
+            }, delayMs);
+            signal?.addEventListener?.('abort', abort, { once: true });
+            if (signal?.aborted) abort();
+        });
+    }
+
+    // Register a disk-backed Electron File without copying it into grid_data.
+    // The absolute path travels only over privileged IPC. HTTP receives a
+    // short-lived one-time capability and all public responses are path-free.
+    async referenceBlob(file, meta = {}, onProgress = null, signal = null) {
+        const bridge = this._electronFileBridge(
+            file,
+            meta.referencePath || null,
+            meta.referenceGrantId || meta.referenceState?.referenceGrantId || null,
+            meta.referenceCaptureKey || meta.referenceState?.referenceCaptureKey || null);
+        if (!bridge) {
+            throw new Error('Local file references require the Grid desktop app and a disk-backed file');
+        }
+        if (signal?.aborted) throw new DOMException('Reference registration aborted', 'AbortError');
+
+        const prepared = await bridge.prepare();
+        if (!prepared?.token) {
+            throw new Error(prepared?.error || 'Could not authorize the selected local file');
+        }
+        if (prepared.referenceGrantId) {
+            meta.referenceGrantId = prepared.referenceGrantId;
+            if (meta.referenceState && typeof meta.referenceState === 'object') {
+                meta.referenceState.referenceGrantId = prepared.referenceGrantId;
+            }
+        }
+
+        const response = await fetch(`${this.apiBase}/references/jobs`, {
+            method: 'POST',
+            headers: {
+                ...this._blobHeaders(meta),
+                'Content-Type': 'application/json',
+                'X-Grid-Reference-Token': prepared.token
+            },
+            body: '{}',
+            signal
+        });
+        const started = await response.json().catch(() => ({}));
+        if (!response.ok || !started?.jobId) {
+            throw new Error(started?.error || `Reference registration failed (${response.status})`);
+        }
+
+        const jobUrl = `${this.apiBase}/references/jobs/${encodeURIComponent(started.jobId)}`;
+        let complete = false;
+        try {
+            while (!complete) {
+                if (signal?.aborted) throw new DOMException('Reference registration aborted', 'AbortError');
+                const statusResponse = await fetch(jobUrl, { signal });
+                const status = await statusResponse.json().catch(() => ({}));
+                if (!statusResponse.ok) {
+                    throw new Error(status?.error || `Reference status failed (${statusResponse.status})`);
+                }
+                onProgress?.({
+                    loaded: Number(status.receivedBytes) || 0,
+                    total: Number(status.totalBytes) || file.size,
+                    progress: status.totalBytes
+                        ? (Number(status.receivedBytes) || 0) / status.totalBytes
+                        : null
+                });
+                if (status.state === 'complete') {
+                    complete = true;
+                    const result = {
+                        success: true,
+                        hash: status.hash,
+                        size: status.size ?? status.totalBytes ?? file.size,
+                        storageKind: status.storageKind || 'reference',
+                        created: status.created === true,
+                        rollbackToken: status.rollbackToken || null
+                    };
+                    // The durable backend catalog is now the retry authority;
+                    // release the preload path grant so a huge directory can
+                    // advance without unbounded path metadata in memory.
+                    try { bridge.release?.(prepared.referenceGrantId || null); } catch { /* best effort */ }
+                    return result;
+                }
+                if (status.state === 'failed' || status.state === 'cancelled') {
+                    throw new Error(status.error || 'Reference registration failed');
+                }
+                // Hashing a TiB source can take hours. One update per second
+                // keeps the progress UI responsive without generating tens of
+                // thousands of localhost status requests per hour.
+                await this._waitForReferencePoll(1000, signal);
+            }
+        } finally {
+            if (!complete) {
+                try { await fetch(jobUrl, { method: 'DELETE' }); } catch { /* best effort */ }
+            }
+        }
+        return null;
     }
 
     async loadBlob(hash) {
@@ -132,18 +394,204 @@ export class StorageManager {
         }
     }
 
-    async gcBlobs(keepHashes) {
+    async getBlobStatus(hash) {
+        if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) {
+            return { storageKind: 'missing', available: false, referenced: false, broken: false };
+        }
+        try {
+            const response = await fetch(`${this.apiBase}/blob/${hash}/status`);
+            if (!response.ok) return null;
+            return await response.json();
+        } catch {
+            return null;
+        }
+    }
+
+    getBlobUrl(hash, { downloadName = null } = {}) {
+        if (typeof hash !== 'string' || !/^[a-f0-9]{64}$/.test(hash)) return null;
+        const url = `${this.apiBase}/blob/${hash}`;
+        return typeof downloadName === 'string' && downloadName.length > 0
+            ? `${url}?download=${encodeURIComponent(downloadName.slice(0, 255))}`
+            : url;
+    }
+
+    // start is inclusive and end is exclusive, matching Blob.slice(). Returns
+    // a Blob so callers can use the same path for memory and persisted bytes.
+    async loadBlobRange(hash, start, end) {
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start < 0 || end < start) {
+            return null;
+        }
+        if (end === start) {
+            return await this.hasBlob(hash) ? new Blob([]) : null;
+        }
+        try {
+            const response = await fetch(`${this.apiBase}/blob/${hash}`, {
+                headers: { Range: `bytes=${start}-${end - 1}` }
+            });
+            if (!response.ok) return null;
+            return await response.blob();
+        } catch (e) {
+            console.error('Blob range load error:', e);
+            return null;
+        }
+    }
+
+    async gcBlobs(keepHashes, { rollback = [] } = {}) {
         try {
             const response = await fetch(`${this.apiBase}/blobs/gc`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ keep: keepHashes })
+                body: JSON.stringify({ keep: keepHashes, rollback })
             });
             if (!response.ok) return null;
             return await response.json();
         } catch (e) {
             console.error('Blob GC error:', e);
             return null;
+        }
+    }
+
+    async getBlobStats({ details = false } = {}) {
+        try {
+            const response = await fetch(`${this.apiBase}/blobs/stats${details ? '?details=1' : ''}`);
+            if (!response.ok) return null;
+            return await response.json();
+        } catch (e) {
+            console.error('Blob stats error:', e);
+            return null;
+        }
+    }
+
+    async getBlobSize(hash) {
+        try {
+            const response = await fetch(`${this.apiBase}/blob/${hash}`, { method: 'HEAD' });
+            if (!response.ok) return null;
+            const size = Number(response.headers.get('content-length'));
+            return Number.isSafeInteger(size) && size >= 0 ? size : null;
+        } catch {
+            return null;
+        }
+    }
+
+    async cleanupBlobs(options = {}) {
+        try {
+            const response = await fetch(`${this.apiBase}/blobs/cleanup`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(options)
+            });
+            if (!response.ok) return null;
+            return await response.json();
+        } catch (e) {
+            console.error('Blob cleanup error:', e);
+            return null;
+        }
+    }
+
+    async getPartial(hash) {
+        try {
+            const response = await fetch(`${this.apiBase}/partial/${hash}`);
+            if (!response.ok) return null;
+            return await response.json();
+        } catch (e) {
+            console.error('Partial status error:', e);
+            return null;
+        }
+    }
+
+    async savePartialChunk(hash, seq, chunk, meta = {}, onProgress = null, signal = null) {
+        if (typeof meta === 'function') {
+            onProgress = meta;
+            meta = {};
+        }
+        const total = meta.total ?? meta.totalChunks;
+        const size = meta.size ?? meta.totalSize;
+        const chunkSize = meta.chunkSize;
+        const query = new URLSearchParams({
+            total: String(total),
+            size: String(size),
+            chunkSize: String(chunkSize)
+        });
+        try {
+            // _uploadRaw uses POST for normal blobs; partial chunks are PUT.
+            // Keep the progress-capable XHR path local because the method differs.
+            if (typeof onProgress === 'function' && typeof XMLHttpRequest !== 'undefined') {
+                return await new Promise((resolve, reject) => {
+                    const xhr = new XMLHttpRequest();
+                    xhr.open('PUT', `${this.apiBase}/partial/${hash}/${seq}?${query}`);
+                    for (const [name, value] of Object.entries(this._blobHeaders(meta))) {
+                        xhr.setRequestHeader(name, value);
+                    }
+                    xhr.setRequestHeader('X-Grid-Partial-Session', meta.session);
+                    xhr.responseType = 'json';
+                    xhr.upload.onprogress = (event) => {
+                        const progressTotal = event.lengthComputable ? event.total : (chunk?.size ?? chunk?.byteLength ?? null);
+                        onProgress({
+                            loaded: event.loaded,
+                            total: progressTotal,
+                            progress: progressTotal ? event.loaded / progressTotal : null
+                        });
+                    };
+                    xhr.onload = () => {
+                        const payload = xhr.response || {};
+                        if (xhr.status >= 200 && xhr.status < 300) resolve(payload);
+                        else reject(new Error(payload.error || `Chunk upload failed (${xhr.status})`));
+                    };
+                    xhr.onerror = () => reject(new Error('Chunk upload failed'));
+                    xhr.onabort = () => reject(new Error('Chunk upload aborted'));
+                    const abort = () => xhr.abort();
+                    signal?.addEventListener?.('abort', abort, { once: true });
+                    xhr.onloadend = () => signal?.removeEventListener?.('abort', abort);
+                    xhr.send(chunk);
+                });
+            }
+
+            const response = await fetch(`${this.apiBase}/partial/${hash}/${seq}?${query}`, {
+                method: 'PUT',
+                headers: {
+                    ...this._blobHeaders(meta),
+                    'X-Grid-Partial-Session': meta.session
+                },
+                body: chunk,
+                signal
+            });
+            if (!response.ok) return null;
+            return await response.json();
+        } catch (e) {
+            console.error('Partial chunk save error:', e);
+            return null;
+        }
+    }
+
+    async finalizePartial(hash, meta = {}, signal = null) {
+        try {
+            const response = await fetch(`${this.apiBase}/partial/${hash}/finalize`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'X-Grid-Partial-Session': meta.session
+                },
+                body: JSON.stringify(meta),
+                signal
+            });
+            if (!response.ok) return null;
+            return await response.json();
+        } catch (e) {
+            console.error('Partial finalize error:', e);
+            return null;
+        }
+    }
+
+    async deletePartial(hash, session = crypto.randomUUID()) {
+        try {
+            const response = await fetch(`${this.apiBase}/partial/${hash}`, {
+                method: 'DELETE',
+                headers: { 'X-Grid-Partial-Session': session }
+            });
+            return response.ok;
+        } catch (e) {
+            console.error('Partial delete error:', e);
+            return false;
         }
     }
 
