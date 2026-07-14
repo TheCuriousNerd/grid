@@ -961,6 +961,92 @@ test('GIF properties expose a persisted loop toggle', (t) => {
     assert.equal(commits[1].entityId, parent.id);
 });
 
+test('GIF speed and image bezel properties persist standalone and in folders', (t) => {
+    const harness = createHarness(t);
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(text, value) {
+        const option = harness.document.createElement('option');
+        option.textContent = text;
+        option.value = value;
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+    let bezelUpdates = 0;
+    const commits = [];
+    const gifEntity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'styled-gif',
+        type: 'core:file',
+        data: {
+            name: 'animation.gif',
+            mimeType: 'image/gif',
+            animationSpeed: 1,
+            showBezel: true
+        },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group(),
+        applyBezelVisibility() { bezelUpdates++; }
+    });
+    harness.modulesById.set('core.spaces', {
+        api: {
+            commitEntityTransform(entityId) {
+                commits.push(entityId);
+            }
+        }
+    });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(gifEntity);
+    const speedRow = pane.children.find((row) => row.children[0]?.textContent === 'GIF speed');
+    const bezelRow = pane.children.find((row) => row.children[0]?.textContent === 'Bezel');
+    assert.ok(speedRow);
+    assert.ok(bezelRow);
+
+    const speedSlider = speedRow.children[1];
+    speedSlider.value = '200';
+    speedSlider.dispatch('input');
+    speedSlider.dispatch('change');
+    assert.equal(gifEntity.data.animationSpeed, 2);
+    assert.deepEqual(commits, [gifEntity.id]);
+
+    const bezelBox = bezelRow.children[1];
+    bezelBox.checked = false;
+    bezelBox.dispatch('change');
+    assert.equal(gifEntity.data.showBezel, false);
+    assert.equal(bezelUpdates, 1);
+    assert.deepEqual(commits, [gifEntity.id, gifEntity.id]);
+
+    const childMeta = {
+        cid: 'child-gif',
+        name: 'animation.gif',
+        animationSpeed: 2,
+        showBezel: false
+    };
+    const parent = {
+        id: 'folder',
+        children: [childMeta],
+        _commitRoot() {
+            harness.modulesById.get('core.spaces').api.commitEntityTransform(this.id);
+        }
+    };
+    gifEntity.data.parentDir = parent.id;
+    gifEntity.data.childId = childMeta.cid;
+    harness.modulesById.get('core.entities').api.get = (id) => id === parent.id ? parent : null;
+
+    speedSlider.value = '100';
+    speedSlider.dispatch('input');
+    speedSlider.dispatch('change');
+    bezelBox.checked = true;
+    bezelBox.dispatch('change');
+    assert.equal(Object.prototype.hasOwnProperty.call(childMeta, 'animationSpeed'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(childMeta, 'showBezel'), false);
+    assert.deepEqual(commits.slice(-2), [parent.id, parent.id]);
+});
+
 test('runtime double-click policy bypasses stale file defaults', () => {
     const calls = [];
     const makeFile = (data, methods = {}) => ({

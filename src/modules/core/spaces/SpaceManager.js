@@ -1,3 +1,5 @@
+import { normalizeAnimationSpeed } from '../files/FileTypeSupport.js';
+
 // Special layer IDs.
 const PLAZA_LAYER = -1;
 const VISITING_LAYER = -2;
@@ -1255,6 +1257,12 @@ export class SpaceManager {
                 : null,
             ...(Object.prototype.hasOwnProperty.call(entity.data || {}, 'loopAnimation')
                 ? { loopAnimation: entity.data.loopAnimation === true }
+                : {}),
+            ...(Object.prototype.hasOwnProperty.call(entity.data || {}, 'animationSpeed')
+                ? { animationSpeed: normalizeAnimationSpeed(entity.data.animationSpeed) }
+                : {}),
+            ...(Object.prototype.hasOwnProperty.call(entity.data || {}, 'showBezel')
+                ? { showBezel: entity.data.showBezel !== false }
                 : {})
         };
     }
@@ -1295,6 +1303,20 @@ export class SpaceManager {
             && typeof properties.loopAnimation === 'boolean') {
             entity.data.loopAnimation = properties.loopAnimation;
             entity.applyAnimationLoop?.();
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'animationSpeed')
+            && Number.isFinite(Number(properties.animationSpeed))) {
+            entity.data.animationSpeed = normalizeAnimationSpeed(properties.animationSpeed);
+            this.grid.modules.get('core.files')?.api?.applyAnimationSpeed?.(entity.id);
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'showBezel')
+            && typeof properties.showBezel === 'boolean') {
+            entity.data.showBezel = properties.showBezel;
+            const currentFiles = this.grid.modules.get('core.files');
+            const updated = currentFiles?.api?.applyBezelVisibility?.(entity.id);
+            if (!updated) entity.applyBezelVisibility?.();
             applied = true;
         }
         return applied;

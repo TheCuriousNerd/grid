@@ -7,9 +7,12 @@ import {
     getModelOrientationCorrection,
     getPortableModelUpAxis,
     is3DModelType,
+    isGifType,
     isLoopableAnimationType,
+    normalizeAnimationSpeed,
     normalizeModelUpAxis,
-    resolveModelUpAxis
+    resolveModelUpAxis,
+    resolveMimeType
 } from '../files/FileTypeSupport.js';
 
 const SNAP_POSITION = 0.5;
@@ -1601,6 +1604,25 @@ export class WorldInteractions {
         // the current transform.
         const commit = () => this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
 
+        // Expanded-folder children are transient views. Persist file-specific
+        // options in the durable child metadata and commit the outer folder;
+        // standalone files use the normal entity commit boundary.
+        const commitFileProperty = (key, value, defaultValue) => {
+            entity.data[key] = value;
+            const entities = this.grid.modules.get('core.entities');
+            const parent = entity.data.parentDir
+                ? entities?.api?.get?.(entity.data.parentDir)
+                : null;
+            const meta = parent?.children?.find?.((child) => child.cid === entity.data.childId);
+            if (!meta) {
+                commit();
+                return;
+            }
+            if (Object.is(value, defaultValue)) delete meta[key];
+            else meta[key] = value;
+            parent._commitRoot?.();
+        };
+
         const content = document.createElement('div');
 
         const addRow = (labelText, ...controls) => {
@@ -1743,6 +1765,69 @@ export class WorldInteractions {
             addRow('Volume', volume, readout, ticks);
         }
 
+        // GIFs use Grid's explicit frame scheduler in the world, so their
+        // authored frame durations can be scaled without rewriting the file.
+        if (entity.type === 'core:file'
+            && isGifType(entity.data?.mimeType, entity.data?.name)) {
+            const speed = document.createElement('input');
+            speed.type = 'range';
+            speed.min = '25';
+            speed.max = '400';
+            speed.step = '5';
+            speed.disabled = !canModify;
+            speed.style.cssText = 'flex:1;min-width:0;cursor:pointer;';
+            speed.title = 'GIF playback speed — 100% is the authored speed';
+
+            const readout = document.createElement('input');
+            readout.type = 'number';
+            readout.min = '10';
+            readout.max = '800';
+            readout.step = '5';
+            readout.disabled = !canModify;
+            readout.title = 'GIF playback speed percentage (10–800)';
+            readout.style.cssText =
+                'width:52px;flex-shrink:0;box-sizing:border-box;text-align:right;background:#222;' +
+                'color:#eee;border:1px solid #555;border-radius:3px;padding:2px 4px;' +
+                'font-variant-numeric:tabular-nums;';
+
+            const currentPct = () => Math.round(normalizeAnimationSpeed(
+                entity.data.animationSpeed) * 100);
+            const syncSpeed = () => {
+                const pct = currentPct();
+                readout.value = String(pct);
+                speed.value = String(Math.min(400, Math.max(25, pct)));
+            };
+            const applySpeed = (pct) => {
+                entity.data.animationSpeed = normalizeAnimationSpeed(pct / 100);
+                this.grid.modules.get('core.files')
+                    ?.api?.applyAnimationSpeed?.(entity.id);
+                syncSpeed();
+            };
+            syncSpeed();
+
+            speed.addEventListener('input', () => applySpeed(parseFloat(speed.value)));
+            speed.addEventListener('change', () => {
+                commitFileProperty('animationSpeed', entity.data.animationSpeed, 1);
+            });
+            readout.addEventListener('change', () => {
+                const pct = parseFloat(readout.value);
+                if (!Number.isFinite(pct)) {
+                    syncSpeed();
+                    return;
+                }
+                applySpeed(pct);
+                commitFileProperty('animationSpeed', entity.data.animationSpeed, 1);
+            });
+            readout.addEventListener('keydown', (e) => {
+                if (e.key === 'Enter') readout.blur();
+                e.stopPropagation();
+            });
+            const unit = document.createElement('span');
+            unit.textContent = '%';
+            unit.style.color = '#999';
+            addRow('GIF speed', speed, readout, unit);
+        }
+
         // Videos and GIFs can opt into continuous replay. GIF looping is
         // applied by rewriting its decoder loop extension before previewing.
         if (entity.type === 'core:file'
@@ -1758,24 +1843,31 @@ export class WorldInteractions {
                 const applied = this.grid.modules.get('core.files')
                     ?.api?.applyAnimationLoop?.(entity.id);
                 if (!applied) entity.applyAnimationLoop?.();
-
-                // Expanded-folder children are transient views. Mirror the
-                // preference into their durable child metadata and commit the
-                // outer tracked folder instead of the transient entity.
-                const entities = this.grid.modules.get('core.entities');
-                const parent = entity.data.parentDir
-                    ? entities?.api?.get?.(entity.data.parentDir)
-                    : null;
-                const meta = parent?.children?.find?.((child) => child.cid === entity.data.childId);
-                if (meta) {
-                    if (loopBox.checked) meta.loopAnimation = true;
-                    else delete meta.loopAnimation;
-                    parent._commitRoot?.();
-                } else {
-                    commit();
-                }
+                commitFileProperty('loopAnimation', loopBox.checked, false);
             });
             addRow('Loop', loopBox);
+        }
+
+        // Image/video surfaces are already double-sided. Hiding their frame
+        // leaves the front texture visible from behind as a flipped view.
+        const fileMimeType = entity.type === 'core:file'
+            ? resolveMimeType(entity.data?.mimeType, entity.data?.name)
+            : '';
+        if (fileMimeType.startsWith('image/') || fileMimeType.startsWith('video/')) {
+            const bezelBox = document.createElement('input');
+            bezelBox.type = 'checkbox';
+            bezelBox.checked = entity.data.showBezel !== false;
+            bezelBox.disabled = !canModify;
+            bezelBox.style.cursor = 'pointer';
+            bezelBox.title = 'Show the frame around this image or video';
+            bezelBox.addEventListener('change', () => {
+                entity.data.showBezel = bezelBox.checked;
+                const applied = this.grid.modules.get('core.files')
+                    ?.api?.applyBezelVisibility?.(entity.id);
+                if (!applied) entity.applyBezelVisibility?.();
+                commitFileProperty('showBezel', bezelBox.checked, true);
+            });
+            addRow('Bezel', bezelBox);
         }
 
         // Double-click behavior for files: which action a double left click
@@ -3454,6 +3546,11 @@ export class WorldInteractions {
             );
             if (modelUpAxis) meta.modelUpAxis = modelUpAxis;
             if (data.loopAnimation === true) meta.loopAnimation = true;
+            if (isGifType(data.mimeType, meta.name)
+                && normalizeAnimationSpeed(data.animationSpeed) !== 1) {
+                meta.animationSpeed = normalizeAnimationSpeed(data.animationSpeed);
+            }
+            if (data.showBezel === false) meta.showBezel = false;
             meta.hash = data.hash || null;
             meta.lastModified = data.lastModified;
         }
