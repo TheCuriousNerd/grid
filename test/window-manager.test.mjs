@@ -161,6 +161,28 @@ function createHarness(t) {
     return { document, manager };
 }
 
+test('placed-window wheel controls receive their own wheel gesture', (t) => {
+    const { document, manager } = createHarness(t);
+    const content = document.createElement('canvas');
+    content.setAttribute('data-grid-window-wheel-control', 'true');
+    const win = manager.create({ title: 'Model', content });
+    win.entityId = 'placed-window';
+    document.elementFromPoint = () => content;
+    let prevented = 0;
+    let stopped = 0;
+
+    manager._onGlobalWheel({
+        clientX: 20,
+        clientY: 20,
+        deltaY: 100,
+        preventDefault: () => { prevented += 1; },
+        stopPropagation: () => { stopped += 1; }
+    });
+
+    assert.equal(prevented, 1);
+    assert.equal(stopped, 0);
+});
+
 test('minimize creates a standalone bottom box and restore reopens the window', (t) => {
     const { document, manager } = createHarness(t);
     const win = manager.create({ title: 'Objects' });

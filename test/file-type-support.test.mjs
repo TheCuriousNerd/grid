@@ -2,10 +2,19 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import * as THREE from 'three';
+import { FileManager } from '../src/modules/core/files/FileManager.js';
+import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
+import { InventoryManager } from '../src/modules/core/inventory/InventoryManager.js';
 import {
+    applyModelOrientationToEntity,
+    getDefaultModelUpAxis,
     getMimeType,
+    getModelOrientationCorrection,
+    getPortableModelUpAxis,
     imageNeedsFrameUpdates,
+    normalizeModelUpAxis,
+    resolveModelUpAxis,
     resolveMimeType
 } from '../src/modules/core/files/FileTypeSupport.js';
 
@@ -55,6 +64,135 @@ test('generic MIME declarations fall back to the filename', () => {
     assert.equal(resolveMimeType('text/plain; charset=utf-8', 'notes.txt'), 'text/plain');
 });
 
+test('model up-axis policy is format-aware and keeps legacy data distinct', () => {
+    assert.equal(getDefaultModelUpAxis('model/gltf-binary', 'scene.glb'), 'auto');
+    assert.equal(getDefaultModelUpAxis('image/png', 'photo.png'), null);
+    assert.equal(resolveModelUpAxis('model/gltf-binary', 'scene.glb', 'auto'), 'y-up');
+    assert.equal(resolveModelUpAxis('model/fbx', 'rig.fbx', 'auto'), 'y-up');
+    assert.equal(resolveModelUpAxis('model/obj', 'mesh.obj', 'auto'), 'z-up');
+    assert.equal(resolveModelUpAxis('model/obj', 'renamed.glb', 'auto'), 'z-up');
+    assert.equal(resolveModelUpAxis('model/obj', 'renamed', 'auto'), 'z-up');
+    assert.equal(resolveModelUpAxis('model/gltf-binary', 'renamed.obj', 'auto'), 'y-up');
+    assert.equal(resolveModelUpAxis('model/stl', 'part.stl', 'auto'), 'z-up');
+    assert.equal(resolveModelUpAxis('model/ply', 'scan.ply', 'auto'), 'z-up');
+    assert.equal(resolveModelUpAxis('model/obj', 'mesh.obj', 'y-up'), 'y-up');
+    assert.equal(normalizeModelUpAxis('not-real'), 'auto');
+
+    assert.equal(getModelOrientationCorrection('model/obj', 'mesh.obj', undefined), null);
+    assert.deepEqual(getModelOrientationCorrection('model/obj', 'mesh.obj', 'auto'), {
+        x: -Math.PI / 2,
+        y: 0,
+        z: 0
+    });
+    assert.deepEqual(getModelOrientationCorrection('model/gltf-binary', 'scene.glb', 'auto'), {
+        x: 0,
+        y: 0,
+        z: 0
+    });
+    assert.equal(getPortableModelUpAxis(
+        'model/gltf-binary', 'legacy.glb', undefined, { x: -Math.PI / 2, y: 0, z: 0 }
+    ), 'z-up');
+    assert.equal(getPortableModelUpAxis(
+        'model/obj', 'legacy.obj', undefined, { x: 0, y: 0, z: 0 }
+    ), 'y-up');
+});
+
+test('model orientation changes only the hidden asset group', () => {
+    const entity = {
+        data: { name: 'mesh.obj', mimeType: 'model/obj', modelUpAxis: 'auto' },
+        rotation: new THREE.Euler(0, 0, 0),
+        modelGroup: new THREE.Group()
+    };
+
+    applyModelOrientationToEntity(entity);
+    assert.equal(entity.modelGroup.rotation.x, -Math.PI / 2);
+    assert.deepEqual(entity.rotation.toArray().slice(0, 3), [0, 0, 0]);
+
+    entity.data.modelUpAxis = 'y-up';
+    applyModelOrientationToEntity(entity);
+    assert.equal(entity.modelGroup.rotation.x, 0);
+    assert.deepEqual(entity.rotation.toArray().slice(0, 3), [0, 0, 0]);
+
+    delete entity.data.modelUpAxis;
+    applyModelOrientationToEntity(entity);
+    assert.equal(entity.modelGroup.rotation.x, 0, 'legacy models receive no hidden correction');
+});
+
+test('new direct model imports use Auto while world rotation remains zero', async () => {
+    let spawnedData = null;
+    const manager = new FileManager({
+        modules: {
+            get(id) {
+                if (id === 'core.entities') {
+                    return { api: { spawn: async (_type, data) => (spawnedData = data) } };
+                }
+                if (id === 'core.users') {
+                    return { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } };
+                }
+                return null;
+            }
+        }
+    });
+    manager._storeFileBlob = async () => 'a'.repeat(64);
+    const file = {
+        name: 'mesh.obj',
+        type: 'model/obj',
+        size: 12,
+        lastModified: 123
+    };
+
+    await manager.spawnFileEntity(file, { x: 1, y: 2, z: 3 });
+    assert.equal(spawnedData.modelUpAxis, 'auto');
+    assert.equal(Object.prototype.hasOwnProperty.call(spawnedData, 'rotation'), false);
+});
+
+test('expanded folder models preserve explicit axis metadata without adding world rotation', async () => {
+    const spawned = [];
+    const directory = Object.create(DirectoryEntity.prototype);
+    directory.id = 'folder-1';
+    directory.data = { owner: 'owner' };
+    directory.position = new THREE.Vector3();
+    directory.children = [
+        { cid: 'new', name: 'new.obj', mimeType: 'model/obj', modelUpAxis: 'auto' },
+        { cid: 'legacy', name: 'old.obj', mimeType: 'model/obj' }
+    ];
+    directory.childEntities = [];
+    directory.grid = {
+        modules: {
+            get: () => ({
+                api: {
+                    spawn: async (type, data) => {
+                        spawned.push({ type, data });
+                        return { id: `spawned-${spawned.length}` };
+                    }
+                }
+            })
+        }
+    };
+
+    await directory.spawnChildren();
+    assert.equal(spawned[0].data.modelUpAxis, 'auto');
+    assert.equal(Object.prototype.hasOwnProperty.call(spawned[0].data, 'rotation'), false);
+    assert.equal(spawned[1].data.modelUpAxis, 'auto');
+    assert.equal(directory.children[1].modelUpAxis, 'auto');
+});
+
+test('inventory capture converts a pure legacy world correction into portable metadata', () => {
+    const inventory = Object.create(InventoryManager.prototype);
+    const meta = inventory.metaFromEntity({
+        id: 'legacy-model',
+        type: 'core:file',
+        data: {
+            name: 'legacy.glb',
+            mimeType: 'model/gltf-binary',
+            size: 10,
+            hash: 'a'.repeat(64)
+        },
+        rotation: new THREE.Euler(-Math.PI / 2, 0, 0)
+    });
+    assert.equal(meta.modelUpAxis, 'z-up');
+});
+
 test('animated GIF, WebP, APNG, and AVIF sequences request frame uploads', async () => {
     assert.equal(await imageNeedsFrameUpdates(
         new Blob(['GIF89a'], { type: 'image/gif' }), { name: 'animation.gif' }), true);
@@ -102,4 +240,149 @@ test('image planes contain portrait and landscape images without stretching', ()
     entity._fitImagePlane({ naturalWidth: 900, naturalHeight: 1600 });
     assert.ok(entity.imagePlane.scale.x < 1);
     assert.equal(entity.imagePlane.scale.y, 1);
+});
+
+function makeInteractionEntity(data) {
+    const calls = { open: 0, play: 0, emitted: [] };
+    const entity = Object.create(FileEntity.prototype);
+    entity.id = 'file-1';
+    entity.data = data;
+    entity.imagePlane = null;
+    entity.grid = {
+        modules: {
+            emit(event, payload) {
+                calls.emitted.push({ event, payload });
+            }
+        }
+    };
+    entity.open = () => { calls.open += 1; };
+    entity.togglePlayback = () => { calls.play += 1; };
+    return { entity, calls };
+}
+
+test('only specific file types have an implicit double-click action', () => {
+    const cases = [
+        [{ name: 'photo.png', mimeType: 'image/png' }, 'hide'],
+        [{ name: 'notes.txt', mimeType: 'text/plain' }, 'viewer'],
+        [{ name: 'data.json', mimeType: 'application/json' }, 'viewer'],
+        [{ name: 'report.pdf', mimeType: 'application/pdf' }, 'viewer'],
+        [{ name: 'scene.glb', mimeType: 'model/gltf-binary' }, 'none'],
+        [{ name: 'song.mp3', mimeType: 'audio/mpeg' }, 'none'],
+        [{ name: 'clip.mp4', mimeType: 'video/mp4' }, 'none'],
+        [{ name: 'payload.bin', mimeType: 'application/octet-stream' }, 'none']
+    ];
+
+    for (const [data, expected] of cases) {
+        const entity = Object.create(FileEntity.prototype);
+        entity.data = data;
+        assert.equal(entity.defaultDblClickAction(), expected, data.name);
+    }
+});
+
+test('model, media, and generic files have no implicit double-click action', () => {
+    const files = [
+        { name: 'scene.glb', mimeType: 'model/gltf-binary' },
+        { name: 'song.mp3', mimeType: 'audio/mpeg' },
+        { name: 'clip.mp4', mimeType: 'video/mp4' },
+        { name: 'archive.zip', mimeType: 'application/zip' }
+    ];
+
+    for (const data of files) {
+        const { entity, calls } = makeInteractionEntity(data);
+        entity.onInteract({ type: 'dblclick' });
+        assert.deepEqual(calls, { open: 0, play: 0, emitted: [] }, data.name);
+    }
+});
+
+test('explicit non-model double-click actions still override the inert default', () => {
+    const media = makeInteractionEntity({
+        name: 'song.mp3',
+        mimeType: 'audio/mpeg',
+        dblClickAction: 'play'
+    });
+    media.entity.onInteract({ type: 'dblclick' });
+    assert.equal(media.calls.play, 1);
+    assert.equal(media.calls.open, 0);
+
+    const archive = makeInteractionEntity({
+        name: 'archive.zip',
+        mimeType: 'application/zip',
+        dblClickAction: 'external'
+    });
+    archive.entity.onInteract({ type: 'dblclick' });
+    assert.equal(archive.calls.open, 1);
+    assert.equal(archive.calls.play, 0);
+});
+
+test('3D models support deliberate placeholder, in-space, and external actions', () => {
+    const external = makeInteractionEntity({
+        name: 'scene.glb',
+        mimeType: 'model/gltf-binary',
+        dblClickAction: 'external'
+    });
+    external.entity.onInteract({ type: 'dblclick' });
+    assert.equal(external.calls.open, 1);
+
+    const viewer = makeInteractionEntity({
+        name: 'scene.glb',
+        mimeType: 'model/gltf-binary',
+        dblClickAction: 'viewer'
+    });
+    viewer.entity.onInteract({ type: 'dblclick' });
+    assert.deepEqual(viewer.calls.emitted, [{
+        event: 'file:open-viewer',
+        payload: { entityId: 'file-1' }
+    }]);
+
+    const toggle = makeInteractionEntity({
+        name: 'scene.glb',
+        mimeType: 'model/gltf-binary',
+        dblClickAction: 'toggle-model',
+        showModel: true
+    });
+    let visibilityUpdates = 0;
+    let commits = 0;
+    toggle.entity.applyModelVisibility = () => { visibilityUpdates += 1; };
+    toggle.entity.grid.modules.get = (id) => id === 'core.spaces'
+        ? { api: { commitEntityTransform: () => { commits += 1; } } }
+        : null;
+
+    toggle.entity.onInteract({ type: 'dblclick' });
+    assert.equal(toggle.entity.data.showModel, false);
+    assert.equal(visibilityUpdates, 1);
+    assert.equal(commits, 1);
+});
+
+test('unknown explicit double-click actions are inert', () => {
+    const malformed = makeInteractionEntity({
+        name: 'scene.glb',
+        mimeType: 'model/gltf-binary',
+        dblClickAction: 'not-a-real-action'
+    });
+
+    malformed.entity.onInteract({ type: 'dblclick' });
+    assert.deepEqual(malformed.calls, { open: 0, play: 0, emitted: [] });
+});
+
+test('persisted actions that do not apply to the file type are inert', () => {
+    const media = makeInteractionEntity({
+        name: 'song.mp3',
+        mimeType: 'audio/mpeg',
+        dblClickAction: 'viewer'
+    });
+
+    media.entity.onInteract({ type: 'dblclick' });
+    assert.deepEqual(media.calls, { open: 0, play: 0, emitted: [] });
+});
+
+test('directories toggle only on double-click', () => {
+    const directory = Object.create(DirectoryEntity.prototype);
+    let toggleCount = 0;
+    directory.toggleExpanded = () => { toggleCount += 1; };
+
+    directory.onInteract({ type: 'click' });
+    assert.equal(toggleCount, 0);
+
+    directory.onInteract({ type: 'dblclick' });
+    assert.equal(toggleCount, 1);
 });

@@ -886,6 +886,41 @@ test('visitor edit requests translate remapped local ids back to owner wire ids'
     assert.deepEqual(requests[2].entity.data.links, { 'wire-child': 'wire-parent' });
 });
 
+test('model up-axis property patches share the transform persistence boundary', async () => {
+    const harness = createHarness();
+    const model = makeEntity('model-file', 'core:file', {
+        modelUpAxis: 'auto',
+        rotation: { x: 0, y: 0, z: 0 }
+    });
+    let orientationUpdates = 0;
+    model.applyModelOrientation = () => { orientationUpdates++; };
+    harness.addEntity(model);
+
+    let outgoing = null;
+    harness.manager._broadcastEntityDelta = (action, payload) => {
+        outgoing = { action, payload: clone(payload) };
+    };
+    harness.manager.commitEntityTransform(model.id);
+    assert.equal(outgoing.action, 'move');
+    assert.deepEqual(outgoing.payload.properties, { modelUpAxis: 'auto' });
+
+    await harness.manager._applyDeltaLive({
+        action: 'move',
+        entityId: model.id,
+        properties: { modelUpAxis: 'z-up' }
+    }, PERSONAL_LAYER);
+    assert.equal(model.data.modelUpAxis, 'z-up');
+    assert.equal(orientationUpdates, 1);
+
+    await harness.manager._applyDeltaLive({
+        action: 'move',
+        entityId: model.id,
+        properties: { modelUpAxis: null }
+    }, PERSONAL_LAYER);
+    assert.equal(Object.prototype.hasOwnProperty.call(model.data, 'modelUpAxis'), false);
+    assert.equal(orientationUpdates, 2);
+});
+
 test('a failed signed delta does not advance the accepted revision', async () => {
     const harness = createHarness({
         currentUserKey: VISITOR_KEY,

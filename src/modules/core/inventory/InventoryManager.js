@@ -1,10 +1,14 @@
 import * as THREE from 'three';
+import {
+    getDefaultModelUpAxis,
+    getPortableModelUpAxis
+} from '../files/FileTypeSupport.js';
 
 /**
  * InventoryManager - a per-user, cross-space stash of files and folders.
  *
  * Items use the same child-metadata shape as DirectoryEntity children
- * ({ cid, name, isDirectory, size, mimeType, hash, lastModified, children,
+ * ({ cid, name, isDirectory, size, mimeType, modelUpAxis, hash, lastModified, children,
  * origin }), so world folders and the inventory can exchange contents
  * losslessly: capturing a world entity stores its metadata here and removes
  * the entity; placing an item spawns an identical entity back into the
@@ -356,6 +360,13 @@ export class InventoryManager {
         } else {
             meta.size = data.size;
             meta.mimeType = data.mimeType;
+            const modelUpAxis = getPortableModelUpAxis(
+                data.mimeType,
+                meta.name,
+                data.modelUpAxis,
+                entity.rotation
+            );
+            if (modelUpAxis) meta.modelUpAxis = modelUpAxis;
             meta.hash = data.hash || null;
             meta.lastModified = data.lastModified;
         }
@@ -512,6 +523,8 @@ export class InventoryManager {
             } else {
                 // If we hold the bytes, we are the provider now; otherwise
                 // keep the original owner so peer transfer still has a source.
+                const modelUpAxis = meta.modelUpAxis
+                    ?? getDefaultModelUpAxis(meta.mimeType, meta.name);
                 const holdsBytes = meta.hash
                     ? await files?.api?.hasBlobFor?.(meta.hash)
                     : false;
@@ -520,6 +533,9 @@ export class InventoryManager {
                     name: meta.name,
                     size: meta.size,
                     mimeType: meta.mimeType,
+                    ...(modelUpAxis
+                        ? { modelUpAxis }
+                        : {}),
                     hash: meta.hash || null,
                     lastModified: meta.lastModified,
                     owner: holdsBytes ? myKey : (meta.owner || myKey)

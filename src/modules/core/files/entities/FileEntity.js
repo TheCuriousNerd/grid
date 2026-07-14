@@ -7,7 +7,12 @@ import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { Entity } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
 import { MediaControls } from '../MediaControls.js';
-import { imageNeedsFrameUpdates, resolveMimeType } from '../FileTypeSupport.js';
+import {
+    applyModelOrientationToEntity,
+    imageNeedsFrameUpdates,
+    normalizeModelUpAxis,
+    resolveMimeType
+} from '../FileTypeSupport.js';
 
 /**
  * FileEntity - Visual representation of a file in 3D space
@@ -44,8 +49,20 @@ export class FileEntity extends Entity {
 
         // 3D model files render the imported model itself once its bytes are
         // parsed; data.showModel toggles model vs placeholder (Properties).
-        if (this.is3DModelFile() && this.data.showModel === undefined) {
-            this.data.showModel = true;
+        if (this.is3DModelFile()) {
+            if (this.data.showModel === undefined) this.data.showModel = true;
+            // Presence of this field opts into the new model-local axis
+            // normalization. Missing means legacy, whose world rotation may
+            // already contain the manual -90° correction.
+            if (this.data.modelUpAxis !== undefined) {
+                this.data.modelUpAxis = normalizeModelUpAxis(this.data.modelUpAxis);
+            }
+            // Keep legacy/invalid choices inert while preserving the deliberate
+            // model actions exposed by Properties.
+            const modelActions = ['none', 'toggle-model', 'viewer', 'external'];
+            if (this.data.dblClickAction && !modelActions.includes(this.data.dblClickAction)) {
+                this.data.dblClickAction = 'none';
+            }
         }
 
         // Derive state from whether we actually hold the bytes: entities that
@@ -820,6 +837,7 @@ export class FileEntity extends Entity {
         // The imported model is parsed asynchronously into this group.
         this.modelGroup = new THREE.Group();
         group.add(this.modelGroup);
+        this.applyModelOrientation();
 
         this._load3DModelPreview();
 
@@ -933,6 +951,10 @@ export class FileEntity extends Entity {
         // Placeholder and model have different extents — re-derive how far
         // below the object the name tag must hang.
         this.nameTag?.refreshBounds(this.mesh);
+    }
+
+    applyModelOrientation() {
+        return applyModelOrientationToEntity(this);
     }
 
     createCodeMesh() {
@@ -1174,28 +1196,41 @@ export class FileEntity extends Entity {
     }
 
     // What double-click does when the object carries no explicit choice
-    // (data.dblClickAction, settable in Properties): images toggle their
-    // low-res privacy state, in-space-viewable documents open in a window,
-    // media plays in-world, everything else opens in a browser tab.
+    // (data.dblClickAction, settable in Properties). Only file types with a
+    // deliberate in-world double-click affordance get a default: images
+    // toggle their privacy state and viewable documents open in a window.
+    // Media, models, and other files remain inert unless the user explicitly
+    // chooses an action.
     defaultDblClickAction() {
         const mime = (this.data.mimeType || '').toLowerCase();
         if (mime.startsWith('image/')) return 'hide';
         if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/pdf') {
             return 'viewer';
         }
-        if (this.isMediaFile()) return 'play';
-        return 'external';
+        return 'none';
+    }
+
+    canOpenInViewer() {
+        const mime = (this.data.mimeType || '').toLowerCase();
+        return this.is3DModelFile() || mime.startsWith('image/') || mime.startsWith('text/') ||
+            mime === 'application/json' || mime === 'application/pdf';
     }
 
     onInteract(event) {
         if (event.type !== 'dblclick') return;
 
         const action = this.data.dblClickAction || this.defaultDblClickAction();
+        if (action === 'toggle-model' && this.is3DModelFile()) {
+            this.data.showModel = this.data.showModel === false;
+            this.applyModelVisibility();
+            this.grid?.modules?.get('core.spaces')?.api?.commitEntityTransform?.(this.id);
+            return;
+        }
         if (action === 'hide' && this.imagePlane) {
             this.toggleImageHidden();
             return;
         }
-        if (action === 'viewer') {
+        if (action === 'viewer' && this.canOpenInViewer()) {
             // The viewer window resolves the bytes itself (and starts a
             // peer download when they're not held locally).
             this.grid?.modules?.emit('file:open-viewer', { entityId: this.id });
@@ -1205,12 +1240,12 @@ export class FileEntity extends Entity {
             this.togglePlayback();
             return;
         }
-        // External: open() resolves bytes from memory or the persistent
-        // store and falls back to a peer transfer — so a file whose bytes
-        // we already hold (e.g. a folder child before its async state
-        // upgrade lands) opens on the first double-click. Genuinely remote
-        // files start downloading instead.
-        this.open();
+        if (action === 'external') {
+            // open() resolves bytes from memory or the persistent store and
+            // falls back to a peer transfer. This only runs when external
+            // opening was explicitly selected for this object.
+            this.open();
+        }
     }
 
     async open() {
