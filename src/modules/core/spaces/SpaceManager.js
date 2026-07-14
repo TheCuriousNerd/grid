@@ -1050,6 +1050,13 @@ export class SpaceManager {
     // Called after an entity's transform was changed locally (e.g. move tool)
     // so the change is persisted and synced.
     _entityPropertyPatch(entity) {
+        if (entity?.type === 'core:directory') {
+            return {
+                directoryChildren: JSON.parse(JSON.stringify(
+                    entity.children || entity.data?.children || []
+                ))
+            };
+        }
         if (entity?.type !== 'core:file') return null;
         return {
             modelUpAxis: Object.prototype.hasOwnProperty.call(entity.data || {}, 'modelUpAxis')
@@ -1062,7 +1069,23 @@ export class SpaceManager {
     }
 
     _applyEntityPropertyPatch(entity, properties) {
-        if (!entity?.data || entity.type !== 'core:file' || !properties) return false;
+        if (!entity?.data || !properties) return false;
+
+        if (entity.type === 'core:directory') {
+            if (!Object.prototype.hasOwnProperty.call(properties, 'directoryChildren')
+                || !Array.isArray(properties.directoryChildren)) {
+                return false;
+            }
+            const children = JSON.parse(JSON.stringify(properties.directoryChildren));
+            if (typeof entity.setChildren === 'function') {
+                entity.setChildren(children);
+            } else {
+                entity.data.children = children;
+            }
+            return true;
+        }
+
+        if (entity.type !== 'core:file') return false;
 
         let applied = false;
         if (Object.prototype.hasOwnProperty.call(properties, 'modelUpAxis')) {
