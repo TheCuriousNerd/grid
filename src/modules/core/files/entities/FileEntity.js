@@ -44,8 +44,13 @@ export class FileEntity extends Entity {
 
         // 3D model files render the imported model itself once its bytes are
         // parsed; data.showModel toggles model vs placeholder (Properties).
-        if (this.is3DModelFile() && this.data.showModel === undefined) {
-            this.data.showModel = true;
+        if (this.is3DModelFile()) {
+            if (this.data.showModel === undefined) this.data.showModel = true;
+            // Models never activate on double-click. Normalize overrides
+            // persisted by older builds so Properties reflects that policy.
+            if (this.data.dblClickAction && this.data.dblClickAction !== 'none') {
+                this.data.dblClickAction = 'none';
+            }
         }
 
         // Derive state from whether we actually hold the bytes: entities that
@@ -1177,8 +1182,8 @@ export class FileEntity extends Entity {
     // (data.dblClickAction, settable in Properties). Only file types with a
     // deliberate in-world double-click affordance get a default: images
     // toggle their privacy state and viewable documents open in a window.
-    // Media has its own controls, and models/other files remain inert unless
-    // the user explicitly chooses an action.
+    // Media has its own controls and other files remain inert unless the user
+    // explicitly chooses an action. Models are always inert on double-click.
     defaultDblClickAction() {
         const mime = (this.data.mimeType || '').toLowerCase();
         if (mime.startsWith('image/')) return 'hide';
@@ -1188,15 +1193,21 @@ export class FileEntity extends Entity {
         return 'none';
     }
 
+    canOpenInViewer() {
+        const mime = (this.data.mimeType || '').toLowerCase();
+        return mime.startsWith('image/') || mime.startsWith('text/') ||
+            mime === 'application/json' || mime === 'application/pdf';
+    }
+
     onInteract(event) {
-        if (event.type !== 'dblclick') return;
+        if (event.type !== 'dblclick' || this.is3DModelFile()) return;
 
         const action = this.data.dblClickAction || this.defaultDblClickAction();
         if (action === 'hide' && this.imagePlane) {
             this.toggleImageHidden();
             return;
         }
-        if (action === 'viewer') {
+        if (action === 'viewer' && this.canOpenInViewer()) {
             // The viewer window resolves the bytes itself (and starts a
             // peer download when they're not held locally).
             this.grid?.modules?.emit('file:open-viewer', { entityId: this.id });

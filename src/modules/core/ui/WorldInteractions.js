@@ -63,6 +63,54 @@ export function getGoToPose(entity, camera) {
     };
 }
 
+const MODEL_FILE_EXTENSIONS = ['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx'];
+
+// Keep double-click policy independent of the live FileEntity prototype.
+// Existing entities survive core.files hot reloads, so they may still carry
+// methods from the previous class definition until the space is rebuilt.
+export function is3DModelFileEntity(entity) {
+    if (entity?.type !== 'core:file') return false;
+    if (entity.is3DModelFile?.()) return true;
+    const mime = (entity.data?.mimeType || '').toLowerCase();
+    const name = (entity.data?.name || '').toLowerCase();
+    return MODEL_FILE_EXTENSIONS.some((ext) =>
+        mime.includes(ext) || name.endsWith(`.${ext}`));
+}
+
+export function getDefaultFileDoubleClickAction(entity) {
+    if (is3DModelFileEntity(entity)) return 'none';
+    const mime = (entity?.data?.mimeType || '').toLowerCase();
+    if (mime.startsWith('image/')) return 'hide';
+    if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/pdf') {
+        return 'viewer';
+    }
+    return 'none';
+}
+
+export function getFileDoubleClickActions(entity) {
+    if (is3DModelFileEntity(entity)) return ['none'];
+    const mime = (entity?.data?.mimeType || '').toLowerCase();
+    const actions = ['none'];
+    if (mime.startsWith('image/')) actions.push('hide');
+    if (mime.startsWith('image/') || mime.startsWith('text/') ||
+        mime === 'application/json' || mime === 'application/pdf') {
+        actions.push('viewer');
+    }
+    if (entity?.isMediaFile?.() || mime.startsWith('audio/') || mime.startsWith('video/')) {
+        actions.push('play');
+    }
+    actions.push('external');
+    return actions;
+}
+
+export function getFileDoubleClickAction(entity) {
+    const actions = getFileDoubleClickActions(entity);
+    const configured = entity?.data?.dblClickAction;
+    return actions.includes(configured)
+        ? configured
+        : getDefaultFileDoubleClickAction(entity);
+}
+
 /**
  * WorldInteractions - click/right-click behavior for the 3D world.
  *
@@ -735,7 +783,31 @@ export class WorldInteractions {
 
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
+        // Resolve file behavior here instead of through FileEntity.onInteract:
+        // live file instances survive core.files reloads and may retain the old
+        // defaults that played media or opened generic files automatically.
+        if (entity.type === 'core:file') {
+            this._onFileDoubleClick(entity);
+            return;
+        }
         entity.onInteract?.({ type: 'dblclick' });
+    }
+
+    _onFileDoubleClick(entity) {
+        const action = getFileDoubleClickAction(entity);
+        if (action === 'hide') {
+            if (entity.imagePlane) entity.toggleImageHidden?.();
+            return;
+        }
+        if (action === 'viewer') {
+            this.grid.modules.emit?.('file:open-viewer', { entityId: entity.id });
+            return;
+        }
+        if (action === 'play') {
+            entity.togglePlayback?.();
+            return;
+        }
+        if (action === 'external') entity.open?.();
     }
 
     // --- Actions ---
@@ -1554,8 +1626,7 @@ export class WorldInteractions {
 
         // Double-click behavior for files: which action a double left click
         // performs, per object. Options depend on what the file can do.
-        if (entity.type === 'core:file' && typeof entity.defaultDblClickAction === 'function') {
-            const mime = (entity.data.mimeType || '').toLowerCase();
+        if (entity.type === 'core:file') {
             const labels = {
                 none: 'Do nothing',
                 hide: 'Hide / show image',
@@ -1563,23 +1634,15 @@ export class WorldInteractions {
                 play: 'Play / pause',
                 external: 'Open externally'
             };
-            const actions = ['none'];
-            if (mime.startsWith('image/')) actions.push('hide');
-            if (mime.startsWith('image/') || mime.startsWith('text/') ||
-                mime === 'application/json' || mime === 'application/pdf') {
-                actions.push('viewer');
-            }
-            if (entity.isMediaFile?.()) actions.push('play');
-            actions.push('external');
-
-            const fallback = entity.defaultDblClickAction();
+            const actions = getFileDoubleClickActions(entity);
+            const fallback = getDefaultFileDoubleClickAction(entity);
             const select = document.createElement('select');
             for (const action of actions) {
                 const option = new Option(
                     action === fallback ? `${labels[action]} (default)` : labels[action], action);
                 select.appendChild(option);
             }
-            select.value = entity.data.dblClickAction || fallback;
+            select.value = getFileDoubleClickAction(entity);
             select.disabled = !canModify;
             select.style.cssText =
                 'flex:1;min-width:0;background:#222;color:#eee;border:1px solid #555;' +
