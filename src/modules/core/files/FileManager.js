@@ -27,12 +27,17 @@ const FILE_TRANSFER_METRICS_KEY = 'fileTransferMetrics:v1';
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 const MAX_CLEANUP_DAYS = 36500;
+const MAX_MODEL_PREVIEW_BYTES = 512 * MIB;
 
 export const DEFAULT_FILE_DATA_POLICY = Object.freeze({
     autoDownload: 'never', // never | small | always
     autoDownloadMaxBytes: 25 * MIB,
     remoteCacheCapBytes: 5 * GIB,
     cleanupAfterDays: 30,
+    // Source-byte ceiling for automatic in-world 3D model parsing. Model
+    // parsers can expand files several-fold in renderer and GPU memory, so
+    // keep the default conservative while allowing a local user override.
+    modelPreviewMaxBytes: 16 * MIB,
     // Referencing avoids a second managed copy, but the original path must
     // remain readable and unchanged. Keep the durable-copy behavior as the
     // default. Folder imports cannot safely carry native path authority across
@@ -70,6 +75,10 @@ export function normalizeFileDataPolicy(value = {}) {
             value?.cleanupAfterDays,
             DEFAULT_FILE_DATA_POLICY.cleanupAfterDays,
             MAX_CLEANUP_DAYS),
+        modelPreviewMaxBytes: safeNonNegativeInteger(
+            value?.modelPreviewMaxBytes,
+            DEFAULT_FILE_DATA_POLICY.modelPreviewMaxBytes,
+            MAX_MODEL_PREVIEW_BYTES),
         referenceLargeLocalFiles: value?.referenceLargeLocalFiles === true,
         localReferenceThresholdBytes: safeNonNegativeInteger(
             value?.localReferenceThresholdBytes,
@@ -3398,6 +3407,10 @@ export class FileManager {
         return { ...this.policy };
     }
 
+    getModelPreviewLimitBytes() {
+        return this.policy.modelPreviewMaxBytes;
+    }
+
     async setDownloadCachePolicy(policy, { enforceCap = true } = {}) {
         const previous = this.policy;
         this.policy = normalizeFileDataPolicy({ ...previous, ...policy });
@@ -3427,6 +3440,15 @@ export class FileManager {
         }
         this.grid.modules.get('core.storage')?.api?.set?.(FILE_DATA_POLICY_KEY, this.policy);
         this._emit('policy-changed', { ...this.policy });
+        if (this.policy.modelPreviewMaxBytes !== previous.modelPreviewMaxBytes) {
+            for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
+                if (entity?.type !== 'core:file' || !entity.modelGroup ||
+                    typeof entity.applyModelPreviewLimit !== 'function') continue;
+                Promise.resolve(entity.applyModelPreviewLimit(this.policy.modelPreviewMaxBytes))
+                    .catch((error) => console.warn(
+                        `[Files] Could not refresh model preview for ${entity.id}:`, error));
+            }
+        }
         return { ...this.policy };
     }
 
