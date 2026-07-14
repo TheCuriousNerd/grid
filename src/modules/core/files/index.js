@@ -25,6 +25,16 @@ const FILE_VISUAL_METHODS = [
     '_disposeImagePreview'
 ];
 
+const MODEL_PREVIEW_METHODS = [
+    '_load3DModelPreview',
+    '_parseModelBlob',
+    '_meshFromGeometry',
+    '_disposeModelObject',
+    '_dispose3DModelPreview',
+    'applyModelPreviewLimit',
+    'applyModelVisibility'
+];
+
 // File entities intentionally survive a core.files reload. Refresh the visual
 // behavior surface so already-spawned images, videos, and GIFs do not keep the
 // previous module definition's loop, speed, or bezel behavior.
@@ -42,6 +52,14 @@ export function refreshFileVisualBehavior(entity) {
     }
     if (entity.supportsBezel() && entity.data.showBezel === undefined) {
         entity.data.showBezel = true;
+    }
+    return true;
+}
+
+export function refreshModelPreviewBehavior(entity) {
+    if (entity?.type !== 'core:file') return false;
+    for (const method of MODEL_PREVIEW_METHODS) {
+        entity[method] = FileEntity.prototype[method];
     }
     return true;
 }
@@ -114,6 +132,7 @@ export default {
             if (entity?.type === 'core:file') {
                 applyModelOrientationToEntity(entity);
                 refreshFileVisualBehavior(entity);
+                refreshModelPreviewBehavior(entity);
                 if (!entity._previewLoading) entity.applyAnimationLoop();
                 entity.applyBezelVisibility();
             }
@@ -143,6 +162,7 @@ export default {
         this.api.listCurrentSpaceFiles = this.api.listCurrentSpaceFiles.bind(this);
         this.api.clearOldRemoteData = this.api.clearOldRemoteData.bind(this);
         this.api.getDownloadCachePolicy = this.api.getDownloadCachePolicy.bind(this);
+        this.api.getModelPreviewLimitBytes = this.api.getModelPreviewLimitBytes.bind(this);
         this.api.setDownloadCachePolicy = this.api.setDownloadCachePolicy.bind(this);
         this.api.applyAnimationLoop = this.api.applyAnimationLoop.bind(this);
         this.api.applyAnimationSpeed = this.api.applyAnimationSpeed.bind(this);
@@ -274,6 +294,10 @@ export default {
 
         getDownloadCachePolicy() {
             return this.manager.getDownloadCachePolicy();
+        },
+
+        getModelPreviewLimitBytes() {
+            return this.manager.getModelPreviewLimitBytes();
         },
 
         async setDownloadCachePolicy(policy, options = {}) {
