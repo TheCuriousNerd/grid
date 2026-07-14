@@ -1,6 +1,14 @@
 import * as THREE from 'three';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { UndoHistory } from './UndoHistory.js';
+import {
+    applyModelOrientationToEntity,
+    getModelOrientationCorrection,
+    getPortableModelUpAxis,
+    is3DModelType,
+    normalizeModelUpAxis,
+    resolveModelUpAxis
+} from '../files/FileTypeSupport.js';
 
 const SNAP_POSITION = 0.5;
 const SNAP_ROTATION = 15; // degrees
@@ -8,6 +16,11 @@ const SNAP_SCALE = 0.1;
 
 const GO_TO_MIN_DISTANCE = 2.25;
 const GO_TO_FRAME_PADDING = 1.15;
+
+function anglesEquivalent(a, b, epsilon = 1e-5) {
+    const delta = Math.atan2(Math.sin((a || 0) - (b || 0)), Math.cos((a || 0) - (b || 0)));
+    return Math.abs(delta) <= epsilon;
+}
 
 /**
  * Return a camera pose that frames an entity from the player's current side.
@@ -1482,6 +1495,83 @@ export class WorldInteractions {
     }
 
     // Properties tab: editable transform, color and behavior flags.
+    _captureModelOrientationState(entity) {
+        return {
+            hasModelUpAxis: Object.prototype.hasOwnProperty.call(entity.data || {}, 'modelUpAxis'),
+            modelUpAxis: entity.data?.modelUpAxis,
+            rotation: {
+                x: entity.rotation.x,
+                y: entity.rotation.y,
+                z: entity.rotation.z
+            }
+        };
+    }
+
+    _applyModelOrientationState(entityId, state) {
+        const entities = this.grid.modules.get('core.entities');
+        const entity = entities?.api?.get?.(entityId);
+        if (!entity || entity.type !== 'core:file') return;
+
+        if (state.hasModelUpAxis) {
+            entity.data.modelUpAxis = normalizeModelUpAxis(state.modelUpAxis);
+        } else {
+            delete entity.data.modelUpAxis;
+        }
+        entity.rotation.set(state.rotation.x, state.rotation.y, state.rotation.z);
+        entity.mesh?.rotation?.copy?.(entity.rotation);
+        applyModelOrientationToEntity(entity);
+
+        // Expanded-folder children are transient views. Mirror the setting to
+        // their persisted metadata before committing the outer folder.
+        const parent = entity.data.parentDir
+            ? entities?.api?.get?.(entity.data.parentDir)
+            : null;
+        const meta = parent?.children?.find?.((child) => child.cid === entity.data.childId);
+        if (meta) {
+            if (state.hasModelUpAxis) meta.modelUpAxis = entity.data.modelUpAxis;
+            else delete meta.modelUpAxis;
+            parent._commitRoot?.();
+        }
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+    }
+
+    _setModelUpAxis(entity, requested) {
+        const before = this._captureModelOrientationState(entity);
+        const next = {
+            hasModelUpAxis: requested !== 'legacy',
+            modelUpAxis: requested === 'legacy' ? undefined : normalizeModelUpAxis(requested),
+            rotation: { ...before.rotation }
+        };
+
+        // Explicitly converting a legacy model absorbs the familiar pure
+        // -90°/270° X correction when it exactly matches the new local axis.
+        // More complex legacy transforms are left untouched rather than
+        // guessing at user intent.
+        if (!before.hasModelUpAxis && next.hasModelUpAxis) {
+            const correction = getModelOrientationCorrection(
+                entity.data?.mimeType,
+                entity.data?.name,
+                next.modelUpAxis
+            );
+            if (correction
+                && anglesEquivalent(before.rotation.x, correction.x)
+                && anglesEquivalent(before.rotation.y, 0)
+                && anglesEquivalent(before.rotation.z, 0)) {
+                next.rotation = { x: 0, y: 0, z: 0 };
+            }
+        }
+
+        this._applyModelOrientationState(entity.id, next);
+        const after = this._captureModelOrientationState(
+            this.grid.modules.get('core.entities')?.api?.get?.(entity.id) || entity);
+        if (JSON.stringify(before) === JSON.stringify(after)) return;
+        this.history.push({
+            label: 'model orientation',
+            undo: () => this._applyModelOrientationState(entity.id, before),
+            redo: () => this._applyModelOrientationState(entity.id, after)
+        });
+    }
+
     _buildPropertiesPane(entity) {
         const canModify = this._canLocally('entity:modify', entity.data?.owner);
         // Persists the layer (entity data included) and nudges peers with
@@ -1676,6 +1766,34 @@ export class WorldInteractions {
                 commit();
             });
             addRow('Show model', modelBox);
+        }
+
+        if (entity.type === 'core:file'
+            && is3DModelType(entity.data.mimeType, entity.data.name)) {
+            const upAxis = document.createElement('select');
+            const legacy = entity.data.modelUpAxis === undefined;
+            if (legacy) {
+                upAxis.appendChild(new Option('Current (legacy)', 'legacy'));
+            }
+            const autoAxis = resolveModelUpAxis(
+                entity.data.mimeType,
+                entity.data.name,
+                'auto'
+            );
+            upAxis.appendChild(new Option(
+                `Auto (${autoAxis === 'z-up' ? 'Z-up' : 'Y-up'})`, 'auto'));
+            upAxis.appendChild(new Option('Y-up', 'y-up'));
+            upAxis.appendChild(new Option('Z-up', 'z-up'));
+            upAxis.value = legacy ? 'legacy' : normalizeModelUpAxis(entity.data.modelUpAxis);
+            upAxis.disabled = !canModify || entity.data.transient === true;
+            upAxis.title = entity.data.transient
+                ? 'Move this model out of its folder before changing its source up axis.'
+                : 'Source model up axis. The correction stays inside the model so object rotation can remain zero.';
+            upAxis.style.cssText =
+                'flex:1;min-width:0;background:#222;color:#eee;border:1px solid #555;' +
+                'border-radius:3px;padding:2px 4px;font:inherit;cursor:pointer;';
+            upAxis.addEventListener('change', () => this._setModelUpAxis(entity, upAxis.value));
+            addRow('Model up', upAxis);
         }
 
         // Name tag: objects with a floating name label (files, directories)
@@ -2141,6 +2259,7 @@ export class WorldInteractions {
     async _mountModelViewer(content, entity, blob) {
         let model = null;
         let ownsModel = false;
+        let modelGroupClone = false;
         if (typeof entity._parseModelBlob === 'function') {
             model = await entity._parseModelBlob(blob);
             ownsModel = true;
@@ -2149,9 +2268,19 @@ export class WorldInteractions {
             // still have its already-loaded scene graph. Clone it without
             // taking ownership of the shared geometry/material resources.
             model = entity.modelGroup.clone(true);
+            modelGroupClone = true;
         }
         if (!model) throw new Error('This model could not be parsed');
         model.visible = true;
+        // Center raw parses before the axis wrapper. The center then remains
+        // stable when an already-open viewer switches between Y-up and Z-up.
+        // modelGroup clones were centered during FileEntity preview loading.
+        if (!modelGroupClone) {
+            const rawBounds = new THREE.Box3().setFromObject(model);
+            if (!rawBounds.isEmpty()) {
+                model.position.sub(rawBounds.getCenter(new THREE.Vector3()));
+            }
+        }
         content.replaceChildren();
 
         const shell = document.createElement('div');
@@ -2213,26 +2342,44 @@ export class WorldInteractions {
         rim.position.set(-4, 1, -3);
         scene.add(rim);
 
-        // Match the entity's saved world orientation before applying the
-        // viewer's independent auto-spin. Existing models that users already
-        // corrected to -90° therefore appear upright here too.
+        // Fresh parses are raw and need an asset-space wrapper. A hot-reload
+        // fallback clone of modelGroup already owns that local transform, so
+        // the clone itself is the target and must not be corrected twice.
+        const assetOrientation = modelGroupClone ? model : new THREE.Group();
+        if (!modelGroupClone) assetOrientation.add(model);
+
+        // Explicitly normalized models show the upright asset independent of
+        // world placement. Legacy models keep the former viewer behavior and
+        // use their saved world rotation, which may hold the manual -90° fix.
         const orientation = new THREE.Group();
-        orientation.rotation.set(
-            Number(entity.rotation?.x) || 0,
-            Number(entity.rotation?.y) || 0,
-            Number(entity.rotation?.z) || 0
-        );
-        orientation.add(model);
+        orientation.add(assetOrientation);
+        const syncViewerOrientation = () => {
+            const legacy = entity.data?.modelUpAxis === undefined;
+            const correction = getModelOrientationCorrection(
+                entity.data?.mimeType,
+                entity.data?.name,
+                entity.data?.modelUpAxis
+            );
+            assetOrientation.rotation.set(
+                correction?.x || 0,
+                correction?.y || 0,
+                correction?.z || 0
+            );
+            orientation.rotation.set(
+                legacy ? (Number(entity.rotation?.x) || 0) : 0,
+                legacy ? (Number(entity.rotation?.y) || 0) : 0,
+                legacy ? (Number(entity.rotation?.z) || 0) : 0
+            );
+        };
+        syncViewerOrientation();
         const pivot = new THREE.Group();
         pivot.add(orientation);
         scene.add(pivot);
         const bounds = new THREE.Box3().setFromObject(orientation);
         let cameraDistance = 3.2;
         if (!bounds.isEmpty()) {
-            const center = bounds.getCenter(new THREE.Vector3());
             const size = bounds.getSize(new THREE.Vector3());
             const radius = bounds.getBoundingSphere(new THREE.Sphere()).radius;
-            orientation.position.sub(center);
             const maxDimension = Math.max(size.x, size.y, size.z);
             if (maxDimension > 0) {
                 const scale = 2 / maxDimension;
@@ -2312,6 +2459,7 @@ export class WorldInteractions {
                 cleanup();
                 return;
             }
+            syncViewerOrientation();
             if (autoSpin && !dragging) pivot.rotation.y += 0.003;
             renderer.render(scene, camera);
             frame = requestAnimationFrame(animate);
@@ -3043,6 +3191,13 @@ export class WorldInteractions {
         } else {
             meta.size = data.size;
             meta.mimeType = data.mimeType;
+            const modelUpAxis = getPortableModelUpAxis(
+                data.mimeType,
+                meta.name,
+                data.modelUpAxis,
+                entity.rotation
+            );
+            if (modelUpAxis) meta.modelUpAxis = modelUpAxis;
             meta.hash = data.hash || null;
             meta.lastModified = data.lastModified;
         }
