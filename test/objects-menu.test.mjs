@@ -620,6 +620,54 @@ test('Go To frames the entity from the current side and looks at its center', ()
     assert.deepEqual(scene.freeLookDelta, { x: 0, y: 0 });
 });
 
+test('shift box selection toggles selected objects while adding unselected objects', async (t) => {
+    const harness = createHarness(t);
+    globalThis.window.innerWidth = 100;
+    globalThis.window.innerHeight = 100;
+    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1000);
+    camera.position.set(0, 0, 10);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+
+    const scene = new THREE.Scene();
+    const makeSelectable = (id, x) => {
+        const position = new THREE.Vector3(x, 0, 0);
+        const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+        mesh.position.copy(position);
+        scene.add(mesh);
+        return { id, type: 'core:cube', data: {}, position, mesh };
+    };
+    const left = makeSelectable('left', -2);
+    const middle = makeSelectable('middle', 0);
+    const right = makeSelectable('right', 2);
+    harness.state.entities.push(left, middle, right);
+    harness.modulesById.set('core.scene', { camera, scene });
+
+    const screenX = (entity) => (entity.position.clone().project(camera).x + 1) * 50;
+    const interactions = new WorldInteractions(harness.grid);
+    globalThis.window.addEventListener = () => {};
+    globalThis.window.removeEventListener = () => {};
+
+    interactions._selectInRect(screenX(left) - 2, 0, screenX(middle) + 2, 100);
+    assert.deepEqual([...interactions.selection.keys()], ['left', 'middle']);
+
+    // The gesture remembers Shift from mouse-down, so releasing the key just
+    // before mouse-up still applies toggle semantics to the completed box.
+    interactions._onWorldMouseDown({
+        screenX: screenX(middle) - 2,
+        screenY: 0,
+        shift: true
+    });
+    interactions._onBoxMouseMove({ clientX: screenX(right) + 2, clientY: 100 });
+    interactions._onBoxMouseUp({ button: 0, shiftKey: false });
+    assert.deepEqual([...interactions.selection.keys()], ['left', 'right']);
+
+    interactions._clearSelection();
+    for (const entity of [left, middle, right]) entity.mesh.geometry.dispose();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+});
+
 test('model double-click policy exposes deliberate actions and bypasses stale methods', () => {
     const calls = { stale: 0, visibility: 0, commits: 0, viewer: 0, open: 0 };
     const model = {

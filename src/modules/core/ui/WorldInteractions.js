@@ -154,7 +154,7 @@ export class WorldInteractions {
         this.windowManager = windowManager;
         this.moveState = null; // { entity, originalPosition, stage: 'horizontal' | 'vertical', lastX, lastY }
         this.dragState = null; // { entity, members: [{entity, offset, original}], distance, active, lastX, lastY }
-        this.boxState = null;  // { startX, startY, lastX, lastY, active, el }
+        this.boxState = null;  // { startX, startY, lastX, lastY, active, el, toggle }
         this.rotateState = null; // { entity, originalRotation }
         this.selection = new Map(); // entityId -> { entity, helper }
         this.transformClipboard = null; // { position, rotation, scale } plain objects
@@ -3563,7 +3563,7 @@ export class WorldInteractions {
     }
 
     // --- Box selection: left-drag on empty space selects entities ---
-    _onWorldMouseDown({ screenX, screenY }) {
+    _onWorldMouseDown({ screenX, screenY, shift = false }) {
         if (this.moveState || this.dragState || this.boxState || this.rotateState || this._gizmoBusy()) return;
 
         this.boxState = {
@@ -3572,7 +3572,8 @@ export class WorldInteractions {
             lastX: screenX,
             lastY: screenY,
             active: false,
-            el: null
+            el: null,
+            toggle: shift
         };
 
         window.addEventListener('mousemove', this._onBoxMouseMove);
@@ -3610,10 +3611,12 @@ export class WorldInteractions {
 
         const box = this.boxState;
         this._endBoxSelect();
+        const toggle = box.toggle || event.shiftKey === true;
 
         if (!box.active) {
-            // Plain click on empty space drops the current selection.
-            this._clearSelection();
+            // Plain click on empty space drops the current selection; a
+            // Shift-click preserves it when a marquee never activates.
+            if (!toggle) this._clearSelection();
             return;
         }
 
@@ -3625,7 +3628,8 @@ export class WorldInteractions {
             Math.min(box.startX, box.lastX),
             Math.min(box.startY, box.lastY),
             Math.max(box.startX, box.lastX),
-            Math.max(box.startY, box.lastY)
+            Math.max(box.startY, box.lastY),
+            { toggle }
         );
     }
 
@@ -3643,8 +3647,8 @@ export class WorldInteractions {
         window.removeEventListener('keydown', this._onBoxKeyDown, true);
     }
 
-    _selectInRect(minX, minY, maxX, maxY) {
-        this._clearSelection();
+    _selectInRect(minX, minY, maxX, maxY, { toggle = false } = {}) {
+        if (!toggle) this._clearSelection();
 
         const scene = this.grid.modules.get('core.scene');
         const entities = this.grid.modules.get('core.entities');
@@ -3660,6 +3664,11 @@ export class WorldInteractions {
             const sx = (v.x + 1) / 2 * window.innerWidth;
             const sy = (-v.y + 1) / 2 * window.innerHeight;
             if (sx < minX || sx > maxX || sy < minY || sy > maxY) continue;
+
+            if (toggle && this.selection.has(entity.id)) {
+                this._deselect(entity.id);
+                continue;
+            }
 
             const helper = new THREE.BoxHelper(entity.mesh, 0x44aaff);
             scene.scene.add(helper);
