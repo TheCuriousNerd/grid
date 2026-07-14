@@ -9,7 +9,7 @@ export class MainMenu {
         // UI Elements
         this.container = null;
         this.contentArea = null;
-        this.activeTab = 'spaces'; // spaces, network, modules
+        this.activeTab = 'spaces';
     }
 
     init() {
@@ -78,8 +78,7 @@ export class MainMenu {
         const items = [
             { id: 'spaces', label: 'Spaces & Layers', icon: 'layers' },
             { id: 'keybinds', label: 'Keybinds', icon: 'keyboard' },
-            { id: 'settings', label: 'Settings', icon: 'settings' },
-            { id: 'modules', label: 'Module Manager', icon: 'extension' }
+            { id: 'settings', label: 'Settings', icon: 'settings' }
         ];
 
         items.forEach(item => {
@@ -144,11 +143,6 @@ export class MainMenu {
                 title.textContent = 'Settings';
                 this.contentArea.appendChild(title);
                 this.renderSettingsContent();
-                break;
-            case 'modules':
-                title.textContent = 'Module Manager';
-                this.contentArea.appendChild(title);
-                this.renderModulesContent();
                 break;
         }
     }
@@ -510,27 +504,6 @@ export class MainMenu {
         return keyCode;
     }
 
-    renderModulesContent() {
-        const list = document.createElement('div');
-        list.className = 'mm-list';
-
-        // Cannot easily iterate modules map from here unless exposed
-        // But ModuleManager is at this.grid.modules
-        // We can try to access internal map if allowed, or just list core ones we know
-
-        // this.grid.modules.modules is the Map
-        if (this.grid.modules.modules) {
-            this.grid.modules.modules.forEach((mod, id) => {
-                const row = document.createElement('div');
-                row.className = 'mm-list-item';
-                row.innerHTML = `<strong>${id}</strong> <span class="badge">Loaded</span>`;
-                list.appendChild(row);
-            });
-        }
-
-        this.contentArea.appendChild(list);
-    }
-
     injectStyles() {
         if (document.getElementById('grid-menu-styles')) return;
 
@@ -647,14 +620,6 @@ export class MainMenu {
                 display: flex;
                 gap: 10px;
                 align-items: center;
-            }
-
-            .badge {
-                padding: 4px 8px;
-                background: rgba(0,255,100,0.2);
-                color: #0f0;
-                border-radius: 4px;
-                font-size: 11px;
             }
 
             button, select {
