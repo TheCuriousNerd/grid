@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { Entity } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
-import { resolveMimeType } from '../FileTypeSupport.js';
+import { getDefaultFileRotation, resolveMimeType } from '../FileTypeSupport.js';
 
 /**
  * DirectoryEntity - Visual representation of a folder in 3D space
@@ -335,10 +335,13 @@ export class DirectoryEntity extends Entity {
                         expanded: false
                     });
                 } else {
+                    const mimeType = resolveMimeType(child.mimeType, child.name);
+                    const rotation = getDefaultFileRotation(mimeType, child.name);
                     entity = await entities.api.spawn('core:file', {
                         ...common,
                         size: child.size,
-                        mimeType: resolveMimeType(child.mimeType, child.name),
+                        mimeType,
+                        ...(rotation ? { rotation } : {}),
                         hash: child.hash || null,
                         lastModified: child.lastModified
                     });

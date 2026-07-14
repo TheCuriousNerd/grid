@@ -5,6 +5,7 @@ import * as THREE from 'three';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import {
+    getDefaultFileRotation,
     getMimeType,
     imageNeedsFrameUpdates,
     resolveMimeType
@@ -54,6 +55,20 @@ test('generic MIME declarations fall back to the filename', () => {
     assert.equal(resolveMimeType(null, 'restored.pdf'), 'application/pdf');
     assert.equal(resolveMimeType('image/custom', 'photo.png'), 'image/custom');
     assert.equal(resolveMimeType('text/plain; charset=utf-8', 'notes.txt'), 'text/plain');
+});
+
+test('new model files start with the Grid Y-up orientation correction', () => {
+    assert.deepEqual(getDefaultFileRotation('model/gltf-binary', 'scene.glb'), {
+        x: -Math.PI / 2,
+        y: 0,
+        z: 0
+    });
+    assert.deepEqual(getDefaultFileRotation('application/octet-stream', 'mesh.obj'), {
+        x: -Math.PI / 2,
+        y: 0,
+        z: 0
+    });
+    assert.equal(getDefaultFileRotation('image/png', 'photo.png'), null);
 });
 
 test('animated GIF, WebP, APNG, and AVIF sequences request frame uploads', async () => {

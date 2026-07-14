@@ -104,6 +104,16 @@ export function resolveMimeType(mimeType, filename) {
     return GENERIC_MIME_TYPES.has(declared) ? getMimeType(filename) : declared;
 }
 
+// Grid's world uses Y-up, while the imported model content users commonly
+// bring in is authored Z-up. Start new model entities at the correction they
+// previously had to enter manually in Properties; other file types stay flat.
+export function getDefaultFileRotation(mimeType, filename) {
+    const resolved = resolveMimeType(mimeType, filename);
+    return resolved.startsWith('model/')
+        ? { x: -Math.PI / 2, y: 0, z: 0 }
+        : null;
+}
+
 function isPngSignature(bytes) {
     const signature = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
     return signature.every((byte, index) => bytes[index] === byte);
