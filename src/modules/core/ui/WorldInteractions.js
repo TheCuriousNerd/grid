@@ -88,7 +88,7 @@ export function getDefaultFileDoubleClickAction(entity) {
 }
 
 export function getFileDoubleClickActions(entity) {
-    if (is3DModelFileEntity(entity)) return ['none'];
+    if (is3DModelFileEntity(entity)) return ['none', 'toggle-model', 'viewer', 'external'];
     const mime = (entity?.data?.mimeType || '').toLowerCase();
     const actions = ['none'];
     if (mime.startsWith('image/')) actions.push('hide');
@@ -795,6 +795,12 @@ export class WorldInteractions {
 
     _onFileDoubleClick(entity) {
         const action = getFileDoubleClickAction(entity);
+        if (action === 'toggle-model') {
+            entity.data.showModel = entity.data.showModel === false;
+            entity.applyModelVisibility?.();
+            this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+            return;
+        }
         if (action === 'hide') {
             if (entity.imagePlane) entity.toggleImageHidden?.();
             return;
@@ -1630,6 +1636,7 @@ export class WorldInteractions {
             const labels = {
                 none: 'Do nothing',
                 hide: 'Hide / show image',
+                'toggle-model': 'Show model / placeholder',
                 viewer: 'Open in space',
                 play: 'Play / pause',
                 external: 'Open externally'
@@ -1821,6 +1828,9 @@ export class WorldInteractions {
                     makeAction(
                         () => (entity.isMediaPlaying?.() ? '⏸️ Pause' : '▶️ Play'),
                         () => entity.togglePlayback?.());
+                } else if (is3DModelFileEntity(entity)) {
+                    makeAction('🧊 Open in Space', () =>
+                        this.grid.modules.emit('file:open-viewer', { entityId: entity.id }));
                 } else if (mime.startsWith('image/') || mime.startsWith('text/') ||
                     mime === 'application/json' || mime === 'application/pdf') {
                     makeAction('🖼 Open in Space', () =>
@@ -2034,6 +2044,7 @@ export class WorldInteractions {
 
         const data = entity.data || {};
         const mime = (data.mimeType || '').toLowerCase();
+        const isModel = is3DModelFileEntity(entity);
         const files = this.grid.modules.get('core.files');
 
         const content = document.createElement('div');
@@ -2062,8 +2073,11 @@ export class WorldInteractions {
                 return;
             }
 
-            content.replaceChildren();
-            if (mime === 'application/pdf') {
+            if (isModel) {
+                status.textContent = 'Preparing 3D preview…';
+                await this._mountModelViewer(content, entity, blob);
+            } else if (mime === 'application/pdf') {
+                content.replaceChildren();
                 // Rendered with pdf.js onto canvases rather than an <iframe>:
                 // the browser's built-in PDF plugin blanks out inside CSS 3D
                 // transforms, so an iframe viewer breaks the moment the
@@ -2081,6 +2095,7 @@ export class WorldInteractions {
                     note.textContent = `Could not render PDF: ${e.message}`;
                 });
             } else if (mime.startsWith('image/')) {
+                content.replaceChildren();
                 const img = document.createElement('img');
                 const url = URL.createObjectURL(blob);
                 img.src = url;
@@ -2089,6 +2104,7 @@ export class WorldInteractions {
                 img.style.cssText = 'max-width:100%;max-height:100%;margin:auto;object-fit:contain;border-radius:4px;';
                 content.appendChild(img);
             } else {
+                content.replaceChildren();
                 // Text-ish: show up to 256 KB so a giant log can't lock the UI.
                 const CAP = 256 * 1024;
                 const pre = document.createElement('pre');
@@ -2105,18 +2121,185 @@ export class WorldInteractions {
                 }
             }
         };
-        fill().catch((e) => { status.textContent = `Could not load file: ${e.message}`; });
+        fill().catch((e) => {
+            status.textContent = `Could not load file: ${e.message}`;
+            if (!status.isConnected) content.replaceChildren(status);
+        });
 
         const isDoc = mime === 'application/pdf';
         return {
             title: data.name || 'File',
             content,
-            width: isDoc ? 560 : 480,
-            height: isDoc ? 680 : 520,
+            width: isDoc || isModel ? 560 : 480,
+            height: isDoc ? 680 : isModel ? 560 : 520,
             resizable: true,
             minWidth: 280,
             minHeight: 220
         };
+    }
+
+    async _mountModelViewer(content, entity, blob) {
+        let model = null;
+        let ownsModel = false;
+        if (typeof entity._parseModelBlob === 'function') {
+            model = await entity._parseModelBlob(blob);
+            ownsModel = true;
+        } else if (entity.modelGroup) {
+            // A hot-reload-surviving entity may lack the current parser but
+            // still have its already-loaded scene graph. Clone it without
+            // taking ownership of the shared geometry/material resources.
+            model = entity.modelGroup.clone(true);
+        }
+        if (!model) throw new Error('This model could not be parsed');
+        model.visible = true;
+        content.replaceChildren();
+
+        const shell = document.createElement('div');
+        shell.style.cssText =
+            'position:relative;flex:1;min-height:0;overflow:hidden;border-radius:4px;' +
+            'background:radial-gradient(circle at 50% 35%,#25283a 0%,#0b0c12 70%);';
+        const canvas = document.createElement('canvas');
+        canvas.style.cssText = 'display:block;width:100%;height:100%;touch-action:none;cursor:grab;';
+        canvas.setAttribute('aria-label', `Interactive 3D preview of ${entity.data?.name || 'model'}`);
+        canvas.setAttribute('data-grid-window-wheel-control', 'true');
+        shell.appendChild(canvas);
+
+        const hint = document.createElement('div');
+        hint.textContent = 'Drag to rotate · Scroll to zoom';
+        hint.style.cssText =
+            'position:absolute;left:50%;bottom:10px;transform:translateX(-50%);' +
+            'padding:4px 8px;border-radius:12px;background:rgba(0,0,0,0.55);' +
+            'color:#bbb;font:11px/1.3 Inter,sans-serif;pointer-events:none;white-space:nowrap;';
+        shell.appendChild(hint);
+        content.appendChild(shell);
+
+        let renderer;
+        try {
+            renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: true });
+        } catch (error) {
+            if (ownsModel) this._disposeModelViewerObject(model);
+            throw error;
+        }
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        renderer.outputColorSpace = THREE.SRGBColorSpace;
+
+        const scene = new THREE.Scene();
+        const camera = new THREE.PerspectiveCamera(45, 1, 0.01, 100);
+        camera.position.set(0, 0, 3.2);
+        scene.add(new THREE.HemisphereLight(0xffffff, 0x24263a, 0.7));
+        const key = new THREE.DirectionalLight(0xffffff, 1.5);
+        key.position.set(3, 4, 5);
+        scene.add(key);
+        const rim = new THREE.DirectionalLight(0x8aa4ff, 0.6);
+        rim.position.set(-4, 1, -3);
+        scene.add(rim);
+
+        const pivot = new THREE.Group();
+        pivot.add(model);
+        scene.add(pivot);
+        const bounds = new THREE.Box3().setFromObject(model);
+        let cameraDistance = 3.2;
+        if (!bounds.isEmpty()) {
+            const center = bounds.getCenter(new THREE.Vector3());
+            const size = bounds.getSize(new THREE.Vector3());
+            const radius = bounds.getBoundingSphere(new THREE.Sphere()).radius;
+            model.position.sub(center);
+            const maxDimension = Math.max(size.x, size.y, size.z);
+            if (maxDimension > 0) {
+                const scale = 2 / maxDimension;
+                pivot.scale.setScalar(scale);
+                const halfFov = THREE.MathUtils.degToRad(camera.fov / 2);
+                cameraDistance = Math.max(1.5, (radius * scale) / Math.sin(halfFov) * 1.15);
+            }
+        }
+        camera.position.z = cameraDistance;
+        const minimumDistance = Math.max(1.2, cameraDistance * 0.45);
+        const maximumDistance = cameraDistance * 3;
+
+        let dragging = false;
+        let previousX = 0;
+        let previousY = 0;
+        const onPointerDown = (event) => {
+            dragging = true;
+            previousX = event.clientX;
+            previousY = event.clientY;
+            canvas.style.cursor = 'grabbing';
+            canvas.setPointerCapture?.(event.pointerId);
+        };
+        const onPointerMove = (event) => {
+            if (!dragging) return;
+            pivot.rotation.y += (event.clientX - previousX) * 0.01;
+            pivot.rotation.x = THREE.MathUtils.clamp(
+                pivot.rotation.x + (event.clientY - previousY) * 0.01,
+                -Math.PI / 2,
+                Math.PI / 2
+            );
+            previousX = event.clientX;
+            previousY = event.clientY;
+        };
+        const onPointerUp = (event) => {
+            dragging = false;
+            canvas.style.cursor = 'grab';
+            canvas.releasePointerCapture?.(event.pointerId);
+        };
+        const onWheel = (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            camera.position.z = THREE.MathUtils.clamp(
+                camera.position.z + event.deltaY * 0.004,
+                minimumDistance,
+                maximumDistance
+            );
+        };
+        canvas.addEventListener('pointerdown', onPointerDown);
+        canvas.addEventListener('pointermove', onPointerMove);
+        canvas.addEventListener('pointerup', onPointerUp);
+        canvas.addEventListener('pointercancel', onPointerUp);
+        canvas.addEventListener('wheel', onWheel, { passive: false });
+
+        const resize = () => {
+            const width = Math.max(1, shell.clientWidth);
+            const height = Math.max(1, shell.clientHeight);
+            renderer.setSize(width, height, false);
+            camera.aspect = width / height;
+            camera.updateProjectionMatrix();
+        };
+        const observer = new ResizeObserver(resize);
+        observer.observe(shell);
+        resize();
+
+        let frame = 0;
+        let cleaned = false;
+        const cleanup = () => {
+            if (cleaned) return;
+            cleaned = true;
+            cancelAnimationFrame(frame);
+            observer.disconnect();
+            renderer.dispose();
+            if (ownsModel) this._disposeModelViewerObject(model);
+        };
+        const animate = () => {
+            if (!shell.isConnected) {
+                cleanup();
+                return;
+            }
+            if (!dragging) pivot.rotation.y += 0.003;
+            renderer.render(scene, camera);
+            frame = requestAnimationFrame(animate);
+        };
+        frame = requestAnimationFrame(animate);
+    }
+
+    _disposeModelViewerObject(model) {
+        model?.traverse?.((object) => {
+            object.geometry?.dispose?.();
+            const materials = Array.isArray(object.material) ? object.material : [object.material];
+            for (const material of materials) {
+                if (!material) continue;
+                for (const value of Object.values(material)) value?.isTexture && value.dispose?.();
+                material.dispose?.();
+            }
+        });
     }
 
     // Render PDF pages onto canvases with pdf.js (dynamically imported so

@@ -619,23 +619,28 @@ test('Go To frames the entity from the current side and looks at its center', ()
     assert.deepEqual(scene.freeLookDelta, { x: 0, y: 0 });
 });
 
-test('model double-click policy ignores stale methods and legacy overrides', () => {
+test('model double-click policy exposes deliberate actions and bypasses stale methods', () => {
+    const calls = { stale: 0, visibility: 0, commits: 0, viewer: 0, open: 0 };
     const model = {
         id: 'legacy-model',
         type: 'core:file',
         data: {
             name: 'legacy.glb',
             mimeType: 'model/gltf-binary',
-            dblClickAction: 'external'
-        }
+            showModel: true
+        },
+        applyModelVisibility: () => { calls.visibility += 1; },
+        open: () => { calls.open += 1; }
     };
 
-    assert.deepEqual(getFileDoubleClickActions(model), ['none']);
+    assert.deepEqual(
+        getFileDoubleClickActions(model),
+        ['none', 'toggle-model', 'viewer', 'external']
+    );
     assert.equal(getDefaultFileDoubleClickAction(model), 'none');
     assert.equal(getFileDoubleClickAction(model), 'none');
 
-    let modelInteractions = 0;
-    model.onInteract = () => { modelInteractions += 1; };
+    model.onInteract = () => { calls.stale += 1; };
     const folder = {
         id: 'folder',
         type: 'core:directory',
@@ -646,14 +651,26 @@ test('model double-click policy ignores stale methods and legacy overrides', () 
     let current = model;
     const interactions = new WorldInteractions({
         modules: {
-            get: (id) => id === 'core.entities'
-                ? { api: { get: () => current } }
-                : null
+            get: (id) => {
+                if (id === 'core.entities') return { api: { get: () => current } };
+                if (id === 'core.spaces') {
+                    return { api: { commitEntityTransform: () => { calls.commits += 1; } } };
+                }
+                return null;
+            },
+            emit: () => { calls.viewer += 1; }
         }
     });
 
     interactions._onEntityDoubleClick({ entityId: model.id });
-    assert.equal(modelInteractions, 0);
+    model.data.dblClickAction = 'toggle-model';
+    interactions._onEntityDoubleClick({ entityId: model.id });
+    model.data.dblClickAction = 'viewer';
+    interactions._onEntityDoubleClick({ entityId: model.id });
+    model.data.dblClickAction = 'external';
+    interactions._onEntityDoubleClick({ entityId: model.id });
+    assert.deepEqual(calls, { stale: 0, visibility: 1, commits: 1, viewer: 1, open: 1 });
+    assert.equal(model.data.showModel, false);
 
     current = folder;
     interactions._onEntityDoubleClick({ entityId: folder.id });
@@ -712,6 +729,38 @@ test('stale file objects still receive type-appropriate double-click choices', (
     assert.equal(getFileDoubleClickAction(media), 'none');
     assert.deepEqual(getFileDoubleClickActions(generic), ['none', 'external']);
     assert.equal(getFileDoubleClickAction(generic), 'none');
+});
+
+test('model file viewers route local bytes through the interactive 3D preview', async (t) => {
+    const model = {
+        id: 'model-file',
+        type: 'core:file',
+        data: {
+            name: 'preview.obj',
+            mimeType: 'model/obj',
+            hash: 'abc123'
+        }
+    };
+    const harness = createHarness(t, { entities: [model], activeIds: [model.id] });
+    harness.modulesById.get('core.entities').api.get = () => model;
+    const blob = new Blob(['o Preview\nv 0 0 0\n'], { type: 'model/obj' });
+    harness.modulesById.set('core.files', {
+        api: { ensureBlob: async () => blob }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    let mounted = null;
+    interactions._mountModelViewer = async (content, entity, receivedBlob) => {
+        mounted = { content, entity, blob: receivedBlob };
+    };
+
+    const options = interactions._buildFileViewerOptions(model.id);
+    harness.document.body.appendChild(options.content);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(options.width, 560);
+    assert.equal(options.height, 560);
+    assert.equal(mounted?.entity, model);
+    assert.equal(mounted?.blob, blob);
 });
 
 test('spawn refresh waits for spaces to record layer membership', async (t) => {
