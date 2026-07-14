@@ -805,7 +805,7 @@ test('GIF properties expose a persisted loop toggle', (t) => {
     });
 
     let loopUpdates = 0;
-    let commits = 0;
+    const commits = [];
     const gifEntity = Object.assign(Object.create(FileEntity.prototype), {
         id: 'animation-gif',
         type: 'core:file',
@@ -821,7 +821,11 @@ test('GIF properties expose a persisted loop toggle', (t) => {
         applyAnimationLoop() { loopUpdates++; }
     });
     harness.modulesById.set('core.spaces', {
-        api: { commitEntityTransform() { commits++; } }
+        api: {
+            commitEntityTransform(entityId, properties) {
+                commits.push({ entityId, properties });
+            }
+        }
     });
 
     const interactions = new WorldInteractions(harness.grid, harness.windowManager);
@@ -835,14 +839,17 @@ test('GIF properties expose a persisted loop toggle', (t) => {
     checkbox.dispatch('change');
     assert.equal(gifEntity.data.loopAnimation, true);
     assert.equal(loopUpdates, 1);
-    assert.equal(commits, 1);
+    assert.equal(commits.length, 1);
+    assert.equal(commits[0].entityId, gifEntity.id);
 
-    let folderCommits = 0;
     const childMeta = { cid: 'child-gif', name: 'animation.gif', loopAnimation: true };
     const parent = {
         id: 'folder',
+        data: {},
         children: [childMeta],
-        _commitRoot() { folderCommits++; }
+        _commitRoot() {
+            harness.modulesById.get('core.spaces').api.commitEntityTransform(this.id);
+        }
     };
     gifEntity.data.parentDir = parent.id;
     gifEntity.data.childId = childMeta.cid;
@@ -851,8 +858,8 @@ test('GIF properties expose a persisted loop toggle', (t) => {
     checkbox.checked = false;
     checkbox.dispatch('change');
     assert.equal(Object.prototype.hasOwnProperty.call(childMeta, 'loopAnimation'), false);
-    assert.equal(folderCommits, 1);
-    assert.equal(commits, 1, 'transient child changes commit through the tracked folder');
+    assert.equal(commits.length, 2);
+    assert.equal(commits[1].entityId, parent.id);
 });
 
 test('runtime double-click policy bypasses stale file defaults', () => {
