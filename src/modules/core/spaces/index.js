@@ -272,6 +272,9 @@ export default {
         this.api.listLayers = this.api.listLayers.bind(this);
         this.api.getActiveLayer = this.api.getActiveLayer.bind(this);
         this.api.getActiveEntityIds = this.api.getActiveEntityIds.bind(this);
+        this.api.registerPendingEntity = this.api.registerPendingEntity.bind(this);
+        this.api.commitPendingEntity = this.api.commitPendingEntity.bind(this);
+        this.api.discardPendingEntity = this.api.discardPendingEntity.bind(this);
         this.api.switchLayer = this.api.switchLayer.bind(this);
         this.api.unloadLayer = this.api.unloadLayer.bind(this);
         this.api.createLayer = this.api.createLayer.bind(this);
@@ -357,6 +360,18 @@ export default {
         // mutate SpaceManager's tracking registry accidentally.
         getActiveEntityIds() {
             return this.manager.getActiveEntityIds();
+        },
+
+        registerPendingEntity(entityId) {
+            return this.manager.registerPendingEntity(entityId);
+        },
+
+        commitPendingEntity(entityId) {
+            return this.manager.commitPendingEntity(entityId);
+        },
+
+        discardPendingEntity(entityId) {
+            return this.manager.discardPendingEntity(entityId);
         },
 
         async switchLayer(layerId) {

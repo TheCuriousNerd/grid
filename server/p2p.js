@@ -10,6 +10,9 @@ const BROADCAST_PORT = 31200;
 const BROADCAST_INTERVAL = 2000;
 const SEEN_MESSAGE_TTL = 60000;
 const SEEN_MESSAGE_CAP = 10000;
+// Matches the main server: a 4 MiB file chunk is ~5.34 MiB after base64 plus
+// a small JSON envelope, so 8 MiB is sufficient without ws's 100 MiB default.
+const MAX_MESH_PAYLOAD_BYTES = 8 * 1024 * 1024;
 // Old servers rebuild messages when relaying, stripping _meshId, so id dedup
 // can't see their echoes. Byte-identical messages arriving again within this
 // window are dropped instead. Kept short so legitimate identical
@@ -35,8 +38,12 @@ export class P2PManager extends EventEmitter {
         this._instanceNonce = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
         this.broadcastInterval = null;
         this.pruneInterval = null;
+        this.presenceInterval = null;
         this.fsWatcher = null;
         this.presenceFile = null;
+        this._exitHandler = null;
+        this._started = false;
+        this._stopped = false;
 
         // UDP Socket for Discovery
         try {
@@ -51,6 +58,9 @@ export class P2PManager extends EventEmitter {
     }
 
     async start() {
+        if (this._started) return;
+        if (this._stopped) throw new Error('P2P manager has already been stopped');
+        this._started = true;
         // File-based discovery still works with UDP off; used by local
         // multi-server testing to keep test meshes off the real LAN.
         if (process.env.GRID_P2P_NO_UDP === 'true') {
@@ -85,7 +95,7 @@ export class P2PManager extends EventEmitter {
         updatePresence();
 
         // Update presence periodically to show liveness
-        setInterval(() => {
+        this.presenceInterval = setInterval(() => {
             if (this.presenceFile) updatePresence();
         }, 5000);
 
@@ -125,15 +135,16 @@ export class P2PManager extends EventEmitter {
         });
 
         // Cleanup on exit
-        process.on('exit', () => this._cleanupFileDiscovery());
-        process.on('SIGINT', () => { this._cleanupFileDiscovery(); process.exit(); });
+        this._exitHandler = () => this._cleanupFileDiscovery();
+        process.once('exit', this._exitHandler);
     }
 
     _cleanupFileDiscovery() {
-        if (this.presenceFile && fs.existsSync(this.presenceFile)) {
+        const presenceFile = this.presenceFile;
+        this.presenceFile = null;
+        if (presenceFile && fs.existsSync(presenceFile)) {
             try {
-                fs.unlinkSync(this.presenceFile);
-                this.presenceFile = null;
+                fs.unlinkSync(presenceFile);
             } catch (e) { }
         }
     }
@@ -189,7 +200,7 @@ export class P2PManager extends EventEmitter {
     }
 
     _startBroadcasting() {
-        setInterval(() => {
+        this.broadcastInterval = setInterval(() => {
             const message = JSON.stringify({
                 machineId: this.machineId,
                 serverPort: this.serverPort,
@@ -201,7 +212,7 @@ export class P2PManager extends EventEmitter {
     }
 
     _startPruning() {
-        setInterval(() => {
+        this.pruneInterval = setInterval(() => {
             const now = Date.now();
             for (const [key, record] of this.knownServers) {
                 if (now - record.lastSeen > 10000) { // 10s timeout
@@ -216,6 +227,40 @@ export class P2PManager extends EventEmitter {
                 if (now > expiresAt) this.seenMessages.delete(id);
             }
         }, 5000);
+    }
+
+    stop() {
+        if (this._stopped) return;
+        this._stopped = true;
+        this._started = false;
+
+        for (const name of ['presenceInterval', 'broadcastInterval', 'pruneInterval']) {
+            if (this[name]) clearInterval(this[name]);
+            this[name] = null;
+        }
+        if (this.fsWatcher) {
+            try { this.fsWatcher.close(); } catch { /* already closed */ }
+            this.fsWatcher = null;
+        }
+        if (this._exitHandler) {
+            process.off('exit', this._exitHandler);
+            this._exitHandler = null;
+        }
+        this._cleanupFileDiscovery();
+
+        for (const peer of this.peers.values()) {
+            try { peer.ws.terminate(); } catch {
+                try { peer.ws.close(); } catch { /* already closed */ }
+            }
+        }
+        this.peers.clear();
+        this.knownServers.clear();
+        this.seenMessages.clear();
+
+        if (this.udpSocket) {
+            try { this.udpSocket.close(); } catch { /* socket was never bound/already closed */ }
+            this.udpSocket = null;
+        }
     }
 
     // Record a mesh message key; returns false if it was already seen and
@@ -257,6 +302,7 @@ export class P2PManager extends EventEmitter {
         console.log(`[P2P] Initiating connection to peer: ${wsUrl}`);
 
         const ws = new WebSocket(wsUrl, {
+            maxPayload: MAX_MESH_PAYLOAD_BYTES,
             headers: {
                 'x-grid-p2p': 'true',
                 'x-grid-machine-id': this.machineId,
@@ -358,6 +404,36 @@ export class P2PManager extends EventEmitter {
                 peer.ws.send(msg);
             }
         }
+    }
+
+    // Send a mesh message over one known server link. Direct client messages
+    // use the roster's `via` link so file chunks and other private payloads do
+    // not fan out to every server. Returns false when the route is unavailable.
+    sendToPeer(peerId, msg) {
+        const peer = this.peers.get(peerId);
+        if (!peer) return false;
+
+        const outgoing = { ...msg };
+        if (!outgoing._meshId) {
+            outgoing._meshId = `${this.machineId}:${this.serverPort}:${this._instanceNonce}:${++this._msgCounter}`;
+        }
+        this._markSeen(`id:${outgoing._meshId}`);
+        const data = JSON.stringify(outgoing);
+
+        if (peer.ws.readyState === WebSocket.OPEN) {
+            try {
+                peer.ws.send(data);
+                return true;
+            } catch (err) {
+                console.warn(`[P2P] Targeted send to ${peerId} failed:`, err.message);
+                return false;
+            }
+        }
+        if (peer.ws.readyState === WebSocket.CONNECTING) {
+            peer.queue.push(data);
+            return true;
+        }
+        return false;
     }
 
     broadcastToMesh(msg) {

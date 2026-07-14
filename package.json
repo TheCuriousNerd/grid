@@ -17,6 +17,8 @@
         "test:widgets": "node --test test/widget-manager.test.mjs",
         "test:windows": "node --test test/window-manager.test.mjs",
         "test:objects": "node --test test/objects-menu.test.mjs",
+        "test:files": "node --test test/file-manager.test.mjs",
+        "test:storage": "GRID_DISABLE_P2P=true node --test test/storage-large-files.test.mjs",
         "test:spaces": "node --test test/space-saves.test.mjs",
         "build": "vite build",
         "preview": "vite preview",
