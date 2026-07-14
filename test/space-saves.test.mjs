@@ -952,6 +952,43 @@ test('animation loop property patches share the transform persistence boundary',
     assert.equal(loopUpdates, 1);
 });
 
+test('directory child metadata patches persist and synchronize explicitly', async () => {
+    const harness = createHarness();
+    const folder = makeEntity('folder', 'core:directory', {
+        children: [{ cid: 'gif', name: 'animation.gif', loopAnimation: true }]
+    });
+    folder.children = folder.data.children;
+    let refreshes = 0;
+    folder.setChildren = function setChildren(children) {
+        this.children.splice(0, this.children.length, ...children);
+        refreshes++;
+    };
+    harness.addEntity(folder);
+
+    let outgoing = null;
+    harness.manager._broadcastEntityDelta = (action, payload) => {
+        outgoing = { action, payload: clone(payload) };
+    };
+    delete folder.children[0].loopAnimation;
+    harness.manager.commitEntityTransform(folder.id);
+    assert.equal(outgoing.action, 'move');
+    assert.deepEqual(outgoing.payload.properties, {
+        directoryChildren: [{ cid: 'gif', name: 'animation.gif' }]
+    });
+
+    await harness.manager._applyDeltaLive({
+        action: 'move',
+        entityId: folder.id,
+        properties: {
+            directoryChildren: [{ cid: 'gif', name: 'animation.gif', loopAnimation: false }]
+        }
+    }, PERSONAL_LAYER);
+    assert.deepEqual(folder.data.children, [
+        { cid: 'gif', name: 'animation.gif', loopAnimation: false }
+    ]);
+    assert.equal(refreshes, 1);
+});
+
 test('a failed signed delta does not advance the accepted revision', async () => {
     const harness = createHarness({
         currentUserKey: VISITOR_KEY,

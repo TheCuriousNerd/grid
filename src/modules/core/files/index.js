@@ -8,13 +8,18 @@ const LOOP_METHODS = [
     'animationLoops',
     'applyAnimationLoop',
     '_reloadImagePreview',
-    '_loadImagePreview'
+    '_loadImagePreview',
+    '_createAnimatedWorldTexture',
+    '_mountAnimatedImageSource',
+    '_updateAnimatedImageTexture',
+    '_decodeAnimatedImageFrame',
+    '_disposeImagePreview'
 ];
 
 // File entities intentionally survive a core.files reload. Refresh the small
 // method surface needed by the loop feature so already-spawned videos/GIFs do
 // not keep the previous module definition's behavior.
-function refreshAnimationLoopBehavior(entity) {
+export function refreshAnimationLoopBehavior(entity) {
     if (entity?.type !== 'core:file') return false;
     for (const method of LOOP_METHODS) {
         entity[method] = FileEntity.prototype[method];
