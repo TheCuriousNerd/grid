@@ -1170,6 +1170,40 @@ test('animation loop property patches share the transform persistence boundary',
     assert.equal(loopUpdates, 1);
 });
 
+test('GIF speed and bezel property patches share persistence and live sync', async () => {
+    const harness = createHarness();
+    const gif = makeEntity('styled-gif', 'core:file', {
+        name: 'animation.gif',
+        mimeType: 'image/gif',
+        animationSpeed: 2,
+        showBezel: false
+    });
+    let bezelUpdates = 0;
+    gif.applyBezelVisibility = () => { bezelUpdates++; };
+    harness.addEntity(gif);
+
+    let outgoing = null;
+    harness.manager._broadcastEntityDelta = (action, payload) => {
+        outgoing = { action, payload: clone(payload) };
+    };
+    harness.manager.commitEntityTransform(gif.id);
+    assert.equal(outgoing.action, 'move');
+    assert.deepEqual(outgoing.payload.properties, {
+        modelUpAxis: null,
+        animationSpeed: 2,
+        showBezel: false
+    });
+
+    await harness.manager._applyDeltaLive({
+        action: 'move',
+        entityId: gif.id,
+        properties: { animationSpeed: 0.5, showBezel: true }
+    }, PERSONAL_LAYER);
+    assert.equal(gif.data.animationSpeed, 0.5);
+    assert.equal(gif.data.showBezel, true);
+    assert.equal(bezelUpdates, 1);
+});
+
 test('directory child metadata patches persist and synchronize explicitly', async () => {
     const harness = createHarness();
     const folder = makeEntity('folder', 'core:directory', {

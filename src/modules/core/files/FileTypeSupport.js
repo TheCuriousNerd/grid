@@ -134,6 +134,15 @@ export function isLoopableAnimationType(mimeType, filename) {
     return resolveMimeType(mimeType, filename).startsWith('video/') || isGifType(mimeType, filename);
 }
 
+// GIF playback speed is stored as a multiplier. Keep the accepted range
+// bounded so synchronized or hand-edited metadata cannot create a runaway
+// decoder loop, while still allowing useful slow-motion and fast playback.
+export function normalizeAnimationSpeed(value) {
+    const speed = Number(value);
+    if (!Number.isFinite(speed)) return 1;
+    return Math.min(8, Math.max(0.1, speed));
+}
+
 export function is3DModelType(mimeType, filename) {
     const resolved = resolveMimeType(mimeType, filename);
     return resolved.startsWith('model/') || MODEL_EXTENSIONS.has(extensionOf(filename));

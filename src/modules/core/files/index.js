@@ -1,12 +1,21 @@
 import { FileManager } from './FileManager.js';
 import { FileEntity } from './entities/FileEntity.js';
 import { DirectoryEntity } from './entities/DirectoryEntity.js';
-import { applyModelOrientationToEntity, isLoopableAnimationType } from './FileTypeSupport.js';
+import {
+    applyModelOrientationToEntity,
+    isGifType,
+    isLoopableAnimationType,
+    normalizeAnimationSpeed
+} from './FileTypeSupport.js';
 
-const LOOP_METHODS = [
+const FILE_VISUAL_METHODS = [
     'supportsAnimationLoop',
     'animationLoops',
+    'animationSpeed',
     'applyAnimationLoop',
+    'supportsBezel',
+    'bezelVisible',
+    'applyBezelVisibility',
     '_reloadImagePreview',
     '_loadImagePreview',
     '_createAnimatedWorldTexture',
@@ -16,20 +25,30 @@ const LOOP_METHODS = [
     '_disposeImagePreview'
 ];
 
-// File entities intentionally survive a core.files reload. Refresh the small
-// method surface needed by the loop feature so already-spawned videos/GIFs do
-// not keep the previous module definition's behavior.
-export function refreshAnimationLoopBehavior(entity) {
+// File entities intentionally survive a core.files reload. Refresh the visual
+// behavior surface so already-spawned images, videos, and GIFs do not keep the
+// previous module definition's loop, speed, or bezel behavior.
+export function refreshFileVisualBehavior(entity) {
     if (entity?.type !== 'core:file') return false;
-    for (const method of LOOP_METHODS) {
+    for (const method of FILE_VISUAL_METHODS) {
         entity[method] = FileEntity.prototype[method];
     }
     if (isLoopableAnimationType(entity.data?.mimeType, entity.data?.name)
         && entity.data.loopAnimation === undefined) {
         entity.data.loopAnimation = false;
     }
+    if (isGifType(entity.data?.mimeType, entity.data?.name)) {
+        entity.data.animationSpeed = normalizeAnimationSpeed(entity.data.animationSpeed);
+    }
+    if (entity.supportsBezel() && entity.data.showBezel === undefined) {
+        entity.data.showBezel = true;
+    }
     return true;
 }
+
+// Retain the existing export for callers/tests written against the first GIF
+// hot-reload implementation.
+export const refreshAnimationLoopBehavior = refreshFileVisualBehavior;
 
 export default {
     async onLoad(grid, ctx) {
@@ -94,8 +113,9 @@ export default {
         for (const entity of entities?.api?.getAll?.() || []) {
             if (entity?.type === 'core:file') {
                 applyModelOrientationToEntity(entity);
-                refreshAnimationLoopBehavior(entity);
+                refreshFileVisualBehavior(entity);
                 if (!entity._previewLoading) entity.applyAnimationLoop();
+                entity.applyBezelVisibility();
             }
         }
 
@@ -125,6 +145,8 @@ export default {
         this.api.getDownloadCachePolicy = this.api.getDownloadCachePolicy.bind(this);
         this.api.setDownloadCachePolicy = this.api.setDownloadCachePolicy.bind(this);
         this.api.applyAnimationLoop = this.api.applyAnimationLoop.bind(this);
+        this.api.applyAnimationSpeed = this.api.applyAnimationSpeed.bind(this);
+        this.api.applyBezelVisibility = this.api.applyBezelVisibility.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
     },
@@ -262,8 +284,25 @@ export default {
         // survived a core.files hot reload with an older prototype.
         applyAnimationLoop(fileId) {
             const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
-            if (!refreshAnimationLoopBehavior(entity)) return false;
+            if (!refreshFileVisualBehavior(entity)) return false;
             entity.applyAnimationLoop();
+            return true;
+        },
+
+        // Speed takes effect in the GIF frame scheduler. Refreshing the
+        // behavior is sufficient and avoids restarting the animation while a
+        // Properties slider is being dragged.
+        applyAnimationSpeed(fileId) {
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+            if (!refreshFileVisualBehavior(entity)) return false;
+            entity.data.animationSpeed = normalizeAnimationSpeed(entity.data.animationSpeed);
+            return true;
+        },
+
+        applyBezelVisibility(fileId) {
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+            if (!refreshFileVisualBehavior(entity)) return false;
+            entity.applyBezelVisibility();
             return true;
         },
 

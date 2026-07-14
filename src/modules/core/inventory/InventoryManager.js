@@ -1,15 +1,18 @@
 import * as THREE from 'three';
 import {
     getDefaultModelUpAxis,
-    getPortableModelUpAxis
+    getPortableModelUpAxis,
+    isGifType,
+    normalizeAnimationSpeed
 } from '../files/FileTypeSupport.js';
 
 /**
  * InventoryManager - a per-user, cross-space stash of files and folders.
  *
  * Items use the same child-metadata shape as DirectoryEntity children
- * ({ cid, name, isDirectory, size, mimeType, modelUpAxis, loopAnimation, hash, lastModified, children,
- * origin }), so world folders and the inventory can exchange contents
+ * ({ cid, name, isDirectory, size, mimeType, modelUpAxis, loopAnimation,
+ * animationSpeed, showBezel, hash, lastModified, children, origin }), so
+ * world folders and the inventory can exchange contents
  * losslessly: capturing a world entity stores its metadata here and removes
  * the entity; placing an item spawns an identical entity back into the
  * space. Bytes stay in the content-addressed blob store throughout — the
@@ -368,6 +371,11 @@ export class InventoryManager {
             );
             if (modelUpAxis) meta.modelUpAxis = modelUpAxis;
             if (data.loopAnimation === true) meta.loopAnimation = true;
+            if (isGifType(data.mimeType, meta.name)
+                && normalizeAnimationSpeed(data.animationSpeed) !== 1) {
+                meta.animationSpeed = normalizeAnimationSpeed(data.animationSpeed);
+            }
+            if (data.showBezel === false) meta.showBezel = false;
             meta.hash = data.hash || null;
             meta.lastModified = data.lastModified;
         }
@@ -539,6 +547,10 @@ export class InventoryManager {
                     mimeType: prepared.mimeType,
                     ...(modelUpAxis ? { modelUpAxis } : {}),
                     ...(prepared.loopAnimation === true ? { loopAnimation: true } : {}),
+                    ...(prepared.animationSpeed !== undefined
+                        ? { animationSpeed: prepared.animationSpeed }
+                        : {}),
+                    ...(prepared.showBezel === false ? { showBezel: false } : {}),
                     hash: prepared.hash || null,
                     lastModified: prepared.lastModified,
                     owner: prepared.owner || (holdsBytes ? myKey : (meta.owner || myKey)),
