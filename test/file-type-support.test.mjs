@@ -157,7 +157,7 @@ test('model, media, and generic files have no implicit double-click action', () 
     }
 });
 
-test('an explicit double-click action still overrides the inert default', () => {
+test('explicit non-model double-click actions still override the inert default', () => {
     const media = makeInteractionEntity({
         name: 'song.mp3',
         mimeType: 'audio/mpeg',
@@ -167,14 +167,25 @@ test('an explicit double-click action still overrides the inert default', () => 
     assert.equal(media.calls.play, 1);
     assert.equal(media.calls.open, 0);
 
+    const archive = makeInteractionEntity({
+        name: 'archive.zip',
+        mimeType: 'application/zip',
+        dblClickAction: 'external'
+    });
+    archive.entity.onInteract({ type: 'dblclick' });
+    assert.equal(archive.calls.open, 1);
+    assert.equal(archive.calls.play, 0);
+});
+
+test('3D models ignore persisted double-click overrides', () => {
     const model = makeInteractionEntity({
         name: 'scene.glb',
         mimeType: 'model/gltf-binary',
         dblClickAction: 'external'
     });
+
     model.entity.onInteract({ type: 'dblclick' });
-    assert.equal(model.calls.open, 1);
-    assert.equal(model.calls.play, 0);
+    assert.deepEqual(model.calls, { open: 0, play: 0, emitted: [] });
 });
 
 test('unknown explicit double-click actions are inert', () => {
@@ -186,6 +197,17 @@ test('unknown explicit double-click actions are inert', () => {
 
     malformed.entity.onInteract({ type: 'dblclick' });
     assert.deepEqual(malformed.calls, { open: 0, play: 0, emitted: [] });
+});
+
+test('persisted actions that do not apply to the file type are inert', () => {
+    const media = makeInteractionEntity({
+        name: 'song.mp3',
+        mimeType: 'audio/mpeg',
+        dblClickAction: 'viewer'
+    });
+
+    media.entity.onInteract({ type: 'dblclick' });
+    assert.deepEqual(media.calls, { open: 0, play: 0, emitted: [] });
 });
 
 test('directories toggle only on double-click', () => {

@@ -12,7 +12,13 @@ import {
     sortObjectMenuEntities
 } from '../src/modules/core/ui/ObjectsMenu.js';
 import { ContextMenu } from '../src/modules/core/ui/ContextMenu.js';
-import { WorldInteractions, getGoToPose } from '../src/modules/core/ui/WorldInteractions.js';
+import {
+    WorldInteractions,
+    getDefaultFileDoubleClickAction,
+    getFileDoubleClickAction,
+    getFileDoubleClickActions,
+    getGoToPose
+} from '../src/modules/core/ui/WorldInteractions.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 
@@ -611,6 +617,101 @@ test('Go To frames the entity from the current side and looks at its center', ()
     assert.ok(forward.distanceTo(towardTarget) < 1e-9);
     assert.deepEqual(scene.velocity.toArray(), [0, 0, 0]);
     assert.deepEqual(scene.freeLookDelta, { x: 0, y: 0 });
+});
+
+test('model double-click policy ignores stale methods and legacy overrides', () => {
+    const model = {
+        id: 'legacy-model',
+        type: 'core:file',
+        data: {
+            name: 'legacy.glb',
+            mimeType: 'model/gltf-binary',
+            dblClickAction: 'external'
+        }
+    };
+
+    assert.deepEqual(getFileDoubleClickActions(model), ['none']);
+    assert.equal(getDefaultFileDoubleClickAction(model), 'none');
+    assert.equal(getFileDoubleClickAction(model), 'none');
+
+    let modelInteractions = 0;
+    model.onInteract = () => { modelInteractions += 1; };
+    const folder = {
+        id: 'folder',
+        type: 'core:directory',
+        data: {},
+        onInteract: () => { folder.interactions += 1; },
+        interactions: 0
+    };
+    let current = model;
+    const interactions = new WorldInteractions({
+        modules: {
+            get: (id) => id === 'core.entities'
+                ? { api: { get: () => current } }
+                : null
+        }
+    });
+
+    interactions._onEntityDoubleClick({ entityId: model.id });
+    assert.equal(modelInteractions, 0);
+
+    current = folder;
+    interactions._onEntityDoubleClick({ entityId: folder.id });
+    assert.equal(folder.interactions, 1);
+});
+
+test('runtime double-click policy bypasses stale file defaults', () => {
+    const calls = [];
+    const makeFile = (data, methods = {}) => ({
+        id: data.name,
+        type: 'core:file',
+        data,
+        // Simulate the pre-change instance method that survived core.files HMR.
+        onInteract: () => calls.push(`stale:${data.name}`),
+        ...methods
+    });
+    const media = makeFile({ name: 'song.mp3', mimeType: 'audio/mpeg' }, {
+        togglePlayback: () => calls.push('play')
+    });
+    const generic = makeFile({ name: 'archive.zip', mimeType: 'application/zip' }, {
+        open: () => calls.push('open')
+    });
+    const external = makeFile({
+        name: 'explicit.zip',
+        mimeType: 'application/zip',
+        dblClickAction: 'external'
+    }, { open: () => calls.push('external') });
+    let current = media;
+    const interactions = new WorldInteractions({
+        modules: {
+            get: () => ({ api: { get: () => current } }),
+            emit: () => calls.push('viewer')
+        }
+    });
+
+    interactions._onEntityDoubleClick({ entityId: media.id });
+    current = generic;
+    interactions._onEntityDoubleClick({ entityId: generic.id });
+    current = external;
+    interactions._onEntityDoubleClick({ entityId: external.id });
+
+    assert.deepEqual(calls, ['external']);
+});
+
+test('stale file objects still receive type-appropriate double-click choices', () => {
+    const media = {
+        type: 'core:file',
+        data: { name: 'clip.mp4', mimeType: 'video/mp4' }
+    };
+    const generic = {
+        type: 'core:file',
+        data: { name: 'archive.zip', mimeType: 'application/zip' }
+    };
+
+    assert.deepEqual(getFileDoubleClickActions(media), ['none', 'play', 'external']);
+    assert.equal(getFileDoubleClickAction(media), 'none');
+    assert.deepEqual(getFileDoubleClickActions(generic), ['none', 'external']);
+    assert.equal(getFileDoubleClickAction(generic), 'none');
 });
 
 test('spawn refresh waits for spaces to record layer membership', async (t) => {
