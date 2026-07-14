@@ -1174,17 +1174,18 @@ export class FileEntity extends Entity {
     }
 
     // What double-click does when the object carries no explicit choice
-    // (data.dblClickAction, settable in Properties): images toggle their
-    // low-res privacy state, in-space-viewable documents open in a window,
-    // media plays in-world, everything else opens in a browser tab.
+    // (data.dblClickAction, settable in Properties). Only file types with a
+    // deliberate in-world double-click affordance get a default: images
+    // toggle their privacy state and viewable documents open in a window.
+    // Media has its own controls, and models/other files remain inert unless
+    // the user explicitly chooses an action.
     defaultDblClickAction() {
         const mime = (this.data.mimeType || '').toLowerCase();
         if (mime.startsWith('image/')) return 'hide';
         if (mime.startsWith('text/') || mime === 'application/json' || mime === 'application/pdf') {
             return 'viewer';
         }
-        if (this.isMediaFile()) return 'play';
-        return 'external';
+        return 'none';
     }
 
     onInteract(event) {
@@ -1205,12 +1206,12 @@ export class FileEntity extends Entity {
             this.togglePlayback();
             return;
         }
-        // External: open() resolves bytes from memory or the persistent
-        // store and falls back to a peer transfer — so a file whose bytes
-        // we already hold (e.g. a folder child before its async state
-        // upgrade lands) opens on the first double-click. Genuinely remote
-        // files start downloading instead.
-        this.open();
+        if (action === 'external') {
+            // open() resolves bytes from memory or the persistent store and
+            // falls back to a peer transfer. This only runs when external
+            // opening was explicitly selected for this object.
+            this.open();
+        }
     }
 
     async open() {

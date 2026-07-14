@@ -604,9 +604,9 @@ export class WorldInteractions {
             items.push({
                 label: isLocal ? 'Open' : 'Download',
                 icon: isLocal ? '📄' : '⬇️',
-                action: () => isLocal
-                    ? entity.open?.()
-                    : entity.onInteract?.({ type: 'dblclick' })
+                // This is an explicit action, independent of the object's
+                // configured/default double-click behavior.
+                action: () => entity.open?.()
             });
         }
 
@@ -1557,12 +1557,13 @@ export class WorldInteractions {
         if (entity.type === 'core:file' && typeof entity.defaultDblClickAction === 'function') {
             const mime = (entity.data.mimeType || '').toLowerCase();
             const labels = {
+                none: 'Do nothing',
                 hide: 'Hide / show image',
                 viewer: 'Open in space',
                 play: 'Play / pause',
                 external: 'Open externally'
             };
-            const actions = [];
+            const actions = ['none'];
             if (mime.startsWith('image/')) actions.push('hide');
             if (mime.startsWith('image/') || mime.startsWith('text/') ||
                 mime === 'application/json' || mime === 'application/pdf') {

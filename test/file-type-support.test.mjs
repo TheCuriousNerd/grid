@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import * as THREE from 'three';
+import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import {
     getMimeType,
@@ -102,4 +103,99 @@ test('image planes contain portrait and landscape images without stretching', ()
     entity._fitImagePlane({ naturalWidth: 900, naturalHeight: 1600 });
     assert.ok(entity.imagePlane.scale.x < 1);
     assert.equal(entity.imagePlane.scale.y, 1);
+});
+
+function makeInteractionEntity(data) {
+    const calls = { open: 0, play: 0, emitted: [] };
+    const entity = Object.create(FileEntity.prototype);
+    entity.id = 'file-1';
+    entity.data = data;
+    entity.imagePlane = null;
+    entity.grid = {
+        modules: {
+            emit(event, payload) {
+                calls.emitted.push({ event, payload });
+            }
+        }
+    };
+    entity.open = () => { calls.open += 1; };
+    entity.togglePlayback = () => { calls.play += 1; };
+    return { entity, calls };
+}
+
+test('only specific file types have an implicit double-click action', () => {
+    const cases = [
+        [{ name: 'photo.png', mimeType: 'image/png' }, 'hide'],
+        [{ name: 'notes.txt', mimeType: 'text/plain' }, 'viewer'],
+        [{ name: 'data.json', mimeType: 'application/json' }, 'viewer'],
+        [{ name: 'report.pdf', mimeType: 'application/pdf' }, 'viewer'],
+        [{ name: 'scene.glb', mimeType: 'model/gltf-binary' }, 'none'],
+        [{ name: 'song.mp3', mimeType: 'audio/mpeg' }, 'none'],
+        [{ name: 'clip.mp4', mimeType: 'video/mp4' }, 'none'],
+        [{ name: 'payload.bin', mimeType: 'application/octet-stream' }, 'none']
+    ];
+
+    for (const [data, expected] of cases) {
+        const entity = Object.create(FileEntity.prototype);
+        entity.data = data;
+        assert.equal(entity.defaultDblClickAction(), expected, data.name);
+    }
+});
+
+test('model, media, and generic files have no implicit double-click action', () => {
+    const files = [
+        { name: 'scene.glb', mimeType: 'model/gltf-binary' },
+        { name: 'song.mp3', mimeType: 'audio/mpeg' },
+        { name: 'clip.mp4', mimeType: 'video/mp4' },
+        { name: 'archive.zip', mimeType: 'application/zip' }
+    ];
+
+    for (const data of files) {
+        const { entity, calls } = makeInteractionEntity(data);
+        entity.onInteract({ type: 'dblclick' });
+        assert.deepEqual(calls, { open: 0, play: 0, emitted: [] }, data.name);
+    }
+});
+
+test('an explicit double-click action still overrides the inert default', () => {
+    const media = makeInteractionEntity({
+        name: 'song.mp3',
+        mimeType: 'audio/mpeg',
+        dblClickAction: 'play'
+    });
+    media.entity.onInteract({ type: 'dblclick' });
+    assert.equal(media.calls.play, 1);
+    assert.equal(media.calls.open, 0);
+
+    const model = makeInteractionEntity({
+        name: 'scene.glb',
+        mimeType: 'model/gltf-binary',
+        dblClickAction: 'external'
+    });
+    model.entity.onInteract({ type: 'dblclick' });
+    assert.equal(model.calls.open, 1);
+    assert.equal(model.calls.play, 0);
+});
+
+test('unknown explicit double-click actions are inert', () => {
+    const malformed = makeInteractionEntity({
+        name: 'scene.glb',
+        mimeType: 'model/gltf-binary',
+        dblClickAction: 'not-a-real-action'
+    });
+
+    malformed.entity.onInteract({ type: 'dblclick' });
+    assert.deepEqual(malformed.calls, { open: 0, play: 0, emitted: [] });
+});
+
+test('directories toggle only on double-click', () => {
+    const directory = Object.create(DirectoryEntity.prototype);
+    let toggleCount = 0;
+    directory.toggleExpanded = () => { toggleCount += 1; };
+
+    directory.onInteract({ type: 'click' });
+    assert.equal(toggleCount, 0);
+
+    directory.onInteract({ type: 'dblclick' });
+    assert.equal(toggleCount, 1);
 });
