@@ -505,6 +505,9 @@ export class InventoryManager {
         const spawned = [];
         for (let i = 0; i < metas.length; i++) {
             const meta = metas[i];
+            const prepared = files?.api?.prepareManifestForCurrentSpace
+                ? await files.api.prepareManifestForCurrentSpace(meta)
+                : meta;
             const pos = {
                 x: base.x + (i % 4) * 1.2,
                 y: base.y,
@@ -512,35 +515,34 @@ export class InventoryManager {
             };
 
             let entity = null;
-            if (meta.isDirectory) {
+            if (prepared.isDirectory) {
                 entity = await entities.api.spawn('core:directory', {
                     position: pos,
-                    name: meta.name,
-                    origin: meta.origin || 'grid',
-                    children: JSON.parse(JSON.stringify(meta.children || [])),
-                    owner: meta.owner || myKey,
+                    name: prepared.name,
+                    origin: prepared.origin || 'grid',
+                    children: JSON.parse(JSON.stringify(prepared.children || [])),
+                    owner: prepared.owner || myKey,
                     expanded: false
                 });
             } else {
                 // If we hold the bytes, we are the provider now; otherwise
                 // keep the original owner so peer transfer still has a source.
-                const modelUpAxis = meta.modelUpAxis
-                    ?? getDefaultModelUpAxis(meta.mimeType, meta.name);
-                const holdsBytes = meta.hash
-                    ? await files?.api?.hasBlobFor?.(meta.hash)
+                const modelUpAxis = prepared.modelUpAxis
+                    ?? getDefaultModelUpAxis(prepared.mimeType, prepared.name);
+                const holdsBytes = prepared.hash
+                    ? await files?.api?.hasBlobFor?.(prepared.hash)
                     : false;
                 entity = await entities.api.spawn('core:file', {
                     position: pos,
-                    name: meta.name,
-                    size: meta.size,
-                    mimeType: meta.mimeType,
-                    ...(modelUpAxis
-                        ? { modelUpAxis }
-                        : {}),
-                    ...(meta.loopAnimation === true ? { loopAnimation: true } : {}),
-                    hash: meta.hash || null,
-                    lastModified: meta.lastModified,
-                    owner: holdsBytes ? myKey : (meta.owner || myKey)
+                    name: prepared.name,
+                    size: prepared.size,
+                    mimeType: prepared.mimeType,
+                    ...(modelUpAxis ? { modelUpAxis } : {}),
+                    ...(prepared.loopAnimation === true ? { loopAnimation: true } : {}),
+                    hash: prepared.hash || null,
+                    lastModified: prepared.lastModified,
+                    owner: prepared.owner || (holdsBytes ? myKey : (meta.owner || myKey)),
+                    shareCapability: prepared.shareCapability || null
                 });
             }
 
@@ -601,31 +603,37 @@ export class InventoryManager {
     }
 
     async openItem(meta) {
-        const blob = await this.ensureItemBlob(meta);
-        if (!blob) {
+        const files = this.grid.modules.get('core.files');
+        const available = await files?.api?.hasBlobFor?.(meta?.hash);
+        const directUrl = available ? files?.api?.getBlobUrl?.(meta.hash) : null;
+        if (!directUrl) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 `No local copy of ${meta.name} — place it in the world to download it`, 3500);
             return false;
         }
-        window.open(URL.createObjectURL(blob), '_blank');
+        // The storage URL streams/ranges the file; never materialize a giant
+        // inventory item as a renderer-owned Blob merely to open it.
+        window.open(directUrl, '_blank');
         return true;
     }
 
     async saveToDisk(meta) {
-        const blob = await this.ensureItemBlob(meta);
-        if (!blob) {
+        const files = this.grid.modules.get('core.files');
+        const available = await files?.api?.hasBlobFor?.(meta?.hash);
+        const directUrl = available
+            ? files?.api?.getBlobUrl?.(meta.hash, { downloadName: meta.name || 'file' })
+            : null;
+        if (!directUrl) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 `No local copy of ${meta.name} to save`, 3000);
             return false;
         }
-        const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
-        a.href = url;
+        a.href = directUrl;
         a.download = meta.name || 'file';
         document.body.appendChild(a);
         a.click();
         a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 10000);
         return true;
     }
 }

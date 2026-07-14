@@ -1,23 +1,134 @@
 import { getDefaultModelUpAxis, resolveMimeType } from './FileTypeSupport.js';
 
-const TRANSFER_CHUNK_BYTES = 48 * 1024;
-const TRANSFER_TIMEOUT_MS = 30000;
-// Safety cap when ingesting a dropped OS folder — protects against
-// accidentally dropping something like node_modules into the space.
-const MAX_DIR_INGEST_FILES = 500;
+// Large enough to keep per-file chunk maps compact (a 1 TiB file is ~262k
+// chunks) while keeping each in-flight allocation bounded. The transport is
+// still JSON/base64 for compatibility; durable partial storage means a later
+// binary transport can replace it without changing the UI/API contract.
+const TRANSFER_CHUNK_BYTES = 4 * 1024 * 1024;
+// This is an inactivity deadline, refreshed after every valid manifest/chunk.
+// Five minutes keeps a 4 MiB pull viable on very slow links without allowing a
+// silent peer to hold renderer/provider state forever.
+const TRANSFER_TIMEOUT_MS = 5 * 60 * 1000;
+const TRANSFER_PROGRESS_EVENT_MS = 100;
+// Match the provider's per-peer upload bound so a normal queue from one owner
+// does not turn the third item into a busy/rate-limit failure.
+const MAX_CONCURRENT_AUTO_DOWNLOADS = 2;
+const MAX_CONCURRENT_LOCAL_INGESTS = 2;
+// Provider-side abuse bounds. An upload occupies one slot from its signed
+// manifest request until cancellation/timeout; the pull protocol still keeps
+// only one chunk in flight per upload.
+const MAX_ACTIVE_UPLOADS = 8;
+const MAX_ACTIVE_UPLOADS_PER_PEER = 2;
+const UPLOAD_REAUTHORIZE_MS = 5000;
+const FILE_FETCH_RATE_WINDOW_MS = 10000;
+const MAX_FILE_FETCH_REQUESTS_PER_WINDOW = 12;
+const FILE_DATA_POLICY_KEY = 'fileDataPolicy:v1';
+const FILE_TRANSFER_METRICS_KEY = 'fileTransferMetrics:v1';
+const MIB = 1024 * 1024;
+const GIB = 1024 * MIB;
+const MAX_CLEANUP_DAYS = 36500;
 
+export const DEFAULT_FILE_DATA_POLICY = Object.freeze({
+    autoDownload: 'never', // never | small | always
+    autoDownloadMaxBytes: 25 * MIB,
+    remoteCacheCapBytes: 5 * GIB,
+    cleanupAfterDays: 30,
+    // Referencing avoids a second managed copy, but the original path must
+    // remain readable and unchanged. Keep the durable-copy behavior as the
+    // default. Folder imports cannot safely carry native path authority across
+    // Chromium's independent directory traversal, so threshold-sized children
+    // are skipped and must be dropped directly instead.
+    referenceLargeLocalFiles: false,
+    localReferenceThresholdBytes: 1 * GIB
+});
+
+function finiteNonNegative(value, fallback) {
+    const number = Number(value);
+    return Number.isFinite(number) && number >= 0 ? number : fallback;
+}
+
+function safeNonNegativeInteger(value, fallback, max = Number.MAX_SAFE_INTEGER) {
+    const number = Number(value);
+    return Number.isFinite(number) && number >= 0
+        ? Math.min(max, Math.floor(number))
+        : fallback;
+}
+
+export function normalizeFileDataPolicy(value = {}) {
+    const autoDownload = ['never', 'small', 'always'].includes(value?.autoDownload)
+        ? value.autoDownload
+        : DEFAULT_FILE_DATA_POLICY.autoDownload;
+    return {
+        autoDownload,
+        autoDownloadMaxBytes: safeNonNegativeInteger(
+            value?.autoDownloadMaxBytes,
+            DEFAULT_FILE_DATA_POLICY.autoDownloadMaxBytes),
+        remoteCacheCapBytes: safeNonNegativeInteger(
+            value?.remoteCacheCapBytes,
+            DEFAULT_FILE_DATA_POLICY.remoteCacheCapBytes),
+        cleanupAfterDays: safeNonNegativeInteger(
+            value?.cleanupAfterDays,
+            DEFAULT_FILE_DATA_POLICY.cleanupAfterDays,
+            MAX_CLEANUP_DAYS),
+        referenceLargeLocalFiles: value?.referenceLargeLocalFiles === true,
+        localReferenceThresholdBytes: safeNonNegativeInteger(
+            value?.localReferenceThresholdBytes,
+            DEFAULT_FILE_DATA_POLICY.localReferenceThresholdBytes)
+    };
+}
 export class FileManager {
     constructor(grid) {
         this.grid = grid;
         this.files = new Map(); // fileId -> file metadata
         this.blobsByHash = new Map(); // hash -> Blob (local provider store + download cache)
         this.transfers = new Map(); // requestId -> transfer state
+        this.transfersByHash = new Map(); // hash -> current/recent transfer state
+        this.persistedPartialsByHash = new Map(); // hash -> compact server status after restart/reload
+        this.activeUploads = new Map(); // requestId -> provider-side cancellation state
+        this._uploadRequestRates = new Map(); // verified public key -> request timestamps
+        this.localIngests = new Map(); // fileId -> local upload/preparation state
+        this.pendingDirectorySpawns = new Map(); // dirId -> reload-adoptable entity spawn
+        this._localIngestDraining = false;
+        this.autoDownloadQueue = new Map(); // fileId -> compact queued transfer state
+        this._autoDownloadDraining = false;
         this.eventListeners = new Map();
+        this.policy = { ...DEFAULT_FILE_DATA_POLICY };
+        this.metrics = {
+            session: { uploaded: 0, downloaded: 0, wireUploaded: 0, wireDownloaded: 0 },
+            lifetime: { uploaded: 0, downloaded: 0, wireUploaded: 0, wireDownloaded: 0 }
+        };
+        this._rateSamples = [];
+        this._metricsPersistTimer = null;
+        this._downloadReservations = new Map(); // hash -> bytes not yet represented in storage stats
+        this._admissionTail = Promise.resolve();
+        this._destroyed = false;
+        this._reloading = false;
+        this._lifecycleAbort = new AbortController();
     }
 
     async init() {
+        const storage = this.grid.modules.get('core.storage');
+        this.policy = normalizeFileDataPolicy(storage?.api?.get?.(
+            FILE_DATA_POLICY_KEY,
+            DEFAULT_FILE_DATA_POLICY));
+        const lifetime = storage?.api?.get?.(FILE_TRANSFER_METRICS_KEY, {}) || {};
+        for (const key of Object.keys(this.metrics.lifetime)) {
+            this.metrics.lifetime[key] = finiteNonNegative(lifetime[key], 0);
+        }
+        const catalog = await storage?.api?.getBlobStats?.({ details: true });
+        this._replacePersistedPartials(catalog?.partials);
         this._setupDragDrop();
         this._setupTransferHandlers();
+        for (const [fileId, file] of this.files) {
+            if (!file?.preparing || !file?.blob) continue;
+            if (file.spawnPromise) this._adoptPendingFileSpawn(fileId, file);
+            else this._queueLocalIngest(fileId, file.blob);
+        }
+        for (const pending of this.pendingDirectorySpawns.values()) {
+            this._adoptPendingDirectorySpawn(pending);
+        }
+        void this._drainLocalIngestQueue();
+        void this._drainAutoDownloadQueue();
 
         // Prune orphaned blobs once per boot, after layer restore has settled.
         this.gcTimer = setTimeout(() => {
@@ -30,11 +141,27 @@ export class FileManager {
     // Collect every content hash still referenced by a file entity —
     // persisted layers, live entities, and this session's in-memory cache —
     // and let the server delete the rest.
-    async _runBlobGC() {
+    async _runBlobGC(rollbackCandidates = [], excludedIngest = null) {
         const storage = this.grid.modules.get('core.storage');
         if (!storage?.api?.gcBlobs) return;
 
         const keep = new Set(this.blobsByHash.keys());
+
+        // Ingests publish their entity manifests only at the commit boundary.
+        // Protect storage steps already completed by another pending ingest so
+        // cancelling the creator of a deduplicated hash cannot delete bytes a
+        // sibling directory/file is about to commit.
+        for (const file of this.files.values()) {
+            if (this._isValidHash(file?.preparedStorage?.hash)) {
+                keep.add(file.preparedStorage.hash);
+            }
+        }
+        for (const ingest of this.localIngests.values()) {
+            if (ingest === excludedIngest) continue;
+            for (const child of ingest.completedByPath?.values?.() || []) {
+                if (this._isValidHash(child?.hash)) keep.add(child.hash);
+            }
+        }
 
         // Folder contents are stored as nested child metadata on directory
         // entities — their blobs are referenced too.
@@ -82,10 +209,25 @@ export class FileManager {
             return;
         }
 
-        const result = await storage.api.gcBlobs(Array.from(keepFinal));
+        const rollback = Array.from(rollbackCandidates).flatMap((candidate) => (
+            candidate && this._isValidHash(candidate.hash) &&
+            typeof candidate.rollbackToken === 'string' && candidate.rollbackToken.length > 0
+                ? [{ hash: candidate.hash, rollbackToken: candidate.rollbackToken }]
+                : []
+        ));
+        const result = await storage.api.gcBlobs(Array.from(keepFinal), { rollback });
         if (result?.deleted > 0) {
             console.log(`[Files] Blob GC removed ${result.deleted} orphaned blob(s)`);
         }
+    }
+
+    _scheduleStorageRollback(candidate, excludedIngest = null, label = 'File') {
+        if (!candidate || !this._isValidHash(candidate.hash) ||
+            typeof candidate.rollbackToken !== 'string' || !candidate.rollbackToken) return false;
+        this.blobsByHash.delete(candidate.hash);
+        void this._runBlobGC([candidate], excludedIngest)
+            .catch((error) => console.warn(`[Files] ${label} rollback failed:`, error));
+        return true;
     }
 
     // Collect every SHA-256-looking `hash` field anywhere in a JSON tree.
@@ -134,7 +276,23 @@ export class FileManager {
         }
     }
 
-    destroy() {
+    destroy({ reloading = false } = {}) {
+        this._destroyed = true;
+        this._reloading = reloading === true;
+        if (this._reloading) {
+            // The replacement manager will attach its own progress and commit
+            // handlers to these same records. Do not abort a multi-hour local
+            // copy/reference merely because core.files changed implementation.
+            for (const ingest of this.localIngests.values()) {
+                ingest.progressListener = null;
+            }
+        } else {
+            this._lifecycleAbort.abort();
+            this._disposeLocalIngests();
+            this.localIngests.clear();
+            this._disposePendingDirectorySpawns();
+        }
+        this.autoDownloadQueue.clear();
         if (this._dropHandlers) {
             for (const [event, handler] of Object.entries(this._dropHandlers)) {
                 document.removeEventListener(event, handler);
@@ -154,12 +312,115 @@ export class FileManager {
         // Fail in-flight downloads properly so their file entities don't
         // stay stuck showing transfer progress.
         for (const requestId of [...this.transfers.keys()]) {
-            this._failTransfer(requestId, 'files module unloaded');
+            this._failTransfer(requestId, 'files module unloaded', null, { quiet: true });
+        }
+        for (const upload of this.activeUploads.values()) {
+            upload.cancelled = true;
+            clearTimeout(upload.timer);
+        }
+        this.activeUploads.clear();
+        this._uploadRequestRates.clear();
+
+        if (this._metricsPersistTimer) {
+            clearTimeout(this._metricsPersistTimer);
+            this._metricsPersistTimer = null;
+            this.grid.modules.get('core.storage')?.api?.set?.(
+                FILE_TRANSFER_METRICS_KEY,
+                this.metrics.lifetime);
         }
 
         this.dropZone?.remove();
         this.dropZone = null;
         this.eventListeners.clear();
+    }
+
+    _disposeLocalIngests() {
+        const storage = this.grid.modules.get('core.storage')?.api;
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const rollbackKeys = new Set();
+        const rollback = (candidate, ingest, label = 'File') => {
+            if (!candidate?.rollbackToken || !this._isValidHash(candidate.hash)) return;
+            const key = `${candidate.hash}:${candidate.rollbackToken}`;
+            if (rollbackKeys.has(key)) return;
+            rollbackKeys.add(key);
+            this._scheduleStorageRollback(candidate, ingest, label);
+        };
+
+        for (const [fileId, ingest] of this.localIngests) {
+            const fileData = this.files.get(fileId);
+            ingest.state = 'cancelled';
+            ingest.progressListener = null;
+            ingest.controller?.abort?.();
+            spaces?.discardPendingEntity?.(fileId);
+            entities?.remove?.(fileId);
+            // Remove this owner before scheduling rollback. GC intentionally
+            // treats every preparedStorage still in `files` as keep-wins, so
+            // leaving it here would defeat its own generation-token rollback.
+            this.files.delete(fileId);
+
+            if (ingest.kind === 'directory') {
+                for (const candidate of ingest.rollbackCandidates || []) {
+                    rollback(candidate, ingest, 'Directory');
+                }
+                // A backend that ignores AbortSignal can finish its current
+                // child after unload. Re-check the shared candidate list once
+                // the directory worker actually settles.
+                void Promise.resolve(ingest.workPromise).finally(() => {
+                    for (const candidate of ingest.rollbackCandidates || []) {
+                        rollback(candidate, ingest, 'Directory');
+                    }
+                }).catch(() => {});
+            } else {
+                if (fileData?.blob) {
+                    storage?.cancelLocalFileReference?.(fileData.blob, {
+                        referencePath: fileData.referencePath || null,
+                        referenceGrantId: fileData.referenceGrantId || null,
+                        referenceCaptureKey: fileData.referenceCaptureKey || null
+                    });
+                }
+                rollback(fileData?.preparedStorage, ingest);
+                // The storage operation may resolve despite an abort. Its
+                // generation token still gives us a safe, race-proof rollback.
+                void Promise.resolve(ingest.workPromise).then((stored) => {
+                    rollback(stored, ingest);
+                }).catch(() => {});
+            }
+        }
+
+        // A file can still be awaiting entities.spawn and therefore not have
+        // an ingest record yet. A real unload owns cleanup; a hot reload leaves
+        // the promise and File record for the replacement manager to adopt.
+        for (const [fileId, fileData] of [...this.files]) {
+            if (!fileData?.preparing) continue;
+            if (fileData.blob) {
+                storage?.cancelLocalFileReference?.(fileData.blob, {
+                    referencePath: fileData.referencePath || null,
+                    referenceGrantId: fileData.referenceGrantId || null,
+                    referenceCaptureKey: fileData.referenceCaptureKey || null
+                });
+            }
+            spaces?.discardPendingEntity?.(fileId);
+            entities?.remove?.(fileId);
+            void Promise.resolve(fileData.spawnPromise).then(() => {
+                entities?.remove?.(fileId);
+            }).catch(() => {});
+            rollback(fileData.preparedStorage, null);
+            this.files.delete(fileId);
+        }
+    }
+
+    _disposePendingDirectorySpawns() {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const entities = this.grid.modules.get('core.entities')?.api;
+        for (const [dirId, pending] of this.pendingDirectorySpawns) {
+            spaces?.discardPendingEntity?.(dirId);
+            entities?.remove?.(dirId);
+            void Promise.resolve(pending.spawnPromise).then(() => {
+                entities?.remove?.(dirId);
+            }).catch(() => {});
+        }
+        this.pendingDirectorySpawns.clear();
     }
 
     _showDropZone(e) {
@@ -234,12 +495,13 @@ export class FileManager {
     }
 
     async _handleDrop(e) {
-        const items = e.dataTransfer.items;
+        const items = Array.from(e.dataTransfer?.items || []);
         if (!items || items.length === 0) return;
 
-        // Get drop position in 3D space
-        const dropPosition = await this._getDropPosition(e.clientX, e.clientY);
-
+        // Chromium protects the drag data store as soon as event dispatch
+        // returns. Snapshot every entry/File synchronously, before the first
+        // await, or a camera/Three.js lookup can turn a genuine OS drop into
+        // null handles and strand its short-lived Electron path grant.
         const files = [];
         const directories = [];
 
@@ -250,29 +512,52 @@ export class FileManager {
             const entry = item.webkitGetAsEntry?.();
             if (entry) {
                 if (entry.isDirectory) {
-                    directories.push({ entry, position: this._offsetPosition(dropPosition, i) });
+                    directories.push({ entry, itemIndex: i });
                 } else {
                     const file = item.getAsFile();
                     if (file) {
-                        files.push({ file, position: this._offsetPosition(dropPosition, i) });
+                        files.push({
+                            file,
+                            itemIndex: i,
+                            referencePath: entry.fullPath || null,
+                            referenceCaptureKey: `${String(e.timeStamp)}:${i}`
+                        });
                     }
                 }
             } else {
                 const file = item.getAsFile();
                 if (file) {
-                    files.push({ file, position: this._offsetPosition(dropPosition, i) });
+                    files.push({
+                        file,
+                        itemIndex: i,
+                        referenceCaptureKey: `${String(e.timeStamp)}:${i}`
+                    });
                 }
             }
         }
 
+        // The protected handles are now retained; asynchronous world-space
+        // positioning and entity creation are safe from drag-store expiry.
+        const dropPosition = await this._getDropPosition(e.clientX, e.clientY);
+
         // Spawn file entities
-        for (const { file, position } of files) {
-            await this.spawnFileEntity(file, position);
+        for (const {
+            file,
+            itemIndex,
+            referencePath = null,
+            referenceCaptureKey = null
+        } of files) {
+            await this.spawnFileEntity(file, this._offsetPosition(dropPosition, itemIndex), {
+                referenceEligible: true,
+                referencePath,
+                referenceCaptureKey
+            });
         }
 
         // Spawn directory entities
-        for (const { entry, position } of directories) {
-            await this.spawnDirectoryEntity(entry, position);
+        for (const { entry, itemIndex } of directories) {
+            await this.spawnDirectoryEntity(
+                entry, this._offsetPosition(dropPosition, itemIndex));
         }
 
         this._emit('files-dropped', { fileCount: files.length, directoryCount: directories.length });
@@ -320,136 +605,670 @@ export class FileManager {
         };
     }
 
-    async spawnFileEntity(file, position) {
+    async spawnFileEntity(file, position, {
+        referenceEligible = false,
+        referencePath = null,
+        referenceCaptureKey = null
+    } = {}) {
         const entities = this.grid.modules.get('core.entities');
         const users = this.grid.modules.get('core.users');
-        if (!entities) return null;
+        if (this._destroyed || !entities) {
+            this.grid.modules.get('core.storage')?.api?.cancelLocalFileReference?.(
+                file, { referencePath, referenceCaptureKey });
+            return null;
+        }
 
         const currentUser = users?.api?.getCurrentUser?.();
         const fileId = crypto.randomUUID();
+        const spaceKey = this._getCurrentSpaceKey();
+        const shareSpace = this._getTransferSpaceBinding();
 
-        // Hash the content and persist the bytes to the local blob store.
-        const hash = await this._storeFileBlob(file);
-
-        // Store file data
+        // Spawn a local transient placeholder immediately. Hashing/copying a
+        // TiB file can take hours; it must not block this drop or every file
+        // behind it. The entity becomes persistent/shareable only after the
+        // streaming server ingest returns its verified content hash.
         const fileData = {
             id: fileId,
             name: file.name,
             size: file.size,
             mimeType: resolveMimeType(file.type, file.name),
-            hash: hash,
+            hash: null,
             lastModified: file.lastModified,
-            blob: file // Keep reference to blob for local files
+            owner: currentUser?.publicKey || null,
+            blob: file,
+            preparing: true,
+            referenceEligible: referenceEligible === true,
+            referencePath: typeof referencePath === 'string' ? referencePath : null,
+            referenceCaptureKey: typeof referenceCaptureKey === 'string'
+                ? referenceCaptureKey
+                : null,
+            spaceKey,
+            shareSpace
         };
         this.files.set(fileId, fileData);
 
-        // Spawn entity
+        // Keep the entity creation promise with the private File record. A
+        // frame-boundary reload can then adopt the pending spawn without the
+        // old manager deleting state now shared with its replacement.
         try {
             const modelUpAxis = getDefaultModelUpAxis(fileData.mimeType, file.name);
-            const entity = await entities.api.spawn('core:file', {
+            const spawnPromise = Promise.resolve(entities.api.spawn('core:file', {
                 id: fileId,
                 position,
                 ...(modelUpAxis ? { modelUpAxis } : {}),
                 name: file.name,
                 size: file.size,
                 mimeType: fileData.mimeType,
-                hash: hash,
+                hash: null,
                 lastModified: file.lastModified,
                 owner: currentUser?.publicKey || null,
-                state: 'local'
-            });
+                state: 'transferring',
+                preparing: true,
+                transient: true
+            }));
+            fileData.spawnPromise = spawnPromise;
+            const entity = await spawnPromise;
 
-            if (entity) {
-                console.log(`[Files] Spawned file entity: ${file.name}`);
-                this._emit('file-spawned', { fileId, name: file.name });
+            if (this._destroyed && this._reloading) return entity || null;
+            if (!entity || this._destroyed) {
+                this._cleanupPendingFileSpawn(fileId, fileData);
+                return null;
             }
+
+            this._activatePendingFileSpawn(fileId, fileData, entity);
 
             return entity;
         } catch (e) {
+            if (this._destroyed && this._reloading) return null;
             console.error('[Files] Failed to spawn file entity:', e);
+            this._cleanupPendingFileSpawn(fileId, fileData);
             return null;
         }
+    }
+
+    _adoptPendingFileSpawn(fileId, fileData) {
+        const spawnPromise = fileData?.spawnPromise;
+        if (!spawnPromise || fileData.spawnAdopted || this._destroyed) return;
+        void Promise.resolve(spawnPromise).then((entity) => {
+            if (this._destroyed || this.files.get(fileId) !== fileData) return;
+            if (!entity) {
+                this._cleanupPendingFileSpawn(fileId, fileData);
+                return;
+            }
+            this._activatePendingFileSpawn(fileId, fileData, entity);
+        }).catch((error) => {
+            if (this._destroyed || this.files.get(fileId) !== fileData) return;
+            console.error('[Files] Failed to restore pending file entity spawn:', error);
+            this._cleanupPendingFileSpawn(fileId, fileData);
+        });
+    }
+
+    _activatePendingFileSpawn(fileId, fileData, entity) {
+        if (this._destroyed || this.files.get(fileId) !== fileData || fileData.spawnAdopted) return;
+        fileData.spawnAdopted = true;
+        delete fileData.spawnPromise;
+        entity.updateVisualState?.('transferring');
+        this.grid.modules.get('core.spaces')?.api?.registerPendingEntity?.(entity.id);
+        this._emit('file-preparing', {
+            fileId,
+            name: fileData.name,
+            size: fileData.size
+        });
+        this._queueLocalIngest(fileId, fileData.blob);
+    }
+
+    _cleanupPendingFileSpawn(fileId, fileData) {
+        if (this.files.get(fileId) !== fileData) return;
+        this.grid.modules.get('core.storage')?.api?.cancelLocalFileReference?.(
+            fileData.blob, {
+                referencePath: fileData.referencePath || null,
+                referenceGrantId: fileData.referenceGrantId || null,
+                referenceCaptureKey: fileData.referenceCaptureKey || null
+            });
+        this.grid.modules.get('core.spaces')?.api?.discardPendingEntity?.(fileId);
+        this.grid.modules.get('core.entities')?.api?.remove?.(fileId);
+        this.files.delete(fileId);
+    }
+
+    _queueLocalIngest(fileId, file) {
+        if (this._destroyed || this.localIngests.has(fileId) || !file) return;
+        const fileData = this.files.get(fileId);
+        if (!fileData?.preparing) return;
+
+        const totalChunks = Math.max(1, Math.ceil(finiteNonNegative(file.size, 0) / TRANSFER_CHUNK_BYTES));
+        const ingest = {
+            fileId,
+            fileIds: [fileId],
+            hash: null,
+            state: 'queued',
+            size: finiteNonNegative(file.size, 0),
+            receivedBytes: 0,
+            total: totalChunks,
+            completedChunks: 0,
+            availableChunks: totalChunks,
+            completedRanges: [],
+            availableRanges: [[0, totalChunks - 1]],
+            chunkSize: TRANSFER_CHUNK_BYTES,
+            startedAt: Date.now(),
+            updatedAt: Date.now(),
+            controller: null
+        };
+        this.localIngests.set(fileId, ingest);
+        this._emit('transfer-started', this._snapshotTransfer(ingest));
+        void this._drainLocalIngestQueue();
+    }
+
+    _drainLocalIngestQueue() {
+        if (this._localIngestDraining || this._destroyed) return;
+        this._localIngestDraining = true;
+        try {
+            while ([...this.localIngests.values()]
+                .filter((ingest) => ingest.state === 'preparing').length < MAX_CONCURRENT_LOCAL_INGESTS) {
+                const next = [...this.localIngests.entries()]
+                    .find(([, ingest]) => ingest.state === 'queued');
+                if (!next) break;
+                const [fileId, ingest] = next;
+                const source = ingest.kind === 'directory'
+                    ? ingest.entry
+                    : this.files.get(fileId)?.blob;
+                if (!source) {
+                    this.localIngests.delete(fileId);
+                    continue;
+                }
+                if (ingest.kind === 'directory') {
+                    this._startDirectoryIngest(fileId, source, ingest);
+                } else {
+                    this._startLocalIngest(fileId, source, ingest);
+                }
+            }
+        } finally {
+            this._localIngestDraining = false;
+        }
+    }
+
+    _startLocalIngest(fileId, file, ingest = this.localIngests.get(fileId)) {
+        if (this._destroyed || !file || !ingest || ingest.state !== 'queued') return;
+        const fileData = this.files.get(fileId);
+        if (!fileData?.preparing) return;
+
+        const controller = ingest.controller && !ingest.controller.signal?.aborted
+            ? ingest.controller
+            : new AbortController();
+        const abortForLifecycle = () => controller.abort();
+        this._lifecycleAbort.signal.addEventListener('abort', abortForLifecycle, { once: true });
+        ingest.state = 'preparing';
+        ingest.controller = controller;
+        ingest.startedAt = Date.now();
+        ingest.updatedAt = Date.now();
+        this._emit('transfer-progress', this._snapshotTransfer(ingest));
+
+        const onProgress = ({ loaded = 0, total = file.size } = {}) => {
+            if (controller.signal.aborted || this._destroyed) return;
+            ingest.receivedBytes = finiteNonNegative(loaded, 0);
+            ingest.size = finiteNonNegative(total, ingest.size);
+            ingest.completedChunks = Math.min(
+                ingest.total,
+                Math.floor(ingest.receivedBytes / TRANSFER_CHUNK_BYTES));
+            ingest.completedRanges = ingest.completedChunks > 0
+                ? [[0, ingest.completedChunks - 1]]
+                : [];
+            ingest.updatedAt = Date.now();
+            const snapshot = this._snapshotTransfer(ingest);
+            this.grid.modules.get('core.entities')?.api?.get?.(fileId)
+                ?.setTransferProgress?.(snapshot.progress);
+            this._emit('transfer-progress', snapshot);
+        };
+        ingest.progressListener = onProgress;
+
+        const storeMeta = {
+            origin: 'owned',
+            spaceKey: fileData.spaceKey || this._getCurrentSpaceKey(),
+            referenceEligible: fileData.referenceEligible === true,
+            referencePath: fileData.referencePath || null,
+            referenceGrantId: fileData.referenceGrantId || null,
+            referenceCaptureKey: fileData.referenceCaptureKey || null,
+            referenceState: fileData
+        };
+        if (!ingest.workPromise) {
+            const reportProgress = (progress) => ingest.progressListener?.(progress);
+            ingest.workPromise = fileData.preparedStorage
+                ? Promise.resolve(fileData.preparedStorage)
+                : this._storeFileBlob(file, storeMeta, reportProgress, controller.signal);
+        }
+        const storePromise = ingest.workPromise;
+        void storePromise.then(async (stored) => {
+            const hash = typeof stored === 'string' ? stored : stored?.hash;
+            const storageKind = stored?.storageKind || stored?.storageMode || 'copy';
+            if (!hash) return;
+            const current = this.files.get(fileId);
+            if (!current) {
+                if (stored?.rollbackToken && !this._destroyed && !this._reloading) {
+                    this._scheduleStorageRollback(stored, ingest);
+                }
+                return;
+            }
+
+            // Persist the completed storage step across a core.files reload.
+            // A reference grant may already have been released, and a TiB
+            // managed copy must not be uploaded twice merely because signing
+            // or the frame-boundary reload interrupted the final commit.
+            current.preparedStorage = {
+                hash,
+                storageKind,
+                size: stored?.size ?? file.size,
+                rollbackToken: stored?.rollbackToken || null
+            };
+            if (controller.signal.aborted || this._destroyed) return;
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+            if (!entity) return;
+
+            const shareCapability = await this._createShareCapability(
+                hash,
+                current.owner,
+                current.shareSpace || this._getTransferSpaceBinding());
+            if (controller.signal.aborted || this._destroyed ||
+                this.files.get(fileId) !== current) return;
+
+            current.hash = hash;
+            current.shareCapability = shareCapability;
+            current.preparing = false;
+            current.storageKind = storageKind;
+            delete current.preparedStorage;
+            if (storageKind === 'reference') {
+                // From now on every read must pass through the backend's
+                // fingerprint validation. Retaining the renderer File would
+                // let P2P chunk reads bypass missing/changed-source checks.
+                current.blob = null;
+                this.blobsByHash.delete(hash);
+            }
+            entity.data.hash = hash;
+            entity.data.shareCapability = shareCapability;
+            entity.data.preparing = false;
+            entity.data.state = 'local';
+            delete entity.data.transient;
+            entity.updateVisualState?.('local');
+            entity.setTransferProgress?.(1);
+            // Re-adding the same content repairs every existing placeholder
+            // for that hash (including an older broken reference) without
+            // changing its content-addressed identity.
+            for (const candidate of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
+                if (candidate.type === 'core:file' && candidate.data?.hash === hash) {
+                    candidate.updateVisualState?.('local');
+                }
+            }
+            this.localIngests.delete(fileId);
+
+            // Publish into the exact layer/context where the drop happened,
+            // even if a TiB ingest finished after the user moved elsewhere.
+            const spaces = this.grid.modules.get('core.spaces');
+            if (!spaces?.api?.commitPendingEntity?.(entity.id)) {
+                // Compatibility fallback for a storage/files-only harness.
+                this.grid.modules.emit('entity:spawned', {
+                    id: entity.id,
+                    type: entity.type,
+                    entity
+                });
+            }
+            console.log(`[Files] Prepared file entity: ${file.name}`);
+            this._emit('file-spawned', { fileId, name: file.name, hash, storageKind });
+        }).catch((error) => {
+            if (controller.signal.aborted || this._destroyed) return;
+            console.error('[Files] Local file ingest failed:', error);
+        }).finally(() => {
+            this._lifecycleAbort.signal.removeEventListener('abort', abortForLifecycle);
+            if (ingest.progressListener === onProgress) ingest.progressListener = null;
+            if (!this._destroyed) queueMicrotask(() => this._drainLocalIngestQueue());
+            if (controller.signal.aborted || this._destroyed) return;
+            if (this.localIngests.get(fileId) !== ingest) return;
+            const failedStorage = this.files.get(fileId)?.preparedStorage || null;
+            this.localIngests.delete(fileId);
+            this.files.delete(fileId);
+            this.grid.modules.get('core.entities')?.api?.remove?.(fileId);
+            this._scheduleStorageRollback(failedStorage, ingest);
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `Could not prepare ${file.name || 'file'} for storage`, 4000);
+        });
     }
 
     async spawnDirectoryEntity(entry, position) {
         const entities = this.grid.modules.get('core.entities');
         const users = this.grid.modules.get('core.users');
-        const ui = this.grid.modules.get('core.ui');
         if (!entities) return null;
 
         const currentUser = users?.api?.getCurrentUser?.();
         const dirId = crypto.randomUUID();
+        const pending = {
+            dirId,
+            entry,
+            spaceKey: this._getCurrentSpaceKey(),
+            owner: currentUser?.publicKey || null,
+            shareSpace: this._getTransferSpaceBinding(),
+            spawnPromise: null,
+            activated: false
+        };
 
         try {
-            // Ingest the folder's contents up front: hash every file and
-            // persist its bytes to the blob store (content-addressed, so
-            // duplicate content is stored once). The resulting metadata tree
-            // lives on the directory entity and is what expansion, opening,
-            // persistence and peer transfer all run on.
-            const stats = { files: 0, skipped: 0 };
-            const children = await this._ingestDirectoryEntry(entry, stats);
-
-            const entity = await entities.api.spawn('core:directory', {
+            // The folder exists in the world immediately. Its byte scan and
+            // streaming copy share the same bounded local-ingest queue as
+            // large individual files, so a TiB child never blocks the drop.
+            pending.spawnPromise = Promise.resolve(entities.api.spawn('core:directory', {
                 id: dirId,
                 position,
                 name: entry.name,
                 origin: 'imported',
-                children,
+                children: [],
                 owner: currentUser?.publicKey || null,
-                expanded: false
-            });
+                expanded: false,
+                preparing: true,
+                transient: true
+            }));
+            this.pendingDirectorySpawns.set(dirId, pending);
+            const entity = await pending.spawnPromise;
 
-            if (entity) {
-                console.log(`[Files] Spawned directory entity: ${entry.name} with ${stats.files} file(s)`);
-                if (stats.skipped > 0) {
-                    ui?.api?.showNotification?.(
-                        `${entry.name}: imported ${stats.files} files, skipped ${stats.skipped} (folder too large)`, 4000);
-                }
-                this._emit('directory-spawned', { dirId, name: entry.name, childCount: children.length });
+            if (this._destroyed && this._reloading) return entity || null;
+            if (!entity || this._destroyed) {
+                this._cleanupPendingDirectorySpawn(pending, entity);
+                return null;
             }
 
+            this._activatePendingDirectorySpawn(pending, entity);
             return entity;
         } catch (e) {
+            if (this._destroyed && this._reloading) return null;
             console.error('[Files] Failed to spawn directory entity:', e);
+            this._cleanupPendingDirectorySpawn(pending);
             return null;
         }
+    }
+
+    _adoptPendingDirectorySpawn(pending) {
+        if (!pending?.spawnPromise || pending.activated || this._destroyed) return;
+        void Promise.resolve(pending.spawnPromise).then((entity) => {
+            if (this._destroyed || this.pendingDirectorySpawns.get(pending.dirId) !== pending) return;
+            if (!entity) {
+                this._cleanupPendingDirectorySpawn(pending);
+                return;
+            }
+            this._activatePendingDirectorySpawn(pending, entity);
+        }).catch((error) => {
+            if (this._destroyed || this.pendingDirectorySpawns.get(pending.dirId) !== pending) return;
+            console.error('[Files] Failed to restore pending directory entity spawn:', error);
+            this._cleanupPendingDirectorySpawn(pending);
+        });
+    }
+
+    _activatePendingDirectorySpawn(pending, entity) {
+        if (this._destroyed || pending.activated ||
+            this.pendingDirectorySpawns.get(pending.dirId) !== pending) return;
+        pending.activated = true;
+        this.pendingDirectorySpawns.delete(pending.dirId);
+        this.grid.modules.get('core.spaces')?.api?.registerPendingEntity?.(entity.id);
+        this._queueDirectoryIngest(
+            pending.dirId,
+            pending.entry,
+            pending.spaceKey,
+            pending.owner,
+            pending.shareSpace,
+            true);
+        this._emit('directory-preparing', {
+            dirId: pending.dirId,
+            name: pending.entry?.name
+        });
+    }
+
+    _cleanupPendingDirectorySpawn(pending, entity = null) {
+        if (this.pendingDirectorySpawns.get(pending.dirId) !== pending) return;
+        this.pendingDirectorySpawns.delete(pending.dirId);
+        this.grid.modules.get('core.spaces')?.api?.discardPendingEntity?.(pending.dirId);
+        this.grid.modules.get('core.entities')?.api?.remove?.(entity?.id || pending.dirId);
+    }
+
+    _queueDirectoryIngest(dirId, entry, spaceKey, owner = null, shareSpace = null,
+        skipReferenceSizedFiles = false) {
+        if (this._destroyed || this.localIngests.has(dirId) || !entry) return;
+        const ingest = {
+            kind: 'directory',
+            entry,
+            spaceKey,
+            owner,
+            shareSpace,
+            skipReferenceSizedFiles: skipReferenceSizedFiles === true,
+            fileId: dirId,
+            fileIds: [dirId],
+            hash: null,
+            state: 'queued',
+            size: 0,
+            receivedBytes: 0,
+            total: 1,
+            completedChunks: 0,
+            availableChunks: 1,
+            completedRanges: [],
+            availableRanges: [[0, 0]],
+            chunkSize: TRANSFER_CHUNK_BYTES,
+            startedAt: Date.now(),
+            updatedAt: Date.now(),
+            controller: null,
+            completedByPath: new Map(),
+            rollbackCandidates: []
+        };
+        this.localIngests.set(dirId, ingest);
+        this._emit('transfer-started', this._snapshotTransfer(ingest));
+        void this._drainLocalIngestQueue();
+    }
+
+    _startDirectoryIngest(dirId, entry, ingest = this.localIngests.get(dirId)) {
+        if (this._destroyed || !entry || !ingest || ingest.state !== 'queued') return;
+        const controller = ingest.controller && !ingest.controller.signal?.aborted
+            ? ingest.controller
+            : new AbortController();
+        const abortForLifecycle = () => controller.abort();
+        this._lifecycleAbort.signal.addEventListener('abort', abortForLifecycle, { once: true });
+        ingest.state = 'preparing';
+        ingest.controller = controller;
+        ingest.startedAt = Date.now();
+        ingest.updatedAt = Date.now();
+        this._emit('transfer-progress', this._snapshotTransfer(ingest));
+
+        ingest.completedByPath = ingest.completedByPath instanceof Map
+            ? ingest.completedByPath
+            : new Map();
+        ingest.rollbackCandidates = Array.isArray(ingest.rollbackCandidates)
+            ? ingest.rollbackCandidates
+            : [];
+        let committed = false;
+        const stats = ingest.stats || {
+            files: 0,
+            stored: 0,
+            skipped: 0,
+            referenceSkipped: 0,
+            totalBytes: 0,
+            completedBytes: 0,
+            completedByPath: ingest.completedByPath,
+            rollbackCandidates: ingest.rollbackCandidates
+        };
+        ingest.stats = stats;
+        const onProgress = ({ loaded = 0, total = stats.totalBytes } = {}) => {
+            if (controller.signal.aborted || this._destroyed) return;
+            ingest.size = finiteNonNegative(total, stats.totalBytes);
+            ingest.receivedBytes = Math.min(
+                ingest.size,
+                finiteNonNegative(loaded, stats.completedBytes));
+            ingest.total = Math.max(1, Math.ceil(ingest.size / TRANSFER_CHUNK_BYTES));
+            ingest.availableChunks = ingest.total;
+            ingest.availableRanges = [[0, ingest.total - 1]];
+            ingest.completedChunks = ingest.receivedBytes >= ingest.size && ingest.size > 0
+                ? ingest.total
+                : Math.min(ingest.total, Math.floor(ingest.receivedBytes / TRANSFER_CHUNK_BYTES));
+            ingest.completedRanges = ingest.completedChunks > 0
+                ? [[0, ingest.completedChunks - 1]]
+                : [];
+            ingest.updatedAt = Date.now();
+            this._emit('transfer-progress', this._snapshotTransfer(ingest));
+        };
+        ingest.progressListener = onProgress;
+
+        if (!ingest.workPromise) {
+            const reportProgress = (progress) => ingest.progressListener?.(progress);
+            ingest.workPromise = this._ingestDirectoryEntry(entry, stats, {
+                signal: controller.signal,
+                spaceKey: ingest.spaceKey,
+                owner: ingest.owner,
+                shareSpace: ingest.shareSpace,
+                skipReferenceSizedFiles: ingest.skipReferenceSizedFiles === true,
+                completedByPath: ingest.completedByPath,
+                rollbackCandidates: ingest.rollbackCandidates,
+                onProgress: reportProgress
+            });
+        }
+        const workPromise = ingest.workPromise;
+        void workPromise.then((children) => {
+            if (controller.signal.aborted || this._destroyed) return;
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(dirId);
+            if (!entity) return;
+            entity.setChildren?.(children);
+            if (!entity.setChildren) entity.data.children = children;
+            entity.data.preparing = false;
+            delete entity.data.transient;
+            this.localIngests.delete(dirId);
+            this.grid.modules.get('core.spaces')?.api?.commitPendingEntity?.(dirId);
+            committed = true;
+            console.log(`[Files] Prepared directory entity: ${entry.name} with ${stats.files} file(s)`);
+            if (stats.referenceSkipped > 0) {
+                const otherSkipped = Math.max(0, stats.skipped - stats.referenceSkipped);
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    `${entry.name}: imported ${stats.stored}; skipped ${stats.referenceSkipped} ` +
+                    `large file${stats.referenceSkipped === 1 ? '' : 's'} — drop ` +
+                    `individually to reference${otherSkipped ? ` (${otherSkipped} other skipped)` : ''}`,
+                    6000);
+            } else if (stats.skipped > 0) {
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    `${entry.name}: imported ${stats.stored} files, skipped ${stats.skipped}`, 4000);
+            }
+            this._emit('directory-spawned', {
+                dirId,
+                name: entry.name,
+                childCount: children.length,
+                fileCount: stats.files
+            });
+        }).catch((error) => {
+            if (controller.signal.aborted || this._destroyed) return;
+            console.error('[Files] Directory ingest failed:', error);
+        }).finally(() => {
+            this._lifecycleAbort.signal.removeEventListener('abort', abortForLifecycle);
+            if (ingest.progressListener === onProgress) ingest.progressListener = null;
+            if (!committed && !this._destroyed) {
+                for (const candidate of ingest.rollbackCandidates) {
+                    this.blobsByHash.delete(candidate.hash);
+                }
+                void this._runBlobGC(ingest.rollbackCandidates, ingest)
+                    .catch((error) => console.warn('[Files] Directory rollback failed:', error));
+            }
+            if (!this._destroyed) queueMicrotask(() => this._drainLocalIngestQueue());
+            if (controller.signal.aborted || this._destroyed) return;
+            if (this.localIngests.get(dirId) !== ingest) return;
+            this.localIngests.delete(dirId);
+            this.grid.modules.get('core.entities')?.api?.remove?.(dirId);
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `Could not prepare ${entry.name || 'folder'} for storage`, 4000);
+        });
     }
 
     // Recursively read a dropped OS directory into child metadata:
     // { cid, name, isDirectory, size, mimeType, hash, lastModified } for
     // files (bytes stored in the blob store), { cid, name, isDirectory,
     // children } for subdirectories.
-    async _ingestDirectoryEntry(dirEntry, stats) {
+    async _ingestDirectoryEntry(dirEntry, stats, options = {}) {
+        if (options.signal?.aborted) {
+            throw Object.assign(new Error('Directory ingest cancelled'), { name: 'AbortError' });
+        }
         const entries = await this._readEntries(dirEntry);
         const children = [];
-
         for (const entry of entries) {
+            if (options.signal?.aborted) {
+                throw Object.assign(new Error('Directory ingest cancelled'), { name: 'AbortError' });
+            }
             if (entry.isDirectory) {
                 children.push({
                     cid: crypto.randomUUID(),
                     name: entry.name,
                     isDirectory: true,
-                    children: await this._ingestDirectoryEntry(entry, stats)
+                    children: await this._ingestDirectoryEntry(entry, stats, options)
                 });
                 continue;
             }
-
-            if (stats.files >= MAX_DIR_INGEST_FILES) {
-                stats.skipped++;
+            const referencePath = entry.fullPath || null;
+            const completed = referencePath
+                ? options.completedByPath?.get?.(referencePath)
+                : null;
+            if (completed) {
+                const resumed = { ...completed };
+                if (!resumed.shareCapability && this._isValidHash(resumed.hash)) {
+                    resumed.shareCapability = await this._createShareCapability(
+                        resumed.hash, options.owner, options.shareSpace);
+                    options.completedByPath?.set?.(referencePath, { ...resumed });
+                }
+                const size = finiteNonNegative(completed.size, 0);
+                stats.files++;
+                stats.stored++;
+                stats.totalBytes += size;
+                stats.completedBytes += size;
+                children.push(resumed);
+                options.onProgress?.({ loaded: stats.completedBytes, total: stats.totalBytes });
                 continue;
             }
-
             const file = await new Promise((resolve) => entry.file(resolve, () => resolve(null)));
             if (!file) {
                 stats.skipped++;
                 continue;
             }
-
             stats.files++;
-            const hash = await this._storeFileBlob(file);
+            const fileSize = finiteNonNegative(file.size, 0);
+            stats.totalBytes += fileSize;
+            options.onProgress?.({ loaded: stats.completedBytes, total: stats.totalBytes });
+            if (options.skipReferenceSizedFiles === true &&
+                this.policy.referenceLargeLocalFiles === true &&
+                fileSize >= this.policy.localReferenceThresholdBytes) {
+                stats.skipped++;
+                stats.referenceSkipped = finiteNonNegative(stats.referenceSkipped, 0) + 1;
+                stats.completedBytes += fileSize;
+                options.onProgress?.({ loaded: stats.completedBytes, total: stats.totalBytes });
+                continue;
+            }
+            let stored = null;
+            try {
+                stored = await this._storeFileBlob(file, {
+                    origin: 'owned',
+                    spaceKey: options.spaceKey || this._getCurrentSpaceKey(),
+                    referenceEligible: false
+                }, ({ loaded = 0 } = {}) => {
+                    options.onProgress?.({
+                        loaded: stats.completedBytes + finiteNonNegative(loaded, 0),
+                        total: stats.totalBytes
+                    });
+                }, options.signal);
+            } catch (error) {
+                if (options.signal?.aborted || error?.name === 'AbortError') throw error;
+                // A directory is a collection, not a transaction. One source
+                // disappearing must not orphan every successfully prepared
+                // sibling; count it in the existing skipped-file result.
+                console.warn(`[Files] Skipped ${file.name || 'directory child'}:`, error?.message || error);
+            }
+            stats.completedBytes += fileSize;
+            options.onProgress?.({ loaded: stats.completedBytes, total: stats.totalBytes });
+            const hash = typeof stored === 'string' ? stored : stored?.hash;
+            if (!hash) {
+                stats.skipped++;
+                continue;
+            }
+            if (stored?.rollbackToken) {
+                options.rollbackCandidates?.push?.({
+                    hash,
+                    rollbackToken: stored.rollbackToken
+                });
+            }
             const mimeType = resolveMimeType(file.type, file.name);
             const modelUpAxis = getDefaultModelUpAxis(mimeType, file.name);
-            children.push({
+            const child = {
                 cid: crypto.randomUUID(),
                 name: file.name,
                 isDirectory: false,
@@ -457,10 +1276,15 @@ export class FileManager {
                 mimeType,
                 ...(modelUpAxis ? { modelUpAxis } : {}),
                 hash,
+                owner: options.owner || null,
                 lastModified: file.lastModified
-            });
+            };
+            child.shareCapability = await this._createShareCapability(
+                hash, options.owner, options.shareSpace);
+            children.push(child);
+            if (referencePath) options.completedByPath?.set?.(referencePath, { ...child });
+            stats.stored++;
         }
-
         return children;
     }
 
@@ -484,24 +1308,95 @@ export class FileManager {
         });
     }
 
-    // Hash a File/Blob and persist its bytes to the local blob store so we
-    // can keep providing this content after a restart (memory-only blobs
-    // die with the page). Returns the content hash (or null).
-    async _storeFileBlob(file) {
-        const hash = await this._computeFileHash(file);
-        if (hash) {
-            this.blobsByHash.set(hash, file);
-            this.grid.modules.get('core.storage')?.api?.saveBlob?.(hash, file).then((ok) => {
-                if (!ok) console.warn(`[Files] Failed to persist blob for ${file.name}`);
-            });
+    // Hash a File/Blob and either persist a managed copy or, when the explicit
+    // desktop-only policy applies, register a private reference to the
+    // original path. Returns { hash, storageKind }; paths never leave the
+    // Electron/storage boundary or enter entity manifests.
+    async _storeFileBlob(file, meta = {}, onProgress = null, signal = null) {
+        const storage = this.grid.modules.get('core.storage');
+
+        const referenceRequested = meta.referenceEligible === true &&
+            this.policy.referenceLargeLocalFiles === true &&
+            finiteNonNegative(file?.size, 0) >= this.policy.localReferenceThresholdBytes;
+        if (referenceRequested) {
+            const supported = storage?.api?.canReferenceLocalFile?.(file, meta) === true;
+            if (!supported || typeof storage?.api?.referenceBlob !== 'function') {
+                throw new Error(
+                    'Referencing original files is available only in the Grid desktop app. ' +
+                    'Turn off “Reference large files in place” to import a managed copy.');
+            }
+            try {
+                const result = await storage.api.referenceBlob(file, meta, onProgress, signal);
+                const hash = typeof result === 'string' ? result : result?.hash;
+                if (!hash) throw new Error(`Could not reference ${file.name || 'the selected file'}`);
+                const storageKind = result?.storageKind || result?.storageMode || 'reference';
+                if (storageKind === 'copy') this.blobsByHash.set(hash, file);
+                return {
+                    hash,
+                    storageKind,
+                    size: result?.size ?? file.size,
+                    created: result?.created === true,
+                    rollbackToken: result?.rollbackToken || null
+                };
+            } catch (error) {
+                if (!signal?.aborted && error?.name !== 'AbortError') {
+                    storage?.api?.cancelLocalFileReference?.(file, meta);
+                }
+                throw error;
+            }
         }
-        return hash;
+
+        try {
+            // The server streams the upload and hashes incrementally. This avoids
+            // allocating the entire File in the renderer (the old arrayBuffer()
+            // path made multi-gigabyte drops an OOM hazard).
+            if (storage?.api?.storeBlob) {
+                const result = await storage.api.storeBlob(file, meta, onProgress, signal);
+                const hash = typeof result === 'string' ? result : result?.hash;
+                if (hash) {
+                    this.blobsByHash.set(hash, file);
+                    return {
+                        hash,
+                        storageKind: 'copy',
+                        size: result?.size ?? file.size,
+                        created: result?.created === true,
+                        rollbackToken: result?.rollbackToken || null
+                    };
+                }
+                console.warn(`[Files] Failed to stream blob for ${file.name || 'file'}`);
+                return null;
+            }
+
+            // Backward-compatible fallback for an older storage backend.
+            const hash = await this._computeFileHash(file, signal);
+            if (!hash) return null;
+            if (signal?.aborted) return null;
+            this.blobsByHash.set(hash, file);
+            const ok = await storage?.api?.saveBlob?.(hash, file, meta, onProgress, signal);
+            if (!ok) console.warn(`[Files] Failed to persist blob for ${file.name || 'file'}`);
+            return {
+                hash,
+                storageKind: 'copy',
+                size: file.size,
+                created: false,
+                rollbackToken: null
+            };
+        } finally {
+            // Even when reference mode is disabled or the file is below its
+            // threshold, Electron 28 captured a trusted path before the Grid
+            // drop handler. Release it after the managed-copy path finishes so
+            // large directory drops cannot fill the bounded grant queue.
+            if (!signal?.aborted) storage?.api?.releaseLocalFileReference?.(file, meta);
+        }
     }
 
-    async _computeFileHash(file) {
+    async _computeFileHash(file, signal = null) {
         try {
+            if (signal?.aborted) return null;
             const buffer = await file.arrayBuffer();
+            if (signal?.aborted) return null;
             const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
+            if (signal?.aborted) return null;
             return Array.from(new Uint8Array(hashBuffer))
                 .map(b => b.toString(16).padStart(2, '0'))
                 .join('');
@@ -515,11 +1410,19 @@ export class FileManager {
     // downloaded copies of the same content are shared across entities)
     getFileBlob(fileId) {
         const fileData = this.files.get(fileId);
-        if (fileData?.blob) return fileData.blob;
+        if (fileData?.blob) {
+            // Electron's legacy File object carries a private absolute `path`.
+            // Public module APIs need the bytes, not filesystem authority, so
+            // return a path-free Blob view rather than the native File object.
+            return new Blob([fileData.blob], { type: fileData.blob.type || '' });
+        }
 
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
         const hash = entity?.data?.hash;
-        return (hash && this.blobsByHash.get(hash)) || null;
+        const cached = (hash && this.blobsByHash.get(hash)) || null;
+        return cached && typeof cached.path === 'string'
+            ? new Blob([cached], { type: cached.type || '' })
+            : cached;
     }
 
     // Resolve the bytes for a file entity: memory first, then the persistent
@@ -533,26 +1436,61 @@ export class FileManager {
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
         const hash = entity?.data?.hash || fileData?.hash || meta?.hash || null;
         const mimeType = entity?.data?.mimeType || fileData?.mimeType || meta?.mimeType || null;
+        const storage = this.grid.modules.get('core.storage');
+        const localStatus = hash
+            ? await storage?.api?.getBlobStatus?.(hash)
+            : null;
+        const referenced = localStatus?.referenced === true &&
+            localStatus?.storageKind === 'reference';
 
-        let blob = fileData?.blob || (hash && this.blobsByHash.get(hash)) || null;
+        // A viewer may need a short-lived Blob for a small referenced file,
+        // but it must never become a provider cache. Otherwise later P2P reads
+        // would bypass the backend's path fingerprint checks after the source
+        // is moved or modified.
+        if (referenced && hash) this.blobsByHash.delete(hash);
+
+        let blob = fileData?.blob || (!referenced && hash && this.blobsByHash.get(hash)) || null;
 
         if (!blob && hash) {
-            blob = await this.grid.modules.get('core.storage')?.api?.loadBlob?.(hash);
+            blob = await storage?.api?.loadBlob?.(hash);
         }
         if (!blob) return null;
 
         if (mimeType && blob.type !== mimeType) {
             blob = new Blob([blob], { type: mimeType });
         }
-        if (hash) {
+        if (hash && !referenced) {
             this.blobsByHash.set(hash, blob);
         }
-        return blob;
+        return typeof blob.path === 'string'
+            ? new Blob([blob], { type: blob.type || mimeType || '' })
+            : blob;
     }
 
     // Get file metadata
     getFileInfo(fileId) {
-        return this.files.get(fileId) || null;
+        const file = this.files.get(fileId);
+        if (!file) return null;
+        const {
+            blob: _blob,
+            entry: _entry,
+            controller: _controller,
+            sourcePath: _sourcePath,
+            path: _path,
+            referenceEligible: _referenceEligible,
+            referencePath: _referencePath,
+            referenceGrantId: _referenceGrantId,
+            referenceCaptureKey: _referenceCaptureKey,
+            preparedStorage: _preparedStorage,
+            spawnPromise: _spawnPromise,
+            spawnAdopted: _spawnAdopted,
+            ...metadata
+        } = file;
+        try {
+            return structuredClone(metadata);
+        } catch {
+            return { ...metadata };
+        }
     }
 
     // Do we hold (or persistently store) the bytes for this content hash?
@@ -563,9 +1501,102 @@ export class FileManager {
         return !!(await storage?.api?.hasBlob?.(hash));
     }
 
+    async getLocalStorageStatus(hash) {
+        if (!this._isValidHash(hash)) {
+            return { storageKind: 'missing', available: false, referenced: false, broken: false };
+        }
+        const status = await this.grid.modules.get('core.storage')?.api?.getBlobStatus?.(hash);
+        if (status?.referenced || status?.available) {
+            if (status.referenced) this.blobsByHash.delete(hash);
+            return status;
+        }
+        if (this.blobsByHash.has(hash)) {
+            return { storageKind: 'memory', available: true, referenced: false, broken: false };
+        }
+        if (status) return status;
+        const available = await this.hasBlobFor(hash);
+        return {
+            storageKind: available ? 'copy' : 'missing',
+            available,
+            referenced: false,
+            broken: false
+        };
+    }
+
+    // Inventory items can be placed into a different space long after they
+    // were captured. Rebind locally held bytes to that destination so the
+    // downloader becomes an authenticated provider there; a capability from
+    // some other space is never silently reused.
+    async prepareManifestForCurrentSpace(manifest) {
+        if (!manifest || typeof manifest !== 'object') return manifest;
+        const currentUser = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
+        const owner = currentUser?.publicKey || null;
+        const space = this._getTransferSpaceBinding();
+
+        const prepare = async (item) => {
+            if (!item || typeof item !== 'object') return item;
+            const prepared = { ...item };
+            if (Array.isArray(item.children)) {
+                prepared.children = [];
+                for (const child of item.children) prepared.children.push(await prepare(child));
+                if (owner) prepared.owner = owner;
+                delete prepared.shareCapability;
+                return prepared;
+            }
+
+            if (!this._isValidHash(prepared.hash)) {
+                delete prepared.shareCapability;
+                return prepared;
+            }
+
+            if (owner && space && await this.hasBlobFor(prepared.hash)) {
+                prepared.owner = owner;
+                const capability = await this._createShareCapability(prepared.hash, owner, space);
+                if (capability) prepared.shareCapability = capability;
+                else delete prepared.shareCapability;
+                return prepared;
+            }
+
+            // Preserve a remote provider's grant only when it already binds
+            // this exact destination. Otherwise the item remains a visible,
+            // unavailable placeholder instead of forging redistribution.
+            const validExisting = prepared.owner && space &&
+                await this._verifyShareCapability(
+                    prepared, prepared.hash, prepared.owner, space);
+            if (!validExisting) delete prepared.shareCapability;
+            return prepared;
+        };
+
+        return await prepare(manifest);
+    }
+
+    getBlobUrl(hash, options = {}) {
+        if (!this._isValidHash(hash)) return null;
+        return this.grid.modules.get('core.storage')?.api?.getBlobUrl?.(hash, options) || null;
+    }
+
     // Remove file from tracking
     removeFile(fileId) {
+        const ingest = this.localIngests.get(fileId);
+        const fileData = this.files.get(fileId);
+        const preparedStorage = fileData?.preparedStorage || null;
+        if (ingest) {
+            ingest.state = 'cancelled';
+            ingest.controller?.abort?.();
+            this.localIngests.delete(fileId);
+            queueMicrotask(() => this._drainLocalIngestQueue());
+        }
+        if (ingest?.kind !== 'directory' && fileData?.blob) {
+            this.grid.modules.get('core.storage')?.api?.cancelLocalFileReference?.(
+                fileData.blob, {
+                    referencePath: fileData.referencePath || null,
+                    referenceGrantId: fileData.referenceGrantId || null,
+                    referenceCaptureKey: fileData.referenceCaptureKey || null
+                });
+        }
+        this.grid.modules.get('core.spaces')?.api?.discardPendingEntity?.(fileId);
         this.files.delete(fileId);
+        this._scheduleStorageRollback(preparedStorage, ingest);
     }
 
     // Rename a tracked file (entity data is updated by the caller; this
@@ -584,92 +1615,370 @@ export class FileManager {
             return;
         }
 
-        // Handlers are kept so destroy() can unhook them from the network
-        // module's private emitter — a reloaded files module must not
-        // serve every transfer request twice.
+        // Foreign-emitter handlers are retained for exact teardown on reload.
         this._transferHandlers = {};
 
-        // Provider side: serve bytes for content we hold, by hash.
+        // Provider side: advertise the manifest, then serve one requested chunk
+        // at a time. The pull protocol is deliberate backpressure: even a 1 TiB
+        // file cannot fill the WebSocket send queue or renderer heap.
         this._transferHandlers['file-fetch-request'] = async (data) => {
-            const { requestId, hash, fromPeerId } = data || {};
-            if (!requestId || !fromPeerId) return;
+            const message = this._unwrapSignedTransferMessage(data);
+            const { requestId, hash } = message.payload;
+            const { fromPeerId, signer } = message;
+            if (!this._isValidRequestId(requestId) || !this._isValidHash(hash)) return;
+            if (!this._isAuthenticatedTransferPeer(message)) return;
+            if (this._isBlockedTransferPeer(fromPeerId, signer)) return;
 
-            // Resolve live: this handler is carried across core.network
-            // reloads, so the `network` captured at registration time may
-            // belong to a replaced module instance.
             const net = this.grid.modules.get('core.network');
-            if (!net?.api?.sendMessage) return;
+            if (!net?.api?.sendSignedToPeer) return;
+            const respond = (payload) => this._sendSignedTransferPayload(
+                fromPeerId, 'file-fetch-response', { requestId, ...payload });
 
-            // Memory first, then the persistent blob store (survives restarts).
-            let blob = hash ? this.blobsByHash.get(hash) : null;
-            if (!blob && hash) {
-                blob = await this.grid.modules.get('core.storage')?.api?.loadBlob?.(hash);
-                if (blob) this.blobsByHash.set(hash, blob);
+            if (!this._checkUploadRequestRate(signer)) {
+                await respond({ ok: false, reason: 'too many file requests; try again shortly' });
+                return;
             }
-            if (!blob) {
-                net.api.sendMessage(fromPeerId, {
-                    type: 'file-fetch-response',
-                    requestId,
-                    ok: false,
-                    reason: 'content not available on this peer'
-                });
+            if (this.activeUploads.has(requestId)) {
+                await respond({ ok: false, reason: 'duplicate transfer request' });
+                return;
+            }
+            const spaceBinding = this._normalizeTransferSpaceBinding(message.payload.space);
+            if (!spaceBinding ||
+                !(await this._authorizeUploadHash(hash, signer, spaceBinding))) {
+                await respond({ ok: false, reason: 'content not available on this peer' });
+                return;
+            }
+            const activeForPeer = [...this.activeUploads.values()]
+                .filter((upload) => !upload.cancelled && upload.peerPublicKey === signer)
+                .length;
+            if (this.activeUploads.size >= MAX_ACTIVE_UPLOADS ||
+                activeForPeer >= MAX_ACTIVE_UPLOADS_PER_PEER) {
+                await respond({ ok: false, reason: 'provider upload limit reached; try again shortly' });
                 return;
             }
 
-            const buffer = new Uint8Array(await blob.arrayBuffer());
-            const total = Math.max(1, Math.ceil(buffer.byteLength / TRANSFER_CHUNK_BYTES));
+            const size = await this._getBlobSize(hash);
+            if (!Number.isFinite(size) || size < 0) {
+                await respond({ ok: false, reason: 'content not available on this peer' });
+                return;
+            }
 
-            net.api.sendMessage(fromPeerId, {
-                type: 'file-fetch-response',
+            // The manifest/blob may have changed while storage was queried.
+            if (this.activeUploads.has(requestId)) {
+                await respond({ ok: false, reason: 'duplicate transfer request' });
+                return;
+            }
+            if (!(await this._authorizeUploadHash(hash, signer, spaceBinding))) {
+                await respond({ ok: false, reason: 'content not available on this peer' });
+                return;
+            }
+            if (this.activeUploads.size >= MAX_ACTIVE_UPLOADS ||
+                [...this.activeUploads.values()].filter((upload) =>
+                    !upload.cancelled && upload.peerPublicKey === signer).length >=
+                    MAX_ACTIVE_UPLOADS_PER_PEER) {
+                await respond({ ok: false, reason: 'provider upload limit reached; try again shortly' });
+                return;
+            }
+
+            const total = Math.max(1, Math.ceil(size / TRANSFER_CHUNK_BYTES));
+            const haveRanges = this._normalizeRanges(message.payload.haveRanges, total);
+            const now = Date.now();
+            const upload = {
                 requestId,
-                ok: true,
-                size: buffer.byteLength,
-                total
+                hash,
+                fromPeerId,
+                peerPublicKey: signer,
+                spaceBinding,
+                size,
+                total,
+                chunkSize: TRANSFER_CHUNK_BYTES,
+                haveRanges,
+                servedSet: new Set(),
+                nextSeq: this._findNextMissingUploadSeq(haveRanges, new Set(), 0, total),
+                remainingByteBudget: Math.max(
+                    0,
+                    size - this._byteCountForChunkRanges(
+                        haveRanges, total, TRANSFER_CHUNK_BYTES, size)),
+                createdAt: now,
+                lastAuthorizedAt: now,
+                cancelled: false,
+                inFlight: false,
+                timer: null
+            };
+            this.activeUploads.set(requestId, upload);
+            this._armUploadTimeout(upload);
+            const sent = await respond({
+                ok: true, size, total, chunkSize: TRANSFER_CHUNK_BYTES
             });
-
-            for (let seq = 0; seq < total; seq++) {
-                const chunk = buffer.subarray(seq * TRANSFER_CHUNK_BYTES, (seq + 1) * TRANSFER_CHUNK_BYTES);
-                net.api.sendMessage(fromPeerId, {
-                    type: 'file-fetch-chunk',
-                    requestId,
-                    seq,
-                    total,
-                    data: this._bytesToBase64(chunk)
-                });
+            if (!sent) {
+                upload.cancelled = true;
+                clearTimeout(upload.timer);
+                this.activeUploads.delete(requestId);
             }
         };
 
-        // Requester side: header then ordered chunks (WS relay preserves order).
-        this._transferHandlers['file-fetch-response'] = (data) => {
-            const transfer = this.transfers.get(data?.requestId);
-            if (!transfer) return;
+        this._transferHandlers['file-fetch-chunk-request'] = async (data) => {
+            const upload = this.activeUploads.get(data?.requestId);
+            const fromPeerId = data?.fromPeerId;
+            const seq = Number(data?.seq);
+            if (!upload || upload.cancelled || upload.inFlight ||
+                fromPeerId !== upload.fromPeerId ||
+                !Number.isSafeInteger(seq) || seq < 0 || seq >= upload.total ||
+                seq !== upload.nextSeq || upload.servedSet.has(seq)) return;
 
-            if (!data.ok) {
-                this._failTransfer(data.requestId, data.reason || 'provider declined');
+            // Blocking is immediate. Space/manifest authorization is refreshed
+            // frequently during long transfers so a revoked visit or removed
+            // share stops disclosure instead of running for hours.
+            if (this._isBlockedTransferPeer(upload.fromPeerId, upload.peerPublicKey)) {
+                this._cancelUpload(upload);
+                return;
+            }
+            if (Date.now() - (upload.lastAuthorizedAt || 0) >= UPLOAD_REAUTHORIZE_MS) {
+                const authorized = await this._authorizeUploadHash(
+                    upload.hash, upload.peerPublicKey, upload.spaceBinding);
+                if (this.activeUploads.get(upload.requestId) !== upload || upload.cancelled) return;
+                if (!authorized) {
+                    this._cancelUpload(upload);
+                    return;
+                }
+                upload.lastAuthorizedAt = Date.now();
+            }
+
+            const expectedBytes = this._chunkByteLength(
+                seq, upload.total, upload.chunkSize, upload.size);
+            if (expectedBytes > upload.remainingByteBudget) {
+                upload.cancelled = true;
+                clearTimeout(upload.timer);
+                this.activeUploads.delete(upload.requestId);
                 return;
             }
 
-            transfer.total = data.total;
-            transfer.size = data.size;
+            upload.inFlight = true;
+            this._armUploadTimeout(upload);
+            try {
+                const bytes = await this._readBlobChunk(
+                    upload.hash, seq, upload.chunkSize, upload.size);
+                if (!bytes) throw new Error('content became unavailable');
+                if (bytes.byteLength !== expectedBytes) throw new Error('provider chunk size mismatch');
+                if (upload.cancelled) return;
+                const encoded = this._bytesToBase64(bytes);
+                const sent = await this._sendSignedTransferPayload(fromPeerId, 'file-fetch-chunk', {
+                    requestId: upload.requestId,
+                    seq,
+                    total: upload.total,
+                    chunkSize: upload.chunkSize,
+                    data: encoded
+                });
+                if (!sent) throw new Error('requester is offline');
+                upload.servedSet.add(seq);
+                upload.remainingByteBudget = Math.max(
+                    0, upload.remainingByteBudget - bytes.byteLength);
+                upload.nextSeq = this._findNextMissingUploadSeq(
+                    upload.haveRanges,
+                    upload.servedSet,
+                    seq + 1,
+                    upload.total);
+                this._recordTransferBytes('upload', bytes.byteLength, encoded.length);
+            } catch (error) {
+                if (!upload.cancelled) {
+                    await this._sendSignedTransferPayload(fromPeerId, 'file-fetch-response', {
+                        requestId: upload.requestId,
+                        ok: false,
+                        reason: error?.message || 'provider read failed'
+                    });
+                }
+            } finally {
+                upload.inFlight = false;
+                this._armUploadTimeout(upload);
+            }
         };
 
-        this._transferHandlers['file-fetch-chunk'] = (data) => {
-            const transfer = this.transfers.get(data?.requestId);
-            if (!transfer) return;
+        this._transferHandlers['file-fetch-cancel'] = (data) => {
+            const message = this._unwrapSignedTransferMessage(data);
+            const upload = this.activeUploads.get(message.payload.requestId);
+            if (upload && this._isAuthenticatedTransferPeer(
+                message, upload.peerPublicKey, upload.fromPeerId)) {
+                upload.cancelled = true;
+                clearTimeout(upload.timer);
+                this.activeUploads.delete(upload.requestId);
+            }
+        };
 
-            transfer.chunks[data.seq] = this._base64ToBytes(data.data);
-            transfer.received++;
-            clearTimeout(transfer.timer);
-            transfer.timer = setTimeout(() => this._failTransfer(data.requestId, 'transfer timed out'), TRANSFER_TIMEOUT_MS);
+        this._transferHandlers['file-fetch-response'] = async (data) => {
+            const message = this._unwrapSignedTransferMessage(data);
+            const payload = message.payload;
+            const transfer = this.transfers.get(payload.requestId);
+            if (!transfer) return;
+            if (!this._isAuthenticatedTransferPeer(
+                message, transfer.provider, transfer.providerPeerId)) return;
+            if (!payload.ok) {
+                this._failTransfer(payload.requestId, payload.reason || 'provider declined', null, {
+                    quiet: transfer.automatic
+                });
+                return;
+            }
+            // A signed response can be replayed by the transport. Only the
+            // first successful manifest may enter the async admission path.
+            if (transfer.state !== 'queued' || transfer.responsePending) return;
+            transfer.responsePending = true;
+
+            const size = Number(payload.size);
+            const total = Number(payload.total);
+            const chunkSize = Number(payload.chunkSize) || TRANSFER_CHUNK_BYTES;
+            const expectedTotal = Math.max(1, Math.ceil(size / chunkSize));
+            if (!Number.isSafeInteger(total) || total !== expectedTotal ||
+                chunkSize !== TRANSFER_CHUNK_BYTES ||
+                !Number.isFinite(size) || size < 0) {
+                this._failTransfer(payload.requestId, 'invalid transfer manifest');
+                return;
+            }
+
+            if (transfer.hadPartial && (
+                transfer.total !== total ||
+                transfer.size !== size ||
+                transfer.chunkSize !== chunkSize
+            )) {
+                const deletePartial = this.grid.modules.get('core.storage')?.api?.deletePartial;
+                if (deletePartial) {
+                    const deleted = await deletePartial(transfer.hash, transfer.partialSession);
+                    if (!deleted) {
+                        this._failTransfer(payload.requestId, 'failed to discard incompatible partial file');
+                        return;
+                    }
+                }
+                if (this.transfers.get(payload.requestId) !== transfer ||
+                    transfer.state !== 'queued') return;
+                transfer.receivedSet.clear();
+                transfer.completedRanges = [];
+                transfer.receivedBytes = 0;
+                transfer.hadPartial = false;
+                transfer.partialSession = crypto.randomUUID();
+            }
+
+            const policyResult = await this._allowRemoteDownload(
+                Math.max(0, size - transfer.receivedBytes),
+                { automatic: transfer.automatic, fileSize: size, keepHash: transfer.hash });
+            if (this.transfers.get(payload.requestId) !== transfer ||
+                transfer.state !== 'queued') {
+                if (policyResult.ok) await this._releaseDownloadReservation(transfer.hash);
+                return;
+            }
+            if (!policyResult.ok) {
+                void this._sendSignedTransferMessage(transfer, {
+                    type: 'file-fetch-cancel', requestId: transfer.requestId
+                });
+                this._failTransfer(payload.requestId, policyResult.message, transfer, {
+                    quiet: transfer.automatic
+                });
+                return;
+            }
+
+            transfer.total = total;
+            transfer.size = size;
+            transfer.chunkSize = chunkSize;
+            transfer.availableChunks = total;
+            transfer.availableRanges = total > 0 ? [[0, total - 1]] : [];
+            transfer.providerPeerId = message.fromPeerId;
+            transfer.responsePending = false;
+            transfer.state = 'downloading';
+            this._applyAuthoritativeSize(transfer.hash, size, transfer.fileIds);
+            this._emitTransferProgress(transfer, true);
+            if (transfer.receivedSet.size >= total) {
+                this._completeTransfer(payload.requestId).catch((error) =>
+                    this._failTransfer(payload.requestId, error?.message || 'failed to finalize file'));
+            } else {
+                this._requestNextChunk(transfer);
+            }
+        };
+
+        this._transferHandlers['file-fetch-chunk'] = async (data) => {
+            const message = this._unwrapSignedTransferMessage(data);
+            const payload = message.payload;
+            const transfer = this.transfers.get(payload?.requestId);
+            if (!transfer || transfer.state !== 'downloading') return;
+            if (!this._isAuthenticatedTransferPeer(
+                message, transfer.provider, transfer.providerPeerId)) return;
+            if (this._isBlockedTransferPeer(message.fromPeerId, message.signer)) {
+                this._failTransfer(transfer.requestId, 'provider is blocked');
+                return;
+            }
+            const seq = Number(payload.seq);
+            if (!Number.isSafeInteger(seq) || seq < 0 ||
+                (transfer.total && seq >= transfer.total) || transfer.receivedSet.has(seq) ||
+                (transfer.requestedSeq !== null && seq !== transfer.requestedSeq)) return;
+            transfer.requestedSeq = null;
+
+            const total = transfer.total || Number(payload.total);
+            const chunkSize = transfer.chunkSize || Number(payload.chunkSize) || TRANSFER_CHUNK_BYTES;
+            const expected = transfer.size === 0
+                ? 0
+                : Math.min(chunkSize, Math.max(0, transfer.size - seq * chunkSize));
+            if (!this._isExpectedBase64Chunk(payload.data, expected)) {
+                this._failTransfer(payload.requestId, `invalid chunk ${seq}`);
+                return;
+            }
+            let bytes;
+            try {
+                bytes = this._base64ToBytes(payload.data);
+            } catch {
+                this._failTransfer(payload.requestId, `invalid chunk ${seq}`);
+                return;
+            }
+            if (bytes.byteLength !== expected) {
+                this._failTransfer(payload.requestId, `invalid chunk ${seq}`);
+                return;
+            }
+
+            const storage = this.grid.modules.get('core.storage');
+            if (storage?.api?.savePartialChunk) {
+                const saved = await storage.api.savePartialChunk(transfer.hash, seq, bytes, {
+                    total,
+                    size: transfer.size,
+                    chunkSize,
+                    session: transfer.partialSession,
+                    origin: 'remote',
+                    spaceKey: transfer.spaceKey
+                }, null, transfer.controller?.signal);
+                if (!saved || saved.error) {
+                    // A pause/cancel/failure may have replaced this transfer
+                    // while the durable write was pending. Do not mutate the
+                    // retired object or fail a newer transfer for the hash.
+                    if (this.transfers.get(payload.requestId) === transfer &&
+                        transfer.state === 'downloading') {
+                        this._failTransfer(payload.requestId, saved?.error || `failed to store chunk ${seq}`);
+                    }
+                    return;
+                }
+            } else {
+                transfer.chunks[seq] = bytes;
+            }
+
+            if (this.transfers.get(payload.requestId) !== transfer ||
+                transfer.state !== 'downloading') return;
+
+            transfer.receivedSet.add(seq);
+            transfer.completedRanges = this._addSeqToRanges(transfer.completedRanges, seq);
+            transfer.receivedBytes += bytes.byteLength;
+            await this._setDownloadReservation(
+                transfer.hash,
+                Math.max(0, transfer.size - transfer.receivedBytes));
+            if (this.transfers.get(payload.requestId) !== transfer ||
+                transfer.state !== 'downloading') return;
+            transfer.updatedAt = Date.now();
+            this._recordTransferBytes('download', bytes.byteLength, String(payload.data || '').length);
+            this._armTransferTimeout(transfer);
 
             const entity = this.grid.modules.get('core.entities')?.api?.get?.(transfer.fileId);
-            entity?.setTransferProgress?.(transfer.received / (transfer.total || data.total || 1));
+            entity?.setTransferProgress?.(transfer.receivedSet.size / (transfer.total || total || 1));
+            this._emitTransferProgress(transfer);
 
-            if (transfer.total && transfer.received >= transfer.total) {
-                this._completeTransfer(data.requestId).catch((e) => {
-                    console.error('[Files] Failed to finalize transfer:', e);
-                    this._failTransfer(data.requestId, 'failed to assemble file');
+            if (transfer.total && transfer.receivedSet.size >= transfer.total) {
+                this._completeTransfer(payload.requestId).catch((error) => {
+                    console.error('[Files] Failed to finalize transfer:', error);
+                    this._failTransfer(payload.requestId, error?.message || 'failed to finalize file');
                 });
+            } else {
+                this._requestNextChunk(transfer);
             }
         };
 
@@ -678,116 +1987,1600 @@ export class FileManager {
         }
     }
 
-    async requestTransfer(fileId, providerPublicKey) {
+    async requestTransfer(fileId, providerPublicKey = null, options = {}) {
         const ui = this.grid.modules.get('core.ui');
         const network = this.grid.modules.get('core.network');
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+        const fileData = this.files.get(fileId);
+        const hash = entity?.data?.hash || fileData?.hash;
+        const provider = providerPublicKey || entity?.data?.owner || fileData?.owner || null;
+        const automatic = options?.automatic === true;
+        this.autoDownloadQueue.delete(fileId);
 
-        const hash = entity?.data?.hash || this.files.get(fileId)?.hash;
-        if (!hash) {
-            ui?.api?.showNotification?.('File has no content hash — cannot fetch', 3000);
+        if (!this._isValidHash(hash)) {
+            if (!automatic) ui?.api?.showNotification?.('File has no content hash — cannot fetch', 3000);
             return { ok: false, reason: 'no-hash' };
         }
 
-        // Already held locally (memory cache or persistent blob store)?
-        const cached = await this.ensureBlob(fileId);
-        if (cached) {
+        const existing = this.transfersByHash.get(hash);
+        if (existing && ['starting', 'queued', 'downloading', 'verifying'].includes(existing.state)) {
+            if (!existing.fileIds.includes(fileId)) existing.fileIds.push(fileId);
+            entity?.updateVisualState?.('transferring');
+            return { ok: true, requestId: existing.requestId, shared: true };
+        }
+
+        // Reserve the hash synchronously, before the first storage/policy await.
+        // Repeated double-clicks and the auto-download drain therefore share one
+        // admission/finalize path instead of racing two partial writers.
+        const starting = {
+            requestId: crypto.randomUUID(),
+            fileId,
+            fileIds: [fileId],
+            hash,
+            provider,
+            automatic,
+            state: 'starting',
+            error: null,
+            receivedSet: null,
+            completedRanges: [],
+            receivedBytes: 0,
+            total: null,
+            size: finiteNonNegative(entity?.data?.size ?? fileData?.size, 0),
+            chunkSize: TRANSFER_CHUNK_BYTES,
+            startedAt: Date.now(),
+            updatedAt: Date.now(),
+            timer: null
+        };
+        this.transfersByHash.set(hash, starting);
+        entity?.updateVisualState?.('transferring');
+        const startIsActive = () => this.transfersByHash.get(hash) === starting &&
+            starting.state === 'starting';
+        const storage = this.grid.modules.get('core.storage');
+
+        // A shared server-side cache is authoritative; avoid loading a huge
+        // Blob merely to decide whether the transfer is necessary.
+        if (await this.hasBlobFor(hash)) {
+            if (!startIsActive()) return { ok: false, reason: 'cancelled' };
+            const storedSize = await storage?.api?.getBlobSize?.(hash);
+            if (!startIsActive()) return { ok: false, reason: 'cancelled' };
+            if (Number.isSafeInteger(storedSize) && storedSize >= 0) {
+                starting.size = storedSize;
+                this._applyAuthoritativeSize(hash, storedSize, starting.fileIds);
+            }
+            starting.state = 'available';
+            starting.receivedBytes = starting.size;
+            starting.updatedAt = Date.now();
             entity?.updateVisualState?.('local');
-            return { ok: true, cached: true };
+            return { ok: true, requestId: starting.requestId, cached: true };
         }
+        if (!startIsActive()) return { ok: false, reason: 'cancelled' };
 
-        if (!network?.api?.sendToPublicKey || !providerPublicKey) {
+        const localStatus = await storage?.api?.getBlobStatus?.(hash);
+        if (!startIsActive()) return { ok: false, reason: 'cancelled' };
+        if (localStatus?.referenced && localStatus?.available === false) {
+            Object.assign(starting, {
+                state: 'unavailable',
+                error: localStatus.reason || 'referenced-source-unavailable',
+                updatedAt: Date.now()
+            });
             entity?.updateVisualState?.('unavailable');
-            ui?.api?.showNotification?.('File provider is not reachable', 3000);
-            return { ok: false, reason: 'provider-unreachable' };
+            if (!automatic) {
+                ui?.api?.showNotification?.(
+                    'The referenced original was moved, changed, or is currently offline. Re-add the original file to restore it.',
+                    5000);
+            }
+            this._emit('transfer-unavailable', {
+                fileId,
+                provider,
+                reason: starting.error,
+                referenced: true
+            });
+            return { ok: false, reason: starting.error };
         }
 
-        const requestId = crypto.randomUUID();
-        const sent = network.api.sendToPublicKey(providerPublicKey, {
-            type: 'file-fetch-request',
-            requestId,
-            hash
+        const declaredSize = finiteNonNegative(entity?.data?.size ?? fileData?.size, 0);
+        const partial = await storage?.api?.getPartial?.(hash);
+        starting.partialSession = partial?.session || crypto.randomUUID();
+        if (!startIsActive()) return { ok: false, reason: 'cancelled' };
+        if (partial?.complete && storage?.api?.finalizePartial) {
+            const finalized = await this._finalizePersistedPartial(
+                fileId, hash, partial, provider, automatic);
+            return finalized
+                ? { ok: true, finalized: true }
+                : { ok: false, reason: 'verification-failed' };
+        }
+        const size = finiteNonNegative(partial?.size, declaredSize);
+        const partialBytes = finiteNonNegative(partial?.receivedBytes, 0);
+        const remainingBytes = Math.max(0, size - partialBytes);
+        const policyResult = await this._allowRemoteDownload(remainingBytes, {
+            automatic,
+            fileSize: size,
+            keepHash: hash
         });
+        if (!startIsActive()) {
+            if (policyResult.ok) await this._releaseDownloadReservation(hash);
+            return { ok: false, reason: 'cancelled' };
+        }
+        if (!policyResult.ok) {
+            entity?.updateVisualState?.('remote');
+            if (!automatic) ui?.api?.showNotification?.(policyResult.message, 4000);
+            Object.assign(starting, {
+                size,
+                state: 'blocked',
+                error: policyResult.reason,
+                updatedAt: Date.now()
+            });
+            this._emit('transfer-blocked', this._snapshotTransfer(starting));
+            return { ok: false, reason: policyResult.reason };
+        }
 
-        if (!sent) {
+        const providerPeer = provider
+            ? network?.api?.getPeerByPublicKey?.(provider)
+            : null;
+        const sourceSpace = this._getTransferSpaceBinding();
+        if (!sourceSpace || !network?.api?.sendSignedToPeer || !providerPeer?.id ||
+            providerPeer.publicKey !== provider ||
+            this._isBlockedTransferPeer(providerPeer.id, provider)) {
+            await this._releaseDownloadReservation(hash);
+            if (!startIsActive()) return { ok: false, reason: 'cancelled' };
+            starting.state = 'unavailable';
+            starting.error = this._isBlockedTransferPeer(providerPeer?.id, provider)
+                ? 'provider-blocked'
+                : 'provider-unreachable';
+            starting.updatedAt = Date.now();
             entity?.updateVisualState?.('unavailable');
-            ui?.api?.showNotification?.('File provider is offline', 3000);
-            this._emit('transfer-unavailable', { fileId, provider: providerPublicKey, reason: 'offline' });
+            if (!automatic) ui?.api?.showNotification?.(
+                starting.error === 'provider-blocked'
+                    ? 'File provider is blocked'
+                    : 'File provider is not reachable', 3000);
+            return { ok: false, reason: starting.error };
+        }
+
+        const completedRanges = this._normalizeRanges(
+            partial?.completedRanges,
+            Number.isSafeInteger(partial?.total) ? partial.total : Number.MAX_SAFE_INTEGER);
+        const receivedSet = this._rangesToSet(completedRanges, partial?.total);
+        const requestId = starting.requestId;
+        const transfer = {
+            requestId,
+            fileId,
+            fileIds: [...starting.fileIds],
+            hash,
+            provider,
+            providerPeerId: providerPeer.id,
+            sourceSpace,
+            automatic,
+            state: 'queued',
+            error: null,
+            receivedSet,
+            completedRanges,
+            receivedBytes: finiteNonNegative(partial?.receivedBytes, 0),
+            total: Number.isSafeInteger(partial?.total) ? partial.total : null,
+            size: finiteNonNegative(partial?.size, size),
+            chunkSize: Number.isSafeInteger(partial?.chunkSize)
+                ? partial.chunkSize
+                : TRANSFER_CHUNK_BYTES,
+            chunks: [], // old-storage fallback only
+            hadPartial: receivedSet.size > 0,
+            requestedSeq: null,
+            nextSeqHint: 0,
+            spaceKey: this._getCurrentSpaceKey(),
+            startedAt: starting.startedAt,
+            updatedAt: Date.now(),
+            lastProgressEventAt: 0,
+            timer: null,
+            controller: new AbortController(),
+            partialSession: starting.partialSession
+        };
+
+        // Register before sending: same-process providers can respond quickly.
+        this.transfers.set(requestId, transfer);
+        this.transfersByHash.set(hash, transfer);
+        let sent = false;
+        try {
+            sent = await network.api.sendSignedToPeer(providerPeer.id, 'file-fetch-request', {
+                requestId,
+                hash,
+                haveRanges: completedRanges,
+                space: sourceSpace
+            });
+        } catch (error) {
+            console.warn('[Files] Failed to sign file request:', error);
+        }
+        if (!sent) {
+            this._failTransfer(requestId, 'provider is offline', transfer, { quiet: automatic });
+            this._emit('transfer-unavailable', { fileId, provider, reason: 'offline' });
             return { ok: false, reason: 'provider-offline' };
         }
 
-        this.transfers.set(requestId, {
-            fileId,
-            hash,
-            chunks: [],
-            received: 0,
-            total: null,
-            size: null,
-            timer: setTimeout(() => this._failTransfer(requestId, 'transfer timed out'), TRANSFER_TIMEOUT_MS)
-        });
-
+        this._armTransferTimeout(transfer);
         entity?.updateVisualState?.('transferring');
-        this._emit('transfer-started', { fileId, requestId });
+        this._emit('transfer-started', this._snapshotTransfer(transfer));
         return { ok: true, requestId };
+    }
+
+    async _finalizePersistedPartial(fileId, hash, partial, provider, automatic) {
+        const requestId = crypto.randomUUID();
+        const fileIds = new Set([fileId]);
+        for (const [id, file] of this.files) {
+            if (file?.hash === hash) fileIds.add(id);
+        }
+        for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
+            if (entity.type === 'core:file' && entity.data?.hash === hash) fileIds.add(entity.id);
+        }
+        const total = finiteNonNegative(partial.total ?? partial.totalChunks, 0);
+        const size = finiteNonNegative(partial.size ?? partial.totalSize, 0);
+        const transfer = {
+            requestId,
+            fileId,
+            fileIds: [...fileIds],
+            hash,
+            provider,
+            providerPeerId: null,
+            automatic,
+            state: 'downloading',
+            error: null,
+            receivedSet: null,
+            receivedBytes: size,
+            completedChunks: total,
+            availableChunks: total,
+            completedRanges: total > 0 ? [[0, total - 1]] : [],
+            availableRanges: total > 0 ? [[0, total - 1]] : [],
+            total,
+            size,
+            chunkSize: finiteNonNegative(partial.chunkSize, TRANSFER_CHUNK_BYTES),
+            chunks: null,
+            requestedSeq: null,
+            spaceKey: partial.spaceKey || this._getCurrentSpaceKey(),
+            startedAt: Date.now(),
+            updatedAt: Date.now(),
+            lastProgressEventAt: 0,
+            timer: null,
+            controller: new AbortController(),
+            partialSession: partial.session || crypto.randomUUID()
+        };
+        this.transfers.set(requestId, transfer);
+        this.transfersByHash.set(hash, transfer);
+        try {
+            await this._completeTransfer(requestId);
+            return transfer.state === 'available';
+        } catch (error) {
+            this._failTransfer(
+                requestId,
+                error?.message || 'failed to verify completed download',
+                transfer,
+                { quiet: automatic });
+            return false;
+        }
+    }
+
+    async pauseTransfer(fileId) {
+        const transfer = this._findTransferForFile(fileId);
+        if (!transfer || !['queued', 'downloading'].includes(transfer.state)) return false;
+        clearTimeout(transfer.timer);
+        transfer.timer = null;
+        transfer.controller?.abort?.();
+        transfer.state = 'paused';
+        transfer.updatedAt = Date.now();
+        this.transfers.delete(transfer.requestId);
+        await this._sendSignedTransferMessage(transfer, {
+            type: 'file-fetch-cancel', requestId: transfer.requestId
+        });
+        await this._releaseDownloadReservation(transfer.hash);
+        this._compactTransferState(transfer);
+        for (const id of transfer.fileIds || [fileId]) {
+            this.grid.modules.get('core.entities')?.api?.get?.(id)?.updateVisualState?.('remote');
+        }
+        this._emit('transfer-paused', this._snapshotTransfer(transfer));
+        void this._drainAutoDownloadQueue();
+        return true;
+    }
+
+    async resumeTransfer(fileId) {
+        const transfer = this._findTransferForFile(fileId);
+        if (!transfer) {
+            // Durable partials are hydrated as compact snapshots rather than
+            // live transfer objects after restart/reload.
+            return await this.requestTransfer(fileId);
+        }
+        if (!['paused', 'failed', 'blocked'].includes(transfer.state)) return false;
+        return await this.requestTransfer(fileId, transfer.provider, { userInitiated: true });
+    }
+
+    async cancelTransfer(fileId) {
+        const ingest = this.localIngests.get(fileId);
+        if (ingest) {
+            const fileData = this.files.get(fileId);
+            const preparedStorage = fileData?.preparedStorage || null;
+            clearTimeout(ingest.timer);
+            ingest.state = 'cancelled';
+            ingest.updatedAt = Date.now();
+            ingest.controller?.abort?.();
+            this.localIngests.delete(fileId);
+            if (ingest.kind !== 'directory' && fileData?.blob) {
+                this.grid.modules.get('core.storage')?.api?.cancelLocalFileReference?.(
+                    fileData.blob, {
+                        referencePath: fileData.referencePath || null,
+                        referenceGrantId: fileData.referenceGrantId || null,
+                        referenceCaptureKey: fileData.referenceCaptureKey || null
+                    });
+            }
+            this.files.delete(fileId);
+            this.grid.modules.get('core.entities')?.api?.remove?.(fileId);
+            this.grid.modules.get('core.spaces')?.api?.discardPendingEntity?.(fileId);
+            this._scheduleStorageRollback(preparedStorage, ingest);
+            this._emit('transfer-cancelled', this._snapshotTransfer(ingest));
+            queueMicrotask(() => this._drainLocalIngestQueue());
+            return true;
+        }
+
+        const autoQueued = this.autoDownloadQueue.get(fileId);
+        if (autoQueued) {
+            this.autoDownloadQueue.delete(fileId);
+            autoQueued.state = 'cancelled';
+            autoQueued.updatedAt = Date.now();
+            this.grid.modules.get('core.entities')?.api?.get?.(fileId)?.updateVisualState?.('remote');
+            this._emit('transfer-cancelled', this._snapshotTransfer(autoQueued));
+            return true;
+        }
+
+        const transfer = this._findTransferForFile(fileId);
+        if (!transfer) {
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+            const hash = entity?.data?.hash || this.files.get(fileId)?.hash;
+            const partial = hash && this.persistedPartialsByHash.get(hash);
+            if (!partial) return false;
+            await this.grid.modules.get('core.storage')?.api?.deletePartial?.(
+                hash,
+                partial.session || crypto.randomUUID());
+            this.persistedPartialsByHash.delete(hash);
+            entity?.updateVisualState?.('remote');
+            this._emit('transfer-cancelled', {
+                ...this._snapshotPersistedPartial(fileId, partial, entity?.data || this.files.get(fileId)),
+                state: 'cancelled'
+            });
+            return true;
+        }
+        if (transfer.state === 'available') return false;
+        clearTimeout(transfer.timer);
+        transfer.timer = null;
+        transfer.controller?.abort?.();
+        transfer.state = 'cancelled';
+        transfer.updatedAt = Date.now();
+        this.transfers.delete(transfer.requestId);
+        this.transfersByHash.delete(transfer.hash);
+        await this._sendSignedTransferMessage(transfer, {
+            type: 'file-fetch-cancel', requestId: transfer.requestId
+        });
+        const storage = this.grid.modules.get('core.storage');
+        let partialSession = transfer.partialSession;
+        if (!partialSession) {
+            const status = await storage?.api?.getPartial?.(transfer.hash);
+            partialSession = status?.session || crypto.randomUUID();
+        }
+        await storage?.api?.deletePartial?.(transfer.hash, partialSession);
+        this.persistedPartialsByHash.delete(transfer.hash);
+        await this._releaseDownloadReservation(transfer.hash);
+        this._compactTransferState(transfer);
+        for (const id of transfer.fileIds || [fileId]) {
+            this.grid.modules.get('core.entities')?.api?.get?.(id)?.updateVisualState?.('remote');
+        }
+        this._emit('transfer-cancelled', this._snapshotTransfer(transfer));
+        void this._drainAutoDownloadQueue();
+        return true;
+    }
+
+    async maybeAutoDownload(fileId) {
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+        if (!entity || entity.type !== 'core:file' || entity.data?.state === 'local') return false;
+        const mode = this.policy.autoDownload;
+        const size = finiteNonNegative(entity.data?.size, 0);
+        if (mode === 'never' || (mode === 'small' && size > this.policy.autoDownloadMaxBytes)) return false;
+        if (this.autoDownloadQueue.has(fileId) || this._findTransferForFile(fileId)) return true;
+        const hash = entity.data?.hash;
+        if (!this._isValidHash(hash)) return false;
+        const localStatus = await this.getLocalStorageStatus(hash);
+        if (localStatus?.referenced && localStatus?.available === false) {
+            entity.updateVisualState?.('unavailable');
+            return false;
+        }
+        const total = Math.max(1, Math.ceil(size / TRANSFER_CHUNK_BYTES));
+        this.autoDownloadQueue.set(fileId, {
+            fileId,
+            fileIds: [fileId],
+            hash,
+            provider: entity.data?.owner || null,
+            automatic: true,
+            state: 'queued',
+            error: null,
+            receivedBytes: 0,
+            completedChunks: 0,
+            availableChunks: 0,
+            total,
+            size,
+            chunkSize: TRANSFER_CHUNK_BYTES,
+            startedAt: Date.now(),
+            updatedAt: Date.now()
+        });
+        entity.updateVisualState?.('transferring');
+        this._emit('transfer-started', this._snapshotTransfer(this.autoDownloadQueue.get(fileId)));
+        void this._drainAutoDownloadQueue();
+        return true;
+    }
+
+    async _drainAutoDownloadQueue() {
+        if (this._autoDownloadDraining || this._destroyed) return;
+        this._autoDownloadDraining = true;
+        try {
+            while (!this._destroyed && this.autoDownloadQueue.size > 0) {
+                const active = [...this.transfers.values()].filter((transfer) =>
+                    transfer.automatic && ['queued', 'downloading', 'verifying'].includes(transfer.state)).length;
+                if (active >= MAX_CONCURRENT_AUTO_DOWNLOADS) break;
+                const [fileId, queued] = this.autoDownloadQueue.entries().next().value;
+                this.autoDownloadQueue.delete(fileId);
+                await this.requestTransfer(fileId, queued.provider, { automatic: true });
+            }
+        } finally {
+            this._autoDownloadDraining = false;
+        }
     }
 
     async _completeTransfer(requestId) {
         const transfer = this.transfers.get(requestId);
-        if (!transfer) return;
-
+        if (!transfer || transfer.state === 'verifying' || transfer.state === 'available') return;
         clearTimeout(transfer.timer);
-        this.transfers.delete(requestId);
-
-        const buffer = new Uint8Array(transfer.size || transfer.chunks.reduce((n, c) => n + (c?.byteLength || 0), 0));
-        let offset = 0;
-        for (const chunk of transfer.chunks) {
-            if (!chunk) throw new Error('missing chunk');
-            buffer.set(chunk, offset);
-            offset += chunk.byteLength;
-        }
-
-        // Verify integrity against the manifest hash.
-        const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
-        const actualHash = Array.from(new Uint8Array(hashBuffer))
-            .map(b => b.toString(16).padStart(2, '0'))
-            .join('');
-        if (actualHash !== transfer.hash) {
-            this._failTransfer(requestId, 'hash mismatch', transfer);
-            return;
-        }
-
-        const entity = this.grid.modules.get('core.entities')?.api?.get?.(transfer.fileId);
-        const mimeType = entity?.data?.mimeType || 'application/octet-stream';
-        const blob = new Blob([buffer], { type: mimeType });
-
-        this.blobsByHash.set(transfer.hash, blob);
-        // Persist so the download survives restarts and we can reseed peers.
-        this.grid.modules.get('core.storage')?.api?.saveBlob?.(transfer.hash, blob);
-        this.files.set(transfer.fileId, {
-            id: transfer.fileId,
-            name: entity?.data?.name || 'file',
-            size: blob.size,
-            mimeType,
-            hash: transfer.hash,
-            blob
+        transfer.timer = null;
+        transfer.state = 'verifying';
+        transfer.updatedAt = Date.now();
+        await this._sendSignedTransferMessage(transfer, {
+            type: 'file-fetch-cancel', requestId: transfer.requestId
         });
+        if (this.transfers.get(requestId) !== transfer || transfer.state !== 'verifying') return;
+        this._emitTransferProgress(transfer, true);
 
-        entity?.updateVisualState?.('local');
-        this.grid.modules.get('core.ui')?.api?.showNotification?.(`Downloaded ${entity?.data?.name || 'file'}`, 3000);
-        this._emit('transfer-complete', { fileId: transfer.fileId, hash: transfer.hash, size: blob.size });
+        const storage = this.grid.modules.get('core.storage');
+        let stored = false;
+        if (storage?.api?.finalizePartial) {
+            const result = await storage.api.finalizePartial(transfer.hash, {
+                origin: 'remote', spaceKey: transfer.spaceKey,
+                session: transfer.partialSession
+            }, transfer.controller?.signal);
+            stored = result === true || result?.success === true || result?.ok === true;
+            if (!stored) throw new Error(result?.error || 'hash verification failed');
+        } else {
+            const buffer = new Uint8Array(transfer.size || 0);
+            let offset = 0;
+            for (let seq = 0; seq < transfer.total; seq++) {
+                const chunk = transfer.chunks[seq];
+                if (!chunk) throw new Error('missing chunk');
+                buffer.set(chunk, offset);
+                offset += chunk.byteLength;
+            }
+            const digest = await crypto.subtle.digest('SHA-256', buffer);
+            const actual = Array.from(new Uint8Array(digest))
+                .map((byte) => byte.toString(16).padStart(2, '0')).join('');
+            if (actual !== transfer.hash) throw new Error('hash mismatch');
+            const blob = new Blob([buffer]);
+            stored = !!(await storage?.api?.saveBlob?.(transfer.hash, blob, {
+                origin: 'remote', spaceKey: transfer.spaceKey
+            }));
+            if (!stored) throw new Error('failed to persist completed file');
+            // Only fallback storage retains the assembled browser Blob.
+            this.blobsByHash.set(transfer.hash, blob);
+        }
+
+        if (this.transfers.get(requestId) !== transfer || transfer.state !== 'verifying') return;
+
+        this.transfers.delete(requestId);
+        // Verification has committed the blob, so cancellation no longer has
+        // a partial transfer to stop. Publish the terminal state before the
+        // reservation cleanup yields.
+        transfer.state = 'available';
+        transfer.updatedAt = Date.now();
+        transfer.receivedBytes = transfer.size;
+        transfer.completedChunks = transfer.total;
+        transfer.completedRanges = transfer.total > 0 ? [[0, transfer.total - 1]] : [];
+        transfer.availableChunks = transfer.total;
+        transfer.availableRanges = transfer.completedRanges;
+        transfer.receivedSet = null;
+        transfer.chunks = null;
+        this.persistedPartialsByHash.delete(transfer.hash);
+        await this._releaseDownloadReservation(transfer.hash);
+
+        // A directory child has a stable manifest cid in the Data window but
+        // receives a fresh runtime entity id whenever its folder is expanded.
+        // Complete every local view of the same content hash so an expanded
+        // child does not remain visually remote after its manifest download.
+        const completedFileIds = new Set(transfer.fileIds || [transfer.fileId]);
+        for (const [id, file] of this.files) {
+            if (file?.hash === transfer.hash) completedFileIds.add(id);
+        }
+        for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
+            if (entity.type === 'core:file' && entity.data?.hash === transfer.hash) {
+                completedFileIds.add(entity.id);
+            }
+        }
+        transfer.fileIds = [...completedFileIds];
+
+        for (const id of transfer.fileIds) {
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(id);
+            const existing = this.files.get(id) || {};
+            const mimeType = entity?.data?.mimeType || existing.mimeType || 'application/octet-stream';
+            this.files.set(id, {
+                ...existing,
+                id,
+                name: entity?.data?.name || existing.name || 'file',
+                size: transfer.size,
+                mimeType,
+                hash: transfer.hash,
+                owner: entity?.data?.owner || existing.owner || transfer.provider || null
+            });
+            if (entity?.data) entity.data.size = transfer.size;
+            entity?.updateVisualState?.('local');
+        }
+
+        const primary = this.grid.modules.get('core.entities')?.api?.get?.(transfer.fileId);
+        const primaryFile = this.files.get(transfer.fileId);
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+            `Downloaded ${primary?.data?.name || primaryFile?.name || 'file'}`, 3000);
+        const snapshot = this._snapshotTransfer(transfer);
+        this._emit('transfer-progress', snapshot);
+        this._emit('transfer-complete', snapshot);
+        this._trimTransferHistory();
+        void this._drainAutoDownloadQueue();
     }
 
-    _failTransfer(requestId, reason, transferOverride = null) {
+    _failTransfer(requestId, reason, transferOverride = null, options = {}) {
         const transfer = transferOverride || this.transfers.get(requestId);
         if (!transfer) return;
-
         clearTimeout(transfer.timer);
+        transfer.timer = null;
+        transfer.controller?.abort?.();
+        void this._sendSignedTransferMessage(transfer, {
+            type: 'file-fetch-cancel', requestId: transfer.requestId
+        });
         this.transfers.delete(requestId);
+        void this._releaseDownloadReservation(transfer.hash);
+        transfer.state = 'failed';
+        transfer.error = reason;
+        transfer.updatedAt = Date.now();
+        this._compactTransferState(transfer);
 
-        const entity = this.grid.modules.get('core.entities')?.api?.get?.(transfer.fileId);
-        entity?.updateVisualState?.('unavailable');
-        this.grid.modules.get('core.ui')?.api?.showNotification?.(`File download failed: ${reason}`, 3000);
-        this._emit('transfer-failed', { fileId: transfer.fileId, reason });
+        for (const id of transfer.fileIds || [transfer.fileId]) {
+            this.grid.modules.get('core.entities')?.api?.get?.(id)?.updateVisualState?.('unavailable');
+        }
+        if (!options.quiet) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `File download failed: ${reason}`, 3000);
+        }
+        this._emit('transfer-failed', this._snapshotTransfer(transfer));
+        this._trimTransferHistory();
+        void this._drainAutoDownloadQueue();
+    }
+
+    _trimTransferHistory(limit = 256) {
+        if (this.transfersByHash.size <= limit) return;
+        const terminal = [...this.transfersByHash.entries()]
+            .filter(([, transfer]) => ['available', 'failed', 'blocked', 'cancelled'].includes(transfer.state))
+            .sort((a, b) => (a[1].updatedAt || 0) - (b[1].updatedAt || 0));
+        while (this.transfersByHash.size > limit && terminal.length) {
+            const [hash] = terminal.shift();
+            this.transfersByHash.delete(hash);
+        }
+    }
+
+    _armTransferTimeout(transfer) {
+        clearTimeout(transfer.timer);
+        transfer.timer = setTimeout(() =>
+            this._failTransfer(transfer.requestId, 'transfer timed out'), TRANSFER_TIMEOUT_MS);
+    }
+
+    _armUploadTimeout(upload) {
+        clearTimeout(upload?.timer);
+        if (!upload || upload.cancelled || !this.activeUploads.has(upload.requestId)) return;
+        upload.timer = setTimeout(() => {
+            this._cancelUpload(upload);
+        }, TRANSFER_TIMEOUT_MS);
+    }
+
+    _cancelUpload(upload) {
+        if (!upload) return;
+        upload.cancelled = true;
+        clearTimeout(upload.timer);
+        if (this.activeUploads.get(upload.requestId) === upload) {
+            this.activeUploads.delete(upload.requestId);
+        }
+    }
+
+    _sendTransferMessage(transfer, payload) {
+        const network = this.grid.modules.get('core.network')?.api;
+        if (!network?.sendMessage || !transfer?.providerPeerId) return false;
+        // Chunk requests stay unsigned for throughput, but only after a signed
+        // handshake has bound the unguessable requestId to this exact peer.
+        network.sendMessage(transfer.providerPeerId, payload);
+        return true;
+    }
+
+    async _sendSignedTransferMessage(transfer, payload) {
+        if (!transfer?.providerPeerId || !payload?.type) return false;
+        const { type, ...body } = payload;
+        return await this._sendSignedTransferPayload(transfer.providerPeerId, type, body);
+    }
+
+    async _sendSignedTransferPayload(peerId, type, payload) {
+        const sendSigned = this.grid.modules.get('core.network')?.api?.sendSignedToPeer;
+        if (!sendSigned || !peerId || !type) return false;
+        try {
+            return !!(await sendSigned(peerId, type, payload));
+        } catch (error) {
+            console.warn(`[Files] Failed to sign ${type}:`, error);
+            return false;
+        }
+    }
+
+    _unwrapSignedTransferMessage(data) {
+        const payload = data?.payload && typeof data.payload === 'object'
+            ? data.payload
+            : {};
+        return {
+            payload,
+            fromPeerId: data?.fromPeerId || null,
+            signer: data?.signer || null,
+            verified: data?.verified === true
+        };
+    }
+
+    _isAuthenticatedTransferPeer(message, expectedPublicKey = null, expectedPeerId = null) {
+        if (!message?.verified || !message.fromPeerId || !message.signer) return false;
+        if (expectedPeerId && message.fromPeerId !== expectedPeerId) return false;
+        if (expectedPublicKey && message.signer !== expectedPublicKey) return false;
+        const peer = this.grid.modules.get('core.network')?.api?.getPeerById?.(message.fromPeerId);
+        return !!peer?.id && peer.id === message.fromPeerId &&
+            !!peer.publicKey && peer.publicKey === message.signer;
+    }
+
+    _isBlockedTransferPeer(peerId, publicKey) {
+        const blockedUsers = this.grid.modules.get('core.users')?.api?.getBlockedUsers?.() || [];
+        if (blockedUsers.includes(publicKey) || blockedUsers.includes(peerId)) return true;
+
+        // The network API predates getBlockedPeers, so tolerate either a
+        // future public method or today's manager-owned set without caching it
+        // across a core.network reload.
+        const network = this.grid.modules.get('core.network');
+        const blockedPeers = network?.api?.getBlockedPeers?.() ||
+            network?.manager?.getBlockedPeers?.() ||
+            network?.manager?.blockedPeers || [];
+        return blockedPeers instanceof Set
+            ? blockedPeers.has(publicKey) || blockedPeers.has(peerId)
+            : blockedPeers.includes?.(publicKey) || blockedPeers.includes?.(peerId);
+    }
+
+    _checkUploadRequestRate(publicKey) {
+        const now = Date.now();
+        if (this._uploadRequestRates.size > 256) {
+            for (const [key, timestamps] of this._uploadRequestRates) {
+                if (!timestamps.some((timestamp) => now - timestamp < FILE_FETCH_RATE_WINDOW_MS)) {
+                    this._uploadRequestRates.delete(key);
+                }
+            }
+        }
+        const recent = (this._uploadRequestRates.get(publicKey) || [])
+            .filter((timestamp) => now - timestamp < FILE_FETCH_RATE_WINDOW_MS);
+        if (recent.length >= MAX_FILE_FETCH_REQUESTS_PER_WINDOW) {
+            this._uploadRequestRates.set(publicKey, recent);
+            return false;
+        }
+        recent.push(now);
+        this._uploadRequestRates.set(publicKey, recent);
+        return true;
+    }
+
+    _isHashSharedInCurrentSpace(hash, providerPublicKey = null) {
+        if (!this._isValidHash(hash)) return false;
+        const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+        if (!(activeIds instanceof Set)) return false;
+        return this._collectCurrentSpaceFileManifests()
+            .some((manifest) => manifest?.hash === hash && manifest?.preparing !== true &&
+                (!providerPublicKey || manifest.owner === providerPublicKey));
+    }
+
+    _shareCapabilityData(hash, owner, spaceBinding) {
+        const space = this._normalizeTransferSpaceBinding(spaceBinding);
+        if (!this._isValidHash(hash) || !owner || !space) return null;
+        return { type: 'grid-file-share-v1', hash, owner, space };
+    }
+
+    async _createShareCapability(hash, owner, spaceBinding) {
+        const data = this._shareCapabilityData(hash, owner, spaceBinding);
+        const sign = this.grid.modules.get('core.crypto')?.api?.sign;
+        if (!data || typeof sign !== 'function') return null;
+        try {
+            const signed = await sign(data);
+            return signed?.signature && signed?.signer === owner
+                ? { version: 1, data: signed.data, signature: signed.signature, signer: signed.signer }
+                : null;
+        } catch (error) {
+            console.warn('[Files] Could not sign file share capability:', error);
+            return null;
+        }
+    }
+
+    async _verifyShareCapability(manifest, hash, providerPublicKey, spaceBinding) {
+        const capability = manifest?.shareCapability;
+        const expected = this._shareCapabilityData(hash, providerPublicKey, spaceBinding);
+        if (!capability || capability.version !== 1 || !expected ||
+            capability.signer !== providerPublicKey) return false;
+        const actualSpace = this._normalizeTransferSpaceBinding(capability.data?.space);
+        if (capability.data?.type !== expected.type || capability.data?.hash !== expected.hash ||
+            capability.data?.owner !== expected.owner ||
+            JSON.stringify(actualSpace) !== JSON.stringify(expected.space)) return false;
+        try {
+            return await this.grid.modules.get('core.crypto')?.api?.verify?.(capability) === true;
+        } catch {
+            return false;
+        }
+    }
+
+    _findEntityDefinitionManifests(definitions, hash) {
+        const matches = [];
+        const visitChildren = (children, inheritedOwner = null) => {
+            for (const child of children || []) {
+                if (child?.isDirectory) visitChildren(child.children, child.owner || inheritedOwner);
+                else if (child?.hash === hash) {
+                    matches.push({ ...child, owner: child.owner || inheritedOwner || null });
+                }
+            }
+        };
+        for (const definition of definitions || []) {
+            const data = definition?.data || {};
+            if (definition?.type === 'core:file' && data.hash === hash &&
+                data.preparing !== true && !data.transient) matches.push(data);
+            if (definition?.type === 'core:directory') visitChildren(data.children, data.owner || null);
+        }
+        return matches;
+    }
+
+    async _manifestsAuthorizeShare(manifests, hash, providerPublicKey, spaceBinding) {
+        for (const manifest of manifests || []) {
+            if (manifest?.owner !== providerPublicKey) continue;
+            if (await this._verifyShareCapability(
+                manifest, hash, providerPublicKey, spaceBinding)) return true;
+        }
+        return false;
+    }
+
+    _normalizeTransferSpaceBinding(value) {
+        if (!value || typeof value !== 'object') return null;
+        if (value.type === 'plaza') return { type: 'plaza' };
+        const ownerPublicKey = value.ownerPublicKey;
+        const layerId = Number(value.layerId);
+        if (value.type !== 'personal' || typeof ownerPublicKey !== 'string' ||
+            ownerPublicKey.length < 1 || ownerPublicKey.length > 16384 ||
+            !Number.isSafeInteger(layerId) || layerId < 0) return null;
+        return { type: 'personal', ownerPublicKey, layerId };
+    }
+
+    _getTransferSpaceBinding() {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const context = spaces?.getContext?.();
+        if (context?.type === 'plaza') return { type: 'plaza' };
+        const currentUser = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
+        const ownerPublicKey = context?.type === 'visiting'
+            ? context.owner
+            : (context?.owner || currentUser?.publicKey);
+        const layerId = context?.targetLayer ?? spaces?.getActiveLayer?.();
+        return this._normalizeTransferSpaceBinding({
+            type: 'personal', ownerPublicKey, layerId
+        });
+    }
+
+    async _authorizeUploadHash(hash, requesterPublicKey, spaceBinding) {
+        if (!this._isValidHash(hash) || !requesterPublicKey || !spaceBinding) return false;
+        const spacesModule = this.grid.modules.get('core.spaces');
+        const spaces = spacesModule?.api;
+        const context = spaces?.getContext?.() || null;
+        const providerPublicKey = this.grid.modules.get('core.users')
+            ?.api?.getCurrentUser?.()?.publicKey;
+        if (!providerPublicKey) return false;
+
+        if (spaceBinding.type === 'plaza') {
+            // Plaza is public, but a peer may not forge another provider's
+            // manifest. The provider signature binds the exact hash to Plaza.
+            const manifests = context?.type === 'plaza'
+                ? this._collectCurrentSpaceFileManifests().filter((item) => item.hash === hash)
+                : this._findEntityDefinitionManifests(
+                    spacesModule?.manager?.plazaState?.entities, hash);
+            return await this._manifestsAuthorizeShare(
+                manifests, hash, providerPublicKey, spaceBinding);
+        }
+
+        // A provider may intentionally put its own file into another user's
+        // layer. In that case it is not authoritative for the layer, so only
+        // its own signed, space-bound capability can authorize serving bytes.
+        if (spaceBinding.ownerPublicKey !== providerPublicKey) {
+            return await this._verifyShareCapability(
+                this._findManifestByHash(hash),
+                hash,
+                providerPublicKey,
+                spaceBinding);
+        }
+
+        // We are authoritative only for our own personal layers. Apply the
+        // same owner-side visit check used by space snapshot requests before
+        // revealing or serving any hash from that layer.
+        let allowed = requesterPublicKey === providerPublicKey;
+        if (!allowed) {
+            const canVisit = this.grid.modules.get('core.permissions')?.api?.canUserVisitLayer;
+            if (!canVisit) return false;
+            try {
+                allowed = canVisit(requesterPublicKey, spaceBinding.layerId) === true;
+            } catch {
+                return false;
+            }
+        }
+        if (!allowed) return false;
+
+        const layerId = spaceBinding.layerId;
+        if (context?.type === 'personal' &&
+            (context.targetLayer ?? spaces?.getActiveLayer?.()) === layerId &&
+            this._isHashSharedInCurrentSpace(hash, providerPublicKey)) {
+            return true;
+        }
+
+        // Loaded inactive layers remain in SpaceManager's layer registry. It
+        // is newer than the debounced disk snapshot, so treat it as
+        // authoritative (including a recent deletion).
+        const manager = spacesModule?.manager;
+        if (manager?.layerEntities instanceof Map && manager.layerEntities.has(layerId)) {
+            const ids = manager.layerEntities.get(layerId);
+            const entities = this.grid.modules.get('core.entities')?.api;
+            for (const id of ids || []) {
+                const entity = entities?.get?.(id);
+                if (this._findEntityDefinitionManifests([entity], hash)
+                    .some((manifest) => manifest.owner === providerPublicKey)) return true;
+            }
+            return false;
+        }
+
+        let snapshot = manager?.persistedState?.layers?.[layerId] ||
+            manager?.persistedState?.layers?.[String(layerId)] || null;
+        if (!snapshot) {
+            try {
+                const state = await this.grid.modules.get('core.storage')?.api?.readFile?.('space_state.json');
+                snapshot = state?.layers?.[layerId] || state?.layers?.[String(layerId)] || null;
+            } catch {
+                return false;
+            }
+        }
+        if (!snapshot) return false;
+        const recordedOwner = snapshot.layerInfo?.owner;
+        if (recordedOwner && recordedOwner !== providerPublicKey) return false;
+        return this._findEntityDefinitionManifests(snapshot.entities, hash)
+            .some((manifest) => manifest.owner === providerPublicKey);
+    }
+
+    _chunkByteLength(seq, total, chunkSize, size) {
+        if (!Number.isSafeInteger(seq) || seq < 0 || seq >= total) return 0;
+        return Math.max(0, Math.min(chunkSize, size - seq * chunkSize));
+    }
+
+    _byteCountForChunkRanges(ranges, total, chunkSize, size) {
+        let bytes = 0;
+        for (const [start, end] of ranges || []) {
+            const chunkCount = end - start + 1;
+            bytes += chunkCount * chunkSize;
+            if (end === total - 1) {
+                bytes -= chunkSize - this._chunkByteLength(end, total, chunkSize, size);
+            }
+        }
+        return Math.min(size, Math.max(0, bytes));
+    }
+
+    _findNextMissingUploadSeq(haveRanges, servedSet, start, total) {
+        let seq = Math.max(0, start || 0);
+        while (seq < total) {
+            if (!this._rangeContains(haveRanges, seq) && !servedSet.has(seq)) return seq;
+            seq++;
+        }
+        return null;
+    }
+
+    _isExpectedBase64Chunk(value, expectedBytes) {
+        if (typeof value !== 'string' || !Number.isSafeInteger(expectedBytes) || expectedBytes < 0) {
+            return false;
+        }
+        const expectedLength = 4 * Math.ceil(expectedBytes / 3);
+        if (value.length !== expectedLength) return false;
+        if (expectedBytes === 0) return value.length === 0;
+
+        const padding = expectedBytes % 3 === 0 ? 0 : 3 - (expectedBytes % 3);
+        const bodyEnd = value.length - padding;
+        for (let i = 0; i < value.length; i++) {
+            const code = value.charCodeAt(i);
+            if (i >= bodyEnd) {
+                if (code !== 61) return false; // '='
+                continue;
+            }
+            const valid = (code >= 65 && code <= 90) ||
+                (code >= 97 && code <= 122) ||
+                (code >= 48 && code <= 57) || code === 43 || code === 47;
+            if (!valid) return false;
+        }
+        return true;
+    }
+
+    _requestNextChunk(transfer) {
+        if (!transfer || transfer.state !== 'downloading' || transfer.requestedSeq !== null) return false;
+        let seq = Math.max(0, transfer.nextSeqHint || 0);
+        while (seq < transfer.total && transfer.receivedSet.has(seq)) seq++;
+        if (seq >= transfer.total) {
+            this._completeTransfer(transfer.requestId).catch((error) =>
+                this._failTransfer(transfer.requestId, error?.message || 'failed to finalize file'));
+            return true;
+        }
+        transfer.nextSeqHint = seq;
+        transfer.requestedSeq = seq;
+        transfer.updatedAt = Date.now();
+        const sent = this._sendTransferMessage(transfer, {
+            type: 'file-fetch-chunk-request',
+            requestId: transfer.requestId,
+            seq
+        });
+        if (!sent) {
+            transfer.requestedSeq = null;
+            this._failTransfer(transfer.requestId, 'provider is offline');
+            return false;
+        }
+        this._armTransferTimeout(transfer);
+        return true;
+    }
+
+    _emitTransferProgress(transfer, force = false) {
+        const now = Date.now();
+        if (!force && now - (transfer.lastProgressEventAt || 0) < TRANSFER_PROGRESS_EVENT_MS) return;
+        transfer.lastProgressEventAt = now;
+        this._emit('transfer-progress', this._snapshotTransfer(transfer));
+    }
+
+    _snapshotTransfer(transfer) {
+        if (!transfer) return null;
+        const totalChunks = transfer.total || 0;
+        const completedChunks = finiteNonNegative(
+            transfer.completedChunks,
+            transfer.receivedSet?.size || 0);
+        const availableChunks = finiteNonNegative(
+            transfer.availableChunks,
+            completedChunks);
+        const totalBytes = finiteNonNegative(transfer.size, 0);
+        const bytesReceived = transfer.state === 'available'
+            ? totalBytes
+            : finiteNonNegative(transfer.receivedBytes, 0);
+        const elapsed = Math.max(0.001, (Date.now() - (transfer.startedAt || Date.now())) / 1000);
+        const rate = bytesReceived / elapsed;
+        return {
+            fileId: transfer.fileId,
+            fileIds: [...(transfer.fileIds || [transfer.fileId])],
+            requestId: transfer.requestId || null,
+            hash: transfer.hash,
+            state: transfer.state,
+            error: transfer.error || null,
+            provider: transfer.provider || null,
+            bytesReceived,
+            totalBytes,
+            completedChunks,
+            availableChunks,
+            totalChunks,
+            chunkSize: transfer.chunkSize || TRANSFER_CHUNK_BYTES,
+            completedRanges: transfer.completedRanges ||
+                this._setToRanges(transfer.receivedSet || new Set()),
+            availableRanges: transfer.availableRanges ||
+                (availableChunks === totalChunks && totalChunks > 0 ? [[0, totalChunks - 1]] : []),
+            progress: totalBytes > 0
+                ? Math.min(1, bytesReceived / totalBytes)
+                : (transfer.state === 'available' ? 1 : (totalChunks ? completedChunks / totalChunks : 0)),
+            rate,
+            eta: rate > 0 && totalBytes > bytesReceived ? (totalBytes - bytesReceived) / rate : null,
+            startedAt: transfer.startedAt || null,
+            updatedAt: transfer.updatedAt || null
+        };
+    }
+
+    getTransferSnapshot(fileId) {
+        const ingest = this.localIngests.get(fileId);
+        if (ingest) return this._snapshotTransfer(ingest);
+        const autoQueued = this.autoDownloadQueue.get(fileId);
+        if (autoQueued) return this._snapshotTransfer(autoQueued);
+        const live = this._findTransferForFile(fileId);
+        if (live) return this._snapshotTransfer(live);
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+        const file = this.files.get(fileId);
+        const hash = entity?.data?.hash || file?.hash;
+        const partial = hash && this.persistedPartialsByHash.get(hash);
+        if (!partial) return null;
+        return this._snapshotPersistedPartial(fileId, partial, entity?.data || file || {});
+    }
+
+    async getAuthoritativeFileSize(fileId, meta = null) {
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+        const file = this.files.get(fileId);
+        const hash = entity?.data?.hash || file?.hash || meta?.hash || null;
+        const transfer = this._findTransferForFile(fileId);
+        if (Number.isSafeInteger(transfer?.size) && transfer.size >= 0) return transfer.size;
+        const memory = hash && this.blobsByHash.get(hash);
+        if (Number.isSafeInteger(memory?.size) && memory.size >= 0) return memory.size;
+        if (this._isValidHash(hash)) {
+            const stored = await this.grid.modules.get('core.storage')?.api?.getBlobSize?.(hash);
+            if (Number.isSafeInteger(stored) && stored >= 0) return stored;
+        }
+        const declared = entity?.data?.size ?? file?.size ?? meta?.size;
+        return Number.isSafeInteger(declared) && declared >= 0 ? declared : null;
+    }
+
+    _applyAuthoritativeSize(hash, size, fileIds = []) {
+        if (!this._isValidHash(hash) || !Number.isSafeInteger(size) || size < 0) return;
+        const ids = new Set(fileIds || []);
+        for (const [id, file] of this.files) {
+            if (file?.hash !== hash) continue;
+            file.size = size;
+            ids.add(id);
+        }
+        for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
+            if (entity.type !== 'core:file' || entity.data?.hash !== hash) continue;
+            entity.data.size = size;
+            ids.add(entity.id);
+        }
+        return ids;
+    }
+
+    _replacePersistedPartials(partials) {
+        if (!Array.isArray(partials)) return;
+        this.persistedPartialsByHash = new Map(partials
+            .filter((partial) => this._isValidHash(partial?.hash))
+            .map((partial) => [partial.hash, partial]));
+    }
+
+    _snapshotPersistedPartial(fileId, partial, manifest = {}) {
+        const totalChunks = finiteNonNegative(partial.totalChunks ?? partial.total, 0);
+        const completedChunks = finiteNonNegative(partial.completedChunks, 0);
+        const totalBytes = finiteNonNegative(partial.totalSize ?? partial.size, manifest.size || 0);
+        const bytesReceived = finiteNonNegative(
+            partial.receivedBytes ?? partial.downloadedBytes,
+            0);
+        return {
+            fileId,
+            fileIds: [fileId],
+            requestId: null,
+            hash: partial.hash,
+            state: partial.complete ? 'ready' : 'paused',
+            error: null,
+            provider: manifest.owner || null,
+            bytesReceived,
+            totalBytes,
+            completedChunks,
+            availableChunks: completedChunks,
+            totalChunks,
+            chunkSize: partial.chunkSize || TRANSFER_CHUNK_BYTES,
+            completedRanges: partial.completedRanges || [],
+            availableRanges: [],
+            chunkBitmap: partial.chunkBitmap || partial.bitmap || null,
+            progress: totalChunks ? completedChunks / totalChunks : 0,
+            rate: 0,
+            eta: null,
+            startedAt: partial.createdAt || null,
+            updatedAt: partial.updatedAt || null
+        };
+    }
+
+    _findTransferForFile(fileId) {
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+        const hash = entity?.data?.hash || this.files.get(fileId)?.hash;
+        if (hash && this.transfersByHash.has(hash)) return this.transfersByHash.get(hash);
+        for (const transfer of this.transfersByHash.values()) {
+            if (transfer.fileId === fileId || transfer.fileIds?.includes(fileId)) return transfer;
+        }
+        return null;
+    }
+
+    _isValidHash(hash) {
+        return typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash);
+    }
+
+    _isValidRequestId(requestId) {
+        return typeof requestId === 'string' &&
+            /^[A-Za-z0-9_-]{8,128}$/.test(requestId);
+    }
+
+    async _getBlobSize(hash) {
+        const memory = this.blobsByHash.get(hash);
+        if (memory) return memory.size;
+        const storedSize = await this.grid.modules.get('core.storage')?.api?.getBlobSize?.(hash);
+        if (Number.isFinite(storedSize)) return storedSize;
+        const manifest = this._findManifestByHash(hash);
+        return Number.isFinite(manifest?.size) ? manifest.size : null;
+    }
+
+    _findManifestByHash(hash) {
+        for (const file of this.files.values()) {
+            if (file?.hash === hash) return file;
+        }
+        const all = this.grid.modules.get('core.entities')?.api?.getAll?.() || [];
+        const findChildren = (children) => {
+            for (const child of children || []) {
+                if (!child?.isDirectory && child?.hash === hash) return child;
+                const nested = findChildren(child?.children);
+                if (nested) return nested;
+            }
+            return null;
+        };
+        for (const entity of all) {
+            if (entity.type === 'core:file' && entity.data?.hash === hash) return entity.data;
+            if (entity.type === 'core:directory') {
+                const child = findChildren(entity.data?.children);
+                if (child) return child;
+            }
+        }
+        return null;
+    }
+
+    async _readBlobChunk(hash, seq, chunkSize, size) {
+        const start = seq * chunkSize;
+        const end = Math.min(size, start + chunkSize);
+        let memory = this.blobsByHash.get(hash);
+        const storage = this.grid.modules.get('core.storage');
+        let referenceRead = false;
+
+        // A referenced original is mutable outside Grid. Check immediately
+        // before reading and never prefer a viewer-created memory Blob over
+        // the backend's descriptor/fingerprint validation.
+        if (storage?.api?.getBlobStatus) {
+            const status = await storage.api.getBlobStatus(hash);
+            if (status?.referenced === true) {
+                referenceRead = true;
+                memory = null;
+                this.blobsByHash.delete(hash);
+                if (status.available !== true || status.broken === true ||
+                    status.storageKind !== 'reference') return null;
+            } else if (!status && !memory) {
+                // Without a status response we cannot distinguish an old
+                // backend copy from a private original, so fail closed.
+                return null;
+            }
+        }
+
+        let blob = memory?.slice?.(start, end) || null;
+        if (!blob && storage?.api?.loadBlobRange) {
+            blob = await storage.api.loadBlobRange(hash, start, end);
+        }
+        if (!blob && storage?.api?.loadBlob) {
+            const whole = await storage.api.loadBlob(hash);
+            blob = whole?.slice?.(start, end) || null;
+            // Cache only modest blobs. Keeping a multi-gigabyte response alive
+            // defeats the bounded provider path.
+            if (whole && whole.size <= 64 * MIB) this.blobsByHash.set(hash, whole);
+        }
+        if (!blob) return null;
+        const bytes = new Uint8Array(await blob.arrayBuffer());
+
+        // The source can be edited while a range is being read. Re-open and
+        // fingerprint it after the bytes are materialized, before a peer ever
+        // receives them. If a managed copy appeared concurrently, reject this
+        // one range and let the next request read that stable copy instead.
+        if (referenceRead) {
+            const after = await storage.api.getBlobStatus(hash);
+            if (after?.referenced !== true || after?.available !== true ||
+                after?.broken === true || after?.storageKind !== 'reference') return null;
+        }
+        return bytes;
+    }
+
+    _normalizeRanges(ranges, total = Number.MAX_SAFE_INTEGER) {
+        if (!Array.isArray(ranges)) return [];
+        const normalized = [];
+        for (const pair of ranges.slice(0, 1_000_000)) {
+            if (!Array.isArray(pair) || pair.length < 2) continue;
+            const start = Math.max(0, Math.trunc(Number(pair[0])));
+            const end = Math.min(total - 1, Math.trunc(Number(pair[1])));
+            if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || end < start) continue;
+            normalized.push([start, end]);
+        }
+        normalized.sort((a, b) => a[0] - b[0]);
+        const merged = [];
+        for (const range of normalized) {
+            const previous = merged.at(-1);
+            if (previous && range[0] <= previous[1] + 1) previous[1] = Math.max(previous[1], range[1]);
+            else merged.push([...range]);
+        }
+        return merged;
+    }
+
+    _rangeContains(ranges, seq) {
+        for (const [start, end] of ranges) {
+            if (seq < start) return false;
+            if (seq <= end) return true;
+        }
+        return false;
+    }
+
+    _rangesToSet(ranges, total = null) {
+        const set = new Set();
+        const limit = Number.isSafeInteger(total) ? total : Number.MAX_SAFE_INTEGER;
+        for (const [start, end] of this._normalizeRanges(ranges, limit)) {
+            for (let seq = start; seq <= end; seq++) set.add(seq);
+        }
+        return set;
+    }
+
+    _addSeqToRanges(ranges, seq) {
+        if (!Number.isSafeInteger(seq) || seq < 0) return ranges || [];
+        const next = Array.isArray(ranges) ? ranges : [];
+        // Pulls are normally sequential, so this is the hot O(1) path.
+        const last = next.at(-1);
+        if (!last || seq > last[1] + 1) {
+            next.push([seq, seq]);
+            return next;
+        }
+        if (seq >= last[0]) {
+            last[1] = Math.max(last[1], seq);
+            return next;
+        }
+        // Resumed sparse downloads can fill an earlier gap. Merge only then;
+        // this avoids sorting a 262k-entry Set on every progress snapshot.
+        return this._normalizeRanges([...next, [seq, seq]]);
+    }
+
+    _compactTransferState(transfer) {
+        if (!transfer) return;
+        if (!Array.isArray(transfer.completedRanges)) {
+            transfer.completedRanges = this._setToRanges(transfer.receivedSet || new Set());
+        }
+        transfer.completedChunks = finiteNonNegative(
+            transfer.completedChunks,
+            transfer.receivedSet?.size || 0);
+        transfer.receivedSet = null;
+        transfer.chunks = null;
+        transfer.requestedSeq = null;
+    }
+
+    _setToRanges(values) {
+        const sorted = [...(values || [])]
+            .filter((value) => Number.isSafeInteger(value) && value >= 0)
+            .sort((a, b) => a - b);
+        const ranges = [];
+        for (const value of sorted) {
+            const last = ranges.at(-1);
+            if (last && value <= last[1] + 1) last[1] = Math.max(last[1], value);
+            else ranges.push([value, value]);
+        }
+        return ranges;
+    }
+
+    _recordTransferBytes(direction, rawBytes, wireBytes) {
+        const rawKey = direction === 'upload' ? 'uploaded' : 'downloaded';
+        const wireKey = direction === 'upload' ? 'wireUploaded' : 'wireDownloaded';
+        this.metrics.session[rawKey] += rawBytes;
+        this.metrics.session[wireKey] += wireBytes;
+        this.metrics.lifetime[rawKey] += rawBytes;
+        this.metrics.lifetime[wireKey] += wireBytes;
+        const now = Date.now();
+        this._rateSamples.push({ at: now, direction, bytes: wireBytes });
+        this._rateSamples = this._rateSamples.filter((sample) => now - sample.at <= 5000);
+        this._persistMetricsSoon();
+        this._emit('metrics-changed', { ...this.metrics });
+    }
+
+    _persistMetricsSoon() {
+        if (this._metricsPersistTimer) return;
+        this._metricsPersistTimer = setTimeout(() => {
+            this._metricsPersistTimer = null;
+            this.grid.modules.get('core.storage')?.api?.set?.(
+                FILE_TRANSFER_METRICS_KEY,
+                this.metrics.lifetime);
+        }, 1000);
+    }
+
+    async _withAdmissionLock(operation) {
+        const previous = this._admissionTail;
+        let release;
+        this._admissionTail = new Promise((resolve) => { release = resolve; });
+        await previous;
+        try {
+            return await operation();
+        } finally {
+            release();
+        }
+    }
+
+    async _setDownloadReservation(hash, bytes) {
+        if (!this._isValidHash(hash)) return;
+        await this._withAdmissionLock(async () => {
+            const remaining = finiteNonNegative(bytes, 0);
+            if (remaining > 0 && this.policy.remoteCacheCapBytes > 0) {
+                this._downloadReservations.set(hash, remaining);
+            } else {
+                this._downloadReservations.delete(hash);
+            }
+        });
+    }
+
+    async _releaseDownloadReservation(hash) {
+        if (!hash) return;
+        await this._withAdmissionLock(async () => {
+            this._downloadReservations.delete(hash);
+        });
+    }
+
+    async _allowRemoteDownload(size, {
+        automatic = false,
+        fileSize = size,
+        keepHash = null
+    } = {}) {
+        const requestedBytes = finiteNonNegative(size, 0);
+        return await this._withAdmissionLock(async () => {
+            const reject = (result) => {
+                if (keepHash) this._downloadReservations.delete(keepHash);
+                return result;
+            };
+            const reserve = () => {
+                if (keepHash && requestedBytes > 0) {
+                    this._downloadReservations.set(keepHash, requestedBytes);
+                }
+                return { ok: true };
+            };
+
+            if (automatic) {
+                if (this.policy.autoDownload === 'never') {
+                    return reject({
+                        ok: false,
+                        reason: 'auto-download-disabled',
+                        message: 'Automatic downloads are disabled'
+                    });
+                }
+                if (this.policy.autoDownload === 'small' && fileSize > this.policy.autoDownloadMaxBytes) {
+                    return reject({
+                        ok: false,
+                        reason: 'auto-download-size',
+                        message: 'File is larger than the automatic-download limit'
+                    });
+                }
+            }
+
+            const cap = finiteNonNegative(this.policy.remoteCacheCapBytes, 0);
+            if (cap <= 0) {
+                if (keepHash) this._downloadReservations.delete(keepHash);
+                return { ok: true };
+            }
+            const reservedByOthers = [...this._downloadReservations.entries()]
+                .reduce((sum, [hash, bytes]) => hash === keepHash ? sum : sum + bytes, 0);
+            let stats = await this.grid.modules.get('core.storage')?.api?.getBlobStats?.();
+            let remoteBytes = finiteNonNegative(
+                stats?.remoteCacheBytes ??
+                    ((stats?.remoteBytes ?? stats?.storage?.remote ?? 0) +
+                        (stats?.partialBytes ?? stats?.storage?.partial ?? 0)),
+                0);
+            if (remoteBytes + reservedByOthers + requestedBytes <= cap) return reserve();
+            if (automatic) {
+                return reject({ ok: false, reason: 'storage-cap', message: 'Remote file cache is full' });
+            }
+
+            // Explicit downloads may reclaim old remote cache, but never current
+            // space content or locally owned source blobs. Existing reservations
+            // are included so concurrent admissions cannot race past the cap.
+            try {
+                await this.clearOldRemoteData({
+                    targetRemoteBytes: Math.max(0, cap - reservedByOthers - requestedBytes),
+                    olderThanMs: 0,
+                    keep: keepHash ? [keepHash] : []
+                });
+            } catch {
+                return reject({
+                    ok: false,
+                    reason: 'storage-cleanup-failed',
+                    message: 'Could not inspect or clear the remote-file cache'
+                });
+            }
+            stats = await this.grid.modules.get('core.storage')?.api?.getBlobStats?.();
+            remoteBytes = finiteNonNegative(
+                stats?.remoteCacheBytes ??
+                    ((stats?.remoteBytes ?? stats?.storage?.remote ?? 0) +
+                        (stats?.partialBytes ?? stats?.storage?.partial ?? 0)),
+                0);
+            return remoteBytes + reservedByOthers + requestedBytes <= cap
+                ? reserve()
+                : reject({
+                    ok: false,
+                    reason: 'storage-cap',
+                    message: 'Not enough remote-cache space. Raise the cap or clear cached files in Cyberdeck → Data.'
+                });
+        });
+    }
+
+    getDownloadCachePolicy() {
+        return { ...this.policy };
+    }
+
+    async setDownloadCachePolicy(policy, { enforceCap = true } = {}) {
+        const previous = this.policy;
+        this.policy = normalizeFileDataPolicy({ ...previous, ...policy });
+        try {
+            if (enforceCap) {
+                await this.clearOldRemoteData({
+                    targetRemoteBytes: this.policy.remoteCacheCapBytes,
+                    olderThanMs: this.policy.cleanupAfterDays * 24 * 60 * 60 * 1000
+                });
+            }
+        } catch (error) {
+            this.policy = previous;
+            throw error;
+        }
+        if (this.policy.autoDownload === 'never') {
+            for (const [fileId, queued] of this.autoDownloadQueue) {
+                this.grid.modules.get('core.entities')?.api?.get?.(fileId)?.updateVisualState?.('remote');
+                queued.state = 'cancelled';
+            }
+            this.autoDownloadQueue.clear();
+            const automaticStarts = [...this.transfersByHash.values()]
+                .filter((transfer) => transfer.automatic &&
+                    ['starting', 'queued', 'downloading', 'verifying'].includes(transfer.state));
+            for (const transfer of automaticStarts) {
+                await this.cancelTransfer(transfer.fileId);
+            }
+        }
+        this.grid.modules.get('core.storage')?.api?.set?.(FILE_DATA_POLICY_KEY, this.policy);
+        this._emit('policy-changed', { ...this.policy });
+        return { ...this.policy };
+    }
+
+    async getDataUsageSnapshot() {
+        const stats = await this.grid.modules.get('core.storage')?.api?.getBlobStats?.() || {};
+        const completedBytes = finiteNonNegative(stats.totalBytes ?? stats.storage?.total, 0);
+        const partialBytes = finiteNonNegative(stats.partialBytes ?? stats.storage?.partial, 0);
+        const now = Date.now();
+        this._rateSamples = this._rateSamples.filter((sample) => now - sample.at <= 5000);
+        const rates = { upload: 0, download: 0 };
+        for (const sample of this._rateSamples) rates[sample.direction] += sample.bytes / 5;
+        // Usage totals only need manifests. Avoid one HEAD request per file on
+        // every Overview refresh; availability is resolved by Space Files on
+        // its slower cache cycle.
+        const files = this._collectCurrentSpaceFileManifests();
+        const unique = new Map();
+        let logical = 0;
+        for (const file of files) {
+            logical += finiteNonNegative(file.size, 0);
+            if (file.hash && !unique.has(file.hash)) unique.set(file.hash, finiteNonNegative(file.size, 0));
+        }
+        return {
+            rates,
+            session: { ...this.metrics.session },
+            lifetime: { ...this.metrics.lifetime },
+            storage: {
+                owned: finiteNonNegative(stats.ownedBytes ?? stats.storage?.owned, 0),
+                remote: finiteNonNegative(stats.remoteBytes ?? stats.storage?.remote, 0),
+                partial: partialBytes,
+                total: completedBytes + partialBytes,
+                cap: this.policy.remoteCacheCapBytes,
+                count: finiteNonNegative(stats.count, 0),
+                // Referenced originals are logical locally available bytes,
+                // but consume no Grid-managed blob-store space.
+                referencedBytes: finiteNonNegative(stats.referencedBytes, 0),
+                referenceCount: finiteNonNegative(stats.referenceCount, 0),
+                brokenReferenceCount: finiteNonNegative(stats.brokenReferenceCount, 0)
+            },
+            currentSpace: {
+                logical,
+                unique: [...unique.values()].reduce((sum, value) => sum + value, 0),
+                fileCount: files.length
+            },
+            policy: { ...this.policy }
+        };
+    }
+
+    async listCurrentSpaceFiles() {
+        const manifests = this._collectCurrentSpaceFileManifests();
+        const catalog = await this.grid.modules.get('core.storage')?.api?.getBlobStats?.({ details: true });
+        this._replacePersistedPartials(catalog?.partials);
+        const availableHashes = Array.isArray(catalog?.entries)
+            ? new Set(catalog.entries.map((entry) => entry?.hash).filter(Boolean))
+            : null;
+        if (availableHashes && Array.isArray(catalog?.references)) {
+            for (const reference of catalog.references) {
+                if (reference?.available && this._isValidHash(reference.hash)) {
+                    availableHashes.add(reference.hash);
+                }
+            }
+        }
+        return manifests.map((manifest) => {
+            // A failed bulk catalog must not degrade into one HEAD request per
+            // manifest. The next five-second refresh can retry the catalog;
+            // in-memory sources remain known immediately.
+            const available = availableHashes
+                ? availableHashes.has(manifest.hash)
+                : this.blobsByHash.has(manifest.hash);
+            const transfer = manifest.id ? this.getTransferSnapshot(manifest.id) : null;
+            const activeTransfer = transfer && transfer.state !== 'available'
+                ? transfer
+                : null;
+            return {
+                id: manifest.id,
+                fileId: manifest.id,
+                name: manifest.name || 'file',
+                size: finiteNonNegative(manifest.size, 0),
+                mimeType: manifest.mimeType || 'application/octet-stream',
+                hash: manifest.hash || null,
+                owner: manifest.owner || null,
+                available,
+                state: available ? 'available' : (activeTransfer?.state || 'manifest'),
+                progress: available ? 1 : (activeTransfer?.progress || 0),
+                transfer: activeTransfer
+            };
+        });
+    }
+
+    _collectCurrentSpaceFileManifests() {
+        const entities = this.grid.modules.get('core.entities');
+        const spaces = this.grid.modules.get('core.spaces');
+        const activeIds = spaces?.api?.getActiveEntityIds?.();
+        const all = entities?.api?.getAll?.() || [];
+        const files = [];
+        const addChildren = (children, owner, prefix) => {
+            for (const child of children || []) {
+                const id = child.cid || `${prefix}/${child.name || 'item'}`;
+                if (child.isDirectory) addChildren(child.children, owner, id);
+                else {
+                    const manifest = { ...child, id, owner: child.owner || owner || null };
+                    files.push(manifest);
+                    // Directory children are manifests rather than standalone
+                    // world entities. Register their metadata so the shared
+                    // transfer API can still resolve hash/provider/progress.
+                    if (this._isValidHash(manifest.hash)) {
+                        this.files.set(id, { ...(this.files.get(id) || {}), ...manifest });
+                    }
+                }
+            }
+        };
+        for (const entity of all) {
+            if (entity.data?.transient && !this.localIngests.has(entity.id)) continue;
+            if (activeIds instanceof Set && !activeIds.has(entity.id)) continue;
+            if (entity.type === 'core:file') files.push({ ...entity.data, id: entity.id });
+            else if (entity.type === 'core:directory') {
+                addChildren(entity.data?.children, entity.data?.owner, entity.id);
+            }
+        }
+        return files;
+    }
+
+    async clearOldRemoteData(options = {}) {
+        const keep = new Set(Array.isArray(options.keep) ? options.keep.filter((hash) => this._isValidHash(hash)) : []);
+        for (const file of this._collectCurrentSpaceFileManifests()) {
+            if (this._isValidHash(file.hash)) keep.add(file.hash);
+        }
+        for (const transfer of this.transfersByHash.values()) {
+            if (['queued', 'downloading', 'verifying', 'paused'].includes(transfer.state)) keep.add(transfer.hash);
+        }
+        for (const upload of this.activeUploads.values()) {
+            if (this._isValidHash(upload.hash)) keep.add(upload.hash);
+        }
+        const olderThanMs = safeNonNegativeInteger(
+            options.olderThanMs,
+            this.policy.cleanupAfterDays * 24 * 60 * 60 * 1000);
+        const targetRemoteBytes = safeNonNegativeInteger(
+            options.targetRemoteBytes,
+            0);
+        const result = await this.grid.modules.get('core.storage')?.api?.cleanupBlobs?.({
+            keep: [...keep], olderThanMs, targetRemoteBytes
+        });
+        if (!result) throw new Error('Remote cache cleanup failed');
+        this._emit('storage-changed', result || {});
+        return result || { deleted: 0, freedBytes: 0 };
+    }
+
+    _getCurrentSpaceKey() {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const context = spaces?.getContext?.() || { type: 'personal' };
+        const layer = context.targetLayer ?? spaces?.getActiveLayer?.() ?? 0;
+        if (context.type === 'plaza') return 'plaza';
+        if (context.type === 'visiting') return `visiting:${context.owner || 'unknown'}:${layer}`;
+        const me = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
+        return `personal:${me?.publicKey || me?.id || 'local'}:${layer}`;
     }
 
     _bytesToBase64(bytes) {

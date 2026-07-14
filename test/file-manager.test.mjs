@@ -1,0 +1,2164 @@
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import test from 'node:test';
+import * as THREE from 'three';
+
+import {
+    DEFAULT_FILE_DATA_POLICY,
+    FileManager,
+    normalizeFileDataPolicy
+} from '../src/modules/core/files/FileManager.js';
+import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
+
+const CHUNK_BYTES = 4 * 1024 * 1024;
+
+function rangesFor(values) {
+    const sorted = [...values].sort((a, b) => a - b);
+    const ranges = [];
+    for (const value of sorted) {
+        const last = ranges.at(-1);
+        if (last && value === last[1] + 1) last[1] = value;
+        else ranges.push([value, value]);
+    }
+    return ranges;
+}
+
+function makeStorage() {
+    const blobs = new Map();
+    const partials = new Map();
+    const preferences = new Map();
+    const cleanupCalls = [];
+    let maxChunkBytes = 0;
+
+    return {
+        blobs,
+        partials,
+        cleanupCalls,
+        get maxChunkBytes() { return maxChunkBytes; },
+        api: {
+            get(key, fallback = null) {
+                return preferences.has(key) ? structuredClone(preferences.get(key)) : fallback;
+            },
+            set(key, value) {
+                preferences.set(key, structuredClone(value));
+                return true;
+            },
+            async hasBlob(hash) {
+                return blobs.has(hash);
+            },
+            async getPartial(hash) {
+                const partial = partials.get(hash);
+                if (!partial) return null;
+                const completed = new Set(partial.chunks.keys());
+                const receivedBytes = [...partial.chunks.values()]
+                    .reduce((sum, chunk) => sum + chunk.byteLength, 0);
+                return {
+                    hash,
+                    total: partial.total,
+                    size: partial.size,
+                    chunkSize: partial.chunkSize,
+                    session: partial.session,
+                    receivedBytes,
+                    completedRanges: rangesFor(completed)
+                };
+            },
+            async savePartialChunk(hash, seq, bytes, meta) {
+                assert.match(meta.session, /^[A-Za-z0-9._~-]{16,128}$/);
+                let partial = partials.get(hash);
+                if (!partial) {
+                    partial = {
+                        total: meta.total,
+                        size: meta.size,
+                        chunkSize: meta.chunkSize,
+                        session: meta.session,
+                        chunks: new Map()
+                    };
+                    partials.set(hash, partial);
+                }
+                assert.equal(partial.total, meta.total);
+                assert.equal(partial.size, meta.size);
+                assert.equal(partial.chunkSize, meta.chunkSize);
+                assert.equal(partial.session, meta.session);
+                const copy = new Uint8Array(bytes);
+                maxChunkBytes = Math.max(maxChunkBytes, copy.byteLength);
+                partial.chunks.set(seq, copy);
+                return { success: true };
+            },
+            async finalizePartial(hash, meta) {
+                const partial = partials.get(hash);
+                if (!partial || partial.chunks.size !== partial.total) {
+                    return { success: false, error: 'incomplete' };
+                }
+                assert.equal(meta.session, partial.session);
+                const complete = new Uint8Array(partial.size);
+                for (let seq = 0; seq < partial.total; seq++) {
+                    complete.set(partial.chunks.get(seq), seq * partial.chunkSize);
+                }
+                const actual = createHash('sha256').update(complete).digest('hex');
+                if (actual !== hash) return { success: false, error: 'hash mismatch' };
+                blobs.set(hash, complete);
+                partials.delete(hash);
+                return { success: true, hash, size: complete.byteLength };
+            },
+            async deletePartial(hash, session) {
+                const partial = partials.get(hash);
+                if (partial) assert.equal(session, partial.session);
+                partials.delete(hash);
+                return true;
+            },
+            async getBlobStats() {
+                const completedBytes = [...blobs.values()]
+                    .reduce((sum, bytes) => sum + bytes.byteLength, 0);
+                const partialBytes = [...partials.values()]
+                    .flatMap((partial) => [...partial.chunks.values()])
+                    .reduce((sum, bytes) => sum + bytes.byteLength, 0);
+                return {
+                    totalBytes: completedBytes,
+                    remoteBytes: completedBytes,
+                    partialBytes,
+                    remoteCacheBytes: completedBytes + partialBytes,
+                    entries: []
+                };
+            },
+            async cleanupBlobs(options) {
+                cleanupCalls.push(structuredClone(options));
+                return { deleted: 0, freedBytes: 0 };
+            }
+        }
+    };
+}
+
+class NetworkHub {
+    constructor() {
+        this.nodesById = new Map();
+        this.nodesByKey = new Map();
+        this.messages = [];
+        this.pending = new Set();
+        this.outstandingChunkRequests = 0;
+        this.maxOutstandingChunkRequests = 0;
+    }
+
+    add(id, publicKey) {
+        const listeners = new Map();
+        const node = { id, publicKey, listeners, api: null };
+        const deliver = (target, data, { signed = false } = {}) => {
+            this.messages.push({
+                from: id,
+                to: target.id,
+                type: data.type,
+                seq: data.seq,
+                signed,
+                payload: signed ? data.payload : data
+            });
+            if (data.type === 'file-fetch-chunk-request') {
+                this.outstandingChunkRequests++;
+                this.maxOutstandingChunkRequests = Math.max(
+                    this.maxOutstandingChunkRequests,
+                    this.outstandingChunkRequests);
+            } else if (data.type === 'file-fetch-chunk') {
+                this.outstandingChunkRequests--;
+            }
+            const pending = Promise.resolve().then(async () => {
+                const payload = signed
+                    ? {
+                        type: data.type,
+                        payload: data.payload,
+                        fromPeerId: id,
+                        signer: publicKey,
+                        verified: true
+                    }
+                    : { ...data, fromPeerId: id, signer: null, verified: false };
+                for (const listener of target.listeners.get(data.type) || []) {
+                    await listener(payload);
+                }
+            });
+            this.pending.add(pending);
+            void pending.finally(() => this.pending.delete(pending));
+        };
+        node.api = {
+            on(event, listener) {
+                if (!listeners.has(event)) listeners.set(event, new Set());
+                listeners.get(event).add(listener);
+            },
+            off(event, listener) {
+                listeners.get(event)?.delete(listener);
+            },
+            sendMessage: (peerId, data) => {
+                const target = this.nodesById.get(peerId);
+                if (!target) return false;
+                deliver(target, data);
+                return true;
+            },
+            sendSignedToPeer: async (peerId, type, payload) => {
+                const target = this.nodesById.get(peerId);
+                if (!target) return false;
+                deliver(target, { type, payload }, { signed: true });
+                return true;
+            },
+            sendToPublicKey: (key, data) => {
+                const target = this.nodesByKey.get(key);
+                if (!target) return false;
+                deliver(target, data);
+                return true;
+            },
+            getPeerById: (peerId) => {
+                const peer = this.nodesById.get(peerId);
+                return peer ? { id: peer.id, publicKey: peer.publicKey } : null;
+            },
+            getPeerByPublicKey: (key) => {
+                const peer = this.nodesByKey.get(key);
+                return peer ? { id: peer.id, publicKey: peer.publicKey } : null;
+            }
+        };
+        this.nodesById.set(id, node);
+        this.nodesByKey.set(publicKey, node);
+        return node.api;
+    }
+
+    async flush() {
+        do {
+            await Promise.all([...this.pending]);
+            await new Promise((resolve) => setImmediate(resolve));
+        } while (this.pending.size > 0);
+    }
+}
+
+function makeGrid({ network, storage, entity = null, entities: entityList = null,
+    userKey, blockedUsers = [], activeEntityIds = null, context = null,
+    persistedLayers = {}, canUserVisitLayer = () => true, plazaEntities = [],
+    cryptoApi = null, notifications = [] }) {
+    const initialEntities = entityList || (entity ? [entity] : []);
+    const entities = new Map(initialEntities.map((item) => [item.id, item]));
+    const activeIds = activeEntityIds || [...entities.keys()];
+    const activeContext = context || {
+        type: 'personal', owner: userKey, targetLayer: 0
+    };
+    const spacesModule = {
+        manager: {
+            layerEntities: new Map([[0, new Set(activeIds)]]),
+            persistedState: { layers: persistedLayers },
+            plazaState: { entities: plazaEntities }
+        },
+        api: {
+            getActiveEntityIds: () => new Set(activeIds),
+            getActiveLayer: () => activeContext.targetLayer ?? 0,
+            getContext: () => ({ ...activeContext }),
+            registerPendingEntity: () => true,
+            commitPendingEntity: () => true,
+            discardPendingEntity: () => true
+        }
+    };
+    const modules = new Map([
+        ['core.network', { api: network }],
+        ['core.storage', { api: storage.api }],
+        ['core.crypto', { api: cryptoApi || {} }],
+        ['core.entities', {
+            api: {
+                get: (id) => entities.get(id) || null,
+                getAll: () => [...entities.values()],
+                async spawn(type, data) {
+                    const entity = {
+                        id: data.id || crypto.randomUUID(),
+                        type,
+                        data: { ...data },
+                        updateVisualState(state) { this.data.state = state; },
+                        setTransferProgress(progress) { this.progress = progress; },
+                        setChildren(children) { this.data.children = children; }
+                    };
+                    entities.set(entity.id, entity);
+                    return entity;
+                },
+                remove(id) {
+                    return entities.delete(id);
+                }
+            }
+        }],
+        ['core.users', { api: {
+            getCurrentUser: () => ({ publicKey: userKey }),
+            getBlockedUsers: () => [...blockedUsers]
+        } }],
+        ['core.spaces', spacesModule],
+        ['core.permissions', { api: { canUserVisitLayer } }],
+        ['core.ui', { api: {
+            showNotification(message, duration) { notifications.push({ message, duration }); }
+        } }]
+    ]);
+    return {
+        modules: { get: (id) => modules.get(id) || null },
+        hooks: null
+    };
+}
+
+function waitFor(manager, event, timeoutMs = 5000) {
+    return new Promise((resolve, reject) => {
+        const timer = setTimeout(() => {
+            manager.off(event, listener);
+            reject(new Error(`Timed out waiting for ${event}`));
+        }, timeoutMs);
+        const listener = (payload) => {
+            clearTimeout(timer);
+            manager.off(event, listener);
+            resolve(payload);
+        };
+        manager.on(event, listener);
+    });
+}
+
+test('file data policy normalization is bounded and preserves explicit zero caps', () => {
+    assert.deepEqual(normalizeFileDataPolicy({
+        autoDownload: 'small',
+        autoDownloadMaxBytes: 0,
+        remoteCacheCapBytes: 0,
+        cleanupAfterDays: 0
+    }), {
+        autoDownload: 'small',
+        autoDownloadMaxBytes: 0,
+        remoteCacheCapBytes: 0,
+        cleanupAfterDays: 0,
+        referenceLargeLocalFiles: false,
+        localReferenceThresholdBytes: 1024 * 1024 * 1024
+    });
+    assert.deepEqual(
+        normalizeFileDataPolicy({ autoDownload: 'surprise', remoteCacheCapBytes: -1 }),
+        DEFAULT_FILE_DATA_POLICY);
+    assert.deepEqual(normalizeFileDataPolicy({
+        autoDownload: 'always',
+        autoDownloadMaxBytes: 12.9,
+        remoteCacheCapBytes: 34.8,
+        cleanupAfterDays: 2.7
+    }), {
+        autoDownload: 'always',
+        autoDownloadMaxBytes: 12,
+        remoteCacheCapBytes: 34,
+        cleanupAfterDays: 2,
+        referenceLargeLocalFiles: false,
+        localReferenceThresholdBytes: 1024 * 1024 * 1024
+    });
+    assert.deepEqual(normalizeFileDataPolicy({
+        referenceLargeLocalFiles: true,
+        localReferenceThresholdBytes: 12.9
+    }), {
+        ...DEFAULT_FILE_DATA_POLICY,
+        referenceLargeLocalFiles: true,
+        localReferenceThresholdBytes: 12
+    });
+});
+
+test('double-click starts a remote placeholder download and opens preparing-file data', () => {
+    const emitted = [];
+    const grid = { modules: { emit: (event, payload) => emitted.push([event, payload]) } };
+    const remote = new FileEntity('remote-id', 'core:file', {
+        state: 'remote', hash: 'a'.repeat(64), name: 'remote.bin'
+    }, grid);
+    let requested = 0;
+    remote.requestTransfer = () => { requested++; };
+
+    remote.onInteract({ type: 'click' });
+    remote.onInteract({ type: 'dblclick' });
+    assert.equal(requested, 1);
+
+    const preparing = new FileEntity('preparing-id', 'core:file', {
+        state: 'transferring', preparing: true, name: 'huge.bin'
+    }, grid);
+    preparing.requestTransfer = () => { requested++; };
+    preparing.onInteract({ type: 'dblclick' });
+    assert.equal(requested, 1);
+    assert.deepEqual(emitted, [[
+        'file:show-data', { entityId: 'preparing-id' }
+    ]]);
+});
+
+test('an unavailable file restores its original material color when local bytes return', () => {
+    const entity = new FileEntity('color-file', 'core:file', { state: 'local' });
+    entity.mesh = new THREE.Group();
+    const material = new THREE.MeshBasicMaterial({ color: 0x3366cc });
+    entity.mesh.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), material));
+    entity.updateVisualState('unavailable');
+    assert.notEqual(material.color.getHex(), 0x3366cc);
+    entity.updateVisualState('local');
+    assert.equal(material.color.getHex(), 0x3366cc);
+    material.dispose();
+    entity.mesh.children[0].geometry.dispose();
+});
+
+test('inventory manifests rebind locally held bytes to the destination space', async (t) => {
+    const localHash = 'a'.repeat(64);
+    const remoteHash = 'b'.repeat(64);
+    const storage = makeStorage();
+    storage.blobs.set(localHash, new Uint8Array([1]));
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key',
+        context: { type: 'visiting', owner: 'space-owner-key', targetLayer: 7 },
+        cryptoApi: {
+            async sign(data) {
+                return {
+                    data: structuredClone(data),
+                    signature: 'local-signature',
+                    signer: 'local-key'
+                };
+            },
+            async verify() { return false; }
+        }
+    }));
+    t.after(() => manager.destroy());
+    const original = {
+        name: 'folder',
+        isDirectory: true,
+        owner: 'old-owner',
+        children: [{
+            name: 'local.bin', hash: localHash, owner: 'old-owner'
+        }, {
+            name: 'remote.bin', hash: remoteHash, owner: 'remote-owner',
+            shareCapability: { version: 1, signature: 'stale' }
+        }]
+    };
+
+    const prepared = await manager.prepareManifestForCurrentSpace(original);
+    assert.equal(prepared.owner, 'local-key');
+    assert.equal(prepared.children[0].owner, 'local-key');
+    assert.deepEqual(prepared.children[0].shareCapability, {
+        version: 1,
+        data: {
+            type: 'grid-file-share-v1',
+            hash: localHash,
+            owner: 'local-key',
+            space: {
+                type: 'personal',
+                ownerPublicKey: 'space-owner-key',
+                layerId: 7
+            }
+        },
+        signature: 'local-signature',
+        signer: 'local-key'
+    });
+    assert.equal(prepared.children[1].owner, 'remote-owner');
+    assert.equal(prepared.children[1].shareCapability, undefined);
+    assert.equal(original.owner, 'old-owner');
+    assert.equal(original.children[0].owner, 'old-owner');
+});
+
+test('large local imports stay queued behind two bounded streaming ingests', async (t) => {
+    const storage = makeStorage();
+    const pendingStores = [];
+    let activeStores = 0;
+    let maxActiveStores = 0;
+    storage.api.storeBlob = (file, _meta, onProgress, signal) => new Promise((resolve, reject) => {
+        activeStores++;
+        maxActiveStores = Math.max(maxActiveStores, activeStores);
+        onProgress?.({ loaded: Math.floor(file.size / 2), total: file.size });
+        const finish = (value) => {
+            activeStores--;
+            resolve(value);
+        };
+        const abort = () => {
+            activeStores--;
+            reject(Object.assign(new Error('aborted'), { name: 'AbortError' }));
+        };
+        signal?.addEventListener('abort', abort, { once: true });
+        pendingStores.push({ file, finish });
+    });
+
+    const entities = Array.from({ length: 3 }, (_, index) => ({
+        id: `local-${index}`,
+        type: 'core:file',
+        data: { name: `huge-${index}.bin`, state: 'transferring', transient: true },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    }));
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        entities,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+
+    for (let index = 0; index < entities.length; index++) {
+        const file = new Blob([new Uint8Array(32 + index)]);
+        Object.defineProperties(file, {
+            name: { value: `huge-${index}.bin` },
+            lastModified: { value: 1 }
+        });
+        manager.files.set(entities[index].id, {
+            id: entities[index].id,
+            name: file.name,
+            size: file.size,
+            blob: file,
+            preparing: true,
+            spaceKey: 'personal:local-key:0'
+        });
+        manager._queueLocalIngest(entities[index].id, file);
+    }
+
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(pendingStores.length, 2);
+    assert.equal(maxActiveStores, 2);
+    assert.equal(manager.getTransferSnapshot('local-2')?.state, 'queued');
+    assert.equal(manager.getTransferSnapshot('local-0')?.progress, 0.5);
+
+    pendingStores[0].finish({ hash: 'a'.repeat(64) });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(pendingStores.length, 3);
+    assert.equal(maxActiveStores, 2);
+    assert.equal(entities[0].data.state, 'local');
+    assert.equal(entities[0].data.transient, undefined);
+
+    pendingStores[1].finish({ hash: 'b'.repeat(64) });
+    pendingStores[2].finish({ hash: 'c'.repeat(64) });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(manager.localIngests.size, 0);
+});
+
+test('reference-mode ingest keeps paths private and never retains or copies the source File', async (t) => {
+    const storage = makeStorage();
+    const hash = 'e'.repeat(64);
+    let referenceCalls = 0;
+    let copyCalls = 0;
+    storage.api.canReferenceLocalFile = (file) => file?.path === '/Volumes/archive/huge.bin';
+    storage.api.referenceBlob = async (file, meta, onProgress) => {
+        referenceCalls++;
+        assert.equal(file.path, '/Volumes/archive/huge.bin');
+        assert.equal(meta.origin, 'owned');
+        onProgress?.({ loaded: file.size, total: file.size });
+        return { hash, size: file.size, storageKind: 'reference' };
+    };
+    storage.api.storeBlob = async () => {
+        copyCalls++;
+        return { hash };
+    };
+
+    const entity = {
+        id: 'referenced-local',
+        type: 'core:file',
+        data: { name: 'huge.bin', state: 'transferring', transient: true },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const repaired = {
+        id: 'older-broken-reference',
+        type: 'core:file',
+        data: { hash, name: 'huge.bin', state: 'unavailable' },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        entities: [entity, repaired],
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+    manager.policy = normalizeFileDataPolicy({
+        referenceLargeLocalFiles: true,
+        localReferenceThresholdBytes: 16
+    });
+
+    const file = new Blob([new Uint8Array(32)]);
+    Object.defineProperties(file, {
+        name: { value: 'huge.bin' },
+        path: { value: '/Volumes/archive/huge.bin' },
+        lastModified: { value: 1 }
+    });
+    manager.files.set(entity.id, {
+        id: entity.id,
+        name: file.name,
+        size: file.size,
+        blob: file,
+        preparing: true,
+        referenceEligible: true,
+        owner: 'local-key',
+        spaceKey: 'personal:local-key:0'
+    });
+    const publicInfo = manager.getFileInfo(entity.id);
+    assert.equal('blob' in publicInfo, false);
+    assert.equal('path' in publicInfo, false);
+    assert.equal('referenceEligible' in publicInfo, false);
+    const publicBlob = manager.getFileBlob(entity.id);
+    assert.equal(publicBlob.size, file.size);
+    assert.equal('path' in publicBlob, false);
+
+    const completed = waitFor(manager, 'file-spawned');
+    manager._queueLocalIngest(entity.id, file);
+    const event = await completed;
+    assert.equal(event.storageKind, 'reference');
+    assert.equal(referenceCalls, 1);
+    assert.equal(copyCalls, 0);
+    assert.equal(manager.files.get(entity.id).blob, null);
+    assert.equal(manager.files.get(entity.id).storageKind, 'reference');
+    assert.equal(manager.blobsByHash.has(hash), false);
+    assert.equal(entity.data.hash, hash);
+    assert.equal('path' in entity.data, false);
+    assert.equal('storageKind' in entity.data, false);
+    assert.equal(repaired.data.state, 'local');
+});
+
+test('a direct drop carries its trusted event coordinate into private reference metadata', async (t) => {
+    const storage = makeStorage();
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+    let resolvePosition;
+    manager._getDropPosition = () => new Promise((resolve) => { resolvePosition = resolve; });
+
+    const file = new Blob([new Uint8Array(4)]);
+    Object.defineProperties(file, {
+        name: { value: 'coordinate.bin' },
+        lastModified: { value: 7 }
+    });
+    let observed = null;
+    let dragStoreActive = true;
+    manager.spawnFileEntity = async (candidate, position, options) => {
+        observed = { candidate, position, options };
+        return {};
+    };
+
+    const handling = manager._handleDrop({
+        clientX: 10,
+        clientY: 20,
+        timeStamp: 123.5,
+        dataTransfer: {
+            items: [{
+                kind: 'file',
+                getAsFile: () => {
+                    assert.equal(dragStoreActive, true);
+                    return file;
+                },
+                webkitGetAsEntry: () => {
+                    assert.equal(dragStoreActive, true);
+                    return { isDirectory: false, fullPath: '/coordinate.bin' };
+                }
+            }]
+        }
+    });
+    // `_handleDrop` has reached its first await. A real browser protects the
+    // data store now; item access after this point would fail.
+    dragStoreActive = false;
+    resolvePosition({ x: 1, y: 2, z: 3 });
+    await handling;
+
+    assert.equal(observed.candidate, file);
+    assert.deepEqual(observed.position, { x: 1, y: 2, z: 3 });
+    assert.deepEqual(observed.options, {
+        referenceEligible: true,
+        referencePath: '/coordinate.bin',
+        referenceCaptureKey: '123.5:0'
+    });
+});
+
+test('explicit reference mode fails safely outside desktop instead of silently copying', async (t) => {
+    const storage = makeStorage();
+    let copyCalls = 0;
+    storage.api.canReferenceLocalFile = () => false;
+    storage.api.storeBlob = async () => {
+        copyCalls++;
+        return { hash: 'f'.repeat(64) };
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+    manager.policy = normalizeFileDataPolicy({
+        referenceLargeLocalFiles: true,
+        localReferenceThresholdBytes: 1
+    });
+    const file = new Blob([new Uint8Array(2)]);
+    Object.defineProperty(file, 'name', { value: 'browser-large.bin' });
+    await assert.rejects(
+        manager._storeFileBlob(file, { referenceEligible: true }),
+        /available only in the Grid desktop app/);
+    assert.equal(copyCalls, 0);
+});
+
+test('a reference request that deduplicates to a managed blob preserves copy mode', async (t) => {
+    const storage = makeStorage();
+    const hash = 'f'.repeat(64);
+    storage.api.canReferenceLocalFile = () => true;
+    storage.api.referenceBlob = async () => ({ hash, size: 32, storageKind: 'copy' });
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+    manager.policy = normalizeFileDataPolicy({
+        referenceLargeLocalFiles: true,
+        localReferenceThresholdBytes: 1
+    });
+    const file = new Blob([new Uint8Array(32)]);
+    Object.defineProperty(file, 'name', { value: 'already-managed.bin' });
+    const stored = await manager._storeFileBlob(file, { referenceEligible: true });
+    assert.equal(stored.storageKind, 'copy');
+    assert.equal(manager.blobsByHash.get(hash), file);
+});
+
+test('a broken owned reference is unavailable and is never auto-downloaded as a peer file', async (t) => {
+    const hash = '1'.repeat(64);
+    const storage = makeStorage();
+    storage.api.getBlobStatus = async () => ({
+        storageKind: 'reference',
+        referenced: true,
+        available: false,
+        broken: true,
+        reason: 'source-changed'
+    });
+    const entity = {
+        id: 'broken-reference',
+        type: 'core:file',
+        data: { hash, name: 'moved.bin', size: 8, owner: 'local-key', state: 'unavailable' },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        entity,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+    manager.policy.autoDownload = 'always';
+    assert.equal(await manager.maybeAutoDownload(entity.id), false);
+    assert.equal(entity.data.state, 'unavailable');
+    assert.equal(manager.autoDownloadQueue.size, 0);
+});
+
+test('opening a referenced file never turns its viewer Blob into a P2P provider cache', async (t) => {
+    const hash = '2'.repeat(64);
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    const storage = makeStorage();
+    let rangeReads = 0;
+    storage.api.getBlobStatus = async () => ({
+        storageKind: 'reference',
+        referenced: true,
+        available: true,
+        broken: false,
+        size: bytes.length
+    });
+    storage.api.loadBlob = async () => new Blob([bytes]);
+    storage.api.loadBlobRange = async (_hash, start, end) => {
+        rangeReads++;
+        return new Blob([bytes.slice(start, end)]);
+    };
+    const entity = {
+        id: 'viewed-reference',
+        type: 'core:file',
+        data: { hash, name: 'small.txt', size: bytes.length, mimeType: 'text/plain', state: 'local' }
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        entity,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+
+    const viewed = await manager.ensureBlob(entity.id, entity.data);
+    assert.equal(await viewed.text(), '\u0001\u0002\u0003\u0004');
+    assert.equal(manager.blobsByHash.has(hash), false);
+    assert.deepEqual(
+        await manager._readBlobChunk(hash, 0, bytes.length, bytes.length),
+        bytes);
+    assert.equal(rangeReads, 1);
+    assert.equal(manager.blobsByHash.has(hash), false);
+});
+
+test('a referenced source changed during a range read is never returned to a peer', async (t) => {
+    const hash = '3'.repeat(64);
+    const bytes = new Uint8Array([9, 8, 7, 6]);
+    const storage = makeStorage();
+    let statusReads = 0;
+    storage.api.getBlobStatus = async () => {
+        statusReads++;
+        return statusReads === 1
+            ? {
+                storageKind: 'reference',
+                referenced: true,
+                available: true,
+                broken: false,
+                size: bytes.length
+            }
+            : {
+                storageKind: 'missing',
+                referenced: true,
+                available: false,
+                broken: true,
+                reason: 'source-changed',
+                size: bytes.length
+            };
+    };
+    storage.api.loadBlobRange = async () => new Blob([bytes]);
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+
+    assert.equal(await manager._readBlobChunk(hash, 0, bytes.length, bytes.length), null);
+    assert.equal(statusReads, 2);
+});
+
+test('a dropped directory appears before its large child finishes streaming', async (t) => {
+    const storage = makeStorage();
+    let finishStore;
+    storage.api.storeBlob = (file, _meta, onProgress, signal) => new Promise((resolve, reject) => {
+        onProgress?.({ loaded: Math.floor(file.size / 2), total: file.size });
+        finishStore = resolve;
+        signal?.addEventListener('abort', () => reject(
+            Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+    });
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+
+    const file = new Blob([new Uint8Array(64)], { type: 'application/octet-stream' });
+    Object.defineProperties(file, {
+        name: { value: 'inside.bin' },
+        lastModified: { value: 2 }
+    });
+    let read = false;
+    const entry = {
+        name: 'huge-folder',
+        createReader: () => ({
+            readEntries(callback) {
+                if (read) callback([]);
+                else {
+                    read = true;
+                    callback([{
+                        name: file.name,
+                        isDirectory: false,
+                        file: (resolve) => resolve(file)
+                    }]);
+                }
+            }
+        })
+    };
+
+    const entity = await manager.spawnDirectoryEntity(entry, { x: 0, y: 1, z: 0 });
+    assert.equal(entity.data.preparing, true);
+    assert.equal(entity.data.transient, true);
+    assert.deepEqual(entity.data.children, []);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(typeof finishStore, 'function');
+    assert.equal(manager.getTransferSnapshot(entity.id)?.progress, 0.5);
+
+    const completed = waitFor(manager, 'directory-spawned');
+    finishStore({ hash: 'd'.repeat(64) });
+    const result = await completed;
+    assert.equal(result.fileCount, 1);
+    assert.equal(entity.data.preparing, false);
+    assert.equal(entity.data.transient, undefined);
+    assert.equal(entity.data.children[0].name, 'inside.bin');
+    assert.equal(entity.data.children[0].hash, 'd'.repeat(64));
+});
+
+test('core.files reload reuses an in-flight direct storage operation and commits once', async (t) => {
+    const storage = makeStorage();
+    let storeCalls = 0;
+    let releaseCalls = 0;
+    let finishStore;
+    let storageSignal;
+    storage.api.releaseLocalFileReference = () => { releaseCalls++; return true; };
+    storage.api.storeBlob = (_file, _meta, onProgress, signal) => {
+        storeCalls++;
+        storageSignal = signal;
+        onProgress?.({ loaded: 7, total: 14 });
+        return new Promise((resolve) => { finishStore = resolve; });
+    };
+    const grid = makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    });
+    const first = new FileManager(grid);
+    let replacement = null;
+    t.after(() => replacement?.destroy());
+
+    const file = new Blob([new Uint8Array(14)]);
+    Object.defineProperties(file, {
+        name: { value: 'reload-direct.bin' },
+        lastModified: { value: 3 }
+    });
+    const entity = await first.spawnFileEntity(file, { x: 0, y: 1, z: 0 });
+    const ingest = first.localIngests.get(entity.id);
+    const originalController = ingest.controller;
+    const originalWork = ingest.workPromise;
+    assert.equal(storeCalls, 1);
+    assert.equal(first.getTransferSnapshot(entity.id).progress, 0.5);
+
+    first.destroy({ reloading: true });
+    assert.equal(storageSignal.aborted, false);
+    assert.equal(releaseCalls, 0);
+
+    replacement = new FileManager(grid);
+    replacement.files = first.files;
+    replacement.blobsByHash = first.blobsByHash;
+    replacement.localIngests = first.localIngests;
+    ingest.state = 'queued';
+    ingest.progressListener = null;
+    replacement._drainLocalIngestQueue();
+    assert.equal(storeCalls, 1);
+    assert.equal(ingest.controller, originalController);
+    assert.equal(ingest.workPromise, originalWork);
+
+    const completed = waitFor(replacement, 'file-spawned');
+    finishStore({ hash: '4'.repeat(64), size: file.size, storageKind: 'copy' });
+    const event = await completed;
+    assert.equal(event.hash, '4'.repeat(64));
+    assert.equal(entity.data.hash, '4'.repeat(64));
+    assert.equal(entity.data.preparing, false);
+    assert.equal(entity.data.transient, undefined);
+    assert.equal(replacement.localIngests.has(entity.id), false);
+    assert.equal(storeCalls, 1);
+    assert.equal(releaseCalls, 1);
+});
+
+test('core.files reload adopts a pending entity spawn without deleting shared file state', async (t) => {
+    const storage = makeStorage();
+    let storeCalls = 0;
+    let finishStore;
+    storage.api.storeBlob = () => {
+        storeCalls++;
+        return new Promise((resolve) => { finishStore = resolve; });
+    };
+    const grid = makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    });
+    const entities = grid.modules.get('core.entities').api;
+    const originalSpawn = entities.spawn;
+    let releaseSpawn;
+    const spawnGate = new Promise((resolve) => { releaseSpawn = resolve; });
+    entities.spawn = async (...args) => {
+        await spawnGate;
+        return await originalSpawn(...args);
+    };
+
+    const first = new FileManager(grid);
+    let replacement = null;
+    t.after(() => replacement?.destroy());
+    const file = new Blob(['pending-spawn']);
+    Object.defineProperties(file, {
+        name: { value: 'pending-spawn.bin' },
+        lastModified: { value: 4 }
+    });
+    const originalSpawnCall = first.spawnFileEntity(file, { x: 0, y: 1, z: 0 });
+    await new Promise((resolve) => setImmediate(resolve));
+    const [[fileId, fileData]] = [...first.files];
+    assert.ok(fileData.spawnPromise);
+    assert.equal(first.localIngests.size, 0);
+
+    first.destroy({ reloading: true });
+    replacement = new FileManager(grid);
+    replacement.files = first.files;
+    replacement.blobsByHash = first.blobsByHash;
+    replacement.localIngests = first.localIngests;
+    replacement._adoptPendingFileSpawn(fileId, fileData);
+    const completed = waitFor(replacement, 'file-spawned');
+
+    releaseSpawn();
+    const entity = await originalSpawnCall;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(entity.id, fileId);
+    assert.equal(replacement.files.get(fileId), fileData);
+    assert.equal(grid.modules.get('core.entities').api.get(fileId), entity);
+    assert.equal(storeCalls, 1);
+
+    finishStore({ hash: 'a'.repeat(64), size: file.size, storageKind: 'copy' });
+    await completed;
+    assert.equal(entity.data.hash, 'a'.repeat(64));
+    assert.equal(entity.data.preparing, false);
+    assert.equal(replacement.files.get(fileId).preparing, false);
+});
+
+test('core.files reload adopts a pending directory entity spawn', async (t) => {
+    const storage = makeStorage();
+    let storeCalls = 0;
+    let finishStore;
+    storage.api.storeBlob = () => {
+        storeCalls++;
+        return new Promise((resolve) => { finishStore = resolve; });
+    };
+    const grid = makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    });
+    const entities = grid.modules.get('core.entities').api;
+    const originalSpawn = entities.spawn;
+    let releaseSpawn;
+    const spawnGate = new Promise((resolve) => { releaseSpawn = resolve; });
+    entities.spawn = async (...args) => {
+        await spawnGate;
+        return await originalSpawn(...args);
+    };
+
+    const file = new Blob(['pending-directory-child']);
+    Object.defineProperties(file, {
+        name: { value: 'child.bin' },
+        lastModified: { value: 5 }
+    });
+    let read = false;
+    const entry = {
+        name: 'pending-directory',
+        createReader: () => ({
+            readEntries(callback) {
+                if (read) callback([]);
+                else {
+                    read = true;
+                    callback([{
+                        name: file.name,
+                        isDirectory: false,
+                        file: (resolve) => resolve(file)
+                    }]);
+                }
+            }
+        })
+    };
+
+    const first = new FileManager(grid);
+    let replacement = null;
+    t.after(() => replacement?.destroy());
+    const originalSpawnCall = first.spawnDirectoryEntity(entry, { x: 0, y: 1, z: 0 });
+    await new Promise((resolve) => setImmediate(resolve));
+    const [[dirId, pending]] = [...first.pendingDirectorySpawns];
+    assert.ok(pending.spawnPromise);
+    assert.equal(first.localIngests.size, 0);
+
+    first.destroy({ reloading: true });
+    replacement = new FileManager(grid);
+    replacement.pendingDirectorySpawns = first.pendingDirectorySpawns;
+    replacement.localIngests = first.localIngests;
+    replacement._adoptPendingDirectorySpawn(pending);
+    const completed = waitFor(replacement, 'directory-spawned');
+
+    releaseSpawn();
+    const entity = await originalSpawnCall;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(entity.id, dirId);
+    assert.equal(grid.modules.get('core.entities').api.get(dirId), entity);
+    assert.equal(replacement.pendingDirectorySpawns.size, 0);
+    assert.equal(storeCalls, 1);
+
+    finishStore({ hash: 'b'.repeat(64), size: file.size, storageKind: 'copy' });
+    await completed;
+    assert.equal(entity.data.preparing, false);
+    assert.equal(entity.data.children[0].hash, 'b'.repeat(64));
+});
+
+test('core.files reload reuses an in-flight directory worker and commits its children', async (t) => {
+    const storage = makeStorage();
+    let storeCalls = 0;
+    let finishStore;
+    storage.api.storeBlob = () => {
+        storeCalls++;
+        return new Promise((resolve) => { finishStore = resolve; });
+    };
+    const grid = makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    });
+    const first = new FileManager(grid);
+    let replacement = null;
+    t.after(() => replacement?.destroy());
+
+    const file = new Blob(['directory-child']);
+    Object.defineProperties(file, {
+        name: { value: 'child.bin' },
+        lastModified: { value: 4 }
+    });
+    let read = false;
+    const entry = {
+        name: 'reload-directory',
+        createReader: () => ({
+            readEntries(callback) {
+                if (read) callback([]);
+                else {
+                    read = true;
+                    callback([{
+                        name: file.name,
+                        isDirectory: false,
+                        file: (resolve) => resolve(file)
+                    }]);
+                }
+            }
+        })
+    };
+    const entity = await first.spawnDirectoryEntity(entry, { x: 0, y: 1, z: 0 });
+    await new Promise((resolve) => setImmediate(resolve));
+    const ingest = first.localIngests.get(entity.id);
+    const originalController = ingest.controller;
+    const originalWork = ingest.workPromise;
+    assert.equal(storeCalls, 1);
+
+    first.destroy({ reloading: true });
+    assert.equal(originalController.signal.aborted, false);
+    replacement = new FileManager(grid);
+    replacement.files = first.files;
+    replacement.blobsByHash = first.blobsByHash;
+    replacement.localIngests = first.localIngests;
+    ingest.state = 'queued';
+    ingest.progressListener = null;
+    replacement._drainLocalIngestQueue();
+    assert.equal(storeCalls, 1);
+    assert.equal(ingest.controller, originalController);
+    assert.equal(ingest.workPromise, originalWork);
+
+    const completed = waitFor(replacement, 'directory-spawned');
+    finishStore({ hash: '5'.repeat(64), size: file.size, storageKind: 'copy' });
+    await completed;
+    assert.equal(entity.data.preparing, false);
+    assert.equal(entity.data.children.length, 1);
+    assert.equal(entity.data.children[0].hash, '5'.repeat(64));
+    assert.equal(replacement.localIngests.has(entity.id), false);
+    assert.equal(storeCalls, 1);
+});
+
+test('real files unload aborts local ingest, releases authority, and rolls back late storage', async () => {
+    const storage = makeStorage();
+    const hash = '6'.repeat(64);
+    let finishStore;
+    let storageSignal;
+    let cancelCalls = 0;
+    let finishGc;
+    const gcCalled = new Promise((resolve) => { finishGc = resolve; });
+    const gcCalls = [];
+    storage.api.storeBlob = (_file, _meta, _onProgress, signal) => {
+        storageSignal = signal;
+        return new Promise((resolve) => { finishStore = resolve; });
+    };
+    storage.api.cancelLocalFileReference = () => { cancelCalls++; return true; };
+    storage.api.readFile = async () => ({ layers: {} });
+    storage.api.listFiles = async () => [];
+    storage.api.gcBlobs = async (keep, options) => {
+        gcCalls.push({ keep: [...keep], options: structuredClone(options) });
+        finishGc();
+        return { deleted: options.rollback.length };
+    };
+    const grid = makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    });
+    const manager = new FileManager(grid);
+    const file = new Blob(['late-storage']);
+    Object.defineProperties(file, {
+        name: { value: 'late-storage.bin' },
+        lastModified: { value: 5 }
+    });
+    const entity = await manager.spawnFileEntity(file, { x: 0, y: 1, z: 0 });
+
+    manager.destroy();
+    assert.equal(storageSignal.aborted, true);
+    assert.equal(cancelCalls, 1);
+    assert.equal(manager.files.has(entity.id), false);
+    assert.equal(grid.modules.get('core.entities').api.get(entity.id), null);
+
+    finishStore({
+        hash,
+        size: file.size,
+        storageKind: 'copy',
+        rollbackToken: 'late-storage-generation'
+    });
+    await gcCalled;
+    assert.equal(gcCalls.length, 1);
+    assert.deepEqual(gcCalls[0].options, {
+        rollback: [{ hash, rollbackToken: 'late-storage-generation' }]
+    });
+    assert.equal(gcCalls[0].keep.includes(hash), false);
+});
+
+test('real files unload removes prepared storage from keep before rollback', async () => {
+    const storage = makeStorage();
+    const hash = 'c'.repeat(64);
+    let releaseSignature;
+    let signingStartedResolve;
+    const signingStarted = new Promise((resolve) => { signingStartedResolve = resolve; });
+    let finishGc;
+    const gcCalled = new Promise((resolve) => { finishGc = resolve; });
+    const gcCalls = [];
+    storage.api.storeBlob = async () => ({
+        hash,
+        size: 8,
+        storageKind: 'copy',
+        rollbackToken: 'prepared-storage-generation'
+    });
+    storage.api.readFile = async () => ({ layers: {} });
+    storage.api.listFiles = async () => [];
+    storage.api.gcBlobs = async (keep, options) => {
+        gcCalls.push({ keep: [...keep], options: structuredClone(options) });
+        finishGc();
+        return { deleted: options.rollback.length };
+    };
+    const grid = makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key',
+        cryptoApi: {
+            sign: async (data) => {
+                signingStartedResolve();
+                await new Promise((resolve) => { releaseSignature = resolve; });
+                return { data, signer: 'local-key', signature: 'signed' };
+            }
+        }
+    });
+    const manager = new FileManager(grid);
+    const file = new Blob(['prepared']);
+    Object.defineProperties(file, {
+        name: { value: 'prepared.bin' },
+        lastModified: { value: 6 }
+    });
+    const entity = await manager.spawnFileEntity(file, { x: 0, y: 1, z: 0 });
+    await signingStarted;
+    assert.equal(manager.files.get(entity.id).preparedStorage.hash, hash);
+
+    manager.destroy();
+    await gcCalled;
+    releaseSignature();
+    assert.equal(gcCalls.length, 1);
+    assert.deepEqual(gcCalls[0].options, {
+        rollback: [{ hash, rollbackToken: 'prepared-storage-generation' }]
+    });
+    assert.equal(gcCalls[0].keep.includes(hash), false);
+});
+
+test('cancelled direct and directory ingests roll back only opaque storage generations', async (t) => {
+    const makeGcStorage = () => {
+        const storage = makeStorage();
+        const calls = [];
+        const waiters = [];
+        storage.api.readFile = async () => ({ layers: {} });
+        storage.api.listFiles = async () => [];
+        storage.api.gcBlobs = async (keep, options) => {
+            calls.push({ keep: [...keep], options: structuredClone(options) });
+            waiters.shift()?.();
+            return { deleted: options.rollback.length };
+        };
+        return {
+            storage,
+            calls,
+            nextGc: () => new Promise((resolve) => waiters.push(resolve))
+        };
+    };
+
+    const directHarness = makeGcStorage();
+    const directHash = '7'.repeat(64);
+    let releaseSignature;
+    let signingStartedResolve;
+    const signingStarted = new Promise((resolve) => { signingStartedResolve = resolve; });
+    directHarness.storage.api.storeBlob = async () => ({
+        hash: directHash,
+        size: 8,
+        storageKind: 'copy',
+        created: true,
+        rollbackToken: 'direct-generation-token'
+    });
+    const directManager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage: directHarness.storage,
+        userKey: 'local-key',
+        cryptoApi: {
+            sign: async (data) => {
+                signingStartedResolve();
+                await new Promise((resolve) => { releaseSignature = resolve; });
+                return { data, signer: 'local-key', signature: 'signed' };
+            }
+        }
+    }));
+    t.after(() => directManager.destroy());
+    const directFile = new Blob(['direct!!']);
+    Object.defineProperties(directFile, {
+        name: { value: 'direct.bin' },
+        lastModified: { value: 1 }
+    });
+    const directEntity = await directManager.spawnFileEntity(
+        directFile, { x: 0, y: 1, z: 0 });
+    await signingStarted;
+    const directGc = directHarness.nextGc();
+    assert.equal(await directManager.cancelTransfer(directEntity.id), true);
+    await directGc;
+    releaseSignature();
+    assert.deepEqual(directHarness.calls[0].options, {
+        rollback: [{ hash: directHash, rollbackToken: 'direct-generation-token' }]
+    });
+    assert.equal(directHarness.calls[0].keep.includes(directHash), false);
+
+    const directoryHarness = makeGcStorage();
+    const directoryHash = '8'.repeat(64);
+    let secondStartedResolve;
+    const secondStarted = new Promise((resolve) => { secondStartedResolve = resolve; });
+    directoryHarness.storage.api.storeBlob = async (file, _meta, _onProgress, signal) => {
+        if (file.name === 'one.bin') {
+            return {
+                hash: directoryHash,
+                size: file.size,
+                storageKind: 'copy',
+                created: true,
+                rollbackToken: 'directory-generation-token'
+            };
+        }
+        secondStartedResolve();
+        await new Promise((resolve, reject) => {
+            signal.addEventListener('abort', () => reject(
+                Object.assign(new Error('aborted'), { name: 'AbortError' })), { once: true });
+        });
+    };
+    const directoryManager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage: directoryHarness.storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => directoryManager.destroy());
+    const files = ['one.bin', 'two.bin'].map((name) => {
+        const file = new Blob([name]);
+        Object.defineProperties(file, {
+            name: { value: name },
+            lastModified: { value: 1 }
+        });
+        return file;
+    });
+    let read = false;
+    const entry = {
+        name: 'cancel-folder',
+        createReader: () => ({
+            readEntries(callback) {
+                if (read) callback([]);
+                else {
+                    read = true;
+                    callback(files.map((file) => ({
+                        name: file.name,
+                        isDirectory: false,
+                        file: (resolve) => resolve(file)
+                    })));
+                }
+            }
+        })
+    };
+    const directoryEntity = await directoryManager.spawnDirectoryEntity(
+        entry, { x: 0, y: 1, z: 0 });
+    await secondStarted;
+    const directoryGc = directoryHarness.nextGc();
+    assert.equal(await directoryManager.cancelTransfer(directoryEntity.id), true);
+    await directoryGc;
+    assert.deepEqual(directoryHarness.calls[0].options, {
+        rollback: [{ hash: directoryHash, rollbackToken: 'directory-generation-token' }]
+    });
+    assert.equal(directoryHarness.calls[0].keep.includes(directoryHash), false);
+});
+
+test('folder import skips reference-sized children and copies smaller siblings', async (t) => {
+    const storage = makeStorage();
+    const copied = [];
+    let referenceCalls = 0;
+    storage.api.storeBlob = async (file) => {
+        copied.push(file.name);
+        return {
+            hash: file.name === 'small.bin' ? '1'.repeat(64) : '2'.repeat(64),
+            size: file.size,
+            storageKind: 'copy'
+        };
+    };
+    storage.api.canReferenceLocalFile = () => true;
+    storage.api.referenceBlob = async () => {
+        referenceCalls++;
+        return { hash: '3'.repeat(64), storageKind: 'reference' };
+    };
+    const notifications = [];
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key',
+        notifications
+    }));
+    t.after(() => manager.destroy());
+    manager.policy = normalizeFileDataPolicy({
+        referenceLargeLocalFiles: true,
+        localReferenceThresholdBytes: 8
+    });
+
+    const small = new Blob([new Uint8Array(4)]);
+    const large = new Blob([new Uint8Array(8)]);
+    Object.defineProperties(small, {
+        name: { value: 'small.bin' }, lastModified: { value: 1 }
+    });
+    Object.defineProperties(large, {
+        name: { value: 'large.bin' }, lastModified: { value: 1 }
+    });
+    const files = [small, large];
+    const entry = {
+        name: 'mixed-folder',
+        createReader() {
+            let read = false;
+            return {
+                readEntries(callback) {
+                    if (read) callback([]);
+                    else {
+                        read = true;
+                        callback(files.map((file) => ({
+                            name: file.name,
+                            isDirectory: false,
+                            file: (resolve) => resolve(file)
+                        })));
+                    }
+                }
+            };
+        }
+    };
+
+    const completed = waitFor(manager, 'directory-spawned');
+    const entity = await manager.spawnDirectoryEntity(entry, { x: 0, y: 1, z: 0 });
+    const event = await completed;
+    assert.deepEqual(copied, ['small.bin']);
+    assert.equal(referenceCalls, 0);
+    assert.equal(event.fileCount, 2);
+    assert.deepEqual(entity.data.children.map((child) => child.name), ['small.bin']);
+    assert.match(notifications.at(-1)?.message || '', /skipped 1 large file/i);
+    assert.match(notifications.at(-1)?.message || '', /drop individually/i);
+});
+
+test('automatic downloads queue after two active transfers', async (t) => {
+    const entities = Array.from({ length: 3 }, (_, index) => ({
+        id: `remote-${index}`,
+        type: 'core:file',
+        data: {
+            name: `remote-${index}.bin`,
+            size: 10,
+            hash: String(index + 1).repeat(64),
+            owner: 'provider-key',
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    }));
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage: makeStorage(),
+        entities,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+    manager.policy.autoDownload = 'always';
+
+    const started = [];
+    manager.requestTransfer = async (fileId, provider, { automatic } = {}) => {
+        const entity = entities.find((item) => item.id === fileId);
+        started.push(fileId);
+        const transfer = {
+            requestId: `request-${fileId}`,
+            fileId,
+            fileIds: [fileId],
+            hash: entity.data.hash,
+            provider,
+            automatic,
+            state: 'downloading',
+            receivedSet: new Set(),
+            receivedBytes: 0,
+            total: 1,
+            size: entity.data.size,
+            chunkSize: CHUNK_BYTES,
+            startedAt: Date.now(),
+            updatedAt: Date.now()
+        };
+        manager.transfers.set(transfer.requestId, transfer);
+        manager.transfersByHash.set(transfer.hash, transfer);
+        return { ok: true, requestId: transfer.requestId };
+    };
+
+    await Promise.all(entities.map((entity) => manager.maybeAutoDownload(entity.id)));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(started, ['remote-0', 'remote-1']);
+    assert.equal(manager.autoDownloadQueue.size, 1);
+    assert.equal(manager.getTransferSnapshot('remote-2')?.state, 'queued');
+
+    manager.transfers.delete('request-remote-0');
+    await manager._drainAutoDownloadQueue();
+    assert.deepEqual(started, ['remote-0', 'remote-1', 'remote-2']);
+    assert.equal(manager.autoDownloadQueue.size, 0);
+});
+
+test('large transfer pulls one bounded chunk at a time and resumes a durable partial', async (t) => {
+    const bytes = new Uint8Array(CHUNK_BYTES + 37);
+    for (let i = 0; i < bytes.length; i++) bytes[i] = (i * 31 + 7) & 0xff;
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const fileId = 'remote-large-file';
+    const providerKey = 'provider-public-key';
+    const requesterKey = 'requester-public-key';
+    const entity = {
+        id: fileId,
+        type: 'core:file',
+        data: {
+            id: fileId,
+            name: 'large.bin',
+            size: bytes.byteLength + 123,
+            hash,
+            owner: providerKey,
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const expandedDirectoryView = {
+        id: 'runtime-expanded-child',
+        type: 'core:file',
+        data: {
+            name: 'large.bin',
+            size: bytes.byteLength + 123,
+            hash,
+            owner: providerKey,
+            state: 'remote',
+            transient: true,
+            childId: fileId
+        },
+        updateVisualState(state) { this.data.state = state; },
+        setTransferProgress(progress) { this.progress = progress; }
+    };
+    const providerEntity = {
+        id: 'provider-large-file',
+        type: 'core:file',
+        data: {
+            id: 'provider-large-file',
+            name: 'large.bin',
+            size: bytes.byteLength,
+            hash,
+            owner: providerKey,
+            state: 'local'
+        }
+    };
+
+    const hub = new NetworkHub();
+    const providerStorage = makeStorage();
+    const requesterStorage = makeStorage();
+    const provider = new FileManager(makeGrid({
+        network: hub.add('provider-peer', providerKey),
+        storage: providerStorage,
+        entity: providerEntity,
+        userKey: providerKey
+    }));
+    const requester = new FileManager(makeGrid({
+        network: hub.add('requester-peer', requesterKey),
+        storage: requesterStorage,
+        entities: [entity, expandedDirectoryView],
+        userKey: requesterKey,
+        context: { type: 'visiting', owner: providerKey, targetLayer: 0 }
+    }));
+    t.after(() => {
+        provider.destroy();
+        requester.destroy();
+    });
+
+    provider.blobsByHash.set(hash, new Blob([bytes]));
+    provider._setupTransferHandlers();
+    requester._setupTransferHandlers();
+
+    let pausedOnce = false;
+    requester.on('transfer-progress', (snapshot) => {
+        if (!pausedOnce && snapshot.state === 'downloading' && snapshot.completedChunks === 1) {
+            pausedOnce = true;
+            void requester.pauseTransfer(fileId);
+        }
+    });
+
+    const paused = waitFor(requester, 'transfer-paused');
+    const firstStart = requester.requestTransfer(fileId, providerKey);
+    const secondStart = requester.requestTransfer(fileId, providerKey);
+    const [started, sharedStart] = await Promise.all([firstStart, secondStart]);
+    assert.equal(started.ok, true);
+    assert.equal(sharedStart.ok, true);
+    assert.equal(sharedStart.shared, true);
+    assert.equal(sharedStart.requestId, started.requestId);
+    assert.ok(started.requestId);
+    const pausedSnapshot = await paused;
+    assert.equal(pausedSnapshot.completedChunks, 1);
+    assert.deepEqual(
+        (await requesterStorage.api.getPartial(hash)).completedRanges,
+        [[0, 0]]);
+
+    const completed = waitFor(requester, 'transfer-complete');
+    const resumed = await requester.resumeTransfer(fileId);
+    assert.equal(resumed.ok, true);
+    const finalSnapshot = await completed;
+
+    assert.equal(finalSnapshot.state, 'available');
+    assert.equal(finalSnapshot.completedChunks, 2);
+    assert.equal(finalSnapshot.progress, 1);
+    assert.equal(entity.data.state, 'local');
+    assert.equal(expandedDirectoryView.data.state, 'local');
+    assert.equal(entity.data.size, bytes.byteLength);
+    assert.equal(expandedDirectoryView.data.size, bytes.byteLength);
+    assert.deepEqual(requesterStorage.blobs.get(hash), bytes);
+    assert.equal(requesterStorage.maxChunkBytes, CHUNK_BYTES);
+    assert.equal(hub.maxOutstandingChunkRequests, 1);
+    assert.deepEqual(
+        hub.messages
+            .filter((message) => message.type === 'file-fetch-chunk-request')
+            .map((message) => message.seq),
+        [0, 1]);
+    assert.ok(hub.messages
+        .filter((message) => [
+            'file-fetch-request', 'file-fetch-response', 'file-fetch-chunk', 'file-fetch-cancel'
+        ]
+            .includes(message.type))
+        .every((message) => message.signed));
+    assert.equal(hub.messages.filter((message) => message.type === 'file-fetch-request').length, 2);
+
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(provider.activeUploads.size, 0);
+});
+
+test('provider requires signed identified unblocked requests for current-space manifests', async (t) => {
+    const bytes = new Uint8Array([1, 2, 3, 4]);
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const outsideBytes = new Uint8Array([5, 6, 7, 8]);
+    const outsideHash = createHash('sha256').update(outsideBytes).digest('hex');
+    const providerKey = 'provider-security-key';
+    const hub = new NetworkHub();
+    const providerNetwork = hub.add('provider-peer', providerKey);
+    const trustedNetwork = hub.add('trusted-peer', 'trusted-key');
+    const blockedNetwork = hub.add('blocked-peer', 'blocked-key');
+    const anonymousNetwork = hub.add('anonymous-peer', null);
+    const providerStorage = makeStorage();
+    const providerEntity = {
+        id: 'shared-file',
+        type: 'core:file',
+        data: {
+            id: 'shared-file', name: 'shared.bin', size: bytes.length,
+            hash, owner: providerKey, state: 'local'
+        }
+    };
+    const outsideEntity = {
+        id: 'outside-file',
+        type: 'core:file',
+        data: {
+            id: 'outside-file', name: 'outside.bin', size: outsideBytes.length,
+            hash: outsideHash, owner: providerKey, state: 'local'
+        }
+    };
+    const provider = new FileManager(makeGrid({
+        network: providerNetwork,
+        storage: providerStorage,
+        entities: [providerEntity, outsideEntity],
+        activeEntityIds: ['shared-file'],
+        userKey: providerKey,
+        blockedUsers: ['blocked-key']
+    }));
+    t.after(() => provider.destroy());
+    provider.blobsByHash.set(hash, new Blob([bytes]));
+    provider.blobsByHash.set(outsideHash, new Blob([outsideBytes]));
+    provider._setupTransferHandlers();
+    const providerSpace = {
+        type: 'personal', ownerPublicKey: providerKey, layerId: 0
+    };
+
+    trustedNetwork.sendMessage('provider-peer', {
+        type: 'file-fetch-request', requestId: 'raw_request_01', hash, space: providerSpace
+    });
+    await anonymousNetwork.sendSignedToPeer('provider-peer', 'file-fetch-request', {
+        requestId: 'anonymous_01', hash, space: providerSpace
+    });
+    await blockedNetwork.sendSignedToPeer('provider-peer', 'file-fetch-request', {
+        requestId: 'blocked_req_01', hash, space: providerSpace
+    });
+    await provider._transferHandlers['file-fetch-request']({
+        payload: { requestId: 'wrong_signer_01', hash, space: providerSpace },
+        fromPeerId: 'trusted-peer',
+        signer: 'different-key',
+        verified: true
+    });
+    await trustedNetwork.sendSignedToPeer('provider-peer', 'file-fetch-request', {
+        requestId: 'unshared_req_01', hash: outsideHash, space: providerSpace
+    });
+    await hub.flush();
+
+    assert.equal(provider.activeUploads.size, 0);
+    const unsharedResponse = hub.messages.find((message) =>
+        message.type === 'file-fetch-response' &&
+        message.payload?.requestId === 'unshared_req_01');
+    assert.equal(unsharedResponse?.signed, true);
+    assert.equal(unsharedResponse?.payload?.ok, false);
+    assert.equal(hub.messages.some((message) =>
+        message.type === 'file-fetch-response' &&
+        ['raw_request_01', 'anonymous_01', 'blocked_req_01', 'wrong_signer_01']
+            .includes(message.payload?.requestId)), false);
+
+    await trustedNetwork.sendSignedToPeer('provider-peer', 'file-fetch-request', {
+        requestId: 'authorized_req_01', hash, space: providerSpace
+    });
+    await hub.flush();
+    assert.equal(provider.activeUploads.size, 1);
+    const accepted = hub.messages.find((message) =>
+        message.type === 'file-fetch-response' &&
+        message.payload?.requestId === 'authorized_req_01');
+    assert.equal(accepted?.signed, true);
+    assert.equal(accepted?.payload?.ok, true);
+
+    // Raw cancellation cannot tear down an authenticated upload; signed
+    // cancellation from the bound peer can.
+    trustedNetwork.sendMessage('provider-peer', {
+        type: 'file-fetch-cancel', requestId: 'authorized_req_01'
+    });
+    await hub.flush();
+    assert.equal(provider.activeUploads.size, 1);
+    await trustedNetwork.sendSignedToPeer('provider-peer', 'file-fetch-cancel', {
+        requestId: 'authorized_req_01'
+    });
+    await hub.flush();
+    assert.equal(provider.activeUploads.size, 0);
+});
+
+test('provider serves an inactive persisted owned layer only to an allowed visitor', async (t) => {
+    const bytes = new Uint8Array([21, 22, 23]);
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const providerKey = 'persisted-provider-key';
+    const hub = new NetworkHub();
+    const permissionChecks = [];
+    const provider = new FileManager(makeGrid({
+        network: hub.add('provider-peer', providerKey),
+        storage: makeStorage(),
+        userKey: providerKey,
+        persistedLayers: {
+            1: {
+                layerInfo: { id: 1, owner: providerKey },
+                entities: [{
+                    id: 'cold-file',
+                    type: 'core:file',
+                    data: {
+                        id: 'cold-file', name: 'cold.bin', size: bytes.length,
+                        hash, owner: providerKey
+                    }
+                }]
+            }
+        },
+        canUserVisitLayer: (publicKey, layerId) => {
+            permissionChecks.push([publicKey, layerId]);
+            return publicKey === 'allowed-key' && layerId === 1;
+        }
+    }));
+    t.after(() => provider.destroy());
+    provider.blobsByHash.set(hash, new Blob([bytes]));
+    provider._setupTransferHandlers();
+    const denied = hub.add('denied-peer', 'denied-key');
+    const allowed = hub.add('allowed-peer', 'allowed-key');
+    const space = { type: 'personal', ownerPublicKey: providerKey, layerId: 1 };
+
+    await denied.sendSignedToPeer('provider-peer', 'file-fetch-request', {
+        requestId: 'persisted_deny_01', hash, space
+    });
+    await allowed.sendSignedToPeer('provider-peer', 'file-fetch-request', {
+        requestId: 'persisted_allow_01', hash, space
+    });
+    await hub.flush();
+
+    assert.deepEqual(permissionChecks, [
+        ['denied-key', 1],
+        ['allowed-key', 1],
+        ['allowed-key', 1]
+    ]);
+    assert.equal(hub.messages.find((message) =>
+        message.type === 'file-fetch-response' &&
+        message.payload?.requestId === 'persisted_deny_01')?.payload?.ok, false);
+    assert.equal(hub.messages.find((message) =>
+        message.type === 'file-fetch-response' &&
+        message.payload?.requestId === 'persisted_allow_01')?.payload?.ok, true);
+    assert.equal(provider.activeUploads.size, 1);
+});
+
+test('provider bounds uploads per peer and globally', async (t) => {
+    const bytes = new Uint8Array([9, 8, 7]);
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const providerKey = 'provider-limit-key';
+    const hub = new NetworkHub();
+    const provider = new FileManager(makeGrid({
+        network: hub.add('provider-peer', providerKey),
+        storage: makeStorage(),
+        entity: {
+            id: 'shared-file',
+            type: 'core:file',
+            data: {
+                id: 'shared-file', name: 'shared.bin', size: bytes.length,
+                hash, owner: providerKey
+            }
+        },
+        userKey: providerKey
+    }));
+    t.after(() => provider.destroy());
+    provider.blobsByHash.set(hash, new Blob([bytes]));
+    provider._setupTransferHandlers();
+    const providerSpace = {
+        type: 'personal', ownerPublicKey: providerKey, layerId: 0
+    };
+
+    const firstPeer = hub.add('requester-0', 'requester-key-0');
+    for (let i = 0; i < 3; i++) {
+        await firstPeer.sendSignedToPeer('provider-peer', 'file-fetch-request', {
+            requestId: `per_peer_req_0${i}`, hash, space: providerSpace
+        });
+    }
+    await hub.flush();
+    assert.equal(provider.activeUploads.size, 2);
+    assert.equal(hub.messages.find((message) =>
+        message.type === 'file-fetch-response' &&
+        message.payload?.requestId === 'per_peer_req_02')?.payload?.ok, false);
+
+    for (let i = 0; i < 2; i++) {
+        await firstPeer.sendSignedToPeer('provider-peer', 'file-fetch-cancel', {
+            requestId: `per_peer_req_0${i}`
+        });
+    }
+    await hub.flush();
+    assert.equal(provider.activeUploads.size, 0);
+
+    for (let i = 0; i < 9; i++) {
+        const peer = hub.add(`global-requester-${i}`, `global-key-${i}`);
+        await peer.sendSignedToPeer('provider-peer', 'file-fetch-request', {
+            requestId: `global_req_0${i}`, hash, space: providerSpace
+        });
+    }
+    await hub.flush();
+    assert.equal(provider.activeUploads.size, 8);
+    const globalDenials = hub.messages.filter((message) =>
+        message.type === 'file-fetch-response' &&
+        message.payload?.requestId?.startsWith('global_req_') &&
+        message.payload?.ok === false);
+    assert.equal(globalDenials.length, 1);
+    assert.match(globalDenials[0].payload.reason, /upload limit/i);
+});
+
+test('provider rate-limits repeated signed fetch requests', async (t) => {
+    const providerKey = 'provider-rate-key';
+    const hub = new NetworkHub();
+    const provider = new FileManager(makeGrid({
+        network: hub.add('provider-peer', providerKey),
+        storage: makeStorage(),
+        userKey: providerKey
+    }));
+    t.after(() => provider.destroy());
+    provider._setupTransferHandlers();
+    const requester = hub.add('rate-requester', 'rate-requester-key');
+    const providerSpace = {
+        type: 'personal', ownerPublicKey: providerKey, layerId: 0
+    };
+
+    for (let i = 0; i < 13; i++) {
+        await requester.sendSignedToPeer('provider-peer', 'file-fetch-request', {
+            requestId: `rate_request_${String(i).padStart(2, '0')}`,
+            hash: 'e'.repeat(64),
+            space: providerSpace
+        });
+    }
+    await hub.flush();
+    const responses = hub.messages.filter((message) =>
+        message.type === 'file-fetch-response' && message.to === 'rate-requester');
+    assert.equal(responses.length, 13);
+    assert.equal(responses.every((message) => message.signed), true);
+    assert.match(responses.find((message) =>
+        message.payload?.requestId === 'rate_request_12').payload.reason,
+    /too many file requests/i);
+    assert.equal(provider.activeUploads.size, 0);
+});
+
+test('provider serves each missing chunk once within byte and lifetime budgets', async (t) => {
+    const bytes = new Uint8Array(CHUNK_BYTES + 5);
+    bytes.fill(17);
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const providerKey = 'provider-budget-key';
+    const hub = new NetworkHub();
+    const provider = new FileManager(makeGrid({
+        network: hub.add('provider-peer', providerKey),
+        storage: makeStorage(),
+        entity: {
+            id: 'budget-file',
+            type: 'core:file',
+            data: {
+                id: 'budget-file', name: 'budget.bin', size: bytes.length,
+                hash, owner: providerKey
+            }
+        },
+        userKey: providerKey
+    }));
+    t.after(() => provider.destroy());
+    provider.blobsByHash.set(hash, new Blob([bytes]));
+    provider._setupTransferHandlers();
+    const requester = hub.add('budget-requester', 'budget-requester-key');
+    const requestId = 'budget_request_01';
+    await requester.sendSignedToPeer('provider-peer', 'file-fetch-request', {
+        requestId,
+        hash,
+        haveRanges: [[0, 0]],
+        space: { type: 'personal', ownerPublicKey: providerKey, layerId: 0 }
+    });
+    await hub.flush();
+    const upload = provider.activeUploads.get(requestId);
+    assert.equal(upload.nextSeq, 1);
+    assert.equal(upload.remainingByteBudget, 5);
+
+    requester.sendMessage('provider-peer', {
+        type: 'file-fetch-chunk-request', requestId, seq: 0
+    });
+    requester.sendMessage('provider-peer', {
+        type: 'file-fetch-chunk-request', requestId, seq: 1
+    });
+    await hub.flush();
+    requester.sendMessage('provider-peer', {
+        type: 'file-fetch-chunk-request', requestId, seq: 1
+    });
+    await hub.flush();
+
+    const chunks = hub.messages.filter((message) =>
+        message.type === 'file-fetch-chunk' && message.payload?.requestId === requestId);
+    assert.equal(chunks.length, 1);
+    assert.equal(chunks[0].payload.data.length, 8);
+    assert.deepEqual([...upload.servedSet], [1]);
+    assert.equal(upload.remainingByteBudget, 0);
+    assert.equal(upload.nextSeq, null);
+
+    provider._cancelUpload(upload);
+    assert.equal(provider.activeUploads.has(requestId), false);
+});
+
+test('incoming chunks are length/alphabet checked before base64 decoding', async (t) => {
+    const hash = 'c'.repeat(64);
+    const providerKey = 'preflight-provider-key';
+    const requesterKey = 'preflight-requester-key';
+    const hub = new NetworkHub();
+    hub.add('provider-peer', providerKey);
+    const requester = new FileManager(makeGrid({
+        network: hub.add('requester-peer', requesterKey),
+        storage: makeStorage(),
+        userKey: requesterKey
+    }));
+    t.after(() => requester.destroy());
+    requester._setupTransferHandlers();
+    const originalAtob = globalThis.atob;
+    let atobCalls = 0;
+    globalThis.atob = (...args) => {
+        atobCalls++;
+        return originalAtob(...args);
+    };
+    t.after(() => { globalThis.atob = originalAtob; });
+
+    const tryInvalid = async (requestId, data) => {
+        const transfer = {
+            requestId,
+            fileId: 'preflight-file',
+            fileIds: ['preflight-file'],
+            hash,
+            provider: providerKey,
+            providerPeerId: 'provider-peer',
+            state: 'downloading',
+            automatic: false,
+            receivedSet: new Set(),
+            receivedBytes: 0,
+            total: 1,
+            size: 1,
+            chunkSize: CHUNK_BYTES,
+            chunks: [],
+            requestedSeq: 0,
+            startedAt: Date.now(),
+            updatedAt: Date.now()
+        };
+        requester.transfers.set(requestId, transfer);
+        requester.transfersByHash.set(hash, transfer);
+        await requester._transferHandlers['file-fetch-chunk']({
+            payload: { requestId, seq: 0, data },
+            fromPeerId: 'provider-peer',
+            signer: providerKey,
+            verified: true
+        });
+        assert.equal(transfer.state, 'failed');
+    };
+
+    await tryInvalid('preflight_large_01', 'AAAAAAAA');
+    await tryInvalid('preflight_chars_01', '!!!!');
+    await tryInvalid('preflight_type_01', new Uint8Array(4));
+    assert.equal(atobCalls, 0);
+});
+
+test('requester rejects a signed manifest with a non-protocol chunk size', async (t) => {
+    const hash = 'd'.repeat(64);
+    const providerKey = 'manifest-provider-key';
+    const hub = new NetworkHub();
+    hub.add('provider-peer', providerKey);
+    const requester = new FileManager(makeGrid({
+        network: hub.add('requester-peer', 'manifest-requester-key'),
+        storage: makeStorage(),
+        userKey: 'manifest-requester-key'
+    }));
+    t.after(() => requester.destroy());
+    requester._setupTransferHandlers();
+    const transfer = {
+        requestId: 'manifest_bad_size_01',
+        fileId: 'manifest-file',
+        fileIds: ['manifest-file'],
+        hash,
+        provider: providerKey,
+        providerPeerId: 'provider-peer',
+        state: 'queued',
+        automatic: false,
+        receivedSet: new Set(),
+        receivedBytes: 0,
+        size: 1,
+        chunkSize: CHUNK_BYTES,
+        chunks: [],
+        startedAt: Date.now(),
+        updatedAt: Date.now()
+    };
+    requester.transfers.set(transfer.requestId, transfer);
+    requester.transfersByHash.set(hash, transfer);
+    await requester._transferHandlers['file-fetch-response']({
+        payload: {
+            requestId: transfer.requestId,
+            ok: true,
+            size: 1,
+            total: 1,
+            chunkSize: 1024
+        },
+        fromPeerId: 'provider-peer',
+        signer: providerKey,
+        verified: true
+    });
+    assert.equal(transfer.state, 'failed');
+    assert.match(transfer.error, /invalid transfer manifest/i);
+});
+
+test('a durable chunk finishing after pause or cancel cannot revive the transfer', async (t) => {
+    for (const action of ['pause', 'cancel']) {
+        await t.test(action, async (st) => {
+            const bytes = new Uint8Array(CHUNK_BYTES + 17);
+            bytes.fill(action === 'pause' ? 3 : 5);
+            const hash = createHash('sha256').update(bytes).digest('hex');
+            const providerKey = `provider-${action}-key`;
+            const requesterKey = `requester-${action}-key`;
+            const fileId = `${action}-race-file`;
+            const hub = new NetworkHub();
+            const providerStorage = makeStorage();
+            const requesterStorage = makeStorage();
+            let saveStartedResolve;
+            let releaseSave;
+            const saveStarted = new Promise((resolve) => { saveStartedResolve = resolve; });
+            const saveGate = new Promise((resolve) => { releaseSave = resolve; });
+            const savePartialChunk = requesterStorage.api.savePartialChunk.bind(requesterStorage.api);
+            requesterStorage.api.savePartialChunk = async (...args) => {
+                // Persist first, then hold the renderer-side response. This
+                // models a storage request completing while the user pauses or
+                // cancels, without creating an artificial delete/write race.
+                const result = await savePartialChunk(...args);
+                saveStartedResolve();
+                await saveGate;
+                return result;
+            };
+
+            const providerEntity = {
+                id: `provider-${fileId}`,
+                type: 'core:file',
+                data: {
+                    id: `provider-${fileId}`, name: 'race.bin', size: bytes.length,
+                    hash, owner: providerKey
+                }
+            };
+            const requesterEntity = {
+                id: fileId,
+                type: 'core:file',
+                data: {
+                    id: fileId,
+                    name: 'race.bin',
+                    size: bytes.length,
+                    hash,
+                    owner: providerKey,
+                    state: 'remote'
+                },
+                updateVisualState(state) { this.data.state = state; },
+                setTransferProgress(progress) { this.progress = progress; }
+            };
+            const provider = new FileManager(makeGrid({
+                network: hub.add(`provider-${action}`, providerKey),
+                storage: providerStorage,
+                entity: providerEntity,
+                userKey: providerKey
+            }));
+            const requester = new FileManager(makeGrid({
+                network: hub.add(`requester-${action}`, requesterKey),
+                storage: requesterStorage,
+                entity: requesterEntity,
+                userKey: requesterKey,
+                context: { type: 'visiting', owner: providerKey, targetLayer: 0 }
+            }));
+            st.after(() => {
+                releaseSave();
+                provider.destroy();
+                requester.destroy();
+            });
+            provider.blobsByHash.set(hash, new Blob([bytes]));
+            provider._setupTransferHandlers();
+            requester._setupTransferHandlers();
+
+            const started = await requester.requestTransfer(fileId, providerKey);
+            assert.equal(started.ok, true);
+            await saveStarted;
+            const retiredTransfer = requester.transfers.get(started.requestId);
+            assert.equal(retiredTransfer?.state, 'downloading');
+
+            const stopping = action === 'pause'
+                ? requester.pauseTransfer(fileId)
+                : requester.cancelTransfer(fileId);
+            // State and identity are retired synchronously, before the signed
+            // control message or any storage cleanup is awaited.
+            assert.equal(retiredTransfer.state, action === 'pause' ? 'paused' : 'cancelled');
+            assert.equal(requester.transfers.has(started.requestId), false);
+            await stopping;
+            releaseSave();
+            await hub.flush();
+
+            assert.equal(retiredTransfer.receivedSet, null);
+            assert.deepEqual(hub.messages
+                .filter((message) => message.type === 'file-fetch-chunk-request')
+                .map((message) => message.seq), [0]);
+            assert.equal(provider.activeUploads.size, 0);
+            if (action === 'pause') {
+                assert.deepEqual(
+                    (await requesterStorage.api.getPartial(hash)).completedRanges,
+                    [[0, 0]]);
+            } else {
+                assert.equal(await requesterStorage.api.getPartial(hash), null);
+                assert.equal(requester.transfersByHash.has(hash), false);
+            }
+        });
+    }
+});
+
+test('manual cleanup keeps current-space and paused hashes while targeting old cache', async () => {
+    const currentHash = 'a'.repeat(64);
+    const pausedHash = 'b'.repeat(64);
+    const entity = {
+        id: 'current-file',
+        type: 'core:file',
+        data: { hash: currentHash, size: 10, name: 'current.bin' }
+    };
+    const storage = makeStorage();
+    const hub = new NetworkHub();
+    const manager = new FileManager(makeGrid({
+        network: hub.add('local-peer', 'local-key'),
+        storage,
+        entity,
+        userKey: 'local-key'
+    }));
+    manager.policy.cleanupAfterDays = 14;
+    manager.transfersByHash.set(pausedHash, {
+        hash: pausedHash,
+        state: 'paused'
+    });
+
+    await manager.clearOldRemoteData();
+    assert.deepEqual(storage.cleanupCalls, [{
+        keep: [currentHash, pausedHash],
+        olderThanMs: 14 * 24 * 60 * 60 * 1000,
+        targetRemoteBytes: 0
+    }]);
+});

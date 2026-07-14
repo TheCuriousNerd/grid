@@ -52,7 +52,7 @@ function buildControlsPage(grid) {
         toggleSpaceMap: 'Space map',
         toggleObjectsMenu: 'Objects menu',
         toggleInventory: 'Inventory window',
-        toggleCyberdeck: 'Cyberdeck (profile, avatar, modules)',
+        toggleCyberdeck: 'Cyberdeck (profile, avatar, modules, data)',
         toggleFriends: 'Friends list',
         toggleNetworkPanel: 'Network panel',
         toggleConsole: 'Console'
@@ -289,6 +289,19 @@ export const HELP_PAGES = [
             <h3>Where files live</h3>
             <p>Files are stored by the local Grid storage server on your machine. Nothing leaves your
             computer unless you place it in a shared space.</p>
+            <h3>Downloads &amp; storage</h3>
+            <p>Remote files can remain lightweight placeholders until you download them. Double-click a
+            placeholder to start its download, or open <strong>Properties → Data</strong> to inspect progress,
+            available chunks, speed, and transfer controls.</p>
+            <p>Your Cyberdeck has a private <strong>Data</strong> tab for upload/download usage, current-space
+            files, automatic download rules, the remote-cache cap, and clearing old remote data. Other users
+            viewing your Cyberdeck never see these local metrics or settings.</p>
+            <p>In the desktop app, <strong>Data → Storage Rules</strong> can reference a large local file dropped
+            directly into Grid instead of making a second managed copy. This still reads the whole file once
+            to calculate its content hash. During a folder import, each file at or above the reference threshold
+            is skipped and must be dropped individually; smaller files in the folder still use managed storage.
+            The original must remain at the same path and stay unchanged; if it moves, changes, or its drive is
+            offline, Grid keeps the object but marks the referenced bytes unavailable.</p>
             <p class="help-note">Want to carry files between spaces? Press <kbd>I</kbd> for your personal
             Inventory — see the “Inventory” help page.</p>
         `

@@ -299,7 +299,7 @@ export default {
             return this.cyberdeck?.open?.(userKey, tab) || null;
         },
 
-        // Open your own deck on a specific tab ('profile'|'avatar'|'modules').
+        // Open your own deck on a specific tab ('profile'|'avatar'|'modules'|'data').
         openCyberdeck(tab = null) {
             return this.cyberdeck?.open?.(null, tab) || null;
         },

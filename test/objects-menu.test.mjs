@@ -5,7 +5,9 @@ import * as THREE from 'three';
 import {
     DEFAULT_OBJECTS_MENU_VIEW,
     ObjectsMenu,
+    formatFileSize,
     getEntityCategory,
+    getEntityFileSize,
     getEntityLabel,
     getEntityTags,
     matchesEntityQuery,
@@ -236,6 +238,7 @@ function makeEntity(id, type, {
     tags = null,
     tag = null,
     owner = null,
+    size = undefined,
     visible = true,
     transient = false,
     position = { x: 0, y: 0, z: 0 }
@@ -243,7 +246,7 @@ function makeEntity(id, type, {
     return {
         id,
         type,
-        data: { name, title, tags, tag, owner, transient },
+        data: { name, title, tags, tag, owner, size, transient },
         position,
         mesh: { visible }
     };
@@ -413,6 +416,34 @@ test('sorting is stable and deterministic by name or type in both directions', (
     );
 });
 
+test('file-size sorting is numeric, preserves zero, and keeps unknown sizes last', () => {
+    const entities = [
+        makeEntity('unknown-file', 'core:file', { name: 'Alpha unknown' }),
+        makeEntity('large', 'core:file', { name: 'Large', size: 10 * 1024 * 1024 }),
+        makeEntity('non-file', 'core:cube', { name: 'Beta object', size: 1 }),
+        makeEntity('zero', 'core:file', { name: 'Zero', size: 0 }),
+        makeEntity('small-b', 'core:file', { name: 'Small B', size: 1024 }),
+        makeEntity('small-a', 'core:file', { name: 'Small A', size: 1024 }),
+        makeEntity('invalid', 'core:file', { name: 'Gamma invalid', size: -1 })
+    ];
+
+    assert.equal(getEntityFileSize(entities[3]), 0);
+    assert.equal(getEntityFileSize(entities[0]), null);
+    assert.equal(getEntityFileSize(entities[2]), null);
+    assert.equal(formatFileSize(0), '0 B');
+    assert.equal(formatFileSize(1024), '1 KB');
+    assert.equal(formatFileSize(10 * 1024 * 1024), '10 MB');
+
+    assert.deepEqual(
+        sortObjectMenuEntities(entities, { sortBy: 'size', sortDirection: 'asc' }).map((e) => e.id),
+        ['zero', 'small-a', 'small-b', 'large', 'unknown-file', 'non-file', 'invalid']
+    );
+    assert.deepEqual(
+        sortObjectMenuEntities(entities, { sortBy: 'size', sortDirection: 'desc' }).map((e) => e.id),
+        ['large', 'small-b', 'small-a', 'zero', 'invalid', 'non-file', 'unknown-file']
+    );
+});
+
 test('hierarchy filters to active entities, keeps queries per window, and includes users on demand', (t) => {
     const cube = makeEntity('cube-1', 'core:cube', { name: 'Stage', tags: ['environment'] });
     const extension = makeEntity('light-1', 'ext.lights:spot', { name: 'Key Light', tags: ['lighting'] });
@@ -457,7 +488,7 @@ test('hierarchy filters to active entities, keeps queries per window, and includ
     assert.equal(first.querySelectorAll('.objects-menu-row').length, 1);
 });
 
-test('users view includes the local user and labels them as you', (t) => {
+test('users view makes the local user actionable through a self-safe menu', (t) => {
     const remoteUser = makeEntity('avatar-remote', 'core:avatar', { name: 'Remote User' });
     const harness = createHarness(t, {
         entities: [remoteUser],
@@ -474,6 +505,8 @@ test('users view includes the local user and labels them as you', (t) => {
         }
     });
     harness.menu._updatePreferences({ includePlayers: true });
+    const profileCalls = [];
+    harness.modulesById.get('core.ui').api.showUserProfile = (...args) => profileCalls.push(args);
     const root = harness.menu._buildOptions().content;
     harness.document.body.appendChild(root);
 
@@ -490,7 +523,73 @@ test('users view includes the local user and labels them as you', (t) => {
         ['USER', 'YOU']
     );
     assert.equal(rows[0].querySelector('.objects-menu-position').textContent, '1.0  2.0  3.0');
-    assert.equal(rows[0].querySelector('.objects-menu-row-action').tagName, 'SPAN');
+    const localAction = rows[0].querySelector('.objects-menu-row-action');
+    assert.equal(localAction.tagName, 'BUTTON');
+
+    localAction.dispatch('click');
+    let selfMenu = harness.contextMenus.at(-1);
+    assert.deepEqual(
+        selfMenu.items.filter((item) => item.label).map((item) => item.label),
+        ['View Profile', 'Customize Avatar']
+    );
+    assert.equal(selfMenu.items.some((item) => item.label === 'Ping'), false);
+    assert.equal(selfMenu.items.some((item) => item.label?.startsWith('Block')), false);
+    assert.equal(selfMenu.context.localUser, true);
+    assert.equal(harness.emitted.length, 0);
+
+    selfMenu.items.find((item) => item.label === 'View Profile').action();
+    selfMenu.items.find((item) => item.label === 'Customize Avatar').action();
+    assert.deepEqual(profileCalls, [
+        ['local-public-key', undefined],
+        ['local-public-key', 'avatar']
+    ]);
+
+    rows[0].dispatch('contextmenu', { clientX: 44, clientY: 55 });
+    selfMenu = harness.contextMenus.at(-1);
+    assert.equal(selfMenu.x, 44);
+    assert.equal(selfMenu.y, 55);
+    assert.equal(harness.emitted.length, 0);
+
+    rows[0].dispatch('keydown', { key: 'Enter', target: rows[0] });
+    assert.equal(harness.contextMenus.at(-1).context.localUser, true);
+    assert.equal(harness.emitted.length, 0);
+
+    rows[1].dispatch('contextmenu', { clientX: 66, clientY: 77 });
+    assert.deepEqual(harness.emitted.at(-1), {
+        event: 'entity:rightclicked',
+        payload: {
+            entityId: 'avatar-remote',
+            screenX: 66,
+            screenY: 77,
+            source: 'objects-menu'
+        }
+    });
+});
+
+test('file rows display their known size and expose file-size sorting in View', (t) => {
+    const known = makeEntity('known', 'core:file', { name: 'Known', size: 1536 });
+    const unknown = makeEntity('unknown', 'core:file', { name: 'Unknown' });
+    const harness = createHarness(t, {
+        entities: [known, unknown],
+        activeIds: ['known', 'unknown']
+    });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+
+    const rows = root.querySelectorAll('.objects-menu-row');
+    assert.equal(rows[0].querySelector('.objects-menu-file-size').textContent, '1.5 KB');
+    assert.equal(rows[1].querySelector('.objects-menu-file-size'), null);
+
+    root.querySelector('.objects-menu-view-button').dispatch('click');
+    const fileSizeItem = harness.contextMenus.at(-1).items.find((item) => item.label === 'File size');
+    assert.equal(fileSizeItem.role, 'menuitemradio');
+    assert.equal(fileSizeItem.checked, false);
+    fileSizeItem.action();
+
+    assert.equal(harness.menu.preferences.sortBy, 'size');
+    assert.equal(harness.storageWrites.at(-1).value.sortBy, 'size');
+    assert.equal(root.querySelector('.objects-menu-summary-scope').textContent,
+        'objects + other · file size ↑');
 });
 
 test('tag chips filter their own hierarchy and row actions reuse the entity context event', (t) => {

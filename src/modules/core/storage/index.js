@@ -18,10 +18,25 @@ export default {
         this.api.save = this.api.save.bind(this);
         this.api.load = this.api.load.bind(this);
         this.api.listFiles = this.api.listFiles.bind(this);
+        this.api.storeBlob = this.api.storeBlob.bind(this);
         this.api.saveBlob = this.api.saveBlob.bind(this);
+        this.api.canReferenceLocalFile = this.api.canReferenceLocalFile.bind(this);
+        this.api.referenceBlob = this.api.referenceBlob.bind(this);
+        this.api.releaseLocalFileReference = this.api.releaseLocalFileReference.bind(this);
+        this.api.cancelLocalFileReference = this.api.cancelLocalFileReference.bind(this);
         this.api.loadBlob = this.api.loadBlob.bind(this);
+        this.api.loadBlobRange = this.api.loadBlobRange.bind(this);
         this.api.hasBlob = this.api.hasBlob.bind(this);
+        this.api.getBlobStatus = this.api.getBlobStatus.bind(this);
+        this.api.getBlobUrl = this.api.getBlobUrl.bind(this);
         this.api.gcBlobs = this.api.gcBlobs.bind(this);
+        this.api.getBlobStats = this.api.getBlobStats.bind(this);
+        this.api.getBlobSize = this.api.getBlobSize.bind(this);
+        this.api.cleanupBlobs = this.api.cleanupBlobs.bind(this);
+        this.api.getPartial = this.api.getPartial.bind(this);
+        this.api.savePartialChunk = this.api.savePartialChunk.bind(this);
+        this.api.finalizePartial = this.api.finalizePartial.bind(this);
+        this.api.deletePartial = this.api.deletePartial.bind(this);
         this.api.getUserSettings = this.api.getUserSettings.bind(this);
         this.api.setUserSetting = this.api.setUserSetting.bind(this);
 
@@ -69,20 +84,80 @@ export default {
         },
 
         // Content-addressed blob storage (shared file bytes)
-        async saveBlob(hash, blob) {
-            return await this.manager.saveBlob(hash, blob);
+        async storeBlob(blob, meta = {}, onProgress = null, signal = null) {
+            return await this.manager.storeBlob(blob, meta, onProgress, signal);
+        },
+
+        async saveBlob(hash, blob, meta = {}, onProgress = null, signal = null) {
+            return await this.manager.saveBlob(hash, blob, meta, onProgress, signal);
+        },
+
+        canReferenceLocalFile(file, meta = {}) {
+            return this.manager.canReferenceLocalFile(file, meta);
+        },
+
+        async referenceBlob(file, meta = {}, onProgress = null, signal = null) {
+            return await this.manager.referenceBlob(file, meta, onProgress, signal);
+        },
+
+        releaseLocalFileReference(file, meta = {}) {
+            return this.manager.releaseLocalFileReference(file, meta);
+        },
+
+        cancelLocalFileReference(file, meta = {}) {
+            return this.manager.cancelLocalFileReference(file, meta);
         },
 
         async loadBlob(hash) {
             return await this.manager.loadBlob(hash);
         },
 
+        async loadBlobRange(hash, start, end) {
+            return await this.manager.loadBlobRange(hash, start, end);
+        },
+
         async hasBlob(hash) {
             return await this.manager.hasBlob(hash);
         },
 
-        async gcBlobs(keepHashes) {
-            return await this.manager.gcBlobs(keepHashes);
+        async getBlobStatus(hash) {
+            return await this.manager.getBlobStatus(hash);
+        },
+
+        getBlobUrl(hash, options = {}) {
+            return this.manager.getBlobUrl(hash, options);
+        },
+
+        async gcBlobs(keepHashes, { rollback = [] } = {}) {
+            return await this.manager.gcBlobs(keepHashes, { rollback });
+        },
+
+        async getBlobStats(options = {}) {
+            return await this.manager.getBlobStats(options);
+        },
+
+        async getBlobSize(hash) {
+            return await this.manager.getBlobSize(hash);
+        },
+
+        async cleanupBlobs(options = {}) {
+            return await this.manager.cleanupBlobs(options);
+        },
+
+        async getPartial(hash) {
+            return await this.manager.getPartial(hash);
+        },
+
+        async savePartialChunk(hash, seq, chunk, meta = {}, onProgress = null, signal = null) {
+            return await this.manager.savePartialChunk(hash, seq, chunk, meta, onProgress, signal);
+        },
+
+        async finalizePartial(hash, meta = {}, signal = null) {
+            return await this.manager.finalizePartial(hash, meta, signal);
+        },
+
+        async deletePartial(hash, session = undefined) {
+            return await this.manager.deletePartial(hash, session);
         },
 
         // User settings with defaults

@@ -34,6 +34,12 @@ export class SpaceManager {
         // Layer Entities: Map<LayerID, Set<EntityID>> tracks entities belonging to a layer
         this.layerEntities = new Map();
 
+        // Large local files are shown while their bytes are streamed and
+        // hashed, but are not persistent/shareable until the hash is verified.
+        // Keep their original layer/context stable across long ingests.
+        this.pendingLocalEntities = new Map();
+        this.layerGenerations = new Map();
+
         this.activeLayer = 0;
 
         // Context tracking: where the user currently is
@@ -113,6 +119,20 @@ export class SpaceManager {
             this.layers = previousState.layers;
             this.layerInfo = previousState.layerInfo;
             this.layerEntities = previousState.layerEntities;
+            this.pendingLocalEntities = previousState.pendingLocalEntities instanceof Map
+                ? previousState.pendingLocalEntities
+                : new Map();
+            this.layerGenerations = previousState.layerGenerations instanceof Map
+                ? previousState.layerGenerations
+                : new Map();
+            for (const pending of this.pendingLocalEntities.values()) {
+                const layerKey = pending.layerKey
+                    || this._layerGenerationKey(pending.layerId, pending.context);
+                pending.layerKey = layerKey;
+                if (!Number.isSafeInteger(pending.generation) || pending.generation < 0) {
+                    pending.generation = this.layerGenerations.get(layerKey) || 0;
+                }
+            }
             this.activeLayer = previousState.activeLayer;
             this.context = previousState.context;
             this.persistedState = previousState.persistedState;
@@ -134,7 +154,8 @@ export class SpaceManager {
         }
         this._setupEntityTracking();
         this._setupNetworkListeners();
-        if (previousState && this.context.type === 'visiting') {
+        const retriedPendingVisitorSpawn = this._refreshPendingEntityVisibility();
+        if (previousState && this.context.type === 'visiting' && !retriedPendingVisitorSpawn) {
             queueMicrotask(() => this._resyncVisitingLayer());
         }
     }
@@ -144,6 +165,8 @@ export class SpaceManager {
             layers: this.layers,
             layerInfo: this.layerInfo,
             layerEntities: this.layerEntities,
+            pendingLocalEntities: this.pendingLocalEntities,
+            layerGenerations: this.layerGenerations,
             activeLayer: this.activeLayer,
             context: this.context,
             persistedState: this.persistedState,
@@ -260,7 +283,157 @@ export class SpaceManager {
     }
 
     getActiveEntityIds() {
-        return new Set(this.layerEntities.get(this.activeLayer) || []);
+        const active = new Set(this.layerEntities.get(this.activeLayer) || []);
+        for (const [id, pending] of this.pendingLocalEntities) {
+            if (this._pendingContextIsActive(pending)) active.add(id);
+        }
+        return active;
+    }
+
+    registerPendingEntity(entityId) {
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        if (!entity) return null;
+        const layerKey = this._layerGenerationKey(this.activeLayer, this.context);
+        const pending = {
+            layerId: this.activeLayer,
+            context: { ...this.context },
+            layerKey,
+            generation: this.layerGenerations.get(layerKey) || 0,
+            ready: false
+        };
+        this.pendingLocalEntities.set(entityId, pending);
+        if (entity.mesh) entity.mesh.visible = this._pendingContextIsActive(pending);
+        this.grid.modules.emit('entity:changed', {
+            id: entityId,
+            entity,
+            reason: 'pending-layer-membership'
+        });
+        return { layerId: pending.layerId, context: { ...pending.context } };
+    }
+
+    commitPendingEntity(entityId) {
+        const pending = this.pendingLocalEntities.get(entityId);
+        const entities = this.grid.modules.get('core.entities');
+        const entity = entities?.api?.get?.(entityId);
+        if (!pending || !entity) return false;
+
+        const layerKey = pending.layerKey
+            || this._layerGenerationKey(pending.layerId, pending.context);
+        const generation = this.layerGenerations.get(layerKey) || 0;
+        const layerStillExists = pending.layerId < 0 || this.layerInfo.has(pending.layerId);
+        if (pending.generation !== generation || !layerStillExists) {
+            // The async ingest belongs to a layer incarnation that was
+            // deleted or replaced. Retire the placeholder and report the
+            // completion as handled so callers cannot fall back to spawning
+            // it into whichever layer happens to be active now.
+            this.pendingLocalEntities.delete(entityId);
+            entities?.api?.remove?.(entityId, { reason: 'stale-pending-ingest' });
+            return true;
+        }
+
+        // VISITING_LAYER is reused for every remote owner. If the user moved
+        // away during a long ingest, keep the ready file hidden until that
+        // exact remote context is active again.
+        if (pending.context.type === 'visiting' && !this._pendingContextIsActive(pending)) {
+            pending.ready = true;
+            if (entity.mesh) entity.mesh.visible = false;
+            return true;
+        }
+
+        const serialized = this._serializeEntity(entity);
+        if (pending.context.type === 'visiting') {
+            pending.ready = true;
+            if (!this._sendEntityRequest('spawn', { entity: serialized }, pending.context)) {
+                // Preserve the pending record across disconnects. A context
+                // refresh, reconnect, or owner peer-join retries it without
+                // publishing the entity into an unrelated local layer.
+                return true;
+            }
+        }
+
+        this.pendingLocalEntities.delete(entityId);
+        if (!this.layerEntities.has(pending.layerId)) {
+            this.layerEntities.set(pending.layerId, new Set());
+        }
+        this.layerEntities.get(pending.layerId).add(entityId);
+        if (entity.mesh) entity.mesh.visible = this._pendingContextIsActive(pending);
+        this.grid.modules.emit('entity:changed', {
+            id: entityId,
+            entity,
+            reason: 'layer-membership'
+        });
+
+        if (pending.context.type !== 'visiting') {
+            const scope = pending.context.type === 'plaza'
+                ? { context: 'plaza' }
+                : {
+                    context: 'layer',
+                    ownerPublicKey: pending.context.owner,
+                    layerId: pending.layerId
+                };
+            this._broadcastEntityDeltaNow('spawn', { entity: serialized }, scope);
+        }
+        if (pending.layerId >= 0) this._schedulePersist();
+        return true;
+    }
+
+    discardPendingEntity(entityId) {
+        return this.pendingLocalEntities.delete(entityId);
+    }
+
+    _layerGenerationKey(layerId, context = null) {
+        if (layerId === VISITING_LAYER || context?.type === 'visiting') {
+            return `visiting:${context?.owner || ''}:${context?.targetLayer ?? 0}`;
+        }
+        return `layer:${layerId}`;
+    }
+
+    _invalidatePendingLayer(layerId, context = null) {
+        const layerKey = this._layerGenerationKey(layerId, context);
+        this.layerGenerations.set(layerKey, (this.layerGenerations.get(layerKey) || 0) + 1);
+
+        const entities = this.grid.modules.get('core.entities');
+        for (const [id, pending] of [...this.pendingLocalEntities]) {
+            const pendingKey = pending.layerKey
+                || this._layerGenerationKey(pending.layerId, pending.context);
+            if (pendingKey !== layerKey) continue;
+            this.pendingLocalEntities.delete(id);
+            entities?.api?.remove?.(id, { reason: 'layer-replaced' });
+        }
+    }
+
+    _pendingContextIsActive(pending) {
+        if (!pending || pending.layerId !== this.activeLayer ||
+            pending.context?.type !== this.context.type) return false;
+        if (pending.context.type === 'visiting') {
+            return pending.context.owner === this.context.owner &&
+                pending.context.targetLayer === this.context.targetLayer;
+        }
+        return true;
+    }
+
+    _refreshPendingEntityVisibility() {
+        const entities = this.grid.modules.get('core.entities');
+        const ready = [];
+        for (const [id, pending] of this.pendingLocalEntities) {
+            const matches = this._pendingContextIsActive(pending);
+            const entity = entities?.api?.get?.(id);
+            if (entity?.mesh) entity.mesh.visible = matches;
+            if (matches && pending.ready) ready.push(id);
+        }
+        for (const id of ready) this.commitPendingEntity(id);
+        return ready.length > 0;
+    }
+
+    _retryPendingVisitingEntities() {
+        if (this.context.type !== 'visiting') return false;
+        let found = false;
+        for (const [id, pending] of [...this.pendingLocalEntities]) {
+            if (!pending.ready || !this._pendingContextIsActive(pending)) continue;
+            found = true;
+            this.commitPendingEntity(id);
+        }
+        return found;
     }
 
     // Summaries only: callers should never be able to mutate the stored
@@ -524,6 +697,11 @@ export class SpaceManager {
             return false;
         }
 
+        this._invalidatePendingLayer(layerId, {
+            type: 'personal',
+            owner: this.layerInfo.get(layerId)?.owner || null,
+            targetLayer: layerId
+        });
         await this.unloadLayer(layerId, { clearPersisted: true });
         this.layerInfo.delete(layerId);
 
@@ -693,6 +871,7 @@ export class SpaceManager {
                 owner: users?.api?.getCurrentUser?.()?.publicKey || null,
                 targetLayer: layerId
             };
+            this._refreshPendingEntityVisibility();
             this.grid.modules.emit('context:changed', this.context);
         }
 
@@ -708,17 +887,20 @@ export class SpaceManager {
     }
 
     _setLayerVisibility(layerId, visible) {
-        if (!this.layerEntities.has(layerId)) return;
-
         const entitiesModule = this.grid.modules.get('core.entities');
         if (!entitiesModule) return;
 
-        const entityIds = this.layerEntities.get(layerId);
+        const entityIds = this.layerEntities.get(layerId) || [];
         for (const id of entityIds) {
             const entity = entitiesModule.api.get(id);
             if (entity && entity.mesh) {
                 entity.mesh.visible = visible;
             }
+        }
+        for (const [id, pending] of this.pendingLocalEntities) {
+            if (pending.layerId !== layerId) continue;
+            const entity = entitiesModule.api.get(id);
+            if (entity?.mesh) entity.mesh.visible = visible && this._pendingContextIsActive(pending);
         }
     }
 
@@ -757,6 +939,7 @@ export class SpaceManager {
             owner: null,
             targetLayer: PLAZA_LAYER
         };
+        this._refreshPendingEntityVisibility();
 
         this.grid.modules.emit('context:changed', this.context);
         return true;
@@ -871,7 +1054,11 @@ export class SpaceManager {
                 this.activeLayer = VISITING_LAYER;
                 const replaced = await this._replaceLayerTransaction(normalized, VISITING_LAYER, {
                     persist: false,
-                    reason: 'remote-layer-sync'
+                    reason: 'remote-layer-sync',
+                    // A normal re-entry/resync is not a destructive user
+                    // replacement. Keep locally prepared visitor additions so
+                    // they can retry after the fresh owner snapshot lands.
+                    invalidatePending: false
                 });
                 if (!replaced) {
                     this.activeLayer = previousActiveLayer;
@@ -895,6 +1082,7 @@ export class SpaceManager {
                     owner: publicKey,
                     targetLayer: layerId
                 };
+                this._refreshPendingEntityVisibility();
                 // A fresh, request-bound owner signature makes this snapshot
                 // the authoritative baseline, even if local revision storage
                 // was stale or corrupt.
@@ -967,6 +1155,7 @@ export class SpaceManager {
             owner: currentUser?.publicKey || null,
             targetLayer: layerId
         };
+        this._refreshPendingEntityVisibility();
 
         this.grid.modules.emit('context:changed', this.context);
         this._schedulePersist();
@@ -1019,6 +1208,8 @@ export class SpaceManager {
 
     _onEntityRemoved({ id }) {
         if (!id) return;
+
+        this.pendingLocalEntities.delete(id);
 
         let removedFromActiveLayer = false;
         let changed = false;
@@ -1180,7 +1371,7 @@ export class SpaceManager {
     _broadcastEntityDeltaNow(action, payload, scopeOverride = null) {
         // Local plaza edits are recorded in the replicated plaza state even
         // when offline, so they persist and sync to peers later.
-        if (!scopeOverride && this.context.type === 'plaza') {
+        if (scopeOverride?.context === 'plaza' || (!scopeOverride && this.context.type === 'plaza')) {
             this._recordPlazaDelta({ action, ...payload });
         }
 
@@ -1525,13 +1716,14 @@ export class SpaceManager {
     }
 
     // --- Visitor edit requests (two-way sync) ---
-    _sendEntityRequest(action, payload) {
+    _sendEntityRequest(action, payload, contextOverride = null) {
         const network = this.grid.modules.get('core.network');
         const ui = this.grid.modules.get('core.ui');
+        const context = contextOverride || this.context;
 
-        if (!network?.api?.sendToPublicKey || !this.context.owner) {
+        if (!network?.api?.sendToPublicKey || !context.owner) {
             ui?.api?.showNotification?.('Layer owner is not reachable — change is local only', 3000);
-            return;
+            return false;
         }
 
         // Visiting layers may use collision-free local IDs for entities whose
@@ -1544,10 +1736,10 @@ export class SpaceManager {
         }
         const wirePayload = this._remapDeepIds(payload, localToRemoteIds);
 
-        const sent = network.api.sendToPublicKey(this.context.owner, {
+        const sent = network.api.sendToPublicKey(context.owner, {
             type: 'layer-entity-request',
-            ownerPublicKey: this.context.owner,
-            layerId: this.context.targetLayer,
+            ownerPublicKey: context.owner,
+            layerId: context.targetLayer,
             action,
             ...wirePayload
         });
@@ -1555,6 +1747,7 @@ export class SpaceManager {
         if (!sent) {
             ui?.api?.showNotification?.('Layer owner is not reachable — change is local only', 3000);
         }
+        return !!sent;
     }
 
     async _onLayerEntityRequest(data) {
@@ -1629,9 +1822,18 @@ export class SpaceManager {
             return;
         }
 
+        let spawnEntity = data.entity;
+        if (action === 'spawn') {
+            spawnEntity = this._sanitizeVisitorSpawn(data.entity, requesterPublicKey);
+            if (!spawnEntity) {
+                deny('malformed spawn payload');
+                return;
+            }
+        }
+
         const delta = {
             action,
-            entity: data.entity,
+            entity: spawnEntity,
             entityId: data.entityId,
             position: data.position,
             rotation: data.rotation,
@@ -1661,6 +1863,55 @@ export class SpaceManager {
             ownerPublicKey: myPublicKey,
             layerId
         });
+    }
+
+    _sanitizeVisitorSpawn(rawEntity, requesterPublicKey) {
+        if (!rawEntity || typeof rawEntity !== 'object' || Array.isArray(rawEntity)
+            || typeof requesterPublicKey !== 'string' || !requesterPublicKey) {
+            return null;
+        }
+
+        let entity;
+        try {
+            const serialized = JSON.stringify(rawEntity);
+            if (typeof serialized !== 'string') return null;
+            entity = JSON.parse(serialized);
+        } catch {
+            return null;
+        }
+
+        if (!entity || typeof entity.type !== 'string' || !entity.type
+            || !entity.data || typeof entity.data !== 'object' || Array.isArray(entity.data)) {
+            return null;
+        }
+        const id = entity.id || entity.data.id;
+        if (typeof id !== 'string' || !id) return null;
+
+        entity.id = id;
+        entity.data.id = id;
+        entity.data.owner = requesterPublicKey;
+
+        if (entity.type === 'core:directory') {
+            if (entity.data.children === undefined) entity.data.children = [];
+            if (!Array.isArray(entity.data.children)) return null;
+
+            const pending = [...entity.data.children];
+            while (pending.length) {
+                const child = pending.pop();
+                if (!child || typeof child !== 'object' || Array.isArray(child)) return null;
+                child.owner = requesterPublicKey;
+                if (child.children !== undefined) {
+                    if (!Array.isArray(child.children)) return null;
+                    pending.push(...child.children);
+                }
+            }
+        }
+
+        return {
+            id: entity.id,
+            type: entity.type,
+            data: entity.data
+        };
     }
 
     _onLayerEntityResponse(data) {
@@ -2087,7 +2338,9 @@ export class SpaceManager {
         persist = false,
         reason = 'world-save',
         manageLock = true,
-        emitReplaced = true
+        emitReplaced = true,
+        pendingContext = null,
+        invalidatePending = true
     } = {}) {
         // Let UI state machines cancel gestures before the rollback snapshot is
         // captured, so an in-progress drag cannot leak into either world.
@@ -2096,6 +2349,10 @@ export class SpaceManager {
             version: WORLD_SNAPSHOT_VERSION,
             entities: this._cloneJSON(this._snapshotLayer(layerId).entities || [])
         };
+
+        if (invalidatePending) {
+            this._invalidatePendingLayer(layerId, pendingContext || this.context);
+        }
 
         if (manageLock) this._restoringLayers.add(layerId);
         this._persistSuspendDepth++;
@@ -2494,7 +2751,7 @@ export class SpaceManager {
             this._requestPlazaSync();
         } else if (this.context.type === 'visiting'
             && peer?.publicKey === this.context.owner) {
-            this._resyncVisitingLayer();
+            if (!this._retryPendingVisitingEntities()) this._resyncVisitingLayer();
         }
     }
 
@@ -2568,7 +2825,7 @@ export class SpaceManager {
     }
 
     _onNetworkConnected() {
-        this._resyncVisitingLayer();
+        if (!this._retryPendingVisitingEntities()) this._resyncVisitingLayer();
     }
 
     _resyncVisitingLayer() {
