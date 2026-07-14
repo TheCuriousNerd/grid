@@ -20,6 +20,13 @@ const AUTO_Y_UP_MODEL_MIME_TYPES = new Set([
     'model/fbx'
 ]);
 
+const GIF_LOOP_APPLICATION_IDS = new Set(['NETSCAPE2.0', 'ANIMEXTS1.0']);
+const GIF_INFINITE_LOOP_EXTENSION = Uint8Array.from([
+    0x21, 0xff, 0x0b,
+    ...new TextEncoder().encode('NETSCAPE2.0'),
+    0x03, 0x01, 0x00, 0x00, 0x00
+]);
+
 const MIME_TYPES_BY_EXTENSION = Object.freeze({
     // Documents
     pdf: 'application/pdf',
@@ -119,6 +126,14 @@ export function resolveMimeType(mimeType, filename) {
     return GENERIC_MIME_TYPES.has(declared) ? getMimeType(filename) : declared;
 }
 
+export function isGifType(mimeType, filename) {
+    return resolveMimeType(mimeType, filename) === 'image/gif' || extensionOf(filename) === 'gif';
+}
+
+export function isLoopableAnimationType(mimeType, filename) {
+    return resolveMimeType(mimeType, filename).startsWith('video/') || isGifType(mimeType, filename);
+}
+
 export function is3DModelType(mimeType, filename) {
     const resolved = resolveMimeType(mimeType, filename);
     return resolved.startsWith('model/') || MODEL_EXTENSIONS.has(extensionOf(filename));
@@ -207,6 +222,117 @@ function fourCC(bytes, offset) {
     return String.fromCharCode(bytes[offset], bytes[offset + 1], bytes[offset + 2], bytes[offset + 3]);
 }
 
+function skipGifSubBlocks(bytes, offset) {
+    while (offset < bytes.length) {
+        const size = bytes[offset++];
+        if (size === 0) return offset;
+        if (offset + size > bytes.length) return null;
+        offset += size;
+    }
+    return null;
+}
+
+// Locate the GIF block stream and any recognized animation-loop extensions.
+// Parsing block boundaries avoids accidentally matching NETSCAPE2.0 inside
+// compressed image bytes.
+function inspectGifLoopExtensions(bytes) {
+    if (bytes.length < 13 || fourCC(bytes, 0) !== 'GIF8') return null;
+
+    const packed = bytes[10];
+    const globalColorTableSize = (packed & 0x80)
+        ? 3 * (2 ** ((packed & 0x07) + 1))
+        : 0;
+    const dataOffset = 13 + globalColorTableSize;
+    if (dataOffset > bytes.length) return null;
+
+    const loopExtensions = [];
+    let offset = dataOffset;
+    while (offset < bytes.length) {
+        const marker = bytes[offset];
+        if (marker === 0x3b) break; // trailer
+
+        if (marker === 0x21) { // extension
+            if (offset + 2 >= bytes.length) return null;
+            const label = bytes[offset + 1];
+            const firstBlockOffset = offset + 2;
+            const firstBlockSize = bytes[firstBlockOffset];
+            if (label === 0xff && firstBlockSize === 11
+                && firstBlockOffset + 12 <= bytes.length) {
+                const idOffset = firstBlockOffset + 1;
+                const id = String.fromCharCode(...bytes.subarray(idOffset, idOffset + 11));
+                const loopBlockOffset = idOffset + 11;
+                if (GIF_LOOP_APPLICATION_IDS.has(id)
+                    && loopBlockOffset + 4 < bytes.length
+                    && bytes[loopBlockOffset] >= 3
+                    && bytes[loopBlockOffset + 1] === 1) {
+                    loopExtensions.push({
+                        idOffset,
+                        countOffset: loopBlockOffset + 2
+                    });
+                }
+            }
+
+            offset = skipGifSubBlocks(bytes, firstBlockOffset);
+            if (offset === null) return null;
+            continue;
+        }
+
+        if (marker === 0x2c) { // image descriptor
+            if (offset + 10 > bytes.length) return null;
+            const imagePacked = bytes[offset + 9];
+            const localColorTableSize = (imagePacked & 0x80)
+                ? 3 * (2 ** ((imagePacked & 0x07) + 1))
+                : 0;
+            const imageDataOffset = offset + 10 + localColorTableSize;
+            if (imageDataOffset >= bytes.length) return null;
+            offset = skipGifSubBlocks(bytes, imageDataOffset + 1); // skip LZW minimum code size
+            if (offset === null) return null;
+            continue;
+        }
+
+        return null;
+    }
+
+    return { dataOffset, loopExtensions };
+}
+
+// Browsers do not expose a loop property for HTMLImageElement. Rewrite only
+// the GIF application extension so the browser decoder either repeats forever
+// or ignores the source file's loop instruction and plays it once.
+export async function configureGifLoop(blob, shouldLoop) {
+    if (!blob) return blob;
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const inspected = inspectGifLoopExtensions(bytes);
+    if (!inspected) return blob;
+
+    if (shouldLoop) {
+        if (inspected.loopExtensions.length) {
+            for (const extension of inspected.loopExtensions) {
+                bytes[extension.countOffset] = 0;
+                bytes[extension.countOffset + 1] = 0;
+            }
+            return new Blob([bytes], { type: blob.type || 'image/gif' });
+        }
+
+        // Application extensions were added in GIF89a. Upgrade an otherwise
+        // valid GIF87a header before inserting the loop block.
+        if (bytes[4] === 0x37) bytes[4] = 0x39;
+        return new Blob([
+            bytes.subarray(0, inspected.dataOffset),
+            GIF_INFINITE_LOOP_EXTENSION,
+            bytes.subarray(inspected.dataOffset)
+        ], { type: blob.type || 'image/gif' });
+    }
+
+    if (!inspected.loopExtensions.length) return blob;
+    for (const extension of inspected.loopExtensions) {
+        // Keep block sizes and offsets intact, but make the application id
+        // unknown so native GIF decoders perform their default single pass.
+        bytes[extension.idOffset] = 0x58; // X
+    }
+    return new Blob([bytes], { type: blob.type || 'image/gif' });
+}
+
 async function isAnimatedPng(blob) {
     if (blob.size < 20) return false;
     const signature = new Uint8Array(await blob.slice(0, 8).arrayBuffer());
@@ -269,7 +395,7 @@ export async function imageNeedsFrameUpdates(blob, { mimeType, name } = {}) {
         : fromManifest;
     const extension = extensionOf(name);
 
-    if (resolved === 'image/gif' || extension === 'gif') return true;
+    if (isGifType(resolved, name)) return true;
     if (resolved === 'image/apng' || extension === 'apng') return true;
     if (resolved === 'image/avif-sequence' || extension === 'avifs') return true;
     if (resolved === 'image/webp' || extension === 'webp') return isAnimatedWebP(blob);

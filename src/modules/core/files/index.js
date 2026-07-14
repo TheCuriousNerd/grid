@@ -1,7 +1,30 @@
 import { FileManager } from './FileManager.js';
 import { FileEntity } from './entities/FileEntity.js';
 import { DirectoryEntity } from './entities/DirectoryEntity.js';
-import { applyModelOrientationToEntity } from './FileTypeSupport.js';
+import { applyModelOrientationToEntity, isLoopableAnimationType } from './FileTypeSupport.js';
+
+const LOOP_METHODS = [
+    'supportsAnimationLoop',
+    'animationLoops',
+    'applyAnimationLoop',
+    '_reloadImagePreview',
+    '_loadImagePreview'
+];
+
+// File entities intentionally survive a core.files reload. Refresh the small
+// method surface needed by the loop feature so already-spawned videos/GIFs do
+// not keep the previous module definition's behavior.
+function refreshAnimationLoopBehavior(entity) {
+    if (entity?.type !== 'core:file') return false;
+    for (const method of LOOP_METHODS) {
+        entity[method] = FileEntity.prototype[method];
+    }
+    if (isLoopableAnimationType(entity.data?.mimeType, entity.data?.name)
+        && entity.data.loopAnimation === undefined) {
+        entity.data.loopAnimation = false;
+    }
+    return true;
+}
 
 export default {
     async onLoad(grid, ctx) {
@@ -32,7 +55,11 @@ export default {
         };
         grid.modules.on('entity:changed', this._orientationChanged);
         for (const entity of entities?.api?.getAll?.() || []) {
-            if (entity?.type === 'core:file') applyModelOrientationToEntity(entity);
+            if (entity?.type === 'core:file') {
+                applyModelOrientationToEntity(entity);
+                refreshAnimationLoopBehavior(entity);
+                if (!entity._previewLoading) entity.applyAnimationLoop();
+            }
         }
 
         // Bind API methods
@@ -45,6 +72,7 @@ export default {
         this.api.removeFile = this.api.removeFile.bind(this);
         this.api.renameFile = this.api.renameFile.bind(this);
         this.api.requestTransfer = this.api.requestTransfer.bind(this);
+        this.api.applyAnimationLoop = this.api.applyAnimationLoop.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
     },
@@ -104,6 +132,15 @@ export default {
         // Request file transfer from peer
         async requestTransfer(fileId, fromPeerId) {
             return await this.manager.requestTransfer(fileId, fromPeerId);
+        },
+
+        // Apply with the current module definition even when the entity itself
+        // survived a core.files hot reload with an older prototype.
+        applyAnimationLoop(fileId) {
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+            if (!refreshAnimationLoopBehavior(entity)) return false;
+            entity.applyAnimationLoop();
+            return true;
         },
 
         // Event listeners

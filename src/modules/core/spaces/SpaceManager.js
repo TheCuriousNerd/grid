@@ -1054,25 +1054,36 @@ export class SpaceManager {
         return {
             modelUpAxis: Object.prototype.hasOwnProperty.call(entity.data || {}, 'modelUpAxis')
                 ? entity.data.modelUpAxis
-                : null
+                : null,
+            ...(Object.prototype.hasOwnProperty.call(entity.data || {}, 'loopAnimation')
+                ? { loopAnimation: entity.data.loopAnimation === true }
+                : {})
         };
     }
 
     _applyEntityPropertyPatch(entity, properties) {
-        if (!entity?.data || entity.type !== 'core:file'
-            || !properties || !Object.prototype.hasOwnProperty.call(properties, 'modelUpAxis')) {
-            return false;
+        if (!entity?.data || entity.type !== 'core:file' || !properties) return false;
+
+        let applied = false;
+        if (Object.prototype.hasOwnProperty.call(properties, 'modelUpAxis')) {
+            const value = properties.modelUpAxis;
+            if (value === null) {
+                delete entity.data.modelUpAxis;
+                applied = true;
+            } else if (MODEL_UP_AXIS_VALUES.has(value)) {
+                entity.data.modelUpAxis = value;
+                applied = true;
+            }
+            if (applied) entity.applyModelOrientation?.();
         }
-        const value = properties.modelUpAxis;
-        if (value === null) {
-            delete entity.data.modelUpAxis;
-        } else if (MODEL_UP_AXIS_VALUES.has(value)) {
-            entity.data.modelUpAxis = value;
-        } else {
-            return false;
+
+        if (Object.prototype.hasOwnProperty.call(properties, 'loopAnimation')
+            && typeof properties.loopAnimation === 'boolean') {
+            entity.data.loopAnimation = properties.loopAnimation;
+            entity.applyAnimationLoop?.();
+            applied = true;
         }
-        entity.applyModelOrientation?.();
-        return true;
+        return applied;
     }
 
     commitEntityTransform(entityId) {

@@ -8,7 +8,7 @@ import {
  * InventoryManager - a per-user, cross-space stash of files and folders.
  *
  * Items use the same child-metadata shape as DirectoryEntity children
- * ({ cid, name, isDirectory, size, mimeType, modelUpAxis, hash, lastModified, children,
+ * ({ cid, name, isDirectory, size, mimeType, modelUpAxis, loopAnimation, hash, lastModified, children,
  * origin }), so world folders and the inventory can exchange contents
  * losslessly: capturing a world entity stores its metadata here and removes
  * the entity; placing an item spawns an identical entity back into the
@@ -367,6 +367,7 @@ export class InventoryManager {
                 entity.rotation
             );
             if (modelUpAxis) meta.modelUpAxis = modelUpAxis;
+            if (data.loopAnimation === true) meta.loopAnimation = true;
             meta.hash = data.hash || null;
             meta.lastModified = data.lastModified;
         }
@@ -536,6 +537,7 @@ export class InventoryManager {
                     ...(modelUpAxis
                         ? { modelUpAxis }
                         : {}),
+                    ...(meta.loopAnimation === true ? { loopAnimation: true } : {}),
                     hash: meta.hash || null,
                     lastModified: meta.lastModified,
                     owner: holdsBytes ? myKey : (meta.owner || myKey)
