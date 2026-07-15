@@ -1,4 +1,10 @@
 import * as THREE from 'three';
+import {
+    countModelVertices,
+    INLINE_MODEL_PREVIEW_MAX_VERTICES,
+    resolveModelPreviewLimit
+} from '../../assets/ModelAssetLoader.js';
+import { getModelOrientationCorrection } from '../../files/FileTypeSupport.js';
 
 function materialsOf(object) {
     const materials = [];
@@ -14,6 +20,7 @@ export class ModelComponentRuntime {
         this.context = context;
         this.object = context.object;
         this.root = null;
+        this.modelGroup = null;
         this.hitProxy = null;
         this.lease = null;
         this.referenceId = null;
@@ -29,6 +36,22 @@ export class ModelComponentRuntime {
             return;
         }
         if (!this.object?.mesh) throw new Error('This object has no visual root for a model');
+        if (component.properties.showModel === false) {
+            this.context.setStatus('ready', 'Model is hidden');
+            return;
+        }
+
+        const files = this.context.grid.modules.get('core.files');
+        const previewLimit = resolveModelPreviewLimit(files?.api?.getModelPreviewLimitBytes?.());
+        const authoritativeSize = await files?.api?.getAuthoritativeFileSize?.(null, asset);
+        if (this.destroyed) return;
+        const sourceSize = Number(authoritativeSize ?? asset.size);
+        if (Number.isFinite(sourceSize) && sourceSize > previewLimit) {
+            throw new Error(
+                `${asset.name || 'This model'} is larger than the ` +
+                `${Math.round(previewLimit / (1024 * 1024) * 10) / 10} MiB model preview limit`
+            );
+        }
 
         const { blob, referenceId } = await this.context.resolveAsset(asset, 'asset');
         this.referenceId = referenceId;
@@ -53,26 +76,48 @@ export class ModelComponentRuntime {
         this.lease = lease;
         const model = lease?.model;
         if (!model) throw new Error('The selected asset did not contain a model');
+        const vertexCount = countModelVertices(model);
+        if (vertexCount > INLINE_MODEL_PREVIEW_MAX_VERTICES) {
+            throw new Error(
+                `${asset.name || 'This model'} has ${vertexCount.toLocaleString()} vertices; ` +
+                `the in-space limit is ${INLINE_MODEL_PREVIEW_MAX_VERTICES.toLocaleString()}`
+            );
+        }
 
         const root = new THREE.Group();
         root.name = `grid-model-component:${component.id}`;
         root.userData.componentId = component.id;
-        root.add(model);
+        const modelGroup = new THREE.Group();
+        modelGroup.name = `grid-model-source:${component.id}`;
+        const correction = getModelOrientationCorrection(
+            asset.mimeType,
+            asset.name,
+            component.properties.modelUpAxis === 'legacy'
+                ? undefined
+                : component.properties.modelUpAxis
+        );
+        modelGroup.rotation.set(
+            correction?.x || 0,
+            correction?.y || 0,
+            correction?.z || 0
+        );
+        modelGroup.add(model);
+        root.add(modelGroup);
 
-        model.updateMatrixWorld?.(true);
-        const bounds = new THREE.Box3().setFromObject(model);
+        modelGroup.updateMatrixWorld?.(true);
+        const bounds = new THREE.Box3().setFromObject(modelGroup);
         const size = bounds.getSize(new THREE.Vector3());
         const maxDimension = Math.max(size.x, size.y, size.z);
         const fitSize = Number(component.properties.fitSize) || 1;
         if (maxDimension > 0 && Number.isFinite(maxDimension)) {
             model.scale.multiplyScalar(fitSize / maxDimension);
         }
-        model.updateMatrixWorld?.(true);
-        bounds.setFromObject(model);
+        modelGroup.updateMatrixWorld?.(true);
+        bounds.setFromObject(modelGroup);
         if (component.properties.center !== false && !bounds.isEmpty()) {
-            model.position.sub(bounds.getCenter(new THREE.Vector3()));
-            model.updateMatrixWorld?.(true);
-            bounds.setFromObject(model);
+            modelGroup.position.sub(bounds.getCenter(new THREE.Vector3()));
+            modelGroup.updateMatrixWorld?.(true);
+            bounds.setFromObject(modelGroup);
         }
 
         model.traverse((child) => {
@@ -99,27 +144,64 @@ export class ModelComponentRuntime {
             this.hitProxy = hitProxy;
         }
 
-        if (component.properties.replaceBaseVisual !== false) {
-            // A primitive object's root is itself a mesh. Hiding the root would
-            // also hide the imported child, so only suppress the materials that
-            // existed before this component attached and restore them on cleanup.
-            for (const material of materialsOf(this.object.mesh)) {
-                this.hiddenMaterials.push({ material, visible: material.visible });
-                material.visible = false;
-            }
+        // A primitive object's root is itself a mesh. Hiding the root would
+        // also hide the imported child, so remember the materials that existed
+        // before this component attached and only toggle those materials.
+        for (const material of materialsOf(this.object.mesh)) {
+            this.hiddenMaterials.push({ material, visible: material.visible });
         }
         this.object.mesh.add(root);
         this.root = root;
+        this.modelGroup = modelGroup;
+        this._applyVisibility(component);
     }
 
-    async update() {
+    _applyVisibility(component = this.context.getComponent()) {
+        const showModel = component?.properties?.showModel !== false;
+        if (this.root) this.root.visible = showModel;
+        const hideBase = !!this.root && showModel && component?.properties?.replaceBaseVisual !== false;
+        for (const { material, visible } of this.hiddenMaterials) {
+            material.visible = hideBase ? false : visible;
+        }
+        this.context.setStatus(
+            'ready',
+            showModel ? '' : 'Model is hidden'
+        );
+    }
+
+    async update(nextComponent, previousSnapshot) {
+        let previous = null;
+        try { previous = JSON.parse(previousSnapshot || 'null'); } catch { /* rebuild */ }
+        const before = previous?.properties || {};
+        const next = nextComponent?.properties || {};
+        const sameAsset = before.asset?.hash && before.asset.hash === next.asset?.hash;
+        const sameGeometrySettings = before.modelUpAxis === next.modelUpAxis
+            && before.fitSize === next.fitSize
+            && before.center === next.center;
+        // Visibility and base-visual changes do not invalidate parsed model
+        // data. Keep the lease warm so a hide/show cycle is instant.
+        if (this.root && this.lease && sameAsset && sameGeometrySettings) {
+            this._applyVisibility(nextComponent);
+            return;
+        }
         await this._reset();
-        if (!this.destroyed) await this.start();
+        if (this.destroyed) return;
+        try {
+            await this.start();
+        } catch (error) {
+            // An update can fail after a new lease/reference is acquired (for
+            // example the post-parse vertex guard). Unlike initial startup,
+            // the runtime manager keeps this instance alive, so roll back the
+            // partial replacement here.
+            await this._reset();
+            throw error;
+        }
     }
 
     async _reset() {
         this.root?.removeFromParent?.();
         this.root = null;
+        this.modelGroup = null;
         this.hitProxy?.geometry?.dispose?.();
         this.hitProxy?.material?.dispose?.();
         this.hitProxy = null;
@@ -143,7 +225,7 @@ export class ModelComponentRuntime {
 export function createModelComponentDefinition() {
     return {
         type: 'model',
-        version: 1,
+        version: 2,
         displayName: 'Model',
         description: 'Displays a content-addressed 3D model on this object.',
         category: 'Appearance',
@@ -151,6 +233,8 @@ export function createModelComponentDefinition() {
         allowMultiple: false,
         defaultProperties: {
             asset: null,
+            showModel: true,
+            modelUpAxis: 'auto',
             fitSize: 1,
             center: true,
             replaceBaseVisual: true
@@ -161,6 +245,22 @@ export function createModelComponentDefinition() {
                 assetKind: 'model',
                 label: 'Model asset',
                 description: 'GLB/GLTF is preferred; OBJ, STL, PLY, and FBX are also supported.'
+            },
+            showModel: {
+                type: 'boolean',
+                label: 'Show model',
+                description: 'Show the imported model. When hidden, the object’s base visual is restored.'
+            },
+            modelUpAxis: {
+                type: 'enum',
+                label: 'Source up axis',
+                description: 'Correct the model inside the object without changing the object’s rotation.',
+                options: [
+                    { value: 'auto', label: 'Auto (recommended)' },
+                    { value: 'y-up', label: 'Y-up' },
+                    { value: 'z-up', label: 'Z-up' },
+                    { value: 'legacy', label: 'As authored (no correction)' }
+                ]
             },
             fitSize: {
                 type: 'number',
@@ -175,6 +275,21 @@ export function createModelComponentDefinition() {
                 type: 'boolean',
                 label: 'Replace base visual',
                 description: 'Hide the object’s original visual while the model is attached.'
+            }
+        },
+        migrations: {
+            1(component) {
+                return {
+                    ...component,
+                    version: 2,
+                    properties: {
+                        ...component.properties,
+                        showModel: true,
+                        // v1 applied no source-axis correction. Preserve its
+                        // exact appearance; newly attached models use Auto.
+                        modelUpAxis: 'legacy'
+                    }
+                };
             }
         },
         createRuntime: (context) => new ModelComponentRuntime(context)

@@ -6,14 +6,22 @@ import {
     ComponentRegistry,
     cloneComponentInstances
 } from '../src/modules/core/components/ComponentRegistry.js';
-import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
+import {
+    ComponentRuntimeManager,
+    resolveObjectInteraction
+} from '../src/modules/core/components/ComponentRuntimeManager.js';
 import CoreComponents from '../src/modules/core/components/index.js';
 import { BehaviorRegistry } from '../src/modules/core/components/BehaviorRegistry.js';
 import { createInteractionComponentDefinition } from '../src/modules/core/components/builtins/InteractionComponent.js';
 import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
 import { createBehaviorComponentDefinition } from '../src/modules/core/components/builtins/BehaviorComponent.js';
 import { AudioSourceComponentRuntime } from '../src/modules/core/components/builtins/AudioSourceComponent.js';
+import {
+    createModelComponentDefinition,
+    ModelComponentRuntime
+} from '../src/modules/core/components/builtins/ModelComponent.js';
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
+import { INLINE_MODEL_PREVIEW_MAX_VERTICES } from '../src/modules/core/assets/ModelAssetLoader.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { canModifySpaceComponents } from '../src/modules/core/ui/SpaceMap.js';
 
@@ -752,9 +760,6 @@ test('interact triggers target stable audio IDs in authored order and emit messa
         id: 'radio-object',
         data: {
             components: [
-                registry.create('interaction', { prompt: 'Turn radio on/off' }, {
-                    id: 'interaction-1', targetKind: 'object'
-                }),
                 registry.create('audio-source', { volume: 0.6 }, {
                     id: 'radio-audio', targetKind: 'object'
                 }),
@@ -763,6 +768,7 @@ test('interact triggers target stable audio IDs in authored order and emit messa
                 }),
                 registry.create('trigger', {
                     event: 'interact',
+                    prompt: 'Turn radio on/off',
                     actions: [
                         {
                             id: 'action-1',
@@ -798,6 +804,12 @@ test('interact triggers target stable audio IDs in authored order and emit messa
     harness.runtime.attachObject(object);
     await waitForAsyncWork();
 
+    assert.deepEqual(resolveObjectInteraction(object.data.components, registry), {
+        componentId: 'trigger-1',
+        label: 'Turn radio on/off',
+        prompt: 'Turn radio on/off'
+    });
+
     assert.equal(harness.runtime.dispatchObjectEvent(object.id, 'interact'), true);
     await waitForAsyncWork(12);
 
@@ -822,7 +834,7 @@ test('interact triggers target stable audio IDs in authored order and emit messa
     harness.runtime.destroy();
 });
 
-test('an invalid or newer Interaction component cannot authorize trigger execution', async () => {
+test('a valid interact trigger remains self-sufficient beside an unsupported Interaction component', async () => {
     const registry = new ComponentRegistry();
     registry.register(createInteractionComponentDefinition());
     registry.register(createTriggerComponentDefinition());
@@ -853,10 +865,114 @@ test('an invalid or newer Interaction component cannot authorize trigger executi
 
     assert.equal(harness.runtime.getStatus(
         { kind: 'object', id: object.id }, 'future-interaction').state, 'unsupported');
-    assert.equal(harness.runtime.dispatchObjectEvent(object.id, 'interact'), false);
+    assert.equal(harness.runtime.dispatchObjectEvent(object.id, 'interact'), true);
     await waitForAsyncWork();
     assert.equal(harness.emitted.some((entry) =>
-        entry.event === 'component:message' && entry.payload.name === 'should-not-fire'), false);
+        entry.event === 'component:message' && entry.payload.name === 'should-not-fire'), true);
+    harness.runtime.destroy();
+});
+
+test('interaction eligibility ignores disabled, invalid, and non-interact triggers', () => {
+    const registry = new ComponentRegistry();
+    const interactionDefinition = createInteractionComponentDefinition();
+    const triggerDefinition = createTriggerComponentDefinition();
+    registry.register(interactionDefinition);
+    registry.register(triggerDefinition);
+    assert.equal(interactionDefinition.propertySchema.prompt.label, 'Interaction label');
+    assert.equal(triggerDefinition.propertySchema.prompt.label, 'Interaction label');
+    const components = [
+        registry.create('trigger', { event: 'interact', actions: [] }, {
+            id: 'disabled-trigger', enabled: false, targetKind: 'object'
+        }),
+        registry.create('trigger', { event: 'message', actions: [] }, {
+            id: 'message-trigger', targetKind: 'object'
+        }),
+        {
+            id: 'future-trigger', type: 'trigger', version: 99, enabled: true,
+            properties: { event: 'interact', prompt: 'Future' }
+        }
+    ];
+    assert.equal(resolveObjectInteraction(components, registry), null);
+
+    components.push(registry.create('interaction', { prompt: 'Legacy label' }, {
+        id: 'legacy-interaction', targetKind: 'object'
+    }));
+    assert.equal(resolveObjectInteraction(components, registry)?.label, 'Legacy label');
+
+    components.push(registry.create('trigger', {
+        event: 'interact', prompt: 'Trigger label', actions: []
+    }, { id: 'labelled-trigger', targetKind: 'object' }));
+    assert.equal(resolveObjectInteraction(components, registry)?.label, 'Trigger label');
+
+    const defaultTrigger = registry.create('trigger', {}, {
+        id: 'default-trigger', targetKind: 'object'
+    });
+    assert.equal(Object.prototype.hasOwnProperty.call(defaultTrigger.properties, 'prompt'), false,
+        'legacy-compatible Trigger v1 does not serialize a label until one is authored');
+});
+
+test('reordering components changes subsequent event invocation order by stable ID', async () => {
+    const registry = new ComponentRegistry();
+    const invocations = [];
+    registry.register(createInteractionComponentDefinition());
+    registry.register({
+        type: 'event-probe',
+        version: 1,
+        displayName: 'Event Probe',
+        targets: ['object'],
+        allowMultiple: true,
+        defaultProperties: {},
+        propertySchema: {},
+        createRuntime(context) {
+            return {
+                handleEvent(name) {
+                    if (name === 'interact') invocations.push(context.getComponent().id);
+                }
+            };
+        }
+    });
+    const harness = createRuntimeHarness(registry);
+    const object = {
+        id: 'ordered-events',
+        data: {
+            components: [
+                registry.create('interaction', { prompt: 'Legacy interaction label' }, {
+                    id: 'interaction', targetKind: 'object'
+                }),
+                registry.create('event-probe', {}, { id: 'probe-a', targetKind: 'object' }),
+                registry.create('event-probe', {}, { id: 'probe-b', targetKind: 'object' })
+            ]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    assert.equal(resolveObjectInteraction(object.data.components, registry)?.label,
+        'Legacy interaction label');
+    assert.equal(harness.runtime.dispatchObjectEvent(object.id, 'interact'), true,
+        'an Interaction-only legacy object remains eligible');
+    await waitForAsyncWork();
+    assert.deepEqual(invocations, ['probe-a', 'probe-b']);
+
+    invocations.length = 0;
+    const reorderModule = {
+        runtime: harness.runtime,
+        _resolveMutableTarget: () => ({
+            target: { kind: 'object', id: object.id },
+            components: object.data.components
+        }),
+        _commitTarget() {}
+    };
+    assert.equal(CoreComponents.api.moveComponent.call(
+        reorderModule,
+        { kind: 'object', id: object.id },
+        'probe-b',
+        { beforeId: 'probe-a' }
+    ), true);
+    assert.equal(harness.runtime.dispatchObjectEvent(object.id, 'interact'), true);
+    await waitForAsyncWork();
+    assert.deepEqual(invocations, ['probe-b', 'probe-a']);
     harness.runtime.destroy();
 });
 
@@ -1171,6 +1287,105 @@ test('Plaza component mutations and unsigned replicated state are rejected', asy
     }
 });
 
+test('component order moves by stable IDs and commits through object and space authority', () => {
+    const object = {
+        id: 'ordered-object',
+        data: {
+            owner: 'local-user',
+            components: [
+                { id: 'known-a', type: 'note', version: 1, enabled: true, properties: {} },
+                { id: 'unknown-b', type: 'ext.future', version: 7, enabled: true, properties: { keep: true } },
+                { id: 'known-c', type: 'note', version: 1, enabled: true, properties: {} }
+            ]
+        }
+    };
+    const spaceComponents = [
+        { id: 'space-a', type: 'ambient', version: 1, enabled: true, properties: {} },
+        { id: 'space-b', type: 'ambient', version: 1, enabled: true, properties: {} }
+    ];
+    const reconciled = [];
+    const committed = [];
+    const spaces = {
+        manager: {},
+        api: {
+            getActiveLayer: () => 4,
+            getContext: () => ({ type: 'personal' }),
+            getActiveEntityIds: () => new Set([object.id]),
+            getSpaceComponents: () => spaceComponents
+        }
+    };
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.entities') return { api: { get: () => object } };
+                if (id === 'core.spaces') return spaces;
+                if (id === 'core.permissions') return { api: { can: () => true } };
+                return null;
+            }
+        }
+    };
+    const module = {
+        grid,
+        runtime: { reconcileTarget: (target) => reconciled.push({ ...target }) },
+        _canModifyTarget: CoreComponents._canModifyTarget,
+        _resolveMutableTarget: CoreComponents._resolveMutableTarget,
+        _commitTarget: (target) => committed.push({ ...target })
+    };
+
+    assert.equal(CoreComponents.api.moveComponent.call(
+        module, { kind: 'object', id: object.id }, 'known-c', { beforeId: 'known-a' }
+    ), true);
+    assert.deepEqual(object.data.components.map((component) => component.id), [
+        'known-c', 'known-a', 'unknown-b'
+    ]);
+    assert.deepEqual(object.data.components[2].properties, { keep: true }, 'unknown data is untouched');
+
+    assert.equal(CoreComponents.api.moveComponent.call(
+        module, { kind: 'space', id: '4' }, 'space-a', { afterId: 'space-b' }
+    ), true);
+    assert.deepEqual(spaceComponents.map((component) => component.id), ['space-b', 'space-a']);
+    assert.equal(CoreComponents.api.moveComponent.call(
+        module, { kind: 'object', id: object.id }, 'known-a', { beforeId: 'missing' }
+    ), false);
+    assert.deepEqual(reconciled, [
+        { kind: 'object', id: object.id },
+        { kind: 'space', id: '4' }
+    ]);
+    assert.deepEqual(committed, reconciled);
+});
+
+test('file policy changes refresh Model runtimes only when the preview limit changes', () => {
+    let previewLimit = 1024;
+    const listeners = new Map();
+    let refreshes = 0;
+    const files = { api: {
+        on: (name, handler) => listeners.set(name, handler),
+        off: (name, handler) => {
+            if (listeners.get(name) === handler) listeners.delete(name);
+        },
+        getModelPreviewLimitBytes: () => previewLimit
+    } };
+    const module = {
+        grid: { modules: { get: (id) => id === 'core.files' ? files : null } },
+        runtime: {
+            refreshAssets() {},
+            refreshTypes(type) {
+                assert.equal(type, 'model');
+                refreshes++;
+            }
+        }
+    };
+
+    CoreComponents._bindFileEvents.call(module);
+    listeners.get('policy-changed')({ remoteCacheCapBytes: 1 });
+    assert.equal(refreshes, 0);
+    previewLimit = 2048;
+    listeners.get('policy-changed')({ modelPreviewMaxBytes: previewLimit });
+    assert.equal(refreshes, 1);
+    CoreComponents._unbindFileEvents.call(module);
+    assert.equal(listeners.size, 0);
+});
+
 test('component mutation APIs enforce permissions before touching live records', async () => {
     const registry = new ComponentRegistry();
     registry.register({
@@ -1395,6 +1610,223 @@ test('Audio Source setup failure unregisters a resolved asset reference', async 
         if (originalDocument === undefined) delete globalThis.document;
         else globalThis.document = originalDocument;
     }
+});
+
+test('Model component v1 migration preserves orientation while new models use Auto', () => {
+    const registry = new ComponentRegistry();
+    registry.register(createModelComponentDefinition());
+    const prepared = registry.prepare({
+        id: 'legacy-model-component',
+        type: 'model',
+        version: 1,
+        enabled: true,
+        properties: {
+            asset: { hash: 'a'.repeat(64), name: 'legacy.obj', mimeType: 'model/obj', size: 24 },
+            fitSize: 2,
+            center: true,
+            replaceBaseVisual: true,
+            // v1 ignored these future fields. Migration must not let a
+            // hand-edited record change its established appearance.
+            showModel: false,
+            modelUpAxis: 'z-up'
+        }
+    }, 'object');
+    assert.equal(prepared.migrated, true);
+    assert.equal(prepared.component.version, 2);
+    assert.equal(prepared.component.properties.showModel, true);
+    assert.equal(prepared.component.properties.modelUpAxis, 'legacy');
+
+    const created = registry.create('model', {}, { targetKind: 'object' });
+    assert.equal(created.properties.showModel, true);
+    assert.equal(created.properties.modelUpAxis, 'auto');
+});
+
+test('Model component applies local axis and visibility controls and releases its lease', async () => {
+    const baseGeometry = new THREE.BoxGeometry(1, 1, 1);
+    const baseMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    const object = {
+        id: 'model-host',
+        mesh: new THREE.Mesh(baseGeometry, baseMaterial),
+        rotation: new THREE.Euler(0.25, 0.5, 0.75)
+    };
+    const originalRotation = object.rotation.clone();
+    const asset = {
+        hash: 'b'.repeat(64), name: 'radio.obj', mimeType: 'model/obj', size: 128
+    };
+    const component = {
+        id: 'model-component',
+        properties: {
+            asset,
+            showModel: true,
+            modelUpAxis: 'z-up',
+            fitSize: 1,
+            center: true,
+            replaceBaseVisual: true
+        }
+    };
+    let releases = 0;
+    let unregisters = 0;
+    const model = new THREE.Mesh(
+        new THREE.BoxGeometry(2, 1, 1),
+        new THREE.MeshStandardMaterial({ color: 0x888888 })
+    );
+    const modules = new Map([
+        ['core.files', { api: {
+            getModelPreviewLimitBytes: () => 1024,
+            getAuthoritativeFileSize: async () => asset.size,
+            unregisterAssetReference: () => { unregisters++; }
+        } }],
+        ['core.assets', { api: {
+            acquireModelAsset: async () => ({ model, release: () => { releases++; } })
+        } }]
+    ]);
+    const context = {
+        object,
+        getComponent: () => component,
+        setStatus() {},
+        resolveAsset: async () => ({ blob: new Blob(['model']), referenceId: 'model-reference' }),
+        grid: { modules: { get: (id) => modules.get(id) || null } }
+    };
+    const runtime = new ModelComponentRuntime(context);
+    await runtime.start();
+
+    assert.ok(Math.abs(runtime.modelGroup.rotation.x + Math.PI / 2) < 1e-9);
+    assert.ok(object.rotation.equals(originalRotation), 'source correction never changes object rotation');
+    assert.equal(baseMaterial.visible, false);
+    assert.equal(object.mesh.children.includes(runtime.root), true);
+
+    const visibleSnapshot = JSON.stringify({ properties: { ...component.properties } });
+    component.properties.showModel = false;
+    await runtime.update(component, visibleSnapshot);
+    assert.equal(runtime.root.visible, false);
+    assert.equal(baseMaterial.visible, true);
+    assert.equal(releases, 0, 'visibility changes retain the parsed model lease');
+
+    const hiddenSnapshot = JSON.stringify({ properties: { ...component.properties } });
+    component.properties.showModel = true;
+    component.properties.replaceBaseVisual = false;
+    await runtime.update(component, hiddenSnapshot);
+    assert.equal(runtime.root.visible, true);
+    assert.equal(baseMaterial.visible, true);
+    assert.equal(releases, 0);
+
+    await runtime.destroy();
+    assert.equal(baseMaterial.visible, true);
+    assert.equal(releases, 1);
+    assert.equal(unregisters, 1);
+    assert.equal(runtime.root, null);
+    baseGeometry.dispose();
+    baseMaterial.dispose();
+});
+
+test('a failed Model replacement releases both the old and partially acquired leases', async () => {
+    const baseGeometry = new THREE.BoxGeometry(1, 1, 1);
+    const baseMaterial = new THREE.MeshBasicMaterial();
+    const goodModel = new THREE.Mesh(
+        new THREE.BoxGeometry(1, 1, 1),
+        new THREE.MeshBasicMaterial()
+    );
+    const oversizedGeometry = new THREE.BufferGeometry();
+    const oversizedPosition = new THREE.BufferAttribute(new Float32Array(3), 3);
+    oversizedPosition.count = INLINE_MODEL_PREVIEW_MAX_VERTICES + 1;
+    oversizedGeometry.setAttribute('position', oversizedPosition);
+    const oversizedModel = new THREE.Mesh(oversizedGeometry, new THREE.MeshBasicMaterial());
+    const asset = {
+        hash: 'd'.repeat(64), name: 'replacement.glb', mimeType: 'model/gltf-binary', size: 128
+    };
+    const component = { id: 'replacement-model', properties: {
+        asset, showModel: true, modelUpAxis: 'auto', fitSize: 1,
+        center: true, replaceBaseVisual: true
+    } };
+    let acquisitions = 0;
+    let releases = 0;
+    let unregisters = 0;
+    let references = 0;
+    const modules = new Map([
+        ['core.files', { api: {
+            getModelPreviewLimitBytes: () => 1024,
+            getAuthoritativeFileSize: async () => asset.size,
+            unregisterAssetReference: () => { unregisters++; }
+        } }],
+        ['core.assets', { api: {
+            acquireModelAsset: async () => ({
+                model: acquisitions++ === 0 ? goodModel : oversizedModel,
+                release: () => { releases++; }
+            })
+        } }]
+    ]);
+    const runtime = new ModelComponentRuntime({
+        object: {
+            id: 'replacement-host',
+            mesh: new THREE.Mesh(baseGeometry, baseMaterial)
+        },
+        getComponent: () => component,
+        setStatus() {},
+        resolveAsset: async () => ({
+            blob: new Blob(['model']),
+            referenceId: `replacement-reference-${++references}`
+        }),
+        grid: { modules: { get: (id) => modules.get(id) || null } }
+    });
+    await runtime.start();
+    const previous = JSON.stringify({ properties: { ...component.properties } });
+    component.properties.fitSize = 2;
+    await assert.rejects(runtime.update(component, previous), /in-space limit/);
+    assert.equal(acquisitions, 2);
+    assert.equal(releases, 2);
+    assert.equal(unregisters, 2);
+    assert.equal(runtime.lease, null);
+    assert.equal(runtime.referenceId, null);
+    assert.equal(runtime.root, null);
+    assert.equal(baseMaterial.visible, true);
+
+    baseGeometry.dispose();
+    baseMaterial.dispose();
+    goodModel.geometry.dispose();
+    goodModel.material.dispose();
+    oversizedGeometry.dispose();
+    oversizedModel.material.dispose();
+});
+
+test('hidden or oversized Model components avoid model parsing work', async () => {
+    const asset = {
+        hash: 'c'.repeat(64), name: 'large.glb', mimeType: 'model/gltf-binary', size: 2048
+    };
+    const mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(1, 1, 1),
+        new THREE.MeshBasicMaterial()
+    );
+    let resolves = 0;
+    const component = { id: 'guarded-model', properties: {
+        asset, showModel: false, modelUpAxis: 'auto', fitSize: 1,
+        center: true, replaceBaseVisual: true
+    } };
+    const context = {
+        object: { id: 'guarded-host', mesh },
+        getComponent: () => component,
+        setStatus() {},
+        resolveAsset: async () => {
+            resolves++;
+            return { blob: new Blob(['model']), referenceId: 'guarded-reference' };
+        },
+        grid: { modules: { get(id) {
+            if (id === 'core.files') return { api: {
+                getModelPreviewLimitBytes: () => 1024,
+                getAuthoritativeFileSize: async () => asset.size
+            } };
+            return null;
+        } } }
+    };
+    const hidden = new ModelComponentRuntime(context);
+    await hidden.start();
+    assert.equal(resolves, 0);
+
+    component.properties.showModel = true;
+    const oversized = new ModelComponentRuntime(context);
+    await assert.rejects(oversized.start(), /model preview limit/);
+    assert.equal(resolves, 0);
+    mesh.geometry.dispose();
+    mesh.material.dispose();
 });
 
 test('model asset leases isolate materials and retain shared geometry until final release', async () => {

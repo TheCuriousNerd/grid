@@ -61,6 +61,17 @@ class FakeElement {
         return this === node || this.children.some((child) => child.contains(node));
     }
 
+    querySelector(selector) {
+        const className = selector.startsWith('.') ? selector.slice(1) : null;
+        for (const child of this.children) {
+            if (className && child.className.split(/\s+/).includes(className)) return child;
+            if (!className && child.tagName === selector.toUpperCase()) return child;
+            const nested = child.querySelector(selector);
+            if (nested) return nested;
+        }
+        return null;
+    }
+
     set innerHTML(value) {
         this._innerHTML = String(value);
     }
@@ -168,7 +179,7 @@ function createHarness(t) {
         else globalThis.window = previousWindow;
     });
 
-    return { document, manager };
+    return { document, grid, manager };
 }
 
 test('placed-window wheel controls receive their own wheel gesture', (t) => {
@@ -268,6 +279,58 @@ test('activating an existing minimized window restores and raises it', (t) => {
 
     win.close();
     assert.equal(win.activate(), false);
+});
+
+test('managed windows expose refresh, tab, and live title hooks', (t) => {
+    const { manager } = createHarness(t);
+    const calls = [];
+    const win = manager.create({
+        title: 'Properties — Radio',
+        refresh: (handle) => calls.push(['refresh', handle === win]),
+        setTab: (name, handle) => calls.push(['tab', name, handle === win])
+    });
+
+    win.refresh();
+    win.setTab('Components');
+    win.minimize();
+    win.setTitle('Properties — Old Radio');
+    assert.equal(win.title, 'Properties — Old Radio');
+    assert.equal(win.titleEl.textContent, 'Properties — Old Radio');
+    assert.equal(win.minimizedEl.children[0].textContent, 'Properties — Old Radio');
+    assert.equal(win.minimizedEl.children[1].getAttribute('aria-label'),
+        'Close Properties — Old Radio');
+    assert.deepEqual(calls, [
+        ['refresh', true],
+        ['tab', 'Components', true]
+    ]);
+
+    win.close();
+    assert.equal(win.refresh(), false);
+    assert.equal(win.setTab('Info'), false);
+    assert.equal(win.setTitle('Detached'), false);
+    assert.deepEqual(calls, [
+        ['refresh', true],
+        ['tab', 'Components', true]
+    ], 'closed handles cannot rebuild detached content');
+});
+
+test('remote layer replacement discards owned placed windows instead of duplicating them', (t) => {
+    const { grid, manager } = createHarness(t);
+
+    for (const reason of ['remote-layer-sync', 'remote-layer-sync-rollback']) {
+        const win = manager.create({
+            title: 'Properties — Radio',
+            kind: 'entity-properties',
+            params: { entityId: 'radio' }
+        });
+        win.entityId = `anchor-${reason}`;
+        win.ownsEntity = true;
+
+        grid.modules.emit('entity:removed', { id: win.entityId, reason });
+
+        assert.equal(manager.windows.has(win), false, reason);
+        assert.equal(win.el.parentNode, null, reason);
+    }
 });
 
 test('existing-window entry points restore minimized desktop windows', (t) => {

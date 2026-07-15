@@ -4,7 +4,10 @@ import {
     cloneJSON
 } from './ComponentRegistry.js';
 import { BehaviorRegistry } from './BehaviorRegistry.js';
-import { ComponentRuntimeManager } from './ComponentRuntimeManager.js';
+import {
+    ComponentRuntimeManager,
+    resolveObjectInteraction
+} from './ComponentRuntimeManager.js';
 import { createModelComponentDefinition } from './builtins/ModelComponent.js';
 import { createAudioSourceComponentDefinition } from './builtins/AudioSourceComponent.js';
 import { createInteractionComponentDefinition } from './builtins/InteractionComponent.js';
@@ -155,12 +158,24 @@ export default {
             this.runtime?.refreshAssets(info.hash || null);
         };
         files.api.on('transfer-complete', this._onTransferComplete);
+        this._modelPreviewLimit = files.api.getModelPreviewLimitBytes?.();
+        this._onFilePolicyChanged = () => {
+            const nextLimit = files.api.getModelPreviewLimitBytes?.();
+            if (Object.is(nextLimit, this._modelPreviewLimit)) return;
+            this._modelPreviewLimit = nextLimit;
+            this.runtime?.refreshTypes('model');
+        };
+        files.api.on('policy-changed', this._onFilePolicyChanged);
     },
 
     _unbindFileEvents() {
         if (!this._onTransferComplete) return;
-        this.grid.modules.get('core.files')?.api?.off?.('transfer-complete', this._onTransferComplete);
+        const files = this.grid.modules.get('core.files');
+        files?.api?.off?.('transfer-complete', this._onTransferComplete);
+        files?.api?.off?.('policy-changed', this._onFilePolicyChanged);
         this._onTransferComplete = null;
+        this._onFilePolicyChanged = null;
+        this._modelPreviewLimit = undefined;
     },
 
     _resolveMutableTarget(rawTarget) {
@@ -356,6 +371,30 @@ export default {
             return true;
         },
 
+        moveComponent(rawTarget, componentId, placement = {}) {
+            const resolved = this._resolveMutableTarget(rawTarget);
+            if (!resolved || typeof componentId !== 'string' || !componentId) return false;
+            const sourceIndex = resolved.components.findIndex((item) => item?.id === componentId);
+            if (sourceIndex < 0) return false;
+
+            const beforeId = typeof placement?.beforeId === 'string' ? placement.beforeId : null;
+            const afterId = typeof placement?.afterId === 'string' ? placement.afterId : null;
+            if ((!beforeId && !afterId) || (beforeId && afterId)) return false;
+            const anchorId = beforeId || afterId;
+            if (anchorId === componentId) return true;
+            const anchorIndex = resolved.components.findIndex((item) => item?.id === anchorId);
+            if (anchorIndex < 0) return false;
+
+            let destinationIndex = anchorIndex + (afterId ? 1 : 0);
+            if (sourceIndex < destinationIndex) destinationIndex--;
+            if (destinationIndex === sourceIndex) return true;
+            const [component] = resolved.components.splice(sourceIndex, 1);
+            resolved.components.splice(destinationIndex, 0, component);
+            this.runtime.reconcileTarget(resolved.target);
+            this._commitTarget(resolved.target);
+            return true;
+        },
+
         setComponentEnabled(rawTarget, componentId, enabled) {
             const resolved = this._resolveMutableTarget(rawTarget);
             const component = resolved?.components.find((item) => item?.id === componentId);
@@ -436,16 +475,7 @@ export default {
 
         getInteraction(objectId) {
             const object = this.grid.modules.get('core.entities')?.api?.get?.(objectId);
-            const component = object?.data?.components?.find?.((item) => {
-                if (item?.type !== 'interaction' || item.enabled === false) return false;
-                const prepared = this.registry.prepare(item, 'object');
-                return prepared.known && !prepared.unsupportedVersion && prepared.errors.length === 0;
-            });
-            if (!component) return null;
-            return {
-                componentId: component.id,
-                prompt: String(component.properties?.prompt || 'Interact')
-            };
+            return resolveObjectInteraction(object?.data?.components, this.registry);
         },
 
         collectAssetReferences(options = {}) {

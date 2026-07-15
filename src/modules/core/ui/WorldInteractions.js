@@ -227,6 +227,13 @@ export class WorldInteractions {
         this.grid.modules.on('entity:removed', ({ id }) => {
             this._deselect(id);
             if (this.freeTransform?.entity.id === id) this._endFreeTransform();
+            this._refreshPropertiesWindows(id);
+        });
+        this.grid.modules.on('entity:spawned', ({ entity }) => {
+            if (entity?.id) this._refreshPropertiesWindows(entity.id);
+        });
+        this.grid.modules.on('entity:changed', ({ id, entity }) => {
+            if (id) this._syncPropertiesWindowTitles(id, entity);
         });
         this.grid.modules.on('world:before-replace', () => this._prepareForWorldReplacement());
 
@@ -294,7 +301,6 @@ export class WorldInteractions {
                 win.close();
             }
         }
-        this.propertiesWindow = null;
         this.history.clear();
     }
 
@@ -696,11 +702,11 @@ export class WorldInteractions {
 
         const interaction = this._getInteraction(entity.id);
         if (interaction) {
-            const prompt = (typeof interaction === 'string' ? interaction : null) ||
-                interaction.prompt || interaction.label ||
-                interaction.properties?.prompt || interaction.properties?.label || 'Interact';
+            const label = (typeof interaction === 'string' ? interaction : null) ||
+                interaction.label || interaction.prompt ||
+                interaction.properties?.label || interaction.properties?.prompt || 'Interact';
             items.push({
-                label: prompt,
+                label,
                 icon: '✦',
                 action: () => this._dispatchObjectInteraction(entity.id, 'context-menu')
             });
@@ -880,9 +886,9 @@ export class WorldInteractions {
 
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
-        // An enabled Interaction component owns double-click before any legacy
-        // object/file default, so trigger actions behave consistently on every
-        // object type. Without one, preserve the established fallback below.
+        // An enabled Interaction Settings component or interact Trigger owns
+        // double-click before any legacy object/file default, so no-code
+        // actions behave consistently without a separate input layer.
         if (this._getInteraction(entity.id)) {
             this._dispatchObjectInteraction(entity.id, 'double-click');
             return;
@@ -1515,14 +1521,25 @@ export class WorldInteractions {
 
     // --- Properties window: transform, color, animation flag ---
     _showProperties(entity, x, y, tab = null) {
-        this._closeProperties();
         if (!this.windowManager) return;
+
+        // One pinned inspector per object. Other objects get independent
+        // windows; asking for the same object focuses its existing inspector.
+        const existing = [...this.windowManager.windows]
+            .filter((win) => win.kind === 'entity-properties' &&
+                String(win.params?.entityId) === String(entity.id))
+            .sort((a, b) => Number(!!a.entityId) - Number(!!b.entityId))[0];
+        if (existing) {
+            if (tab) existing.setTab?.(tab);
+            existing.activate?.();
+            return existing;
+        }
 
         const params = { entityId: entity.id, tab: tab || 'Properties' };
         const options = this._buildPropertiesOptions(entity.id, params.tab, params);
         if (!options) return;
 
-        this.propertiesWindow = this.windowManager.create({
+        return this.windowManager.create({
             ...options,
             x, y,
             kind: 'entity-properties',
@@ -1541,74 +1558,143 @@ export class WorldInteractions {
         );
     }
 
-    // Window-kind builder: returns create() options for an entity's
-    // properties window, or null when the entity doesn't exist (yet).
+    _propertiesWindowTitle(entity) {
+        if (!entity) return 'Properties — Unavailable object';
+        const rawType = String(entity.type || 'object');
+        const typeName = rawType.split(':')[1] || rawType;
+        const fallback = typeName.charAt(0).toUpperCase() + typeName.slice(1);
+        const name = String(entity.data?.name || entity.data?.title || '').trim();
+        return `Properties — ${name || fallback}`;
+    }
+
+    _refreshPropertiesWindows(entityId) {
+        for (const win of [...(this.windowManager?.windows || [])]) {
+            if (win.kind !== 'entity-properties') continue;
+            if (String(win.params?.entityId) !== String(entityId)) continue;
+            win.refresh?.();
+        }
+    }
+
+    _syncPropertiesWindowTitles(entityId, entity = null) {
+        const live = entity || this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        for (const win of [...(this.windowManager?.windows || [])]) {
+            if (win.kind !== 'entity-properties') continue;
+            if (String(win.params?.entityId) !== String(entityId)) continue;
+            win.setTitle?.(this._propertiesWindowTitle(live));
+        }
+    }
+
+    // Window-kind builder for a pinned object inspector. Missing targets keep
+    // an understandable placeholder and reconnect if the same stable ID is
+    // spawned again (undo, restore, or load-order differences).
     _buildPropertiesOptions(entityId, initialTab = null, paramsRef = null) {
-        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
-        if (!entity) return null;
-
-        const typeName = entity.type.split(':')[1] || entity.type;
+        const params = paramsRef || { entityId, tab: initialTab || 'Properties' };
         const content = document.createElement('div');
+        let disposeCurrentPane = () => {};
+        let selectCurrentTab = null;
 
-        // Tabs: Properties (editable transform/flags), Info (read-only
-        // details, macOS Get Info style), and a file-only local Data view.
-        // Panes are rebuilt on every switch so they always reflect current
-        // values. The selected tab is written back to serializable params;
-        // transfer state itself remains local to core.files.
-        const tabBar = document.createElement('div');
-        tabBar.style.cssText = 'display:flex;gap:2px;margin-bottom:10px;border-bottom:1px solid #444;';
-        const pane = document.createElement('div');
-        content.append(tabBar, pane);
-
-        const panes = {
-            Properties: () => this._buildPropertiesPane(entity),
-            Components: () => this._buildComponentsPane(entity),
-            Info: () => this._buildInfoPane(entity)
-        };
-        if (entity.type === 'core:file') {
-            panes.Data = () => createFileDataView(this.grid, entity.id);
-        }
-        const disposeCurrentPane = () => {
-            const current = pane.firstElementChild;
-            current?._disposeFileDataView?.();
-            current?._disposeComponentEditor?.();
-        };
-        const tabs = new Map();
-        const select = (name) => {
-            const selected = panes[name] ? name : 'Properties';
-            for (const [tabName, btn] of tabs) {
-                const active = tabName === selected;
-                btn.style.color = active ? '#fff' : '#999';
-                btn.style.borderBottomColor = active ? '#6366f1' : 'transparent';
-            }
+        const render = (win = null) => {
             disposeCurrentPane();
-            pane.replaceChildren(panes[selected]());
-            if (paramsRef) paramsRef.tab = selected;
+            disposeCurrentPane = () => {};
+            selectCurrentTab = null;
+            content.replaceChildren();
+
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+            win?.setTitle?.(this._propertiesWindowTitle(entity));
+            if (!entity) {
+                const unavailable = document.createElement('div');
+                unavailable.style.cssText =
+                    'padding:28px 16px;text-align:center;color:#cbd5e1;border:1px dashed #475569;' +
+                    'border-radius:8px;background:rgba(15,23,42,.55);';
+                const title = document.createElement('strong');
+                title.textContent = 'This object is no longer available';
+                title.style.cssText = 'display:block;color:#f8fafc;margin-bottom:7px;';
+                const detail = document.createElement('span');
+                detail.textContent = 'This pinned window will reconnect if the object returns.';
+                detail.style.cssText = 'font-size:11px;color:#94a3b8;';
+                unavailable.append(title, detail);
+                content.appendChild(unavailable);
+                return;
+            }
+
+            // Tabs: the ordinary object is always the first/default surface;
+            // attached capabilities remain independently organized below it.
+            const tabBar = document.createElement('div');
+            tabBar.style.cssText = 'display:flex;gap:2px;margin-bottom:10px;border-bottom:1px solid #444;';
+            const pane = document.createElement('div');
+            content.append(tabBar, pane);
+            const panes = {
+                Properties: () => this._buildPropertiesPane(entity),
+                Components: () => this._buildComponentsPane(entity),
+                Info: () => this._buildInfoPane(entity)
+            };
+            if (entity.type === 'core:file') panes.Data = () => createFileDataView(this.grid, entity.id);
+
+            disposeCurrentPane = () => {
+                const current = pane.firstElementChild;
+                current?._disposeFileDataView?.();
+                current?._disposeComponentEditor?.();
+            };
+            const tabs = new Map();
+            const persistSelectedTab = () => {
+                const win = [...(this.windowManager?.windows || [])].find((candidate) =>
+                    candidate.kind === 'entity-properties' && candidate.params === params);
+                if (!win?.entityId || !win.ownsEntity) return;
+                const anchor = this.grid.modules.get('core.entities')?.api?.get?.(win.entityId);
+                if (!anchor?.data) return;
+                if (!anchor.data.params || typeof anchor.data.params !== 'object') {
+                    anchor.data.params = {};
+                }
+                anchor.data.params.tab = params.tab;
+                this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(anchor.id);
+            };
+            const select = (name, { persist = false } = {}) => {
+                const selected = panes[name] ? name : 'Properties';
+                for (const [tabName, btn] of tabs) {
+                    const active = tabName === selected;
+                    btn.style.color = active ? '#fff' : '#999';
+                    btn.style.borderBottomColor = active ? '#6366f1' : 'transparent';
+                }
+                disposeCurrentPane();
+                pane.replaceChildren(panes[selected]());
+                params.tab = selected;
+                if (persist) persistSelectedTab();
+            };
+            selectCurrentTab = select;
+            for (const name of Object.keys(panes)) {
+                const btn = document.createElement('button');
+                btn.textContent = name;
+                btn.style.cssText =
+                    'flex:1;background:none;border:none;color:#999;padding:4px 8px;cursor:pointer;' +
+                    'font:inherit;border-bottom:2px solid transparent;margin-bottom:-1px;';
+                btn.addEventListener('click', () => select(name, { persist: true }));
+                tabs.set(name, btn);
+                tabBar.appendChild(btn);
+            }
+            select(panes[params.tab] ? params.tab : (panes[initialTab] ? initialTab : 'Properties'));
         };
-        for (const name of Object.keys(panes)) {
-            const btn = document.createElement('button');
-            btn.textContent = name;
-            btn.style.cssText =
-                'flex:1;background:none;border:none;color:#999;padding:4px 8px;cursor:pointer;' +
-                'font:inherit;border-bottom:2px solid transparent;margin-bottom:-1px;';
-            btn.addEventListener('click', () => select(name));
-            tabs.set(name, btn);
-            tabBar.appendChild(btn);
-        }
-        select(panes[initialTab] ? initialTab : 'Properties');
+        render();
+
+        const setTab = (name) => {
+            params.tab = name;
+            selectCurrentTab?.(name, { persist: true });
+        };
+        const initialEntity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
 
         // Spawn tall (viewport-capped in create()) so future rows scroll
         // inside the body instead of growing the window; resizable down to
         // a floor that keeps the tab bar and a few rows usable.
         return {
-            title: `${typeName.charAt(0).toUpperCase() + typeName.slice(1)} Properties`,
+            title: this._propertiesWindowTitle(initialEntity),
             content,
             width: 390,
             height: 480,
             resizable: true,
             minWidth: 300,
             minHeight: 240,
-            onDispose: disposeCurrentPane
+            onDispose: () => disposeCurrentPane(),
+            refresh: (win) => render(win),
+            setTab
         };
     }
 
@@ -2394,11 +2480,6 @@ export class WorldInteractions {
         const remote = users?.api?.getRemoteUser?.(owner);
         if (remote?.name) return remote.name;
         return `${owner.slice(0, 12)}…`;
-    }
-
-    _closeProperties() {
-        this.propertiesWindow?.close();
-        this.propertiesWindow = null;
     }
 
     // --- In-space file viewer window ---

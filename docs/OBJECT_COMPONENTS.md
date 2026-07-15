@@ -149,9 +149,20 @@ model through `core.files` and the shared `core.assets` model loader. GLB/GLTF
 is preferred; OBJ, STL, PLY, and FBX use the formats already supported by GRID.
 Models load lazily, are cloned from a reference-counted cache, retain skeleton
 support, and are tagged for the existing selection/raycast path. The component
-can fit and center the model and hide the object's base visual. Replacement,
-disable, removal, and object deletion restore the base visual, release the
-cache lease, and dispose component-owned resources.
+can show or hide the imported model, choose Auto/Y-up/Z-up source orientation,
+fit and center it, and hide the object's base visual. Source-axis correction is
+applied inside the component and never rewrites the object's world rotation.
+The same configured byte and vertex safety limits used by ordinary model files
+also apply to component models. Replacement, disable, removal, and object
+deletion restore the base visual, release the cache lease, and dispose
+component-owned resources.
+
+The ordinary object remains the main editing surface: identity, transform,
+color, and file-specific controls stay on the first **Properties** tab. A Model
+component adds a model capability to that object rather than turning it into a
+second kind of object. Existing version 1 Model records migrate without an
+orientation correction so saved spaces retain their previous appearance; new
+attachments default to Auto.
 
 ### Audio Source
 
@@ -169,11 +180,14 @@ URLs, and releases the file reference.
 
 ### Interaction
 
-The `interaction` component marks an object as eligible for `interact` events
-and provides an editable prompt. It reuses the existing object hit-testing and
-interaction UI. The prompt appears in the object's context menu, and a
-double-click dispatches the same interaction event. It does not install a
-competing global pointer handler.
+An enabled `interact` Trigger makes its object interactive by itself. The
+optional `interaction` component, shown as **Interaction Settings** in the
+editor, remains useful when an object needs shared interaction configuration
+without a trigger of its own. Both use an **Interaction label** such as “Turn
+radio on/off”; no public editor field asks authors to understand the internal
+term “prompt.” The label appears in the object's context menu, and a
+double-click dispatches the same interaction event through GRID's existing
+hit-testing. Neither component installs a competing global pointer handler.
 
 ### Trigger / Actions
 
@@ -196,6 +210,7 @@ A typical radio trigger is:
   "enabled": true,
   "properties": {
     "event": "interact",
+    "prompt": "Turn radio on/off",
     "actions": [
       {
         "id": "toggle-radio-audio",
@@ -210,6 +225,11 @@ A typical radio trigger is:
   }
 }
 ```
+
+Because this trigger listens for `interact`, the radio needs no separate
+Interaction Settings component. The serialized `prompt` key is retained for
+backward compatibility, while the editor consistently presents it as
+**Interaction label**.
 
 `objectId` accepts `self` or an explicit stable object ID. Component operations
 also require the stable component ID and verify that the component belongs to
@@ -274,7 +294,21 @@ The object inspector includes a Components section. It lists attachments,
 groups and searches available types, expands schema-driven property controls,
 uses the existing file inventory as an asset picker, toggles enabled state, and
 confirms removal. Validation and runtime/asset-loading failures appear on the
-component card. Unknown records remain visible but read-only.
+component card. Unknown records remain visible with their properties read-only;
+records that still have a unique stable ID can be reordered or removed without
+interpreting their opaque configuration. Attached components can be dragged
+into a new order; the handle also supports the Up and Down arrow keys. The
+order is stored in the component array and is the authored order in which live
+event handlers are invoked, so reordering remains deterministic after save and
+reload. Actions inside one Trigger are awaited sequentially; separate component
+handlers begin in order but may finish independently when they perform
+asynchronous work.
+
+Properties windows are pinned to the object they inspect. Opening Properties
+for another object creates another independently draggable/placeable managed
+window; reopening the same object focuses its existing window. If an inspected
+object is deleted, that window shows an unavailable state and reconnects if the
+same stable object ID returns through undo or restore.
 
 The Space Map includes a Components tab for the active space. It uses the same
 registry, schema controls, statuses, and asset picker. Space permission checks
@@ -288,11 +322,12 @@ Plaza definition may run, but peers cannot replace that list.
 
 Object component configuration participates in the existing object snapshot
 and property-patch path. Component additions, removal, enabled state, and
-property changes therefore persist at the same commit boundary as other object
-edits and use the existing object-modify authority checks. Space components
-use a `space-components` delta guarded by `space:modify`. Cold snapshots,
-active layers, world saves, restore, and remote ID remapping all carry component
-records. Legacy snapshots with no component array remain valid.
+property or ordering changes therefore persist at the same commit boundary as
+other object edits and use the existing object-modify authority checks. Space
+components use a `space-components` delta guarded by `space:modify`. Cold
+snapshots, active layers, world saves, restore, and remote ID remapping all
+carry component records. Legacy snapshots with no component array remain
+valid.
 
 Only stable asset manifests travel with configuration. Media bytes remain in
 the content-addressed blob store and use the existing transfer protocol. File
@@ -410,6 +445,10 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   as read-only.
 - Enter/exit behavior hooks need a future volume, navigation, or presence event
   producer.
+- Model components now share the ordinary model formats, source orientation,
+  visibility, and preview safety policy. Other file-specific capabilities and
+  model animation/viewer actions remain future component types or actions;
+  they should extend the same registry rather than special-case object kinds.
 - Cross-object targets use stable IDs but the editor currently emphasizes
   components on `self`; richer object and space target pickers can be added
   without changing the action record shape.

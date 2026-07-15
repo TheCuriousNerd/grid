@@ -34,6 +34,16 @@ const ASSET_REFERENCE_PRIVATE_KEYS = new Set([
     'sourcePath', 'path', 'nativePath', 'localPath', 'referencePath',
     'referenceGrantId', 'referenceCaptureKey', 'url', 'blobUrl', 'objectUrl'
 ]);
+const GRID_INTERNAL_DRAG_TYPES = Object.freeze([
+    'application/x-grid-inventory',
+    'application/x-grid-module',
+    'application/x-grid-component'
+]);
+
+export function isGridInternalDrag(event) {
+    return GRID_INTERNAL_DRAG_TYPES.some((type) =>
+        event?.dataTransfer?.types?.includes?.(type));
+}
 
 export const DEFAULT_FILE_DATA_POLICY = Object.freeze({
     autoDownload: 'never', // never | small | always
@@ -287,13 +297,9 @@ export class FileManager {
         // reloaded module handles every OS file drop twice.
         // Grid-internal drags (inventory items, cyberdeck module rows) are
         // handled by their own modules, not the OS file drop zone.
-        const isGridDrag = (e) =>
-            ['application/x-grid-inventory', 'application/x-grid-module']
-                .some((type) => e.dataTransfer?.types?.includes?.(type));
-
         this._dropHandlers = {
             dragover: (e) => {
-                if (isGridDrag(e)) return;
+                if (isGridInternalDrag(e)) return;
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'copy';
                 this._showDropZone(e);
@@ -305,7 +311,7 @@ export class FileManager {
                 }
             },
             drop: async (e) => {
-                if (isGridDrag(e)) return;
+                if (isGridInternalDrag(e)) return;
                 e.preventDefault();
                 this._hideDropZone();
                 await this._handleDrop(e);
