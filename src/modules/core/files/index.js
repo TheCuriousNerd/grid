@@ -160,6 +160,7 @@ export default {
         this.api.getAuthoritativeFileSize = this.api.getAuthoritativeFileSize.bind(this);
         this.api.getDataUsageSnapshot = this.api.getDataUsageSnapshot.bind(this);
         this.api.listCurrentSpaceFiles = this.api.listCurrentSpaceFiles.bind(this);
+        this.api.listLocalStorageFiles = this.api.listLocalStorageFiles.bind(this);
         this.api.clearOldRemoteData = this.api.clearOldRemoteData.bind(this);
         this.api.getDownloadCachePolicy = this.api.getDownloadCachePolicy.bind(this);
         this.api.getModelPreviewLimitBytes = this.api.getModelPreviewLimitBytes.bind(this);
@@ -286,6 +287,10 @@ export default {
 
         async listCurrentSpaceFiles() {
             return await this.manager.listCurrentSpaceFiles();
+        },
+
+        async listLocalStorageFiles() {
+            return await this.manager.listLocalStorageFiles();
         },
 
         async clearOldRemoteData(options = {}) {
