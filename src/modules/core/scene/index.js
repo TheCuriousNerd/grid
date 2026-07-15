@@ -1,5 +1,20 @@
 import * as THREE from 'three';
 
+export const DEFAULT_CAMERA_FOV = 75;
+export const MIN_CAMERA_FOV = 30;
+export const MAX_CAMERA_FOV = 120;
+
+export function normalizeCameraFov(value, fallback = DEFAULT_CAMERA_FOV) {
+    const normalizedFallback = Number.isFinite(Number(fallback))
+        ? Number(fallback)
+        : DEFAULT_CAMERA_FOV;
+    const numeric = typeof value === 'string' && value.trim() === ''
+        ? NaN
+        : Number(value);
+    const candidate = Number.isFinite(numeric) ? numeric : normalizedFallback;
+    return Math.round(THREE.MathUtils.clamp(candidate, MIN_CAMERA_FOV, MAX_CAMERA_FOV));
+}
+
 export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
@@ -10,7 +25,12 @@ export default {
         window.THREE = THREE;
 
         this.scene = new THREE.Scene();
-        this.camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        this.camera = new THREE.PerspectiveCamera(
+            DEFAULT_CAMERA_FOV,
+            window.innerWidth / window.innerHeight,
+            0.1,
+            1000
+        );
         this.renderer = new THREE.WebGLRenderer({ antialias: true });
 
         // Setup
@@ -40,6 +60,8 @@ export default {
         if (prevCamera) {
             this.camera.position.copy(prevCamera.position);
             this.camera.quaternion.copy(prevCamera.quaternion);
+            this.camera.fov = normalizeCameraFov(prevCamera.fov);
+            this.camera.updateProjectionMatrix();
         } else {
             this.camera.position.set(0, 5, 10);
             this.camera.lookAt(0, 0, 0);
@@ -51,11 +73,17 @@ export default {
         // rendering always use this.camera in both modes.
         this.cameraMode = ctx?.previousState?.cameraMode || 'first';
         this.thirdPersonDistance = 4;
-        if (!ctx?.previousState?.cameraMode) {
-            // Cold boot: restore the persisted choice (hot reload keeps its own).
+        if (!ctx?.previousState?.cameraMode || prevCamera?.fov == null) {
+            // Cold boot: restore persisted camera preferences. Hot reload keeps
+            // the live values returned by onUnload instead.
             this.grid.modules.get('core.storage')?.api?.getUserSettings?.()
                 .then((s) => {
-                    if (s?.cameraMode === 'third') this.api.setCameraMode('third');
+                    if (!ctx?.previousState?.cameraMode && s?.cameraMode === 'third') {
+                        this.api.setCameraMode('third');
+                    }
+                    if (prevCamera?.fov == null) {
+                        this.api.setCameraFov(s?.cameraFov, { persist: false });
+                    }
                 })
                 .catch(() => {});
         }
@@ -164,6 +192,7 @@ export default {
                 camera: {
                     position: this.camera.position.clone(),
                     quaternion: this.camera.quaternion.clone(),
+                    fov: this.camera.fov,
                 },
                 cameraMode: this.cameraMode,
             };
@@ -189,6 +218,27 @@ export default {
 
         toggleCameraMode() {
             return this.api.setCameraMode(this.cameraMode === 'first' ? 'third' : 'first');
+        },
+
+        getCameraFov() {
+            return normalizeCameraFov(this.camera?.fov);
+        },
+
+        // Apply FOV immediately so sliders can preview without queuing a
+        // storage write for every pixel. The UI persists once the gesture
+        // commits by calling this again with the default persist option.
+        setCameraFov(value, { persist = true } = {}) {
+            const previous = this.api.getCameraFov();
+            const fov = normalizeCameraFov(value, previous);
+            if (this.camera && fov !== previous) {
+                this.camera.fov = fov;
+                this.camera.updateProjectionMatrix();
+                this.grid.modules.emit('camera:fov-changed', { fov });
+            }
+            if (persist) {
+                this.grid.modules.get('core.storage')?.api?.setUserSetting?.('cameraFov', fov);
+            }
+            return fov;
         },
 
         // Where the player "is" for presence, avatars, and spatial features:

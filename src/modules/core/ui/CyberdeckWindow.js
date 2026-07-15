@@ -3,6 +3,11 @@ import {
     createDataManagerView,
     removeFileDataStyles
 } from './FileDataView.js';
+import {
+    DEFAULT_CAMERA_FOV,
+    MIN_CAMERA_FOV,
+    MAX_CAMERA_FOV
+} from '../scene/index.js';
 
 export const MODULE_MIME = 'application/x-grid-module';
 
@@ -12,7 +17,7 @@ export const MODULE_MIME = 'application/x-grid-module';
  * Four tabs for yourself:
  * - Profile: editable display name, bio, identity key.
  * - Avatar: avatar color (presets, picker, identity reset), display name,
- *   and first/third-person camera switching.
+ *   first/third-person camera switching, and field-of-view controls.
  * - Modules: the runtime module manager — every loaded module with its
  *   live state, core modules marked ⬢, enable/disable/reload controls,
  *   uninstall for external modules, and install-from-URL. Rows drag out
@@ -100,7 +105,9 @@ export class CyberdeckWindow {
             if (id === 'core.presence') this._unbindPresence();
         });
 
-        this.grid.modules.on('camera:mode-changed', () => this._refreshAll());
+        for (const event of ['camera:mode-changed', 'camera:fov-changed']) {
+            this.grid.modules.on(event, () => this._refreshAll());
+        }
 
         // Modules tab live refresh + error capture (bus, auto-cleaned).
         for (const event of ['module:loaded', 'module:unloaded', 'module:reloaded',
@@ -655,7 +662,8 @@ export class CyberdeckWindow {
         colorRow.appendChild(pickerLine);
         form.appendChild(colorRow);
 
-        // Camera: first vs third person view of your avatar.
+        // Camera: first vs third person view of your avatar, plus a live FOV
+        // preview that only writes settings when the slider gesture commits.
         const camRow = this._fieldRow('Camera');
         const sceneApi = this.grid.modules.get('core.scene')?.api;
         const mode = sceneApi?.getCameraMode?.() || 'first';
@@ -674,9 +682,68 @@ export class CyberdeckWindow {
         }
         camRow.appendChild(camButtons);
 
+        const fov = sceneApi?.getCameraFov?.() ?? DEFAULT_CAMERA_FOV;
+        const fovControls = document.createElement('div');
+        fovControls.className = 'cyb-fov-controls';
+
+        const fovHeader = document.createElement('div');
+        fovHeader.className = 'cyb-fov-header';
+        const fovLabel = document.createElement('label');
+        fovLabel.className = 'cyb-fov-label';
+        fovLabel.textContent = 'Field of view';
+        const fovValue = document.createElement('output');
+        fovValue.className = 'cyb-fov-value';
+        fovValue.textContent = `${fov}°`;
+        fovHeader.append(fovLabel, fovValue);
+
+        const fovLine = document.createElement('div');
+        fovLine.className = 'cyb-fov-line';
+        const fovSlider = document.createElement('input');
+        fovSlider.className = 'cyb-fov-slider';
+        fovSlider.type = 'range';
+        fovSlider.min = String(MIN_CAMERA_FOV);
+        fovSlider.max = String(MAX_CAMERA_FOV);
+        fovSlider.step = '1';
+        fovSlider.value = String(fov);
+        fovSlider.setAttribute('aria-label', 'Camera field of view');
+        fovSlider.setAttribute('aria-valuetext', `${fov} degrees`);
+        fovSlider.disabled = !sceneApi?.setCameraFov;
+
+        const updateFovControl = (value) => {
+            fovSlider.value = String(value);
+            fovSlider.setAttribute('aria-valuetext', `${value} degrees`);
+            fovValue.textContent = `${value}°`;
+        };
+        fovSlider.addEventListener('input', () => {
+            // Live lookup: core.scene may hot-swap while this window remains.
+            const value = this.grid.modules.get('core.scene')?.api
+                ?.setCameraFov?.(fovSlider.value, { persist: false });
+            if (value != null) updateFovControl(value);
+        });
+        fovSlider.addEventListener('change', () => {
+            const value = this.grid.modules.get('core.scene')?.api
+                ?.setCameraFov?.(fovSlider.value);
+            if (value != null) updateFovControl(value);
+        });
+
+        const resetFov = document.createElement('button');
+        resetFov.className = 'cyb-btn cyb-btn-small';
+        resetFov.textContent = '↺ 75°';
+        resetFov.title = 'Reset field of view to 75 degrees';
+        resetFov.disabled = !sceneApi?.setCameraFov;
+        resetFov.onclick = () => {
+            const value = this.grid.modules.get('core.scene')?.api
+                ?.setCameraFov?.(DEFAULT_CAMERA_FOV);
+            if (value != null) updateFovControl(value);
+        };
+
+        fovLine.append(fovSlider, resetFov);
+        fovControls.append(fovHeader, fovLine);
+        camRow.appendChild(fovControls);
+
         const camHint = document.createElement('div');
         camHint.className = 'cyb-hint';
-        camHint.textContent = 'Third person shows your own avatar disc ahead of the camera — the view others have of you.';
+        camHint.textContent = 'Third person shows your own avatar disc ahead of the camera. FOV changes how wide the world appears.';
         camRow.appendChild(camHint);
         form.appendChild(camRow);
 
@@ -1244,6 +1311,40 @@ export class CyberdeckWindow {
                 border-color: rgba(99,102,241,0.6);
                 color: #c7d2fe;
             }
+
+            .cyb-fov-controls {
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+                margin-top: 7px;
+                padding-top: 8px;
+                border-top: 1px solid rgba(255,255,255,0.08);
+            }
+            .cyb-fov-header,
+            .cyb-fov-line {
+                display: flex;
+                align-items: center;
+                gap: 10px;
+            }
+            .cyb-fov-header { justify-content: space-between; }
+            .cyb-fov-label {
+                font-size: 12px;
+                color: rgba(255,255,255,0.72);
+            }
+            .cyb-fov-value {
+                min-width: 34px;
+                text-align: right;
+                font-size: 12px;
+                font-variant-numeric: tabular-nums;
+                color: #c7d2fe;
+            }
+            .cyb-fov-slider {
+                flex: 1;
+                min-width: 0;
+                accent-color: #6366f1;
+                cursor: pointer;
+            }
+            .cyb-fov-slider:disabled { opacity: 0.4; cursor: default; }
 
             .cyb-hint {
                 margin-top: 10px;
