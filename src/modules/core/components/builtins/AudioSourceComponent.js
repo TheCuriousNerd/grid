@@ -38,7 +38,7 @@ export class AudioSourceComponentRuntime {
 
         const { blob, referenceId } = await this.context.resolveAsset(asset, 'asset');
         if (this.destroyed || generation !== this.mediaGeneration) {
-            this.context.grid.modules.get('core.files')?.api?.unregisterAssetReference?.(referenceId);
+            this.context.releaseAsset(referenceId);
             return null;
         }
 
@@ -80,7 +80,7 @@ export class AudioSourceComponentRuntime {
             try { node?.gain?.disconnect?.(); } catch { /* not connected */ }
             node?.removeFromParent?.();
             if (revokeUrl) URL.revokeObjectURL(url);
-            this.context.grid.modules.get('core.files')?.api?.unregisterAssetReference?.(referenceId);
+            this.context.releaseAsset(referenceId);
             throw error;
         }
 
@@ -92,7 +92,7 @@ export class AudioSourceComponentRuntime {
             try { node?.gain?.disconnect?.(); } catch { /* not connected */ }
             node?.removeFromParent?.();
             if (revokeUrl) URL.revokeObjectURL(url);
-            this.context.grid.modules.get('core.files')?.api?.unregisterAssetReference?.(referenceId);
+            this.context.releaseAsset(referenceId);
             return null;
         }
 
@@ -188,8 +188,7 @@ export class AudioSourceComponentRuntime {
             media.node?.removeFromParent?.();
             if (media.revokeUrl) URL.revokeObjectURL(media.url);
             if (media.referenceId) {
-                this.context.grid.modules.get('core.files')?.api
-                    ?.unregisterAssetReference?.(media.referenceId);
+                this.context.releaseAsset(media.referenceId);
             }
         };
         const media = this.media;

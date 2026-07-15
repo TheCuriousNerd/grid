@@ -140,6 +140,14 @@ Runtime setup may be asynchronous. Implementations must tolerate removal or a
 new generation winning while an asset is loading, and release any lease or
 reference obtained by the stale generation.
 
+Use `context.resolveAsset(asset, propertyName)` for content-addressed files and
+keep its returned `referenceId` for as long as the runtime uses the asset. Call
+`context.releaseAsset(referenceId)` when replacing or no longer using it. The
+manager releases unresolved failures immediately and retains a teardown
+backstop for disable, removal, reload, and object deletion; it does not discard
+references before an in-place `update()`, so lightweight visibility or settings
+changes can keep parsed models and media alive.
+
 ## Built-in vertical slice
 
 ### Model
