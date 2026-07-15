@@ -2494,6 +2494,77 @@ test('automatic downloads emit terminal events for unreachable and cached provid
     assert.equal(cached.data.state, 'local');
 });
 
+test('same-hash entities joined during transfer startup share early terminal states', async (t) => {
+    const makeEntities = (hash) => ['first', 'joined'].map((id) => ({
+        id: `${id}-${hash[0]}`,
+        type: 'core:file',
+        data: {
+            name: `${id}.mp4`, size: 3, hash,
+            owner: 'provider-key', state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    }));
+    const runJoinedStartup = async ({ hash, storage, terminalEvent, terminalState }) => {
+        const entities = makeEntities(hash);
+        const manager = new FileManager(makeGrid({
+            network: new NetworkHub().add('local-peer', 'local-key'),
+            storage,
+            entities,
+            userKey: 'local-key'
+        }));
+        t.after(() => manager.destroy());
+
+        let releaseBlobCheck;
+        let blobCheckStartedResolve;
+        const blobCheckStarted = new Promise((resolve) => { blobCheckStartedResolve = resolve; });
+        const originalHasBlobFor = manager.hasBlobFor.bind(manager);
+        manager.hasBlobFor = async (...args) => {
+            blobCheckStartedResolve();
+            await new Promise((resolve) => { releaseBlobCheck = resolve; });
+            return await originalHasBlobFor(...args);
+        };
+
+        const terminal = waitFor(manager, terminalEvent);
+        const firstStart = manager.requestTransfer(entities[0].id, 'provider-key');
+        await blobCheckStarted;
+        const joinedStart = await manager.requestTransfer(entities[1].id, 'provider-key');
+        assert.equal(joinedStart.shared, true);
+        releaseBlobCheck();
+        const [result, snapshot] = await Promise.all([firstStart, terminal]);
+
+        assert.deepEqual(snapshot.fileIds, entities.map(({ id }) => id));
+        assert.deepEqual(entities.map(({ data }) => data.state), [terminalState, terminalState]);
+        return result;
+    };
+
+    const cachedHash = '7'.repeat(64);
+    const cachedStorage = makeStorage();
+    cachedStorage.blobs.set(cachedHash, new Uint8Array([1, 2, 3]));
+    const cachedResult = await runJoinedStartup({
+        hash: cachedHash,
+        storage: cachedStorage,
+        terminalEvent: 'transfer-complete',
+        terminalState: 'local'
+    });
+    assert.equal(cachedResult.cached, true);
+
+    const unavailableHash = '8'.repeat(64);
+    const unavailableStorage = makeStorage();
+    unavailableStorage.api.getBlobStatus = async () => ({
+        referenced: true,
+        available: false,
+        reason: 'referenced-source-unavailable'
+    });
+    const unavailableResult = await runJoinedStartup({
+        hash: unavailableHash,
+        storage: unavailableStorage,
+        terminalEvent: 'transfer-unavailable',
+        terminalState: 'unavailable'
+    });
+    assert.equal(unavailableResult.ok, false);
+    assert.equal(unavailableResult.reason, 'referenced-source-unavailable');
+});
+
 test('automatic download admission ignores history and joins same-hash active transfers', async (t) => {
     const hash = '6'.repeat(64);
     const entities = [
