@@ -5,6 +5,7 @@ import * as THREE from 'three';
 import { ConsoleManager } from '../src/modules/core/console/ConsoleManager.js';
 import {
     InventoryWindow,
+    LOCAL_FILE_MIME,
     canOpenLocalFileInSpace,
     localStorageTag,
     localStorageTags
@@ -424,6 +425,83 @@ test('inventory local-file tags distinguish references from managed copies', () 
         className: 'ginv-tag-space',
         title: 'Loaded in the current space'
     }]);
+});
+
+test('inventory local files drag into the world with copy-only semantics', async (t) => {
+    const previousDocument = globalThis.document;
+    const document = new FakeDocument();
+    globalThis.document = document;
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const notifications = [];
+    const placements = [];
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.ui') {
+                    return { api: { showNotification: (message) => notifications.push(message) } };
+                }
+                return null;
+            }
+        }
+    };
+    const manager = {
+        dropPosition(x, y) {
+            return { x: x / 10, y: 1, z: y / 10 };
+        },
+        async placeLocalFileInWorld(file, position) {
+            placements.push({ file, position });
+            return { id: 'local-copy' };
+        }
+    };
+    const inventory = new InventoryWindow(grid, manager);
+    const file = {
+        hash: 'c'.repeat(64),
+        name: 'photo.png',
+        size: 42,
+        mimeType: 'image/png',
+        available: true
+    };
+    const row = inventory._makeLocalFileRow(file);
+    const dragData = new Map();
+    const dataTransfer = {
+        effectAllowed: 'none',
+        setData(type, value) { dragData.set(type, value); },
+        getData(type) { return dragData.get(type) || ''; }
+    };
+
+    row.dispatch('dragstart', { dataTransfer });
+
+    assert.equal(row.draggable, true);
+    assert.equal(dataTransfer.effectAllowed, 'copy');
+    assert.deepEqual(JSON.parse(dragData.get(LOCAL_FILE_MIME)), {
+        file: {
+            hash: file.hash,
+            name: file.name,
+            size: file.size,
+            mimeType: file.mimeType
+        }
+    });
+
+    await inventory._dropLocalFileIntoWorld({
+        clientX: 30,
+        clientY: 50,
+        dataTransfer
+    });
+
+    assert.deepEqual(placements, [{
+        file: {
+            hash: file.hash,
+            name: file.name,
+            size: file.size,
+            mimeType: file.mimeType
+        },
+        position: { x: 3, y: 1, z: 5 }
+    }]);
+    assert.match(notifications[0], /Placed a copy of photo\.png/);
 });
 
 test('inventory refreshes visible local-file badges when the active layer changes', async (t) => {

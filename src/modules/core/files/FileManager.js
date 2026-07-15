@@ -36,6 +36,7 @@ const ASSET_REFERENCE_PRIVATE_KEYS = new Set([
 ]);
 const GRID_INTERNAL_DRAG_TYPES = Object.freeze([
     'application/x-grid-inventory',
+    'application/x-grid-local-file',
     'application/x-grid-module',
     'application/x-grid-component'
 ]);
