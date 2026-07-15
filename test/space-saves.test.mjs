@@ -1170,6 +1170,51 @@ test('animation loop property patches share the transform persistence boundary',
     assert.equal(loopUpdates, 1);
 });
 
+test('video autoplay property patches persist and only reapply on transitions', async () => {
+    const harness = createHarness();
+    const video = makeEntity('autoplay-video', 'core:file', {
+        name: 'trailer.mp4',
+        mimeType: 'video/mp4',
+        autoplay: true
+    });
+    let autoplayUpdates = 0;
+    video.applyAutoplay = () => { autoplayUpdates++; return true; };
+    harness.addEntity(video);
+
+    let outgoing = null;
+    harness.manager._broadcastEntityDelta = (action, payload) => {
+        outgoing = { action, payload: clone(payload) };
+    };
+    harness.manager.commitEntityTransform(video.id);
+    assert.equal(outgoing.action, 'move');
+    assert.deepEqual(outgoing.payload.properties, {
+        modelUpAxis: null,
+        autoplay: true
+    });
+
+    await harness.manager._applyDeltaLive({
+        action: 'move',
+        entityId: video.id,
+        properties: { autoplay: false }
+    }, PERSONAL_LAYER);
+    assert.equal(video.data.autoplay, false);
+    assert.equal(autoplayUpdates, 1);
+
+    await harness.manager._applyDeltaLive({
+        action: 'move',
+        entityId: video.id,
+        properties: { autoplay: false }
+    }, PERSONAL_LAYER);
+    assert.equal(autoplayUpdates, 1, 'repeated transform patches do not retry autoplay');
+
+    await harness.manager._applyDeltaLive({
+        action: 'move',
+        entityId: video.id,
+        properties: { autoplay: true }
+    }, PERSONAL_LAYER);
+    assert.equal(autoplayUpdates, 2, 'a new false-to-true transition starts a new attempt');
+});
+
 test('GIF speed and bezel property patches share persistence and live sync', async () => {
     const harness = createHarness();
     const gif = makeEntity('styled-gif', 'core:file', {

@@ -2240,6 +2240,7 @@ export class FileManager {
             starting.receivedBytes = starting.size;
             starting.updatedAt = Date.now();
             entity?.updateVisualState?.('local');
+            this._emit('transfer-complete', this._snapshotTransfer(starting));
             return { ok: true, requestId: starting.requestId, cached: true };
         }
         if (!startIsActive()) return { ok: false, reason: 'cancelled' };
@@ -2322,6 +2323,10 @@ export class FileManager {
                 starting.error === 'provider-blocked'
                     ? 'File provider is blocked'
                     : 'File provider is not reachable', 3000);
+            this._emit('transfer-unavailable', {
+                ...this._snapshotTransfer(starting),
+                reason: starting.error
+            });
             return { ok: false, reason: starting.error };
         }
 
@@ -2565,7 +2570,21 @@ export class FileManager {
         const mode = this.policy.autoDownload;
         const size = finiteNonNegative(entity.data?.size, 0);
         if (mode === 'never' || (mode === 'small' && size > this.policy.autoDownloadMaxBytes)) return false;
-        if (this.autoDownloadQueue.has(fileId) || this._findTransferForFile(fileId)) return true;
+        if (this.autoDownloadQueue.has(fileId)) return true;
+        const existingTransfer = this._findTransferForFile(fileId);
+        if (existingTransfer && ['starting', 'queued', 'downloading', 'verifying']
+            .includes(existingTransfer.state)) {
+            if (!Array.isArray(existingTransfer.fileIds)) {
+                existingTransfer.fileIds = existingTransfer.fileId
+                    ? [existingTransfer.fileId]
+                    : [];
+            }
+            if (!existingTransfer.fileIds.includes(fileId)) {
+                existingTransfer.fileIds.push(fileId);
+            }
+            entity.updateVisualState?.('transferring');
+            return true;
+        }
         const hash = entity.data?.hash;
         if (!this._isValidHash(hash)) return false;
         const localStatus = await this.getLocalStorageStatus(hash);

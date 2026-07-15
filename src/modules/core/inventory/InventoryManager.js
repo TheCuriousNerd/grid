@@ -11,7 +11,7 @@ import {
  *
  * Items use the same child-metadata shape as DirectoryEntity children
  * ({ cid, name, isDirectory, size, mimeType, modelUpAxis, loopAnimation,
- * animationSpeed, showBezel, hash, lastModified, children, origin }), so
+ * autoplay, animationSpeed, showBezel, hash, lastModified, children, origin }), so
  * world folders and the inventory can exchange contents
  * losslessly: capturing a world entity stores its metadata here and removes
  * the entity; placing an item spawns an identical entity back into the
@@ -374,6 +374,7 @@ export class InventoryManager {
             );
             if (modelUpAxis) meta.modelUpAxis = modelUpAxis;
             if (data.loopAnimation === true) meta.loopAnimation = true;
+            if (data.autoplay === true) meta.autoplay = true;
             if (isGifType(data.mimeType, meta.name)
                 && normalizeAnimationSpeed(data.animationSpeed) !== 1) {
                 meta.animationSpeed = normalizeAnimationSpeed(data.animationSpeed);
@@ -556,6 +557,7 @@ export class InventoryManager {
                     mimeType: prepared.mimeType,
                     ...(modelUpAxis ? { modelUpAxis } : {}),
                     ...(prepared.loopAnimation === true ? { loopAnimation: true } : {}),
+                    ...(prepared.autoplay === true ? { autoplay: true } : {}),
                     ...(prepared.animationSpeed !== undefined
                         ? { animationSpeed: prepared.animationSpeed }
                         : {}),
