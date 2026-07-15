@@ -56,7 +56,7 @@ export class ModelComponentRuntime {
         const { blob, referenceId } = await this.context.resolveAsset(asset, 'asset');
         this.referenceId = referenceId;
         if (this.destroyed) {
-            this.context.grid.modules.get('core.files')?.api?.unregisterAssetReference?.(referenceId);
+            this.context.releaseAsset(referenceId);
             this.referenceId = null;
             return;
         }
@@ -69,7 +69,7 @@ export class ModelComponentRuntime {
         );
         if (this.destroyed) {
             lease?.release?.();
-            this.context.grid.modules.get('core.files')?.api?.unregisterAssetReference?.(referenceId);
+            this.context.releaseAsset(referenceId);
             this.referenceId = null;
             return;
         }
@@ -211,7 +211,7 @@ export class ModelComponentRuntime {
         this.lease?.release?.();
         this.lease = null;
         if (this.referenceId) {
-            this.context.grid.modules.get('core.files')?.api?.unregisterAssetReference?.(this.referenceId);
+            this.context.releaseAsset(this.referenceId);
             this.referenceId = null;
         }
     }

@@ -401,6 +401,308 @@ test('component asset reference IDs encode plugin property names unambiguously',
     harness.runtime.destroy();
 });
 
+test('runtime updates that retain an asset keep its registered reference until teardown', async () => {
+    const registry = new ComponentRegistry();
+    const entities = new Map();
+    const registered = [];
+    const unregistered = [];
+    const activeReferences = new Set();
+    const asset = {
+        hash: 'c'.repeat(64),
+        name: 'retained.bin',
+        mimeType: 'application/octet-stream',
+        size: 8
+    };
+    let retainedReferenceId = null;
+
+    registry.register({
+        type: 'retained-asset-probe',
+        version: 1,
+        displayName: 'Retained Asset Probe',
+        targets: ['object'],
+        defaultProperties: { asset: null, label: 'before' },
+        propertySchema: {
+            asset: { type: 'asset' },
+            label: { type: 'string' }
+        },
+        createRuntime(context) {
+            return {
+                async start() {
+                    const resolved = await context.resolveAsset(context.getComponent().properties.asset);
+                    retainedReferenceId = resolved.referenceId;
+                },
+                update() {
+                    // A label-only update deliberately keeps the resolved asset
+                    // and its runtime-local lease/reference alive.
+                }
+            };
+        }
+    });
+
+    const files = { api: {
+        registerAssetReference(referenceId) {
+            registered.push(referenceId);
+            activeReferences.add(referenceId);
+            return true;
+        },
+        unregisterAssetReference(referenceId) {
+            unregistered.push(referenceId);
+            return activeReferences.delete(referenceId);
+        },
+        ensureBlob: async () => new Blob(['retained'])
+    } };
+    const grid = { modules: {
+        get(id) {
+            if (id === 'core.entities') {
+                return { api: { get: (objectId) => entities.get(objectId) || null } };
+            }
+            if (id === 'core.files') return files;
+            return null;
+        },
+        emit() {}
+    } };
+    const runtime = new ComponentRuntimeManager(
+        grid,
+        registry,
+        { get: () => null },
+        { api: {} }
+    );
+    const object = {
+        id: 'retained-asset-object',
+        data: { components: [registry.create('retained-asset-probe', {
+            asset
+        }, { id: 'retained-asset-component', targetKind: 'object' })] }
+    };
+    entities.set(object.id, object);
+
+    runtime.attachObject(object);
+    await waitForAsyncWork();
+    assert.equal(registered.length, 1);
+    assert.equal(activeReferences.has(retainedReferenceId), true);
+
+    object.data.components[0].properties.label = 'after';
+    runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    const updateUnregistered = [...unregistered];
+    const referenceActiveAfterUpdate = activeReferences.has(retainedReferenceId);
+
+    runtime.destroy();
+    await waitForAsyncWork();
+
+    assert.deepEqual(updateUnregistered, [],
+        'a runtime update must not blanket-unregister an asset the runtime retained');
+    assert.equal(referenceActiveAfterUpdate, true);
+    assert.deepEqual(unregistered, [retainedReferenceId],
+        'teardown unregisters the retained reference exactly once');
+    assert.equal(activeReferences.size, 0);
+});
+
+test('failed asset resolution unregisters immediately and clears manager bookkeeping', async () => {
+    const registry = new ComponentRegistry();
+    const entities = new Map();
+    const registered = [];
+    const unregistered = [];
+    const activeReferences = new Set();
+    registry.register({
+        type: 'failed-asset-probe',
+        version: 1,
+        displayName: 'Failed Asset Probe',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {}
+    });
+
+    const files = { api: {
+        registerAssetReference(referenceId) {
+            registered.push(referenceId);
+            activeReferences.add(referenceId);
+            return true;
+        },
+        unregisterAssetReference(referenceId) {
+            unregistered.push(referenceId);
+            return activeReferences.delete(referenceId);
+        },
+        ensureBlob: async () => null
+    } };
+    const grid = { modules: {
+        get(id) {
+            if (id === 'core.entities') {
+                return { api: { get: (objectId) => entities.get(objectId) || null } };
+            }
+            if (id === 'core.files') return files;
+            return null;
+        },
+        emit() {}
+    } };
+    const runtime = new ComponentRuntimeManager(
+        grid,
+        registry,
+        { get: () => null },
+        { api: {} }
+    );
+    const object = {
+        id: 'failed-asset-object',
+        data: { components: [registry.create('failed-asset-probe', {}, {
+            id: 'failed-asset-component', targetKind: 'object'
+        })] }
+    };
+    entities.set(object.id, object);
+    runtime.attachObject(object);
+    const record = runtime.getRecord('failed-asset-component');
+
+    await assert.rejects(
+        runtime.resolveAsset(record, {
+            hash: 'd'.repeat(64),
+            name: 'missing.bin',
+            mimeType: 'application/octet-stream',
+            size: 7
+        }),
+        /is not available locally/
+    );
+    const immediateUnregistered = [...unregistered];
+    const trackedAfterFailure = record.assetReferenceIds?.size || 0;
+    const activeAfterFailure = activeReferences.size;
+
+    runtime.destroy();
+    await waitForAsyncWork();
+
+    assert.equal(registered.length, 1);
+    assert.deepEqual(immediateUnregistered, [registered[0]],
+        'failed resolution unregisters before returning the error');
+    assert.equal(trackedAfterFailure, 0,
+        'failed resolution removes its ID from manager bookkeeping');
+    assert.equal(activeAfterFailure, 0);
+    assert.deepEqual(unregistered, [registered[0]],
+        'later teardown must not unregister the failed reference a second time');
+});
+
+test('stale asset resolution cannot reuse a respawned component reference ID', async () => {
+    const registry = new ComponentRegistry();
+    const entities = new Map();
+    const registered = [];
+    const unregistered = [];
+    const transfers = [];
+    const activeReferences = new Map();
+    const oldAsset = {
+        hash: 'e'.repeat(64),
+        name: 'old.bin',
+        mimeType: 'application/octet-stream',
+        size: 3,
+        owner: 'old-owner'
+    };
+    const replacementAsset = {
+        hash: 'f'.repeat(64),
+        name: 'replacement.bin',
+        mimeType: 'application/octet-stream',
+        size: 4,
+        owner: 'replacement-owner'
+    };
+    let releaseOldEnsure;
+    let markOldEnsureStarted;
+    const oldEnsureStarted = new Promise((resolve) => { markOldEnsureStarted = resolve; });
+    const oldEnsureResult = new Promise((resolve) => { releaseOldEnsure = resolve; });
+    let oldEnsureCalls = 0;
+
+    registry.register({
+        type: 'respawned-asset-probe',
+        version: 1,
+        displayName: 'Respawned Asset Probe',
+        targets: ['object'],
+        defaultProperties: { asset: null },
+        propertySchema: { asset: { type: 'asset' } },
+        createRuntime(context) {
+            return {
+                async start() {
+                    await context.resolveAsset(context.getComponent().properties.asset);
+                }
+            };
+        }
+    });
+
+    const files = { api: {
+        registerAssetReference(referenceId, manifest) {
+            registered.push({ referenceId, hash: manifest.hash });
+            activeReferences.set(referenceId, manifest.hash);
+            return true;
+        },
+        unregisterAssetReference(referenceId) {
+            unregistered.push(referenceId);
+            return activeReferences.delete(referenceId);
+        },
+        ensureBlob: async (_fileId, manifest) => {
+            if (manifest.hash === replacementAsset.hash) return new Blob(['replacement']);
+            oldEnsureCalls++;
+            if (oldEnsureCalls === 1) {
+                markOldEnsureStarted();
+                return await oldEnsureResult;
+            }
+            return null;
+        },
+        async requestTransfer(referenceId, owner) {
+            transfers.push({
+                referenceId,
+                owner,
+                activeHash: activeReferences.get(referenceId) || null
+            });
+        }
+    } };
+    const grid = { modules: {
+        get(id) {
+            if (id === 'core.entities') {
+                return { api: { get: (objectId) => entities.get(objectId) || null } };
+            }
+            if (id === 'core.files') return files;
+            return null;
+        },
+        emit() {}
+    } };
+    const runtime = new ComponentRuntimeManager(
+        grid,
+        registry,
+        { get: () => null },
+        { api: {} }
+    );
+    const makeObject = (asset) => ({
+        id: 'respawned-asset-object',
+        data: { components: [registry.create('respawned-asset-probe', { asset }, {
+            id: 'respawned-asset-component',
+            targetKind: 'object'
+        })] }
+    });
+
+    const original = makeObject(oldAsset);
+    entities.set(original.id, original);
+    runtime.attachObject(original);
+    await oldEnsureStarted;
+
+    runtime.detachObject(original.id);
+    const replacement = makeObject(replacementAsset);
+    entities.set(replacement.id, replacement);
+    runtime.attachObject(replacement);
+    await waitForAsyncWork();
+
+    releaseOldEnsure(null);
+    await waitForAsyncWork(12);
+
+    const oldRegistration = registered.find((entry) => entry.hash === oldAsset.hash);
+    const replacementRegistration = registered.find((entry) =>
+        entry.hash === replacementAsset.hash);
+    const staleTransfersUnderReplacementId = transfers.filter((entry) =>
+        entry.referenceId === replacementRegistration?.referenceId);
+
+    runtime.destroy();
+    await waitForAsyncWork();
+
+    assert.ok(oldRegistration);
+    assert.ok(replacementRegistration);
+    assert.notEqual(oldRegistration.referenceId, replacementRegistration.referenceId,
+        'a recreated record must receive a globally distinct runtime reference ID');
+    assert.deepEqual(staleTransfersUnderReplacementId, [],
+        'stale resolution must never request its old asset through the replacement reference');
+    assert.equal(transfers.every((entry) =>
+        entry.owner !== oldAsset.owner || entry.activeHash !== replacementAsset.hash), true);
+});
+
 test('runtime reconciliation attaches, disables, re-enables, removes, and cleans up components', async () => {
     const registry = new ComponentRegistry();
     const lifecycle = { starts: 0, destroys: 0, frames: 0 };
@@ -1528,6 +1830,7 @@ test('Audio Source teardown stops media and releases every browser/audio resourc
     URL.revokeObjectURL = (url) => calls.push(['revoke', url]);
     try {
         const runtime = new AudioSourceComponentRuntime({
+            releaseAsset: (ref) => calls.push(['unregister', ref]),
             grid: {
                 modules: {
                     get(id) {
@@ -1589,6 +1892,7 @@ test('Audio Source setup failure unregisters a resolved asset reference', async 
                 blob: new Blob(['audio']),
                 referenceId: 'component:audio:failed'
             }),
+            releaseAsset: (ref) => calls.push(ref),
             grid: {
                 modules: {
                     get(id) {
@@ -1685,6 +1989,7 @@ test('Model component applies local axis and visibility controls and releases it
         getComponent: () => component,
         setStatus() {},
         resolveAsset: async () => ({ blob: new Blob(['model']), referenceId: 'model-reference' }),
+        releaseAsset: () => { unregisters++; },
         grid: { modules: { get: (id) => modules.get(id) || null } }
     };
     const runtime = new ModelComponentRuntime(context);
@@ -1766,6 +2071,7 @@ test('a failed Model replacement releases both the old and partially acquired le
             blob: new Blob(['model']),
             referenceId: `replacement-reference-${++references}`
         }),
+        releaseAsset: () => { unregisters++; },
         grid: { modules: { get: (id) => modules.get(id) || null } }
     });
     await runtime.start();

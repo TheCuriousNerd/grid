@@ -342,7 +342,6 @@ export class ComponentRuntimeManager {
         if (record.runtime && record.snapshot !== snapshot) {
             const previous = record.snapshot;
             record.snapshot = snapshot;
-            this._unregisterAssetReferences(record);
             if (typeof record.runtime.update === 'function') {
                 const runtime = record.runtime;
                 const generation = record.generation;
@@ -425,11 +424,13 @@ export class ComponentRuntimeManager {
                 if (!isCurrent()) throw new Error('Component runtime was replaced');
                 const resolved = await manager.resolveAsset(record, asset, property, options);
                 if (!isCurrent()) {
-                    manager.grid.modules.get('core.files')?.api
-                        ?.unregisterAssetReference?.(resolved.referenceId);
+                    manager._releaseAssetReference(record, resolved.referenceId);
                     throw new Error('Component runtime was replaced');
                 }
                 return resolved;
+            },
+            releaseAsset(referenceId) {
+                return manager._releaseAssetReference(record, referenceId);
             },
             createBehaviorAPI() {
                 return manager.createBehaviorAPI(record);
@@ -803,37 +804,72 @@ export class ComponentRuntimeManager {
         }
         const files = this.grid.modules.get('core.files');
         if (!files?.api?.ensureBlob) throw new Error('File storage is unavailable');
-        // Runtime generations get distinct references so a slow cleanup from
-        // an old audio/model instance cannot unregister its replacement.
+        const generation = record.generation;
+        const assertCurrent = () => {
+            const componentId = record.component?.id;
+            if (this._destroyed || record.destroyed || record.generation !== generation
+                || record.host?.records?.get(componentId) !== record) {
+                const error = new Error('Component runtime was replaced');
+                error.code = 'COMPONENT_RUNTIME_REPLACED';
+                throw error;
+            }
+        };
+        assertCurrent();
+        // A per-record scope prevents a late resolution from colliding with a
+        // same-ID object/component attachment recreated after undo, restore,
+        // or hot reload. Generations still distinguish runtime rebuilds within
+        // one attachment record.
+        record.assetReferenceScope ||= createStableId('component-runtime');
         record.assetReferenceSequence = (record.assetReferenceSequence || 0) + 1;
         const propertySegment = encodeURIComponent(String(property));
         const referenceId =
-            `component:${record.host.key}:${record.component.id}:${propertySegment}:` +
+            `component:${record.assetReferenceScope}:${record.host.key}:` +
+            `${record.component.id}:${propertySegment}:` +
             `${record.generation}:${record.assetReferenceSequence}`;
         if (!(record.assetReferenceIds instanceof Set)) record.assetReferenceIds = new Set();
         record.assetReferenceIds.add(referenceId);
-        files.api.registerAssetReference?.(referenceId, asset);
-        let blob = await files.api.ensureBlob(null, asset);
-        if (!blob && request && asset.owner && files.api.requestTransfer) {
-            await files.api.requestTransfer(referenceId, asset.owner, { automatic: true });
-            blob = await files.api.ensureBlob(null, asset);
-        }
-        if (!blob) {
-            const error = new Error(`Asset '${asset.name || asset.hash.slice(0, 8)}' is not available locally`);
-            error.code = 'ASSET_UNAVAILABLE';
-            error.assetHash = asset.hash;
+        try {
+            files.api.registerAssetReference?.(referenceId, asset);
+            let blob = await files.api.ensureBlob(null, asset);
+            assertCurrent();
+            if (!blob && request && asset.owner && files.api.requestTransfer) {
+                await files.api.requestTransfer(referenceId, asset.owner, { automatic: true });
+                assertCurrent();
+                blob = await files.api.ensureBlob(null, asset);
+                assertCurrent();
+            }
+            if (!blob) {
+                const error = new Error(
+                    `Asset '${asset.name || asset.hash.slice(0, 8)}' is not available locally`
+                );
+                error.code = 'ASSET_UNAVAILABLE';
+                error.assetHash = asset.hash;
+                throw error;
+            }
+            return { blob, referenceId };
+        } catch (error) {
+            this._releaseAssetReference(record, referenceId);
             throw error;
         }
-        return { blob, referenceId };
+    }
+
+    _releaseAssetReference(record, referenceId) {
+        if (!referenceId || !(record.assetReferenceIds instanceof Set)
+            || !record.assetReferenceIds.has(referenceId)) return false;
+        record.assetReferenceIds.delete(referenceId);
+        try {
+            this.grid.modules.get('core.files')?.api?.unregisterAssetReference?.(referenceId);
+        } catch (error) {
+            console.warn(`[Components] Failed to release asset reference '${referenceId}':`, error);
+        }
+        return true;
     }
 
     _unregisterAssetReferences(record) {
         if (!(record.assetReferenceIds instanceof Set) || !record.assetReferenceIds.size) return;
-        const files = this.grid.modules.get('core.files');
-        for (const referenceId of record.assetReferenceIds) {
-            files?.api?.unregisterAssetReference?.(referenceId);
+        for (const referenceId of [...record.assetReferenceIds]) {
+            this._releaseAssetReference(record, referenceId);
         }
-        record.assetReferenceIds.clear();
     }
 
     refreshAssets(hash = null) {
