@@ -13,13 +13,17 @@ import { createAudioSourceComponentDefinition } from './builtins/AudioSourceComp
 import { createInteractionComponentDefinition } from './builtins/InteractionComponent.js';
 import { createTriggerComponentDefinition } from './builtins/TriggerComponent.js';
 import { createBehaviorComponentDefinition } from './builtins/BehaviorComponent.js';
+import { createSpaceLightingComponentDefinition } from './builtins/SpaceLightingComponent.js';
+import { createSpaceSkyboxComponentDefinition } from './builtins/SpaceSkyboxComponent.js';
 
 const BUILTIN_DEFINITIONS = [
     createModelComponentDefinition,
     createAudioSourceComponentDefinition,
     createInteractionComponentDefinition,
     createTriggerComponentDefinition,
-    createBehaviorComponentDefinition
+    createBehaviorComponentDefinition,
+    createSpaceLightingComponentDefinition,
+    createSpaceSkyboxComponentDefinition
 ];
 
 function normalizeTarget(target, grid) {
@@ -104,18 +108,30 @@ export default {
             }
             if (id === 'core.assets') this.runtime?.suspendTypes('model', 'Asset loader is reloading');
             if (id === 'core.audio') this.runtime?.suspendTypes('audio-source', 'Audio system is reloading');
+            if (id === 'core.scene') {
+                this.runtime?.suspendTypes(
+                    ['space-lighting', 'space-skybox'],
+                    'Scene environment is reloading'
+                );
+            }
             if (id === 'core.files') {
                 this._unbindFileEvents();
-                this.runtime?.suspendTypes(['model', 'audio-source'], 'File storage is reloading');
+                this.runtime?.suspendTypes(
+                    ['model', 'audio-source', 'space-skybox'],
+                    'File storage is reloading'
+                );
             }
             if (id === 'core.spaces') this.runtime?.detachSpaces();
         });
         grid.modules.on('module:loaded', ({ id }) => {
             if (id === 'core.assets') this.runtime?.refreshTypes('model');
             if (id === 'core.audio') this.runtime?.refreshTypes('audio-source');
+            if (id === 'core.scene') {
+                this.runtime?.refreshTypes(['space-lighting', 'space-skybox']);
+            }
             if (id === 'core.files') {
                 this._bindFileEvents();
-                this.runtime?.refreshTypes(['model', 'audio-source']);
+                this.runtime?.refreshTypes(['model', 'audio-source', 'space-skybox']);
             }
             if (id === 'core.spaces') {
                 this.runtime?.syncActiveObjects();

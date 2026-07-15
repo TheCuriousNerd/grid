@@ -397,6 +397,9 @@ export class ComponentRegistry {
 
             if (field.type === 'string' && typeof value !== 'string') {
                 errors.push({ path, message: `${field.label || key} must be text` });
+            } else if (field.type === 'color' &&
+                (typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value))) {
+                errors.push({ path, message: `${field.label || key} must be a six-digit hex color` });
             } else if (field.type === 'number') {
                 if (typeof value !== 'number' || !Number.isFinite(value)) {
                     errors.push({ path, message: `${field.label || key} must be a finite number` });

@@ -11,6 +11,19 @@ import {
 const FILE_VISUAL_METHODS = [
     'supportsAnimationLoop',
     'animationLoops',
+    'supportsAutoplay',
+    'autoplayEnabled',
+    '_setAutoplayState',
+    '_cancelAutoplayAttempt',
+    'applyAutoplay',
+    'retryAutoplayAfterTransfer',
+    'failAutoplayAfterTransfer',
+    '_attemptAutoplay',
+    '_ensureMedia',
+    '_createMedia',
+    '_disposeMediaResources',
+    '_disposeMedia',
+    'togglePlayback',
     'animationSpeed',
     'applyAnimationLoop',
     'supportsBezel',
@@ -46,6 +59,9 @@ export function refreshFileVisualBehavior(entity) {
     if (isLoopableAnimationType(entity.data?.mimeType, entity.data?.name)
         && entity.data.loopAnimation === undefined) {
         entity.data.loopAnimation = false;
+    }
+    if (entity.supportsAutoplay() && entity.data.autoplay === undefined) {
+        entity.data.autoplay = false;
     }
     if (isGifType(entity.data?.mimeType, entity.data?.name)) {
         entity.data.animationSpeed = normalizeAnimationSpeed(entity.data.animationSpeed);
@@ -117,6 +133,41 @@ export default {
             }
         }
         await this.manager.init();
+
+        // Autoplay gets exactly one retry when a remote video's bytes become
+        // available. Keep this manager-owned so live FileEntity instances can
+        // survive a core.files reload and adopt the replacement behavior/API.
+        this._autoplayTransferComplete = (snapshot = {}) => {
+            const fileIds = new Set(snapshot.fileIds || []);
+            if (snapshot.fileId) fileIds.add(snapshot.fileId);
+            for (const fileId of fileIds) {
+                // core.entities may hot-swap while this manager stays live.
+                // Resolve it at delivery time so a transfer never retries an
+                // entity owned by the unloaded registry instance.
+                const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+                if (!refreshFileVisualBehavior(entity)) continue;
+                entity.retryAutoplayAfterTransfer();
+            }
+        };
+        this.manager.on('transfer-complete', this._autoplayTransferComplete);
+        this._autoplayTransferTerminal = (snapshot = {}) => {
+            const fileIds = new Set(snapshot.fileIds || []);
+            if (snapshot.fileId) fileIds.add(snapshot.fileId);
+            for (const fileId of fileIds) {
+                const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+                if (!refreshFileVisualBehavior(entity)) continue;
+                entity.failAutoplayAfterTransfer(snapshot);
+            }
+        };
+        this._autoplayTerminalEvents = [
+            'transfer-failed',
+            'transfer-blocked',
+            'transfer-unavailable',
+            'transfer-cancelled'
+        ];
+        for (const event of this._autoplayTerminalEvents) {
+            this.manager.on(event, this._autoplayTransferTerminal);
+        }
         for (const transfer of previous?.resumeTransfers || []) {
             void this.manager.requestTransfer(
                 transfer.fileId,
@@ -172,6 +223,7 @@ export default {
         this.api.getModelPreviewLimitBytes = this.api.getModelPreviewLimitBytes.bind(this);
         this.api.setDownloadCachePolicy = this.api.setDownloadCachePolicy.bind(this);
         this.api.applyAnimationLoop = this.api.applyAnimationLoop.bind(this);
+        this.api.applyAutoplay = this.api.applyAutoplay.bind(this);
         this.api.applyAnimationSpeed = this.api.applyAnimationSpeed.bind(this);
         this.api.applyBezelVisibility = this.api.applyBezelVisibility.bind(this);
         this.api.on = this.api.on.bind(this);
@@ -200,6 +252,17 @@ export default {
                     }))
             }
             : null;
+        if (this._autoplayTransferComplete) {
+            this.manager?.off?.('transfer-complete', this._autoplayTransferComplete);
+        }
+        this._autoplayTransferComplete = null;
+        if (this._autoplayTransferTerminal) {
+            for (const event of this._autoplayTerminalEvents || []) {
+                this.manager?.off?.(event, this._autoplayTransferTerminal);
+            }
+        }
+        this._autoplayTransferTerminal = null;
+        this._autoplayTerminalEvents = null;
         this.manager?.destroy?.({ reloading });
         this.manager = null;
         this._orientationChanged = null;
@@ -335,6 +398,12 @@ export default {
             if (!refreshFileVisualBehavior(entity)) return false;
             entity.applyAnimationLoop();
             return true;
+        },
+
+        applyAutoplay(fileId) {
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
+            if (!refreshFileVisualBehavior(entity)) return false;
+            return entity.applyAutoplay();
         },
 
         // Speed takes effect in the GIF frame scheduler. Refreshing the

@@ -211,7 +211,7 @@ test('new direct model imports use Auto while world rotation remains zero', asyn
     assert.equal(Object.prototype.hasOwnProperty.call(spawnedData, 'rotation'), false);
 });
 
-test('expanded folder models preserve explicit axis metadata without adding world rotation', async () => {
+test('expanded folders preserve model axes and video playback metadata', async () => {
     const spawned = [];
     const directory = Object.create(DirectoryEntity.prototype);
     directory.id = 'folder-1';
@@ -219,7 +219,15 @@ test('expanded folder models preserve explicit axis metadata without adding worl
     directory.position = new THREE.Vector3();
     directory.children = [
         { cid: 'new', name: 'new.obj', mimeType: 'model/obj', modelUpAxis: 'auto' },
-        { cid: 'legacy', name: 'old.obj', mimeType: 'model/obj' }
+        { cid: 'legacy', name: 'old.obj', mimeType: 'model/obj' },
+        {
+            cid: 'video',
+            name: 'trailer.mp4',
+            mimeType: 'video/mp4',
+            autoplay: true,
+            loopAnimation: true,
+            showBezel: false
+        }
     ];
     directory.childEntities = [];
     directory.grid = {
@@ -240,6 +248,9 @@ test('expanded folder models preserve explicit axis metadata without adding worl
     assert.equal(Object.prototype.hasOwnProperty.call(spawned[0].data, 'rotation'), false);
     assert.equal(spawned[1].data.modelUpAxis, 'auto');
     assert.equal(directory.children[1].modelUpAxis, 'auto');
+    assert.equal(spawned[2].data.autoplay, true);
+    assert.equal(spawned[2].data.loopAnimation, true);
+    assert.equal(spawned[2].data.showBezel, false);
 });
 
 test('inventory capture converts a pure legacy world correction into portable metadata', () => {
@@ -275,6 +286,83 @@ test('inventory capture preserves non-default GIF speed and bezel settings', () 
     });
     assert.equal(meta.animationSpeed, 2);
     assert.equal(meta.showBezel, false);
+});
+
+test('inventory capture and placement round-trip video autoplay', async () => {
+    const entities = new Map();
+    const spawned = [];
+    const commits = [];
+    const source = {
+        id: 'autoplay-source',
+        type: 'core:file',
+        data: {
+            name: 'trailer.mp4',
+            mimeType: 'video/mp4',
+            size: 42,
+            hash: 'c'.repeat(64),
+            autoplay: true,
+            loopAnimation: true,
+            showBezel: false,
+            owner: 'owner'
+        },
+        position: new THREE.Vector3(1, 2, 3),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    entities.set(source.id, source);
+
+    const modules = new Map([
+        ['core.entities', {
+            api: {
+                get: (id) => entities.get(id),
+                remove: (id) => entities.delete(id),
+                spawn: async (type, data) => {
+                    const entity = { id: `placed-${spawned.length + 1}`, type, data };
+                    spawned.push(entity);
+                    entities.set(entity.id, entity);
+                    return entity;
+                }
+            }
+        }],
+        ['core.files', {
+            api: {
+                prepareManifestForCurrentSpace: async (meta) => meta,
+                hasBlobFor: async () => true
+            }
+        }],
+        ['core.permissions', { api: { can: () => true } }],
+        ['core.spaces', {
+            api: {
+                getActiveLayer: () => 0,
+                getContext: () => ({ type: 'personal' }),
+                commitEntityTransform: (id) => commits.push(id)
+            }
+        }],
+        ['core.storage', { api: { saveFile: async () => true } }],
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } }],
+        ['core.ui', { api: { showNotification: () => {} } }]
+    ]);
+    const inventory = new InventoryManager({
+        modules: {
+            get: (id) => modules.get(id),
+            emit: () => {}
+        }
+    });
+
+    const capture = await inventory.captureEntities([source.id]);
+    assert.equal(capture.captured, 1);
+    assert.equal(entities.has(source.id), false);
+    assert.equal(inventory.items[0].autoplay, true);
+
+    const placed = await inventory.placeInWorld(
+        [inventory.items[0].cid], [], { x: 4, y: 5, z: 6 });
+    assert.equal(placed.length, 1);
+    assert.equal(spawned[0].data.autoplay, true);
+    assert.equal(spawned[0].data.loopAnimation, true);
+    assert.equal(spawned[0].data.showBezel, false);
+    assert.deepEqual(spawned[0].data.position, { x: 4, y: 5, z: 6 });
+    assert.deepEqual(commits, [spawned[0].id]);
+    assert.equal(inventory.items.length, 0);
 });
 
 test('animated GIF, WebP, APNG, and AVIF sequences request frame uploads', async () => {

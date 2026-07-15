@@ -235,6 +235,9 @@ export class WorldInteractions {
         this.grid.modules.on('entity:changed', ({ id, entity }) => {
             if (id) this._syncPropertiesWindowTitles(id, entity);
         });
+        this.grid.modules.on('file:autoplay-state-changed', ({ entityId }) => {
+            if (entityId) this._refreshPropertiesWindows(entityId);
+        });
         this.grid.modules.on('world:before-replace', () => this._prepareForWorldReplacement());
 
         // Global shortcuts: Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z / Ctrl+Y redo,
@@ -2038,11 +2041,43 @@ export class WorldInteractions {
             addRow('Loop', loopBox);
         }
 
-        // Image/video surfaces are already double-sided. Hiding their frame
-        // leaves the front texture visible from behind as a flipped view.
         const fileMimeType = entity.type === 'core:file'
             ? resolveMimeType(entity.data?.mimeType, entity.data?.name)
             : '';
+        if (fileMimeType.startsWith('video/')) {
+            const autoplayBox = document.createElement('input');
+            autoplayBox.type = 'checkbox';
+            autoplayBox.checked = entity.data.autoplay === true;
+            autoplayBox.disabled = !canModify;
+            autoplayBox.style.cursor = 'pointer';
+            autoplayBox.title = 'Attempt to play this video once when it appears in the space';
+
+            const state = document.createElement('span');
+            state.style.cssText = 'font-size:10px;line-height:1.2;color:#94a3b8;';
+            const autoplayState = entity.autoplayState || 'idle';
+            if (autoplayState === 'blocked') {
+                state.textContent = 'Blocked — press Play';
+                state.style.color = '#ffb347';
+                state.title = entity.autoplayStatusMessage || 'Browser blocked unmuted autoplay';
+            } else if (autoplayState === 'waiting') {
+                state.textContent = 'Waiting for download';
+            } else if (autoplayState === 'failed') {
+                state.textContent = 'Could not autoplay';
+                state.style.color = '#fca5a5';
+                state.title = entity.autoplayStatusMessage || 'Autoplay failed';
+            }
+
+            autoplayBox.addEventListener('change', () => {
+                entity.data.autoplay = autoplayBox.checked;
+                const applied = this.grid.modules.get('core.files')?.api?.applyAutoplay?.(entity.id);
+                if (!applied) entity.applyAutoplay?.();
+                commitFileProperty('autoplay', autoplayBox.checked, false);
+            });
+            addRow('Autoplay', autoplayBox, state);
+        }
+
+        // Image/video surfaces are already double-sided. Hiding their frame
+        // leaves the front texture visible from behind as a flipped view.
         if (fileMimeType.startsWith('image/') || fileMimeType.startsWith('video/')) {
             const bezelBox = document.createElement('input');
             bezelBox.type = 'checkbox';
@@ -3797,6 +3832,10 @@ export class WorldInteractions {
             );
             if (modelUpAxis) meta.modelUpAxis = modelUpAxis;
             if (data.loopAnimation === true) meta.loopAnimation = true;
+            if (resolveMimeType(data.mimeType, meta.name).startsWith('video/')
+                && data.autoplay === true) {
+                meta.autoplay = true;
+            }
             if (isGifType(data.mimeType, meta.name)
                 && normalizeAnimationSpeed(data.animationSpeed) !== 1) {
                 meta.animationSpeed = normalizeAnimationSpeed(data.animationSpeed);

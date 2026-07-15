@@ -58,6 +58,9 @@ export class FileEntity extends Entity {
         // files as generic binary data. Recover the type from the filename.
         const mimeType = resolveMimeType(this.data.mimeType, this.data.name);
         this.data.mimeType = mimeType;
+        if (mimeType.startsWith('video/') && this.data.autoplay === undefined) {
+            this.data.autoplay = false;
+        }
         if (this.supportsAnimationLoop() && this.data.loopAnimation === undefined) {
             this.data.loopAnimation = false;
         }
@@ -145,6 +148,16 @@ export class FileEntity extends Entity {
         // Animation state
         this.hoverOffset = Math.random() * Math.PI * 2;
         this.transferProgress = 0;
+
+        // Defer until entities.spawn has registered this object. Remote video
+        // autoplay may need to start a transfer, whose FileManager path resolves
+        // the manifest by entity id. The attempt itself remains one-shot.
+        if (this.autoplayEnabled()) {
+            this._autoplayTimer = setTimeout(() => {
+                this._autoplayTimer = null;
+                if (!this._destroyed) this.applyAutoplay();
+            }, 0);
+        }
     }
 
     async createMeshForType(mimeType) {
@@ -753,6 +766,158 @@ export class FileEntity extends Entity {
         return this.data.loopAnimation === true;
     }
 
+    supportsAutoplay() {
+        return resolveMimeType(this.data.mimeType, this.data.name).startsWith('video/');
+    }
+
+    autoplayEnabled() {
+        return this.supportsAutoplay() && this.data.autoplay === true;
+    }
+
+    _setAutoplayState(state = 'idle', message = '') {
+        const nextState = String(state || 'idle');
+        const nextMessage = String(message || '');
+        if (this.autoplayState === nextState && this.autoplayStatusMessage === nextMessage) return;
+        this.autoplayState = nextState;
+        this.autoplayStatusMessage = nextMessage;
+        this.autoplayBlocked = nextState === 'blocked';
+        if (this.mesh?.userData) {
+            this.mesh.userData.autoplayState = nextState;
+            this.mesh.userData.autoplayBlocked = this.autoplayBlocked;
+        }
+        if (this.playOverlay?.material?.color) {
+            this.playOverlay.material.color.setHex(this.autoplayBlocked ? 0xffb347 : 0xffffff);
+        }
+        this.grid?.modules?.emit?.('file:autoplay-state-changed', {
+            entityId: this.id,
+            state: nextState,
+            message: nextMessage
+        });
+    }
+
+    _cancelAutoplayAttempt() {
+        this._autoplayAttemptId = (this._autoplayAttemptId || 0) + 1;
+        this._autoplayRetryAvailable = false;
+        this._autoplayTransferReady = false;
+        this._autoplayDownloadAdmitted = null;
+        this._setAutoplayState('idle');
+    }
+
+    applyAutoplay() {
+        if (!this.supportsAutoplay()) return false;
+        clearTimeout(this._autoplayTimer);
+        this._autoplayTimer = null;
+
+        const attemptId = (this._autoplayAttemptId || 0) + 1;
+        this._autoplayAttemptId = attemptId;
+        this._autoplayRetryAvailable = this.autoplayEnabled();
+        this._autoplayTransferReady = false;
+        this._autoplayDownloadAdmitted = null;
+        if (!this.autoplayEnabled()) {
+            this._setAutoplayState('idle');
+            return true;
+        }
+
+        this._setAutoplayState('attempting');
+        void this._attemptAutoplay(attemptId, { afterTransfer: false });
+        return true;
+    }
+
+    retryAutoplayAfterTransfer() {
+        if (!this.autoplayEnabled() || !this._autoplayRetryAvailable || this._destroyed) return false;
+        const attemptId = this._autoplayAttemptId || 0;
+        if (this.autoplayState === 'attempting') {
+            // A very small/cached transfer can finish before the initial media
+            // lookup reports its miss. Let that attempt consume this signal.
+            this._autoplayTransferReady = true;
+            return true;
+        }
+        if (this.autoplayState !== 'waiting') return false;
+        this._autoplayRetryAvailable = false;
+        this._autoplayTransferReady = false;
+        this._setAutoplayState('attempting');
+        void this._attemptAutoplay(attemptId, { afterTransfer: true });
+        return true;
+    }
+
+    failAutoplayAfterTransfer(snapshot = {}) {
+        if (this._destroyed || !this.autoplayEnabled() || !this._autoplayRetryAvailable ||
+            !['attempting', 'waiting'].includes(this.autoplayState)) return false;
+
+        this._autoplayAttemptId = (this._autoplayAttemptId || 0) + 1;
+        this._autoplayRetryAvailable = false;
+        this._autoplayTransferReady = false;
+        this._autoplayDownloadAdmitted = false;
+        const reason = String(snapshot.error || snapshot.reason || '').trim();
+        this._setAutoplayState('failed', reason
+            ? `Video download failed: ${reason}`
+            : 'Video download did not complete');
+        return true;
+    }
+
+    async _attemptAutoplay(attemptId, { afterTransfer = false } = {}) {
+        if (this._destroyed || !this.autoplayEnabled() || attemptId !== this._autoplayAttemptId) {
+            return false;
+        }
+
+        const ready = await this._ensureMedia({ automatic: true });
+        if (this._destroyed || !this.autoplayEnabled() || attemptId !== this._autoplayAttemptId) {
+            return false;
+        }
+        if (!ready || !this._media?.el) {
+            if (!afterTransfer && this._autoplayTransferReady && this._autoplayRetryAvailable) {
+                this._autoplayRetryAvailable = false;
+                this._autoplayTransferReady = false;
+                return await this._attemptAutoplay(attemptId, { afterTransfer: true });
+            }
+
+            if (this._autoplayDownloadAdmitted === false) {
+                this._autoplayRetryAvailable = false;
+                this._setAutoplayState('failed', 'Automatic video download was not admitted');
+                return false;
+            }
+
+            let bytesAreLocal = this.data.state === 'local';
+            if (!bytesAreLocal && this.data.hash) {
+                try {
+                    bytesAreLocal = await this.grid?.modules?.get('core.files')?.api
+                        ?.hasBlobFor?.(this.data.hash) === true;
+                } catch { /* a missing file module remains a wait/failure state */ }
+            }
+            if (this._destroyed || attemptId !== this._autoplayAttemptId) return false;
+            if (!afterTransfer && !bytesAreLocal) {
+                this._setAutoplayState('waiting', 'Waiting for the video download');
+            } else {
+                this._autoplayRetryAvailable = false;
+                this._setAutoplayState('failed', 'Autoplay could not prepare this video');
+            }
+            return false;
+        }
+
+        this._autoplayRetryAvailable = false;
+        this._autoplayTransferReady = false;
+        try {
+            await this._media.el.play();
+            if (attemptId === this._autoplayAttemptId) this._setAutoplayState('idle');
+            return true;
+        } catch (error) {
+            if (this._destroyed || attemptId !== this._autoplayAttemptId) return false;
+            const policyBlocked = error?.name === 'NotAllowedError' ||
+                /notallowed|user gesture|user interaction/i.test(String(error?.message || error || ''));
+            if (policyBlocked) {
+                this._setAutoplayState('blocked', 'Browser blocked unmuted autoplay; press Play');
+                if (this._autoplayNotifiedAttemptId !== attemptId) {
+                    this._autoplayNotifiedAttemptId = attemptId;
+                    this.grid?.modules?.get('core.ui')?.api?.showNotification?.(
+                        `Autoplay blocked for ${this.data.name || 'video'} — press Play`, 4000);
+                }
+            } else {
+                this._setAutoplayState('failed', error?.message || 'Autoplay failed');
+            }
+            return false;
+        }
+    }
+
     animationSpeed() {
         return normalizeAnimationSpeed(this.data.animationSpeed);
     }
@@ -834,6 +999,9 @@ export class FileEntity extends Entity {
     }
 
     async togglePlayback() {
+        // A deliberate Play/Pause action supersedes any pending automatic
+        // attempt and clears its transient blocked/waiting state.
+        this._cancelAutoplayAttempt();
         if (this.isMediaPlaying()) {
             this._media.el.pause();
             return;
@@ -899,11 +1067,29 @@ export class FileEntity extends Entity {
     // callers (every mousemove of a scrub drag on a not-yet-loaded file,
     // a rapid play/pause) share the one pending setup — dropping them
     // would apply only the first gesture and lose the rest.
-    async _ensureMedia() {
+    async _ensureMedia({ automatic = false } = {}) {
+        if (this._destroyed) return false;
         if (this._media) return true;
+        if (this._mediaPending && !automatic && this._mediaPendingAutomatic) {
+            // A real click must not inherit a policy-limited automatic setup.
+            // Retire that generation and start one user-initiated resolution;
+            // its finally handler is identity-guarded and cannot clear this one.
+            this._mediaSetupId = (this._mediaSetupId || 0) + 1;
+            this._mediaPending = null;
+            this._mediaPendingAutomatic = false;
+        }
         if (!this._mediaPending) {
-            this._mediaPending = this._createMedia()
-                .finally(() => { this._mediaPending = null; });
+            const setupId = (this._mediaSetupId || 0) + 1;
+            this._mediaSetupId = setupId;
+            const pending = this._createMedia({ automatic, setupId });
+            const tracked = pending.finally(() => {
+                if (this._mediaPending === tracked) {
+                    this._mediaPending = null;
+                    this._mediaPendingAutomatic = false;
+                }
+            });
+            this._mediaPending = tracked;
+            this._mediaPendingAutomatic = automatic;
         }
         return this._mediaPending;
     }
@@ -912,12 +1098,26 @@ export class FileEntity extends Entity {
     // scene: audio routes through a PositionalAudio attached to this mesh
     // (proximity falloff — walk away and it fades), video frames stream
     // onto the screen plane.
-    async _createMedia() {
+    async _createMedia({ automatic = false, setupId = this._mediaSetupId } = {}) {
+        const resources = {
+            el: null,
+            url: null,
+            revokeUrl: false,
+            audioNode: null,
+            analyser: null,
+            texture: null,
+            metadataHandler: null
+        };
+        const setupIsCurrent = () => !this._destroyed && setupId === this._mediaSetupId;
         try {
             const files = this.grid?.modules?.get('core.files');
             let url = null;
             let revokeUrl = false;
-            if (this.data.hash && await files?.api?.hasBlobFor?.(this.data.hash)) {
+            const hasStoredBlob = this.data.hash
+                ? await files?.api?.hasBlobFor?.(this.data.hash)
+                : false;
+            if (!setupIsCurrent()) return false;
+            if (hasStoredBlob) {
                 // Stream media from the local HTTP blob store. This preserves
                 // Range requests and avoids materializing a large movie/audio
                 // file as a renderer-owned Blob after a resumed download.
@@ -928,20 +1128,33 @@ export class FileEntity extends Entity {
                     hash: this.data.hash,
                     mimeType: this.data.mimeType
                 });
+                if (!setupIsCurrent()) return false;
                 if (blob) {
                     url = URL.createObjectURL(blob);
                     revokeUrl = true;
+                    resources.url = url;
+                    resources.revokeUrl = true;
                 }
             }
             if (!url) {
-                // Bytes live on a peer — start the download; play again when done.
-                this.grid?.modules?.get('core.ui')?.api?.showNotification?.(
-                    `Downloading ${this.data.name || 'media'}…`, 2500);
-                this.requestTransfer();
+                // Automatic playback participates in the normal automatic-
+                // download queue and policy. A deliberate Play remains a
+                // user-initiated transfer with its existing notification.
+                if (automatic) {
+                    const admitted = await files?.api?.maybeAutoDownload?.(this.id);
+                    if (!setupIsCurrent()) return false;
+                    this._autoplayDownloadAdmitted = admitted === true;
+                } else {
+                    this.grid?.modules?.get('core.ui')?.api?.showNotification?.(
+                        `Downloading ${this.data.name || 'media'}…`, 2500);
+                    void this.requestTransfer();
+                }
                 return false;
             }
-            if (!this.mesh) {
-                if (revokeUrl) URL.revokeObjectURL(url);
+            resources.url = url;
+            resources.revokeUrl = revokeUrl;
+            if (!setupIsCurrent() || !this.mesh) {
+                this._disposeMediaResources(resources);
                 return false;
             }
 
@@ -950,6 +1163,7 @@ export class FileEntity extends Entity {
             if (this.data.state !== 'local') this.updateVisualState('local');
 
             const el = document.createElement(this.mediaKind === 'video' ? 'video' : 'audio');
+            resources.el = el;
             if (!revokeUrl) el.crossOrigin = 'anonymous';
             el.src = url;
             el.preload = 'auto';
@@ -963,6 +1177,7 @@ export class FileEntity extends Entity {
             const listener = this.grid?.modules?.get('core.audio')?.api?.getListener?.();
             if (listener) {
                 audioNode = new THREE.PositionalAudio(listener);
+                resources.audioNode = audioNode;
                 audioNode.setMediaElementSource(el);
                 audioNode.setRefDistance(2);
                 audioNode.setRolloffFactor(1.2);
@@ -972,17 +1187,19 @@ export class FileEntity extends Entity {
                     analyser = new THREE.AudioAnalyser(audioNode, 64);
                 }
             }
+            resources.analyser = analyser;
 
             let texture = null;
             if (this.mediaKind === 'video' && this.screenMesh) {
                 texture = new THREE.VideoTexture(el);
+                resources.texture = texture;
                 texture.colorSpace = THREE.SRGBColorSpace;
                 this.screenMesh.material.map = texture;
                 this.screenMesh.material.color.setHex(0xffffff);
                 this.screenMesh.material.needsUpdate = true;
 
                 // Letterbox: shrink the screen plane to the video's aspect.
-                el.addEventListener('loadedmetadata', () => {
+                const metadataHandler = () => {
                     if (!this.screenMesh || !el.videoWidth || !el.videoHeight) return;
                     const videoAspect = el.videoWidth / el.videoHeight;
                     const frameAspect = 0.88 / 0.495;
@@ -991,32 +1208,51 @@ export class FileEntity extends Entity {
                         Math.min(1, frameAspect / videoAspect),
                         1
                     );
-                });
+                };
+                resources.metadataHandler = metadataHandler;
+                el.addEventListener('loadedmetadata', metadataHandler);
             }
 
-            this._media = { el, url, revokeUrl, audioNode, analyser, texture };
+            if (!setupIsCurrent()) {
+                this._disposeMediaResources(resources);
+                return false;
+            }
+            this._media = resources;
             this.applyVolume();
             return true;
         } catch (e) {
+            if (this._media === resources) this._media = null;
+            this._disposeMediaResources(resources);
             console.warn('[FileEntity] Failed to set up media playback:', e);
             return false;
         }
     }
 
-    _disposeMedia() {
-        if (!this._media) return;
-        const { el, url, revokeUrl, audioNode, texture } = this._media;
-        this._media = null;
-
-        try { el.pause(); } catch (e) { /* already gone */ }
-        el.removeAttribute('src');
-        el.load?.();
-        if (revokeUrl) URL.revokeObjectURL(url);
+    _disposeMediaResources(resources) {
+        if (!resources) return;
+        const { el, url, revokeUrl, audioNode, texture, metadataHandler } = resources;
+        if (el && metadataHandler) el.removeEventListener?.('loadedmetadata', metadataHandler);
+        try { el?.pause?.(); } catch (e) { /* already gone */ }
+        el?.removeAttribute?.('src');
+        el?.load?.();
+        if (revokeUrl && url) URL.revokeObjectURL(url);
         if (audioNode) {
             try { audioNode.disconnect(); } catch (e) { /* not connected */ }
             audioNode.removeFromParent();
         }
+        if (texture && this.screenMesh?.material?.map === texture) {
+            this.screenMesh.material.map = null;
+            this.screenMesh.material.color?.setHex?.(0x05060c);
+            this.screenMesh.material.needsUpdate = true;
+        }
         texture?.dispose();
+    }
+
+    _disposeMedia() {
+        if (!this._media) return;
+        const media = this._media;
+        this._media = null;
+        this._disposeMediaResources(media);
     }
 
     // Spectrum-driven bar heights while playing; a soft travelling wave and
@@ -1634,6 +1870,15 @@ export class FileEntity extends Entity {
 
     onDestroy() {
         this._destroyed = true;
+        clearTimeout(this._autoplayTimer);
+        this._autoplayTimer = null;
+        this._autoplayAttemptId = (this._autoplayAttemptId || 0) + 1;
+        this._autoplayRetryAvailable = false;
+        this._autoplayTransferReady = false;
+        this._autoplayDownloadAdmitted = null;
+        this._mediaSetupId = (this._mediaSetupId || 0) + 1;
+        this._mediaPending = null;
+        this._mediaPendingAutomatic = false;
         clearTimeout(this._autoDownloadTimer);
         this._autoDownloadTimer = null;
         this._previewReloadPending = false;

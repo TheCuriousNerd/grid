@@ -211,7 +211,7 @@ export class ComponentEditor {
             .ce-btn:disabled, .ce-field input:disabled, .ce-field select:disabled, .ce-field textarea:disabled { opacity:.45;cursor:not-allowed; }
             .ce-add-panel { padding:9px;border:1px solid rgba(99,102,241,.3);border-radius:9px;background:rgba(15,23,42,.75); }
             .ce-search, .ce-input, .ce-select, .ce-textarea { box-sizing:border-box;width:100%;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:#111827;color:#f8fafc;padding:6px 8px;font:inherit; }
-            .ce-search:focus, .ce-input:focus, .ce-select:focus, .ce-textarea:focus { outline:2px solid rgba(129,140,248,.55);outline-offset:1px; }
+            .ce-search:focus, .ce-input:focus, .ce-select:focus, .ce-textarea:focus, .ce-color:focus { outline:2px solid rgba(129,140,248,.55);outline-offset:1px; }
             .ce-category { margin-top:9px; }
             .ce-category-title { color:#94a3b8;text-transform:uppercase;letter-spacing:.08em;font-size:9px;font-weight:700;margin:0 0 5px; }
             .ce-definition { display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:7px;border-radius:6px; }
@@ -246,6 +246,8 @@ export class ComponentEditor {
             .ce-field-label { color:#cbd5e1;font-size:11px; }
             .ce-field-description { grid-column:2;color:#64748b;font-size:9px;margin-top:-2px; }
             .ce-checkbox { justify-self:start;accent-color:#6366f1; }
+            .ce-color { box-sizing:border-box;width:100%;height:32px;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:#111827;padding:3px;cursor:pointer; }
+            .ce-color:disabled { opacity:.45;cursor:not-allowed; }
             .ce-asset-control { display:flex;flex-direction:column;gap:6px;min-width:0; }
             .ce-asset-current { display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0; }
             .ce-asset-name { min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e2e8f0; }
@@ -780,6 +782,13 @@ export class ComponentEditor {
             control.checked = value === true;
             control.disabled = this.readOnly;
             control.addEventListener('change', () => this._setProperty(component, key, control.checked));
+        } else if (type === 'color') {
+            control = document.createElement('input');
+            control.type = 'color';
+            control.className = 'ce-color';
+            control.value = /^#[0-9a-f]{6}$/i.test(String(value || '')) ? value : '#000000';
+            control.disabled = this.readOnly;
+            control.addEventListener('change', () => this._setProperty(component, key, control.value));
         } else if (type === 'number' || type === 'integer') {
             control = document.createElement('input');
             control.type = 'number';
@@ -1271,6 +1280,12 @@ export class ComponentEditor {
             control.className = 'ce-checkbox';
             control.checked = value === true;
             control.addEventListener('change', () => onChange(control.checked));
+        } else if (type === 'color') {
+            control = document.createElement('input');
+            control.type = 'color';
+            control.className = 'ce-color';
+            control.value = /^#[0-9a-f]{6}$/i.test(String(value || '')) ? value : '#000000';
+            control.addEventListener('change', () => onChange(control.value));
         } else if (type === 'number' || type === 'integer') {
             control = document.createElement('input');
             control.type = 'number';
