@@ -272,6 +272,8 @@ export default {
         this.api.listLayers = this.api.listLayers.bind(this);
         this.api.getActiveLayer = this.api.getActiveLayer.bind(this);
         this.api.getActiveEntityIds = this.api.getActiveEntityIds.bind(this);
+        this.api.getSpaceComponents = this.api.getSpaceComponents.bind(this);
+        this.api.commitSpaceComponents = this.api.commitSpaceComponents.bind(this);
         this.api.registerPendingEntity = this.api.registerPendingEntity.bind(this);
         this.api.commitPendingEntity = this.api.commitPendingEntity.bind(this);
         this.api.discardPendingEntity = this.api.discardPendingEntity.bind(this);
@@ -362,6 +364,14 @@ export default {
             return this.manager.getActiveEntityIds();
         },
 
+        getSpaceComponents(layerId, options = {}) {
+            return this.manager.getSpaceComponents(layerId, options);
+        },
+
+        commitSpaceComponents(layerId) {
+            return this.manager.commitSpaceComponents(layerId);
+        },
+
         registerPendingEntity(entityId) {
             return this.manager.registerPendingEntity(entityId);
         },
@@ -448,8 +458,8 @@ export default {
         },
 
         // Persist + sync an entity transform changed locally (move tool)
-        commitEntityTransform(entityId) {
-            this.manager.commitEntityTransform(entityId);
+        commitEntityTransform(entityId, options = {}) {
+            this.manager.commitEntityTransform(entityId, options);
         },
 
         // Get startup preference (plaza or layer0)

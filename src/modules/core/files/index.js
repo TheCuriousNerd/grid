@@ -85,6 +85,9 @@ export default {
         const previous = ctx?.previousState;
         if (previous) {
             if (previous.files) this.manager.files = previous.files;
+            if (previous.assetReferences instanceof Map) {
+                this.manager.assetReferences = previous.assetReferences;
+            }
             if (previous.blobsByHash) this.manager.blobsByHash = previous.blobsByHash;
             if (previous.metrics) this.manager.metrics = previous.metrics;
             if (previous.policy) this.manager.policy = previous.policy;
@@ -145,6 +148,8 @@ export default {
         this.api.ensureBlob = this.api.ensureBlob.bind(this);
         this.api.openLocalFile = this.api.openLocalFile.bind(this);
         this.api.getFileInfo = this.api.getFileInfo.bind(this);
+        this.api.registerAssetReference = this.api.registerAssetReference.bind(this);
+        this.api.unregisterAssetReference = this.api.unregisterAssetReference.bind(this);
         this.api.hasBlobFor = this.api.hasBlobFor.bind(this);
         this.api.getLocalStorageStatus = this.api.getLocalStorageStatus.bind(this);
         this.api.prepareManifestForCurrentSpace =
@@ -178,6 +183,7 @@ export default {
         const state = reloading && this.manager
             ? {
                 files: this.manager.files,
+                assetReferences: this.manager.assetReferences,
                 blobsByHash: this.manager.blobsByHash,
                 metrics: this.manager.metrics,
                 policy: this.manager.policy,
@@ -228,6 +234,14 @@ export default {
         // Get file metadata
         getFileInfo(fileId) {
             return this.manager.getFileInfo(fileId);
+        },
+
+        registerAssetReference(referenceId, manifest) {
+            return this.manager.registerAssetReference(referenceId, manifest);
+        },
+
+        unregisterAssetReference(referenceId) {
+            return this.manager.unregisterAssetReference(referenceId);
         },
 
         // Whether the bytes for a content hash are held locally (memory or disk)

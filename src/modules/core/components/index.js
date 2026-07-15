@@ -1,0 +1,459 @@
+import {
+    ComponentRegistry,
+    cloneComponentInstances,
+    cloneJSON
+} from './ComponentRegistry.js';
+import { BehaviorRegistry } from './BehaviorRegistry.js';
+import { ComponentRuntimeManager } from './ComponentRuntimeManager.js';
+import { createModelComponentDefinition } from './builtins/ModelComponent.js';
+import { createAudioSourceComponentDefinition } from './builtins/AudioSourceComponent.js';
+import { createInteractionComponentDefinition } from './builtins/InteractionComponent.js';
+import { createTriggerComponentDefinition } from './builtins/TriggerComponent.js';
+import { createBehaviorComponentDefinition } from './builtins/BehaviorComponent.js';
+
+const BUILTIN_DEFINITIONS = [
+    createModelComponentDefinition,
+    createAudioSourceComponentDefinition,
+    createInteractionComponentDefinition,
+    createTriggerComponentDefinition,
+    createBehaviorComponentDefinition
+];
+
+function normalizeTarget(target, grid) {
+    if (typeof target === 'string') return { kind: 'object', id: target };
+    if (!target || typeof target !== 'object') return null;
+    if (target.kind === 'object' && typeof target.id === 'string' && target.id) {
+        return { kind: 'object', id: target.id };
+    }
+    if (target.kind === 'space') {
+        const activeLayer = grid.modules.get('core.spaces')?.api?.getActiveLayer?.();
+        const id = target.id === undefined || target.id === null
+            ? activeLayer
+            : Number(target.id);
+        if (!Number.isFinite(id) || id !== activeLayer) return null;
+        return { kind: 'space', id: String(id) };
+    }
+    return null;
+}
+
+export default {
+    async onLoad(grid, ctx) {
+        this.grid = grid;
+        this._unloading = false;
+        console.log('core.components loading...');
+        const previous = ctx?.previousState || {};
+        this.registry = new ComponentRegistry(previous.definitions);
+        this.behaviors = new BehaviorRegistry(previous.behaviors);
+        this.runtime = new ComponentRuntimeManager(grid, this.registry, this.behaviors, this);
+
+        for (const createDefinition of BUILTIN_DEFINITIONS) {
+            this.registry.register(createDefinition(), {
+                owner: grid.moduleId,
+                replace: true
+            });
+        }
+
+        for (const key of Object.keys(this.api)) {
+            if (typeof this.api[key] === 'function') this.api[key] = this.api[key].bind(this);
+        }
+
+        grid.modules.on('entity:spawned', ({ entity }) => this.runtime?.attachObject(entity));
+        grid.modules.on('entity:removed', ({ id }) => this.runtime?.detachObject(id));
+        // Objects are constructed before SpaceManager assigns their layer.
+        // A newly spawned object can therefore be (correctly) skipped by the
+        // active-layer gate on entity:spawned. Reconcile once pending/final
+        // membership is known so clones, imports, and remote spawns activate
+        // their components without waiting for a later layer change.
+        grid.modules.on('entity:changed', ({ id, entity, reason } = {}) => {
+            if (reason !== 'pending-layer-membership' && reason !== 'layer-membership') return;
+            this.runtime?.reconcileObject(entity || id);
+        });
+        for (const event of [
+            'space:loaded', 'layer:changed', 'context:changed',
+            'space:components-changed', 'world:replaced'
+        ]) {
+            grid.modules.on(event, () => {
+                this.runtime?.syncActiveObjects();
+                this.runtime?.syncActiveSpace();
+            });
+        }
+        grid.modules.on('module:unloaded', ({ id }) => {
+            const removedTypes = this.registry?.purgeByOwner(id) || [];
+            const removedBehaviors = this.behaviors?.purgeByOwner(id) || [];
+            if (removedTypes.length) this._reconcileAll();
+            if (removedBehaviors.length) this.runtime?.refreshBehaviorTypes(removedBehaviors);
+        });
+        grid.modules.on('module:before-unload', ({ id }) => {
+            const ownedTypes = [...(this.registry?.definitions || [])]
+                .filter(([, entry]) => entry?.owner === id)
+                .map(([type]) => type);
+            if (ownedTypes.length) {
+                this.runtime?.suspendTypes(ownedTypes, `${id} is unloading`);
+            }
+            const ownedBehaviors = [...(this.behaviors?.definitions || [])]
+                .filter(([, entry]) => entry?.owner === id)
+                .map(([type]) => type);
+            if (ownedBehaviors.length) {
+                this.runtime?.refreshBehaviorTypes(ownedBehaviors, {
+                    suspend: true,
+                    message: `${id} is unloading`
+                });
+            }
+            if (id === 'core.assets') this.runtime?.suspendTypes('model', 'Asset loader is reloading');
+            if (id === 'core.audio') this.runtime?.suspendTypes('audio-source', 'Audio system is reloading');
+            if (id === 'core.files') {
+                this._unbindFileEvents();
+                this.runtime?.suspendTypes(['model', 'audio-source'], 'File storage is reloading');
+            }
+            if (id === 'core.spaces') this.runtime?.detachSpaces();
+        });
+        grid.modules.on('module:loaded', ({ id }) => {
+            if (id === 'core.assets') this.runtime?.refreshTypes('model');
+            if (id === 'core.audio') this.runtime?.refreshTypes('audio-source');
+            if (id === 'core.files') {
+                this._bindFileEvents();
+                this.runtime?.refreshTypes(['model', 'audio-source']);
+            }
+            if (id === 'core.spaces') {
+                this.runtime?.syncActiveObjects();
+                this.runtime?.syncActiveSpace();
+            }
+        });
+        this._bindFileEvents();
+    },
+
+    onReady() {
+        this.runtime.syncActiveObjects();
+        this.runtime.syncActiveSpace();
+    },
+
+    onUpdate(deltaTime) {
+        this.runtime?.update(deltaTime);
+    },
+
+    onUnload(grid, { reloading } = {}) {
+        this._unloading = true;
+        this._pendingMigrationCommits?.clear?.();
+        this._unbindFileEvents();
+        this.runtime?.destroy();
+        this.runtime = null;
+        if (reloading) {
+            return {
+                definitions: this.registry?.definitions || new Map(),
+                behaviors: this.behaviors?.definitions || new Map()
+            };
+        }
+        this.registry = null;
+        this.behaviors = null;
+    },
+
+    _bindFileEvents() {
+        if (this._onTransferComplete) return;
+        const files = this.grid.modules.get('core.files');
+        if (!files?.api?.on) return;
+        this._onTransferComplete = (info = {}) => {
+            this.runtime?.refreshAssets(info.hash || null);
+        };
+        files.api.on('transfer-complete', this._onTransferComplete);
+    },
+
+    _unbindFileEvents() {
+        if (!this._onTransferComplete) return;
+        this.grid.modules.get('core.files')?.api?.off?.('transfer-complete', this._onTransferComplete);
+        this._onTransferComplete = null;
+    },
+
+    _resolveMutableTarget(rawTarget) {
+        const target = normalizeTarget(rawTarget, this.grid);
+        if (!target) return null;
+        if (target.kind === 'object') {
+            const object = this.grid.modules.get('core.entities')?.api?.get?.(target.id);
+            if (!object?.data) return null;
+            if (!this._canModifyTarget(target, object)) return null;
+            if (!Array.isArray(object.data.components)) object.data.components = [];
+            return { target, host: object, components: object.data.components };
+        }
+        const spaces = this.grid.modules.get('core.spaces');
+        const layerId = Number(target.id);
+        // Plaza-wide configuration has no signed authority model yet. Static
+        // Plaza components may run, but no peer may mutate that shared list.
+        if (layerId === -1) return null;
+        if (!this._canModifyTarget(target, spaces?.manager || null)) return null;
+        const components = spaces?.api?.getSpaceComponents?.(layerId, { mutable: true });
+        if (!Array.isArray(components)) return null;
+        return { target, host: spaces?.manager || null, components };
+    },
+
+    _canModifyTarget(target, host) {
+        const spaces = this.grid.modules.get('core.spaces');
+        const permissions = this.grid.modules.get('core.permissions');
+        const context = spaces?.api?.getContext?.() || { type: 'personal' };
+        const activeLayer = spaces?.api?.getActiveLayer?.() ?? 0;
+
+        if (target.kind === 'object') {
+            const activeIds = spaces?.api?.getActiveEntityIds?.();
+            if (activeIds instanceof Set && !activeIds.has(target.id)) return false;
+            // Visiting-object edits follow the existing optimistic interaction
+            // path. The owner validates entity:modify before accepting and
+            // signing the resulting delta.
+            if (context.type === 'visiting') return true;
+            return permissions?.api?.can?.('entity:modify', {
+                layerId: activeLayer,
+                targetOwnerId: host?.data?.owner
+            }) === true;
+        }
+
+        const layerId = Number(target.id);
+        if (layerId === -1) return false;
+        if (context.type === 'visiting') {
+            const currentUserKey = this.grid.modules.get('core.users')?.api
+                ?.getCurrentUser?.()?.publicKey || null;
+            const adminLevel = permissions?.PermissionLevel?.ADMIN ?? 3;
+            return !!currentUserKey && (permissions?.api?.getLevel?.(
+                currentUserKey,
+                context.targetLayer ?? 0,
+                { ownerPublicKey: context.owner }
+            ) ?? 0) >= adminLevel;
+        }
+        return permissions?.api?.can?.('space:modify', { layerId }) === true;
+    },
+
+    _commitTarget(target) {
+        const spaces = this.grid.modules.get('core.spaces');
+        if (target.kind === 'object') {
+            spaces?.api?.commitEntityTransform?.(target.id, { components: true });
+        } else {
+            spaces?.api?.commitSpaceComponents?.(Number(target.id));
+        }
+        this.grid.modules.emit('component:changed', { target });
+    },
+
+    _queueMigrationCommit(target) {
+        if (!target?.kind || target.id === undefined || target.id === null) return;
+        if (target.kind === 'space' && Number(target.id) === -1) return;
+        if (this.grid.modules.get('core.spaces')?.api?.getContext?.()?.type === 'visiting') return;
+        if (!(this._pendingMigrationCommits instanceof Map)) this._pendingMigrationCommits = new Map();
+        const key = `${target.kind}:${target.id}`;
+        this._pendingMigrationCommits.set(key, { ...target });
+        if (this._migrationCommitQueued) return;
+        this._migrationCommitQueued = true;
+        queueMicrotask(() => {
+            this._migrationCommitQueued = false;
+            if (this._unloading) return;
+            const pending = this._pendingMigrationCommits || new Map();
+            this._pendingMigrationCommits = new Map();
+            for (const migratedTarget of pending.values()) this._commitTarget(migratedTarget);
+        });
+    },
+
+    _reconcileAll() {
+        this.runtime?.syncActiveObjects();
+        this.runtime?.syncActiveSpace();
+    },
+
+    api: {
+        registerDefinition(definition, options = {}) {
+            const dispose = this.registry.register(definition, options);
+            if (!dispose) return null;
+            this._reconcileAll();
+            const registrationGrid = this.grid;
+            let active = true;
+            return () => {
+                if (!active) return false;
+                active = false;
+                const removed = dispose();
+                if (removed) {
+                    const live = registrationGrid.modules.get('core.components');
+                    live?._reconcileAll?.();
+                }
+                return removed;
+            };
+        },
+
+        unregisterDefinition(type, owner = undefined) {
+            const removed = this.registry.unregister(type, owner);
+            if (removed) this._reconcileAll();
+            return removed;
+        },
+
+        registerBehavior(definition, options = {}) {
+            const dispose = this.behaviors.register(definition, options);
+            if (!dispose) return null;
+            this.runtime?.refreshBehaviorTypes(definition.type);
+            const registrationGrid = this.grid;
+            let active = true;
+            return () => {
+                if (!active) return false;
+                active = false;
+                const removed = dispose();
+                if (removed) {
+                    const live = registrationGrid.modules.get('core.components');
+                    live?.runtime?.refreshBehaviorTypes?.(definition.type);
+                }
+                return removed;
+            };
+        },
+
+        listDefinitions(targetKind = null) {
+            return this.registry.list(targetKind);
+        },
+
+        listBehaviors() {
+            return this.behaviors.list();
+        },
+
+        getComponents(rawTarget) {
+            const target = normalizeTarget(rawTarget, this.grid);
+            if (!target) return [];
+            if (target.kind === 'object') {
+                const data = this.grid.modules.get('core.entities')?.api?.get?.(target.id)?.data;
+                return cloneJSON(Array.isArray(data?.components) ? data.components : [], []);
+            }
+            const components = this.grid.modules.get('core.spaces')?.api
+                ?.getSpaceComponents?.(Number(target.id));
+            return cloneJSON(Array.isArray(components) ? components : [], []);
+        },
+
+        async addComponent(rawTarget, type, initialProperties = {}) {
+            let resolved = this._resolveMutableTarget(rawTarget);
+            const definition = this.registry.get(type);
+            if (!resolved || !definition || !definition.targets.includes(resolved.target.kind)) return null;
+            if (!definition.allowMultiple && resolved.components.some((item) => item?.type === type)) {
+                throw new Error(`${definition.displayName} can only be attached once`);
+            }
+            let properties = cloneJSON(initialProperties, {});
+            for (const [key, field] of Object.entries(definition.propertySchema || {})) {
+                if (field.type === 'asset' && properties[key]) {
+                    properties[key] = await this.grid.modules.get('core.files')?.api
+                        ?.prepareManifestForCurrentSpace?.(properties[key]) || properties[key];
+                }
+            }
+            // Asset preparation can outlive a permission grant, layer switch,
+            // or concurrent edit. Resolve the live target again immediately
+            // before mutation instead of retaining its old collection.
+            resolved = this._resolveMutableTarget(resolved.target);
+            if (!resolved) return null;
+            if (!definition.allowMultiple && resolved.components.some((item) => item?.type === type)) {
+                throw new Error(`${definition.displayName} can only be attached once`);
+            }
+            const component = this.registry.create(type, properties, {
+                targetKind: resolved.target.kind
+            });
+            resolved.components.push(component);
+            this.runtime.reconcileTarget(resolved.target);
+            this._commitTarget(resolved.target);
+            return cloneJSON(component, null);
+        },
+
+        removeComponent(rawTarget, componentId) {
+            const resolved = this._resolveMutableTarget(rawTarget);
+            if (!resolved) return false;
+            const index = resolved.components.findIndex((item) => item?.id === componentId);
+            if (index < 0) return false;
+            resolved.components.splice(index, 1);
+            this.runtime.reconcileTarget(resolved.target);
+            this._commitTarget(resolved.target);
+            return true;
+        },
+
+        setComponentEnabled(rawTarget, componentId, enabled) {
+            const resolved = this._resolveMutableTarget(rawTarget);
+            const component = resolved?.components.find((item) => item?.id === componentId);
+            if (!component) return false;
+            const definition = this.registry.get(component.type);
+            if (!definition || component.version !== definition.version) return false;
+            component.enabled = enabled !== false;
+            this.runtime.reconcileTarget(resolved.target);
+            this._commitTarget(resolved.target);
+            return true;
+        },
+
+        async setComponentProperty(rawTarget, componentId, property, value) {
+            let resolved = this._resolveMutableTarget(rawTarget);
+            let component = resolved?.components.find((item) => item?.id === componentId);
+            if (!component || typeof property !== 'string' || !property) return false;
+            const definition = this.registry.get(component.type);
+            if (!definition || component.version !== definition.version) return false;
+            const field = definition?.propertySchema?.[property];
+            if (!field) return false;
+            let preparedValue = cloneJSON(value, value);
+            if (field?.type === 'asset' && preparedValue) {
+                preparedValue = await this.grid.modules.get('core.files')?.api
+                    ?.prepareManifestForCurrentSpace?.(preparedValue) || preparedValue;
+            }
+            const errors = this.registry.validateProperty(component.type, property, preparedValue);
+            if (errors.length) throw new Error(errors.map((error) => error.message).join('; '));
+            resolved = this._resolveMutableTarget(resolved.target);
+            component = resolved?.components.find((item) => item?.id === componentId);
+            if (!component || component.type !== definition.type
+                || component.version !== definition.version) return false;
+            if (!component.properties || typeof component.properties !== 'object'
+                || Array.isArray(component.properties)) {
+                component.properties = {};
+            }
+            component.properties[property] = preparedValue;
+            this.runtime.reconcileTarget(resolved.target);
+            this._commitTarget(resolved.target);
+            return true;
+        },
+
+        validateComponent(component, targetKind = null) {
+            return this.registry.validate(component, targetKind);
+        },
+
+        getComponentStatus(rawTarget, componentId) {
+            const target = normalizeTarget(rawTarget, this.grid);
+            return target
+                ? this.runtime.getStatus(target, componentId)
+                : { state: 'missing', message: 'Target is unavailable' };
+        },
+
+        // Alias used by the editor contract and plugin code written against
+        // the shorter status name during the initial component rollout.
+        getStatus(rawTarget, componentId) {
+            return this.api.getComponentStatus(rawTarget, componentId);
+        },
+
+        attachObject(object) {
+            return this.runtime.attachObject(object);
+        },
+
+        detachObject(objectId) {
+            return this.runtime.detachObject(objectId);
+        },
+
+        reconcileObject(objectOrId) {
+            return this.runtime.reconcileObject(objectOrId);
+        },
+
+        dispatchObjectEvent(objectId, eventName, payload = {}) {
+            return this.runtime.dispatchObjectEvent(objectId, eventName, payload);
+        },
+
+        invokeComponentAction(componentId, actionName, args = {}) {
+            return this.runtime.invokeComponentAction(componentId, actionName, args);
+        },
+
+        getInteraction(objectId) {
+            const object = this.grid.modules.get('core.entities')?.api?.get?.(objectId);
+            const component = object?.data?.components?.find?.((item) => {
+                if (item?.type !== 'interaction' || item.enabled === false) return false;
+                const prepared = this.registry.prepare(item, 'object');
+                return prepared.known && !prepared.unsupportedVersion && prepared.errors.length === 0;
+            });
+            if (!component) return null;
+            return {
+                componentId: component.id,
+                prompt: String(component.properties?.prompt || 'Interact')
+            };
+        },
+
+        collectAssetReferences(options = {}) {
+            return this.runtime.collectAssetReferences(options);
+        },
+
+        cloneComponents(components) {
+            return cloneComponentInstances(components);
+        }
+    }
+};

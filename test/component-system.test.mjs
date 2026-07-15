@@ -1,0 +1,1423 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import * as THREE from 'three';
+
+import {
+    ComponentRegistry,
+    cloneComponentInstances
+} from '../src/modules/core/components/ComponentRegistry.js';
+import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
+import CoreComponents from '../src/modules/core/components/index.js';
+import { BehaviorRegistry } from '../src/modules/core/components/BehaviorRegistry.js';
+import { createInteractionComponentDefinition } from '../src/modules/core/components/builtins/InteractionComponent.js';
+import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
+import { createBehaviorComponentDefinition } from '../src/modules/core/components/builtins/BehaviorComponent.js';
+import { AudioSourceComponentRuntime } from '../src/modules/core/components/builtins/AudioSourceComponent.js';
+import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
+import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+import { canModifySpaceComponents } from '../src/modules/core/ui/SpaceMap.js';
+
+function waitForAsyncWork(turns = 8) {
+    let promise = Promise.resolve();
+    for (let index = 0; index < turns; index++) {
+        promise = promise.then(() => new Promise((resolve) => setImmediate(resolve)));
+    }
+    return promise;
+}
+
+function createRuntimeHarness(registry, {
+    activeIds = null,
+    behaviorRegistry = { get: () => null }
+} = {}) {
+    const entities = new Map();
+    const emitted = [];
+    const mutations = [];
+    let runtime;
+
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.entities') {
+                    return { api: { get: (objectId) => entities.get(objectId) || null } };
+                }
+                if (id === 'core.spaces' && activeIds instanceof Set) {
+                    return { api: { getActiveEntityIds: () => activeIds } };
+                }
+                return null;
+            },
+            emit(event, payload) {
+                emitted.push({ event, payload: structuredClone(payload) });
+            }
+        }
+    };
+
+    const module = {
+        api: {
+            setComponentEnabled(target, componentId, enabled) {
+                const object = entities.get(target.id);
+                const component = object?.data?.components?.find((item) => item.id === componentId);
+                if (!component) return false;
+                component.enabled = enabled;
+                mutations.push({ operation: 'enabled', target: { ...target }, componentId, enabled });
+                runtime.reconcileObject(object);
+                return true;
+            },
+            setComponentProperty(target, componentId, property, value) {
+                const object = entities.get(target.id);
+                const component = object?.data?.components?.find((item) => item.id === componentId);
+                if (!component) return false;
+                component.properties[property] = structuredClone(value);
+                mutations.push({ operation: 'property', target: { ...target }, componentId, property, value });
+                runtime.reconcileObject(object);
+                return true;
+            }
+        }
+    };
+
+    runtime = new ComponentRuntimeManager(grid, registry, behaviorRegistry, module);
+    return { runtime, grid, module, entities, emitted, mutations };
+}
+
+test('component registry applies defaults and validates schema metadata', () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'test-meter',
+        version: 1,
+        displayName: 'Test Meter',
+        targets: ['object'],
+        allowMultiple: false,
+        defaultProperties: {
+            label: 'Meter',
+            level: 4,
+            active: true,
+            mode: 'quiet'
+        },
+        propertySchema: {
+            label: { type: 'string', required: true },
+            level: { type: 'number', min: 0, max: 10 },
+            active: { type: 'boolean' },
+            mode: { type: 'enum', options: ['quiet', 'loud'] }
+        }
+    }, { owner: 'test' });
+
+    const component = registry.create('test-meter', { level: 7 }, {
+        id: 'meter-1',
+        targetKind: 'object'
+    });
+    assert.deepEqual(component, {
+        id: 'meter-1',
+        type: 'test-meter',
+        version: 1,
+        enabled: true,
+        properties: {
+            label: 'Meter',
+            level: 7,
+            active: true,
+            mode: 'quiet'
+        }
+    });
+
+    const invalid = registry.prepare({
+        ...component,
+        properties: { label: '', level: 11, active: 'yes', mode: 'other' }
+    }, 'object');
+    assert.deepEqual(invalid.errors.map((error) => error.path), [
+        'properties.label',
+        'properties.level',
+        'properties.active',
+        'properties.mode'
+    ]);
+
+    const wrongTarget = registry.prepare(component, 'space');
+    assert.match(wrongTarget.errors[0].message, /cannot be attached to a space/);
+});
+
+test('component registry migrates configuration one version at a time', () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'migrating-note',
+        version: 3,
+        displayName: 'Migrating Note',
+        targets: ['object'],
+        defaultProperties: { color: 'blue' },
+        propertySchema: {
+            text: { type: 'string', required: true },
+            color: { type: 'string' },
+            pinned: { type: 'boolean' }
+        },
+        migrations: {
+            1(component) {
+                const { caption, ...properties } = component.properties;
+                return {
+                    ...component,
+                    version: 2,
+                    properties: { ...properties, text: caption }
+                };
+            },
+            2(component) {
+                return {
+                    ...component,
+                    version: 3,
+                    properties: { ...component.properties, pinned: false }
+                };
+            }
+        }
+    });
+
+    const prepared = registry.prepare({
+        id: 'note-1',
+        type: 'migrating-note',
+        version: 1,
+        enabled: true,
+        properties: { caption: 'Hello' }
+    }, 'object');
+
+    assert.equal(prepared.migrated, true);
+    assert.equal(prepared.unsupportedVersion, false);
+    assert.equal(prepared.component.version, 3);
+    assert.deepEqual(prepared.component.properties, {
+        color: 'blue',
+        text: 'Hello',
+        pinned: false
+    });
+    assert.deepEqual(prepared.errors, []);
+});
+
+test('a failed component migration preserves the original record and reports a local error', () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'fragile-note',
+        version: 2,
+        displayName: 'Fragile Note',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {},
+        migrations: {
+            1() {
+                throw new Error('plugin upgrade failed');
+            }
+        }
+    });
+    const original = {
+        id: 'fragile-1',
+        type: 'fragile-note',
+        version: 1,
+        enabled: true,
+        properties: { opaque: { keep: true } }
+    };
+
+    const prepared = registry.prepare(original, 'object');
+    assert.equal(prepared.migrated, false);
+    assert.deepEqual(prepared.component, original);
+    assert.notEqual(prepared.component, original);
+    assert.match(prepared.errors[0].message, /plugin upgrade failed/);
+});
+
+test('malformed known records and partial migrations are preserved instead of normalized away', () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'strict-note',
+        version: 2,
+        displayName: 'Strict Note',
+        targets: ['object'],
+        defaultProperties: { fallback: true },
+        propertySchema: {},
+        migrations: {
+            1() { return { version: 2 }; }
+        }
+    });
+
+    const malformed = {
+        id: 7,
+        type: 'strict-note',
+        version: '1',
+        enabled: 'false',
+        properties: []
+    };
+    const invalid = registry.prepare(malformed, 'object');
+    assert.deepEqual(invalid.component, malformed);
+    assert.deepEqual(invalid.errors.map((error) => error.path), [
+        'id', 'version', 'enabled', 'properties'
+    ]);
+
+    const original = {
+        id: 'stable-note',
+        type: 'strict-note',
+        version: 1,
+        enabled: false,
+        properties: { valuable: 42 }
+    };
+    const partial = registry.prepare(original, 'object');
+    assert.equal(partial.migrated, false);
+    assert.deepEqual(partial.component, original);
+    assert.match(partial.errors[0].message, /stable component ID|incomplete component configuration/);
+});
+
+test('unknown component records are preserved byte-for-byte at the JSON level', () => {
+    const registry = new ComponentRegistry();
+    const unknown = {
+        id: 'plugin-component-9',
+        type: 'ext.example:future-capability',
+        version: 12,
+        enabled: false,
+        properties: {
+            opaque: { nested: [1, 2, { keep: true }] },
+            customField: 'do not discard'
+        },
+        extensionMetadata: { owner: 'example-plugin' }
+    };
+
+    const prepared = registry.prepare(unknown, 'object');
+    assert.equal(prepared.known, false);
+    assert.deepEqual(prepared.errors, []);
+    assert.deepEqual(prepared.component, unknown);
+    assert.notEqual(prepared.component, unknown);
+});
+
+test('external registration disposers reconcile the live component module after reload', () => {
+    const definitions = new ComponentRegistry();
+    const behaviors = new BehaviorRegistry();
+    let liveReconciles = 0;
+    const refreshedBehaviors = [];
+    const liveModule = {
+        _reconcileAll: () => { liveReconciles++; },
+        runtime: {
+            refreshBehaviorTypes: (type) => refreshedBehaviors.push(type)
+        }
+    };
+    const grid = { modules: { get: (id) => id === 'core.components' ? liveModule : null } };
+    const oldModule = {
+        grid,
+        registry: definitions,
+        behaviors,
+        _reconcileAll() {}
+    };
+    const dispose = CoreComponents.api.registerDefinition.call(oldModule, {
+        type: 'external:reload-probe',
+        version: 1,
+        displayName: 'Reload Probe',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {}
+    }, { owner: 'ext.reload' });
+    assert.ok(definitions.get('external:reload-probe'));
+    assert.equal(dispose(), true);
+    assert.equal(definitions.get('external:reload-probe'), null);
+    assert.equal(liveReconciles, 1);
+    assert.equal(dispose(), false);
+
+    const disposeBehavior = CoreComponents.api.registerBehavior.call(oldModule, {
+        type: 'external:reload-behavior'
+    }, { owner: 'ext.reload' });
+    assert.ok(behaviors.get('external:reload-behavior'));
+    refreshedBehaviors.length = 0;
+    assert.equal(disposeBehavior(), true);
+    assert.equal(behaviors.get('external:reload-behavior'), null);
+    assert.deepEqual(refreshedBehaviors, ['external:reload-behavior']);
+});
+
+test('duplicating component configuration regenerates IDs and remaps self targets', () => {
+    let sequence = 0;
+    const source = [
+        {
+            id: 'audio-original',
+            type: 'audio-source',
+            version: 1,
+            enabled: true,
+            properties: { volume: 0.5 }
+        },
+        {
+            id: 'trigger-original',
+            type: 'trigger',
+            version: 1,
+            enabled: true,
+            properties: {
+                event: 'interact',
+                actions: [{
+                    id: 'action-original',
+                    type: 'toggle-audio',
+                    target: {
+                        kind: 'component',
+                        objectId: 'self',
+                        componentId: 'audio-original'
+                    }
+                }, {
+                    id: 'external-action',
+                    type: 'toggle-audio',
+                    target: {
+                        kind: 'component',
+                        objectId: 'another-object',
+                        componentId: 'audio-original'
+                    }
+                }]
+            }
+        }
+    ];
+
+    const clone = cloneComponentInstances(source, () => `copy-${++sequence}`);
+    assert.equal(clone[0].id, 'copy-1');
+    assert.equal(clone[1].id, 'copy-2');
+    assert.equal(clone[1].properties.actions[0].id, 'copy-3');
+    assert.equal(clone[1].properties.actions[0].target.componentId, 'copy-1');
+    assert.equal(clone[1].properties.actions[1].target.componentId, 'audio-original');
+    assert.deepEqual(source[1].properties.actions[0].target.componentId, 'audio-original');
+});
+
+test('component asset reference IDs encode plugin property names unambiguously', () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'asset-id-probe',
+        version: 1,
+        displayName: 'Asset ID Probe',
+        targets: ['object'],
+        defaultProperties: { asset: null, 'asset:3:2': null },
+        propertySchema: {
+            asset: { type: 'asset' },
+            'asset:3:2': { type: 'asset' }
+        }
+    });
+    const harness = createRuntimeHarness(registry);
+    const object = {
+        id: 'asset-id-object',
+        data: { components: [registry.create('asset-id-probe', {
+            asset: { hash: 'a'.repeat(64), owner: 'owner' },
+            'asset:3:2': { hash: 'b'.repeat(64), owner: 'owner' }
+        }, { id: 'asset-id-component', targetKind: 'object' })] }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    const ids = harness.runtime.collectAssetReferences().map((reference) => reference.id);
+    assert.equal(new Set(ids).size, 2);
+    assert.equal(ids.some((id) => id.endsWith(':asset')), true);
+    assert.equal(ids.some((id) => id.endsWith(':asset%3A3%3A2')), true);
+    harness.runtime.destroy();
+});
+
+test('runtime reconciliation attaches, disables, re-enables, removes, and cleans up components', async () => {
+    const registry = new ComponentRegistry();
+    const lifecycle = { starts: 0, destroys: 0, frames: 0 };
+    registry.register({
+        type: 'lifecycle-probe',
+        version: 1,
+        displayName: 'Lifecycle Probe',
+        targets: ['object'],
+        defaultProperties: { configured: 'persisted' },
+        propertySchema: { configured: { type: 'string' } },
+        createRuntime() {
+            return {
+                needsUpdate: true,
+                localState: { cachedValue: 99 },
+                start() {
+                    lifecycle.starts++;
+                },
+                updateFrame() {
+                    lifecycle.frames++;
+                },
+                destroy() {
+                    lifecycle.destroys++;
+                }
+            };
+        }
+    });
+
+    const harness = createRuntimeHarness(registry);
+    const object = { id: 'object-1', data: { name: 'Probe', components: [] } };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+
+    object.data.components.push(registry.create('lifecycle-probe', {}, {
+        id: 'probe-1',
+        targetKind: 'object'
+    }));
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    assert.equal(lifecycle.starts, 1);
+    harness.runtime.update(1 / 60);
+    assert.equal(lifecycle.frames, 1);
+
+    const serialized = JSON.parse(JSON.stringify(object.data));
+    assert.deepEqual(serialized.components[0].properties, { configured: 'persisted' });
+    assert.equal(JSON.stringify(serialized).includes('cachedValue'), false);
+    assert.equal(JSON.stringify(serialized).includes('localState'), false);
+
+    object.data.components[0].enabled = false;
+    harness.runtime.reconcileObject(object);
+    assert.equal(lifecycle.destroys, 1);
+    harness.runtime.update(1 / 60);
+    assert.equal(lifecycle.frames, 1, 'disabled components do no frame work');
+
+    object.data.components[0].enabled = true;
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    assert.equal(lifecycle.starts, 2);
+
+    object.data.components.splice(0, 1);
+    harness.runtime.reconcileObject(object);
+    assert.equal(lifecycle.destroys, 2);
+    assert.equal(harness.runtime.getRecord('probe-1'), null);
+
+    harness.runtime.destroy();
+    assert.equal(lifecycle.destroys, 2, 'removed runtimes are not destroyed twice');
+});
+
+test('an object activates components after its active-space membership is established', async () => {
+    const registry = new ComponentRegistry();
+    let starts = 0;
+    registry.register({
+        type: 'membership-probe',
+        version: 1,
+        displayName: 'Membership Probe',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {},
+        createRuntime() {
+            return { start() { starts++; } };
+        }
+    });
+    const activeIds = new Set();
+    const harness = createRuntimeHarness(registry, { activeIds });
+    const object = {
+        id: 'joining-object',
+        data: {
+            components: [registry.create('membership-probe', {}, {
+                id: 'membership-1', targetKind: 'object'
+            })]
+        }
+    };
+    harness.entities.set(object.id, object);
+
+    assert.equal(harness.runtime.attachObject(object), null);
+    await waitForAsyncWork();
+    assert.equal(starts, 0, 'hidden or unassigned objects do no runtime work');
+
+    activeIds.add(object.id);
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    assert.equal(starts, 1);
+    harness.runtime.destroy();
+});
+
+test('cross-object component ID repair preserves a self-targeting trigger', async () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'target-probe',
+        version: 1,
+        displayName: 'Target Probe',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {},
+        createRuntime() { return {}; }
+    });
+    registry.register(createTriggerComponentDefinition());
+    const harness = createRuntimeHarness(registry);
+    const first = {
+        id: 'collision-a',
+        data: { components: [registry.create('target-probe', {}, {
+            id: 'shared-component-id', targetKind: 'object'
+        })] }
+    };
+    const second = {
+        id: 'collision-b',
+        data: { components: [
+            registry.create('target-probe', {}, {
+                id: 'shared-component-id', targetKind: 'object'
+            }),
+            registry.create('trigger', {
+                event: 'interact',
+                actions: [{
+                    id: 'collision-action',
+                    type: 'enable-component',
+                    target: {
+                        kind: 'component',
+                        objectId: 'self',
+                        componentId: 'shared-component-id'
+                    }
+                }]
+            }, { id: 'collision-trigger', targetKind: 'object' })
+        ] }
+    };
+    harness.entities.set(first.id, first);
+    harness.entities.set(second.id, second);
+    harness.runtime.attachObject(first);
+    harness.runtime.attachObject(second);
+    const repairedId = second.data.components[0].id;
+    assert.notEqual(repairedId, 'shared-component-id');
+    assert.equal(second.data.components[1].properties.actions[0].target.componentId, repairedId);
+    harness.runtime.destroy();
+});
+
+test('a failed component start never receives frame updates', async () => {
+    const registry = new ComponentRegistry();
+    let frames = 0;
+    let destroys = 0;
+    registry.register({
+        type: 'failing-start',
+        version: 1,
+        displayName: 'Failing Start',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {},
+        createRuntime() {
+            return {
+                needsUpdate: true,
+                async start() { throw new Error('startup failed'); },
+                updateFrame() { frames++; },
+                destroy() { destroys++; }
+            };
+        }
+    });
+    const harness = createRuntimeHarness(registry);
+    const object = {
+        id: 'failed-start-object',
+        data: { components: [registry.create('failing-start', {}, {
+            id: 'failed-start-component', targetKind: 'object'
+        })] }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+    harness.runtime.update(1 / 60);
+    assert.equal(frames, 0);
+    assert.equal(harness.runtime.getStatus(
+        { kind: 'object', id: object.id }, 'failed-start-component').state, 'error');
+    assert.equal(destroys, 1);
+    harness.runtime.destroy();
+});
+
+test('late event failures and stale contexts cannot poison a replacement runtime', async () => {
+    const registry = new ComponentRegistry();
+    let rejectOldEvent;
+    let firstContext = null;
+    let starts = 0;
+    registry.register({
+        type: 'generation-probe',
+        version: 1,
+        displayName: 'Generation Probe',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {},
+        createRuntime(context) {
+            starts++;
+            if (!firstContext) firstContext = context;
+            return {
+                handleEvent() {
+                    return new Promise((_resolve, reject) => { rejectOldEvent = reject; });
+                }
+            };
+        }
+    });
+    const harness = createRuntimeHarness(registry);
+    const object = {
+        id: 'generation-object',
+        data: { components: [registry.create('generation-probe', {}, {
+            id: 'generation-component', targetKind: 'object'
+        })] }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+    harness.runtime.dispatchObjectEvent(object.id, 'message', { name: 'deferred' });
+
+    object.data.components[0].enabled = false;
+    harness.runtime.reconcileObject(object);
+    object.data.components[0].enabled = true;
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    assert.equal(starts, 2);
+    assert.equal(harness.runtime.getStatus(
+        { kind: 'object', id: object.id }, 'generation-component').state, 'ready');
+
+    firstContext.setStatus('error', 'stale context');
+    rejectOldEvent(new Error('late event failure'));
+    await waitForAsyncWork();
+    assert.equal(harness.runtime.getStatus(
+        { kind: 'object', id: object.id }, 'generation-component').state, 'ready');
+    harness.runtime.destroy();
+});
+
+test('runtime updates reconcile opt-in frame work in both directions', async () => {
+    const registry = new ComponentRegistry();
+    let frames = 0;
+    registry.register({
+        type: 'update-toggle',
+        version: 1,
+        displayName: 'Update Toggle',
+        targets: ['object'],
+        defaultProperties: { active: false },
+        propertySchema: { active: { type: 'boolean' } },
+        createRuntime(context) {
+            return {
+                needsUpdate: false,
+                update(component) { this.needsUpdate = component.properties.active === true; },
+                updateFrame() { frames++; }
+            };
+        }
+    });
+    const harness = createRuntimeHarness(registry);
+    const object = {
+        id: 'update-toggle-object',
+        data: { components: [registry.create('update-toggle', {}, {
+            id: 'update-toggle-component', targetKind: 'object'
+        })] }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+    harness.runtime.update(1 / 60);
+    assert.equal(frames, 0);
+
+    object.data.components[0].properties.active = true;
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    harness.runtime.update(1 / 60);
+    assert.equal(frames, 1);
+
+    object.data.components[0].properties.active = false;
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    harness.runtime.update(1 / 60);
+    assert.equal(frames, 1);
+    harness.runtime.destroy();
+});
+
+test('replacing a component definition rebuilds existing runtimes', async () => {
+    const registry = new ComponentRegistry();
+    const lifecycle = [];
+    const definition = (label) => ({
+        type: 'replaceable-probe',
+        version: 1,
+        displayName: 'Replaceable Probe',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {},
+        createRuntime() {
+            return {
+                start() { lifecycle.push(`${label}:start`); },
+                destroy() { lifecycle.push(`${label}:destroy`); }
+            };
+        }
+    });
+    registry.register(definition('old'), { owner: 'plugin' });
+    const harness = createRuntimeHarness(registry);
+    const object = {
+        id: 'replaceable-object',
+        data: { components: [registry.create('replaceable-probe', {}, {
+            id: 'replaceable-component', targetKind: 'object'
+        })] }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+    registry.register(definition('new'), { owner: 'plugin', replace: true });
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    assert.deepEqual(lifecycle, ['old:start', 'old:destroy', 'new:start']);
+    harness.runtime.destroy();
+});
+
+test('interact triggers target stable audio IDs in authored order and emit messages', async () => {
+    const registry = new ComponentRegistry();
+    const operations = [];
+    const audioState = new Map();
+
+    registry.register(createInteractionComponentDefinition());
+    registry.register({
+        type: 'audio-source',
+        version: 1,
+        displayName: 'Audio Source',
+        targets: ['object'],
+        allowMultiple: true,
+        defaultProperties: { volume: 1 },
+        propertySchema: { volume: { type: 'number', min: 0, max: 1 } },
+        actions: {
+            async toggle(runtime) {
+                operations.push(`${runtime.id}:begin`);
+                await new Promise((resolve) => setImmediate(resolve));
+                runtime.playing = !runtime.playing;
+                audioState.set(runtime.id, runtime.playing);
+                operations.push(`${runtime.id}:end`);
+            }
+        },
+        createRuntime(context) {
+            return {
+                id: context.getComponent().id,
+                playing: false
+            };
+        }
+    });
+    registry.register(createTriggerComponentDefinition());
+
+    const harness = createRuntimeHarness(registry);
+    const object = {
+        id: 'radio-object',
+        data: {
+            components: [
+                registry.create('interaction', { prompt: 'Turn radio on/off' }, {
+                    id: 'interaction-1', targetKind: 'object'
+                }),
+                registry.create('audio-source', { volume: 0.6 }, {
+                    id: 'radio-audio', targetKind: 'object'
+                }),
+                registry.create('audio-source', { volume: 0.2 }, {
+                    id: 'unrelated-audio', targetKind: 'object'
+                }),
+                registry.create('trigger', {
+                    event: 'interact',
+                    actions: [
+                        {
+                            id: 'action-1',
+                            type: 'toggle-audio',
+                            target: {
+                                kind: 'component',
+                                objectId: 'self',
+                                componentId: 'radio-audio'
+                            }
+                        },
+                        {
+                            id: 'action-2',
+                            type: 'toggle-audio',
+                            target: {
+                                kind: 'component',
+                                objectId: 'self',
+                                componentId: 'unrelated-audio'
+                            }
+                        },
+                        {
+                            id: 'action-3',
+                            type: 'emit-message',
+                            target: { kind: 'object', objectId: 'self' },
+                            message: 'radio-toggled',
+                            value: { source: 'test' }
+                        }
+                    ]
+                }, { id: 'trigger-1', targetKind: 'object' })
+            ]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    assert.equal(harness.runtime.dispatchObjectEvent(object.id, 'interact'), true);
+    await waitForAsyncWork(12);
+
+    assert.deepEqual(operations, [
+        'radio-audio:begin',
+        'radio-audio:end',
+        'unrelated-audio:begin',
+        'unrelated-audio:end'
+    ]);
+    assert.equal(audioState.get('radio-audio'), true);
+    assert.equal(audioState.get('unrelated-audio'), true);
+
+    const message = harness.emitted.find((entry) => entry.event === 'component:message');
+    assert.deepEqual(message?.payload, {
+        objectId: object.id,
+        name: 'radio-toggled',
+        payload: { source: 'test' },
+        source: { objectId: object.id, componentId: 'trigger-1' },
+        delivered: true
+    });
+
+    harness.runtime.destroy();
+});
+
+test('an invalid or newer Interaction component cannot authorize trigger execution', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createInteractionComponentDefinition());
+    registry.register(createTriggerComponentDefinition());
+    const harness = createRuntimeHarness(registry);
+    const object = {
+        id: 'future-interaction-object',
+        data: {
+            components: [{
+                id: 'future-interaction',
+                type: 'interaction',
+                version: 2,
+                enabled: true,
+                properties: { prompt: 'Do not run' }
+            }, registry.create('trigger', {
+                event: 'interact',
+                actions: [{
+                    id: 'future-action',
+                    type: 'emit-message',
+                    target: { kind: 'object', objectId: 'self' },
+                    message: 'should-not-fire'
+                }]
+            }, { id: 'future-trigger', targetKind: 'object' })]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    assert.equal(harness.runtime.getStatus(
+        { kind: 'object', id: object.id }, 'future-interaction').state, 'unsupported');
+    assert.equal(harness.runtime.dispatchObjectEvent(object.id, 'interact'), false);
+    await waitForAsyncWork();
+    assert.equal(harness.emitted.some((entry) =>
+        entry.event === 'component:message' && entry.payload.name === 'should-not-fire'), false);
+    harness.runtime.destroy();
+});
+
+test('message cycles are bounded for triggers and asynchronous built-in behaviors', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTriggerComponentDefinition());
+    registry.register(createBehaviorComponentDefinition());
+    const behaviorDefinition = {
+        type: 'echo-message',
+        async onMessage(api, event) {
+            await Promise.resolve();
+            api.emit(event.name, event.payload);
+        }
+    };
+    const behaviorRegistry = {
+        get: (type) => type === behaviorDefinition.type ? behaviorDefinition : null
+    };
+    const harness = createRuntimeHarness(registry, { behaviorRegistry });
+    const object = {
+        id: 'message-loop-object',
+        data: {
+            components: [
+                registry.create('trigger', {
+                    event: 'message',
+                    actions: [{
+                        id: 'loop-action',
+                        type: 'emit-message',
+                        target: { kind: 'object', objectId: 'self' },
+                        message: 'loop'
+                    }]
+                }, { id: 'loop-trigger', targetKind: 'object' }),
+                registry.create('behavior', {
+                    behaviorType: 'echo-message'
+                }, { id: 'loop-behavior', targetKind: 'object' })
+            ]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    assert.equal(harness.runtime.emitMessage(object.id, 'loop', { value: 1 }), true);
+    await waitForAsyncWork(12);
+    const messages = harness.emitted.filter((entry) =>
+        entry.event === 'component:message' && entry.payload.name === 'loop');
+    assert.ok(messages.length >= 2);
+    assert.ok(messages.length <= 4, 'a cycle is stopped without unbounded recursive delivery');
+    assert.equal(messages.some((entry) => entry.payload.blocked === 'cycle'), true);
+    assert.equal(harness.runtime.activeMessages.size, 0);
+    harness.runtime.destroy();
+});
+
+test('space behaviors can emit and receive named messages on their space host', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createBehaviorComponentDefinition());
+    const received = [];
+    const behaviorRegistry = {
+        get(type) {
+            return type === 'space-listener' ? {
+                type,
+                onMessage(_api, event) { received.push(event); }
+            } : null;
+        }
+    };
+    const harness = createRuntimeHarness(registry, { behaviorRegistry });
+    const component = registry.create('behavior', {
+        behaviorType: 'space-listener'
+    }, { id: 'space-behavior', targetKind: 'space' });
+    harness.runtime._reconcileHost({
+        key: 'space:4',
+        target: { kind: 'space', id: '4' },
+        object: null,
+        layerId: 4,
+        components: [component]
+    });
+    await waitForAsyncWork();
+    assert.equal(harness.runtime.emitMessage(
+        { kind: 'space', id: '4' }, 'ambient-changed', { active: true }), true);
+    await waitForAsyncWork();
+    assert.equal(received.length, 1);
+    assert.equal(received[0].targetKind, 'space');
+    assert.equal(received[0].targetId, '4');
+    assert.deepEqual(received[0].payload, { active: true });
+    harness.runtime.destroy();
+});
+
+test('component actions cannot use a stable component ID through the wrong object target', async () => {
+    const registry = new ComponentRegistry();
+    const toggles = [];
+    registry.register({
+        type: 'audio-source',
+        version: 1,
+        displayName: 'Audio Source',
+        targets: ['object'],
+        defaultProperties: { volume: 1 },
+        propertySchema: { volume: { type: 'number' } },
+        actions: {
+            toggle(runtime) {
+                toggles.push(runtime.objectId);
+            }
+        },
+        createRuntime(context) {
+            return { objectId: context.target.id };
+        }
+    });
+
+    const harness = createRuntimeHarness(registry);
+    const first = {
+        id: 'object-a',
+        data: { components: [registry.create('audio-source', {}, {
+            id: 'audio-a', targetKind: 'object'
+        })] }
+    };
+    const second = {
+        id: 'object-b',
+        data: { components: [registry.create('audio-source', {}, {
+            id: 'audio-b', targetKind: 'object'
+        })] }
+    };
+    harness.entities.set(first.id, first);
+    harness.entities.set(second.id, second);
+    const firstHost = harness.runtime.attachObject(first);
+    harness.runtime.attachObject(second);
+    await waitForAsyncWork();
+
+    const mismatched = harness.runtime.executeTriggerAction(firstHost, {
+        type: 'toggle-audio',
+        target: { kind: 'component', objectId: second.id, componentId: 'audio-a' }
+    });
+    assert.equal(mismatched, false);
+    assert.deepEqual(toggles, []);
+
+    const wrongProperty = harness.runtime.executeTriggerAction(firstHost, {
+        type: 'set-property',
+        target: { kind: 'component', objectId: 'self', componentId: 'audio-a' },
+        property: 'notInSchema',
+        value: 4
+    });
+    assert.equal(wrongProperty, false);
+    assert.deepEqual(harness.mutations, []);
+
+    const firstRecord = harness.runtime.getRecord('audio-a');
+    const behaviorApi = harness.runtime.createBehaviorAPI(firstRecord);
+    assert.equal(behaviorApi.invoke('audio-b', 'toggle'), false);
+    assert.deepEqual(toggles, []);
+
+    const allowed = harness.runtime.executeTriggerAction(firstHost, {
+        type: 'set-property',
+        target: { kind: 'component', objectId: 'self', componentId: 'audio-a' },
+        property: 'volume',
+        value: 0.25
+    });
+    assert.equal(allowed, true);
+    assert.equal(first.data.components[0].properties.volume, 0.25);
+    assert.deepEqual(harness.mutations[0], {
+        operation: 'property',
+        target: { kind: 'object', id: first.id },
+        componentId: 'audio-a',
+        property: 'volume',
+        value: 0.25
+    });
+
+    harness.runtime.destroy();
+});
+
+test('object component configuration round-trips through the multiplayer property patch seam', () => {
+    const liveObjects = new Map();
+    const reconciled = [];
+    const modules = new Map([
+        ['core.entities', { api: { get: (id) => liveObjects.get(id) || null } }],
+        ['core.components', { api: { reconcileObject: (id) => reconciled.push(id) } }]
+    ]);
+    const manager = new SpaceManager({
+        modules: {
+            get: (id) => modules.get(id) || null,
+            emit() {}
+        }
+    });
+    const configured = [{
+        id: 'unknown-1',
+        type: 'ext.example:unavailable',
+        version: 4,
+        enabled: true,
+        properties: { nested: { preserved: true } }
+    }];
+    const source = {
+        id: 'source-object',
+        type: 'core:cube',
+        data: { components: configured }
+    };
+
+    const patch = manager._entityPropertyPatch(source);
+    assert.deepEqual(patch, { components: configured });
+    assert.notEqual(patch.components, configured);
+
+    const receiver = { id: 'receiver-object', type: 'core:cube', data: {} };
+    liveObjects.set(receiver.id, receiver);
+    assert.equal(manager._applyEntityPropertyPatch(receiver, patch), true);
+    assert.deepEqual(receiver.data.components, configured);
+    assert.notEqual(receiver.data.components, patch.components);
+    assert.deepEqual(reconciled, [receiver.id]);
+});
+
+test('space component snapshots round-trip and legacy snapshots default to no components', () => {
+    const modules = new Map([
+        ['core.entities', {
+            api: {
+                get: () => null,
+                getTypes: () => ['core:cube']
+            }
+        }]
+    ]);
+    const grid = {
+        modules: {
+            get: (id) => modules.get(id) || null,
+            emit() {}
+        }
+    };
+    const manager = new SpaceManager(grid);
+    manager.activeLayer = 4;
+    manager.layers.set(4, 'gallery');
+    manager.layerEntities.set(4, new Set());
+    const unknown = [{
+        id: 'space-plugin-1',
+        type: 'ext.example:ambient-policy',
+        version: 7,
+        enabled: true,
+        properties: { keep: ['all', 'opaque', 'fields'] }
+    }];
+    manager.layerComponents.set(4, structuredClone(unknown));
+
+    const snapshot = manager._snapshotLayer(4);
+    assert.deepEqual(snapshot.components, unknown);
+    assert.notEqual(snapshot.components, manager.layerComponents.get(4));
+
+    const normalized = manager._normalizeWorldSnapshot({
+        version: 1,
+        components: snapshot.components,
+        entities: []
+    }, 4);
+    assert.deepEqual(normalized, { version: 1, components: unknown, entities: [] });
+
+    const legacy = manager._normalizeWorldSnapshot({ version: 1, entities: [] }, 4);
+    assert.deepEqual(legacy, { version: 1, components: [], entities: [] });
+
+    manager.persistedState = { layers: { 8: { spaceId: null, entities: [] } } };
+    assert.deepEqual(manager.getSpaceComponents(8), []);
+});
+
+test('Plaza component mutations and unsigned replicated state are rejected', async () => {
+    const emitted = [];
+    const manager = new SpaceManager({
+        modules: {
+            get: () => null,
+            emit(event, payload) { emitted.push({ event, payload }); }
+        }
+    });
+    const trusted = [{
+        id: 'trusted-plaza-component',
+        type: 'audio-source',
+        version: 1,
+        enabled: true,
+        properties: { volume: 0.2 }
+    }];
+    manager.activeLayer = -1;
+    manager.context = { type: 'plaza', owner: null, targetLayer: -1 };
+    manager.layerComponents.set(-1, structuredClone(trusted));
+    manager.plazaState = {
+        components: null,
+        componentsUpdatedAt: 0,
+        entities: [],
+        removed: {},
+        overrides: {}
+    };
+
+    assert.equal(manager.commitSpaceComponents(-1), false);
+    assert.deepEqual(emitted, []);
+    assert.equal(await manager._applyRemoteEntityDelta({
+        context: 'plaza',
+        action: 'space-components',
+        components: [{ id: 'untrusted' }],
+        updatedAt: Number.MAX_SAFE_INTEGER
+    }), false);
+    manager._mergePlazaState({
+        components: [{ id: 'untrusted' }],
+        componentsUpdatedAt: Number.MAX_SAFE_INTEGER
+    });
+    assert.deepEqual(manager.getSpaceComponents(-1), trusted);
+
+    const previousGrid = CoreComponents.grid;
+    CoreComponents.grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.spaces') {
+                    return {
+                        manager,
+                        api: {
+                            getActiveLayer: () => -1,
+                            getSpaceComponents: (...args) => manager.getSpaceComponents(...args)
+                        }
+                    };
+                }
+                return null;
+            }
+        }
+    };
+    try {
+        assert.equal(CoreComponents._resolveMutableTarget({ kind: 'space', id: '-1' }), null,
+            'the public mutation path cannot obtain the live Plaza collection');
+    } finally {
+        CoreComponents.grid = previousGrid;
+    }
+});
+
+test('component mutation APIs enforce permissions before touching live records', async () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'asset-probe',
+        version: 1,
+        displayName: 'Asset Probe',
+        targets: ['object'],
+        defaultProperties: { asset: null, label: 'ready' },
+        propertySchema: {
+            asset: { type: 'asset' },
+            label: { type: 'string' }
+        }
+    });
+
+    const object = {
+        id: 'permission-object',
+        data: { owner: 'local-user', components: [] }
+    };
+    let allowObject = false;
+    let allowSpace = false;
+    let mutableSpaceReads = 0;
+    let reconciles = 0;
+    let commits = 0;
+    const spaces = {
+        manager: {},
+        api: {
+            getActiveLayer: () => 4,
+            getContext: () => ({ type: 'personal' }),
+            getActiveEntityIds: () => new Set([object.id]),
+            getSpaceComponents(layerId, { mutable } = {}) {
+                assert.equal(layerId, 4);
+                if (mutable) mutableSpaceReads++;
+                return [];
+            }
+        }
+    };
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.entities') return { api: { get: () => object } };
+                if (id === 'core.spaces') return spaces;
+                if (id === 'core.permissions') {
+                    return {
+                        api: {
+                            can(action) {
+                                if (action === 'entity:modify') return allowObject;
+                                if (action === 'space:modify') return allowSpace;
+                                return false;
+                            }
+                        }
+                    };
+                }
+                if (id === 'core.files') {
+                    return {
+                        api: {
+                            async prepareManifestForCurrentSpace(manifest) {
+                                await new Promise((resolve) => setImmediate(resolve));
+                                allowObject = false;
+                                return manifest;
+                            }
+                        }
+                    };
+                }
+                return null;
+            },
+            emit() {}
+        }
+    };
+    const module = {
+        grid,
+        registry,
+        runtime: { reconcileTarget() { reconciles++; } },
+        _canModifyTarget: CoreComponents._canModifyTarget,
+        _resolveMutableTarget: CoreComponents._resolveMutableTarget,
+        _commitTarget() { commits++; }
+    };
+
+    assert.equal(CoreComponents.api.setComponentEnabled.call(
+        module, { kind: 'object', id: object.id }, 'missing', true
+    ), false);
+    assert.deepEqual(object.data.components, []);
+
+    assert.equal(module._resolveMutableTarget.call(module, { kind: 'space', id: '4' }), null);
+    assert.equal(mutableSpaceReads, 0, 'denied space edits never expose the mutable collection');
+    allowSpace = true;
+    assert.ok(module._resolveMutableTarget.call(module, { kind: 'space', id: '4' }));
+    assert.equal(mutableSpaceReads, 1);
+
+    allowObject = true;
+    const added = await CoreComponents.api.addComponent.call(
+        module,
+        { kind: 'object', id: object.id },
+        'asset-probe',
+        { asset: { hash: 'a'.repeat(64), name: 'probe.bin' } }
+    );
+    assert.equal(added, null, 'permission is rechecked after asynchronous asset preparation');
+    assert.deepEqual(object.data.components, []);
+    assert.equal(reconciles, 0);
+    assert.equal(commits, 0);
+});
+
+test('space component editing uses remote Admin grants and keeps Plaza read-only', () => {
+    let level = 2;
+    const context = { type: 'visiting', owner: 'remote-owner', targetLayer: 7 };
+    let activeLayer = -2;
+    const spaces = {
+        api: {
+            getActiveLayer: () => activeLayer,
+            getContext: () => context
+        }
+    };
+    const modules = new Map([
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'visitor' }) } }],
+        ['core.permissions', {
+            PermissionLevel: { ADMIN: 3 },
+            api: {
+                getLevel(publicKey, layerId, options) {
+                    assert.equal(publicKey, 'visitor');
+                    assert.equal(layerId, 7);
+                    assert.deepEqual(options, { ownerPublicKey: 'remote-owner' });
+                    return level;
+                },
+                can: () => true
+            }
+        }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+
+    assert.equal(canModifySpaceComponents(grid, spaces), false);
+    level = 3;
+    assert.equal(canModifySpaceComponents(grid, spaces), true);
+    activeLayer = -1;
+    context.type = 'plaza';
+    assert.equal(canModifySpaceComponents(grid, spaces), false);
+});
+
+test('Audio Source teardown stops media and releases every browser/audio resource', async () => {
+    const calls = [];
+    const originalRevoke = URL.revokeObjectURL;
+    URL.revokeObjectURL = (url) => calls.push(['revoke', url]);
+    try {
+        const runtime = new AudioSourceComponentRuntime({
+            grid: {
+                modules: {
+                    get(id) {
+                        if (id === 'core.files') {
+                            return { api: { unregisterAssetReference: (ref) => calls.push(['unregister', ref]) } };
+                        }
+                        return null;
+                    }
+                }
+            }
+        });
+        runtime.media = {
+            element: {
+                pause: () => calls.push(['pause']),
+                removeAttribute: (name) => calls.push(['removeAttribute', name]),
+                load: () => calls.push(['load'])
+            },
+            node: {
+                disconnect: () => calls.push(['disconnect']),
+                gain: { disconnect: () => calls.push(['gain-disconnect']) },
+                removeFromParent: () => calls.push(['detach'])
+            },
+            url: 'blob:test-audio',
+            revokeUrl: true,
+            referenceId: 'component:audio:test'
+        };
+        await runtime.destroy();
+        assert.deepEqual(calls, [
+            ['pause'],
+            ['removeAttribute', 'src'],
+            ['load'],
+            ['disconnect'],
+            ['gain-disconnect'],
+            ['detach'],
+            ['revoke', 'blob:test-audio'],
+            ['unregister', 'component:audio:test']
+        ]);
+        assert.equal(runtime.media, null);
+    } finally {
+        URL.revokeObjectURL = originalRevoke;
+    }
+});
+
+test('Audio Source setup failure unregisters a resolved asset reference', async () => {
+    const calls = [];
+    const originalCreate = URL.createObjectURL;
+    const originalDocument = globalThis.document;
+    URL.createObjectURL = () => { throw new Error('object URL failed'); };
+    globalThis.document = {};
+    try {
+        const runtime = new AudioSourceComponentRuntime({
+            getComponent: () => ({ properties: {
+                asset: { hash: 'a'.repeat(64), name: 'broken.mp3' },
+                spatial: false
+            } }),
+            target: { kind: 'object', id: 'audio-object' },
+            object: null,
+            resolveAsset: async () => ({
+                blob: new Blob(['audio']),
+                referenceId: 'component:audio:failed'
+            }),
+            grid: {
+                modules: {
+                    get(id) {
+                        if (id === 'core.files') {
+                            return { api: {
+                                getBlobUrl: () => null,
+                                unregisterAssetReference: (ref) => calls.push(ref)
+                            } };
+                        }
+                        return null;
+                    }
+                }
+            }
+        });
+        await assert.rejects(runtime._createMedia(0), /object URL failed/);
+        assert.deepEqual(calls, ['component:audio:failed']);
+    } finally {
+        URL.createObjectURL = originalCreate;
+        if (originalDocument === undefined) delete globalThis.document;
+        else globalThis.document = originalDocument;
+    }
+});
+
+test('model asset leases isolate materials and retain shared geometry until final release', async () => {
+    const manager = new AssetManager({ modules: { get: () => null } });
+    const stl = new Blob([
+        'solid grid\nfacet normal 0 0 1\nouter loop\n' +
+        'vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\n' +
+        'endloop\nendfacet\nendsolid grid\n'
+    ], { type: 'model/stl' });
+    const first = await manager.acquireModelAsset('shared-model', stl, { name: 'shape.stl' });
+    const second = await manager.acquireModelAsset('shared-model', stl, { name: 'shape.stl' });
+    const firstMesh = first.model.getObjectByProperty('isMesh', true) || first.model;
+    const secondMesh = second.model.getObjectByProperty('isMesh', true) || second.model;
+    assert.equal(firstMesh.geometry, secondMesh.geometry);
+    assert.notEqual(firstMesh.material, secondMesh.material);
+
+    const entry = manager.modelAssets.get('shared-model');
+    let sharedDisposals = 0;
+    entry.source.geometry.addEventListener('dispose', () => { sharedDisposals++; });
+    manager.destroy();
+    assert.equal(sharedDisposals, 0, 'manager teardown retains resources held by leases');
+    first.release();
+    assert.equal(sharedDisposals, 0);
+    second.release();
+    assert.equal(sharedDisposals, 1);
+});
