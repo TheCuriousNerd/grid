@@ -365,6 +365,67 @@ test('inventory capture and placement round-trip video autoplay', async () => {
     assert.equal(inventory.items.length, 0);
 });
 
+test('local storage placement spawns a persistent world copy without changing inventory', async () => {
+    const spawned = [];
+    const commits = [];
+    const hash = 'd'.repeat(64);
+    const modules = new Map([
+        ['core.entities', { api: {
+            async spawn(type, data) {
+                spawned.push({ type, data });
+                return { id: 'local-copy', type, data };
+            }
+        } }],
+        ['core.files', { api: {
+            async getLocalStorageStatus(requestedHash) {
+                assert.equal(requestedHash, hash);
+                return { available: true, storageKind: 'copy' };
+            },
+            async prepareManifestForCurrentSpace(manifest) {
+                return { ...manifest, owner: 'local-user', shareCapability: { token: 'space-bound' } };
+            },
+            async hasBlobFor(requestedHash) {
+                assert.equal(requestedHash, hash);
+                return true;
+            }
+        } }],
+        ['core.spaces', { api: {
+            getContext: () => ({ type: 'personal' }),
+            getActiveLayer: () => 0,
+            commitEntityTransform: (id) => commits.push(id)
+        } }],
+        ['core.users', { api: {
+            getCurrentUser: () => ({ publicKey: 'local-user' })
+        } }],
+        ['core.permissions', { api: { can: () => true } }]
+    ]);
+    const inventory = new InventoryManager({
+        modules: { get: (id) => modules.get(id) || null }
+    });
+    const originalItems = inventory.items;
+    const position = { x: 4, y: 1, z: -2 };
+
+    const entity = await inventory.placeLocalFileInWorld({
+        hash,
+        name: 'photo.png',
+        size: 42,
+        mimeType: 'application/octet-stream',
+        available: true
+    }, position);
+
+    assert.equal(entity.id, 'local-copy');
+    assert.equal(inventory.items, originalItems);
+    assert.deepEqual(inventory.items, []);
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].type, 'core:file');
+    assert.deepEqual(spawned[0].data.position, position);
+    assert.equal(spawned[0].data.mimeType, 'image/png');
+    assert.equal(spawned[0].data.hash, hash);
+    assert.equal(spawned[0].data.owner, 'local-user');
+    assert.deepEqual(spawned[0].data.shareCapability, { token: 'space-bound' });
+    assert.deepEqual(commits, ['local-copy']);
+});
+
 test('animated GIF, WebP, APNG, and AVIF sequences request frame uploads', async () => {
     assert.equal(await imageNeedsFrameUpdates(
         new Blob(['GIF89a'], { type: 'image/gif' }), { name: 'animation.gif' }), true);

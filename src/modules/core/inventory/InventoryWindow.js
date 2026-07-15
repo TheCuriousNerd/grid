@@ -1,6 +1,7 @@
 import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
 
 export const INVENTORY_MIME = 'application/x-grid-inventory';
+export const LOCAL_FILE_MIME = 'application/x-grid-local-file';
 
 export function localStorageTag(file) {
     if (file?.referenced !== true) return null;
@@ -98,17 +99,24 @@ export class InventoryWindow {
 
         // Drag-out: document-level so drops land anywhere on the 3D canvas.
         this._onDocDragOver = (e) => {
-            if (!e.dataTransfer?.types?.includes(INVENTORY_MIME)) return;
+            const types = e.dataTransfer?.types;
+            const inventoryDrag = types?.includes(INVENTORY_MIME);
+            const localFileDrag = types?.includes(LOCAL_FILE_MIME);
+            if (!inventoryDrag && !localFileDrag) return;
             e.preventDefault();
-            e.dataTransfer.dropEffect = this._keepOnDrop(e) ? 'copy' : 'move';
+            e.dataTransfer.dropEffect = localFileDrag || this._keepOnDrop(e) ? 'copy' : 'move';
         };
         this._onDocDrop = (e) => {
-            if (!e.dataTransfer?.types?.includes(INVENTORY_MIME)) return;
+            const types = e.dataTransfer?.types;
+            const inventoryDrag = types?.includes(INVENTORY_MIME);
+            const localFileDrag = types?.includes(LOCAL_FILE_MIME);
+            if (!inventoryDrag && !localFileDrag) return;
             e.preventDefault();
             // Inventory-internal targets (tiles, crumbs, list) handle their
             // own drops and stop propagation before reaching the document.
             if (e.target?.closest?.('.ginv-root')) return;
-            this._dropIntoWorld(e);
+            if (localFileDrag) this._dropLocalFileIntoWorld(e);
+            else this._dropIntoWorld(e);
         };
         document.addEventListener('dragover', this._onDocDragOver);
         document.addEventListener('drop', this._onDocDrop);
@@ -246,7 +254,8 @@ export class InventoryWindow {
                 scrollbar-width:thin; scrollbar-color:#555 transparent; }
             .ginv-local-file { display:grid; grid-template-columns:24px minmax(0, 1fr) auto;
                 align-items:center; gap:7px; min-height:38px; padding:4px 6px; border-radius:6px;
-                border:1px solid transparent; cursor:pointer; }
+                border:1px solid transparent; cursor:grab; }
+            .ginv-local-file:active { cursor:grabbing; }
             .ginv-local-file:hover, .ginv-local-file:focus-visible {
                 background:rgba(99,102,241,0.15); border-color:rgba(99,102,241,0.35); outline:none; }
             .ginv-local-file.ginv-local-unavailable { opacity:0.78; }
@@ -610,8 +619,11 @@ export class InventoryWindow {
         const row = document.createElement('div');
         row.className = 'ginv-local-file';
         row.tabIndex = 0;
+        row.draggable = file.available !== false;
         if (file.available === false) row.classList.add('ginv-local-unavailable');
-        row.title = `${file.name}\n${file.hash}`;
+        row.title = file.available === false
+            ? `${file.name}\n${file.hash}`
+            : `${file.name}\n${file.hash}\nDrag to copy into the space`;
 
         const icon = document.createElement('span');
         icon.className = 'ginv-icon';
@@ -641,6 +653,26 @@ export class InventoryWindow {
         size.className = 'ginv-local-size';
         size.textContent = this._formatSize(file.size || 0);
         row.append(icon, main, size);
+        row.addEventListener('dragstart', (event) => {
+            if (file.available === false || !event.dataTransfer) {
+                event.preventDefault();
+                return;
+            }
+            event.dataTransfer.setData(LOCAL_FILE_MIME, JSON.stringify({
+                file: {
+                    hash: file.hash,
+                    name: file.name,
+                    size: file.size,
+                    mimeType: file.mimeType,
+                    lastModified: file.lastModified,
+                    modelUpAxis: file.modelUpAxis,
+                    loopAnimation: file.loopAnimation,
+                    animationSpeed: file.animationSpeed,
+                    showBezel: file.showBezel
+                }
+            }));
+            event.dataTransfer.effectAllowed = 'copy';
+        });
         row.addEventListener('dblclick', () => this._openLocalFile(file));
         row.addEventListener('keydown', (event) => {
             if (event.key !== 'Enter') return;
@@ -1007,6 +1039,24 @@ export class InventoryWindow {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 `Placed ${spawned.length} item${spawned.length === 1 ? '' : 's'} in the world` +
                 (keep ? ' (kept in inventory)' : ''), 2500);
+        }
+    }
+
+    // Local Files is a catalog over durable bytes, not a movable store. A
+    // drag from that tab therefore always creates a new world entity and
+    // never removes or mutates the catalog entry.
+    async _dropLocalFileIntoWorld(e) {
+        let payload = null;
+        try {
+            payload = JSON.parse(e.dataTransfer.getData(LOCAL_FILE_MIME));
+        } catch (err) { /* not ours */ }
+        if (!payload?.file?.hash) return;
+
+        const position = this.manager.dropPosition(e.clientX, e.clientY);
+        const entity = await this.manager.placeLocalFileInWorld(payload.file, position);
+        if (entity) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `Placed a copy of ${payload.file.name || 'local file'} in the world`, 2500);
         }
     }
 
