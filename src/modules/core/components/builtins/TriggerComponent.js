@@ -81,9 +81,16 @@ export function createTriggerComponentDefinition() {
                 type: 'enum',
                 label: 'When',
                 options: [
-                    { value: 'interact', label: 'Interacted with' },
+                    { value: 'interact', label: 'Object is interacted with' },
                     { value: 'message', label: 'Message received' }
                 ]
+            },
+            prompt: {
+                type: 'string',
+                label: 'Interaction label',
+                placeholder: 'Turn radio on/off',
+                description: 'Text shown to people who can interact with this object. Blank uses “Interact”.',
+                visibleWhen: { property: 'event', equals: 'interact' }
             },
             actions: {
                 type: 'actions',

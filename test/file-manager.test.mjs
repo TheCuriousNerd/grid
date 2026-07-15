@@ -6,12 +6,25 @@ import * as THREE from 'three';
 import {
     DEFAULT_FILE_DATA_POLICY,
     FileManager,
+    isGridInternalDrag,
     normalizeFileDataPolicy
 } from '../src/modules/core/files/FileManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MIB = 1024 * 1024;
+
+test('OS file drop handling ignores every GRID-internal drag type', () => {
+    const event = (types) => ({ dataTransfer: { types } });
+    assert.equal(isGridInternalDrag(event(['Files'])), false);
+    for (const type of [
+        'application/x-grid-inventory',
+        'application/x-grid-module',
+        'application/x-grid-component'
+    ]) {
+        assert.equal(isGridInternalDrag(event(['text/plain', type])), true, type);
+    }
+});
 
 function rangesFor(values) {
     const sorted = [...values].sort((a, b) => a - b);

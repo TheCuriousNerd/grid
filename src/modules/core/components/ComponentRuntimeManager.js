@@ -8,6 +8,47 @@ function isObject(value) {
     return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
+/**
+ * Resolve the single interaction affordance shown for an object. An explicit
+ * Interaction component remains useful for behaviors and shared settings, but
+ * an authored interact Trigger is self-sufficient. This keeps eligibility and
+ * the displayed label consistent between the runtime and the inspector UI.
+ */
+export function resolveObjectInteraction(components, registry) {
+    let interaction = null;
+    let firstTrigger = null;
+    let labelledTrigger = null;
+
+    for (const raw of Array.isArray(components) ? components : []) {
+        if (!raw || raw.enabled === false || !['interaction', 'trigger'].includes(raw.type)) continue;
+        const prepared = registry.prepare(raw, 'object');
+        if (!prepared.known || prepared.unsupportedVersion || prepared.errors.length) continue;
+        const component = prepared.component;
+        if (component.type === 'interaction') {
+            interaction ||= component;
+            continue;
+        }
+        if ((component.properties?.event || 'interact') !== 'interact') continue;
+        firstTrigger ||= component;
+        if (!labelledTrigger && String(component.properties?.prompt || '').trim()) {
+            labelledTrigger = component;
+        }
+    }
+
+    if (!interaction && !firstTrigger) return null;
+    const source = labelledTrigger || interaction || firstTrigger;
+    const label = String(
+        labelledTrigger?.properties?.prompt || interaction?.properties?.prompt || 'Interact'
+    ).trim() || 'Interact';
+    return {
+        componentId: source.id,
+        label,
+        // Retain the legacy response field for modules written against the
+        // initial Interaction API while public UI consistently says “label”.
+        prompt: label
+    };
+}
+
 function componentAssetEntries(component, definition) {
     const entries = [];
     for (const [property, field] of Object.entries(definition?.propertySchema || {})) {
@@ -534,12 +575,9 @@ export class ComponentRuntimeManager {
             return { delivered: false, pending: [] };
         }
         if (eventName === 'interact' && target.kind === 'object') {
-            const canInteract = host.components.some((component) => {
-                if (component?.type !== 'interaction' || component.enabled === false) return false;
-                const prepared = this.registry.prepare(component, 'object');
-                return prepared.known && !prepared.unsupportedVersion && prepared.errors.length === 0;
-            });
-            if (!canInteract) return { delivered: false, pending: [] };
+            if (!resolveObjectInteraction(host.components, this.registry)) {
+                return { delivered: false, pending: [] };
+            }
         }
 
         const event = Object.freeze({
@@ -550,7 +588,11 @@ export class ComponentRuntimeManager {
             ...(target.kind === 'object' ? { objectId: target.id } : {})
         });
         const pending = [];
-        for (const record of host.records.values()) {
+        // Follow the serialized/authored component order. Reordering cards is
+        // immediately deterministic and remains identical after save/reload.
+        for (const component of host.components) {
+            const record = host.records.get(component?.id);
+            if (!record) continue;
             if (!record.runtime || record.component.enabled === false) continue;
             const generation = record.generation;
             const runtime = record.runtime;

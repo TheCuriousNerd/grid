@@ -8,6 +8,27 @@ import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.j
 
 const MODEL_FORMATS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx']);
 
+// Model parsers can expand a compact source file into substantially larger CPU
+// and GPU allocations. File objects and Model components share these guards so
+// attaching an asset through either authoring path has the same safety policy.
+export const DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+export const INLINE_MODEL_PREVIEW_MAX_VERTICES = 2_000_000;
+
+export function resolveModelPreviewLimit(configured) {
+    const value = Number(configured);
+    return Number.isFinite(value) && value >= 0
+        ? Math.floor(value)
+        : DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES;
+}
+
+export function countModelVertices(model) {
+    let count = 0;
+    model?.traverse?.((object) => {
+        count += object.geometry?.attributes?.position?.count || 0;
+    });
+    return count;
+}
+
 const MIME_FORMATS = new Map([
     ['model/gltf-binary', 'glb'],
     ['model/gltf+json', 'gltf'],

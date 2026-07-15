@@ -9,6 +9,8 @@ const ACTION_TYPES = [
     ['emit-message', 'Emit message']
 ];
 
+export const COMPONENT_DRAG_MIME = 'application/x-grid-component';
+
 const AUDIO_ACTIONS = new Set(['play-audio', 'pause-audio', 'stop-audio', 'toggle-audio']);
 const COMPONENT_ACTIONS = new Set([
     ...AUDIO_ACTIONS,
@@ -84,6 +86,17 @@ function fieldType(schema = {}, value) {
     if (typeof value === 'boolean') return 'boolean';
     if (typeof value === 'number') return 'number';
     return 'string';
+}
+
+function fieldIsVisible(schema = {}, properties = {}) {
+    const condition = schema.visibleWhen;
+    if (!condition || typeof condition !== 'object') return true;
+    const current = properties?.[condition.property];
+    if (Object.prototype.hasOwnProperty.call(condition, 'equals')) {
+        return current === condition.equals;
+    }
+    if (Array.isArray(condition.oneOf)) return condition.oneOf.includes(current);
+    return true;
 }
 
 function statusMessages(value) {
@@ -179,6 +192,7 @@ export class ComponentEditor {
         this._onSpaceComponentsChanged = null;
         this._externalRenderQueued = false;
         this._statusTimer = null;
+        this._draggedComponentId = null;
     }
 
     static injectStyles() {
@@ -208,7 +222,14 @@ export class ComponentEditor {
             .ce-card { border:1px solid rgba(255,255,255,.13);border-radius:9px;background:rgba(15,23,42,.72);overflow:hidden; }
             .ce-card.disabled { opacity:.72; }
             .ce-card.unknown { border-color:rgba(245,158,11,.45); }
+            .ce-card.dragging { opacity:.45; }
+            .ce-card.drop-before { box-shadow:inset 0 3px 0 #818cf8; }
+            .ce-card.drop-after { box-shadow:inset 0 -3px 0 #818cf8; }
             .ce-card-head { display:flex;align-items:center;gap:7px;padding:8px; }
+            .ce-drag-handle { width:20px;height:24px;padding:0;border:0;background:transparent;color:#64748b;cursor:grab;font:700 14px/1 system-ui;letter-spacing:-2px; }
+            .ce-drag-handle:hover:not(:disabled), .ce-drag-handle:focus-visible { color:#c7d2fe;outline:none; }
+            .ce-drag-handle:active { cursor:grabbing; }
+            .ce-drag-handle:disabled { opacity:.35;cursor:not-allowed; }
             .ce-expand { width:22px;height:22px;padding:0;border:0;background:transparent;color:#cbd5e1;cursor:pointer;font-size:11px; }
             .ce-card-title { min-width:0;flex:1;cursor:pointer; }
             .ce-card-name { display:block;color:#f8fafc;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
@@ -291,6 +312,7 @@ export class ComponentEditor {
 
     destroy() {
         this._destroyed = true;
+        this._draggedComponentId = null;
         for (const timer of this._timers) clearTimeout(timer);
         this._timers.clear();
         this._statusTimer = null;
@@ -501,11 +523,84 @@ export class ComponentEditor {
     _buildCard(component, definition, components) {
         const expanded = this.expanded.has(component.id);
         const versionMismatch = !!definition && component.version !== definition.version;
+        const stableId = typeof component.id === 'string' && component.id.length > 0
+            && components.filter((candidate) => candidate?.id === component.id).length === 1;
+        const canTarget = !this.readOnly && stableId;
         const card = document.createElement('section');
         card.className = `ce-card${component.enabled === false ? ' disabled' : ''}${definition ? '' : ' unknown'}`;
+        if (stableId) card.dataset.componentId = component.id;
 
         const head = document.createElement('div');
         head.className = 'ce-card-head';
+        const drag = document.createElement('button');
+        drag.className = 'ce-drag-handle';
+        drag.type = 'button';
+        drag.textContent = '⠿';
+        drag.disabled = !canTarget;
+        drag.draggable = canTarget;
+        drag.title = stableId
+            ? 'Drag to reorder. Arrow keys also move this component.'
+            : 'This preserved record has no unique stable component ID and cannot be reordered.';
+        drag.setAttribute('aria-label', `Reorder ${definition?.displayName || humanize(component.type)}`);
+        drag.addEventListener('dragstart', (event) => {
+            if (!canTarget) return;
+            this._draggedComponentId = component.id;
+            card.classList.add('dragging');
+            if (event.dataTransfer) {
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData(COMPONENT_DRAG_MIME, component.id);
+                event.dataTransfer.setData('text/plain', component.id);
+            }
+        });
+        drag.addEventListener('dragend', () => this._clearDragState());
+        drag.addEventListener('keydown', (event) => {
+            if (!canTarget || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+            const index = components.findIndex((candidate) => candidate?.id === component.id);
+            const anchor = event.key === 'ArrowUp' ? components[index - 1] : components[index + 1];
+            if (!anchor?.id) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const placement = event.key === 'ArrowUp'
+                ? { beforeId: anchor.id }
+                : { afterId: anchor.id };
+            void this._mutate(
+                () => this._api().moveComponent(this.target, component.id, placement),
+                `Moved ${definition?.displayName || humanize(component.type)}`,
+                { focusComponentId: component.id }
+            );
+        });
+        card.addEventListener('dragover', (event) => {
+            if (!canTarget || !this._draggedComponentId || this._draggedComponentId === component.id) return;
+            event.preventDefault();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+            const rect = card.getBoundingClientRect();
+            const after = event.clientY >= rect.top + rect.height / 2;
+            this._clearDropIndicators();
+            card.classList.add(after ? 'drop-after' : 'drop-before');
+            card.dataset.dropPosition = after ? 'after' : 'before';
+        });
+        card.addEventListener('dragleave', (event) => {
+            if (event.relatedTarget && card.contains(event.relatedTarget)) return;
+            card.classList.remove('drop-before', 'drop-after');
+            delete card.dataset.dropPosition;
+        });
+        card.addEventListener('drop', (event) => {
+            const draggedId = this._draggedComponentId
+                || event.dataTransfer?.getData?.(COMPONENT_DRAG_MIME)
+                || event.dataTransfer?.getData?.('text/plain');
+            if (!canTarget || !draggedId || draggedId === component.id) return;
+            event.preventDefault();
+            const after = card.dataset.dropPosition === 'after';
+            this._clearDragState();
+            void this._mutate(
+                () => this._api().moveComponent(
+                    this.target,
+                    draggedId,
+                    after ? { afterId: component.id } : { beforeId: component.id }
+                ),
+                'Component order updated'
+            );
+        });
         const expand = document.createElement('button');
         expand.className = 'ce-expand';
         expand.type = 'button';
@@ -539,7 +634,7 @@ export class ComponentEditor {
         const enabledBox = document.createElement('input');
         enabledBox.type = 'checkbox';
         enabledBox.checked = component.enabled !== false;
-        enabledBox.disabled = this.readOnly || !definition || versionMismatch;
+        enabledBox.disabled = !canTarget || !definition || versionMismatch;
         enabledBox.setAttribute('aria-label', `Enable ${name.textContent}`);
         enabledBox.addEventListener('change', () => this._mutate(
             () => this._api().setComponentEnabled(this.target, component.id, enabledBox.checked),
@@ -552,7 +647,7 @@ export class ComponentEditor {
         remove.className = 'ce-btn danger';
         remove.type = 'button';
         remove.textContent = 'Remove';
-        remove.disabled = this.readOnly;
+        remove.disabled = !canTarget;
         remove.setAttribute('aria-label', `Remove ${name.textContent}`);
         remove.addEventListener('click', () => {
             if (!remove.dataset.armed) {
@@ -574,7 +669,7 @@ export class ComponentEditor {
                 () => this._api().removeComponent(this.target, component.id),
                 `Removed ${name.textContent}`);
         });
-        head.append(expand, title, enabled, remove);
+        head.append(drag, expand, title, enabled, remove);
         card.appendChild(head);
 
         if (!expanded) return card;
@@ -591,6 +686,15 @@ export class ComponentEditor {
             body.appendChild(this._message(
                 'warning',
                 'This component type is not installed. Its saved configuration is preserved, but it cannot run or be edited here.'
+            ));
+            card.appendChild(body);
+            return card;
+        }
+
+        if (!stableId) {
+            body.appendChild(this._message(
+                'warning',
+                'This saved record has no unique stable component ID. GRID preserved it read-only so it can be repaired by a compatible module or migration.'
             ));
             card.appendChild(body);
             return card;
@@ -619,7 +723,12 @@ export class ComponentEditor {
             return card;
         }
 
-        const entries = descriptorEntries(definition);
+        const visibleProperties = {
+            ...(definition.defaultProperties || {}),
+            ...(component.properties || {})
+        };
+        const entries = descriptorEntries(definition).filter(([, schema]) =>
+            fieldIsVisible(schema, visibleProperties));
         if (!entries.length) {
             const empty = document.createElement('div');
             empty.className = 'ce-empty';
@@ -631,6 +740,21 @@ export class ComponentEditor {
         }
         card.appendChild(body);
         return card;
+    }
+
+    _clearDropIndicators() {
+        for (const card of this.root?.querySelectorAll?.('.ce-card') || []) {
+            card.classList.remove('drop-before', 'drop-after');
+            delete card.dataset.dropPosition;
+        }
+    }
+
+    _clearDragState() {
+        this._draggedComponentId = null;
+        for (const card of this.root?.querySelectorAll?.('.ce-card') || []) {
+            card.classList.remove('dragging', 'drop-before', 'drop-after');
+            delete card.dataset.dropPosition;
+        }
     }
 
     _buildField(component, definition, key, schema, components) {
@@ -1182,7 +1306,7 @@ export class ComponentEditor {
         return control;
     }
 
-    async _mutate(operation, successMessage = null) {
+    async _mutate(operation, successMessage = null, { focusComponentId = null } = {}) {
         if (this.readOnly || this._destroyed) return;
         try {
             const result = await operation();
@@ -1197,5 +1321,12 @@ export class ComponentEditor {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(this.mutationError, 3000);
         }
         this.render();
+        if (focusComponentId) {
+            for (const handle of this.root?.querySelectorAll?.('.ce-drag-handle') || []) {
+                if (handle.parentNode?.parentNode?.dataset?.componentId !== focusComponentId) continue;
+                handle.focus?.();
+                break;
+            }
+        }
     }
 }

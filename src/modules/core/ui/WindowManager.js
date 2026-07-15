@@ -59,7 +59,8 @@ export class WindowManager {
                 // not retract an owned window to desktop just before the new
                 // anchor is spawned and adopted again.
                 if (reason?.startsWith?.('world-save')
-                    || reason?.startsWith?.('remote-world-save')) {
+                    || reason?.startsWith?.('remote-world-save')
+                    || reason?.startsWith?.('remote-layer-sync')) {
                     this._discard(win);
                     continue;
                 }
@@ -216,7 +217,7 @@ export class WindowManager {
     create({
         title = 'Window', content = null, x = 120, y = 120, width = 260,
         height = null, resizable = true, minWidth = 180, minHeight = 80,
-        kind = null, params = null, onDispose = null
+        kind = null, params = null, onDispose = null, refresh = null, setTab = null
     } = {}) {
         // Flex column so the body is the part that gives when the window is
         // resized smaller than its content — it scrolls instead of clipping.
@@ -293,6 +294,36 @@ export class WindowManager {
             minimized: false,
             minimizedEl: null,
             onDispose: typeof onDispose === 'function' ? onDispose : null,
+            setTitle: (nextTitle) => {
+                if (!this.windows.has(win)) return false;
+                const next = String(nextTitle || 'Window');
+                win.title = next;
+                titleEl.textContent = next;
+                if (win.minimizedEl) {
+                    const restore = win.minimizedEl.querySelector('.grid-window-minimized-restore');
+                    if (restore) {
+                        restore.textContent = next;
+                        restore.title = `Restore ${next}`;
+                        restore.setAttribute('aria-label', `Restore ${next}`);
+                    }
+                    const close = win.minimizedEl.querySelector('.grid-window-minimized-close');
+                    if (close) {
+                        close.title = `Close ${next}`;
+                        close.setAttribute('aria-label', `Close ${next}`);
+                    }
+                }
+                return true;
+            },
+            refresh: typeof refresh === 'function' ? () => {
+                if (!this.windows.has(win)) return false;
+                refresh(win);
+                return true;
+            } : null,
+            setTab: typeof setTab === 'function' ? (name) => {
+                if (!this.windows.has(win)) return false;
+                setTab(name, win);
+                return true;
+            } : null,
             activate: () => this._activate(win),
             close: () => this._close(win),
             minimize: () => this._minimize(win),

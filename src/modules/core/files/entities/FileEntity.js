@@ -1,8 +1,11 @@
 import * as THREE from 'three';
 import {
+    countModelVertices,
     createModelGeometryMesh,
     disposeModelAsset,
-    parseModelAsset
+    INLINE_MODEL_PREVIEW_MAX_VERTICES,
+    parseModelAsset,
+    resolveModelPreviewLimit
 } from '../../assets/ModelAssetLoader.js';
 import { Entity } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
@@ -19,17 +22,8 @@ import {
 } from '../FileTypeSupport.js';
 
 const INLINE_IMAGE_PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
-// Model parsers often expand source bytes several-fold into strings, typed
-// arrays, geometry and GPU buffers. Keep automatic world previews deliberately
-// conservative; larger models remain usable as placeholders/external files.
-const DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
-const INLINE_MODEL_PREVIEW_MAX_VERTICES = 2_000_000;
-
 function modelPreviewLimit(files, override = undefined) {
-    const configured = Number(override ?? files?.api?.getModelPreviewLimitBytes?.());
-    return Number.isFinite(configured) && configured >= 0
-        ? Math.floor(configured)
-        : DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES;
+    return resolveModelPreviewLimit(override ?? files?.api?.getModelPreviewLimitBytes?.());
 }
 
 /**
@@ -1193,10 +1187,7 @@ export class FileEntity extends Entity {
                 return;
             }
 
-            let vertexCount = 0;
-            model.traverse((object) => {
-                vertexCount += object.geometry?.attributes?.position?.count || 0;
-            });
+            const vertexCount = countModelVertices(model);
             if (vertexCount > INLINE_MODEL_PREVIEW_MAX_VERTICES) {
                 this._disposeModelObject(model);
                 console.warn(`[FileEntity] Skipping complex model preview (${vertexCount.toLocaleString()} vertices)`);
