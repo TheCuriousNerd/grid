@@ -1,5 +1,10 @@
 import * as THREE from 'three';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
+import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
+import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { UndoHistory } from './UndoHistory.js';
 import { createFileDataView } from './FileDataView.js';
 import {
@@ -129,6 +134,29 @@ export function getFileDoubleClickAction(entity) {
         : getDefaultFileDoubleClickAction(entity);
 }
 
+export function normalizeFileViewerTarget(target) {
+    if (typeof target === 'string' && target) return { entityId: target };
+    if (typeof target?.entityId === 'string' && target.entityId) {
+        return { entityId: target.entityId };
+    }
+
+    const file = target?.localFile;
+    const hash = typeof file?.hash === 'string' ? file.hash.toLowerCase() : '';
+    if (!/^[a-f0-9]{64}$/.test(hash)) return null;
+    const name = typeof file.name === 'string' && file.name.trim()
+        ? file.name.trim().slice(0, 1024)
+        : `Stored file ${hash.slice(0, 8)}`;
+    const size = Number(file.size);
+    return {
+        localFile: {
+            hash,
+            name,
+            size: Number.isFinite(size) && size >= 0 ? Math.floor(size) : 0,
+            mimeType: resolveMimeType(file.mimeType, name)
+        }
+    };
+}
+
 /**
  * WorldInteractions - click/right-click behavior for the 3D world.
  *
@@ -214,8 +242,8 @@ export class WorldInteractions {
         // placed into 3D like any window). Opened by double-clicking
         // viewable files (FileEntity emits file:open-viewer).
         this.windowManager?.registerKind?.('file-viewer', (params) =>
-            this._buildFileViewerOptions(params?.entityId));
-        this.grid.modules.on('file:open-viewer', ({ entityId }) => this._openFileViewer(entityId));
+            this._buildFileViewerOptions(params));
+        this.grid.modules.on('file:open-viewer', (target) => this._openFileViewer(target));
         this.grid.modules.on('file:show-data', ({ entityId }) => this._openFileDataProperties(entityId));
     }
 
@@ -259,7 +287,8 @@ export class WorldInteractions {
         // inspectors are world entities themselves and are discarded by the
         // WindowManager when their anchors are replaced.
         for (const win of [...(this.windowManager?.windows || [])]) {
-            if (!win.entityId && (win.kind === 'entity-properties' || win.kind === 'file-viewer')) {
+            if (!win.entityId && (win.kind === 'entity-properties' ||
+                (win.kind === 'file-viewer' && win.params?.entityId))) {
                 win.close();
             }
         }
@@ -2298,37 +2327,51 @@ export class WorldInteractions {
     }
 
     // --- In-space file viewer window ---
-    _openFileViewer(entityId) {
+    _openFileViewer(target) {
         if (!this.windowManager) return;
+        const params = normalizeFileViewerTarget(target);
+        if (!params) return;
 
         // One desktop viewer per file: re-invoking focuses it.
         const existing = [...this.windowManager.windows].find(
-            (w) => w.kind === 'file-viewer' && w.params?.entityId === entityId && !w.entityId);
+            (w) => w.kind === 'file-viewer' && !w.entityId && (
+                (params.entityId && w.params?.entityId === params.entityId) ||
+                (params.localFile && w.params?.localFile?.hash === params.localFile.hash)
+            ));
         if (existing) {
             existing.activate();
             return;
         }
 
-        const options = this._buildFileViewerOptions(entityId);
+        const options = this._buildFileViewerOptions(params);
         if (!options) return;
         this.windowManager.create({
             ...options,
             x: Math.max(24, Math.round(window.innerWidth / 2 - (options.width || 480) / 2)),
             y: 60,
             kind: 'file-viewer',
-            params: { entityId }
+            params
         });
     }
 
-    _buildFileViewerOptions(entityId) {
-        const getEntity = () => this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+    _buildFileViewerOptions(target) {
+        const params = normalizeFileViewerTarget(target);
+        if (!params) return null;
+        const entityId = params.entityId || null;
+        const localFile = params.localFile || null;
+        const getEntity = () => entityId
+            ? this.grid.modules.get('core.entities')?.api?.get?.(entityId)
+            : null;
         const getFiles = () => this.grid.modules.get('core.files');
         const entity = getEntity();
-        if (!entity || entity.type !== 'core:file') return null;
+        if (entityId && (!entity || entity.type !== 'core:file')) return null;
 
-        const data = entity.data || {};
+        const data = entity?.data || localFile;
+        if (!data?.hash) return null;
         const mime = (data.mimeType || '').toLowerCase();
-        const isModel = is3DModelFileEntity(entity);
+        const isModel = entity
+            ? is3DModelFileEntity(entity)
+            : is3DModelType(data.mimeType, data.name);
 
         const content = document.createElement('div');
         content.style.cssText = 'display:flex;flex-direction:column;flex:1;min-height:0;height:100%;';
@@ -2358,7 +2401,7 @@ export class WorldInteractions {
         };
         const matchesTransfer = (info) => info?.fileId === entityId ||
             info?.fileIds?.includes?.(entityId) ||
-            (!!getEntity()?.data?.hash && info?.hash === getEntity().data.hash);
+            (!!data.hash && info?.hash === data.hash);
         const detachObserver = typeof MutationObserver === 'function'
             ? new MutationObserver(() => {
                 if (!content.isConnected) {
@@ -2373,13 +2416,15 @@ export class WorldInteractions {
 
         const fill = async () => {
             const currentEntity = getEntity();
-            if (!currentEntity || currentEntity.type !== 'core:file') {
+            if (entityId && (!currentEntity || currentEntity.type !== 'core:file')) {
                 throw new Error('file entity is no longer available');
             }
-            const currentData = currentEntity.data || data;
+            const currentData = currentEntity?.data || data;
             const files = getFiles();
-            const currentIsModel = is3DModelFileEntity(currentEntity);
-            let localBlob = files?.api?.getFileBlob?.(entityId) || null;
+            const currentIsModel = currentEntity
+                ? is3DModelFileEntity(currentEntity)
+                : is3DModelType(currentData.mimeType, currentData.name);
+            let localBlob = entityId ? files?.api?.getFileBlob?.(entityId) || null : null;
             if (currentIsModel && !localBlob) {
                 localBlob = await files?.api?.ensureBlob?.(entityId, {
                     hash: currentData.hash,
@@ -2389,6 +2434,9 @@ export class WorldInteractions {
             const available = !!localBlob || await files?.api?.hasBlobFor?.(currentData.hash);
 
             if (!available) {
+                if (!currentEntity) {
+                    throw new Error('file is no longer available in local storage');
+                }
                 // Bytes live on a peer: start the download and refresh this
                 // window when it lands.
                 status.textContent = 'Downloading from provider…';
@@ -2443,7 +2491,8 @@ export class WorldInteractions {
             if (currentIsModel) {
                 content.replaceChildren(status);
                 status.textContent = 'Preparing 3D preview…';
-                await this._mountModelViewer(content, currentEntity, localBlob);
+                const viewerEntity = currentEntity || this._makeLocalModelViewerEntity(currentData);
+                await this._mountModelViewer(content, viewerEntity, localBlob);
             } else if (currentMime === 'application/pdf') {
                 content.replaceChildren();
                 // Rendered with pdf.js onto canvases rather than an <iframe>:
@@ -2535,6 +2584,52 @@ export class WorldInteractions {
             minWidth: 280,
             minHeight: 220
         };
+    }
+
+    _makeLocalModelViewerEntity(data) {
+        return {
+            type: 'core:file',
+            data,
+            rotation: { x: 0, y: 0, z: 0 },
+            _parseModelBlob: (blob) => this._parseLocalModelBlob(data, blob)
+        };
+    }
+
+    async _parseLocalModelBlob(data, blob) {
+        const name = (data?.name || '').toLowerCase();
+        const mimeType = resolveMimeType(data?.mimeType, data?.name).toLowerCase();
+        const is = (extension) => name.endsWith(`.${extension}`) || mimeType.includes(extension);
+        const meshFromGeometry = (geometry) => {
+            if (!geometry.attributes.normal) geometry.computeVertexNormals();
+            return new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+                color: 0xb8bcc8,
+                roughness: 0.6,
+                metalness: 0.2,
+                vertexColors: !!geometry.attributes.color
+            }));
+        };
+
+        if (is('obj')) {
+            return new OBJLoader().parse(await blob.text());
+        }
+        if (is('stl')) {
+            return meshFromGeometry(new STLLoader().parse(await blob.arrayBuffer()));
+        }
+        if (is('ply')) {
+            return meshFromGeometry(new PLYLoader().parse(await blob.arrayBuffer()));
+        }
+        if (is('fbx')) {
+            return new FBXLoader().parse(await blob.arrayBuffer(), '');
+        }
+
+        const url = URL.createObjectURL(blob);
+        try {
+            const gltf = await new Promise((resolve, reject) =>
+                new GLTFLoader().load(url, resolve, undefined, reject));
+            return gltf.scene;
+        } finally {
+            URL.revokeObjectURL(url);
+        }
     }
 
     async _mountModelViewer(content, entity, blob) {

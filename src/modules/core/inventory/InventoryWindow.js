@@ -1,3 +1,5 @@
+import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
+
 export const INVENTORY_MIME = 'application/x-grid-inventory';
 
 export function localStorageTag(file) {
@@ -9,6 +11,32 @@ export function localStorageTag(file) {
         return { label: 'Referenced', className: 'ginv-tag-reference' };
     }
     return null;
+}
+
+export function localStorageTags(file) {
+    const tags = [];
+    const storageTag = localStorageTag(file);
+    if (storageTag) tags.push(storageTag);
+    if (file?.inCurrentSpace === true) {
+        const count = Number.isFinite(file.currentSpaceCount)
+            ? Math.max(1, Math.floor(file.currentSpaceCount))
+            : 1;
+        tags.push({
+            label: 'In Space',
+            className: 'ginv-tag-space',
+            title: count === 1
+                ? 'Loaded in the current space'
+                : `${count} objects in the current space`
+        });
+    }
+    return tags;
+}
+
+export function canOpenLocalFileInSpace(file) {
+    const mimeType = resolveMimeType(file?.mimeType, file?.name).toLowerCase();
+    return is3DModelType(mimeType, file?.name) || mimeType.startsWith('image/') ||
+        mimeType.startsWith('text/') || mimeType === 'application/json' ||
+        mimeType === 'application/pdf';
 }
 
 /**
@@ -57,6 +85,16 @@ export class InventoryWindow {
 
         // Module bus registrations are auto-removed when this module unloads.
         this.grid.modules.on('inventory:changed', () => this._refreshAll());
+        const refreshLocalSpaceState = () => this._scheduleLocalSpaceRefresh();
+        for (const event of [
+            'entity:spawned',
+            'entity:removed',
+            'space:loaded',
+            'world:replaced',
+            'layer:changed'
+        ]) {
+            this.grid.modules.on(event, refreshLocalSpaceState);
+        }
 
         // Drag-out: document-level so drops land anywhere on the 3D canvas.
         this._onDocDragOver = (e) => {
@@ -221,6 +259,7 @@ export class InventoryWindow {
                 border-radius:999px; font-size:9px; line-height:1.4; font-weight:600; }
             .ginv-tag-reference { color:#c4b5fd; background:rgba(124,58,237,0.24); }
             .ginv-tag-broken { color:#fecaca; background:rgba(220,38,38,0.25); }
+            .ginv-tag-space { color:#a7f3d0; background:rgba(5,150,105,0.25); }
             .ginv-local-size { color:#aaa; white-space:nowrap; font-size:11px; }
         `;
         document.head.appendChild(style);
@@ -464,6 +503,18 @@ export class InventoryWindow {
         }
     }
 
+    _scheduleLocalSpaceRefresh() {
+        if (this._destroyed || this._localSpaceRefreshQueued) return;
+        this._localSpaceRefreshQueued = true;
+        queueMicrotask(() => {
+            this._localSpaceRefreshQueued = false;
+            if (this._destroyed) return;
+            for (const root of document.querySelectorAll('.ginv-root')) {
+                if (root._invState?.activeTab === 'local') void this._refreshLocalFiles(root);
+            }
+        });
+    }
+
     async _refreshLocalFiles(root) {
         const state = root?._localState;
         if (!state || this._destroyed) return;
@@ -577,11 +628,11 @@ export class InventoryWindow {
         hash.className = 'ginv-local-hash';
         hash.textContent = file.hash?.slice(0, 12) || 'No hash';
         meta.appendChild(hash);
-        const tag = localStorageTag(file);
-        if (tag) {
+        for (const tag of localStorageTags(file)) {
             const badge = document.createElement('span');
             badge.className = `ginv-tag ${tag.className}`;
             badge.textContent = tag.label;
+            if (tag.title) badge.title = tag.title;
             meta.appendChild(badge);
         }
         main.append(name, meta);
@@ -610,18 +661,53 @@ export class InventoryWindow {
                 `The referenced original for ${file.name} is missing or changed`, 4000);
             return false;
         }
-        const url = this.grid.modules.get('core.files')?.api?.getBlobUrl?.(file.hash);
-        if (!url) return false;
-        window.open(url, '_blank');
+        if (canOpenLocalFileInSpace(file)) return this._openLocalFileInSpace(file);
+        return this._openLocalFileExternal(file);
+    }
+
+    _openLocalFileInSpace(file) {
+        if (file.available === false || !canOpenLocalFileInSpace(file)) return false;
+        this.grid.modules.emit('file:open-viewer', {
+            localFile: {
+                hash: file.hash,
+                name: file.name,
+                size: file.size,
+                mimeType: resolveMimeType(file.mimeType, file.name)
+            }
+        });
         return true;
     }
 
+    _openLocalFileExternal(file) {
+        if (file.available === false) return false;
+        return this.manager.openItem(file);
+    }
+
     _showLocalFileMenu(event, file) {
-        const actions = [
-            { header: file.referenced ? 'Referenced local file' : 'Stored local file' },
-            { label: 'Open', icon: '📄', action: () => this._openLocalFile(file) },
-            { label: 'Save to Disk', icon: '💾', action: () => this.manager.saveToDisk(file) }
-        ];
+        const unavailable = file.available === false;
+        const actions = [{ header: file.referenced ? 'Referenced local file' : 'Stored local file' }];
+        if (canOpenLocalFileInSpace(file)) {
+            actions.push({
+                label: 'Open in Space',
+                icon: is3DModelType(file.mimeType, file.name) ? '🧊' : '🖼',
+                disabled: unavailable,
+                action: () => this._openLocalFileInSpace(file)
+            });
+        }
+        actions.push(
+            {
+                label: 'Open External',
+                icon: '🌐',
+                disabled: unavailable,
+                action: () => this._openLocalFileExternal(file)
+            },
+            {
+                label: 'Save to Disk',
+                icon: '💾',
+                disabled: unavailable,
+                action: () => this.manager.saveToDisk(file)
+            }
+        );
         this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
             event.clientX, event.clientY, actions);
     }
