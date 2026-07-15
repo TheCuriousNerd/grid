@@ -342,6 +342,10 @@ export const HELP_PAGES = [
             <p class="help-note">While visiting another user's layer, placed items always stay in your
             inventory (the layer owner still has to accept them), and only objects you own can be
             stored.</p>
+            <h3>Reusing local files</h3>
+            <p>The <strong>Local Files</strong> tab lists bytes already stored or referenced on this
+            device. Drag an available file from that tab into the 3D space to place a
+            <strong>copy</strong>. The local file always stays in the list, so you can place it again.</p>
             <h3>Alt means “copy” everywhere</h3>
             <ul>
                 <li>Hold <kbd>ALT</kbd> and drag any <strong>world object</strong> to pull off a duplicate

@@ -3,7 +3,8 @@ import {
     getDefaultModelUpAxis,
     getPortableModelUpAxis,
     isGifType,
-    normalizeAnimationSpeed
+    normalizeAnimationSpeed,
+    resolveMimeType
 } from '../files/FileTypeSupport.js';
 
 /**
@@ -495,8 +496,6 @@ export class InventoryManager {
     // keep=true leaves the items in the inventory (copy out).
     async placeInWorld(cids, path = [], position = null, { keep = false } = {}) {
         const entities = this.grid.modules.get('core.entities');
-        const spaces = this.grid.modules.get('core.spaces');
-        const files = this.grid.modules.get('core.files');
         const ui = this.grid.modules.get('core.ui');
         if (!entities?.api?.spawn) return [];
 
@@ -511,67 +510,17 @@ export class InventoryManager {
         if (!metas.length) return [];
 
         const base = position || this._positionInFront();
-        const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
 
         const spawned = [];
         for (let i = 0; i < metas.length; i++) {
             const meta = metas[i];
-            const prepared = files?.api?.prepareManifestForCurrentSpace
-                ? await files.api.prepareManifestForCurrentSpace(meta)
-                : meta;
             const pos = {
                 x: base.x + (i % 4) * 1.2,
                 y: base.y,
                 z: base.z + Math.floor(i / 4) * 1.2
             };
-            const components = Array.isArray(prepared.components)
-                ? (this.grid.modules.get('core.components')?.api
-                    ?.cloneComponents?.(prepared.components)
-                    || JSON.parse(JSON.stringify(prepared.components)))
-                : undefined;
-
-            let entity = null;
-            if (prepared.isDirectory) {
-                entity = await entities.api.spawn('core:directory', {
-                    position: pos,
-                    name: prepared.name,
-                    origin: prepared.origin || 'grid',
-                    children: JSON.parse(JSON.stringify(prepared.children || [])),
-                    ...(components ? { components } : {}),
-                    owner: prepared.owner || myKey,
-                    expanded: false
-                });
-            } else {
-                // If we hold the bytes, we are the provider now; otherwise
-                // keep the original owner so peer transfer still has a source.
-                const modelUpAxis = prepared.modelUpAxis
-                    ?? getDefaultModelUpAxis(prepared.mimeType, prepared.name);
-                const holdsBytes = prepared.hash
-                    ? await files?.api?.hasBlobFor?.(prepared.hash)
-                    : false;
-                entity = await entities.api.spawn('core:file', {
-                    position: pos,
-                    name: prepared.name,
-                    size: prepared.size,
-                    mimeType: prepared.mimeType,
-                    ...(modelUpAxis ? { modelUpAxis } : {}),
-                    ...(prepared.loopAnimation === true ? { loopAnimation: true } : {}),
-                    ...(prepared.animationSpeed !== undefined
-                        ? { animationSpeed: prepared.animationSpeed }
-                        : {}),
-                    ...(prepared.showBezel === false ? { showBezel: false } : {}),
-                    hash: prepared.hash || null,
-                    lastModified: prepared.lastModified,
-                    owner: prepared.owner || (holdsBytes ? myKey : (meta.owner || myKey)),
-                    shareCapability: prepared.shareCapability || null,
-                    ...(components ? { components } : {})
-                });
-            }
-
-            if (entity) {
-                spaces?.api?.commitEntityTransform?.(entity.id);
-                spawned.push({ entity, cid: meta.cid });
-            }
+            const entity = await this._spawnManifest(meta, pos);
+            if (entity) spawned.push({ entity, cid: meta.cid });
         }
 
         // While visiting, the spawn is optimistic — the layer owner may
@@ -585,6 +534,94 @@ export class InventoryManager {
             ui?.api?.showNotification?.('Some items could not be placed', 2500);
         }
         return spawned.map((s) => s.entity);
+    }
+
+    // Create a world copy of a durable Local Files catalog row. This path has
+    // no inventory mutation by design: the catalog describes bytes that may
+    // back any number of world entities.
+    async placeLocalFileInWorld(meta, position = null) {
+        const ui = this.grid.modules.get('core.ui');
+        if (!meta || meta.available === false ||
+            !/^[a-f0-9]{64}$/.test(String(meta.hash || '').toLowerCase())) return null;
+
+        if (!this._canLocally('entity:spawn')) {
+            ui?.api?.showNotification?.('You cannot spawn objects here', 2500);
+            return null;
+        }
+
+        const files = this.grid.modules.get('core.files');
+        if (typeof files?.api?.getLocalStorageStatus === 'function') {
+            const status = await files.api.getLocalStorageStatus(meta.hash);
+            if (status?.available !== true) {
+                ui?.api?.showNotification?.(
+                    `The local copy of ${meta.name || 'this file'} is unavailable`, 3500);
+                return null;
+            }
+        }
+
+        return await this._spawnManifest({
+            ...meta,
+            isDirectory: false,
+            mimeType: resolveMimeType(meta.mimeType, meta.name)
+        }, position || this._positionInFront());
+    }
+
+    async _spawnManifest(meta, position) {
+        const entities = this.grid.modules.get('core.entities');
+        const spaces = this.grid.modules.get('core.spaces');
+        const files = this.grid.modules.get('core.files');
+        if (!entities?.api?.spawn) return null;
+
+        const prepared = files?.api?.prepareManifestForCurrentSpace
+            ? await files.api.prepareManifestForCurrentSpace(meta)
+            : meta;
+        const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
+        const components = Array.isArray(prepared.components)
+            ? (this.grid.modules.get('core.components')?.api
+                ?.cloneComponents?.(prepared.components)
+                || JSON.parse(JSON.stringify(prepared.components)))
+            : undefined;
+
+        let entity = null;
+        if (prepared.isDirectory) {
+            entity = await entities.api.spawn('core:directory', {
+                position,
+                name: prepared.name,
+                origin: prepared.origin || 'grid',
+                children: JSON.parse(JSON.stringify(prepared.children || [])),
+                ...(components ? { components } : {}),
+                owner: prepared.owner || myKey,
+                expanded: false
+            });
+        } else {
+            // If we hold the bytes, we are the provider now; otherwise keep
+            // the original owner so peer transfer still has a source.
+            const modelUpAxis = prepared.modelUpAxis
+                ?? getDefaultModelUpAxis(prepared.mimeType, prepared.name);
+            const holdsBytes = prepared.hash
+                ? await files?.api?.hasBlobFor?.(prepared.hash)
+                : false;
+            entity = await entities.api.spawn('core:file', {
+                position,
+                name: prepared.name,
+                size: prepared.size,
+                mimeType: prepared.mimeType,
+                ...(modelUpAxis ? { modelUpAxis } : {}),
+                ...(prepared.loopAnimation === true ? { loopAnimation: true } : {}),
+                ...(prepared.animationSpeed !== undefined
+                    ? { animationSpeed: prepared.animationSpeed }
+                    : {}),
+                ...(prepared.showBezel === false ? { showBezel: false } : {}),
+                hash: prepared.hash || null,
+                lastModified: prepared.lastModified,
+                owner: prepared.owner || (holdsBytes ? myKey : (meta.owner || myKey)),
+                shareCapability: prepared.shareCapability || null,
+                ...(components ? { components } : {})
+            });
+        }
+
+        if (entity) spaces?.api?.commitEntityTransform?.(entity.id);
+        return entity;
     }
 
     // A spot a few meters in front of the camera, for menu-driven placement.
