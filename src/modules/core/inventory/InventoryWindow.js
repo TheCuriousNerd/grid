@@ -86,7 +86,13 @@ export class InventoryWindow {
         // Module bus registrations are auto-removed when this module unloads.
         this.grid.modules.on('inventory:changed', () => this._refreshAll());
         const refreshLocalSpaceState = () => this._scheduleLocalSpaceRefresh();
-        for (const event of ['entity:spawned', 'entity:removed', 'space:loaded', 'world:replaced']) {
+        for (const event of [
+            'entity:spawned',
+            'entity:removed',
+            'space:loaded',
+            'world:replaced',
+            'layer:changed'
+        ]) {
             this.grid.modules.on(event, refreshLocalSpaceState);
         }
 
