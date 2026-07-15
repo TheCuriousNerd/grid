@@ -603,6 +603,7 @@ export class StorageManager {
             discoverable: true,
             startupLocation: 'layer0',
             doubleClickMouseLook: true,
+            cameraFov: 75,
             inventoryCopyOnDragOut: false,
             friends: [],
             friendRequests: {
