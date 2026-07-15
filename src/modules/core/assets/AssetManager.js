@@ -1,10 +1,18 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import {
+    cloneModelAsset,
+    disposeModelAsset,
+    disposeModelAssetInstance,
+    parseModelAsset
+} from './ModelAssetLoader.js';
 
 export class AssetManager {
     constructor(grid) {
         this.grid = grid;
         this.cache = new Map();
+        this.modelAssets = new Map(); // assetKey -> shared parsed template
+        this.destroyed = false;
 
         // Loaders
         this.textureLoader = new THREE.TextureLoader();
@@ -14,6 +22,7 @@ export class AssetManager {
     }
 
     async load(url, type) {
+        if (this.destroyed) throw new Error('AssetManager has been destroyed');
         if (this.cache.has(url)) {
             return this.cache.get(url);
         }
@@ -120,5 +129,112 @@ export class AssetManager {
 
     get(url) {
         return this.cache.get(url);
+    }
+
+    /**
+     * Acquire a cloned model backed by a shared parsed template. The returned
+     * lease owns the scene attachment, while the manager owns its shared GPU
+     * resources until the final lease is released.
+     */
+    async acquireModelAsset(assetKey, blob, meta = {}) {
+        if (this.destroyed) throw new Error('AssetManager has been destroyed');
+        const key = String(assetKey || '').trim();
+        if (!key) throw new TypeError('A stable model asset key is required');
+
+        let entry = this.modelAssets.get(key);
+        if (!entry) {
+            entry = {
+                key,
+                refs: 0,
+                source: null,
+                disposed: false,
+                retired: false,
+                promise: null
+            };
+            entry.promise = parseModelAsset(blob, meta).then((source) => {
+                entry.source = source;
+                if ((entry.retired || this.destroyed) && entry.refs === 0) {
+                    this._disposeModelEntrySource(entry);
+                }
+                return source;
+            }).catch((error) => {
+                if (this.modelAssets.get(key) === entry) this.modelAssets.delete(key);
+                throw error;
+            });
+            this.modelAssets.set(key, entry);
+        }
+
+        entry.refs++;
+        let model;
+        try {
+            const source = await entry.promise;
+            if (this.destroyed || entry.retired || entry.disposed) {
+                throw new Error(`Model asset '${key}' was released while loading`);
+            }
+            model = cloneModelAsset(source);
+        } catch (error) {
+            this._releaseModelEntry(key, entry);
+            throw error;
+        }
+
+        let released = false;
+        const lease = {
+            key,
+            model,
+            release: () => {
+                if (released) return;
+                released = true;
+                disposeModelAssetInstance(lease.model);
+                lease.model = null;
+                model = null;
+                this._releaseModelEntry(key, entry);
+            }
+        };
+        return lease;
+    }
+
+    _releaseModelEntry(key, entry) {
+        entry.refs = Math.max(0, entry.refs - 1);
+        if (entry.refs > 0) return;
+        entry.retired = true;
+        if (this.modelAssets.get(key) === entry) this.modelAssets.delete(key);
+        this._disposeModelEntrySource(entry);
+    }
+
+    _disposeModelEntrySource(entry) {
+        if (!entry?.source || entry.disposed) return;
+        entry.disposed = true;
+        disposeModelAsset(entry.source);
+        entry.source = null;
+    }
+
+    destroy() {
+        if (this.destroyed) return;
+        this.destroyed = true;
+
+        for (const entry of this.modelAssets.values()) {
+            entry.retired = true;
+            // Existing leases may still render during dependency teardown.
+            // Their shared geometry/textures remain valid until the last lease
+            // releases; pending acquires decrement their reservation on error.
+            if (entry.refs === 0) this._disposeModelEntrySource(entry);
+            // A parser may still be resolving. Its fulfillment handler sees
+            // `retired` and disposes the late result; absorb rejection here so
+            // teardown never creates an unhandled promise.
+            void entry.promise?.catch?.(() => {});
+        }
+        this.modelAssets.clear();
+
+        for (const asset of new Set(this.cache.values())) {
+            if (asset?.scene?.isObject3D) disposeModelAsset(asset.scene);
+            else if (asset?.isObject3D) disposeModelAsset(asset);
+            else if (asset?.isTexture) asset.dispose?.();
+            else if (asset?.tagName === 'VIDEO' || asset?.tagName === 'AUDIO') {
+                try { asset.pause?.(); } catch (error) { /* already detached */ }
+                asset.removeAttribute?.('src');
+                asset.load?.();
+            }
+        }
+        this.cache.clear();
     }
 }

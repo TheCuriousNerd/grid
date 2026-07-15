@@ -121,6 +121,11 @@ export default {
             const ownerPerms = this.remotePermissions.get(ownerPublicKey);
             ownerPerms[layerId] = level;
             this._saveRemotePermissions();
+            this.grid.modules.emit('permissions:changed', {
+                ownerPublicKey,
+                layerId,
+                level
+            });
 
             const ui = this.grid.modules.get('core.ui');
             const levelNames = ['revoked', 'Viewer', 'Editor', 'Admin', 'Owner'];

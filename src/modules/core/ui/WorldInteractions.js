@@ -7,6 +7,7 @@ import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { UndoHistory } from './UndoHistory.js';
 import { createFileDataView } from './FileDataView.js';
+import { ComponentEditor } from './ComponentEditor.js';
 import {
     applyModelOrientationToEntity,
     getModelOrientationCorrection,
@@ -267,6 +268,7 @@ export class WorldInteractions {
         window.removeEventListener('keydown', this._onGlobalKeyDown);
         this._modeChip?.remove();
         this._modeChip = null;
+        ComponentEditor.removeStyles();
     }
 
     _prepareForWorldReplacement() {
@@ -507,6 +509,13 @@ export class WorldInteractions {
         delete data.transient;
         delete data.parentDir;
         delete data.childId;
+        if (Array.isArray(data.components)) {
+            // A duplicate is a new object: component IDs and trigger action
+            // IDs must be new as well, while references between components in
+            // the copied collection must continue to point at one another.
+            data.components = this.grid.modules.get('core.components')?.api
+                ?.cloneComponents?.(data.components) || data.components;
+        }
         data.position = {
             x: entity.position.x + offset.x,
             y: entity.position.y + offset.y,
@@ -685,6 +694,18 @@ export class WorldInteractions {
             });
         }
 
+        const interaction = this._getInteraction(entity.id);
+        if (interaction) {
+            const prompt = (typeof interaction === 'string' ? interaction : null) ||
+                interaction.prompt || interaction.label ||
+                interaction.properties?.prompt || interaction.properties?.label || 'Interact';
+            items.push({
+                label: prompt,
+                icon: '✦',
+                action: () => this._dispatchObjectInteraction(entity.id, 'context-menu')
+            });
+        }
+
         if (entity.type === 'core:file') {
             // data.state is upgraded asynchronously when bytes exist in the
             // persistent store, so it survives restarts (memory blobs don't).
@@ -823,6 +844,34 @@ export class WorldInteractions {
         ui.api.showContextMenu(screenX, screenY, items, { entityId });
     }
 
+    _getInteraction(objectId) {
+        try {
+            return this.grid.modules.get('core.components')?.api?.getInteraction?.(objectId) || null;
+        } catch (error) {
+            console.warn('[WorldInteractions] Could not resolve object interaction:', error);
+            return null;
+        }
+    }
+
+    _dispatchObjectInteraction(objectId, source = 'world') {
+        const api = this.grid.modules.get('core.components')?.api;
+        if (!api?.dispatchObjectEvent) return false;
+        try {
+            const result = api.dispatchObjectEvent(objectId, 'interact', { source });
+            Promise.resolve(result).catch((error) => {
+                console.error('[WorldInteractions] Object interaction failed:', error);
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    error?.message || 'Interaction failed', 3000);
+            });
+            return true;
+        } catch (error) {
+            console.error('[WorldInteractions] Object interaction failed:', error);
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                error?.message || 'Interaction failed', 3000);
+            return false;
+        }
+    }
+
     _onEntityDoubleClick({ entityId, object }) {
         if (this.moveState || this.dragState || this.rotateState) return;
         // Double-clicking a media control is two button presses, already
@@ -831,6 +880,13 @@ export class WorldInteractions {
 
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
+        // An enabled Interaction component owns double-click before any legacy
+        // object/file default, so trigger actions behave consistently on every
+        // object type. Without one, preserve the established fallback below.
+        if (this._getInteraction(entity.id)) {
+            this._dispatchObjectInteraction(entity.id, 'double-click');
+            return;
+        }
         // Resolve file behavior here instead of through FileEntity.onInteract:
         // live file instances survive core.files reloads and may retain the old
         // defaults that played media or opened generic files automatically.
@@ -1506,6 +1562,7 @@ export class WorldInteractions {
 
         const panes = {
             Properties: () => this._buildPropertiesPane(entity),
+            Components: () => this._buildComponentsPane(entity),
             Info: () => this._buildInfoPane(entity)
         };
         if (entity.type === 'core:file') {
@@ -1520,6 +1577,7 @@ export class WorldInteractions {
                 btn.style.borderBottomColor = active ? '#6366f1' : 'transparent';
             }
             pane.firstElementChild?._disposeFileDataView?.();
+            pane.firstElementChild?._disposeComponentEditor?.();
             pane.replaceChildren(panes[selected]());
             if (paramsRef) paramsRef.tab = selected;
         };
@@ -1541,12 +1599,24 @@ export class WorldInteractions {
         return {
             title: `${typeName.charAt(0).toUpperCase() + typeName.slice(1)} Properties`,
             content,
-            width: entity.type === 'core:file' ? 340 : 270,
+            width: 390,
             height: 480,
             resizable: true,
-            minWidth: entity.type === 'core:file' ? 280 : 250,
+            minWidth: 300,
             minHeight: 240
         };
+    }
+
+    _buildComponentsPane(entity) {
+        const editor = new ComponentEditor(this.grid, {
+            target: { kind: 'object', id: entity.id },
+            targetKind: 'object',
+            readOnly: !this._canLocally('entity:modify', entity.data?.owner),
+            intro: 'Attach reusable capabilities to this object. Configuration is saved with the object; playback and other runtime state are not.'
+        });
+        const pane = editor.build();
+        pane._disposeComponentEditor = () => editor.destroy();
+        return pane;
     }
 
     // Properties tab: editable transform, color and behavior flags.

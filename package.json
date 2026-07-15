@@ -20,6 +20,7 @@
         "test:files": "node --test test/file-manager.test.mjs",
         "test:storage": "GRID_DISABLE_P2P=true node --test test/storage-large-files.test.mjs",
         "test:spaces": "node --test test/space-saves.test.mjs",
+        "test:components": "node --test test/component-system.test.mjs",
         "build": "vite build",
         "preview": "vite preview",
         "electron": "concurrently -k \"vite\" \"wait-on tcp:5173 && electron electron/main.js\"",

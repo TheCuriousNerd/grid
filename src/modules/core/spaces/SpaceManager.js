@@ -36,6 +36,11 @@ export class SpaceManager {
         // Layer Entities: Map<LayerID, Set<EntityID>> tracks entities belonging to a layer
         this.layerEntities = new Map();
 
+        // Space-level component configuration is kept separately from objects,
+        // but follows the same layer lifecycle and snapshot boundaries.
+        // Runtime-only component state remains owned by core.components.
+        this.layerComponents = new Map();
+
         // Large local files are shown while their bytes are streamed and
         // hashed, but are not persistent/shareable until the hash is verified.
         // Keep their original layer/context stable across long ingests.
@@ -121,6 +126,9 @@ export class SpaceManager {
             this.layers = previousState.layers;
             this.layerInfo = previousState.layerInfo;
             this.layerEntities = previousState.layerEntities;
+            this.layerComponents = previousState.layerComponents instanceof Map
+                ? previousState.layerComponents
+                : new Map();
             this.pendingLocalEntities = previousState.pendingLocalEntities instanceof Map
                 ? previousState.pendingLocalEntities
                 : new Map();
@@ -138,7 +146,16 @@ export class SpaceManager {
             this.activeLayer = previousState.activeLayer;
             this.context = previousState.context;
             this.persistedState = previousState.persistedState;
-            this.plazaState = previousState.plazaState;
+            const carriedPlaza = previousState.plazaState || {};
+            this.plazaState = {
+                entities: Array.isArray(carriedPlaza.entities) ? carriedPlaza.entities : [],
+                removed: carriedPlaza.removed && typeof carriedPlaza.removed === 'object'
+                    ? carriedPlaza.removed
+                    : {},
+                overrides: carriedPlaza.overrides && typeof carriedPlaza.overrides === 'object'
+                    ? carriedPlaza.overrides
+                    : {}
+            };
             this.remoteEntityIdMap = previousState.remoteEntityIdMap instanceof Map
                 ? previousState.remoteEntityIdMap
                 : new Map();
@@ -167,6 +184,7 @@ export class SpaceManager {
             layers: this.layers,
             layerInfo: this.layerInfo,
             layerEntities: this.layerEntities,
+            layerComponents: this.layerComponents,
             pendingLocalEntities: this.pendingLocalEntities,
             layerGenerations: this.layerGenerations,
             activeLayer: this.activeLayer,
@@ -290,6 +308,56 @@ export class SpaceManager {
             if (this._pendingContextIsActive(pending)) active.add(id);
         }
         return active;
+    }
+
+    _cloneComponentRecords(value, fallback = []) {
+        if (!Array.isArray(value)) return fallback;
+        try {
+            return this._cloneJSON(value);
+        } catch {
+            return fallback;
+        }
+    }
+
+    // Read-only by default. core.components explicitly requests the mutable
+    // collection while applying an editor operation, then calls
+    // commitSpaceComponents() to persist and synchronize the change.
+    getSpaceComponents(layerId = this.activeLayer, { mutable = false } = {}) {
+        const id = Number(layerId);
+        if (!Number.isSafeInteger(id)) return mutable ? null : [];
+
+        let components = this.layerComponents.get(id);
+        if (!Array.isArray(components)) {
+            const persisted = this._getPersistedLayerSnapshot(id);
+            components = this._cloneComponentRecords(persisted?.components, []);
+            if (mutable) this.layerComponents.set(id, components);
+        }
+        return mutable ? components : this._cloneComponentRecords(components, []);
+    }
+
+    commitSpaceComponents(layerId = this.activeLayer) {
+        const id = Number(layerId);
+        // Plaza deltas are intentionally unsigned and community-replicated.
+        // Until Plaza has an explicit signed authority for whole-space
+        // settings, only trusted components from its static definition run.
+        if (id === PLAZA_LAYER) return false;
+        const live = this.layerComponents.get(id);
+        if (!Number.isSafeInteger(id) || !Array.isArray(live)) return false;
+
+        const components = this._cloneComponentRecords(live, null);
+        if (!components) return false;
+        this.grid.modules.emit('space:components-changed', { layerId: id, components });
+
+        if (id >= 0) this._schedulePersist();
+        if (id !== this.activeLayer) return true;
+
+        const payload = { components, updatedAt: Date.now() };
+        if (this.context.type === 'visiting') {
+            this._sendEntityRequest('space-components', payload);
+        } else {
+            this._broadcastEntityDelta('space-components', payload);
+        }
+        return true;
     }
 
     registerPendingEntity(entityId) {
@@ -493,6 +561,7 @@ export class SpaceManager {
                 const current = this._snapshotLayer(this.activeLayer);
                 const snapshot = {
                     version: WORLD_SNAPSHOT_VERSION,
+                    components: this._cloneComponentRecords(current.components, []),
                     entities: this._cloneJSON(current.entities || [])
                 };
                 const source = this._describeCurrentWorld(current.spaceId || null);
@@ -661,6 +730,7 @@ export class SpaceManager {
         } else {
             this.layers.set(layerId, null);
             this.layerEntities.set(layerId, new Set());
+            this.layerComponents.set(layerId, []);
         }
 
         this.grid.modules.emit('layer:created', {
@@ -732,6 +802,7 @@ export class SpaceManager {
         // 2. Initialize layer tracking
         this.layers.set(layer, id);
         this.layerEntities.set(layer, new Set());
+        this.layerComponents.set(layer, this._cloneComponentRecords(definition.components, []));
 
         // 2b. Set up layer metadata if not already present
         if (!this.layerInfo.has(layer)) {
@@ -797,6 +868,10 @@ export class SpaceManager {
                 layer,
                 name: definition.name || id
             });
+            this.grid.modules.emit('space:components-changed', {
+                layerId: layer,
+                components: this.getSpaceComponents(layer)
+            });
         }
 
         if (layer >= 0) {
@@ -817,6 +892,8 @@ export class SpaceManager {
             }
         }
 
+        if (clearPersisted) this.layerComponents.delete(layer);
+
         if (!this.layerEntities.has(layer)) return;
 
         console.log(`Unloading layer ${layer}`);
@@ -835,6 +912,7 @@ export class SpaceManager {
         }
 
         this.layerEntities.delete(layer);
+        this.layerComponents.delete(layer);
         this.layers.delete(layer);
         if (layer < 0) {
             this.layerInfo.delete(layer);
@@ -843,6 +921,7 @@ export class SpaceManager {
         if (layer >= 0) {
             this._schedulePersist();
         }
+        this.grid.modules.emit('space:components-changed', { layerId: layer, components: [] });
     }
 
     async switchLayer(layerId) {
@@ -1042,6 +1121,7 @@ export class SpaceManager {
                 }
                 const normalized = this._normalizeWorldSnapshot({
                     version: WORLD_SNAPSHOT_VERSION,
+                    components: remapped.snapshot.components,
                     entities: remapped.snapshot.entities
                 }, VISITING_LAYER);
                 if (!normalized) {
@@ -1242,51 +1322,66 @@ export class SpaceManager {
 
     // Called after an entity's transform was changed locally (e.g. move tool)
     // so the change is persisted and synced.
-    _entityPropertyPatch(entity) {
-        if (entity?.type === 'core:directory') {
-            return {
-                directoryChildren: JSON.parse(JSON.stringify(
-                    entity.children || entity.data?.children || []
-                ))
-            };
+    _entityPropertyPatch(entity, { includeComponents = true } = {}) {
+        const patch = {};
+        if (includeComponents && Array.isArray(entity?.data?.components)) {
+            patch.components = this._cloneComponentRecords(entity.data.components, []);
         }
-        if (entity?.type !== 'core:file') return null;
-        return {
-            modelUpAxis: Object.prototype.hasOwnProperty.call(entity.data || {}, 'modelUpAxis')
+
+        if (entity?.type === 'core:directory') {
+            patch.directoryChildren = JSON.parse(JSON.stringify(
+                entity.children || entity.data?.children || []
+            ));
+        }
+
+        if (entity?.type === 'core:file') {
+            patch.modelUpAxis = Object.prototype.hasOwnProperty.call(entity.data || {}, 'modelUpAxis')
                 ? entity.data.modelUpAxis
-                : null,
-            ...(Object.prototype.hasOwnProperty.call(entity.data || {}, 'loopAnimation')
-                ? { loopAnimation: entity.data.loopAnimation === true }
-                : {}),
-            ...(Object.prototype.hasOwnProperty.call(entity.data || {}, 'animationSpeed')
-                ? { animationSpeed: normalizeAnimationSpeed(entity.data.animationSpeed) }
-                : {}),
-            ...(Object.prototype.hasOwnProperty.call(entity.data || {}, 'showBezel')
-                ? { showBezel: entity.data.showBezel !== false }
-                : {})
-        };
+                : null;
+            if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'loopAnimation')) {
+                patch.loopAnimation = entity.data.loopAnimation === true;
+            }
+            if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'animationSpeed')) {
+                patch.animationSpeed = normalizeAnimationSpeed(entity.data.animationSpeed);
+            }
+            if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'showBezel')) {
+                patch.showBezel = entity.data.showBezel !== false;
+            }
+        }
+
+        return Object.keys(patch).length ? patch : null;
     }
 
     _applyEntityPropertyPatch(entity, properties) {
         if (!entity?.data || !properties) return false;
 
-        if (entity.type === 'core:directory') {
-            if (!Object.prototype.hasOwnProperty.call(properties, 'directoryChildren')
-                || !Array.isArray(properties.directoryChildren)) {
-                return false;
+        let applied = false;
+        if (Object.prototype.hasOwnProperty.call(properties, 'components')
+            && Array.isArray(properties.components)) {
+            entity.data.components = this._cloneComponentRecords(properties.components, []);
+            const live = this.grid.modules.get('core.entities')?.api?.get?.(entity.id);
+            if (live === entity) {
+                this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity.id);
             }
-            const children = JSON.parse(JSON.stringify(properties.directoryChildren));
-            if (typeof entity.setChildren === 'function') {
-                entity.setChildren(children);
-            } else {
-                entity.data.children = children;
-            }
-            return true;
+            applied = true;
         }
 
-        if (entity.type !== 'core:file') return false;
+        if (entity.type === 'core:directory') {
+            if (Object.prototype.hasOwnProperty.call(properties, 'directoryChildren')
+                && Array.isArray(properties.directoryChildren)) {
+                const children = JSON.parse(JSON.stringify(properties.directoryChildren));
+                if (typeof entity.setChildren === 'function') {
+                    entity.setChildren(children);
+                } else {
+                    entity.data.children = children;
+                }
+                applied = true;
+            }
+            return applied;
+        }
 
-        let applied = false;
+        if (entity.type !== 'core:file') return applied;
+
         if (Object.prototype.hasOwnProperty.call(properties, 'modelUpAxis')) {
             const value = properties.modelUpAxis;
             if (value === null) {
@@ -1322,7 +1417,7 @@ export class SpaceManager {
         return applied;
     }
 
-    commitEntityTransform(entityId) {
+    commitEntityTransform(entityId, options = {}) {
         const entitiesModule = this.grid.modules.get('core.entities');
         const entity = entitiesModule?.api?.get?.(entityId);
         if (!entity) return;
@@ -1345,7 +1440,9 @@ export class SpaceManager {
             position: { x: entity.position.x, y: entity.position.y, z: entity.position.z },
             rotation: { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z },
             scale: { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z },
-            properties: this._entityPropertyPatch(entity)
+            properties: this._entityPropertyPatch(entity, {
+                includeComponents: options.components === true
+            })
         };
 
         if (this.context.type === 'visiting') {
@@ -1440,6 +1537,10 @@ export class SpaceManager {
         if (msg?.data?.type !== 'layer-entity') return;
         if (msg.data.context !== 'plaza') {
             console.warn('[Spaces] Ignoring unsigned personal-layer delta');
+            return;
+        }
+        if (msg.data.action === 'space-components') {
+            console.warn('[Spaces] Ignoring unsigned Plaza component delta');
             return;
         }
         this._queueRemoteLayerWork(() => this._applyRemoteEntityDelta(msg.data)).catch((e) => {
@@ -1608,6 +1709,7 @@ export class SpaceManager {
 
     async _applyRemoteEntityDelta(delta) {
         if (delta.context === 'plaza') {
+            if (delta.action === 'space-components') return false;
             // Every node records plaza changes — even while elsewhere — so the
             // plaza survives as long as any node holding it remains.
             this._recordPlazaDelta(delta);
@@ -1625,6 +1727,16 @@ export class SpaceManager {
 
     // Apply a spawn/remove/move delta to a layer that is loaded in memory.
     async _applyDeltaLive(delta, layerId) {
+        if (delta.action === 'space-components') {
+            if (layerId === PLAZA_LAYER) return false;
+            const components = this._cloneComponentRecords(delta.components, null);
+            if (!components) return false;
+            this.layerComponents.set(layerId, components);
+            this.grid.modules.emit('space:components-changed', { layerId, components });
+            if (layerId >= 0) this._schedulePersist();
+            return true;
+        }
+
         const entitiesModule = this.grid.modules.get('core.entities');
         if (!entitiesModule?.api) return false;
 
@@ -1710,6 +1822,7 @@ export class SpaceManager {
         const snapshot = this.persistedState.layers[layerId] || {
             spaceId: null,
             layerInfo: this.layerInfo.get(layerId) || null,
+            components: [],
             entities: []
         };
         this.persistedState.layers[layerId] = snapshot;
@@ -1717,7 +1830,14 @@ export class SpaceManager {
             snapshot.entities = [];
         }
 
-        if (delta.action === 'spawn' && delta.entity?.id) {
+        if (delta.action === 'space-components') {
+            const components = this._cloneComponentRecords(delta.components, null);
+            if (!components) return false;
+            snapshot.components = components;
+            if (this.layerComponents.has(layerId)) {
+                this.layerComponents.set(layerId, this._cloneComponentRecords(components, []));
+            }
+        } else if (delta.action === 'spawn' && delta.entity?.id) {
             if (!snapshot.entities.some(e => e.id === delta.entity.id)) {
                 snapshot.entities.push(delta.entity);
             }
@@ -1823,7 +1943,12 @@ export class SpaceManager {
         }
 
         const permissions = this.grid.modules.get('core.permissions');
-        const permAction = { spawn: 'entity:spawn', remove: 'entity:delete', move: 'entity:modify' }[action];
+        const permAction = {
+            spawn: 'entity:spawn',
+            remove: 'entity:delete',
+            move: 'entity:modify',
+            'space-components': 'space:modify'
+        }[action];
         if (!permAction) {
             deny('unknown action');
             return;
@@ -1860,7 +1985,9 @@ export class SpaceManager {
             position: data.position,
             rotation: data.rotation,
             scale: data.scale,
-            properties: data.properties
+            properties: data.properties,
+            components: data.components,
+            updatedAt: data.updatedAt
         };
 
         const applied = this.layerEntities.has(layerId)
@@ -1879,7 +2006,9 @@ export class SpaceManager {
             position: delta.position,
             rotation: delta.rotation,
             scale: delta.scale,
-            properties: delta.properties
+            properties: delta.properties,
+            components: delta.components,
+            updatedAt: delta.updatedAt
         }, {
             context: 'layer',
             ownerPublicKey: myPublicKey,
@@ -2019,6 +2148,7 @@ export class SpaceManager {
                 return {
                     spaceId: persisted.spaceId || null,
                     layerInfo: persisted.layerInfo || null,
+                    components: this._cloneComponentRecords(persisted.components, []),
                     entities: Array.isArray(persisted.entities) ? persisted.entities : []
                 };
             }
@@ -2027,6 +2157,7 @@ export class SpaceManager {
         return {
             spaceId: this.layers.get(layerId) || null,
             layerInfo: this.layerInfo.get(layerId) || null,
+            components: this.getSpaceComponents(layerId),
             entities
         };
     }
@@ -2216,6 +2347,7 @@ export class SpaceManager {
 
         return {
             ...rawSnapshot,
+            components: remapDeep(rawSnapshot.components || []),
             entities: rawSnapshot.entities.map((entity) => {
                 const oldId = entity?.id || entity?.data?.id;
                 const id = idMap.get(oldId) || oldId;
@@ -2270,6 +2402,7 @@ export class SpaceManager {
             idMap,
             snapshot: {
                 ...rawSnapshot,
+                components: this._remapDeepIds(rawSnapshot.components || [], idMap),
                 entities: rawSnapshot.entities.map((raw) => {
                     const remoteId = raw.id || raw.data.id;
                     const localId = idMap.get(remoteId);
@@ -2307,6 +2440,15 @@ export class SpaceManager {
             const localId = this.remoteEntityIdMap.get(delta.entityId);
             if (!localId) return null;
             remapped.entityId = localId;
+            if (delta.action === 'move' && delta.properties) {
+                remapped.properties = this._remapDeepIds(
+                    delta.properties,
+                    this.remoteEntityIdMap
+                );
+            }
+        } else if (delta.action === 'space-components') {
+            if (!Array.isArray(delta.components)) return null;
+            remapped.components = this._remapDeepIds(delta.components, this.remoteEntityIdMap);
         }
 
         return remapped;
@@ -2353,7 +2495,8 @@ export class SpaceManager {
             return null;
         }
 
-        return { version: WORLD_SNAPSHOT_VERSION, entities };
+        const components = this._cloneComponentRecords(rawSnapshot.components, []);
+        return { version: WORLD_SNAPSHOT_VERSION, components, entities };
     }
 
     async _replaceLayerTransaction(snapshot, layerId, {
@@ -2369,6 +2512,7 @@ export class SpaceManager {
         this.grid.modules.emit('world:before-replace', { layerId, reason });
         const previous = {
             version: WORLD_SNAPSHOT_VERSION,
+            components: this.getSpaceComponents(layerId),
             entities: this._cloneJSON(this._snapshotLayer(layerId).entities || [])
         };
 
@@ -2428,6 +2572,10 @@ export class SpaceManager {
 
             const tracked = new Set();
             this.layerEntities.set(layerId, tracked);
+            this.layerComponents.set(
+                layerId,
+                this._cloneComponentRecords(snapshot.components, [])
+            );
             for (const entityDef of snapshot.entities) {
                 const entity = await entitiesModule.api.spawn(entityDef.type, {
                     ...entityDef.data,
@@ -2445,6 +2593,10 @@ export class SpaceManager {
         } finally {
             this._syncSuspendDepth--;
         }
+        this.grid.modules.emit('space:components-changed', {
+            layerId,
+            components: this.getSpaceComponents(layerId)
+        });
     }
 
     _schedulePersist() {
@@ -2490,6 +2642,7 @@ export class SpaceManager {
             layers[layerId] = {
                 spaceId: snapshot.spaceId,
                 layerInfo: info,
+                components: snapshot.components,
                 entities: snapshot.entities
             };
         }
@@ -2521,7 +2674,11 @@ export class SpaceManager {
             for (const [rawId, layer] of Object.entries(data.layers)) {
                 const layerId = Number(rawId);
                 if (Number.isNaN(layerId)) continue;
-                normalizedLayers[layerId] = layer;
+                const normalizedLayer = {
+                    ...layer,
+                    components: this._cloneComponentRecords(layer?.components, [])
+                };
+                normalizedLayers[layerId] = normalizedLayer;
 
                 if (layer?.layerInfo) {
                     const info = {
@@ -2538,7 +2695,7 @@ export class SpaceManager {
                             console.warn(`[Spaces] Layer ${layerId} owner is stale, reassigning to current identity`);
                         }
                         info.owner = currentPublicKey;
-                        layer.layerInfo = { ...layer.layerInfo, owner: currentPublicKey };
+                        normalizedLayer.layerInfo = { ...layer.layerInfo, owner: currentPublicKey };
                     }
 
                     this.layerInfo.set(layerId, info);
@@ -2567,6 +2724,10 @@ export class SpaceManager {
         const spaceId = snapshot?.spaceId || null;
         this.layers.set(layerId, spaceId);
         this.layerEntities.set(layerId, new Set());
+        this.layerComponents.set(
+            layerId,
+            this._cloneComponentRecords(snapshot?.components, [])
+        );
 
         if (!isRemote && snapshot?.layerInfo) {
             this.layerInfo.set(layerId, {
@@ -2602,6 +2763,10 @@ export class SpaceManager {
         } finally {
             this._syncSuspendDepth--;
         }
+        this.grid.modules.emit('space:components-changed', {
+            layerId,
+            components: this.getSpaceComponents(layerId)
+        });
     }
 
     // --- Replicated plaza state ---
@@ -2609,7 +2774,9 @@ export class SpaceManager {
     _recordPlazaDelta(delta) {
         const state = this.plazaState;
 
-        if (delta.action === 'spawn' && delta.entity?.id) {
+        if (delta.action === 'space-components') {
+            return;
+        } else if (delta.action === 'spawn' && delta.entity?.id) {
             if (state.removed[delta.entity.id]) return;
             if (!state.entities.some(e => e.id === delta.entity.id)) {
                 state.entities.push(delta.entity);
