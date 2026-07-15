@@ -186,6 +186,50 @@ play/toggle action, not merely because the component exists. `play`, `pause`,
 clears its source, disconnects and removes the audio node, revokes temporary
 URLs, and releases the file reference.
 
+### Space Lighting
+
+The `space-lighting` component configures one space's hemisphere fill and
+directional key light. New attachments use the exact colors, intensities, and
+key position that legacy spaces receive without a component, so attaching it
+does not unexpectedly change the world's appearance. The schema exposes sky,
+ground, and key colors; fill and key intensities; and the key light's XYZ
+position. It is space-only and single-instance. Shadows and object-owned
+point/spot lights remain outside this component.
+
+`core.scene` owns the actual lights and publishes token-guarded apply/reset
+operations. Each component runtime uses an opaque owner identity, so cleanup
+from a replaced runtime cannot reset a newer space's lighting. The component
+suspends before a scene reload, resets the old scene, and reapplies after the
+replacement scene loads. Disabling the component or leaving the space restores
+the legacy defaults.
+
+### Space Skybox
+
+The `space-skybox` component applies a content-addressed equirectangular image
+as a space background and keeps a configurable fallback color visible while
+the image resolves or when it is unavailable. It is space-only and
+single-instance. The runtime uses the ordinary component asset-reference path,
+loads lazily, rejects stale async generations, and owns its texture, object URL,
+and reference cleanup. The scene only borrows the resulting texture.
+
+Disabling or removing the component, leaving the space, or reloading its scene
+or file dependencies deterministically restores the default background. This
+first version supports ordinary image assets; HDR/EXR, six-face cubemaps,
+reflections, and image-based lighting wait for a shared texture/PMREM lease.
+
+### Ordinary Video Autoplay
+
+Ordinary Video objects expose a persistent **Autoplay** property beside Loop
+and Bezel. When enabled, the video makes one lazy playback attempt after it
+appears. A remote video may retry once when its verified transfer completes;
+there is no polling or per-frame retry loop. The setting follows object
+snapshots, duplication, world saves, and multiplayer property patches.
+
+Unmuted autoplay remains subject to browser policy. When Chromium rejects it,
+the object records a transient blocked state, the Properties view and play
+overlay show that state, and manual Play remains available. A user gesture
+clears the blocked state rather than causing the automatic path to retry.
+
 ### Interaction
 
 An enabled `interact` Trigger makes its object interactive by itself. The
@@ -441,24 +485,12 @@ Trusted behavior types use `components.api.registerBehavior(definition,
 
 ## Current limitations and next steps
 
-- **Video autoplay:** add a persistent **Autoplay** property to ordinary Video
-  object Properties beside Loop and Bezel, carry it through save/restore,
-  duplication, and multiplayer property patches, and reuse the same setting if
-  a general Video component is introduced. Playback should remain lazy and
-  event-driven. If the browser blocks unmuted autoplay, show that state and
-  leave manual Play available instead of retrying continuously.
-- **Space Lighting component:** add one space-owned Environment component for
-  the hemisphere fill and directional key light, preserving today's values as
-  the legacy/default configuration. Its runtime should use a scene-owned
-  apply/reset API and reapply after scene reload or space changes. Keep shadows
-  and per-object point/spot lights out of the first version; those belong in a
-  later object-level Light component.
-- **Space Skybox component:** add one space-owned Environment component with an
-  equirectangular image asset and fallback background color. It should use the
-  normal content-addressed asset lifecycle, load lazily, reject stale loads,
-  and restore the default background on disable or space leave. HDR/EXR,
-  six-face cubemaps, reflections, and image-based lighting can follow after a
-  shared texture/PMREM lease is available.
+- Space Lighting intentionally controls only the hemisphere fill and
+  directional key. Shadows and per-object point/spot lights belong in a future
+  object-level Light component.
+- Space Skybox currently supports ordinary equirectangular image assets and a
+  color fallback. HDR/EXR, six-face cubemaps, reflections, and image-based
+  lighting need a shared texture/PMREM lease.
 - Script assets remain inert until GRID has a capability-based sandbox.
 - A persistent, general child-object hierarchy and transform propagation are
   not implemented by this slice.

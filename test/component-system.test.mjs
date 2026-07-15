@@ -20,8 +20,21 @@ import {
     createModelComponentDefinition,
     ModelComponentRuntime
 } from '../src/modules/core/components/builtins/ModelComponent.js';
+import {
+    createSpaceLightingComponentDefinition,
+    SPACE_LIGHTING_DEFAULTS,
+    SpaceLightingComponentRuntime
+} from '../src/modules/core/components/builtins/SpaceLightingComponent.js';
+import {
+    createSpaceSkyboxComponentDefinition,
+    SpaceSkyboxComponentRuntime
+} from '../src/modules/core/components/builtins/SpaceSkyboxComponent.js';
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
 import { INLINE_MODEL_PREVIEW_MAX_VERTICES } from '../src/modules/core/assets/ModelAssetLoader.js';
+import {
+    DEFAULT_SCENE_BACKGROUND_COLOR,
+    DEFAULT_SCENE_LIGHTING
+} from '../src/modules/core/scene/index.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { canModifySpaceComponents } from '../src/modules/core/ui/SpaceMap.js';
 
@@ -138,6 +151,32 @@ test('component registry applies defaults and validates schema metadata', () => 
 
     const wrongTarget = registry.prepare(component, 'space');
     assert.match(wrongTarget.errors[0].message, /cannot be attached to a space/);
+});
+
+test('component color fields require serializable six-digit hex values', () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'color-probe',
+        version: 1,
+        displayName: 'Color Probe',
+        targets: ['space'],
+        defaultProperties: { tint: '#123abc' },
+        propertySchema: { tint: { type: 'color', label: 'Tint' } }
+    });
+
+    assert.deepEqual(registry.create('color-probe', {}, {
+        id: 'color-probe-1',
+        targetKind: 'space'
+    }).properties, { tint: '#123abc' });
+    assert.deepEqual(registry.validateProperty('color-probe', 'tint', '#AABBCC'), []);
+    assert.match(
+        registry.validateProperty('color-probe', 'tint', 'blue')[0].message,
+        /six-digit hex color/
+    );
+    assert.match(
+        registry.validateProperty('color-probe', 'tint', 0x123456)[0].message,
+        /six-digit hex color/
+    );
 });
 
 test('component registry migrates configuration one version at a time', () => {
@@ -322,6 +361,49 @@ test('external registration disposers reconcile the live component module after 
     assert.equal(disposeBehavior(), true);
     assert.equal(behaviors.get('external:reload-behavior'), null);
     assert.deepEqual(refreshedBehaviors, ['external:reload-behavior']);
+});
+
+test('core components registers space environment types and rebuilds dependency-bound runtimes', async () => {
+    const listeners = new Map();
+    const grid = {
+        moduleId: 'core.components',
+        modules: {
+            get: () => null,
+            emit() {},
+            on(name, handler) {
+                if (!listeners.has(name)) listeners.set(name, []);
+                listeners.get(name).push(handler);
+            }
+        }
+    };
+    const module = Object.create(CoreComponents);
+    module.api = { ...CoreComponents.api };
+    await module.onLoad(grid, {});
+
+    assert.equal(module.registry.get('space-lighting')?.allowMultiple, false);
+    assert.equal(module.registry.get('space-skybox')?.allowMultiple, false);
+
+    const lifecycle = [];
+    module.runtime.suspendTypes = (types, message) => lifecycle.push(['suspend', types, message]);
+    module.runtime.refreshTypes = (types) => lifecycle.push(['refresh', types]);
+
+    for (const handler of listeners.get('module:before-unload') || []) {
+        handler({ id: 'core.scene' });
+        handler({ id: 'core.files' });
+    }
+    for (const handler of listeners.get('module:loaded') || []) {
+        handler({ id: 'core.scene' });
+        handler({ id: 'core.files' });
+    }
+
+    assert.deepEqual(lifecycle, [
+        ['suspend', ['space-lighting', 'space-skybox'], 'Scene environment is reloading'],
+        ['suspend', ['model', 'audio-source', 'space-skybox'], 'File storage is reloading'],
+        ['refresh', ['space-lighting', 'space-skybox']],
+        ['refresh', ['model', 'audio-source', 'space-skybox']]
+    ]);
+
+    module.onUnload(grid, {});
 });
 
 test('duplicating component configuration regenerates IDs and remaps self targets', () => {
@@ -1822,6 +1904,272 @@ test('space component editing uses remote Admin grants and keeps Plaza read-only
     activeLayer = -1;
     context.type = 'plaza';
     assert.equal(canModifySpaceComponents(grid, spaces), false);
+});
+
+test('Space Lighting maps the legacy defaults and stale runtime cleanup cannot reset a replacement', () => {
+    const definition = createSpaceLightingComponentDefinition();
+    assert.equal(definition.type, 'space-lighting');
+    assert.deepEqual(definition.targets, ['space']);
+    assert.equal(definition.allowMultiple, false);
+    assert.deepEqual(SPACE_LIGHTING_DEFAULTS, {
+        skyColor: DEFAULT_SCENE_LIGHTING.hemisphereSkyColor,
+        groundColor: DEFAULT_SCENE_LIGHTING.hemisphereGroundColor,
+        fillIntensity: DEFAULT_SCENE_LIGHTING.hemisphereIntensity,
+        keyColor: DEFAULT_SCENE_LIGHTING.directionalColor,
+        keyIntensity: DEFAULT_SCENE_LIGHTING.directionalIntensity,
+        keyX: DEFAULT_SCENE_LIGHTING.directionalPosition.x,
+        keyY: DEFAULT_SCENE_LIGHTING.directionalPosition.y,
+        keyZ: DEFAULT_SCENE_LIGHTING.directionalPosition.z
+    });
+
+    const component = {
+        id: 'space-lighting-1',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: { ...definition.defaultProperties }
+    };
+    let activeOwner = null;
+    const applications = [];
+    const resets = [];
+    const scene = { api: {
+        applyLighting(owner, value) {
+            activeOwner = owner;
+            applications.push({ owner, value: structuredClone(value) });
+            return true;
+        },
+        resetLighting(owner) {
+            resets.push(owner);
+            if (owner !== activeOwner) return false;
+            activeOwner = null;
+            return true;
+        }
+    } };
+    const context = {
+        grid: { modules: { get: (id) => id === 'core.scene' ? scene : null } },
+        getComponent: () => component
+    };
+
+    const original = new SpaceLightingComponentRuntime(context);
+    original.start();
+    assert.deepEqual(applications[0].value, DEFAULT_SCENE_LIGHTING);
+    component.properties.skyColor = '#102030';
+    component.properties.keyX = -4;
+    original.update();
+    assert.equal(applications[1].owner, applications[0].owner);
+    assert.equal(applications[1].value.hemisphereSkyColor, '#102030');
+    assert.equal(applications[1].value.directionalPosition.x, -4);
+
+    const replacement = new SpaceLightingComponentRuntime(context);
+    replacement.start();
+    const replacementOwner = activeOwner;
+    assert.notEqual(replacementOwner, applications[0].owner);
+    original.destroy();
+    assert.equal(activeOwner, replacementOwner, 'old token cannot reset the replacement');
+    replacement.destroy();
+    assert.equal(activeOwner, null);
+    assert.deepEqual(resets, [applications[0].owner, replacementOwner]);
+});
+
+test('Space Skybox keeps a fallback, owns its equirectangular texture, and cleans up', async () => {
+    const definition = createSpaceSkyboxComponentDefinition();
+    assert.equal(definition.type, 'space-skybox');
+    assert.deepEqual(definition.targets, ['space']);
+    assert.equal(definition.allowMultiple, false);
+    assert.equal(definition.defaultProperties.fallbackColor, DEFAULT_SCENE_BACKGROUND_COLOR);
+
+    const asset = {
+        hash: 'a'.repeat(64),
+        name: 'panorama.jpg',
+        mimeType: 'image/jpeg',
+        size: 128
+    };
+    const component = {
+        id: 'space-skybox-1',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: { asset, fallbackColor: '#102030' }
+    };
+    const applications = [];
+    const releases = [];
+    const statuses = [];
+    const revoked = [];
+    let activeOwner = null;
+    let textureDisposals = 0;
+    const texture = new THREE.Texture();
+    texture.dispose = () => { textureDisposals++; };
+    const scene = { api: {
+        applyBackground(owner, value) {
+            activeOwner = owner;
+            applications.push({ owner, value });
+            return true;
+        },
+        resetBackground(owner) {
+            if (owner !== activeOwner) return false;
+            activeOwner = null;
+            return true;
+        }
+    } };
+    const context = {
+        grid: { modules: { get: (id) => id === 'core.scene' ? scene : null } },
+        getComponent: () => component,
+        resolveAsset: async () => ({ blob: new Blob(['image']), referenceId: 'skybox-ref' }),
+        releaseAsset: (referenceId) => releases.push(referenceId),
+        setStatus: (state, message) => statuses.push({ state, message })
+    };
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => 'blob:space-skybox';
+    URL.revokeObjectURL = (url) => revoked.push(url);
+    try {
+        const runtime = new SpaceSkyboxComponentRuntime(context);
+        runtime._loadTexture = async () => texture;
+        assert.equal(await runtime.start(), true);
+        assert.deepEqual(applications[0].value, { color: '#102030' });
+        assert.equal(applications[1].value.texture, texture);
+        assert.equal(applications[1].value.color, '#102030');
+        assert.equal(texture.mapping, THREE.EquirectangularReflectionMapping);
+        assert.equal(texture.colorSpace, THREE.SRGBColorSpace);
+        assert.deepEqual(releases, [], 'the live texture retains its asset reference');
+        assert.deepEqual(revoked, ['blob:space-skybox']);
+        assert.deepEqual(statuses.at(-1), { state: 'ready', message: '' });
+
+        runtime.destroy();
+        assert.equal(activeOwner, null);
+        assert.equal(textureDisposals, 1);
+        assert.deepEqual(releases, ['skybox-ref']);
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+    }
+});
+
+test('Space Skybox retains its fallback and reports an asset-loading error', async () => {
+    const definition = createSpaceSkyboxComponentDefinition();
+    const component = {
+        id: 'space-skybox-failure',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            asset: { hash: 'b'.repeat(64), name: 'broken.jpg', mimeType: 'image/jpeg' },
+            fallbackColor: '#334455'
+        }
+    };
+    const applications = [];
+    const releases = [];
+    const statuses = [];
+    const scene = { api: {
+        applyBackground(owner, value) {
+            applications.push({ owner, value });
+            return true;
+        },
+        resetBackground: () => true
+    } };
+    const context = {
+        grid: { modules: { get: (id) => id === 'core.scene' ? scene : null } },
+        getComponent: () => component,
+        resolveAsset: async () => ({ blob: new Blob(['bad']), referenceId: 'broken-ref' }),
+        releaseAsset: (referenceId) => releases.push(referenceId),
+        setStatus: (state, message) => statuses.push({ state, message })
+    };
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => 'blob:broken-skybox';
+    URL.revokeObjectURL = () => {};
+    try {
+        const runtime = new SpaceSkyboxComponentRuntime(context);
+        runtime._loadTexture = async () => { throw new Error('decode failed'); };
+        assert.equal(await runtime.start(), false);
+        assert.deepEqual(applications.map(({ value }) => value), [{ color: '#334455' }]);
+        assert.deepEqual(releases, ['broken-ref']);
+        assert.equal(statuses.at(-1).state, 'error');
+        assert.match(statuses.at(-1).message, /fallback color remains active.*decode failed/i);
+        runtime.destroy();
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+    }
+});
+
+test('Space Skybox rejects stale async texture loads and preserves the newest generation', async () => {
+    const definition = createSpaceSkyboxComponentDefinition();
+    const firstAsset = { hash: 'c'.repeat(64), name: 'first.jpg', mimeType: 'image/jpeg' };
+    const secondAsset = { hash: 'd'.repeat(64), name: 'second.jpg', mimeType: 'image/jpeg' };
+    const component = {
+        id: 'space-skybox-stale',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: { asset: firstAsset, fallbackColor: '#111111' }
+    };
+    const applications = [];
+    const releases = [];
+    const revoked = [];
+    let activeOwner = null;
+    const scene = { api: {
+        applyBackground(owner, value) {
+            activeOwner = owner;
+            applications.push(value);
+            return true;
+        },
+        resetBackground(owner) {
+            if (owner !== activeOwner) return false;
+            activeOwner = null;
+            return true;
+        }
+    } };
+    const context = {
+        grid: { modules: { get: (id) => id === 'core.scene' ? scene : null } },
+        getComponent: () => component,
+        resolveAsset: async (asset) => ({
+            blob: new Blob([asset.hash[0]]),
+            referenceId: `ref-${asset.hash[0]}`
+        }),
+        releaseAsset: (referenceId) => releases.push(referenceId),
+        setStatus() {}
+    };
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    let objectUrlSequence = 0;
+    URL.createObjectURL = () => `blob:skybox-${++objectUrlSequence}`;
+    URL.revokeObjectURL = (url) => revoked.push(url);
+    try {
+        const pendingLoads = [];
+        const runtime = new SpaceSkyboxComponentRuntime(context);
+        runtime._loadTexture = (url) => new Promise((resolve) => pendingLoads.push({ url, resolve }));
+        const first = runtime.start();
+        await waitForAsyncWork(2);
+        component.properties = { asset: secondAsset, fallbackColor: '#222222' };
+        const second = runtime.update();
+        await waitForAsyncWork(2);
+        assert.equal(pendingLoads.length, 2);
+
+        let staleDisposals = 0;
+        const staleTexture = new THREE.Texture();
+        staleTexture.dispose = () => { staleDisposals++; };
+        pendingLoads[0].resolve(staleTexture);
+        assert.equal(await first, false);
+        assert.equal(staleDisposals, 1);
+        assert.deepEqual(releases, ['ref-c']);
+
+        let currentDisposals = 0;
+        const currentTexture = new THREE.Texture();
+        currentTexture.dispose = () => { currentDisposals++; };
+        pendingLoads[1].resolve(currentTexture);
+        assert.equal(await second, true);
+        assert.equal(applications.filter((value) => value.texture).length, 1);
+        assert.equal(applications.find((value) => value.texture)?.texture, currentTexture);
+        assert.deepEqual(revoked, ['blob:skybox-1', 'blob:skybox-2']);
+
+        runtime.destroy();
+        assert.equal(currentDisposals, 1);
+        assert.deepEqual(releases, ['ref-c', 'ref-d']);
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+    }
 });
 
 test('Audio Source teardown stops media and releases every browser/audio resource', async () => {

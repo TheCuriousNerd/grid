@@ -10,6 +10,7 @@ import {
     normalizeFileDataPolicy
 } from '../src/modules/core/files/FileManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
+import CoreFiles, { refreshFileVisualBehavior } from '../src/modules/core/files/index.js';
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MIB = 1024 * 1024;
@@ -24,6 +25,447 @@ test('OS file drop handling ignores every GRID-internal drag type', () => {
         'application/x-grid-component'
     ]) {
         assert.equal(isGridInternalDrag(event(['text/plain', type])), true, type);
+    }
+});
+
+test('video autoplay reports one policy block and manual Play clears it', async () => {
+    const notifications = [];
+    const emitted = [];
+    let playCalls = 0;
+    const policyError = new Error('play() requires user interaction');
+    policyError.name = 'NotAllowedError';
+    const media = {
+        el: {
+            paused: true,
+            ended: false,
+            async play() {
+                playCalls++;
+                if (playCalls === 1) throw policyError;
+            },
+            pause() {}
+        }
+    };
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'autoplay-policy-video',
+        type: 'core:file',
+        data: {
+            name: 'policy.mp4',
+            mimeType: 'video/mp4',
+            autoplay: true,
+            state: 'local'
+        },
+        mesh: { userData: {} },
+        playOverlay: {
+            material: { color: new THREE.Color(0xffffff) }
+        },
+        _media: media,
+        async _ensureMedia() { return true; },
+        grid: {
+            modules: {
+                get(id) {
+                    if (id === 'core.ui') {
+                        return { api: { showNotification: (message) => notifications.push(message) } };
+                    }
+                    return null;
+                },
+                emit(event, payload) { emitted.push({ event, payload }); }
+            }
+        }
+    });
+
+    assert.equal(entity.applyAutoplay(), true);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(entity.autoplayState, 'blocked');
+    assert.equal(entity.autoplayBlocked, true);
+    assert.equal(entity.mesh.userData.autoplayBlocked, true);
+    assert.equal(entity.playOverlay.material.color.getHex(), 0xffb347);
+    assert.equal(notifications.length, 1);
+    assert.match(notifications[0], /Autoplay blocked.*press Play/);
+    assert.equal(entity.retryAutoplayAfterTransfer(), false);
+    assert.equal(playCalls, 1, 'a policy rejection is not retried automatically');
+
+    await entity.togglePlayback();
+    assert.equal(entity.autoplayState, 'idle');
+    assert.equal(entity.autoplayBlocked, false);
+    assert.equal(entity.mesh.userData.autoplayBlocked, false);
+    assert.equal(entity.playOverlay.material.color.getHex(), 0xffffff);
+    assert.equal(playCalls, 2);
+    assert.equal(notifications.length, 1, 'manual playback does not repeat the autoplay notice');
+    assert.ok(emitted.some(({ event, payload }) =>
+        event === 'file:autoplay-state-changed' && payload.state === 'blocked'));
+});
+
+test('remote video autoplay retries once after transfer completion', async () => {
+    let local = false;
+    let ensureCalls = 0;
+    let playCalls = 0;
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'remote-autoplay-video',
+        type: 'core:file',
+        data: {
+            name: 'remote.mp4',
+            mimeType: 'video/mp4',
+            hash: 'a'.repeat(64),
+            autoplay: true,
+            state: 'remote'
+        },
+        mesh: { userData: {} },
+        async _ensureMedia() {
+            ensureCalls++;
+            if (!local) return false;
+            this._media = {
+                el: {
+                    paused: true,
+                    ended: false,
+                    async play() { playCalls++; },
+                    pause() {}
+                }
+            };
+            return true;
+        },
+        grid: {
+            modules: {
+                get(id) {
+                    if (id === 'core.files') return { api: { hasBlobFor: async () => local } };
+                    return null;
+                },
+                emit() {}
+            }
+        }
+    });
+
+    entity.applyAutoplay();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(entity.autoplayState, 'waiting');
+    assert.equal(ensureCalls, 1);
+    assert.equal(playCalls, 0);
+
+    local = true;
+    assert.equal(entity.retryAutoplayAfterTransfer(), true);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(entity.autoplayState, 'idle');
+    assert.equal(ensureCalls, 2);
+    assert.equal(playCalls, 1);
+    assert.equal(entity.retryAutoplayAfterTransfer(), false);
+    assert.equal(ensureCalls, 2, 'only one transfer-completion retry is allowed');
+});
+
+test('remote video autoplay uses automatic-download admission and fails when rejected', async () => {
+    let admissionCalls = 0;
+    let manualTransferCalls = 0;
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'policy-autoplay-video',
+        type: 'core:file',
+        mediaKind: 'video',
+        data: {
+            name: 'policy-remote.mp4',
+            mimeType: 'video/mp4',
+            hash: 'c'.repeat(64),
+            autoplay: true,
+            state: 'remote'
+        },
+        mesh: { userData: {} },
+        requestTransfer() {
+            manualTransferCalls++;
+            return null;
+        },
+        grid: {
+            modules: {
+                get(id) {
+                    if (id === 'core.files') {
+                        return { api: {
+                            hasBlobFor: async () => false,
+                            ensureBlob: async () => null,
+                            maybeAutoDownload: async () => {
+                                admissionCalls++;
+                                return false;
+                            }
+                        } };
+                    }
+                    return null;
+                },
+                emit() {}
+            }
+        }
+    });
+
+    entity.applyAutoplay();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(admissionCalls, 1);
+    assert.equal(manualTransferCalls, 0, 'autoplay never uses user-initiated transfer semantics');
+    assert.equal(entity.autoplayState, 'failed');
+    assert.match(entity.autoplayStatusMessage, /not admitted/i);
+    assert.equal(entity.retryAutoplayAfterTransfer(), false);
+});
+
+test('manual Play supersedes an in-flight automatic media setup', async () => {
+    let resolveAdmission;
+    let admissionStarted;
+    const started = new Promise((resolve) => { admissionStarted = resolve; });
+    const admission = new Promise((resolve) => { resolveAdmission = resolve; });
+    let manualTransferCalls = 0;
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'manual-supersedes-autoplay',
+        type: 'core:file',
+        mediaKind: 'video',
+        data: {
+            name: 'manual.mp4',
+            mimeType: 'video/mp4',
+            hash: 'f'.repeat(64),
+            autoplay: true,
+            state: 'remote'
+        },
+        mesh: { userData: {} },
+        requestTransfer() {
+            manualTransferCalls++;
+            return { ok: true };
+        },
+        grid: {
+            modules: {
+                get(id) {
+                    if (id === 'core.files') {
+                        return { api: {
+                            hasBlobFor: async () => false,
+                            ensureBlob: async () => null,
+                            maybeAutoDownload: async () => {
+                                admissionStarted();
+                                return await admission;
+                            }
+                        } };
+                    }
+                    if (id === 'core.ui') return { api: { showNotification() {} } };
+                    return null;
+                },
+                emit() {}
+            }
+        }
+    });
+
+    entity.applyAutoplay();
+    await started;
+    await entity.togglePlayback();
+
+    assert.equal(manualTransferCalls, 1, 'the first deliberate click starts a manual transfer');
+    assert.equal(entity.autoplayState, 'idle');
+    resolveAdmission(false);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(entity.autoplayState, 'idle', 'the retired automatic setup cannot overwrite manual state');
+    assert.equal(entity._mediaPending, null);
+});
+
+test('destroying a file invalidates an in-flight media blob lookup', async () => {
+    let resolveBlob;
+    let lookupStarted;
+    const started = new Promise((resolve) => { lookupStarted = resolve; });
+    const blobLookup = new Promise((resolve) => { resolveBlob = resolve; });
+    let createElementCalls = 0;
+    let objectUrlCalls = 0;
+    const originalDocument = globalThis.document;
+    const originalCreateObjectURL = URL.createObjectURL;
+    globalThis.document = {
+        createElement() {
+            createElementCalls++;
+            return {};
+        }
+    };
+    URL.createObjectURL = () => {
+        objectUrlCalls++;
+        return 'blob:late-media';
+    };
+
+    const files = { api: {
+        hasBlobFor: async () => false,
+        ensureBlob: async () => {
+            lookupStarted();
+            return await blobLookup;
+        },
+        removeFile() {}
+    } };
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'destroyed-media-video',
+        type: 'core:file',
+        mediaKind: 'video',
+        data: {
+            name: 'destroyed.mp4',
+            mimeType: 'video/mp4',
+            hash: 'd'.repeat(64),
+            state: 'local'
+        },
+        mesh: new THREE.Group(),
+        grid: { modules: { get: (id) => id === 'core.files' ? files : null } }
+    });
+
+    try {
+        const pending = entity._ensureMedia();
+        await started;
+        entity.onDestroy();
+        resolveBlob(new Blob(['late'], { type: 'video/mp4' }));
+
+        assert.equal(await pending, false);
+        assert.equal(entity._media, undefined);
+        assert.equal(createElementCalls, 0);
+        assert.equal(objectUrlCalls, 0, 'late bytes never become a renderer-owned URL');
+    } finally {
+        if (originalDocument === undefined) delete globalThis.document;
+        else globalThis.document = originalDocument;
+        URL.createObjectURL = originalCreateObjectURL;
+    }
+});
+
+test('failed media setup revokes its partially-created object URL', async () => {
+    const originalDocument = globalThis.document;
+    const originalCreateObjectURL = URL.createObjectURL;
+    const originalRevokeObjectURL = URL.revokeObjectURL;
+    const originalWarn = console.warn;
+    const revoked = [];
+    globalThis.document = {
+        createElement() {
+            throw new Error('DOM setup failed');
+        }
+    };
+    URL.createObjectURL = () => 'blob:partial-media';
+    URL.revokeObjectURL = (url) => revoked.push(url);
+    console.warn = () => {};
+
+    const files = { api: {
+        hasBlobFor: async () => false,
+        ensureBlob: async () => new Blob(['video'], { type: 'video/mp4' }),
+        removeFile() {}
+    } };
+    const entity = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'partial-media-video',
+        type: 'core:file',
+        mediaKind: 'video',
+        data: {
+            name: 'partial.mp4',
+            mimeType: 'video/mp4',
+            hash: 'e'.repeat(64),
+            state: 'local'
+        },
+        mesh: new THREE.Group(),
+        grid: { modules: { get: (id) => id === 'core.files' ? files : null } }
+    });
+
+    try {
+        assert.equal(await entity._ensureMedia(), false);
+        assert.deepEqual(revoked, ['blob:partial-media']);
+        assert.equal(entity._media, undefined);
+    } finally {
+        entity.onDestroy();
+        if (originalDocument === undefined) delete globalThis.document;
+        else globalThis.document = originalDocument;
+        URL.createObjectURL = originalCreateObjectURL;
+        URL.revokeObjectURL = originalRevokeObjectURL;
+        console.warn = originalWarn;
+    }
+});
+
+test('file visual hot reload adopts video autoplay behavior without starting it', () => {
+    const staleApply = () => 'stale';
+    const entity = {
+        id: 'stale-video',
+        type: 'core:file',
+        data: { name: 'stale.mp4', mimeType: 'video/mp4' },
+        applyAutoplay: staleApply
+    };
+
+    assert.equal(refreshFileVisualBehavior(entity), true);
+    assert.equal(entity.data.autoplay, false);
+    assert.notEqual(entity.applyAutoplay, staleApply);
+    assert.equal(entity.applyAutoplay, FileEntity.prototype.applyAutoplay);
+    assert.equal(entity.autoplayState, undefined, 'refresh alone does not create a new autoplay attempt');
+});
+
+test('transfer-complete autoplay retry resolves the live entity registry after reload', async () => {
+    const originalDocument = globalThis.document;
+    globalThis.document = {
+        addEventListener() {},
+        removeEventListener() {}
+    };
+
+    const storage = makeStorage();
+    const modules = new Map();
+    const listeners = new Map();
+    let staleEntity = null;
+    const grid = {
+        moduleId: 'core.files',
+        hooks: null,
+        modules: {
+            get: (id) => modules.get(id) || null,
+            on(event, handler) {
+                if (!listeners.has(event)) listeners.set(event, new Set());
+                listeners.get(event).add(handler);
+            },
+            emit() {}
+        }
+    };
+    modules.set('core.storage', { api: storage.api });
+    modules.set('core.network', { api: new NetworkHub().add('local-peer', 'local-key') });
+    modules.set('core.entities', {
+        api: {
+            get: (id) => id === staleEntity?.id ? staleEntity : null,
+            getAll: () => []
+        }
+    });
+
+    const module = Object.create(CoreFiles);
+    module.api = { ...CoreFiles.api };
+    try {
+        await module.onLoad(grid, {});
+
+        const makeWaitingVideo = () => Object.assign(Object.create(FileEntity.prototype), {
+            id: 'reload-autoplay-video',
+            type: 'core:file',
+            data: {
+                name: 'reload.mp4',
+                mimeType: 'video/mp4',
+                hash: 'b'.repeat(64),
+                autoplay: true,
+                state: 'remote'
+            },
+            mesh: { userData: {} },
+            autoplayState: 'waiting',
+            _autoplayAttemptId: 1,
+            _autoplayRetryAvailable: true,
+            grid
+        });
+        staleEntity = makeWaitingVideo();
+        const liveEntity = makeWaitingVideo();
+
+        // Simulate core.entities unloading and installing a replacement API
+        // after core.files registered its manager-owned transfer listener.
+        modules.set('core.entities', {
+            api: {
+                get: (id) => id === liveEntity.id ? liveEntity : null,
+                getAll: () => [liveEntity]
+            }
+        });
+        module.manager._emit('transfer-complete', { fileId: liveEntity.id });
+        await new Promise((resolve) => setImmediate(resolve));
+
+        assert.equal(staleEntity.autoplayState, 'waiting');
+        assert.equal(liveEntity.autoplayState, 'failed');
+
+        const terminalEntity = makeWaitingVideo();
+        modules.set('core.entities', {
+            api: {
+                get: (id) => id === terminalEntity.id ? terminalEntity : null,
+                getAll: () => [terminalEntity]
+            }
+        });
+        module.manager._emit('transfer-unavailable', {
+            fileId: terminalEntity.id,
+            state: 'unavailable',
+            reason: 'provider-unreachable'
+        });
+        assert.equal(terminalEntity.autoplayState, 'failed');
+        assert.match(terminalEntity.autoplayStatusMessage, /provider-unreachable/);
+        assert.equal(terminalEntity._autoplayRetryAvailable, false);
+    } finally {
+        module.onUnload(grid, {});
+        if (originalDocument === undefined) delete globalThis.document;
+        else globalThis.document = originalDocument;
     }
 });
 
@@ -1989,6 +2431,207 @@ test('folder import skips reference-sized children and copies smaller siblings',
     assert.deepEqual(entity.data.children.map((child) => child.name), ['small.bin']);
     assert.match(notifications.at(-1)?.message || '', /skipped 1 large file/i);
     assert.match(notifications.at(-1)?.message || '', /drop individually/i);
+});
+
+test('automatic downloads emit terminal events for unreachable and cached providers', async (t) => {
+    const unreachable = {
+        id: 'unreachable-auto-file',
+        type: 'core:file',
+        data: {
+            name: 'unreachable.mp4',
+            size: 10,
+            hash: '4'.repeat(64),
+            owner: 'missing-provider-key',
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const unreachableManager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage: makeStorage(),
+        entity: unreachable,
+        userKey: 'local-key'
+    }));
+    t.after(() => unreachableManager.destroy());
+    unreachableManager.policy.autoDownload = 'always';
+    const unavailable = waitFor(unreachableManager, 'transfer-unavailable');
+
+    assert.equal(await unreachableManager.maybeAutoDownload(unreachable.id), true);
+    const unavailableEvent = await unavailable;
+    assert.equal(unavailableEvent.fileId, unreachable.id);
+    assert.equal(unavailableEvent.state, 'unavailable');
+    assert.equal(unavailableEvent.reason, 'provider-unreachable');
+
+    const cachedHash = '5'.repeat(64);
+    const cachedStorage = makeStorage();
+    cachedStorage.blobs.set(cachedHash, new Uint8Array([1, 2, 3]));
+    const cached = {
+        id: 'cached-auto-file',
+        type: 'core:file',
+        data: {
+            name: 'cached.mp4',
+            size: 3,
+            hash: cachedHash,
+            owner: 'missing-provider-key',
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const cachedManager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage: cachedStorage,
+        entity: cached,
+        userKey: 'local-key'
+    }));
+    t.after(() => cachedManager.destroy());
+    cachedManager.policy.autoDownload = 'always';
+    const completed = waitFor(cachedManager, 'transfer-complete');
+
+    assert.equal(await cachedManager.maybeAutoDownload(cached.id), true);
+    const completedEvent = await completed;
+    assert.equal(completedEvent.fileId, cached.id);
+    assert.equal(completedEvent.state, 'available');
+    assert.equal(cached.data.state, 'local');
+});
+
+test('same-hash entities joined during transfer startup share early terminal states', async (t) => {
+    const makeEntities = (hash) => ['first', 'joined'].map((id) => ({
+        id: `${id}-${hash[0]}`,
+        type: 'core:file',
+        data: {
+            name: `${id}.mp4`, size: 3, hash,
+            owner: 'provider-key', state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    }));
+    const runJoinedStartup = async ({ hash, storage, terminalEvent, terminalState }) => {
+        const entities = makeEntities(hash);
+        const manager = new FileManager(makeGrid({
+            network: new NetworkHub().add('local-peer', 'local-key'),
+            storage,
+            entities,
+            userKey: 'local-key'
+        }));
+        t.after(() => manager.destroy());
+
+        let releaseBlobCheck;
+        let blobCheckStartedResolve;
+        const blobCheckStarted = new Promise((resolve) => { blobCheckStartedResolve = resolve; });
+        const originalHasBlobFor = manager.hasBlobFor.bind(manager);
+        manager.hasBlobFor = async (...args) => {
+            blobCheckStartedResolve();
+            await new Promise((resolve) => { releaseBlobCheck = resolve; });
+            return await originalHasBlobFor(...args);
+        };
+
+        const terminal = waitFor(manager, terminalEvent);
+        const firstStart = manager.requestTransfer(entities[0].id, 'provider-key');
+        await blobCheckStarted;
+        const joinedStart = await manager.requestTransfer(entities[1].id, 'provider-key');
+        assert.equal(joinedStart.shared, true);
+        releaseBlobCheck();
+        const [result, snapshot] = await Promise.all([firstStart, terminal]);
+
+        assert.deepEqual(snapshot.fileIds, entities.map(({ id }) => id));
+        assert.deepEqual(entities.map(({ data }) => data.state), [terminalState, terminalState]);
+        return result;
+    };
+
+    const cachedHash = '7'.repeat(64);
+    const cachedStorage = makeStorage();
+    cachedStorage.blobs.set(cachedHash, new Uint8Array([1, 2, 3]));
+    const cachedResult = await runJoinedStartup({
+        hash: cachedHash,
+        storage: cachedStorage,
+        terminalEvent: 'transfer-complete',
+        terminalState: 'local'
+    });
+    assert.equal(cachedResult.cached, true);
+
+    const unavailableHash = '8'.repeat(64);
+    const unavailableStorage = makeStorage();
+    unavailableStorage.api.getBlobStatus = async () => ({
+        referenced: true,
+        available: false,
+        reason: 'referenced-source-unavailable'
+    });
+    const unavailableResult = await runJoinedStartup({
+        hash: unavailableHash,
+        storage: unavailableStorage,
+        terminalEvent: 'transfer-unavailable',
+        terminalState: 'unavailable'
+    });
+    assert.equal(unavailableResult.ok, false);
+    assert.equal(unavailableResult.reason, 'referenced-source-unavailable');
+});
+
+test('automatic download admission ignores history and joins same-hash active transfers', async (t) => {
+    const hash = '6'.repeat(64);
+    const entities = [
+        {
+            id: 'historical-autoplay-video',
+            type: 'core:file',
+            data: {
+                name: 'historical.mp4', size: 10, hash,
+                owner: 'provider-key', state: 'remote'
+            },
+            updateVisualState(state) { this.data.state = state; }
+        },
+        {
+            id: 'same-hash-autoplay-video',
+            type: 'core:file',
+            data: {
+                name: 'same-hash.mp4', size: 10, hash,
+                owner: 'provider-key', state: 'remote'
+            },
+            updateVisualState(state) { this.data.state = state; }
+        }
+    ];
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage: makeStorage(),
+        entities,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+    manager.policy.autoDownload = 'always';
+
+    manager.transfersByHash.set(hash, {
+        requestId: 'failed-history',
+        fileId: entities[0].id,
+        fileIds: [entities[0].id],
+        hash,
+        provider: 'provider-key',
+        automatic: true,
+        state: 'failed',
+        error: 'provider-unreachable',
+        size: 10,
+        updatedAt: Date.now()
+    });
+    manager._drainAutoDownloadQueue = async () => {};
+
+    assert.equal(await manager.maybeAutoDownload(entities[0].id), true);
+    assert.equal(manager.autoDownloadQueue.has(entities[0].id), true,
+        'a terminal history record must not masquerade as an active admission');
+
+    manager.autoDownloadQueue.clear();
+    const active = {
+        requestId: 'active-same-hash',
+        fileId: entities[0].id,
+        fileIds: [entities[0].id],
+        hash,
+        provider: 'provider-key',
+        automatic: true,
+        state: 'downloading',
+        size: 10,
+        updatedAt: Date.now()
+    };
+    manager.transfersByHash.set(hash, active);
+
+    assert.equal(await manager.maybeAutoDownload(entities[1].id), true);
+    assert.deepEqual(active.fileIds, [entities[0].id, entities[1].id]);
+    assert.equal(entities[1].data.state, 'transferring');
+    assert.equal(manager.autoDownloadQueue.size, 0);
 });
 
 test('automatic downloads queue after two active transfers', async (t) => {
