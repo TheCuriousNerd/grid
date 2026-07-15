@@ -1,0 +1,247 @@
+import * as THREE from 'three';
+import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
+import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
+import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
+import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
+
+const MODEL_FORMATS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx']);
+
+// Model parsers can expand a compact source file into substantially larger CPU
+// and GPU allocations. File objects and Model components share these guards so
+// attaching an asset through either authoring path has the same safety policy.
+export const DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
+export const INLINE_MODEL_PREVIEW_MAX_VERTICES = 2_000_000;
+
+export function resolveModelPreviewLimit(configured) {
+    const value = Number(configured);
+    return Number.isFinite(value) && value >= 0
+        ? Math.floor(value)
+        : DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES;
+}
+
+export function countModelVertices(model) {
+    let count = 0;
+    model?.traverse?.((object) => {
+        count += object.geometry?.attributes?.position?.count || 0;
+    });
+    return count;
+}
+
+const MIME_FORMATS = new Map([
+    ['model/gltf-binary', 'glb'],
+    ['model/gltf+json', 'gltf'],
+    ['model/obj', 'obj'],
+    ['model/stl', 'stl'],
+    ['model/ply', 'ply'],
+    ['model/fbx', 'fbx']
+]);
+
+function extensionOf(filename = '') {
+    const clean = String(filename).split(/[?#]/, 1)[0];
+    const dot = clean.lastIndexOf('.');
+    return dot >= 0 ? clean.slice(dot + 1).toLowerCase() : '';
+}
+
+function normalizeMimeType(value = '') {
+    return String(value || '').split(';', 1)[0].trim().toLowerCase();
+}
+
+/**
+ * Resolve one of Grid's supported model formats from file metadata.
+ */
+export function resolveModelAssetFormat(blob, meta = {}) {
+    const explicit = String(meta.format || '').trim().toLowerCase().replace(/^\./, '');
+    if (MODEL_FORMATS.has(explicit)) return explicit;
+    if (MIME_FORMATS.has(explicit)) return MIME_FORMATS.get(explicit);
+
+    const name = meta.name || meta.filename || blob?.name || '';
+    const extension = extensionOf(name);
+    if (MODEL_FORMATS.has(extension)) return extension;
+
+    const mimeType = normalizeMimeType(meta.mimeType || meta.type || blob?.type);
+    if (MIME_FORMATS.has(mimeType)) return MIME_FORMATS.get(mimeType);
+    for (const format of MODEL_FORMATS) {
+        if (mimeType.includes(format)) return format;
+    }
+    return null;
+}
+
+/**
+ * STL and PLY loaders return bare geometry. Wrap it in Grid's standard
+ * neutral preview material so every parser returns an Object3D root.
+ */
+export function createModelGeometryMesh(geometry) {
+    if (!geometry?.attributes?.normal) geometry?.computeVertexNormals?.();
+    return new THREE.Mesh(geometry, new THREE.MeshStandardMaterial({
+        color: 0xb8bcc8,
+        roughness: 0.6,
+        metalness: 0.2,
+        vertexColors: !!geometry?.attributes?.color
+    }));
+}
+
+/**
+ * Parse a model Blob into a standalone Object3D. Resource ownership transfers
+ * to the caller, which must eventually call disposeModelAsset().
+ */
+export async function parseModelAsset(blob, meta = {}) {
+    if (!blob || typeof blob.arrayBuffer !== 'function') {
+        throw new TypeError('A model Blob is required');
+    }
+
+    const format = resolveModelAssetFormat(blob, meta);
+    if (!format) {
+        throw new Error(`Unsupported model format: ${meta.name || meta.filename || blob.name || 'unknown'}`);
+    }
+
+    if (format === 'obj') {
+        return new OBJLoader().parse(await blob.text());
+    }
+    if (format === 'stl') {
+        return createModelGeometryMesh(new STLLoader().parse(await blob.arrayBuffer()));
+    }
+    if (format === 'ply') {
+        return createModelGeometryMesh(new PLYLoader().parse(await blob.arrayBuffer()));
+    }
+    if (format === 'fbx') {
+        return new FBXLoader().parse(await blob.arrayBuffer(), '');
+    }
+
+    // Loading through a temporary object URL preserves the existing GLTFLoader
+    // behavior for both binary GLB files and JSON glTF files.
+    const url = URL.createObjectURL(blob);
+    try {
+        const gltf = await new Promise((resolve, reject) => {
+            new GLTFLoader().load(url, resolve, undefined, reject);
+        });
+        if (!gltf?.scene) throw new Error('The glTF asset did not contain a scene');
+        return gltf.scene;
+    } finally {
+        URL.revokeObjectURL(url);
+    }
+}
+
+/**
+ * Clone a parsed template for an independent scene attachment. SkeletonUtils
+ * keeps skinned meshes valid while geometry, materials, and textures remain
+ * shared with the reference-counted template.
+ */
+export function cloneModelAsset(model) {
+    if (!model?.isObject3D) throw new TypeError('A parsed Three.js model is required');
+    const clone = cloneSkeleton(model);
+    // SkeletonUtils intentionally shares geometry, materials, and textures.
+    // Geometry/textures are safe cache wins, but materials are mutable editor
+    // state (for example the existing object color control). Give each lease
+    // its own materials while preserving sharing inside that one model.
+    const materialClones = new Map();
+    clone.traverse?.((object) => {
+        const materials = Array.isArray(object.material)
+            ? object.material
+            : object.material ? [object.material] : [];
+        if (!materials.length) return;
+        const local = materials.map((material) => {
+            if (!materialClones.has(material)) materialClones.set(material, material.clone());
+            return materialClones.get(material);
+        });
+        object.material = Array.isArray(object.material) ? local : local[0];
+    });
+    return clone;
+}
+
+/**
+ * Release resources unique to a leased clone without touching geometry or
+ * textures shared by the cached parsed template.
+ */
+export function disposeModelAssetInstance(model) {
+    if (!model) return;
+    const materials = new Set();
+    const boneTextures = new Set();
+    model.traverse?.((object) => {
+        const objectMaterials = Array.isArray(object.material)
+            ? object.material
+            : [object.material];
+        for (const material of objectMaterials) {
+            if (material && !materials.has(material)) {
+                materials.add(material);
+                material.dispose?.();
+            }
+        }
+        const boneTexture = object.skeleton?.boneTexture;
+        if (boneTexture && !boneTextures.has(boneTexture)) {
+            boneTextures.add(boneTexture);
+            boneTexture.dispose?.();
+        }
+    });
+    model.removeFromParent?.();
+}
+
+function disposeTextureValue(value, textures, visited) {
+    if (!value || typeof value !== 'object') return;
+    if (value.isTexture) {
+        if (!textures.has(value)) {
+            textures.add(value);
+            value.dispose?.();
+        }
+        return;
+    }
+    if (visited.has(value)) return;
+    visited.add(value);
+
+    if (Array.isArray(value)) {
+        for (const item of value) disposeTextureValue(item, textures, visited);
+        return;
+    }
+
+    // Shader uniforms nest textures under `{ value }`. Ordinary material
+    // properties are scanned by the caller and do not need a general walk of
+    // every Three.js object, which could follow large cyclic renderer graphs.
+    if (Object.prototype.hasOwnProperty.call(value, 'value')) {
+        disposeTextureValue(value.value, textures, visited);
+    }
+}
+
+/**
+ * Dispose every GPU resource owned by a parsed model exactly once and detach
+ * the model from its parent. This is intended for independently parsed models
+ * or the shared template after its final lease is released.
+ */
+export function disposeModelAsset(model) {
+    if (!model) return;
+    const geometries = new Set();
+    const materials = new Set();
+    const textures = new Set();
+    const visitedTextureValues = new Set();
+
+    model.traverse?.((object) => {
+        const geometry = object.geometry;
+        if (geometry && !geometries.has(geometry)) {
+            geometries.add(geometry);
+            geometry.dispose?.();
+        }
+
+        const objectMaterials = Array.isArray(object.material)
+            ? object.material
+            : [object.material];
+        for (const material of objectMaterials) {
+            if (!material || materials.has(material)) continue;
+            materials.add(material);
+            for (const value of Object.values(material)) {
+                disposeTextureValue(value, textures, visitedTextureValues);
+            }
+            for (const uniform of Object.values(material.uniforms || {})) {
+                disposeTextureValue(uniform, textures, visitedTextureValues);
+            }
+            material.dispose?.();
+        }
+
+        const boneTexture = object.skeleton?.boneTexture;
+        if (boneTexture && !textures.has(boneTexture)) {
+            textures.add(boneTexture);
+            boneTexture.dispose?.();
+        }
+    });
+
+    model.removeFromParent?.();
+}

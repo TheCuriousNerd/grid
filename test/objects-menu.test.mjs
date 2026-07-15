@@ -25,6 +25,11 @@ import {
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
+import {
+    COMPONENT_DRAG_MIME,
+    ComponentEditor
+} from '../src/modules/core/ui/ComponentEditor.js';
+import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
 
 class FakeClassList {
     constructor(element) {
@@ -46,6 +51,12 @@ class FakeClassList {
     add(...names) {
         const tokens = this._tokens();
         for (const name of names) tokens.add(name);
+        this._write(tokens);
+    }
+
+    remove(...names) {
+        const tokens = this._tokens();
+        for (const name of names) tokens.delete(name);
         this._write(tokens);
     }
 
@@ -116,6 +127,10 @@ class FakeElement {
         let node = this;
         while (node.parentNode) node = node.parentNode;
         return node === this.ownerDocument.body || node === this.ownerDocument.head;
+    }
+
+    get firstElementChild() {
+        return this.children[0] || null;
     }
 
     set innerHTML(value) {
@@ -258,7 +273,12 @@ function createHarness(t, { entities = [], activeIds = [], currentUser = null, l
     const previousWindow = globalThis.window;
     const document = new FakeDocument();
     globalThis.document = document;
-    globalThis.window = { innerWidth: 1280, innerHeight: 800 };
+    globalThis.window = {
+        innerWidth: 1280,
+        innerHeight: 800,
+        addEventListener() {},
+        removeEventListener() {}
+    };
 
     const storage = new Map();
     const storageWrites = [];
@@ -314,6 +334,9 @@ function createHarness(t, { entities = [], activeIds = [], currentUser = null, l
                 if (!listeners.has(event)) listeners.set(event, new Set());
                 listeners.get(event).add(listener);
             },
+            off(event, listener) {
+                listeners.get(event)?.delete(listener);
+            },
             emit(event, payload) {
                 emitted.push({ event, payload });
                 for (const listener of listeners.get(event) || []) listener(payload);
@@ -327,8 +350,31 @@ function createHarness(t, { entities = [], activeIds = [], currentUser = null, l
             this.builder = builder;
         },
         create(options) {
-            this.created = options;
-            return options;
+            let closed = false;
+            const win = {
+                ...options,
+                entityId: null,
+                activateCount: 0,
+                activate() { this.activateCount++; },
+                setTitle(title) { this.title = title; },
+                refresh: null,
+                setTab: null,
+                close: () => {
+                    if (closed) return;
+                    closed = true;
+                    options.onDispose?.();
+                    this.windows.delete(win);
+                }
+            };
+            win.refresh = typeof options.refresh === 'function'
+                ? () => options.refresh(win)
+                : null;
+            win.setTab = typeof options.setTab === 'function'
+                ? (name) => options.setTab(name, win)
+                : null;
+            this.windows.add(win);
+            this.created = win;
+            return win;
         }
     };
     const menu = new ObjectsMenu(grid, windowManager);
@@ -351,10 +397,263 @@ function createHarness(t, { entities = [], activeIds = [], currentUser = null, l
         storageWrites,
         contextMenus,
         emitted,
+        listeners,
         windowManager,
         modulesById
     };
 }
+
+test('disposing object Properties releases the active component editor', (t) => {
+    const object = makeEntity('component-host', 'core:cube', {
+        name: 'Component Host',
+        owner: 'local-user'
+    });
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    const beforeComponent = harness.listeners.get('component:changed')?.size || 0;
+    const beforeEntity = harness.listeners.get('entity:changed')?.size || 0;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    const options = interactions._buildPropertiesOptions(
+        object.id,
+        'Components',
+        { entityId: object.id, tab: 'Components' }
+    );
+    assert.equal(harness.listeners.get('component:changed')?.size, beforeComponent + 1);
+    assert.equal(harness.listeners.get('entity:changed')?.size, beforeEntity + 1);
+
+    options.onDispose();
+    options.onDispose();
+    assert.equal(harness.listeners.get('component:changed')?.size || 0, beforeComponent);
+    assert.equal(harness.listeners.get('entity:changed')?.size || 0, beforeEntity);
+});
+
+test('Properties windows stay pinned per object and reuse only the same object', (t) => {
+    const first = makeEntity('radio', 'core:cube', { name: 'Old Radio' });
+    const second = makeEntity('lamp', 'core:sphere', { name: 'Desk Lamp' });
+    const harness = createHarness(t, {
+        entities: [first, second],
+        activeIds: [first.id, second.id]
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions._buildPropertiesOptions = (entityId, initialTab, params) => ({
+        title: interactions._propertiesWindowTitle(
+            entityId === first.id ? first : second),
+        content: harness.document.createElement('div'),
+        setTab(name) { params.tab = name; },
+        onDispose() {}
+    });
+
+    const firstWindow = interactions._showProperties(first, 20, 30);
+    const secondWindow = interactions._showProperties(second, 50, 60);
+    assert.equal(harness.windowManager.windows.size, 2);
+    assert.equal(firstWindow.title, 'Properties — Old Radio');
+    assert.equal(secondWindow.title, 'Properties — Desk Lamp');
+
+    assert.equal(interactions._showProperties(first, 80, 90), firstWindow);
+    assert.equal(firstWindow.activateCount, 1);
+    assert.equal(harness.windowManager.windows.size, 2);
+    interactions._showProperties(first, 80, 90, 'Info');
+    assert.equal(firstWindow.params.tab, 'Info');
+    assert.equal(firstWindow.activateCount, 2);
+
+    firstWindow.close();
+    assert.equal(harness.windowManager.windows.size, 1);
+    assert.equal(harness.windowManager.windows.has(secondWindow), true);
+});
+
+test('a pinned Properties window shows unavailable state and reconnects on same-ID respawn', (t) => {
+    const object = makeEntity('returning-object', 'core:cube', { name: 'Returning Object' });
+    object.position = new THREE.Vector3();
+    object.rotation = new THREE.Euler();
+    object.scale = new THREE.Vector3(1, 1, 1);
+    object.mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(1, 1, 1),
+        new THREE.MeshBasicMaterial({ color: 0xabcdef })
+    );
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id) || null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.init();
+    const win = interactions._showProperties(object, 20, 30);
+
+    harness.state.entities = [];
+    harness.grid.modules.emit('entity:removed', { id: object.id, reason: 'delete' });
+    assert.equal(win.title, 'Properties — Unavailable object');
+    assert.equal(win.content.querySelector('strong')?.textContent,
+        'This object is no longer available');
+
+    harness.state.entities = [object];
+    harness.grid.modules.emit('entity:spawned', { entity: object });
+    assert.equal(win.title, 'Properties — Returning Object');
+    assert.equal(win.content.querySelectorAll('button')[0]?.textContent, 'Properties');
+
+    object.data.name = 'Renamed Object';
+    harness.grid.modules.emit('entity:changed', { id: object.id, entity: object });
+    assert.equal(win.title, 'Properties — Renamed Object');
+    interactions.destroy();
+    object.mesh.geometry.dispose();
+    object.mesh.material.dispose();
+});
+
+test('an owned placed Properties window persists its selected tab on the anchor', (t) => {
+    const object = makeEntity('placed-target', 'core:cube', { name: 'Placed Target' });
+    object.position = new THREE.Vector3();
+    object.rotation = new THREE.Euler();
+    object.scale = new THREE.Vector3(1, 1, 1);
+    object.mesh = new THREE.Mesh(
+        new THREE.BoxGeometry(1, 1, 1),
+        new THREE.MeshBasicMaterial()
+    );
+    const anchor = makeEntity('properties-anchor', 'core:window');
+    anchor.data.params = { entityId: object.id, tab: 'Properties' };
+    const harness = createHarness(t, {
+        entities: [object, anchor],
+        activeIds: [object.id, anchor.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id) || null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => commits.push(id);
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const win = interactions._showProperties(object, 20, 30);
+    win.entityId = anchor.id;
+    win.ownsEntity = true;
+
+    win.content.querySelectorAll('button')
+        .find((button) => button.textContent === 'Components')
+        .dispatch('click');
+
+    assert.equal(win.params.tab, 'Components');
+    assert.equal(anchor.data.params.tab, 'Components');
+    assert.deepEqual(commits, [anchor.id]);
+    win.close();
+    object.mesh.geometry.dispose();
+    object.mesh.material.dispose();
+});
+
+test('trigger-only interactions supply the context label and own double-click', (t) => {
+    const object = makeEntity('trigger-object', 'core:cube', { name: 'Radio' });
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    const dispatched = [];
+    harness.modulesById.set('core.components', { api: {
+        getInteraction: () => ({ componentId: 'radio-trigger', label: 'Turn radio on/off' }),
+        dispatchObjectEvent: (...args) => dispatched.push(args)
+    } });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    interactions._onEntityRightClick({
+        entityId: object.id, screenX: 10, screenY: 20, source: 'world'
+    });
+    const item = harness.contextMenus.at(-1).items.find((candidate) =>
+        candidate.label === 'Turn radio on/off');
+    assert.ok(item);
+    item.action();
+    interactions._onEntityDoubleClick({ entityId: object.id });
+
+    assert.deepEqual(dispatched, [
+        [object.id, 'interact', { source: 'context-menu' }],
+        [object.id, 'interact', { source: 'double-click' }]
+    ]);
+});
+
+test('component reorder controls require stable IDs and retain keyboard focus', async (t) => {
+    const harness = createHarness(t);
+    const definition = createTriggerComponentDefinition();
+    const components = [
+        {
+            id: 'first-trigger', type: 'trigger', version: 1, enabled: true,
+            properties: { actions: [] }
+        },
+        {
+            id: 'second-trigger', type: 'trigger', version: 1, enabled: true,
+            properties: { event: 'interact', actions: [] }
+        },
+        {
+            id: 'duplicate', type: 'trigger', version: 1, enabled: true,
+            properties: { event: 'interact', actions: [] }
+        },
+        {
+            id: 'duplicate', type: 'trigger', version: 1, enabled: true,
+            properties: { event: 'interact', actions: [] }
+        },
+        {
+            type: 'future:opaque', version: 7, enabled: true, properties: { keep: true }
+        }
+    ];
+    const api = {
+        moveComponent(target, id, placement) {
+            const from = components.findIndex((component) => component.id === id);
+            const anchorId = placement.beforeId || placement.afterId;
+            const anchor = components.findIndex((component) => component.id === anchorId);
+            const [moved] = components.splice(from, 1);
+            let destination = anchor + (placement.afterId ? 1 : 0);
+            if (from < destination) destination--;
+            components.splice(destination, 0, moved);
+            return true;
+        },
+        validateComponent: () => ({ valid: true, errors: [] }),
+        getComponentStatus: () => ({ state: 'ready' })
+    };
+    harness.modulesById.set('core.components', { api });
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'object', id: 'component-host' },
+        targetKind: 'object'
+    });
+    editor.root = harness.document.createElement('div');
+    harness.document.body.appendChild(editor.root);
+    editor.expanded.add('first-trigger');
+    editor.render = () => editor.root.replaceChildren(...components.map((component) =>
+        editor._buildCard(
+            component,
+            component.type === 'trigger' ? definition : null,
+            components
+        )));
+    editor.render();
+
+    const firstCard = editor.root.children.find((card) =>
+        card.dataset.componentId === 'first-trigger');
+    assert.ok(firstCard.querySelectorAll('.ce-field-label')
+        .some((label) => label.textContent === 'Interaction label'),
+    'conditional fields use component defaults when legacy data omits event');
+
+    const handles = editor.root.querySelectorAll('.ce-drag-handle');
+    assert.equal(handles[0].disabled, false);
+    assert.equal(handles[1].disabled, false);
+    assert.equal(handles[2].disabled, true);
+    assert.equal(handles[3].disabled, true);
+    assert.equal(handles[4].disabled, true);
+
+    const dragData = new Map();
+    handles[0].dispatch('dragstart', { dataTransfer: {
+        effectAllowed: 'none',
+        setData: (type, value) => dragData.set(type, value)
+    } });
+    assert.equal(dragData.get(COMPONENT_DRAG_MIME), 'first-trigger');
+    handles[0].dispatch('dragend');
+
+    handles[1].dispatch('keydown', { key: 'ArrowUp' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(components.slice(0, 2).map((component) => component.id), [
+        'second-trigger', 'first-trigger'
+    ]);
+    assert.equal(
+        harness.document.activeElement.parentNode.parentNode.dataset.componentId,
+        'second-trigger'
+    );
+    editor.destroy();
+});
 
 test('entity metadata supports core, player, extension, and normalized tags', () => {
     const titled = makeEntity('note-1', 'ext.notes:sticky-note', {

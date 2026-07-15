@@ -6,12 +6,25 @@ import * as THREE from 'three';
 import {
     DEFAULT_FILE_DATA_POLICY,
     FileManager,
+    isGridInternalDrag,
     normalizeFileDataPolicy
 } from '../src/modules/core/files/FileManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MIB = 1024 * 1024;
+
+test('OS file drop handling ignores every GRID-internal drag type', () => {
+    const event = (types) => ({ dataTransfer: { types } });
+    assert.equal(isGridInternalDrag(event(['Files'])), false);
+    for (const type of [
+        'application/x-grid-inventory',
+        'application/x-grid-module',
+        'application/x-grid-component'
+    ]) {
+        assert.equal(isGridInternalDrag(event(['text/plain', type])), true, type);
+    }
+});
 
 function rangesFor(values) {
     const sorted = [...values].sort((a, b) => a - b);
@@ -227,6 +240,7 @@ class NetworkHub {
 function makeGrid({ network, storage, entity = null, entities: entityList = null,
     userKey, blockedUsers = [], activeEntityIds = null, context = null,
     persistedLayers = {}, canUserVisitLayer = () => true, plazaEntities = [],
+    plazaComponents = null, componentReferences = [], layerComponents = {},
     cryptoApi = null, notifications = [] }) {
     const initialEntities = entityList || (entity ? [entity] : []);
     const entities = new Map(initialEntities.map((item) => [item.id, item]));
@@ -237,8 +251,10 @@ function makeGrid({ network, storage, entity = null, entities: entityList = null
     const spacesModule = {
         manager: {
             layerEntities: new Map([[0, new Set(activeIds)]]),
+            layerComponents: new Map(Object.entries(layerComponents)
+                .map(([layerId, components]) => [Number(layerId), components])),
             persistedState: { layers: persistedLayers },
-            plazaState: { entities: plazaEntities }
+            plazaState: { entities: plazaEntities, components: plazaComponents }
         },
         api: {
             getActiveEntityIds: () => new Set(activeIds),
@@ -280,6 +296,9 @@ function makeGrid({ network, storage, entity = null, entities: entityList = null
         } }],
         ['core.spaces', spacesModule],
         ['core.permissions', { api: { canUserVisitLayer } }],
+        ['core.components', { api: {
+            collectAssetReferences: () => structuredClone(componentReferences)
+        } }],
         ['core.ui', { api: {
             showNotification(message, duration) { notifications.push({ message, duration }); }
         } }]
@@ -701,8 +720,27 @@ test('inventory manifests rebind locally held bytes to the destination space', a
         name: 'folder',
         isDirectory: true,
         owner: 'old-owner',
+        components: [{
+            id: 'folder-audio',
+            type: 'audio-source',
+            version: 1,
+            enabled: true,
+            properties: {
+                asset: { name: 'local.mp3', hash: localHash, owner: 'old-owner' }
+            }
+        }],
         children: [{
-            name: 'local.bin', hash: localHash, owner: 'old-owner'
+            name: 'local.bin', hash: localHash, owner: 'old-owner',
+            components: [{
+                id: 'nested-model',
+                type: 'model',
+                version: 1,
+                enabled: true,
+                properties: {
+                    asset: { name: 'remote.glb', hash: remoteHash, owner: 'remote-owner',
+                        shareCapability: { version: 1, signature: 'stale' } }
+                }
+            }]
         }, {
             name: 'remote.bin', hash: remoteHash, owner: 'remote-owner',
             shareCapability: { version: 1, signature: 'stale' }
@@ -729,8 +767,241 @@ test('inventory manifests rebind locally held bytes to the destination space', a
     });
     assert.equal(prepared.children[1].owner, 'remote-owner');
     assert.equal(prepared.children[1].shareCapability, undefined);
+    assert.equal(prepared.components[0].properties.asset.owner, 'local-key');
+    assert.deepEqual(
+        prepared.components[0].properties.asset.shareCapability.data.space,
+        { type: 'personal', ownerPublicKey: 'space-owner-key', layerId: 7 }
+    );
+    assert.equal(
+        prepared.children[0].components[0].properties.asset.shareCapability,
+        undefined
+    );
     assert.equal(original.owner, 'old-owner');
     assert.equal(original.children[0].owner, 'old-owner');
+    assert.equal(original.components[0].properties.asset.owner, 'old-owner');
+    assert.deepEqual(
+        original.children[0].components[0].properties.asset.shareCapability,
+        { version: 1, signature: 'stale' }
+    );
+});
+
+test('current-space file rows preserve remote grants for component asset picking', async (t) => {
+    const directoryHash = '8'.repeat(64);
+    const componentHash = '9'.repeat(64);
+    const binding = { type: 'personal', ownerPublicKey: 'local-key', layerId: 0 };
+    const capability = (hash, owner) => ({
+        version: 1,
+        data: { type: 'grid-file-share-v1', hash, owner, space: binding },
+        signature: `signed-${hash[0]}`,
+        signer: owner
+    });
+    const directoryGrant = capability(directoryHash, 'directory-provider');
+    const componentGrant = capability(componentHash, 'component-provider');
+    const storage = makeStorage();
+    storage.api.getBlobStats = async ({ details } = {}) => {
+        assert.equal(details, true);
+        return { entries: [] };
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key',
+        entities: [{
+            id: 'remote-directory',
+            type: 'core:directory',
+            data: {
+                owner: 'directory-provider',
+                children: [{
+                    cid: 'remote-directory/song.mp3',
+                    name: 'song.mp3',
+                    hash: directoryHash,
+                    size: 123,
+                    mimeType: 'audio/mpeg',
+                    owner: 'directory-provider',
+                    shareCapability: directoryGrant
+                }]
+            }
+        }],
+        componentReferences: [{
+            id: 'component:object:remote:model:asset',
+            referenceId: 'component:object:remote:model:asset',
+            assetReference: true,
+            name: 'remote.glb',
+            hash: componentHash,
+            size: 456,
+            mimeType: 'model/gltf-binary',
+            owner: 'component-provider',
+            shareCapability: componentGrant
+        }],
+        cryptoApi: { async verify() { return true; } }
+    }));
+    t.after(() => manager.destroy());
+
+    const rows = await manager.listCurrentSpaceFiles();
+    const byHash = new Map(rows.map((row) => [row.hash, row]));
+    assert.deepEqual(byHash.get(directoryHash)?.shareCapability, directoryGrant);
+    assert.deepEqual(byHash.get(componentHash)?.shareCapability, componentGrant);
+    assert.notEqual(byHash.get(directoryHash)?.shareCapability, directoryGrant,
+        'catalog rows must not expose mutable space configuration');
+    assert.equal(byHash.get(directoryHash)?.available, false);
+    assert.equal(byHash.get(componentHash)?.available, false);
+
+    const preparedDirectory = await manager.prepareManifestForCurrentSpace(byHash.get(directoryHash));
+    const preparedComponent = await manager.prepareManifestForCurrentSpace(byHash.get(componentHash));
+    assert.deepEqual(preparedDirectory.shareCapability, directoryGrant);
+    assert.deepEqual(preparedComponent.shareCapability, componentGrant);
+});
+
+test('component assets require a signed destination-bound capability', async (t) => {
+    const hash = 'c'.repeat(64);
+    const binding = { type: 'personal', ownerPublicKey: 'local-key', layerId: 0 };
+    const references = [{
+        id: 'component:object:radio:audio:asset',
+        hash,
+        owner: 'local-key',
+        name: 'private.mp3',
+        mimeType: 'audio/mpeg'
+    }];
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage: makeStorage(),
+        userKey: 'local-key',
+        activeEntityIds: ['radio'],
+        componentReferences: references,
+        cryptoApi: { async verify() { return true; } }
+    }));
+    t.after(() => manager.destroy());
+
+    assert.equal(await manager._authorizeUploadHash(hash, 'visitor-key', binding), false,
+        'a serialized owner field is not proof of component-asset sharing');
+    references[0].shareCapability = {
+        version: 1,
+        data: { type: 'grid-file-share-v1', hash, owner: 'local-key', space: binding },
+        signature: 'signed-for-layer',
+        signer: 'local-key'
+    };
+    assert.equal(await manager._authorizeUploadHash(hash, 'visitor-key', binding), true);
+    assert.equal(await manager._authorizeUploadHash(hash, 'visitor-key', {
+        ...binding, layerId: 1
+    }), false);
+});
+
+test('persisted inactive object and space component assets remain authorizable', async (t) => {
+    const objectHash = 'd'.repeat(64);
+    const spaceHash = 'e'.repeat(64);
+    const binding = { type: 'personal', ownerPublicKey: 'local-key', layerId: 7 };
+    const capability = (hash) => ({
+        version: 1,
+        data: { type: 'grid-file-share-v1', hash, owner: 'local-key', space: binding },
+        signature: `signed-${hash[0]}`,
+        signer: 'local-key'
+    });
+    const asset = (hash, name) => ({
+        hash, name, owner: 'local-key', shareCapability: capability(hash)
+    });
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage: makeStorage(),
+        userKey: 'local-key',
+        persistedLayers: {
+            7: {
+                layerInfo: { owner: 'local-key' },
+                entities: [{
+                    type: 'core:cube',
+                    data: { components: [{
+                        id: 'inactive-model', type: 'model', version: 1, enabled: true,
+                        properties: { asset: asset(objectHash, 'inactive.glb') }
+                    }] }
+                }],
+                components: [{
+                    id: 'ambient-audio', type: 'audio-source', version: 1, enabled: true,
+                    properties: { asset: asset(spaceHash, 'ambient.mp3') }
+                }]
+            }
+        },
+        cryptoApi: { async verify() { return true; } }
+    }));
+    t.after(() => manager.destroy());
+
+    assert.equal(await manager._authorizeUploadHash(objectHash, 'visitor-key', binding), true);
+    assert.equal(await manager._authorizeUploadHash(spaceHash, 'visitor-key', binding), true);
+});
+
+test('a later valid component manifest is not masked by an invalid same-hash manifest', async (t) => {
+    const hash = 'f'.repeat(64);
+    const binding = { type: 'personal', ownerPublicKey: 'space-owner', layerId: 7 };
+    const references = [{
+        id: 'component:first', hash, owner: 'local-key', name: 'stale.glb'
+    }, {
+        id: 'component:second', hash, owner: 'local-key', name: 'shared.glb',
+        shareCapability: {
+            version: 1,
+            data: { type: 'grid-file-share-v1', hash, owner: 'local-key', space: binding },
+            signature: 'valid-second',
+            signer: 'local-key'
+        }
+    }];
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage: makeStorage(),
+        userKey: 'local-key',
+        context: { type: 'visiting', owner: 'space-owner', targetLayer: 7 },
+        componentReferences: references,
+        cryptoApi: { async verify() { return true; } }
+    }));
+    t.after(() => manager.destroy());
+    assert.equal(await manager._authorizeUploadHash(hash, 'requester-key', binding), true);
+});
+
+test('runtime and stable references for one component asset count once logically', (t) => {
+    const hash = '1'.repeat(64);
+    const base = 'component:object:radio:audio-id:asset';
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage: makeStorage(),
+        userKey: 'local-key',
+        componentReferences: [{ id: base, hash, owner: 'local-key' }]
+    }));
+    t.after(() => manager.destroy());
+    manager.registerAssetReference(`${base}:3:2`, { hash, owner: 'local-key' });
+    const matches = manager._collectCurrentSpaceFileManifests()
+        .filter((manifest) => manifest.hash === hash);
+    assert.equal(matches.length, 1);
+    assert.equal(matches[0].id, base);
+    assert.equal(manager.files.has(`${base}:3:2`), true,
+        'the generation reference remains registered for race-safe cleanup');
+});
+
+test('blob GC preserves hashes referenced only by persisted Plaza components', async (t) => {
+    const hash = '2'.repeat(64);
+    const storage = makeStorage();
+    storage.api.readFile = async (name) => {
+        if (name === 'space_state.json') return { layers: {} };
+        if (name === 'plaza_state.json') {
+            return {
+                entities: [],
+                components: [{
+                    id: 'plaza-asset', type: 'audio-source', version: 1, enabled: true,
+                    properties: { asset: { hash, owner: 'local-key' } }
+                }]
+            };
+        }
+        return null;
+    };
+    storage.api.listFiles = async () => [];
+    let kept = null;
+    storage.api.gcBlobs = async (hashes) => {
+        kept = [...hashes];
+        return { deleted: 0, freedBytes: 0 };
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+    await manager._runBlobGC();
+    assert.equal(kept.includes(hash), true);
 });
 
 test('large local imports stay queued behind two bounded streaming ingests', async (t) => {

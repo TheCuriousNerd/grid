@@ -25,6 +25,7 @@ class FakeElement {
         this.listeners = new Map();
         this.attributes = new Map();
         this.style = {};
+        this.dataset = {};
         this.className = '';
         this.id = '';
         this.textContent = '';
@@ -58,6 +59,17 @@ class FakeElement {
 
     contains(node) {
         return this === node || this.children.some((child) => child.contains(node));
+    }
+
+    querySelector(selector) {
+        const className = selector.startsWith('.') ? selector.slice(1) : null;
+        for (const child of this.children) {
+            if (className && child.className.split(/\s+/).includes(className)) return child;
+            if (!className && child.tagName === selector.toUpperCase()) return child;
+            const nested = child.querySelector(selector);
+            if (nested) return nested;
+        }
+        return null;
     }
 
     set innerHTML(value) {
@@ -167,7 +179,7 @@ function createHarness(t) {
         else globalThis.window = previousWindow;
     });
 
-    return { document, manager };
+    return { document, grid, manager };
 }
 
 test('placed-window wheel controls receive their own wheel gesture', (t) => {
@@ -267,6 +279,58 @@ test('activating an existing minimized window restores and raises it', (t) => {
 
     win.close();
     assert.equal(win.activate(), false);
+});
+
+test('managed windows expose refresh, tab, and live title hooks', (t) => {
+    const { manager } = createHarness(t);
+    const calls = [];
+    const win = manager.create({
+        title: 'Properties — Radio',
+        refresh: (handle) => calls.push(['refresh', handle === win]),
+        setTab: (name, handle) => calls.push(['tab', name, handle === win])
+    });
+
+    win.refresh();
+    win.setTab('Components');
+    win.minimize();
+    win.setTitle('Properties — Old Radio');
+    assert.equal(win.title, 'Properties — Old Radio');
+    assert.equal(win.titleEl.textContent, 'Properties — Old Radio');
+    assert.equal(win.minimizedEl.children[0].textContent, 'Properties — Old Radio');
+    assert.equal(win.minimizedEl.children[1].getAttribute('aria-label'),
+        'Close Properties — Old Radio');
+    assert.deepEqual(calls, [
+        ['refresh', true],
+        ['tab', 'Components', true]
+    ]);
+
+    win.close();
+    assert.equal(win.refresh(), false);
+    assert.equal(win.setTab('Info'), false);
+    assert.equal(win.setTitle('Detached'), false);
+    assert.deepEqual(calls, [
+        ['refresh', true],
+        ['tab', 'Components', true]
+    ], 'closed handles cannot rebuild detached content');
+});
+
+test('remote layer replacement discards owned placed windows instead of duplicating them', (t) => {
+    const { grid, manager } = createHarness(t);
+
+    for (const reason of ['remote-layer-sync', 'remote-layer-sync-rollback']) {
+        const win = manager.create({
+            title: 'Properties — Radio',
+            kind: 'entity-properties',
+            params: { entityId: 'radio' }
+        });
+        win.entityId = `anchor-${reason}`;
+        win.ownsEntity = true;
+
+        grid.modules.emit('entity:removed', { id: win.entityId, reason });
+
+        assert.equal(manager.windows.has(win), false, reason);
+        assert.equal(win.el.parentNode, null, reason);
+    }
 });
 
 test('existing-window entry points restore minimized desktop windows', (t) => {
@@ -511,6 +575,59 @@ test('placing a window hides minimize until it returns to the desktop', (t) => {
     manager._restoreTo2D(win);
     assert.equal(win.minimizeBtn.hidden, false);
     assert.equal(win.entityId, null);
+});
+
+test('managed window disposal hooks run exactly once on terminal teardown', (t) => {
+    const { manager } = createHarness(t);
+    let closed = 0;
+    const first = manager.create({
+        title: 'Disposable',
+        onDispose: () => { closed++; }
+    });
+
+    first.close();
+    first.close();
+    assert.equal(closed, 1);
+    assert.equal(manager.windows.has(first), false);
+
+    const originalWarn = console.warn;
+    let warnings = 0;
+    console.warn = () => { warnings++; };
+    try {
+        const throwing = manager.create({
+            title: 'Throwing disposer',
+            onDispose: () => { throw new Error('cleanup failed'); }
+        });
+        throwing.close();
+        assert.equal(manager.windows.has(throwing), false);
+        assert.equal(throwing.el.parentNode, null);
+        assert.equal(warnings, 1);
+    } finally {
+        console.warn = originalWarn;
+    }
+
+    let destroyed = 0;
+    manager.create({
+        title: 'Manager-owned',
+        onDispose: () => { destroyed++; }
+    });
+    manager.destroy();
+    assert.equal(destroyed, 1);
+});
+
+test('closing Space Map disposes its active component editor', (t) => {
+    const { manager } = createHarness(t);
+    const options = new SpaceMap(manager.grid, manager)._buildOptions();
+    let disposed = 0;
+    options.content._componentEditor = {
+        destroy() { disposed++; }
+    };
+
+    const win = manager.create(options);
+    win.close();
+
+    assert.equal(disposed, 1);
+    assert.equal(options.content._componentEditor, null);
 });
 
 test('manager teardown removes minimized chrome and its owned stylesheet', (t) => {

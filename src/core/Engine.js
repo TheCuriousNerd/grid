@@ -11,6 +11,7 @@ import CoreNetwork from '../modules/core/network/index.js';
 import CorePermissions from '../modules/core/permissions/index.js';
 import CorePresence from '../modules/core/presence/index.js';
 import CoreFiles from '../modules/core/files/index.js';
+import CoreComponents from '../modules/core/components/index.js';
 import CoreInventory from '../modules/core/inventory/index.js';
 import CoreVoice from '../modules/core/voice/index.js';
 import CoreChat from '../modules/core/chat/index.js';
@@ -48,6 +49,7 @@ if (import.meta.hot) {
         ['core.spaces', '../modules/core/spaces/index.js'],
         ['core.presence', '../modules/core/presence/index.js'],
         ['core.files', '../modules/core/files/index.js'],
+        ['core.components', '../modules/core/components/index.js'],
         ['core.inventory', '../modules/core/inventory/index.js'],
         ['core.voice', '../modules/core/voice/index.js'],
     ];
@@ -116,6 +118,7 @@ export class Engine {
 
         // Phase 4: Files
         await this.modules.loadModule('core.files', CoreFiles);
+        await this.modules.loadModule('core.components', CoreComponents);
         await this.modules.loadModule('core.inventory', CoreInventory);
 
         // Phase 5: Voice

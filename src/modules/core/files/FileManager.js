@@ -29,6 +29,21 @@ const GIB = 1024 * MIB;
 const MAX_CLEANUP_DAYS = 36500;
 const MAX_MODEL_PREVIEW_BYTES = 512 * MIB;
 const DIRECT_LOCAL_OPEN_URL_MIN_BYTES = 256 * MIB;
+const ASSET_REFERENCE_PRIVATE_KEYS = new Set([
+    'blob', 'entry', 'file', 'controller', 'preparedStorage', 'spawnPromise',
+    'sourcePath', 'path', 'nativePath', 'localPath', 'referencePath',
+    'referenceGrantId', 'referenceCaptureKey', 'url', 'blobUrl', 'objectUrl'
+]);
+const GRID_INTERNAL_DRAG_TYPES = Object.freeze([
+    'application/x-grid-inventory',
+    'application/x-grid-module',
+    'application/x-grid-component'
+]);
+
+export function isGridInternalDrag(event) {
+    return GRID_INTERNAL_DRAG_TYPES.some((type) =>
+        event?.dataTransfer?.types?.includes?.(type));
+}
 
 export const DEFAULT_FILE_DATA_POLICY = Object.freeze({
     autoDownload: 'never', // never | small | always
@@ -58,6 +73,15 @@ function safeNonNegativeInteger(value, fallback, max = Number.MAX_SAFE_INTEGER) 
     return Number.isFinite(number) && number >= 0
         ? Math.min(max, Math.floor(number))
         : fallback;
+}
+
+function cloneShareCapability(value) {
+    if (!value || typeof value !== 'object') return null;
+    try {
+        return structuredClone(value);
+    } catch {
+        return null;
+    }
 }
 
 export function normalizeFileDataPolicy(value = {}) {
@@ -90,6 +114,7 @@ export class FileManager {
     constructor(grid) {
         this.grid = grid;
         this.files = new Map(); // fileId -> file metadata
+        this.assetReferences = new Map(); // stable component referenceId -> serializable manifest
         this.blobsByHash = new Map(); // hash -> Blob (local provider store + download cache)
         this.transfers = new Map(); // requestId -> transfer state
         this.transfersByHash = new Map(); // hash -> current/recent transfer state
@@ -184,6 +209,10 @@ export class FileManager {
         const keepEntity = (type, data) => {
             if (type === 'core:file' && data?.hash) keep.add(data.hash);
             if (type === 'core:directory') keepDirChildren(data?.children);
+            // Components are intentionally schema-extensible, including
+            // unknown/plugin-owned definitions. Preserve any referenced blobs
+            // without needing a central switch for each component type.
+            this._collectHashesDeep(data?.components, keep);
         };
 
         const entities = this.grid.modules.get('core.entities');
@@ -193,9 +222,21 @@ export class FileManager {
 
         const state = await storage.api.readFile?.('space_state.json');
         for (const layer of Object.values(state?.layers || {})) {
+            this._collectHashesDeep(layer?.components, keep);
             for (const entityDef of layer?.entities || []) {
                 keepEntity(entityDef?.type, entityDef?.data);
             }
+        }
+        const plazaState = await storage.api.readFile?.('plaza_state.json');
+        this._collectHashesDeep(plazaState?.components, keep);
+        for (const entityDef of plazaState?.entities || []) {
+            keepEntity(entityDef?.type, entityDef?.data);
+        }
+
+        // Active component runtimes may hold references that have not reached
+        // the next space persistence boundary yet.
+        for (const manifest of this._collectCurrentSpaceFileManifests()) {
+            if (this._isValidHash(manifest?.hash)) keep.add(manifest.hash);
         }
 
         // Saved inventories and explicit world saves reference blobs too —
@@ -256,13 +297,9 @@ export class FileManager {
         // reloaded module handles every OS file drop twice.
         // Grid-internal drags (inventory items, cyberdeck module rows) are
         // handled by their own modules, not the OS file drop zone.
-        const isGridDrag = (e) =>
-            ['application/x-grid-inventory', 'application/x-grid-module']
-                .some((type) => e.dataTransfer?.types?.includes?.(type));
-
         this._dropHandlers = {
             dragover: (e) => {
-                if (isGridDrag(e)) return;
+                if (isGridInternalDrag(e)) return;
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'copy';
                 this._showDropZone(e);
@@ -274,7 +311,7 @@ export class FileManager {
                 }
             },
             drop: async (e) => {
-                if (isGridDrag(e)) return;
+                if (isGridInternalDrag(e)) return;
                 e.preventDefault();
                 this._hideDropZone();
                 await this._handleDrop(e);
@@ -1524,6 +1561,97 @@ export class FileManager {
         }
     }
 
+    // Component runtimes register stable, path-free manifests so the existing
+    // transfer/provider pipeline can address assets without media payloads in
+    // object snapshots. Runtime-only values and native path authority are
+    // deliberately stripped at this boundary.
+    registerAssetReference(referenceId, manifest) {
+        const normalized = this._normalizeAssetReferenceManifest(referenceId, manifest);
+        if (!normalized || !this._registerAssetReferenceFile(normalized)) return false;
+        this.assetReferences.set(normalized.referenceId, normalized);
+        return true;
+    }
+
+    unregisterAssetReference(referenceId) {
+        if (typeof referenceId !== 'string' || !referenceId) return false;
+        const removed = this.assetReferences.delete(referenceId);
+        const tracked = this.files.get(referenceId);
+        if (tracked?.assetReference === true && tracked.referenceId === referenceId) {
+            this.files.delete(referenceId);
+            return true;
+        }
+        return removed;
+    }
+
+    _normalizeAssetReferenceManifest(referenceId, manifest) {
+        if (typeof referenceId !== 'string' || referenceId.length < 1 ||
+            referenceId.length > 512 || !manifest || typeof manifest !== 'object' ||
+            Array.isArray(manifest)) return null;
+        let normalized;
+        try {
+            const json = JSON.stringify(manifest, (key, value) => {
+                if (ASSET_REFERENCE_PRIVATE_KEYS.has(key)) return undefined;
+                if (['function', 'symbol', 'bigint'].includes(typeof value)) return undefined;
+                return value;
+            });
+            normalized = JSON.parse(json);
+        } catch {
+            return null;
+        }
+        if (!normalized || typeof normalized !== 'object' || Array.isArray(normalized) ||
+            !this._isValidHash(normalized.hash)) return null;
+        normalized.referenceId = referenceId;
+        normalized.id = referenceId;
+        normalized.assetReference = true;
+        normalized.name = typeof normalized.name === 'string' && normalized.name
+            ? normalized.name
+            : 'Component asset';
+        normalized.mimeType = typeof normalized.mimeType === 'string'
+            ? normalized.mimeType
+            : 'application/octet-stream';
+        normalized.size = finiteNonNegative(normalized.size, 0);
+        return normalized;
+    }
+
+    _registerAssetReferenceFile(manifest) {
+        const referenceId = manifest?.referenceId;
+        if (!referenceId || !this._isValidHash(manifest?.hash)) return false;
+        const existing = this.files.get(referenceId);
+        if (existing && existing.assetReference !== true) {
+            if (existing.hash === manifest.hash) return true;
+            console.warn(`[Files] Asset reference ${referenceId} conflicts with a tracked file ID`);
+            return false;
+        }
+        this.files.set(referenceId, { ...(existing || {}), ...manifest });
+        return true;
+    }
+
+    _collectComponentAssetReferences() {
+        const manifests = new Map(this.assetReferences);
+        const collected = this.grid.modules.get('core.components')?.api
+            ?.collectAssetReferences?.({ activeOnly: true });
+        const entries = collected instanceof Map
+            ? [...collected.entries()].map(([referenceId, manifest]) => ({ referenceId, manifest }))
+            : Array.isArray(collected) ? collected : [];
+        for (const entry of entries) {
+            const manifest = entry?.manifest && typeof entry.manifest === 'object'
+                ? entry.manifest
+                : entry;
+            const referenceId = entry?.referenceId || manifest?.referenceId || manifest?.id;
+            const normalized = this._normalizeAssetReferenceManifest(referenceId, manifest);
+            if (normalized) manifests.set(referenceId, normalized);
+        }
+        // Stable references collected from active configuration are derived,
+        // not permanent file records. Drop any that disappeared so a removed
+        // component neither pins a blob nor remains an authorized transfer ID.
+        for (const [fileId, tracked] of this.files) {
+            if (tracked?.assetReference === true && !manifests.has(fileId)) {
+                this.files.delete(fileId);
+            }
+        }
+        return manifests;
+    }
+
     // Do we hold (or persistently store) the bytes for this content hash?
     async hasBlobFor(hash) {
         if (!hash) return false;
@@ -1564,17 +1692,9 @@ export class FileManager {
         const owner = currentUser?.publicKey || null;
         const space = this._getTransferSpaceBinding();
 
-        const prepare = async (item) => {
+        const prepareAssetManifest = async (item) => {
             if (!item || typeof item !== 'object') return item;
             const prepared = { ...item };
-            if (Array.isArray(item.children)) {
-                prepared.children = [];
-                for (const child of item.children) prepared.children.push(await prepare(child));
-                if (owner) prepared.owner = owner;
-                delete prepared.shareCapability;
-                return prepared;
-            }
-
             if (!this._isValidHash(prepared.hash)) {
                 delete prepared.shareCapability;
                 return prepared;
@@ -1595,6 +1715,44 @@ export class FileManager {
                 await this._verifyShareCapability(
                     prepared, prepared.hash, prepared.owner, space);
             if (!validExisting) delete prepared.shareCapability;
+            return prepared;
+        };
+
+        const prepareComponentTree = async (value, seen = new WeakMap()) => {
+            if (!value || typeof value !== 'object') return value;
+            if (seen.has(value)) return seen.get(value);
+            if (Array.isArray(value)) {
+                const list = [];
+                seen.set(value, list);
+                for (const child of value) list.push(await prepareComponentTree(child, seen));
+                return list;
+            }
+            const prepared = await prepareAssetManifest(value);
+            seen.set(value, prepared);
+            // Capabilities are signed opaque data. Recurse through authored
+            // component properties, but never reinterpret a capability's own
+            // nested hash as another asset manifest.
+            for (const [key, child] of Object.entries(value)) {
+                if (key === 'shareCapability' || !child || typeof child !== 'object') continue;
+                prepared[key] = await prepareComponentTree(child, seen);
+            }
+            return prepared;
+        };
+
+        const prepare = async (item) => {
+            if (!item || typeof item !== 'object') return item;
+            let prepared;
+            if (Array.isArray(item.children)) {
+                prepared = { ...item, children: [] };
+                for (const child of item.children) prepared.children.push(await prepare(child));
+                if (owner) prepared.owner = owner;
+                delete prepared.shareCapability;
+            } else {
+                prepared = await prepareAssetManifest(item);
+            }
+            if (Array.isArray(item.components)) {
+                prepared.components = await prepareComponentTree(item.components);
+            }
             return prepared;
         };
 
@@ -2706,13 +2864,25 @@ export class FileManager {
         return true;
     }
 
-    _isHashSharedInCurrentSpace(hash, providerPublicKey = null) {
+    async _isHashSharedInCurrentSpace(hash, providerPublicKey = null, spaceBinding = null) {
         if (!this._isValidHash(hash)) return false;
         const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
         if (!(activeIds instanceof Set)) return false;
-        return this._collectCurrentSpaceFileManifests()
-            .some((manifest) => manifest?.hash === hash && manifest?.preparing !== true &&
-                (!providerPublicKey || manifest.owner === providerPublicKey));
+        for (const manifest of this._collectCurrentSpaceFileManifests()) {
+            if (manifest?.hash !== hash || manifest?.preparing === true ||
+                (providerPublicKey && manifest.owner !== providerPublicKey)) continue;
+            // Object/space component JSON is editable by collaborators. Never
+            // treat its serialized owner field as proof that the provider
+            // intentionally shared a private hash; require the existing signed,
+            // destination-bound capability for every component asset.
+            if (manifest.assetReference === true) {
+                if (providerPublicKey && spaceBinding && await this._verifyShareCapability(
+                    manifest, hash, providerPublicKey, spaceBinding)) return true;
+                continue;
+            }
+            return true;
+        }
+        return false;
     }
 
     _shareCapabilityData(hash, owner, spaceBinding) {
@@ -2767,13 +2937,50 @@ export class FileManager {
             if (definition?.type === 'core:file' && data.hash === hash &&
                 data.preparing !== true && !data.transient) matches.push(data);
             if (definition?.type === 'core:directory') visitChildren(data.children, data.owner || null);
+            matches.push(...this._findComponentDefinitionManifests(
+                data.components, hash, data.owner || null));
         }
+        return matches;
+    }
+
+    _findComponentDefinitionManifests(components, hash, inheritedOwner = null) {
+        const matches = [];
+        const seen = new Set();
+        const visit = (value) => {
+            if (!value || typeof value !== 'object' || seen.has(value)) return;
+            seen.add(value);
+            if (!Array.isArray(value) && value.hash === hash &&
+                this._isValidHash(value.hash)) {
+                matches.push({
+                    ...value,
+                    owner: value.owner || inheritedOwner || null,
+                    assetReference: true
+                });
+            }
+            for (const child of Array.isArray(value) ? value : Object.values(value)) visit(child);
+        };
+        visit(components);
         return matches;
     }
 
     async _manifestsAuthorizeShare(manifests, hash, providerPublicKey, spaceBinding) {
         for (const manifest of manifests || []) {
             if (manifest?.owner !== providerPublicKey) continue;
+            if (await this._verifyShareCapability(
+                manifest, hash, providerPublicKey, spaceBinding)) return true;
+        }
+        return false;
+    }
+
+    async _personalLayerManifestsAuthorizeShare(
+        manifests,
+        hash,
+        providerPublicKey,
+        spaceBinding
+    ) {
+        for (const manifest of manifests || []) {
+            if (manifest?.owner !== providerPublicKey) continue;
+            if (manifest.assetReference !== true) return true;
             if (await this._verifyShareCapability(
                 manifest, hash, providerPublicKey, spaceBinding)) return true;
         }
@@ -2819,8 +3026,12 @@ export class FileManager {
             // manifest. The provider signature binds the exact hash to Plaza.
             const manifests = context?.type === 'plaza'
                 ? this._collectCurrentSpaceFileManifests().filter((item) => item.hash === hash)
-                : this._findEntityDefinitionManifests(
-                    spacesModule?.manager?.plazaState?.entities, hash);
+                : [
+                    ...this._findEntityDefinitionManifests(
+                        spacesModule?.manager?.plazaState?.entities, hash),
+                    ...this._findComponentDefinitionManifests(
+                        spacesModule?.manager?.plazaState?.components, hash)
+                ];
             return await this._manifestsAuthorizeShare(
                 manifests, hash, providerPublicKey, spaceBinding);
         }
@@ -2829,11 +3040,14 @@ export class FileManager {
         // layer. In that case it is not authoritative for the layer, so only
         // its own signed, space-bound capability can authorize serving bytes.
         if (spaceBinding.ownerPublicKey !== providerPublicKey) {
-            return await this._verifyShareCapability(
-                this._findManifestByHash(hash),
-                hash,
-                providerPublicKey,
-                spaceBinding);
+            const manifests = [
+                ...this._collectCurrentSpaceFileManifests()
+                    .filter((manifest) => manifest?.hash === hash),
+                ...[...this.files.values()]
+                    .filter((manifest) => manifest?.hash === hash)
+            ];
+            return await this._manifestsAuthorizeShare(
+                manifests, hash, providerPublicKey, spaceBinding);
         }
 
         // We are authoritative only for our own personal layers. Apply the
@@ -2854,7 +3068,8 @@ export class FileManager {
         const layerId = spaceBinding.layerId;
         if (context?.type === 'personal' &&
             (context.targetLayer ?? spaces?.getActiveLayer?.()) === layerId &&
-            this._isHashSharedInCurrentSpace(hash, providerPublicKey)) {
+            await this._isHashSharedInCurrentSpace(
+                hash, providerPublicKey, spaceBinding)) {
             return true;
         }
 
@@ -2865,12 +3080,15 @@ export class FileManager {
         if (manager?.layerEntities instanceof Map && manager.layerEntities.has(layerId)) {
             const ids = manager.layerEntities.get(layerId);
             const entities = this.grid.modules.get('core.entities')?.api;
+            const manifests = [];
             for (const id of ids || []) {
                 const entity = entities?.get?.(id);
-                if (this._findEntityDefinitionManifests([entity], hash)
-                    .some((manifest) => manifest.owner === providerPublicKey)) return true;
+                manifests.push(...this._findEntityDefinitionManifests([entity], hash));
             }
-            return false;
+            manifests.push(...this._findComponentDefinitionManifests(
+                manager.layerComponents?.get?.(layerId), hash));
+            return await this._personalLayerManifestsAuthorizeShare(
+                manifests, hash, providerPublicKey, spaceBinding);
         }
 
         let snapshot = manager?.persistedState?.layers?.[layerId] ||
@@ -2886,8 +3104,12 @@ export class FileManager {
         if (!snapshot) return false;
         const recordedOwner = snapshot.layerInfo?.owner;
         if (recordedOwner && recordedOwner !== providerPublicKey) return false;
-        return this._findEntityDefinitionManifests(snapshot.entities, hash)
-            .some((manifest) => manifest.owner === providerPublicKey);
+        const manifests = [
+            ...this._findEntityDefinitionManifests(snapshot.entities, hash),
+            ...this._findComponentDefinitionManifests(snapshot.components, hash)
+        ];
+        return await this._personalLayerManifestsAuthorizeShare(
+            manifests, hash, providerPublicKey, spaceBinding);
     }
 
     _chunkByteLength(seq, total, chunkSize, size) {
@@ -3543,6 +3765,7 @@ export class FileManager {
             const activeTransfer = transfer && transfer.state !== 'available'
                 ? transfer
                 : null;
+            const shareCapability = cloneShareCapability(manifest.shareCapability);
             return {
                 id: manifest.id,
                 fileId: manifest.id,
@@ -3551,6 +3774,7 @@ export class FileManager {
                 mimeType: manifest.mimeType || 'application/octet-stream',
                 hash: manifest.hash || null,
                 owner: manifest.owner || null,
+                ...(shareCapability ? { shareCapability } : {}),
                 available,
                 state: available ? 'available' : (activeTransfer?.state || 'manifest'),
                 progress: available ? 1 : (activeTransfer?.progress || 0),
@@ -3709,13 +3933,23 @@ export class FileManager {
         const activeIds = spaces?.api?.getActiveEntityIds?.();
         const all = entities?.api?.getAll?.() || [];
         const files = [];
+        const manifestsById = new Map();
+        const addManifest = (manifest) => {
+            const id = manifest?.id;
+            if (typeof id !== 'string' || !id) return false;
+            const existing = manifestsById.get(id);
+            if (existing) return existing.hash === manifest.hash;
+            manifestsById.set(id, manifest);
+            files.push(manifest);
+            return true;
+        };
         const addChildren = (children, owner, prefix) => {
             for (const child of children || []) {
                 const id = child.cid || `${prefix}/${child.name || 'item'}`;
                 if (child.isDirectory) addChildren(child.children, owner, id);
                 else {
                     const manifest = { ...child, id, owner: child.owner || owner || null };
-                    files.push(manifest);
+                    addManifest(manifest);
                     // Directory children are manifests rather than standalone
                     // world entities. Register their metadata so the shared
                     // transfer API can still resolve hash/provider/progress.
@@ -3728,10 +3962,26 @@ export class FileManager {
         for (const entity of all) {
             if (entity.data?.transient && !this.localIngests.has(entity.id)) continue;
             if (activeIds instanceof Set && !activeIds.has(entity.id)) continue;
-            if (entity.type === 'core:file') files.push({ ...entity.data, id: entity.id });
+            if (entity.type === 'core:file') addManifest({ ...entity.data, id: entity.id });
             else if (entity.type === 'core:directory') {
                 addChildren(entity.data?.children, entity.data?.owner, entity.id);
             }
+        }
+        const componentManifests = [...this._collectComponentAssetReferences().values()];
+        const runtimeSuffix = /:\d+:\d+$/;
+        const stableReferenceIds = new Set(componentManifests
+            .map((manifest) => manifest?.referenceId || manifest?.id)
+            .filter((id) => typeof id === 'string' && !runtimeSuffix.test(id)));
+        for (const manifest of componentManifests) {
+            this._registerAssetReferenceFile(manifest);
+            const id = manifest?.referenceId || manifest?.id;
+            const stableId = typeof id === 'string' ? id.replace(runtimeSuffix, '') : id;
+            // Runtime generations stay independently registered so stale
+            // cleanup cannot unregister a replacement. When the matching
+            // stable configuration reference exists, count only that stable
+            // record as the logical asset shown in storage and usage UI.
+            if (stableId !== id && stableReferenceIds.has(stableId)) continue;
+            addManifest(manifest);
         }
         return files;
     }

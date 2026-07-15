@@ -324,6 +324,10 @@ export default {
             }
 
             this.entities.set(id, entity);
+            // Component runtimes are owned by core.components and attach only
+            // after the object is fully created, raycast-tagged, and present in
+            // the scene. The event below remains a reload-safe fallback.
+            this.grid.modules.get('core.components')?.api?.attachObject?.(entity);
             this.grid.modules.emit('entity:spawned', { id, type, entity });
             return entity;
         },
@@ -340,6 +344,9 @@ export default {
             const entity = this.entities.get(id);
             if (entity) {
                 try {
+                    // Stop audio, release model leases, and detach any other
+                    // capabilities before the object's own visual is destroyed.
+                    this.grid.modules.get('core.components')?.api?.detachObject?.(id);
                     entity.onDestroy();
                 } catch (e) {
                     // A faulty extension destructor must not poison a bulk

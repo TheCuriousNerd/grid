@@ -1,0 +1,1005 @@
+import { cloneJSON, createStableId } from './ComponentRegistry.js';
+
+function targetKey(target) {
+    return `${target.kind}:${target.id}`;
+}
+
+function isObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+/**
+ * Resolve the single interaction affordance shown for an object. An explicit
+ * Interaction component remains useful for behaviors and shared settings, but
+ * an authored interact Trigger is self-sufficient. This keeps eligibility and
+ * the displayed label consistent between the runtime and the inspector UI.
+ */
+export function resolveObjectInteraction(components, registry) {
+    let interaction = null;
+    let firstTrigger = null;
+    let labelledTrigger = null;
+
+    for (const raw of Array.isArray(components) ? components : []) {
+        if (!raw || raw.enabled === false || !['interaction', 'trigger'].includes(raw.type)) continue;
+        const prepared = registry.prepare(raw, 'object');
+        if (!prepared.known || prepared.unsupportedVersion || prepared.errors.length) continue;
+        const component = prepared.component;
+        if (component.type === 'interaction') {
+            interaction ||= component;
+            continue;
+        }
+        if ((component.properties?.event || 'interact') !== 'interact') continue;
+        firstTrigger ||= component;
+        if (!labelledTrigger && String(component.properties?.prompt || '').trim()) {
+            labelledTrigger = component;
+        }
+    }
+
+    if (!interaction && !firstTrigger) return null;
+    const source = labelledTrigger || interaction || firstTrigger;
+    const label = String(
+        labelledTrigger?.properties?.prompt || interaction?.properties?.prompt || 'Interact'
+    ).trim() || 'Interact';
+    return {
+        componentId: source.id,
+        label,
+        // Retain the legacy response field for modules written against the
+        // initial Interaction API while public UI consistently says “label”.
+        prompt: label
+    };
+}
+
+function componentAssetEntries(component, definition) {
+    const entries = [];
+    for (const [property, field] of Object.entries(definition?.propertySchema || {})) {
+        if (field.type !== 'asset') continue;
+        const asset = component?.properties?.[property];
+        if (isObject(asset) && /^[a-f0-9]{64}$/i.test(asset.hash || '')) {
+            entries.push({ property, asset });
+        }
+    }
+    return entries;
+}
+
+function collectHashObjects(node, path = 'properties', seen = new Set(), results = []) {
+    if (!node || typeof node !== 'object' || seen.has(node)) return results;
+    seen.add(node);
+    if (!Array.isArray(node) && /^[a-f0-9]{64}$/i.test(node.hash || '')) {
+        results.push({ property: path, asset: node });
+    }
+    if (Array.isArray(node)) {
+        node.forEach((child, index) => collectHashObjects(child, `${path}.${index}`, seen, results));
+    } else {
+        for (const [key, child] of Object.entries(node)) {
+            collectHashObjects(child, `${path}.${key}`, seen, results);
+        }
+    }
+    return results;
+}
+
+export class ComponentRuntimeManager {
+    constructor(grid, registry, behaviorRegistry, module) {
+        this.grid = grid;
+        this.registry = registry;
+        this.behaviorRegistry = behaviorRegistry;
+        this.module = module;
+        this.hosts = new Map();
+        this.componentIndex = new Map();
+        this.updating = new Set();
+        this.activeMessages = new Set();
+        this._destroyed = false;
+    }
+
+    attachObject(object) {
+        if (!object?.id || this._destroyed) return null;
+        const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+        if (activeIds instanceof Set && !activeIds.has(object.id)) {
+            this.detachObject(object.id);
+            return null;
+        }
+        const target = { kind: 'object', id: object.id };
+        return this._reconcileHost({
+            key: targetKey(target),
+            target,
+            object,
+            layerId: null,
+            components: Array.isArray(object.data.components) ? object.data.components : []
+        });
+    }
+
+    detachObject(objectId) {
+        return this._detachHost(`object:${objectId}`);
+    }
+
+    syncActiveSpace() {
+        if (this._destroyed) return null;
+        const spaces = this.grid.modules.get('core.spaces');
+        const layerId = spaces?.api?.getActiveLayer?.();
+        if (layerId === undefined || layerId === null) return null;
+        const activeKey = `space:${String(layerId)}`;
+        for (const key of [...this.hosts.keys()]) {
+            if (key.startsWith('space:') && key !== activeKey) this._detachHost(key);
+        }
+        const components = spaces?.api?.getSpaceComponents?.(layerId, { mutable: true }) || [];
+        const target = { kind: 'space', id: String(layerId) };
+        return this._reconcileHost({
+            key: activeKey,
+            target,
+            object: null,
+            layerId,
+            components: Array.isArray(components) ? components : []
+        });
+    }
+
+    reconcileObject(objectOrId) {
+        const object = typeof objectOrId === 'string'
+            ? this.grid.modules.get('core.entities')?.api?.get?.(objectOrId)
+            : objectOrId;
+        return object ? this.attachObject(object) : null;
+    }
+
+    reconcileTarget(target) {
+        if (target?.kind === 'object') return this.reconcileObject(target.id);
+        if (target?.kind === 'space') return this.syncActiveSpace();
+        return null;
+    }
+
+    getHost(target) {
+        if (!target?.kind || target.id === undefined || target.id === null) return null;
+        return this.hosts.get(targetKey({ kind: target.kind, id: String(target.id) })) || null;
+    }
+
+    getRecord(componentId) {
+        return this.componentIndex.get(componentId) || null;
+    }
+
+    getStatus(target, componentId) {
+        const host = this.getHost(target);
+        const record = host?.records.get(componentId);
+        if (record?.status) return { ...record.status };
+
+        const component = host?.components.find((item) => item?.id === componentId);
+        if (!component) return { state: 'missing', message: 'Component is no longer attached' };
+        const prepared = this.registry.prepare(component, target.kind);
+        if (!prepared.known) {
+            return { state: 'unknown', message: `Component type '${component.type || 'unknown'}' is not installed` };
+        }
+        if (prepared.errors.length) {
+            return {
+                state: prepared.unsupportedVersion ? 'unsupported' : 'error',
+                message: prepared.errors.map((error) => error.message).join('; ')
+            };
+        }
+        return { state: component.enabled === false ? 'disabled' : 'ready', message: '' };
+    }
+
+    _reconcileHost(nextHost) {
+        const previous = this.hosts.get(nextHost.key);
+        const host = previous || { ...nextHost, records: new Map() };
+        host.target = nextHost.target;
+        host.object = nextHost.object;
+        host.layerId = nextHost.layerId;
+        host.components = nextHost.components;
+        this.hosts.set(host.key, host);
+
+        const nextIds = new Set();
+        const seenTypes = new Set();
+        const visiting = this.grid.modules.get('core.spaces')?.api
+            ?.getContext?.()?.type === 'visiting';
+        for (let index = 0; index < host.components.length; index++) {
+            const raw = host.components[index];
+            const prepared = this.registry.prepare(raw, host.target.kind);
+            const component = prepared.component;
+            if (prepared.known && isObject(component)) {
+                // Persist successful, local migrations in the normal component
+                // configuration. Unknown/newer records remain untouched.
+                host.components[index] = component;
+                const normalized = JSON.stringify(raw) !== JSON.stringify(component);
+                if (prepared.migrated || normalized) {
+                    this.module?._queueMigrationCommit?.(host.target);
+                }
+            }
+            if (!isObject(component) || typeof component.id !== 'string' || !component.id) continue;
+
+            // Stable IDs are expected to be globally unique. Repair accidental
+            // copy/paste collisions for known components without touching an
+            // unavailable plugin's opaque record.
+            const originalId = component.id;
+            const indexed = this.componentIndex.get(originalId);
+            const duplicateInHost = nextIds.has(originalId);
+            const collidesWithOtherHost = !!indexed && indexed.host !== host;
+            if (prepared.known && (duplicateInHost || collidesWithOtherHost)) {
+                if (visiting && collidesWithOtherHost && !duplicateInHost) {
+                    nextIds.add(originalId);
+                    this._setPassiveStatus(
+                        host,
+                        component,
+                        'error',
+                        `Component ID '${originalId}' conflicts with another object; the owner must repair it`
+                    );
+                    continue;
+                }
+                if (visiting && duplicateInHost) {
+                    let suffix = index;
+                    do {
+                        component.id = `${originalId}~duplicate-${suffix++}`;
+                    } while (nextIds.has(component.id) || this.componentIndex.has(component.id));
+                } else {
+                    do {
+                        component.id = createStableId();
+                    } while (nextIds.has(component.id) || this.componentIndex.has(component.id));
+                }
+                host.components[index] = component;
+                // A cross-host collision means this host's authored identity
+                // was repaired. Keep self-targeting trigger actions connected
+                // to the repaired instance. A same-host duplicate is
+                // ambiguous, so references continue to target the first one.
+                if (collidesWithOtherHost && !duplicateInHost) {
+                    this._remapSelfComponentTargets(
+                        host.components, originalId, component.id, host.target.id);
+                }
+                this.module?._queueMigrationCommit?.(host.target);
+            }
+            nextIds.add(component.id);
+
+            if (!prepared.known) {
+                this._setPassiveStatus(host, component, 'unknown',
+                    `Component type '${component.type || 'unknown'}' is not installed; its configuration is preserved`);
+                continue;
+            }
+            if (prepared.errors.length) {
+                this._setPassiveStatus(host, component,
+                    prepared.unsupportedVersion ? 'unsupported' : 'error',
+                    prepared.errors.map((error) => error.message).join('; '));
+                continue;
+            }
+            if (!prepared.definition.allowMultiple && seenTypes.has(component.type)) {
+                this._setPassiveStatus(host, component, 'error',
+                    `${prepared.definition.displayName} can only be attached once`);
+                continue;
+            }
+            seenTypes.add(component.type);
+            this._reconcileRecord(host, component, prepared.definition);
+        }
+
+        for (const [componentId, record] of [...host.records]) {
+            if (!nextIds.has(componentId)) this._destroyRecord(record);
+        }
+        return host;
+    }
+
+    _setPassiveStatus(host, component, state, message) {
+        const existing = host.records.get(component.id);
+        // Never resurrect a destroyed record: late async work retains its old
+        // context and must continue to observe destroyed=true.
+        if (existing) this._destroyRecord(existing);
+        const record = {
+            host,
+            component,
+            definition: null,
+            runtime: null,
+            generation: 0,
+            destroyed: false
+        };
+        record.host = host;
+        record.component = component;
+        record.definition = this.registry.get(component.type);
+        record.destroyed = false;
+        record.status = { state, message };
+        host.records.set(component.id, record);
+        const indexed = this.componentIndex.get(component.id);
+        if (!indexed || indexed.host === host) this.componentIndex.set(component.id, record);
+    }
+
+    _remapSelfComponentTargets(components, oldId, newId, hostId = null) {
+        for (const candidate of components || []) {
+            const actions = candidate?.properties?.actions;
+            if (!Array.isArray(actions)) continue;
+            for (const action of actions) {
+                const target = action?.target;
+                if (!target || target.componentId !== oldId) continue;
+                if (!target.objectId || target.objectId === 'self' || target.objectId === hostId) {
+                    target.componentId = newId;
+                }
+            }
+        }
+    }
+
+    _reconcileRecord(host, component, definition) {
+        let record = host.records.get(component.id);
+        const snapshot = JSON.stringify(component);
+        if (record && record.definition !== definition) {
+            this._destroyRecord(record);
+            record = null;
+        }
+
+        if (!record) {
+            record = {
+                host,
+                component,
+                definition,
+                runtime: null,
+                snapshot: null,
+                generation: 0,
+                destroyed: false,
+                status: { state: component.enabled === false ? 'disabled' : 'loading', message: '' }
+            };
+            host.records.set(component.id, record);
+            this.componentIndex.set(component.id, record);
+        }
+        record.host = host;
+        record.component = component;
+        record.definition = definition;
+        record.destroyed = false;
+
+        if (component.enabled === false) {
+            if (record.runtime) this._destroyRuntime(record);
+            record.snapshot = snapshot;
+            record.status = { state: 'disabled', message: '' };
+            return;
+        }
+
+        if (record.runtime && record.snapshot !== snapshot) {
+            const previous = record.snapshot;
+            record.snapshot = snapshot;
+            if (typeof record.runtime.update === 'function') {
+                const runtime = record.runtime;
+                const generation = record.generation;
+                this._runRecordTask(record, 'updating', async () => {
+                    await runtime.update(component, previous);
+                    if (record.destroyed || record.generation !== generation ||
+                        record.runtime !== runtime) return;
+                    if (runtime.needsUpdate === true) this.updating.add(record);
+                    else this.updating.delete(record);
+                });
+                return;
+            }
+            this._destroyRuntime(record);
+        } else if (record.runtime) {
+            record.snapshot = snapshot;
+            return;
+        }
+
+        record.snapshot = snapshot;
+        this._createRuntime(record);
+    }
+
+    _createRuntime(record) {
+        const factory = record.definition?.createRuntime;
+        if (typeof factory !== 'function') {
+            record.status = { state: 'ready', message: '' };
+            return;
+        }
+        const generation = ++record.generation;
+        record.status = { state: 'loading', message: '' };
+        let runtime;
+        try {
+            runtime = factory(this._createContext(record));
+        } catch (error) {
+            record.status = { state: 'error', message: error?.message || String(error) };
+            return;
+        }
+        if (!runtime || typeof runtime !== 'object') {
+            record.status = { state: 'ready', message: '' };
+            return;
+        }
+        record.runtime = runtime;
+        this._runRecordTask(record, 'loading', async () => {
+            try {
+                await runtime.start?.();
+            } catch (error) {
+                if (!record.destroyed && record.generation === generation) {
+                    this._destroyRuntime(record);
+                    record.status = { state: 'error', message: error?.message || String(error) };
+                }
+                return;
+            }
+            if (record.destroyed || record.generation !== generation) return;
+            if (runtime.needsUpdate === true) this.updating.add(record);
+        });
+    }
+
+    _createContext(record) {
+        const manager = this;
+        const generation = record.generation;
+        const originalComponent = record.component;
+        const isCurrent = () => !record.destroyed && record.generation === generation;
+        return {
+            grid: this.grid,
+            manager: this,
+            registry: this.registry,
+            behaviorRegistry: this.behaviorRegistry,
+            host: record.host,
+            target: record.host.target,
+            object: record.host.object,
+            component: record.component,
+            definition: record.definition,
+            getComponent() {
+                return isCurrent() ? record.component : originalComponent;
+            },
+            setStatus(state, message = '') {
+                if (isCurrent()) record.status = { state, message: String(message || '') };
+            },
+            async resolveAsset(asset, property = 'asset', options = {}) {
+                if (!isCurrent()) throw new Error('Component runtime was replaced');
+                const resolved = await manager.resolveAsset(record, asset, property, options);
+                if (!isCurrent()) {
+                    manager._releaseAssetReference(record, resolved.referenceId);
+                    throw new Error('Component runtime was replaced');
+                }
+                return resolved;
+            },
+            releaseAsset(referenceId) {
+                return manager._releaseAssetReference(record, referenceId);
+            },
+            createBehaviorAPI() {
+                return manager.createBehaviorAPI(record);
+            }
+        };
+    }
+
+    _runRecordTask(record, state, task) {
+        const generation = record.generation;
+        record.status = { state, message: '' };
+        const previousTask = record.taskChain || Promise.resolve();
+        const currentTask = previousTask
+            .catch(() => {})
+            .then(() => {
+                if (record.destroyed || record.generation !== generation) return;
+                record.status = { state, message: '' };
+                return task();
+            })
+            .then(() => {
+                if (!record.destroyed && record.generation === generation
+                    && record.component.enabled !== false
+                    && record.status.state === state) {
+                    record.status = { state: 'ready', message: '' };
+                }
+            })
+            .catch((error) => {
+                if (record.destroyed || record.generation !== generation) return;
+                record.status = { state: 'error', message: error?.message || String(error) };
+                this.updating.delete(record);
+                console.warn(
+                    `[Components] ${record.definition?.displayName || record.component.type} ` +
+                    `on ${record.host.key} failed:`, error);
+            });
+        record.taskChain = currentTask;
+        currentTask.then(() => {
+            if (record.taskChain === currentTask) record.taskChain = null;
+        });
+    }
+
+    _destroyRuntime(record) {
+        const runtime = record.runtime;
+        record.runtime = null;
+        record.generation++;
+        // A superseded async start/update may never settle. New generations
+        // must not wait behind that stale task; generation checks keep its
+        // eventual completion from touching the replacement.
+        record.taskChain = null;
+        this.updating.delete(record);
+        this._unregisterAssetReferences(record);
+        if (!runtime) return;
+        try {
+            const result = runtime.destroy?.();
+            Promise.resolve(result).catch((error) => console.warn(
+                `[Components] Cleanup failed for '${record.component.id}':`, error));
+        } catch (error) {
+            console.warn(`[Components] Cleanup failed for '${record.component.id}':`, error);
+        }
+    }
+
+    _destroyRecord(record) {
+        record.destroyed = true;
+        this._destroyRuntime(record);
+        record.host?.records?.delete(record.component?.id);
+        if (this.componentIndex.get(record.component?.id) === record) {
+            this.componentIndex.delete(record.component.id);
+        }
+    }
+
+    _detachHost(key) {
+        const host = this.hosts.get(key);
+        if (!host) return false;
+        for (const record of [...host.records.values()]) this._destroyRecord(record);
+        this.hosts.delete(key);
+        return true;
+    }
+
+    update(deltaTime) {
+        for (const record of [...this.updating]) {
+            if (record.destroyed || !record.runtime || record.component.enabled === false) {
+                this.updating.delete(record);
+                continue;
+            }
+            const generation = record.generation;
+            const runtime = record.runtime;
+            try {
+                runtime.updateFrame?.(deltaTime);
+            } catch (error) {
+                if (!record.destroyed && record.generation === generation && record.runtime === runtime) {
+                    record.status = { state: 'error', message: error?.message || String(error) };
+                    this.updating.delete(record);
+                }
+            }
+        }
+    }
+
+    invokeComponentAction(componentId, actionName, args = {}, source = null) {
+        const record = this.componentIndex.get(componentId);
+        if (!record || record.destroyed || record.component.enabled === false || !record.runtime) {
+            return false;
+        }
+        const action = record.definition.actions?.[actionName];
+        const execute = typeof action === 'function' ? action : action?.execute;
+        if (typeof execute !== 'function') return false;
+        const generation = record.generation;
+        const runtime = record.runtime;
+        const isCurrent = () => !record.destroyed && record.generation === generation &&
+            record.runtime === runtime;
+        try {
+            const result = execute(runtime, args, this._createContext(record), source);
+            Promise.resolve(result).catch((error) => {
+                if (isCurrent()) {
+                    record.status = { state: 'error', message: error?.message || String(error) };
+                }
+            });
+            if (result && typeof result.then === 'function') return result;
+            return result === false ? false : true;
+        } catch (error) {
+            if (isCurrent()) {
+                record.status = { state: 'error', message: error?.message || String(error) };
+            }
+            return false;
+        }
+    }
+
+    dispatchObjectEvent(objectId, eventName, payload = {}) {
+        return this._dispatchObjectEvent(objectId, eventName, payload).delivered;
+    }
+
+    _dispatchObjectEvent(objectId, eventName, payload = {}) {
+        return this._dispatchTargetEvent({ kind: 'object', id: objectId }, eventName, payload);
+    }
+
+    _dispatchTargetEvent(rawTarget, eventName, payload = {}) {
+        const target = {
+            kind: rawTarget?.kind === 'space' ? 'space' : 'object',
+            id: String(rawTarget?.id ?? '')
+        };
+        if (!target.id) return { delivered: false, pending: [] };
+        const host = this.hosts.get(targetKey(target)) || (target.kind === 'object'
+            ? this.reconcileObject(target.id)
+            : this.syncActiveSpace());
+        if (!host || host.target.kind !== target.kind || String(host.target.id) !== target.id) {
+            return { delivered: false, pending: [] };
+        }
+        if (eventName === 'interact' && target.kind === 'object') {
+            if (!resolveObjectInteraction(host.components, this.registry)) {
+                return { delivered: false, pending: [] };
+            }
+        }
+
+        const event = Object.freeze({
+            ...cloneJSON(payload, {}),
+            type: eventName,
+            targetKind: target.kind,
+            targetId: target.id,
+            ...(target.kind === 'object' ? { objectId: target.id } : {})
+        });
+        const pending = [];
+        // Follow the serialized/authored component order. Reordering cards is
+        // immediately deterministic and remains identical after save/reload.
+        for (const component of host.components) {
+            const record = host.records.get(component?.id);
+            if (!record) continue;
+            if (!record.runtime || record.component.enabled === false) continue;
+            const generation = record.generation;
+            const runtime = record.runtime;
+            const isCurrent = () => !record.destroyed && record.generation === generation &&
+                record.runtime === runtime;
+            try {
+                const result = runtime.handleEvent?.(eventName, event);
+                if (result && typeof result.then === 'function') {
+                    pending.push(Promise.resolve(result).catch((error) => {
+                        if (isCurrent()) {
+                            record.status = { state: 'error', message: error?.message || String(error) };
+                        }
+                    }));
+                }
+            } catch (error) {
+                if (isCurrent()) {
+                    record.status = { state: 'error', message: error?.message || String(error) };
+                }
+            }
+        }
+        return { delivered: true, pending };
+    }
+
+    executeTriggerAction(sourceHost, action, event = {}) {
+        if (!isObject(action) || typeof action.type !== 'string') return false;
+        const target = isObject(action.target) ? action.target : {};
+        const objectId = target.objectId === 'self' || !target.objectId
+            ? sourceHost.target.id
+            : target.objectId;
+
+        if (['play-audio', 'pause-audio', 'stop-audio', 'toggle-audio'].includes(action.type)) {
+            const actionName = action.type.replace('-audio', '');
+            let componentId = target.componentId || null;
+            if (!componentId) {
+                const targetHost = this.hosts.get(`object:${objectId}`);
+                componentId = targetHost?.components.find((component) =>
+                    component?.type === 'audio-source' && component.enabled !== false)?.id || null;
+            }
+            const targetRecord = componentId ? this.componentIndex.get(componentId) : null;
+            if (!targetRecord || targetRecord.host.target.kind !== 'object'
+                || targetRecord.host.target.id !== objectId) return false;
+            return componentId
+                ? this.invokeComponentAction(componentId, actionName, {}, { sourceHost, event })
+                : false;
+        }
+
+        const mutationTarget = sourceHost.target.kind === 'space' && objectId === sourceHost.target.id
+            ? sourceHost.target
+            : { kind: 'object', id: objectId };
+        if (action.type === 'enable-component' || action.type === 'disable-component') {
+            if (!target.componentId) return false;
+            return this.module.api.setComponentEnabled(
+                mutationTarget,
+                target.componentId,
+                action.type === 'enable-component'
+            );
+        }
+        if (action.type === 'set-property') {
+            if (!target.componentId || typeof action.property !== 'string' || !action.property) return false;
+            const targetRecord = this.componentIndex.get(target.componentId);
+            if (!targetRecord?.definition?.propertySchema?.[action.property]) return false;
+            return this.module.api.setComponentProperty(
+                mutationTarget,
+                target.componentId,
+                action.property,
+                cloneJSON(action.value, action.value)
+            );
+        }
+        if (action.type === 'emit-message') {
+            const name = typeof action.message === 'string' ? action.message.trim() : '';
+            if (!name) return false;
+            this.emitMessage(objectId, name, cloneJSON(action.value, null), {
+                objectId: sourceHost.target.id,
+                componentId: event.componentId || null
+            }, event._messageTrace);
+            return true;
+        }
+        return false;
+    }
+
+    emitMessage(targetOrObjectId, name, payload = null, source = null, inheritedTrace = []) {
+        const normalizedName = typeof name === 'string' ? name.trim() : '';
+        if (!normalizedName) return false;
+        const target = isObject(targetOrObjectId) && targetOrObjectId.kind
+            ? { kind: targetOrObjectId.kind === 'space' ? 'space' : 'object', id: String(targetOrObjectId.id) }
+            : { kind: 'object', id: String(targetOrObjectId) };
+        if (!target.id) return false;
+        const trace = Array.isArray(inheritedTrace)
+            ? inheritedTrace.filter((entry) => typeof entry === 'string').slice(-32)
+            : [];
+        const key = `${targetKey(target)}\n${normalizedName}`;
+        if (trace.includes(key) || trace.length >= 32 || this.activeMessages.has(key)) {
+            const event = {
+                ...(target.kind === 'object' ? { objectId: target.id } : { target }),
+                name: normalizedName,
+                payload,
+                source,
+                delivered: false,
+                blocked: trace.length >= 32 ? 'depth' : 'cycle'
+            };
+            this.grid.modules.emit('component:message', event);
+            return false;
+        }
+        this.activeMessages.add(key);
+        const dispatch = this._dispatchTargetEvent(target, 'message', {
+            name: normalizedName,
+            payload,
+            source,
+            _messageTrace: [...trace, key]
+        });
+        const delivered = dispatch.delivered;
+        if (dispatch.pending.length) {
+            void Promise.allSettled(dispatch.pending).finally(() => this.activeMessages.delete(key));
+        } else {
+            this.activeMessages.delete(key);
+        }
+        const event = {
+            ...(target.kind === 'object' ? { objectId: target.id } : { target }),
+            name: normalizedName,
+            payload,
+            source,
+            delivered
+        };
+        this.grid.modules.emit('component:message', event);
+        return delivered;
+    }
+
+    createBehaviorAPI(record) {
+        const manager = this;
+        const runtimeState = {};
+        const generation = record.generation;
+        const isCurrent = () => !record.destroyed && record.generation === generation;
+        const readComponent = (componentId) => {
+            if (!isCurrent()) return null;
+            const target = manager.componentIndex.get(componentId);
+            return target?.host === record.host ? cloneJSON(target.component, null) : null;
+        };
+        return Object.freeze({
+            getObject() {
+                if (!isCurrent()) return null;
+                const object = record.host.object;
+                if (!object) return null;
+                return cloneJSON({
+                    id: object.id,
+                    name: object.data?.name || '',
+                    metadata: object.data?.metadata || {},
+                    position: object.position,
+                    rotation: object.rotation,
+                    scale: object.scale
+                }, null);
+            },
+            getComponents() {
+                if (!isCurrent()) return [];
+                return cloneJSON(record.host.components, []);
+            },
+            getComponent: readComponent,
+            invoke(componentId, action, args = {}) {
+                if (!isCurrent()) return false;
+                const target = manager.componentIndex.get(componentId);
+                if (target?.host !== record.host) return false;
+                return manager.invokeComponentAction(componentId, action, cloneJSON(args, {}), {
+                    behaviorComponentId: record.component.id
+                });
+            },
+            setProperty(componentId, property, value) {
+                if (!isCurrent()) return false;
+                const targetRecord = manager.componentIndex.get(componentId);
+                if (!targetRecord || targetRecord.host !== record.host) return false;
+                return manager.module.api.setComponentProperty(
+                    record.host.target, componentId, property, cloneJSON(value, value));
+            },
+            emit(name, payload = null, objectId = record.host.target.id) {
+                if (!isCurrent()) return false;
+                const target = isObject(objectId) && objectId.kind
+                    ? objectId
+                    : record.host.target.kind === 'space' && objectId === record.host.target.id
+                        ? record.host.target
+                        : { kind: 'object', id: objectId };
+                return manager.emitMessage(target, name, cloneJSON(payload, null), {
+                    objectId: record.host.target.id,
+                    componentId: record.component.id
+                });
+            },
+            get properties() {
+                if (!isCurrent()) return {};
+                return cloneJSON(record.component.properties?.properties, {});
+            },
+            runtimeState,
+            get persistentState() {
+                if (!isCurrent()) return {};
+                return cloneJSON(record.component.properties?.persistentState, {});
+            },
+            setPersistentState(nextState) {
+                if (!isCurrent()) return false;
+                return manager.module.api.setComponentProperty(
+                    record.host.target,
+                    record.component.id,
+                    'persistentState',
+                    cloneJSON(nextState, {})
+                );
+            }
+        });
+    }
+
+    async resolveAsset(record, asset, property = 'asset', { request = true } = {}) {
+        if (!isObject(asset) || !/^[a-f0-9]{64}$/i.test(asset.hash || '')) {
+            throw new Error('Choose a valid asset');
+        }
+        const files = this.grid.modules.get('core.files');
+        if (!files?.api?.ensureBlob) throw new Error('File storage is unavailable');
+        const generation = record.generation;
+        const assertCurrent = () => {
+            const componentId = record.component?.id;
+            if (this._destroyed || record.destroyed || record.generation !== generation
+                || record.host?.records?.get(componentId) !== record) {
+                const error = new Error('Component runtime was replaced');
+                error.code = 'COMPONENT_RUNTIME_REPLACED';
+                throw error;
+            }
+        };
+        assertCurrent();
+        // A per-record scope prevents a late resolution from colliding with a
+        // same-ID object/component attachment recreated after undo, restore,
+        // or hot reload. Generations still distinguish runtime rebuilds within
+        // one attachment record.
+        record.assetReferenceScope ||= createStableId('component-runtime');
+        record.assetReferenceSequence = (record.assetReferenceSequence || 0) + 1;
+        const propertySegment = encodeURIComponent(String(property));
+        const referenceId =
+            `component:${record.assetReferenceScope}:${record.host.key}:` +
+            `${record.component.id}:${propertySegment}:` +
+            `${record.generation}:${record.assetReferenceSequence}`;
+        if (!(record.assetReferenceIds instanceof Set)) record.assetReferenceIds = new Set();
+        record.assetReferenceIds.add(referenceId);
+        try {
+            files.api.registerAssetReference?.(referenceId, asset);
+            let blob = await files.api.ensureBlob(null, asset);
+            assertCurrent();
+            if (!blob && request && asset.owner && files.api.requestTransfer) {
+                await files.api.requestTransfer(referenceId, asset.owner, { automatic: true });
+                assertCurrent();
+                blob = await files.api.ensureBlob(null, asset);
+                assertCurrent();
+            }
+            if (!blob) {
+                const error = new Error(
+                    `Asset '${asset.name || asset.hash.slice(0, 8)}' is not available locally`
+                );
+                error.code = 'ASSET_UNAVAILABLE';
+                error.assetHash = asset.hash;
+                throw error;
+            }
+            return { blob, referenceId };
+        } catch (error) {
+            this._releaseAssetReference(record, referenceId);
+            throw error;
+        }
+    }
+
+    _releaseAssetReference(record, referenceId) {
+        if (!referenceId || !(record.assetReferenceIds instanceof Set)
+            || !record.assetReferenceIds.has(referenceId)) return false;
+        record.assetReferenceIds.delete(referenceId);
+        try {
+            this.grid.modules.get('core.files')?.api?.unregisterAssetReference?.(referenceId);
+        } catch (error) {
+            console.warn(`[Components] Failed to release asset reference '${referenceId}':`, error);
+        }
+        return true;
+    }
+
+    _unregisterAssetReferences(record) {
+        if (!(record.assetReferenceIds instanceof Set) || !record.assetReferenceIds.size) return;
+        for (const referenceId of [...record.assetReferenceIds]) {
+            this._releaseAssetReference(record, referenceId);
+        }
+    }
+
+    refreshAssets(hash = null) {
+        for (const host of this.hosts.values()) {
+            for (const record of [...host.records.values()]) {
+                if (!record.definition || record.component.enabled === false) continue;
+                const matches = componentAssetEntries(record.component, record.definition)
+                    .some(({ asset }) => !hash || asset.hash === hash);
+                if (!matches) continue;
+                const prepared = this.registry.prepare(record.component, host.target.kind);
+                if (!prepared.known || prepared.errors.length) continue;
+                record.component = prepared.component;
+                record.definition = prepared.definition;
+                this._destroyRuntime(record);
+                this._createRuntime(record);
+            }
+        }
+    }
+
+    refreshTypes(types) {
+        const requested = new Set(Array.isArray(types) ? types : [types]);
+        for (const host of this.hosts.values()) {
+            for (const record of [...host.records.values()]) {
+                if (!requested.has(record.component.type)) continue;
+                this._destroyRuntime(record);
+                if (record.component.enabled === false) {
+                    record.status = { state: 'disabled', message: '' };
+                } else {
+                    const prepared = this.registry.prepare(record.component, host.target.kind);
+                    if (!prepared.known || prepared.errors.length) continue;
+                    record.component = prepared.component;
+                    record.definition = prepared.definition;
+                    this._createRuntime(record);
+                }
+            }
+        }
+    }
+
+    suspendTypes(types, message = 'Dependency is reloading') {
+        const requested = new Set(Array.isArray(types) ? types : [types]);
+        for (const host of this.hosts.values()) {
+            for (const record of [...host.records.values()]) {
+                if (!requested.has(record.component.type)) continue;
+                if (!record.runtime) continue;
+                this._destroyRuntime(record);
+                record.status = { state: 'loading', message };
+            }
+        }
+    }
+
+    refreshBehaviorTypes(behaviorTypes, { suspend = false, message = '' } = {}) {
+        const requested = new Set(Array.isArray(behaviorTypes) ? behaviorTypes : [behaviorTypes]);
+        for (const host of this.hosts.values()) {
+            for (const record of [...host.records.values()]) {
+                if (record.component.type !== 'behavior' ||
+                    !requested.has(record.component.properties?.behaviorType)) continue;
+                this._destroyRuntime(record);
+                if (suspend) {
+                    record.status = { state: 'loading', message: message || 'Behavior is reloading' };
+                    continue;
+                }
+                if (record.component.enabled === false) {
+                    record.status = { state: 'disabled', message: '' };
+                    continue;
+                }
+                const prepared = this.registry.prepare(record.component, host.target.kind);
+                if (!prepared.known || prepared.errors.length) continue;
+                record.component = prepared.component;
+                record.definition = prepared.definition;
+                this._createRuntime(record);
+            }
+        }
+    }
+
+    detachSpaces() {
+        for (const key of [...this.hosts.keys()]) {
+            if (key.startsWith('space:')) this._detachHost(key);
+        }
+    }
+
+    syncActiveObjects() {
+        if (this._destroyed) return;
+        const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+        if (!(activeIds instanceof Set)) return;
+        for (const key of [...this.hosts.keys()]) {
+            if (key.startsWith('object:') && !activeIds.has(key.slice('object:'.length))) {
+                this._detachHost(key);
+            }
+        }
+        const entities = this.grid.modules.get('core.entities');
+        for (const id of activeIds) {
+            const object = entities?.api?.get?.(id);
+            if (object) this.attachObject(object);
+        }
+    }
+
+    collectAssetReferences({ activeOnly = false } = {}) {
+        const references = [];
+        const activeIds = activeOnly
+            ? this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.()
+            : null;
+        for (const host of this.hosts.values()) {
+            if (host.target.kind === 'object' && activeIds instanceof Set && !activeIds.has(host.target.id)) {
+                continue;
+            }
+            for (const component of host.components || []) {
+                if (!isObject(component)) continue;
+                const definition = this.registry.get(component.type);
+                const assets = definition
+                    ? componentAssetEntries(component, definition)
+                    : collectHashObjects(component.properties);
+                for (const { property, asset } of assets) {
+                    const propertySegment = encodeURIComponent(String(property));
+                    const referenceId = `component:${host.key}:${component.id || component.type}:${propertySegment}`;
+                    references.push({
+                        ...cloneJSON(asset, {}),
+                        id: referenceId,
+                        referenceId
+                    });
+                }
+            }
+        }
+        return references;
+    }
+
+    destroy() {
+        this._destroyed = true;
+        for (const key of [...this.hosts.keys()]) this._detachHost(key);
+        this.componentIndex.clear();
+        this.updating.clear();
+        this.activeMessages.clear();
+    }
+}

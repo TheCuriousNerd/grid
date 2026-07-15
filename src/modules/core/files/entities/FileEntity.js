@@ -1,9 +1,12 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
-import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
-import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
-import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
+import {
+    countModelVertices,
+    createModelGeometryMesh,
+    disposeModelAsset,
+    INLINE_MODEL_PREVIEW_MAX_VERTICES,
+    parseModelAsset,
+    resolveModelPreviewLimit
+} from '../../assets/ModelAssetLoader.js';
 import { Entity } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
 import { MediaControls } from '../MediaControls.js';
@@ -19,17 +22,8 @@ import {
 } from '../FileTypeSupport.js';
 
 const INLINE_IMAGE_PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
-// Model parsers often expand source bytes several-fold into strings, typed
-// arrays, geometry and GPU buffers. Keep automatic world previews deliberately
-// conservative; larger models remain usable as placeholders/external files.
-const DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES = 16 * 1024 * 1024;
-const INLINE_MODEL_PREVIEW_MAX_VERTICES = 2_000_000;
-
 function modelPreviewLimit(files, override = undefined) {
-    const configured = Number(override ?? files?.api?.getModelPreviewLimitBytes?.());
-    return Number.isFinite(configured) && configured >= 0
-        ? Math.floor(configured)
-        : DEFAULT_INLINE_MODEL_PREVIEW_MAX_BYTES;
+    return resolveModelPreviewLimit(override ?? files?.api?.getModelPreviewLimitBytes?.());
 }
 
 /**
@@ -1193,10 +1187,7 @@ export class FileEntity extends Entity {
                 return;
             }
 
-            let vertexCount = 0;
-            model.traverse((object) => {
-                vertexCount += object.geometry?.attributes?.position?.count || 0;
-            });
+            const vertexCount = countModelVertices(model);
             if (vertexCount > INLINE_MODEL_PREVIEW_MAX_VERTICES) {
                 this._disposeModelObject(model);
                 console.warn(`[FileEntity] Skipping complex model preview (${vertexCount.toLocaleString()} vertices)`);
@@ -1243,12 +1234,7 @@ export class FileEntity extends Entity {
     }
 
     _disposeModelObject(object) {
-        object?.traverse?.((child) => {
-            child.geometry?.dispose?.();
-            const materials = Array.isArray(child.material) ? child.material : [child.material];
-            for (const material of materials) material?.dispose?.();
-        });
-        object?.removeFromParent?.();
+        disposeModelAsset(object);
     }
 
     _dispose3DModelPreview() {
@@ -1276,45 +1262,16 @@ export class FileEntity extends Entity {
     }
 
     async _parseModelBlob(blob) {
-        const name = (this.data.name || '').toLowerCase();
-        const mimeType = (this.data.mimeType || '').toLowerCase();
-        const is = (ext) => name.endsWith(`.${ext}`) || mimeType.includes(ext);
-
-        if (is('obj')) {
-            return new OBJLoader().parse(await blob.text());
-        }
-        if (is('stl')) {
-            return this._meshFromGeometry(new STLLoader().parse(await blob.arrayBuffer()));
-        }
-        if (is('ply')) {
-            return this._meshFromGeometry(new PLYLoader().parse(await blob.arrayBuffer()));
-        }
-        if (is('fbx')) {
-            return new FBXLoader().parse(await blob.arrayBuffer(), '');
-        }
-
-        // glb (binary) and gltf (JSON) both go through GLTFLoader
-        const url = URL.createObjectURL(blob);
-        try {
-            const gltf = await new Promise((resolve, reject) =>
-                new GLTFLoader().load(url, resolve, undefined, reject));
-            return gltf.scene;
-        } finally {
-            URL.revokeObjectURL(url);
-        }
+        return await parseModelAsset(blob, {
+            name: this.data.name,
+            mimeType: this.data.mimeType
+        });
     }
 
     // STL/PLY parse to raw geometry with no material or scene graph; wrap in
     // a lit mesh (keeping vertex colors when the file provides them).
     _meshFromGeometry(geometry) {
-        if (!geometry.attributes.normal) geometry.computeVertexNormals();
-        const material = new THREE.MeshStandardMaterial({
-            color: 0xb8bcc8,
-            roughness: 0.6,
-            metalness: 0.2,
-            vertexColors: !!geometry.attributes.color
-        });
-        return new THREE.Mesh(geometry, material);
+        return createModelGeometryMesh(geometry);
     }
 
     // Show the imported model when it's loaded and data.showModel isn't
