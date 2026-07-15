@@ -3,7 +3,10 @@ import test from 'node:test';
 import * as THREE from 'three';
 
 import { ConsoleManager } from '../src/modules/core/console/ConsoleManager.js';
-import { InventoryWindow } from '../src/modules/core/inventory/InventoryWindow.js';
+import {
+    InventoryWindow,
+    localStorageTag
+} from '../src/modules/core/inventory/InventoryWindow.js';
 import { HelpMenu } from '../src/modules/core/ui/HelpMenu.js';
 import { NetworkPanel } from '../src/modules/core/ui/NetworkPanel.js';
 import { ObjectsMenu } from '../src/modules/core/ui/ObjectsMenu.js';
@@ -299,6 +302,31 @@ test('existing-window entry points restore minimized desktop windows', (t) => {
         assert.equal(manager.windows.has(win), true, `${kind} should remain open`);
         win.close();
     }
+});
+
+test('inventory local-file tags distinguish references from managed copies', () => {
+    assert.deepEqual(localStorageTag({
+        storageKind: 'reference',
+        referenced: true,
+        available: true
+    }), {
+        label: 'Referenced',
+        className: 'ginv-tag-reference'
+    });
+    assert.deepEqual(localStorageTag({
+        storageKind: 'missing',
+        referenced: true,
+        available: false,
+        broken: true
+    }), {
+        label: 'Reference missing',
+        className: 'ginv-tag-broken'
+    });
+    assert.equal(localStorageTag({
+        storageKind: 'copy',
+        referenced: true,
+        available: true
+    }), null);
 });
 
 test('world-placed windows cannot create desktop minimize boxes', (t) => {
