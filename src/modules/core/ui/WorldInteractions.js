@@ -1568,6 +1568,11 @@ export class WorldInteractions {
         if (entity.type === 'core:file') {
             panes.Data = () => createFileDataView(this.grid, entity.id);
         }
+        const disposeCurrentPane = () => {
+            const current = pane.firstElementChild;
+            current?._disposeFileDataView?.();
+            current?._disposeComponentEditor?.();
+        };
         const tabs = new Map();
         const select = (name) => {
             const selected = panes[name] ? name : 'Properties';
@@ -1576,8 +1581,7 @@ export class WorldInteractions {
                 btn.style.color = active ? '#fff' : '#999';
                 btn.style.borderBottomColor = active ? '#6366f1' : 'transparent';
             }
-            pane.firstElementChild?._disposeFileDataView?.();
-            pane.firstElementChild?._disposeComponentEditor?.();
+            disposeCurrentPane();
             pane.replaceChildren(panes[selected]());
             if (paramsRef) paramsRef.tab = selected;
         };
@@ -1603,7 +1607,8 @@ export class WorldInteractions {
             height: 480,
             resizable: true,
             minWidth: 300,
-            minHeight: 240
+            minHeight: 240,
+            onDispose: disposeCurrentPane
         };
     }
 

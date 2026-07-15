@@ -145,7 +145,11 @@ export class SpaceMap {
         return {
             title: 'Space Map',
             content,
-            width: 420
+            width: 420,
+            onDispose: () => {
+                content._componentEditor?.destroy?.();
+                content._componentEditor = null;
+            }
         };
     }
 

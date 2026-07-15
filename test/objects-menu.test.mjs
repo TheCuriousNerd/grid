@@ -118,6 +118,10 @@ class FakeElement {
         return node === this.ownerDocument.body || node === this.ownerDocument.head;
     }
 
+    get firstElementChild() {
+        return this.children[0] || null;
+    }
+
     set innerHTML(value) {
         this._innerHTML = String(value);
         this.replaceChildren();
@@ -314,6 +318,9 @@ function createHarness(t, { entities = [], activeIds = [], currentUser = null, l
                 if (!listeners.has(event)) listeners.set(event, new Set());
                 listeners.get(event).add(listener);
             },
+            off(event, listener) {
+                listeners.get(event)?.delete(listener);
+            },
             emit(event, payload) {
                 emitted.push({ event, payload });
                 for (const listener of listeners.get(event) || []) listener(payload);
@@ -351,10 +358,39 @@ function createHarness(t, { entities = [], activeIds = [], currentUser = null, l
         storageWrites,
         contextMenus,
         emitted,
+        listeners,
         windowManager,
         modulesById
     };
 }
+
+test('disposing object Properties releases the active component editor', (t) => {
+    const object = makeEntity('component-host', 'core:cube', {
+        name: 'Component Host',
+        owner: 'local-user'
+    });
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    const beforeComponent = harness.listeners.get('component:changed')?.size || 0;
+    const beforeEntity = harness.listeners.get('entity:changed')?.size || 0;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    const options = interactions._buildPropertiesOptions(
+        object.id,
+        'Components',
+        { entityId: object.id, tab: 'Components' }
+    );
+    assert.equal(harness.listeners.get('component:changed')?.size, beforeComponent + 1);
+    assert.equal(harness.listeners.get('entity:changed')?.size, beforeEntity + 1);
+
+    options.onDispose();
+    options.onDispose();
+    assert.equal(harness.listeners.get('component:changed')?.size || 0, beforeComponent);
+    assert.equal(harness.listeners.get('entity:changed')?.size || 0, beforeEntity);
+});
 
 test('entity metadata supports core, player, extension, and normalized tags', () => {
     const titled = makeEntity('note-1', 'ext.notes:sticky-note', {

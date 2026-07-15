@@ -65,6 +65,15 @@ function safeNonNegativeInteger(value, fallback, max = Number.MAX_SAFE_INTEGER) 
         : fallback;
 }
 
+function cloneShareCapability(value) {
+    if (!value || typeof value !== 'object') return null;
+    try {
+        return structuredClone(value);
+    } catch {
+        return null;
+    }
+}
+
 export function normalizeFileDataPolicy(value = {}) {
     const autoDownload = ['never', 'small', 'always'].includes(value?.autoDownload)
         ? value.autoDownload
@@ -3750,6 +3759,7 @@ export class FileManager {
             const activeTransfer = transfer && transfer.state !== 'available'
                 ? transfer
                 : null;
+            const shareCapability = cloneShareCapability(manifest.shareCapability);
             return {
                 id: manifest.id,
                 fileId: manifest.id,
@@ -3758,6 +3768,7 @@ export class FileManager {
                 mimeType: manifest.mimeType || 'application/octet-stream',
                 hash: manifest.hash || null,
                 owner: manifest.owner || null,
+                ...(shareCapability ? { shareCapability } : {}),
                 available,
                 state: available ? 'available' : (activeTransfer?.state || 'manifest'),
                 progress: available ? 1 : (activeTransfer?.progress || 0),

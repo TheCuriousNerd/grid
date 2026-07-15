@@ -881,8 +881,13 @@ export class ComponentEditor {
                     const dedupeKey = file.hash || `id:${file.fileId}`;
                     const current = byKey.get(dedupeKey);
                     // Prefer a current-space manifest because it carries the
-                    // stable object id, owner and sharing capability.
-                    if (!current || file.fileId && !current.fileId) byKey.set(dedupeKey, file);
+                    // stable object id, owner and sharing capability. A valid
+                    // remote grant must also not be masked by an earlier
+                    // same-hash row that has no grant.
+                    if (!current || file.fileId && !current.fileId ||
+                        file.shareCapability && !current.shareCapability) {
+                        byKey.set(dedupeKey, file);
+                    }
                 }
                 this._assetCache = [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name));
                 return this._assetCache;
