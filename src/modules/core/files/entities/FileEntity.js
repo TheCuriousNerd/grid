@@ -18,7 +18,6 @@ import {
     resolveMimeType
 } from '../FileTypeSupport.js';
 
-const DIRECT_BLOB_URL_MIN_BYTES = 256 * 1024 * 1024;
 const INLINE_IMAGE_PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
 // Model parsers often expand source bytes several-fold into strings, typed
 // arrays, geometry and GPU buffers. Keep automatic world previews deliberately
@@ -1650,37 +1649,20 @@ export class FileEntity extends Entity {
 
     async open() {
         const files = this.grid?.modules?.get('core.files');
-        const meta = { hash: this.data.hash, mimeType: this.data.mimeType };
-        const authoritativeSize = await files?.api?.getAuthoritativeFileSize?.(this.id, this.data);
-        const size = Number(authoritativeSize ?? this.data.size);
-
-        // A fetched Blob can become renderer-owned memory/disk state. For very
-        // large files, hand the browser the local streaming endpoint instead.
-        if (Number.isFinite(size) && size >= DIRECT_BLOB_URL_MIN_BYTES &&
-            this.data.hash && await files?.api?.hasBlobFor?.(this.data.hash)) {
-            const directUrl = files.api.getBlobUrl?.(this.data.hash);
-            if (directUrl) {
-                if (this.data.state !== 'local') this.updateVisualState('local');
-                window.open(directUrl, '_blank');
-                return;
-            }
-        }
-        // ensureBlob also fixes the MIME type on blobs restored from the
-        // store, so browsers preview inline instead of downloading.
-        let blob = await files?.api?.ensureBlob?.(this.id, meta);
-
-        if (!blob) {
-            // Bytes not held locally — fetch from the provider. Network
-            // transfers finish later (open again once downloaded).
-            await this.requestTransfer();
-            blob = await files?.api?.ensureBlob?.(this.id, meta);
-        }
-
-        if (blob) {
+        if (await files?.api?.openLocalFile?.(this.data)) {
             if (this.data.state !== 'local') this.updateVisualState('local');
-            const url = URL.createObjectURL(blob);
-            window.open(url, '_blank');
+            return true;
         }
+
+        const transfer = await this.requestTransfer();
+        if (!transfer) return false;
+        if (await files?.api?.openLocalFile?.(this.data)) {
+            if (this.data.state !== 'local') this.updateVisualState('local');
+            return true;
+        }
+        // Bytes live on a peer and the transfer is still running. Open again
+        // after it completes; cached transfers take the retry path above.
+        return false;
     }
 
     async requestTransfer() {

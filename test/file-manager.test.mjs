@@ -437,7 +437,32 @@ test('local storage catalog includes managed copies, references, and broken refe
     const manager = new FileManager(makeGrid({
         network: new NetworkHub().add('local-peer', 'local-key'),
         storage,
-        userKey: 'local-key'
+        userKey: 'local-key',
+        entities: [
+            {
+                id: 'active-reference',
+                type: 'core:file',
+                data: {
+                    name: 'archive.mov',
+                    hash: referenceHash,
+                    size: 1024,
+                    mimeType: 'video/quicktime'
+                }
+            },
+            {
+                id: 'active-directory',
+                type: 'core:directory',
+                data: {
+                    children: [{
+                        cid: 'nested-reference',
+                        name: 'archive-copy.mov',
+                        hash: referenceHash,
+                        size: 1024,
+                        mimeType: 'video/quicktime'
+                    }]
+                }
+            }
+        ]
     }));
     manager.files.set('cached-file', {
         name: 'download.bin',
@@ -463,11 +488,15 @@ test('local storage catalog includes managed copies, references, and broken refe
     assert.deepEqual({
         name: byHash.get(referenceHash).name,
         storageKind: byHash.get(referenceHash).storageKind,
-        available: byHash.get(referenceHash).available
+        available: byHash.get(referenceHash).available,
+        inCurrentSpace: byHash.get(referenceHash).inCurrentSpace,
+        currentSpaceCount: byHash.get(referenceHash).currentSpaceCount
     }, {
         name: 'archive.mov',
         storageKind: 'reference',
-        available: true
+        available: true,
+        inCurrentSpace: true,
+        currentSpaceCount: 2
     });
     assert.deepEqual({
         name: byHash.get(brokenHash).name,
@@ -483,6 +512,46 @@ test('local storage catalog includes managed copies, references, and broken refe
         reason: 'source-missing'
     });
     assert.equal(byHash.get(cachedHash).name, 'download.bin');
+    assert.equal(byHash.get(copyHash).inCurrentSpace, false);
+    assert.equal(byHash.get(brokenHash).inCurrentSpace, false);
+    assert.equal(byHash.get(cachedHash).inCurrentSpace, false);
+});
+
+test('local file opening preserves MIME types and streams very large files', async (t) => {
+    const previousWindow = globalThis.window;
+    const opened = [];
+    globalThis.window = { open: (url, target) => opened.push({ url, target }) };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+
+    const manager = new FileManager({ modules: { get: () => null } });
+    const hash = 'e'.repeat(64);
+    let ensured = null;
+    manager.hasBlobFor = async () => true;
+    manager.getAuthoritativeFileSize = async () => 5;
+    manager.ensureBlob = async (fileId, meta) => {
+        ensured = { fileId, meta };
+        return new Blob(['hello'], { type: meta.mimeType });
+    };
+
+    assert.equal(await manager.openLocalFile({
+        hash,
+        name: 'hello.txt',
+        size: 5,
+        mimeType: 'text/plain'
+    }), true);
+    assert.equal(ensured.fileId, null);
+    assert.equal(ensured.meta.mimeType, 'text/plain');
+    assert.match(opened[0].url, /^blob:/);
+    assert.equal(opened[0].target, '_blank');
+
+    manager.getAuthoritativeFileSize = async () => 256 * MIB;
+    manager.getBlobUrl = () => `/api/storage/blob/${hash}`;
+    manager.ensureBlob = async () => assert.fail('large local files should stream directly');
+    assert.equal(await manager.openLocalFile({ hash, name: 'huge.bin', size: 256 * MIB }), true);
+    assert.deepEqual(opened[1], { url: `/api/storage/blob/${hash}`, target: '_blank' });
 });
 
 test('file data policy persists model preview limits and refreshes live file entities', async () => {

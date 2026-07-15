@@ -616,16 +616,12 @@ export class InventoryManager {
 
     async openItem(meta) {
         const files = this.grid.modules.get('core.files');
-        const available = await files?.api?.hasBlobFor?.(meta?.hash);
-        const directUrl = available ? files?.api?.getBlobUrl?.(meta.hash) : null;
-        if (!directUrl) {
+        const opened = await files?.api?.openLocalFile?.(meta);
+        if (!opened) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 `No local copy of ${meta.name} — place it in the world to download it`, 3500);
             return false;
         }
-        // The storage URL streams/ranges the file; never materialize a giant
-        // inventory item as a renderer-owned Blob merely to open it.
-        window.open(directUrl, '_blank');
         return true;
     }
 

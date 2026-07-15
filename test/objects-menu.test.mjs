@@ -19,7 +19,8 @@ import {
     getDefaultFileDoubleClickAction,
     getFileDoubleClickAction,
     getFileDoubleClickActions,
-    getGoToPose
+    getGoToPose,
+    normalizeFileViewerTarget
 } from '../src/modules/core/ui/WorldInteractions.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
@@ -1101,6 +1102,45 @@ test('stale file objects still receive type-appropriate double-click choices', (
     assert.equal(getFileDoubleClickAction(generic), 'none');
 });
 
+test('local storage files open through serializable managed viewer targets', (t) => {
+    const harness = createHarness(t);
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions._buildFileViewerOptions = () => ({
+        title: 'Local notes',
+        content: harness.document.createElement('div'),
+        width: 480,
+        height: 520
+    });
+    const source = {
+        localFile: {
+            hash: 'A'.repeat(64),
+            name: '  notes.txt  ',
+            size: 12.8,
+            mimeType: 'application/octet-stream',
+            sourcePath: '/private/notes.txt'
+        }
+    };
+
+    assert.deepEqual(normalizeFileViewerTarget(source), {
+        localFile: {
+            hash: 'a'.repeat(64),
+            name: 'notes.txt',
+            size: 12,
+            mimeType: 'text/plain'
+        }
+    });
+    interactions._openFileViewer(source);
+    assert.deepEqual(harness.windowManager.created.params, {
+        localFile: {
+            hash: 'a'.repeat(64),
+            name: 'notes.txt',
+            size: 12,
+            mimeType: 'text/plain'
+        }
+    });
+    assert.equal('sourcePath' in harness.windowManager.created.params.localFile, false);
+});
+
 test('model file viewers route local bytes through the interactive 3D preview', async (t) => {
     const model = {
         id: 'model-file',
@@ -1130,6 +1170,46 @@ test('model file viewers route local bytes through the interactive 3D preview', 
     assert.equal(options.width, 560);
     assert.equal(options.height, 560);
     assert.equal(mounted?.entity, model);
+    assert.equal(mounted?.blob, blob);
+});
+
+test('local catalog models open in the managed 3D viewer without a world entity', async (t) => {
+    const hash = 'c'.repeat(64);
+    const blob = new Blob(['o Stored\nv 0 0 0\n'], { type: 'model/obj' });
+    const harness = createHarness(t);
+    harness.modulesById.set('core.files', {
+        api: {
+            ensureBlob: async (fileId, meta) => {
+                assert.equal(fileId, null);
+                assert.equal(meta.hash, hash);
+                return blob;
+            },
+            hasBlobFor: async () => true,
+            getAuthoritativeFileSize: async () => blob.size,
+            getBlobUrl: () => `/api/storage/blob/${hash}`
+        }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    let mounted = null;
+    interactions._mountModelViewer = async (content, entity, receivedBlob) => {
+        mounted = { content, entity, blob: receivedBlob };
+    };
+
+    const options = interactions._buildFileViewerOptions({
+        localFile: {
+            hash,
+            name: 'stored.obj',
+            size: blob.size,
+            mimeType: 'model/obj'
+        }
+    });
+    harness.document.body.appendChild(options.content);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(options.title, 'stored.obj');
+    assert.equal(options.width, 560);
+    assert.equal(mounted?.entity?.type, 'core:file');
+    assert.equal(mounted?.entity?.data?.hash, hash);
     assert.equal(mounted?.blob, blob);
 });
 

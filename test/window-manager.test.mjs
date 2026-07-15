@@ -5,7 +5,9 @@ import * as THREE from 'three';
 import { ConsoleManager } from '../src/modules/core/console/ConsoleManager.js';
 import {
     InventoryWindow,
-    localStorageTag
+    canOpenLocalFileInSpace,
+    localStorageTag,
+    localStorageTags
 } from '../src/modules/core/inventory/InventoryWindow.js';
 import { HelpMenu } from '../src/modules/core/ui/HelpMenu.js';
 import { NetworkPanel } from '../src/modules/core/ui/NetworkPanel.js';
@@ -109,6 +111,10 @@ class FakeDocument {
     createElement(tagName) {
         return new FakeElement(tagName, this);
     }
+
+    addEventListener() {}
+
+    removeEventListener() {}
 
     getElementById(id) {
         const find = (node) => {
@@ -327,6 +333,145 @@ test('inventory local-file tags distinguish references from managed copies', () 
         referenced: true,
         available: true
     }), null);
+    assert.deepEqual(localStorageTags({
+        storageKind: 'reference',
+        referenced: true,
+        available: true,
+        inCurrentSpace: true,
+        currentSpaceCount: 2
+    }), [
+        {
+            label: 'Referenced',
+            className: 'ginv-tag-reference'
+        },
+        {
+            label: 'In Space',
+            className: 'ginv-tag-space',
+            title: '2 objects in the current space'
+        }
+    ]);
+    assert.deepEqual(localStorageTags({
+        storageKind: 'copy',
+        referenced: false,
+        inCurrentSpace: true,
+        currentSpaceCount: 1
+    }), [{
+        label: 'In Space',
+        className: 'ginv-tag-space',
+        title: 'Loaded in the current space'
+    }]);
+});
+
+test('inventory refreshes visible local-file badges when the active layer changes', async (t) => {
+    const previousDocument = globalThis.document;
+    const document = new FakeDocument();
+    const localRoot = { _invState: { activeTab: 'local' } };
+    document.querySelectorAll = (selector) => selector === '.ginv-root' ? [localRoot] : [];
+    globalThis.document = document;
+
+    const listeners = new Map();
+    const grid = {
+        modules: {
+            get() { return null; },
+            on(event, listener) { listeners.set(event, listener); },
+            emit(event, payload) { listeners.get(event)?.(payload); }
+        }
+    };
+    const inventory = new InventoryWindow(grid, {});
+    let refreshes = 0;
+    inventory._refreshLocalFiles = async (root) => {
+        assert.equal(root, localRoot);
+        refreshes++;
+    };
+    inventory.init();
+    t.after(() => {
+        inventory.destroy();
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    grid.modules.emit('layer:changed', { from: 0, to: 1 });
+    await new Promise((resolve) => queueMicrotask(resolve));
+
+    assert.equal(refreshes, 1);
+});
+
+test('inventory local files share the in-space and external object open flows', async () => {
+    const emitted = [];
+    const menus = [];
+    const externallyOpened = [];
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.ui') {
+                    return {
+                        api: {
+                            showContextMenu(x, y, items) {
+                                menus.push({ x, y, items });
+                            }
+                        }
+                    };
+                }
+                return null;
+            },
+            emit(event, payload) {
+                emitted.push({ event, payload });
+            }
+        }
+    };
+    const manager = {
+        async openItem(file) {
+            externallyOpened.push(file.name);
+            return true;
+        },
+        async saveToDisk() {
+            return true;
+        }
+    };
+    const inventory = new InventoryWindow(grid, manager);
+    const image = {
+        hash: 'a'.repeat(64),
+        name: 'reference.png',
+        size: 42,
+        mimeType: 'application/octet-stream',
+        available: true,
+        referenced: true
+    };
+    const archive = {
+        hash: 'b'.repeat(64),
+        name: 'backup.zip',
+        size: 84,
+        mimeType: 'application/zip',
+        available: true,
+        referenced: false
+    };
+
+    assert.equal(canOpenLocalFileInSpace(image), true);
+    assert.equal(canOpenLocalFileInSpace({ name: 'model.obj' }), true);
+    assert.equal(canOpenLocalFileInSpace(archive), false);
+    assert.equal(inventory._openLocalFile(image), true);
+    assert.deepEqual(emitted, [{
+        event: 'file:open-viewer',
+        payload: {
+            localFile: {
+                hash: image.hash,
+                name: image.name,
+                size: image.size,
+                mimeType: 'image/png'
+            }
+        }
+    }]);
+
+    inventory._showLocalFileMenu({ clientX: 12, clientY: 34 }, image);
+    assert.deepEqual(
+        menus[0].items.filter((item) => item.label).map((item) => item.label),
+        ['Open in Space', 'Open External', 'Save to Disk']
+    );
+    await menus[0].items.find((item) => item.label === 'Open External').action();
+    assert.deepEqual(externallyOpened, ['reference.png']);
+
+    await inventory._openLocalFile(archive);
+    assert.deepEqual(externallyOpened, ['reference.png', 'backup.zip']);
 });
 
 test('world-placed windows cannot create desktop minimize boxes', (t) => {
