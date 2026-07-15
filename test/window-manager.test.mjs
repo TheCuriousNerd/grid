@@ -112,6 +112,10 @@ class FakeDocument {
         return new FakeElement(tagName, this);
     }
 
+    addEventListener() {}
+
+    removeEventListener() {}
+
     getElementById(id) {
         const find = (node) => {
             if (node.id === id) return node;
@@ -356,6 +360,40 @@ test('inventory local-file tags distinguish references from managed copies', () 
         className: 'ginv-tag-space',
         title: 'Loaded in the current space'
     }]);
+});
+
+test('inventory refreshes visible local-file badges when the active layer changes', async (t) => {
+    const previousDocument = globalThis.document;
+    const document = new FakeDocument();
+    const localRoot = { _invState: { activeTab: 'local' } };
+    document.querySelectorAll = (selector) => selector === '.ginv-root' ? [localRoot] : [];
+    globalThis.document = document;
+
+    const listeners = new Map();
+    const grid = {
+        modules: {
+            get() { return null; },
+            on(event, listener) { listeners.set(event, listener); },
+            emit(event, payload) { listeners.get(event)?.(payload); }
+        }
+    };
+    const inventory = new InventoryWindow(grid, {});
+    let refreshes = 0;
+    inventory._refreshLocalFiles = async (root) => {
+        assert.equal(root, localRoot);
+        refreshes++;
+    };
+    inventory.init();
+    t.after(() => {
+        inventory.destroy();
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    grid.modules.emit('layer:changed', { from: 0, to: 1 });
+    await new Promise((resolve) => queueMicrotask(resolve));
+
+    assert.equal(refreshes, 1);
 });
 
 test('inventory local files share the in-space and external object open flows', async () => {
