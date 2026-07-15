@@ -2225,6 +2225,11 @@ export class FileManager {
         entity?.updateVisualState?.('transferring');
         const startIsActive = () => this.transfersByHash.get(hash) === starting &&
             starting.state === 'starting';
+        const updateStartingVisualState = (state) => {
+            for (const id of starting.fileIds) {
+                this.grid.modules.get('core.entities')?.api?.get?.(id)?.updateVisualState?.(state);
+            }
+        };
         const storage = this.grid.modules.get('core.storage');
 
         // A shared server-side cache is authoritative; avoid loading a huge
@@ -2240,7 +2245,8 @@ export class FileManager {
             starting.state = 'available';
             starting.receivedBytes = starting.size;
             starting.updatedAt = Date.now();
-            entity?.updateVisualState?.('local');
+            updateStartingVisualState('local');
+            this._emit('transfer-complete', this._snapshotTransfer(starting));
             return { ok: true, requestId: starting.requestId, cached: true };
         }
         if (!startIsActive()) return { ok: false, reason: 'cancelled' };
@@ -2253,15 +2259,14 @@ export class FileManager {
                 error: localStatus.reason || 'referenced-source-unavailable',
                 updatedAt: Date.now()
             });
-            entity?.updateVisualState?.('unavailable');
+            updateStartingVisualState('unavailable');
             if (!automatic) {
                 ui?.api?.showNotification?.(
                     'The referenced original was moved, changed, or is currently offline. Re-add the original file to restore it.',
                     5000);
             }
             this._emit('transfer-unavailable', {
-                fileId,
-                provider,
+                ...this._snapshotTransfer(starting),
                 reason: starting.error,
                 referenced: true
             });
@@ -2292,7 +2297,7 @@ export class FileManager {
             return { ok: false, reason: 'cancelled' };
         }
         if (!policyResult.ok) {
-            entity?.updateVisualState?.('remote');
+            updateStartingVisualState('remote');
             if (!automatic) ui?.api?.showNotification?.(policyResult.message, 4000);
             Object.assign(starting, {
                 size,
@@ -2318,11 +2323,15 @@ export class FileManager {
                 ? 'provider-blocked'
                 : 'provider-unreachable';
             starting.updatedAt = Date.now();
-            entity?.updateVisualState?.('unavailable');
+            updateStartingVisualState('unavailable');
             if (!automatic) ui?.api?.showNotification?.(
                 starting.error === 'provider-blocked'
                     ? 'File provider is blocked'
                     : 'File provider is not reachable', 3000);
+            this._emit('transfer-unavailable', {
+                ...this._snapshotTransfer(starting),
+                reason: starting.error
+            });
             return { ok: false, reason: starting.error };
         }
 
@@ -2379,7 +2388,10 @@ export class FileManager {
         }
         if (!sent) {
             this._failTransfer(requestId, 'provider is offline', transfer, { quiet: automatic });
-            this._emit('transfer-unavailable', { fileId, provider, reason: 'offline' });
+            this._emit('transfer-unavailable', {
+                ...this._snapshotTransfer(transfer),
+                reason: 'offline'
+            });
             return { ok: false, reason: 'provider-offline' };
         }
 
@@ -2566,7 +2578,21 @@ export class FileManager {
         const mode = this.policy.autoDownload;
         const size = finiteNonNegative(entity.data?.size, 0);
         if (mode === 'never' || (mode === 'small' && size > this.policy.autoDownloadMaxBytes)) return false;
-        if (this.autoDownloadQueue.has(fileId) || this._findTransferForFile(fileId)) return true;
+        if (this.autoDownloadQueue.has(fileId)) return true;
+        const existingTransfer = this._findTransferForFile(fileId);
+        if (existingTransfer && ['starting', 'queued', 'downloading', 'verifying']
+            .includes(existingTransfer.state)) {
+            if (!Array.isArray(existingTransfer.fileIds)) {
+                existingTransfer.fileIds = existingTransfer.fileId
+                    ? [existingTransfer.fileId]
+                    : [];
+            }
+            if (!existingTransfer.fileIds.includes(fileId)) {
+                existingTransfer.fileIds.push(fileId);
+            }
+            entity.updateVisualState?.('transferring');
+            return true;
+        }
         const hash = entity.data?.hash;
         if (!this._isValidHash(hash)) return false;
         const localStatus = await this.getLocalStorageStatus(hash);

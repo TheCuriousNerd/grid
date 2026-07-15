@@ -1341,6 +1341,9 @@ export class SpaceManager {
             if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'loopAnimation')) {
                 patch.loopAnimation = entity.data.loopAnimation === true;
             }
+            if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'autoplay')) {
+                patch.autoplay = entity.data.autoplay === true;
+            }
             if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'animationSpeed')) {
                 patch.animationSpeed = normalizeAnimationSpeed(entity.data.animationSpeed);
             }
@@ -1398,6 +1401,17 @@ export class SpaceManager {
             && typeof properties.loopAnimation === 'boolean') {
             entity.data.loopAnimation = properties.loopAnimation;
             entity.applyAnimationLoop?.();
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'autoplay')
+            && typeof properties.autoplay === 'boolean') {
+            const changed = entity.data.autoplay !== properties.autoplay;
+            entity.data.autoplay = properties.autoplay;
+            if (changed) {
+                const currentFiles = this.grid.modules.get('core.files');
+                const updated = currentFiles?.api?.applyAutoplay?.(entity.id);
+                if (!updated) entity.applyAutoplay?.();
+            }
             applied = true;
         }
         if (Object.prototype.hasOwnProperty.call(properties, 'animationSpeed')

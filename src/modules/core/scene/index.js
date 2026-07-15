@@ -4,6 +4,90 @@ export const DEFAULT_CAMERA_FOV = 75;
 export const MIN_CAMERA_FOV = 30;
 export const MAX_CAMERA_FOV = 120;
 
+export const DEFAULT_SCENE_BACKGROUND_COLOR = '#111111';
+export const DEFAULT_SCENE_LIGHTING = Object.freeze({
+    hemisphereSkyColor: '#dde4ff',
+    hemisphereGroundColor: '#30302a',
+    hemisphereIntensity: 0.9,
+    directionalColor: '#ffffff',
+    directionalIntensity: 1.6,
+    directionalPosition: Object.freeze({ x: 8, y: 14, z: 6 })
+});
+
+const MAX_LIGHT_INTENSITY = 100;
+const MAX_LIGHT_POSITION = 10000;
+
+function parseSceneColor(value) {
+    if (value?.isColor) return `#${value.getHexString()}`;
+    if (typeof value === 'number' && Number.isFinite(value)) {
+        const hex = Math.round(THREE.MathUtils.clamp(value, 0, 0xffffff));
+        return `#${hex.toString(16).padStart(6, '0')}`;
+    }
+    if (typeof value !== 'string') return null;
+    const input = value.trim().toLowerCase();
+    const shortHex = input.match(/^#?([0-9a-f]{3})$/i)?.[1];
+    if (shortHex) {
+        return `#${[...shortHex].map((digit) => `${digit}${digit}`).join('')}`;
+    }
+    const longHex = input.match(/^(?:#|0x)?([0-9a-f]{6})$/i)?.[1];
+    return longHex ? `#${longHex}` : null;
+}
+
+export function normalizeSceneColor(value, fallback = DEFAULT_SCENE_BACKGROUND_COLOR) {
+    return parseSceneColor(value)
+        || parseSceneColor(fallback)
+        || DEFAULT_SCENE_BACKGROUND_COLOR;
+}
+
+function normalizeFiniteNumber(value, fallback, min, max) {
+    const numeric = typeof value === 'string' && value.trim() === ''
+        ? NaN
+        : Number(value);
+    return Number.isFinite(numeric)
+        ? THREE.MathUtils.clamp(numeric, min, max)
+        : fallback;
+}
+
+export function normalizeSceneLighting(value = {}) {
+    const lighting = value && typeof value === 'object' ? value : {};
+    const position = lighting.directionalPosition
+        && typeof lighting.directionalPosition === 'object'
+        ? lighting.directionalPosition
+        : {};
+    const defaults = DEFAULT_SCENE_LIGHTING;
+    return {
+        hemisphereSkyColor: normalizeSceneColor(
+            lighting.hemisphereSkyColor, defaults.hemisphereSkyColor),
+        hemisphereGroundColor: normalizeSceneColor(
+            lighting.hemisphereGroundColor, defaults.hemisphereGroundColor),
+        hemisphereIntensity: normalizeFiniteNumber(
+            lighting.hemisphereIntensity,
+            defaults.hemisphereIntensity,
+            0,
+            MAX_LIGHT_INTENSITY
+        ),
+        directionalColor: normalizeSceneColor(
+            lighting.directionalColor, defaults.directionalColor),
+        directionalIntensity: normalizeFiniteNumber(
+            lighting.directionalIntensity,
+            defaults.directionalIntensity,
+            0,
+            MAX_LIGHT_INTENSITY
+        ),
+        directionalPosition: {
+            x: normalizeFiniteNumber(
+                position.x, defaults.directionalPosition.x,
+                -MAX_LIGHT_POSITION, MAX_LIGHT_POSITION),
+            y: normalizeFiniteNumber(
+                position.y, defaults.directionalPosition.y,
+                -MAX_LIGHT_POSITION, MAX_LIGHT_POSITION),
+            z: normalizeFiniteNumber(
+                position.z, defaults.directionalPosition.z,
+                -MAX_LIGHT_POSITION, MAX_LIGHT_POSITION)
+        }
+    };
+}
+
 export function normalizeCameraFov(value, fallback = DEFAULT_CAMERA_FOV) {
     const normalizedFallback = Number.isFinite(Number(fallback))
         ? Number(fallback)
@@ -38,17 +122,35 @@ export default {
         this.renderer.setPixelRatio(window.devicePixelRatio);
         document.body.appendChild(this.renderer.domElement);
 
-        this.scene.background = new THREE.Color(0x111111);
+        // Environment state deliberately starts from the legacy defaults on
+        // every scene load. Space component runtimes reapply their authored
+        // state after a scene reload instead of the scene carrying external
+        // ownership through its own hot-reload state.
+        this._lightingOwner = null;
+        this._backgroundOwner = null;
+        this.scene.background = new THREE.Color(DEFAULT_SCENE_BACKGROUND_COLOR);
 
         // Lighting: hemisphere fill (sky/ground tint) plus a directional key
         // light so lit materials (MeshStandard/Phong on entities and imported
         // models) have shape instead of rendering black.
-        const hemiLight = new THREE.HemisphereLight(0xdde4ff, 0x30302a, 0.9);
-        this.scene.add(hemiLight);
+        const defaultLighting = normalizeSceneLighting();
+        this.hemisphereLight = new THREE.HemisphereLight(
+            defaultLighting.hemisphereSkyColor,
+            defaultLighting.hemisphereGroundColor,
+            defaultLighting.hemisphereIntensity
+        );
+        this.scene.add(this.hemisphereLight);
 
-        const dirLight = new THREE.DirectionalLight(0xffffff, 1.6);
-        dirLight.position.set(8, 14, 6);
-        this.scene.add(dirLight);
+        this.directionalLight = new THREE.DirectionalLight(
+            defaultLighting.directionalColor,
+            defaultLighting.directionalIntensity
+        );
+        this.directionalLight.position.set(
+            defaultLighting.directionalPosition.x,
+            defaultLighting.directionalPosition.y,
+            defaultLighting.directionalPosition.z
+        );
+        this.scene.add(this.directionalLight);
 
         // Grid Helper
         const gridHelper = new THREE.GridHelper(100, 100, 0x444444, 0x222222);
@@ -184,6 +286,10 @@ export default {
         this.crosshair?.remove();
         this.crosshair = null;
         this.renderer = null;
+        this.hemisphereLight = null;
+        this.directionalLight = null;
+        this._lightingOwner = null;
+        this._backgroundOwner = null;
 
         // Live entity meshes are re-parented into the fresh scene by
         // core.entities when it sees this module load again.
@@ -239,6 +345,72 @@ export default {
                 this.grid.modules.get('core.storage')?.api?.setUserSetting?.('cameraFov', fov);
             }
             return fov;
+        },
+
+        // Environment writers use opaque, per-runtime owner tokens. A reset
+        // from an older runtime is ignored once a replacement has applied its
+        // state, preventing stale async cleanup from erasing the new space's
+        // environment.
+        applyLighting(ownerToken, value = {}) {
+            if (ownerToken === null || ownerToken === undefined
+                || !this.hemisphereLight || !this.directionalLight) return false;
+            const lighting = normalizeSceneLighting(value);
+            this.hemisphereLight.color.set(lighting.hemisphereSkyColor);
+            this.hemisphereLight.groundColor.set(lighting.hemisphereGroundColor);
+            this.hemisphereLight.intensity = lighting.hemisphereIntensity;
+            this.directionalLight.color.set(lighting.directionalColor);
+            this.directionalLight.intensity = lighting.directionalIntensity;
+            this.directionalLight.position.set(
+                lighting.directionalPosition.x,
+                lighting.directionalPosition.y,
+                lighting.directionalPosition.z
+            );
+            this._lightingOwner = ownerToken;
+            return true;
+        },
+
+        resetLighting(ownerToken) {
+            if (ownerToken === null || ownerToken === undefined
+                || this._lightingOwner !== ownerToken
+                || !this.hemisphereLight || !this.directionalLight) return false;
+            const lighting = normalizeSceneLighting();
+            this.hemisphereLight.color.set(lighting.hemisphereSkyColor);
+            this.hemisphereLight.groundColor.set(lighting.hemisphereGroundColor);
+            this.hemisphereLight.intensity = lighting.hemisphereIntensity;
+            this.directionalLight.color.set(lighting.directionalColor);
+            this.directionalLight.intensity = lighting.directionalIntensity;
+            this.directionalLight.position.set(
+                lighting.directionalPosition.x,
+                lighting.directionalPosition.y,
+                lighting.directionalPosition.z
+            );
+            this._lightingOwner = null;
+            return true;
+        },
+
+        // The scene borrows textures: the caller retains responsibility for
+        // disposal. Passing { color } applies a fallback while a texture is
+        // loading; the same owner may later replace it with { color, texture }.
+        applyBackground(ownerToken, value = {}) {
+            if (ownerToken === null || ownerToken === undefined || !this.scene) return false;
+            const directTexture = value?.isTexture ? value : null;
+            const configuredTexture = value?.texture?.isTexture ? value.texture : null;
+            const texture = directTexture || configuredTexture;
+            const color = value && typeof value === 'object' && !value.isColor && !value.isTexture
+                ? value.color
+                : value;
+            this.scene.background = texture || new THREE.Color(
+                normalizeSceneColor(color, DEFAULT_SCENE_BACKGROUND_COLOR));
+            this._backgroundOwner = ownerToken;
+            return true;
+        },
+
+        resetBackground(ownerToken) {
+            if (ownerToken === null || ownerToken === undefined
+                || this._backgroundOwner !== ownerToken || !this.scene) return false;
+            this.scene.background = new THREE.Color(DEFAULT_SCENE_BACKGROUND_COLOR);
+            this._backgroundOwner = null;
+            return true;
         },
 
         // Where the player "is" for presence, avatars, and spatial features:

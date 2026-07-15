@@ -655,6 +655,66 @@ test('component reorder controls require stable IDs and retain keyboard focus', 
     editor.destroy();
 });
 
+test('component color fields use native color controls for properties and trigger values', async (t) => {
+    const harness = createHarness(t);
+    const changes = [];
+    harness.modulesById.set('core.components', { api: {
+        async setComponentProperty(target, componentId, key, value) {
+            changes.push({ target, componentId, key, value });
+            return true;
+        }
+    } });
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'space', id: '4' },
+        targetKind: 'space'
+    });
+    const component = {
+        id: 'lighting-1',
+        type: 'space-lighting',
+        version: 1,
+        enabled: true,
+        properties: { skyColor: '#123456' }
+    };
+    const definition = {
+        type: 'space-lighting',
+        version: 1,
+        defaultProperties: { skyColor: '#111111' },
+        propertySchema: { skyColor: { type: 'color', label: 'Sky color' } }
+    };
+
+    const field = editor._buildField(
+        component,
+        definition,
+        'skyColor',
+        definition.propertySchema.skyColor,
+        [component]
+    );
+    const propertyControl = field.children[1];
+    assert.equal(propertyControl.type, 'color');
+    assert.equal(propertyControl.value, '#123456');
+    propertyControl.value = '#abcdef';
+    propertyControl.dispatch('change');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(changes, [{
+        target: { kind: 'space', id: '4' },
+        componentId: 'lighting-1',
+        key: 'skyColor',
+        value: '#abcdef'
+    }]);
+
+    let actionValue = null;
+    const actionControl = editor._buildActionValueControl(
+        '#010203',
+        definition.propertySchema.skyColor,
+        (value) => { actionValue = value; }
+    );
+    assert.equal(actionControl.type, 'color');
+    actionControl.value = '#fedcba';
+    actionControl.dispatch('change');
+    assert.equal(actionValue, '#fedcba');
+    editor.destroy();
+});
+
 test('entity metadata supports core, player, extension, and normalized tags', () => {
     const titled = makeEntity('note-1', 'ext.notes:sticky-note', {
         title: 'Sprint plan',
@@ -1259,6 +1319,80 @@ test('GIF properties expose a persisted loop toggle', (t) => {
     assert.equal(Object.prototype.hasOwnProperty.call(childMeta, 'loopAnimation'), false);
     assert.equal(commits.length, 2);
     assert.equal(commits[1].entityId, parent.id);
+});
+
+test('Video properties expose autoplay state and duplication preserves the setting', (t) => {
+    const harness = createHarness(t);
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(text, value) {
+        const option = harness.document.createElement('option');
+        option.textContent = text;
+        option.value = value;
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+
+    const commits = [];
+    let autoplayUpdates = 0;
+    const video = Object.assign(Object.create(FileEntity.prototype), {
+        id: 'autoplay-video',
+        type: 'core:file',
+        data: {
+            name: 'trailer.mp4',
+            mimeType: 'video/mp4',
+            autoplay: false,
+            loopAnimation: false,
+            showBezel: true
+        },
+        autoplayState: 'blocked',
+        autoplayStatusMessage: 'Browser blocked unmuted autoplay; press Play',
+        position: new THREE.Vector3(1, 2, 3),
+        rotation: new THREE.Euler(0.1, 0.2, 0.3),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group()
+    });
+    harness.modulesById.set('core.files', {
+        api: {
+            applyAutoplay(entityId) {
+                assert.equal(entityId, video.id);
+                autoplayUpdates++;
+                return true;
+            }
+        }
+    });
+    harness.modulesById.set('core.spaces', {
+        api: {
+            commitEntityTransform(entityId) {
+                commits.push(entityId);
+            }
+        }
+    });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(video);
+    const autoplayRow = pane.children.find((row) => row.children[0]?.textContent === 'Autoplay');
+    assert.ok(autoplayRow);
+    const checkbox = autoplayRow.children[1];
+    const status = autoplayRow.children[2];
+    assert.equal(checkbox.checked, false);
+    assert.equal(status.textContent, 'Blocked — press Play');
+
+    checkbox.checked = true;
+    checkbox.dispatch('change');
+    assert.equal(video.data.autoplay, true);
+    assert.equal(autoplayUpdates, 1);
+    assert.deepEqual(commits, [video.id]);
+
+    const duplicate = interactions._cloneData(video, { x: 2, y: 0, z: -1 });
+    assert.equal(duplicate.autoplay, true);
+    assert.deepEqual(duplicate.position, { x: 3, y: 2, z: 2 });
+    assert.equal(duplicate.id, undefined);
+
+    const folderMeta = interactions._folderMetaFromEntity(video);
+    assert.equal(folderMeta.autoplay, true);
 });
 
 test('GIF speed and image bezel properties persist standalone and in folders', (t) => {
