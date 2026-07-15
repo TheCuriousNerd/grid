@@ -348,6 +348,143 @@ test('file data policy normalization is bounded and preserves explicit zero caps
     });
 });
 
+test('local storage catalog includes managed copies, references, and broken references with manifest names', async () => {
+    const copyHash = 'a'.repeat(64);
+    const referenceHash = 'b'.repeat(64);
+    const brokenHash = 'c'.repeat(64);
+    const cachedHash = 'd'.repeat(64);
+    const storage = makeStorage();
+    storage.api.getBlobStats = async ({ details } = {}) => {
+        assert.equal(details, true);
+        return {
+            blobs: [
+                {
+                    hash: copyHash,
+                    size: 12,
+                    storageKind: 'copy',
+                    origin: 'owned',
+                    available: true,
+                    createdAt: 10,
+                    lastAccessAt: 20
+                },
+                {
+                    hash: cachedHash,
+                    size: 34,
+                    storageKind: 'copy',
+                    origin: 'remote',
+                    available: true
+                }
+            ],
+            references: [
+                {
+                    hash: copyHash,
+                    size: 12,
+                    storageKind: 'copy',
+                    referenced: true,
+                    available: true
+                },
+                {
+                    hash: referenceHash,
+                    size: 1024,
+                    storageKind: 'reference',
+                    referenced: true,
+                    available: true
+                },
+                {
+                    hash: brokenHash,
+                    size: 2048,
+                    storageKind: 'missing',
+                    referenced: true,
+                    available: false,
+                    broken: true,
+                    reason: 'source-missing'
+                }
+            ]
+        };
+    };
+    storage.api.listFiles = async () => [
+        'space_state.json',
+        'inventory_local.json',
+        'world_saves_local.json',
+        'settings.json'
+    ];
+    const stored = {
+        'space_state.json': {
+            layers: {
+                0: {
+                    entities: [{
+                        type: 'core:file',
+                        data: { name: 'manual.pdf', hash: copyHash, size: 12, mimeType: 'application/pdf' }
+                    }]
+                }
+            }
+        },
+        'inventory_local.json': {
+            items: [{ name: 'archive.mov', hash: referenceHash, size: 1024, mimeType: 'video/quicktime' }]
+        },
+        'world_saves_local.json': {
+            saves: [{ entities: [{
+                type: 'core:file',
+                data: { name: 'offline.iso', hash: brokenHash, size: 2048, mimeType: 'application/octet-stream' }
+            }] }]
+        },
+        'settings.json': {
+            ignored: { name: 'not-a-file.txt', hash: cachedHash, size: 99, mimeType: 'text/plain' }
+        }
+    };
+    storage.api.readFile = async (name) => stored[name] || null;
+
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    manager.files.set('cached-file', {
+        name: 'download.bin',
+        hash: cachedHash,
+        size: 34,
+        mimeType: 'application/octet-stream'
+    });
+
+    const rows = await manager.listLocalStorageFiles();
+    assert.equal(rows.length, 4);
+    const byHash = new Map(rows.map((row) => [row.hash, row]));
+    assert.deepEqual({
+        name: byHash.get(copyHash).name,
+        storageKind: byHash.get(copyHash).storageKind,
+        referenced: byHash.get(copyHash).referenced,
+        mimeType: byHash.get(copyHash).mimeType
+    }, {
+        name: 'manual.pdf',
+        storageKind: 'copy',
+        referenced: true,
+        mimeType: 'application/pdf'
+    });
+    assert.deepEqual({
+        name: byHash.get(referenceHash).name,
+        storageKind: byHash.get(referenceHash).storageKind,
+        available: byHash.get(referenceHash).available
+    }, {
+        name: 'archive.mov',
+        storageKind: 'reference',
+        available: true
+    });
+    assert.deepEqual({
+        name: byHash.get(brokenHash).name,
+        referenced: byHash.get(brokenHash).referenced,
+        available: byHash.get(brokenHash).available,
+        broken: byHash.get(brokenHash).broken,
+        reason: byHash.get(brokenHash).reason
+    }, {
+        name: 'offline.iso',
+        referenced: true,
+        available: false,
+        broken: true,
+        reason: 'source-missing'
+    });
+    assert.equal(byHash.get(cachedHash).name, 'download.bin');
+});
+
 test('file data policy persists model preview limits and refreshes live file entities', async () => {
     const applied = [];
     const entity = {

@@ -1,5 +1,16 @@
 export const INVENTORY_MIME = 'application/x-grid-inventory';
 
+export function localStorageTag(file) {
+    if (file?.referenced !== true) return null;
+    if (file.broken === true || file.available === false) {
+        return { label: 'Reference missing', className: 'ginv-tag-broken' };
+    }
+    if (file.storageKind === 'reference') {
+        return { label: 'Referenced', className: 'ginv-tag-reference' };
+    }
+    return null;
+}
+
 /**
  * InventoryWindow - the inventory as a managed floating window (I key).
  *
@@ -29,6 +40,7 @@ export class InventoryWindow {
     }
 
     init() {
+        this._destroyed = false;
         this._injectStyles();
 
         const input = this.grid.modules.get('core.input');
@@ -65,6 +77,7 @@ export class InventoryWindow {
     }
 
     destroy() {
+        this._destroyed = true;
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
             input.api.off('toggleInventory', this._toggleHandler);
@@ -135,6 +148,15 @@ export class InventoryWindow {
         style.textContent = `
             .ginv-root { display:flex; flex-direction:column; min-height:180px;
                 height:calc(100% + 20px); margin:-10px -12px; font-size:12px; }
+            .ginv-tabs { display:flex; align-items:center; gap:2px; padding:5px 10px 0;
+                border-bottom:1px solid #3a3a4a; flex:0 0 auto; }
+            .ginv-tab { appearance:none; background:transparent; color:#888; border:0;
+                border-bottom:2px solid transparent; font:inherit; padding:5px 9px 6px;
+                cursor:pointer; }
+            .ginv-tab:hover { color:#ddd; }
+            .ginv-tab[aria-selected="true"] { color:#fff; border-bottom-color:#6366f1; }
+            .ginv-pane { display:flex; flex-direction:column; flex:1 1 auto; min-height:0; }
+            .ginv-pane[hidden] { display:none; }
             .ginv-toolbar { display:flex; align-items:center; gap:6px; padding:6px 10px;
                 border-bottom:1px solid #3a3a4a; flex:0 0 auto; }
             .ginv-toolbar select { background:#2a2a3a; color:#ddd; border:1px solid #444;
@@ -180,6 +202,26 @@ export class InventoryWindow {
             .ginv-empty { grid-column:1/-1; color:#777; text-align:center; padding:30px 12px; }
             .ginv-rename { background:#1c1c28; color:#fff; border:1px solid #6366f1; border-radius:3px;
                 font:inherit; width:100%; padding:1px 3px; text-align:inherit; }
+            .ginv-local-summary { color:#777; font-size:11px; padding:5px 10px;
+                border-bottom:1px solid #2e2e3c; flex:0 0 auto; }
+            .ginv-local-list { flex:1 1 auto; min-height:0; overflow-y:auto; padding:6px 8px;
+                scrollbar-width:thin; scrollbar-color:#555 transparent; }
+            .ginv-local-file { display:grid; grid-template-columns:24px minmax(0, 1fr) auto;
+                align-items:center; gap:7px; min-height:38px; padding:4px 6px; border-radius:6px;
+                border:1px solid transparent; cursor:pointer; }
+            .ginv-local-file:hover, .ginv-local-file:focus-visible {
+                background:rgba(99,102,241,0.15); border-color:rgba(99,102,241,0.35); outline:none; }
+            .ginv-local-file.ginv-local-unavailable { opacity:0.78; }
+            .ginv-local-main { min-width:0; }
+            .ginv-local-name { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; color:#ddd; }
+            .ginv-local-meta { display:flex; align-items:center; gap:5px; color:#777;
+                font-size:10px; margin-top:2px; min-width:0; }
+            .ginv-local-hash { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+            .ginv-tag { display:inline-flex; align-items:center; flex:0 0 auto; padding:1px 5px;
+                border-radius:999px; font-size:9px; line-height:1.4; font-weight:600; }
+            .ginv-tag-reference { color:#c4b5fd; background:rgba(124,58,237,0.24); }
+            .ginv-tag-broken { color:#fecaca; background:rgba(220,38,38,0.25); }
+            .ginv-local-size { color:#aaa; white-space:nowrap; font-size:11px; }
         `;
         document.head.appendChild(style);
     }
@@ -190,16 +232,37 @@ export class InventoryWindow {
         root.dataset.gridInventoryWindow = '1';
         // records: cid -> { meta, path } for everything currently rendered
         // (browsing: all in state.path; searching: matches across subfolders).
-        root._invState = { path: [], selection: new Set(), query: '', records: new Map() };
+        root._invState = {
+            path: [],
+            selection: new Set(),
+            query: '',
+            records: new Map(),
+            activeTab: 'inventory'
+        };
 
-        root.appendChild(this._buildToolbar(root));
+        const tabs = document.createElement('div');
+        tabs.className = 'ginv-tabs';
+        tabs.setAttribute('role', 'tablist');
+        const inventoryTab = this._makeTabButton('Inventory', 'inventory', root);
+        const localTab = this._makeTabButton('Local Files', 'local', root);
+        tabs.append(inventoryTab, localTab);
+        root.appendChild(tabs);
+
+        const inventoryPane = document.createElement('div');
+        inventoryPane.className = 'ginv-pane ginv-inventory-pane';
+        inventoryPane.setAttribute('role', 'tabpanel');
+        root._invPane = inventoryPane;
+
+        inventoryPane.appendChild(this._buildToolbar(root));
 
         const crumbs = document.createElement('div');
         crumbs.className = 'ginv-crumbs';
-        root.appendChild(crumbs);
+        root._invCrumbs = crumbs;
+        inventoryPane.appendChild(crumbs);
 
         const list = document.createElement('div');
         list.className = 'ginv-list';
+        root._invList = list;
         // WorldInteractions dispatches 'grid:entity-drop' here when a
         // carried world entity is released over the element.
         list.dataset.gridEntityDrop = 'core:file core:directory';
@@ -222,9 +285,107 @@ export class InventoryWindow {
         });
         this._makeInternalDropTarget(list, root, () => root._invState.path);
 
-        root.appendChild(list);
+        inventoryPane.appendChild(list);
+        root.append(inventoryPane, this._buildLocalPane(root));
+        root._invTabs = { inventory: inventoryTab, local: localTab };
+        this._setTab(root, 'inventory');
         this._renderInto(root);
         return root;
+    }
+
+    _makeTabButton(label, tab, root) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'ginv-tab';
+        button.textContent = label;
+        button.setAttribute('role', 'tab');
+        button.addEventListener('click', () => this._setTab(root, tab));
+        return button;
+    }
+
+    _setTab(root, tab) {
+        const state = root._invState;
+        if (!state || !['inventory', 'local'].includes(tab)) return;
+        state.activeTab = tab;
+        root._invPane.hidden = tab !== 'inventory';
+        root._localPane.hidden = tab !== 'local';
+        for (const [name, button] of Object.entries(root._invTabs || {})) {
+            button.setAttribute('aria-selected', String(name === tab));
+        }
+        if (tab === 'local' && !root._localState.loaded) {
+            void this._refreshLocalFiles(root);
+        }
+    }
+
+    _buildLocalPane(root) {
+        const pane = document.createElement('div');
+        pane.className = 'ginv-pane ginv-local-pane';
+        pane.setAttribute('role', 'tabpanel');
+        pane.hidden = true;
+        root._localPane = pane;
+        root._localState = {
+            query: '',
+            sortBy: 'name',
+            rows: [],
+            loaded: false,
+            loading: false,
+            error: null,
+            requestId: 0
+        };
+
+        const toolbar = document.createElement('div');
+        toolbar.className = 'ginv-toolbar';
+        const search = document.createElement('input');
+        search.type = 'search';
+        search.className = 'ginv-search';
+        search.placeholder = 'Search local files…';
+        search.title = 'Search stored and referenced local files';
+        search.addEventListener('input', () => {
+            root._localState.query = search.value;
+            this._renderLocalFiles(root);
+        });
+        search.addEventListener('keydown', (event) => event.stopPropagation());
+
+        const sort = document.createElement('select');
+        sort.title = 'Sort local files';
+        for (const [value, label] of [
+            ['name', 'Name'],
+            ['size', 'Size'],
+            ['recent', 'Recent'],
+            ['storage', 'Storage']
+        ]) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = label;
+            sort.appendChild(option);
+        }
+        sort.addEventListener('change', () => {
+            root._localState.sortBy = sort.value;
+            this._renderLocalFiles(root);
+        });
+
+        const refresh = document.createElement('button');
+        refresh.type = 'button';
+        refresh.className = 'ginv-btn';
+        refresh.textContent = '↻';
+        refresh.title = 'Refresh local files';
+        refresh.setAttribute('aria-label', 'Refresh local files');
+        refresh.addEventListener('click', () => void this._refreshLocalFiles(root));
+        toolbar.append(search, sort, refresh);
+        pane.appendChild(toolbar);
+
+        const summary = document.createElement('div');
+        summary.className = 'ginv-local-summary';
+        pane.appendChild(summary);
+        root._localSummary = summary;
+
+        const list = document.createElement('div');
+        list.className = 'ginv-local-list';
+        pane.appendChild(list);
+        root._localList = list;
+        root._localToolbar = { search, sort, refresh };
+        this._renderLocalFiles(root);
+        return pane;
     }
 
     _buildToolbar(root) {
@@ -299,7 +460,170 @@ export class InventoryWindow {
     _refreshAll() {
         for (const root of document.querySelectorAll('.ginv-root')) {
             this._renderInto(root);
+            if (root._invState?.activeTab === 'local') void this._refreshLocalFiles(root);
         }
+    }
+
+    async _refreshLocalFiles(root) {
+        const state = root?._localState;
+        if (!state || this._destroyed) return;
+        const files = this.grid.modules.get('core.files')?.api;
+        const requestId = ++state.requestId;
+        state.loading = true;
+        state.error = null;
+        this._renderLocalFiles(root);
+        try {
+            if (typeof files?.listLocalStorageFiles !== 'function') {
+                throw new Error('Local file storage is still loading');
+            }
+            const rows = await files.listLocalStorageFiles();
+            if (this._destroyed || requestId !== state.requestId) return;
+            state.rows = Array.isArray(rows) ? rows : [];
+            state.loaded = true;
+        } catch (error) {
+            if (this._destroyed || requestId !== state.requestId) return;
+            state.error = error?.message || 'Could not load local files';
+        } finally {
+            if (!this._destroyed && requestId === state.requestId) {
+                state.loading = false;
+                this._renderLocalFiles(root);
+            }
+        }
+    }
+
+    _renderLocalFiles(root) {
+        const state = root?._localState;
+        const list = root?._localList;
+        const summary = root?._localSummary;
+        if (!state || !list || !summary) return;
+
+        const query = state.query.trim().toLocaleLowerCase();
+        const rows = state.rows.filter((file) => {
+            if (!query) return true;
+            return [file.name, file.hash, ...(file.aliases || [])]
+                .some((value) => String(value || '').toLocaleLowerCase().includes(query));
+        });
+        const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+        rows.sort((a, b) => {
+            if (state.sortBy === 'size') return (b.size || 0) - (a.size || 0) || collator.compare(a.name, b.name);
+            if (state.sortBy === 'recent') {
+                return (b.lastAccessAt || 0) - (a.lastAccessAt || 0) || collator.compare(a.name, b.name);
+            }
+            if (state.sortBy === 'storage') {
+                const left = localStorageTag(a)?.label || 'Stored';
+                const right = localStorageTag(b)?.label || 'Stored';
+                return collator.compare(left, right) || collator.compare(a.name, b.name);
+            }
+            return collator.compare(a.name, b.name);
+        });
+
+        list.replaceChildren();
+        if (state.loading && !state.loaded) {
+            this._appendLocalMessage(list, 'Loading local files…');
+        } else if (state.error && !state.loaded) {
+            this._appendLocalMessage(list, state.error);
+        } else if (!rows.length) {
+            this._appendLocalMessage(list, query
+                ? `No local files match “${state.query.trim()}”`
+                : 'No files are stored locally yet');
+        } else {
+            for (const file of rows) list.appendChild(this._makeLocalFileRow(file));
+        }
+
+        const referenced = rows.filter((file) =>
+            file.storageKind === 'reference' && file.available !== false).length;
+        const broken = rows.filter((file) => file.referenced && file.available === false).length;
+        const storedBytes = rows
+            .filter((file) => file.storageKind === 'copy')
+            .reduce((sum, file) => sum + (file.size || 0), 0);
+        const parts = [
+            query
+                ? `${rows.length} of ${state.rows.length} file${state.rows.length === 1 ? '' : 's'}`
+                : `${rows.length} file${rows.length === 1 ? '' : 's'}`,
+            `${this._formatSize(storedBytes)} stored`
+        ];
+        if (referenced) parts.push(`${referenced} referenced`);
+        if (broken) parts.push(`${broken} missing`);
+        summary.textContent = parts.join(' · ') + (state.loading && state.loaded ? ' · Refreshing…' : '');
+        root._localToolbar.refresh.disabled = state.loading;
+    }
+
+    _appendLocalMessage(list, text) {
+        const message = document.createElement('div');
+        message.className = 'ginv-empty';
+        message.textContent = text;
+        list.appendChild(message);
+    }
+
+    _makeLocalFileRow(file) {
+        const row = document.createElement('div');
+        row.className = 'ginv-local-file';
+        row.tabIndex = 0;
+        if (file.available === false) row.classList.add('ginv-local-unavailable');
+        row.title = `${file.name}\n${file.hash}`;
+
+        const icon = document.createElement('span');
+        icon.className = 'ginv-icon';
+        icon.textContent = this._iconFor(file);
+
+        const main = document.createElement('div');
+        main.className = 'ginv-local-main';
+        const name = document.createElement('div');
+        name.className = 'ginv-local-name';
+        name.textContent = file.name;
+        const meta = document.createElement('div');
+        meta.className = 'ginv-local-meta';
+        const hash = document.createElement('span');
+        hash.className = 'ginv-local-hash';
+        hash.textContent = file.hash?.slice(0, 12) || 'No hash';
+        meta.appendChild(hash);
+        const tag = localStorageTag(file);
+        if (tag) {
+            const badge = document.createElement('span');
+            badge.className = `ginv-tag ${tag.className}`;
+            badge.textContent = tag.label;
+            meta.appendChild(badge);
+        }
+        main.append(name, meta);
+
+        const size = document.createElement('span');
+        size.className = 'ginv-local-size';
+        size.textContent = this._formatSize(file.size || 0);
+        row.append(icon, main, size);
+        row.addEventListener('dblclick', () => this._openLocalFile(file));
+        row.addEventListener('keydown', (event) => {
+            if (event.key !== 'Enter') return;
+            event.preventDefault();
+            this._openLocalFile(file);
+        });
+        row.addEventListener('contextmenu', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            this._showLocalFileMenu(event, file);
+        });
+        return row;
+    }
+
+    _openLocalFile(file) {
+        if (file.available === false) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `The referenced original for ${file.name} is missing or changed`, 4000);
+            return false;
+        }
+        const url = this.grid.modules.get('core.files')?.api?.getBlobUrl?.(file.hash);
+        if (!url) return false;
+        window.open(url, '_blank');
+        return true;
+    }
+
+    _showLocalFileMenu(event, file) {
+        const actions = [
+            { header: file.referenced ? 'Referenced local file' : 'Stored local file' },
+            { label: 'Open', icon: '📄', action: () => this._openLocalFile(file) },
+            { label: 'Save to Disk', icon: '💾', action: () => this.manager.saveToDisk(file) }
+        ];
+        this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
+            event.clientX, event.clientY, actions);
     }
 
     _renderInto(root) {
@@ -333,7 +657,7 @@ export class InventoryWindow {
 
         this._renderCrumbs(root, searching ? records.length : null);
 
-        const list = root.querySelector('.ginv-list');
+        const list = root._invList;
         list.classList.toggle('ginv-grid', prefs.view === 'grid');
         list.classList.toggle('ginv-rows', prefs.view !== 'grid');
         list.innerHTML = '';
@@ -357,7 +681,7 @@ export class InventoryWindow {
 
     _renderCrumbs(root, matchCount = null) {
         const state = root._invState;
-        const crumbsEl = root.querySelector('.ginv-crumbs');
+        const crumbsEl = root._invCrumbs;
         crumbsEl.innerHTML = '';
 
         const crumbs = this.manager.listPath(state.path);
@@ -486,7 +810,7 @@ export class InventoryWindow {
                 state.selection.add(meta.cid);
                 // Update classes in place — re-rendering here would remove
                 // the dragged node and cancel the drag.
-                for (const t of root.querySelectorAll('.ginv-tile')) {
+                for (const t of root._invList.querySelectorAll('.ginv-tile')) {
                     t.classList.toggle('ginv-selected', t === tile);
                 }
             }
@@ -768,7 +1092,7 @@ export class InventoryWindow {
 
     // Inline rename: swap the tile's label for an input in place.
     _beginRename(meta, root, itemPath) {
-        const list = root.querySelector('.ginv-list');
+        const list = root._invList;
         const tile = list.querySelector(`.ginv-tile[data-cid="${meta.cid}"]`);
         const nameEl = tile?.querySelector('.ginv-name');
         if (!nameEl) return;

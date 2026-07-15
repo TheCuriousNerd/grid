@@ -3537,6 +3537,142 @@ export class FileManager {
         });
     }
 
+    // Browse every complete local storage entry, including desktop references
+    // whose bytes remain at their original path. The storage catalog is keyed
+    // by hash and deliberately contains no private paths or user-facing names,
+    // so recover display metadata from the manifests that keep those hashes
+    // alive (spaces, inventories, and explicit world saves).
+    async listLocalStorageFiles() {
+        const storage = this.grid.modules.get('core.storage')?.api;
+        const catalog = await storage?.getBlobStats?.({ details: true });
+        if (!catalog) return [];
+
+        const metadataByHash = await this._collectLocalStorageMetadata(storage);
+        const entriesByHash = new Map();
+        const addEntry = (entry, { referenceRecord = false } = {}) => {
+            if (!entry || !this._isValidHash(entry.hash)) return;
+            const current = entriesByHash.get(entry.hash);
+            if (!current) {
+                entriesByHash.set(entry.hash, {
+                    ...entry,
+                    referenced: entry.referenced === true || referenceRecord
+                });
+                return;
+            }
+
+            // A managed copy is the authoritative storage form when both a
+            // copy and an old reference record exist for the same hash.
+            const currentIsCopy = current.storageKind === 'copy' && current.available !== false;
+            const nextIsCopy = entry.storageKind === 'copy' && entry.available !== false;
+            const preferred = nextIsCopy && !currentIsCopy ? entry : current;
+            entriesByHash.set(entry.hash, {
+                ...preferred,
+                referenced: current.referenced === true || entry.referenced === true || referenceRecord
+            });
+        };
+
+        const blobs = Array.isArray(catalog.blobs) ? catalog.blobs : [];
+        const references = Array.isArray(catalog.references) ? catalog.references : [];
+        if (blobs.length || references.length) {
+            for (const entry of blobs) addEntry(entry);
+            for (const entry of references) addEntry(entry, { referenceRecord: true });
+        } else {
+            // Backward-compatible shape from a storage backend that exposes
+            // only the combined available-entry catalog.
+            for (const entry of Array.isArray(catalog.entries) ? catalog.entries : []) addEntry(entry);
+        }
+
+        return [...entriesByHash.values()].map((entry) => {
+            const metadata = metadataByHash.get(entry.hash);
+            const aliases = metadata?.aliases || [];
+            const name = metadata?.name || `Stored file ${entry.hash.slice(0, 8)}`;
+            return {
+                hash: entry.hash,
+                name,
+                aliases: aliases.filter((alias) => alias !== name),
+                size: finiteNonNegative(entry.size ?? metadata?.size, 0),
+                mimeType: metadata?.mimeType || 'application/octet-stream',
+                storageKind: entry.storageKind || (entry.referenced ? 'reference' : 'copy'),
+                referenced: entry.referenced === true,
+                available: entry.available !== false && entry.broken !== true,
+                broken: entry.broken === true,
+                reason: entry.reason || null,
+                origin: entry.origin || 'unknown',
+                spaceKey: entry.spaceKey || null,
+                createdAt: finiteNonNegative(entry.createdAt ?? metadata?.date, 0),
+                lastAccessAt: finiteNonNegative(entry.lastAccessAt ?? entry.createdAt ?? metadata?.date, 0)
+            };
+        });
+    }
+
+    async _collectLocalStorageMetadata(storage) {
+        const byHash = new Map();
+        const seen = new Set();
+        const add = (value, priority = 10) => {
+            if (!value || typeof value !== 'object' || value.isDirectory === true ||
+                !this._isValidHash(value.hash) || typeof value.name !== 'string' ||
+                !value.name.trim()) return;
+            const hash = value.hash;
+            const name = value.name.trim();
+            const mimeType = typeof value.mimeType === 'string' && value.mimeType
+                ? value.mimeType
+                : null;
+            const date = Math.max(
+                finiteNonNegative(value.addedAt, 0),
+                finiteNonNegative(value.lastModified, 0),
+                finiteNonNegative(value.createdAt, 0));
+            const current = byHash.get(hash);
+            if (!current) {
+                byHash.set(hash, {
+                    name,
+                    aliases: [name],
+                    mimeType,
+                    size: finiteNonNegative(value.size, 0),
+                    date,
+                    priority
+                });
+                return;
+            }
+            if (!current.aliases.includes(name)) current.aliases.push(name);
+            if (priority < current.priority || (priority === current.priority && date > current.date)) {
+                current.name = name;
+                current.mimeType = mimeType || current.mimeType;
+                current.size = finiteNonNegative(value.size, current.size);
+                current.date = date;
+                current.priority = priority;
+            } else if (!current.mimeType && mimeType) {
+                current.mimeType = mimeType;
+            }
+        };
+        const walk = (value, priority = 10) => {
+            if (!value || typeof value !== 'object' || seen.has(value)) return;
+            seen.add(value);
+            add(value, priority);
+            for (const child of Object.values(value)) walk(child, priority);
+        };
+
+        // Prefer live metadata because it reflects unsaved renames and the
+        // active profile, then fall back through manager state and disk.
+        for (const file of this.files.values()) add(file, 0);
+        for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
+            walk(entity?.data, 1);
+        }
+        walk(this.grid.modules.get('core.inventory')?.manager?.items, 2);
+        const spaces = this.grid.modules.get('core.spaces')?.manager;
+        walk(spaces?.persistedState, 3);
+        walk(spaces?.plazaState, 3);
+
+        const filenames = await storage?.listFiles?.() || [];
+        const manifestFiles = filenames.filter((name) =>
+            name === 'space_state.json' || name === 'plaza_state.json' ||
+            /^inventory_[A-Za-z0-9]*\.json$/.test(name) ||
+            /^world_saves_[A-Za-z0-9]*\.json$/.test(name));
+        const documents = await Promise.all(manifestFiles.map((name) =>
+            storage.readFile(name).catch(() => null)));
+        for (const document of documents) walk(document, 4);
+        return byHash;
+    }
+
     _collectCurrentSpaceFileManifests() {
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
