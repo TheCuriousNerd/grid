@@ -772,6 +772,73 @@ test('inventory manifests rebind locally held bytes to the destination space', a
     );
 });
 
+test('current-space file rows preserve remote grants for component asset picking', async (t) => {
+    const directoryHash = '8'.repeat(64);
+    const componentHash = '9'.repeat(64);
+    const binding = { type: 'personal', ownerPublicKey: 'local-key', layerId: 0 };
+    const capability = (hash, owner) => ({
+        version: 1,
+        data: { type: 'grid-file-share-v1', hash, owner, space: binding },
+        signature: `signed-${hash[0]}`,
+        signer: owner
+    });
+    const directoryGrant = capability(directoryHash, 'directory-provider');
+    const componentGrant = capability(componentHash, 'component-provider');
+    const storage = makeStorage();
+    storage.api.getBlobStats = async ({ details } = {}) => {
+        assert.equal(details, true);
+        return { entries: [] };
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key',
+        entities: [{
+            id: 'remote-directory',
+            type: 'core:directory',
+            data: {
+                owner: 'directory-provider',
+                children: [{
+                    cid: 'remote-directory/song.mp3',
+                    name: 'song.mp3',
+                    hash: directoryHash,
+                    size: 123,
+                    mimeType: 'audio/mpeg',
+                    owner: 'directory-provider',
+                    shareCapability: directoryGrant
+                }]
+            }
+        }],
+        componentReferences: [{
+            id: 'component:object:remote:model:asset',
+            referenceId: 'component:object:remote:model:asset',
+            assetReference: true,
+            name: 'remote.glb',
+            hash: componentHash,
+            size: 456,
+            mimeType: 'model/gltf-binary',
+            owner: 'component-provider',
+            shareCapability: componentGrant
+        }],
+        cryptoApi: { async verify() { return true; } }
+    }));
+    t.after(() => manager.destroy());
+
+    const rows = await manager.listCurrentSpaceFiles();
+    const byHash = new Map(rows.map((row) => [row.hash, row]));
+    assert.deepEqual(byHash.get(directoryHash)?.shareCapability, directoryGrant);
+    assert.deepEqual(byHash.get(componentHash)?.shareCapability, componentGrant);
+    assert.notEqual(byHash.get(directoryHash)?.shareCapability, directoryGrant,
+        'catalog rows must not expose mutable space configuration');
+    assert.equal(byHash.get(directoryHash)?.available, false);
+    assert.equal(byHash.get(componentHash)?.available, false);
+
+    const preparedDirectory = await manager.prepareManifestForCurrentSpace(byHash.get(directoryHash));
+    const preparedComponent = await manager.prepareManifestForCurrentSpace(byHash.get(componentHash));
+    assert.deepEqual(preparedDirectory.shareCapability, directoryGrant);
+    assert.deepEqual(preparedComponent.shareCapability, componentGrant);
+});
+
 test('component assets require a signed destination-bound capability', async (t) => {
     const hash = 'c'.repeat(64);
     const binding = { type: 'personal', ownerPublicKey: 'local-key', layerId: 0 };

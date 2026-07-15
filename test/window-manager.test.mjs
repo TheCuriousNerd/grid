@@ -25,6 +25,7 @@ class FakeElement {
         this.listeners = new Map();
         this.attributes = new Map();
         this.style = {};
+        this.dataset = {};
         this.className = '';
         this.id = '';
         this.textContent = '';
@@ -511,6 +512,59 @@ test('placing a window hides minimize until it returns to the desktop', (t) => {
     manager._restoreTo2D(win);
     assert.equal(win.minimizeBtn.hidden, false);
     assert.equal(win.entityId, null);
+});
+
+test('managed window disposal hooks run exactly once on terminal teardown', (t) => {
+    const { manager } = createHarness(t);
+    let closed = 0;
+    const first = manager.create({
+        title: 'Disposable',
+        onDispose: () => { closed++; }
+    });
+
+    first.close();
+    first.close();
+    assert.equal(closed, 1);
+    assert.equal(manager.windows.has(first), false);
+
+    const originalWarn = console.warn;
+    let warnings = 0;
+    console.warn = () => { warnings++; };
+    try {
+        const throwing = manager.create({
+            title: 'Throwing disposer',
+            onDispose: () => { throw new Error('cleanup failed'); }
+        });
+        throwing.close();
+        assert.equal(manager.windows.has(throwing), false);
+        assert.equal(throwing.el.parentNode, null);
+        assert.equal(warnings, 1);
+    } finally {
+        console.warn = originalWarn;
+    }
+
+    let destroyed = 0;
+    manager.create({
+        title: 'Manager-owned',
+        onDispose: () => { destroyed++; }
+    });
+    manager.destroy();
+    assert.equal(destroyed, 1);
+});
+
+test('closing Space Map disposes its active component editor', (t) => {
+    const { manager } = createHarness(t);
+    const options = new SpaceMap(manager.grid, manager)._buildOptions();
+    let disposed = 0;
+    options.content._componentEditor = {
+        destroy() { disposed++; }
+    };
+
+    const win = manager.create(options);
+    win.close();
+
+    assert.equal(disposed, 1);
+    assert.equal(options.content._componentEditor, null);
 });
 
 test('manager teardown removes minimized chrome and its owned stylesheet', (t) => {
