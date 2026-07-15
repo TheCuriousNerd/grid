@@ -441,6 +441,24 @@ Trusted behavior types use `components.api.registerBehavior(definition,
 
 ## Current limitations and next steps
 
+- **Video autoplay:** add a persistent **Autoplay** property to ordinary Video
+  object Properties beside Loop and Bezel, carry it through save/restore,
+  duplication, and multiplayer property patches, and reuse the same setting if
+  a general Video component is introduced. Playback should remain lazy and
+  event-driven. If the browser blocks unmuted autoplay, show that state and
+  leave manual Play available instead of retrying continuously.
+- **Space Lighting component:** add one space-owned Environment component for
+  the hemisphere fill and directional key light, preserving today's values as
+  the legacy/default configuration. Its runtime should use a scene-owned
+  apply/reset API and reapply after scene reload or space changes. Keep shadows
+  and per-object point/spot lights out of the first version; those belong in a
+  later object-level Light component.
+- **Space Skybox component:** add one space-owned Environment component with an
+  equirectangular image asset and fallback background color. It should use the
+  normal content-addressed asset lifecycle, load lazily, reject stale loads,
+  and restore the default background on disable or space leave. HDR/EXR,
+  six-face cubemaps, reflections, and image-based lighting can follow after a
+  shared texture/PMREM lease is available.
 - Script assets remain inert until GRID has a capability-based sandbox.
 - A persistent, general child-object hierarchy and transform propagation are
   not implemented by this slice.
