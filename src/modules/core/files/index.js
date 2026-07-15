@@ -143,6 +143,7 @@ export default {
         this.api.spawnDirectoryEntity = this.api.spawnDirectoryEntity.bind(this);
         this.api.getFileBlob = this.api.getFileBlob.bind(this);
         this.api.ensureBlob = this.api.ensureBlob.bind(this);
+        this.api.openLocalFile = this.api.openLocalFile.bind(this);
         this.api.getFileInfo = this.api.getFileInfo.bind(this);
         this.api.hasBlobFor = this.api.hasBlobFor.bind(this);
         this.api.getLocalStorageStatus = this.api.getLocalStorageStatus.bind(this);
@@ -218,6 +219,10 @@ export default {
         // Get the blob, restoring from the persistent store if needed
         async ensureBlob(fileId, meta = null) {
             return await this.manager.ensureBlob(fileId, meta);
+        },
+
+        async openLocalFile(meta) {
+            return await this.manager.openLocalFile(meta);
         },
 
         // Get file metadata
