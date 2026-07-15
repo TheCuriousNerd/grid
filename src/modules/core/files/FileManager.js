@@ -28,6 +28,7 @@ const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
 const MAX_CLEANUP_DAYS = 36500;
 const MAX_MODEL_PREVIEW_BYTES = 512 * MIB;
+const DIRECT_LOCAL_OPEN_URL_MIN_BYTES = 256 * MIB;
 
 export const DEFAULT_FILE_DATA_POLICY = Object.freeze({
     autoDownload: 'never', // never | small | always
@@ -1474,6 +1475,27 @@ export class FileManager {
         return typeof blob.path === 'string'
             ? new Blob([blob], { type: blob.type || mimeType || '' })
             : blob;
+    }
+
+    // Open locally held bytes with the same semantics as a world FileEntity:
+    // preserve the declared MIME type for normal files, but stream very large
+    // files directly from storage so the renderer never owns a giant Blob.
+    async openLocalFile(meta) {
+        if (!this._isValidHash(meta?.hash)) return false;
+        const available = await this.hasBlobFor(meta.hash);
+        if (!available) return false;
+        const size = await this.getAuthoritativeFileSize(null, meta);
+        if (Number(size) >= DIRECT_LOCAL_OPEN_URL_MIN_BYTES) {
+            const directUrl = this.getBlobUrl(meta.hash);
+            if (!directUrl) return false;
+            window.open(directUrl, '_blank');
+            return true;
+        }
+
+        const blob = await this.ensureBlob(null, meta);
+        if (!blob) return false;
+        window.open(URL.createObjectURL(blob), '_blank');
+        return true;
     }
 
     // Get file metadata
@@ -3582,6 +3604,12 @@ export class FileManager {
             for (const entry of Array.isArray(catalog.entries) ? catalog.entries : []) addEntry(entry);
         }
 
+        const currentSpaceCounts = new Map();
+        for (const manifest of this._collectCurrentSpaceFileManifests()) {
+            if (!this._isValidHash(manifest?.hash)) continue;
+            currentSpaceCounts.set(manifest.hash, (currentSpaceCounts.get(manifest.hash) || 0) + 1);
+        }
+
         return [...entriesByHash.values()].map((entry) => {
             const metadata = metadataByHash.get(entry.hash);
             const aliases = metadata?.aliases || [];
@@ -3597,6 +3625,8 @@ export class FileManager {
                 available: entry.available !== false && entry.broken !== true,
                 broken: entry.broken === true,
                 reason: entry.reason || null,
+                inCurrentSpace: currentSpaceCounts.has(entry.hash),
+                currentSpaceCount: currentSpaceCounts.get(entry.hash) || 0,
                 origin: entry.origin || 'unknown',
                 spaceKey: entry.spaceKey || null,
                 createdAt: finiteNonNegative(entry.createdAt ?? metadata?.date, 0),
