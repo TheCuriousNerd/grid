@@ -1,17 +1,39 @@
 /**
  * SpaceMap - a window (M key) for navigating spaces and managing layers.
  *
- * Three tabs:
+ * Four tabs:
  *  - Map: current context, Plaza/home navigation, switching between layers,
  *    and loading space definitions into a layer.
  *  - Layers: layer management — add new layers, delete existing ones.
  *  - Saves: per-user world snapshots; everyone can save, only an owner can
  *    replace the objects in the active space from a snapshot.
+ *  - Components: ambient and policy capabilities attached to the active space.
  *
  * Registered as window kind 'space-map' so a placed-in-world copy can be
  * rebuilt after reload or adopted by peers.
  */
 import { MINIMAP_WIDGET_ID } from './Minimap.js';
+import { ComponentEditor } from './ComponentEditor.js';
+
+export function canModifySpaceComponents(grid, spacesModule) {
+    const layerId = spacesModule?.api?.getActiveLayer?.() ?? 0;
+    if (layerId === -1) return false;
+    const permissions = grid.modules.get('core.permissions');
+    const context = spacesModule?.api?.getContext?.() || { type: 'personal' };
+    if (context.type === 'visiting') {
+        const currentUserKey = grid.modules.get('core.users')?.api
+            ?.getCurrentUser?.()?.publicKey || null;
+        const adminLevel = permissions?.PermissionLevel?.ADMIN ?? 3;
+        return !!currentUserKey && (permissions?.api?.getLevel?.(
+            currentUserKey,
+            context.targetLayer ?? 0,
+            { ownerPublicKey: context.owner }
+        ) ?? 0) >= adminLevel;
+    }
+    return permissions?.api?.can
+        ? permissions.api.can('space:modify', { layerId })
+        : true;
+}
 
 export class SpaceMap {
     constructor(grid, windowManager) {
@@ -40,6 +62,7 @@ export class SpaceMap {
         this.grid.modules.on('layer:deleted', refresh);
         this.grid.modules.on('layer:renamed', refresh);
         this.grid.modules.on('context:changed', refresh);
+        this.grid.modules.on('permissions:changed', refresh);
         this.grid.modules.on('space:loaded', refresh);
         this.grid.modules.on('world-save:created', refresh);
         this.grid.modules.on('world-save:deleted', refresh);
@@ -54,6 +77,10 @@ export class SpaceMap {
 
     destroy() {
         this._destroyed = true;
+        for (const body of document.querySelectorAll('.space-map-body')) {
+            body._componentEditor?.destroy?.();
+            body._componentEditor = null;
+        }
         const input = this.grid.modules.get('core.input');
         if (input?.api && this._toggleHandler) {
             input.api.off('toggleSpaceMap', this._toggleHandler);
@@ -118,7 +145,11 @@ export class SpaceMap {
         return {
             title: 'Space Map',
             content,
-            width: 420
+            width: 420,
+            onDispose: () => {
+                content._componentEditor?.destroy?.();
+                content._componentEditor = null;
+            }
         };
     }
 
@@ -129,13 +160,20 @@ export class SpaceMap {
             return;
         }
 
+        root._componentEditor?.destroy?.();
+        root._componentEditor = null;
         root.innerHTML = '';
 
         // Tab bar
         const tabs = document.createElement('div');
         tabs.className = 'sm-tabs';
         tabs.setAttribute('aria-label', 'Space Map sections');
-        for (const [id, label] of [['map', 'Map'], ['layers', 'Layers'], ['saves', 'Saves']]) {
+        for (const [id, label] of [
+            ['map', 'Map'],
+            ['layers', 'Layers'],
+            ['components', 'Components'],
+            ['saves', 'Saves']
+        ]) {
             const btn = document.createElement('button');
             btn.className = `sm-tab ${root.dataset.tab === id ? 'active' : ''}`;
             btn.textContent = label;
@@ -158,6 +196,8 @@ export class SpaceMap {
 
         if (root.dataset.tab === 'layers') {
             this._renderLayersTab(root, spacesModule);
+        } else if (root.dataset.tab === 'components') {
+            this._renderComponentsTab(root, spacesModule);
         } else if (root.dataset.tab === 'saves') {
             this._renderSavesTab(root, spacesModule);
         } else {
@@ -429,6 +469,29 @@ export class SpaceMap {
         list.appendChild(addBtn);
 
         root.appendChild(this._buildSection('Manage Layers', list));
+    }
+
+    // --- Components tab (active-space capabilities) ---
+    _renderComponentsTab(root, spacesModule) {
+        const layerId = spacesModule.api.getActiveLayer?.() ?? 0;
+        const canModify = canModifySpaceComponents(this.grid, spacesModule);
+        const editor = new ComponentEditor(this.grid, {
+            target: { kind: 'space', id: String(layerId) },
+            targetKind: 'space',
+            readOnly: !canModify,
+            intro: 'Configure capabilities owned by this space, such as ambient audio and future environment or multiplayer settings.'
+        });
+        root._componentEditor = editor;
+        const content = editor.build();
+        root.appendChild(this._buildSection('Space Components', content));
+        if (!canModify) {
+            const note = document.createElement('div');
+            note.className = 'sm-restore-note locked';
+            note.textContent = layerId === -1
+                ? 'Plaza-wide components are read-only until GRID has a signed Plaza authority model.'
+                : 'You can inspect these components, but only a space administrator can change them.';
+            root.appendChild(note);
+        }
     }
 
     // --- Saves tab ---

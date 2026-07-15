@@ -357,6 +357,9 @@ export class InventoryManager {
             addedAt: Date.now(),
             owner: data.owner || null
         };
+        if (Array.isArray(data.components) && data.components.length) {
+            meta.components = JSON.parse(JSON.stringify(data.components));
+        }
         if (meta.isDirectory) {
             meta.origin = data.origin || 'imported';
             meta.children = JSON.parse(JSON.stringify(data.children || []));
@@ -521,6 +524,11 @@ export class InventoryManager {
                 y: base.y,
                 z: base.z + Math.floor(i / 4) * 1.2
             };
+            const components = Array.isArray(prepared.components)
+                ? (this.grid.modules.get('core.components')?.api
+                    ?.cloneComponents?.(prepared.components)
+                    || JSON.parse(JSON.stringify(prepared.components)))
+                : undefined;
 
             let entity = null;
             if (prepared.isDirectory) {
@@ -529,6 +537,7 @@ export class InventoryManager {
                     name: prepared.name,
                     origin: prepared.origin || 'grid',
                     children: JSON.parse(JSON.stringify(prepared.children || [])),
+                    ...(components ? { components } : {}),
                     owner: prepared.owner || myKey,
                     expanded: false
                 });
@@ -554,7 +563,8 @@ export class InventoryManager {
                     hash: prepared.hash || null,
                     lastModified: prepared.lastModified,
                     owner: prepared.owner || (holdsBytes ? myKey : (meta.owner || myKey)),
-                    shareCapability: prepared.shareCapability || null
+                    shareCapability: prepared.shareCapability || null,
+                    ...(components ? { components } : {})
                 });
             }
 

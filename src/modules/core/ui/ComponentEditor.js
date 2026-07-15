@@ -1,0 +1,1332 @@
+const ACTION_TYPES = [
+    ['play-audio', 'Play audio'],
+    ['pause-audio', 'Pause audio'],
+    ['stop-audio', 'Stop audio'],
+    ['toggle-audio', 'Toggle audio'],
+    ['enable-component', 'Enable component'],
+    ['disable-component', 'Disable component'],
+    ['set-property', 'Set component property'],
+    ['emit-message', 'Emit message']
+];
+
+export const COMPONENT_DRAG_MIME = 'application/x-grid-component';
+
+const AUDIO_ACTIONS = new Set(['play-audio', 'pause-audio', 'stop-audio', 'toggle-audio']);
+const COMPONENT_ACTIONS = new Set([
+    ...AUDIO_ACTIONS,
+    'enable-component',
+    'disable-component',
+    'set-property'
+]);
+
+const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx']);
+const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'ogg', 'oga', 'm4a', 'aac', 'flac', 'opus', 'webm']);
+const SCRIPT_EXTENSIONS = new Set(['js', 'mjs', 'cjs', 'ts']);
+
+function humanize(value) {
+    return String(value || '')
+        .replace(/[-_.:]+/g, ' ')
+        .replace(/([a-z])([A-Z])/g, '$1 $2')
+        .replace(/^./, (letter) => letter.toUpperCase());
+}
+
+function asArray(value) {
+    if (Array.isArray(value)) return value;
+    if (value instanceof Map) return [...value.values()];
+    return [];
+}
+
+function cloneJSON(value, fallback = null) {
+    try {
+        return value === undefined ? fallback : structuredClone(value);
+    } catch {
+        try {
+            return JSON.parse(JSON.stringify(value));
+        } catch {
+            return fallback;
+        }
+    }
+}
+
+function componentId() {
+    return globalThis.crypto?.randomUUID?.() ||
+        `action-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function descriptorEntries(definition) {
+    let schema = definition?.propertySchema || {};
+    if (schema?.type === 'object' && schema.properties) schema = schema.properties;
+    else if (schema?.properties && !Array.isArray(schema)) schema = schema.properties;
+
+    if (Array.isArray(schema)) {
+        return schema
+            .map((entry) => [entry?.key || entry?.name, entry])
+            .filter(([key, entry]) => typeof key === 'string' && key && entry?.editor !== 'hidden');
+    }
+    if (!schema || typeof schema !== 'object') return [];
+    return Object.entries(schema).filter(([, entry]) =>
+        entry && typeof entry === 'object' && entry.editor !== 'hidden');
+}
+
+function optionEntries(schema = {}) {
+    const values = schema.options || schema.enum || [];
+    return asArray(values).map((entry) => {
+        if (entry && typeof entry === 'object') {
+            return [entry.value ?? entry.id ?? entry.key, entry.label || entry.name || humanize(entry.value)];
+        }
+        return [entry, humanize(entry)];
+    });
+}
+
+function fieldType(schema = {}, value) {
+    if (schema.type === 'actions' || schema.editor === 'actions' || schema.control === 'actions') return 'actions';
+    if (schema.type === 'asset' || schema.format === 'asset' || schema.editor === 'asset' || schema.control === 'asset') return 'asset';
+    if (schema.type === 'enum' || schema.enum || schema.options) return 'enum';
+    if (schema.type) return schema.type;
+    if (typeof value === 'boolean') return 'boolean';
+    if (typeof value === 'number') return 'number';
+    return 'string';
+}
+
+function fieldIsVisible(schema = {}, properties = {}) {
+    const condition = schema.visibleWhen;
+    if (!condition || typeof condition !== 'object') return true;
+    const current = properties?.[condition.property];
+    if (Object.prototype.hasOwnProperty.call(condition, 'equals')) {
+        return current === condition.equals;
+    }
+    if (Array.isArray(condition.oneOf)) return condition.oneOf.includes(current);
+    return true;
+}
+
+function statusMessages(value) {
+    if (!value) return [];
+    if (typeof value === 'string') return [{ kind: 'info', text: value }];
+    const messages = [];
+    const add = (kind, item) => {
+        if (!item) return;
+        const text = typeof item === 'string'
+            ? item
+            : item.message || item.error || item.reason || String(item);
+        if (text) messages.push({ kind, text });
+    };
+    for (const item of asArray(value.errors)) add('error', item);
+    for (const item of asArray(value.warnings)) add('warning', item);
+    add('error', value.error);
+    add('warning', value.warning);
+    if (value.message) {
+        const messageKind = value.state === 'error'
+            ? 'error'
+            : ['unknown', 'unsupported'].includes(value.state)
+                ? 'warning'
+                : 'info';
+        add(messageKind, value.message);
+    }
+    if (value.state && !value.message && !['ready', 'active', 'ok'].includes(value.state)) {
+        add(value.state === 'error' ? 'error' : 'info', humanize(value.state));
+    }
+    return messages;
+}
+
+function validationMessages(value) {
+    if (value === false) return [{ kind: 'error', text: 'Component configuration is invalid.' }];
+    if (Array.isArray(value)) return value.map((item) => ({
+        kind: 'error',
+        text: typeof item === 'string' ? item : item?.message || String(item)
+    }));
+    if (!value || value.valid !== false && !value.errors && !value.warnings) return [];
+    return statusMessages(value);
+}
+
+function fileExtension(name) {
+    const match = String(name || '').toLocaleLowerCase().match(/\.([a-z0-9]+)$/);
+    return match?.[1] || '';
+}
+
+function formatBytes(bytes) {
+    const size = Number(bytes);
+    if (!Number.isFinite(size) || size < 0) return '';
+    if (size < 1024) return `${size} B`;
+    const units = ['KB', 'MB', 'GB', 'TB'];
+    let value = size;
+    let unit = -1;
+    do {
+        value /= 1024;
+        unit++;
+    } while (value >= 1024 && unit < units.length - 1);
+    return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
+}
+
+/**
+ * Registry-driven editor shared by object and space inspectors.
+ *
+ * The editor knows only the public core.components API. Runtime objects,
+ * playback state and unsupported component records never become editor state.
+ */
+export class ComponentEditor {
+    constructor(grid, {
+        target,
+        targetKind = target?.kind || 'object',
+        readOnly = false,
+        intro = null
+    } = {}) {
+        this.grid = grid;
+        this.target = target;
+        this.targetKind = targetKind;
+        this.readOnly = readOnly;
+        this.intro = intro;
+        this.root = null;
+        this.expanded = new Set();
+        this.addOpen = false;
+        this.addQuery = '';
+        this.inlineError = null;
+        this.mutationError = null;
+        this._firstRender = true;
+        this._destroyed = false;
+        this._timers = new Set();
+        this._assetCache = null;
+        this._assetPromise = null;
+        this._externalActionTargets = new Set();
+        this._onComponentChanged = null;
+        this._onEntityChanged = null;
+        this._onSpaceComponentsChanged = null;
+        this._externalRenderQueued = false;
+        this._statusTimer = null;
+        this._draggedComponentId = null;
+    }
+
+    static injectStyles() {
+        if (document.getElementById?.('component-editor-styles')) return;
+        const style = document.createElement('style');
+        style.id = 'component-editor-styles';
+        style.textContent = `
+            .component-editor { display:flex;flex-direction:column;gap:10px;color:#e5e7eb;font:12px/1.4 Inter,system-ui,sans-serif; }
+            .ce-intro { color:#94a3b8;background:rgba(99,102,241,.08);border:1px solid rgba(99,102,241,.2);border-radius:8px;padding:8px 10px; }
+            .ce-toolbar { display:flex;align-items:center;justify-content:space-between;gap:8px; }
+            .ce-summary { color:#94a3b8;font-size:11px; }
+            .ce-btn { border:1px solid rgba(255,255,255,.16);border-radius:6px;background:rgba(255,255,255,.08);color:#e5e7eb;padding:5px 9px;font:inherit;cursor:pointer; }
+            .ce-btn:hover:not(:disabled) { background:rgba(99,102,241,.24);border-color:rgba(129,140,248,.5); }
+            .ce-btn.primary { background:#4f46e5;border-color:#6366f1;color:#fff; }
+            .ce-btn.danger { color:#fecaca; }
+            .ce-btn:disabled, .ce-field input:disabled, .ce-field select:disabled, .ce-field textarea:disabled { opacity:.45;cursor:not-allowed; }
+            .ce-add-panel { padding:9px;border:1px solid rgba(99,102,241,.3);border-radius:9px;background:rgba(15,23,42,.75); }
+            .ce-search, .ce-input, .ce-select, .ce-textarea { box-sizing:border-box;width:100%;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:#111827;color:#f8fafc;padding:6px 8px;font:inherit; }
+            .ce-search:focus, .ce-input:focus, .ce-select:focus, .ce-textarea:focus { outline:2px solid rgba(129,140,248,.55);outline-offset:1px; }
+            .ce-category { margin-top:9px; }
+            .ce-category-title { color:#94a3b8;text-transform:uppercase;letter-spacing:.08em;font-size:9px;font-weight:700;margin:0 0 5px; }
+            .ce-definition { display:flex;align-items:flex-start;justify-content:space-between;gap:8px;padding:7px;border-radius:6px; }
+            .ce-definition:hover { background:rgba(255,255,255,.04); }
+            .ce-definition-copy { min-width:0; }
+            .ce-definition-name { color:#f1f5f9;font-weight:600; }
+            .ce-definition-description { color:#94a3b8;font-size:10px;margin-top:2px; }
+            .ce-card { border:1px solid rgba(255,255,255,.13);border-radius:9px;background:rgba(15,23,42,.72);overflow:hidden; }
+            .ce-card.disabled { opacity:.72; }
+            .ce-card.unknown { border-color:rgba(245,158,11,.45); }
+            .ce-card.dragging { opacity:.45; }
+            .ce-card.drop-before { box-shadow:inset 0 3px 0 #818cf8; }
+            .ce-card.drop-after { box-shadow:inset 0 -3px 0 #818cf8; }
+            .ce-card-head { display:flex;align-items:center;gap:7px;padding:8px; }
+            .ce-drag-handle { width:20px;height:24px;padding:0;border:0;background:transparent;color:#64748b;cursor:grab;font:700 14px/1 system-ui;letter-spacing:-2px; }
+            .ce-drag-handle:hover:not(:disabled), .ce-drag-handle:focus-visible { color:#c7d2fe;outline:none; }
+            .ce-drag-handle:active { cursor:grabbing; }
+            .ce-drag-handle:disabled { opacity:.35;cursor:not-allowed; }
+            .ce-expand { width:22px;height:22px;padding:0;border:0;background:transparent;color:#cbd5e1;cursor:pointer;font-size:11px; }
+            .ce-card-title { min-width:0;flex:1;cursor:pointer; }
+            .ce-card-name { display:block;color:#f8fafc;font-weight:650;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
+            .ce-card-meta { display:block;color:#64748b;font-size:9px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis; }
+            .ce-switch { display:inline-flex;align-items:center;gap:4px;color:#94a3b8;font-size:10px; }
+            .ce-switch input { accent-color:#6366f1; }
+            .ce-card-body { border-top:1px solid rgba(255,255,255,.1);padding:9px;display:flex;flex-direction:column;gap:9px; }
+            .ce-description { color:#94a3b8;font-size:10px; }
+            .ce-message { border-radius:6px;padding:6px 8px;font-size:10px; }
+            .ce-message.error { background:rgba(239,68,68,.12);border:1px solid rgba(248,113,113,.3);color:#fecaca; }
+            .ce-message.warning { background:rgba(245,158,11,.12);border:1px solid rgba(251,191,36,.3);color:#fde68a; }
+            .ce-message.info { background:rgba(59,130,246,.1);border:1px solid rgba(96,165,250,.25);color:#bfdbfe; }
+            .ce-field { display:grid;grid-template-columns:minmax(90px,32%) 1fr;gap:4px 8px;align-items:center; }
+            .ce-field-label { color:#cbd5e1;font-size:11px; }
+            .ce-field-description { grid-column:2;color:#64748b;font-size:9px;margin-top:-2px; }
+            .ce-checkbox { justify-self:start;accent-color:#6366f1; }
+            .ce-asset-control { display:flex;flex-direction:column;gap:6px;min-width:0; }
+            .ce-asset-current { display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0; }
+            .ce-asset-name { min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e2e8f0; }
+            .ce-asset-picker { border:1px solid rgba(255,255,255,.12);border-radius:7px;padding:7px;background:#0b1120;display:flex;flex-direction:column;gap:6px; }
+            .ce-asset-list { max-height:190px;overflow:auto;display:flex;flex-direction:column;gap:3px; }
+            .ce-asset-row { display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;width:100%;border:0;border-radius:5px;background:transparent;color:#e5e7eb;padding:6px;cursor:pointer;font:inherit; }
+            .ce-asset-row:hover:not(:disabled) { background:rgba(99,102,241,.2); }
+            .ce-asset-row:disabled { opacity:.5;cursor:not-allowed; }
+            .ce-asset-row-main { min-width:0; }
+            .ce-asset-row-name { overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
+            .ce-asset-row-meta { color:#64748b;font-size:9px; }
+            .ce-actions { grid-column:1 / -1;display:flex;flex-direction:column;gap:7px; }
+            .ce-action { border:1px solid rgba(255,255,255,.12);border-radius:7px;padding:7px;background:rgba(2,6,23,.55);display:flex;flex-direction:column;gap:6px; }
+            .ce-action-head { display:flex;align-items:center;gap:6px; }
+            .ce-action-head .ce-select { flex:1; }
+            .ce-action-grid { display:grid;grid-template-columns:86px 1fr;align-items:center;gap:5px 7px; }
+            .ce-action-label { color:#94a3b8;font-size:10px; }
+            .ce-empty { color:#64748b;padding:10px;text-align:center;border:1px dashed rgba(255,255,255,.12);border-radius:7px; }
+        `;
+        document.head.appendChild(style);
+    }
+
+    static removeStyles() {
+        document.getElementById?.('component-editor-styles')?.remove?.();
+    }
+
+    build() {
+        ComponentEditor.injectStyles();
+        this.root = document.createElement('div');
+        this.root.className = 'component-editor';
+        if (!this._onComponentChanged) {
+            this._onComponentChanged = ({ target } = {}) => {
+                if (target?.kind === this.target?.kind && String(target.id) === String(this.target?.id)) {
+                    this.mutationError = null;
+                    this.render();
+                }
+            };
+            this.grid.modules.on?.('component:changed', this._onComponentChanged);
+        }
+        if (this.targetKind === 'object' && !this._onEntityChanged) {
+            this._onEntityChanged = ({ id } = {}) => {
+                if (String(id) === String(this.target?.id)) this._queueExternalRender();
+            };
+            this.grid.modules.on?.('entity:changed', this._onEntityChanged);
+        }
+        if (this.targetKind === 'space' && !this._onSpaceComponentsChanged) {
+            this._onSpaceComponentsChanged = ({ layerId } = {}) => {
+                if (String(layerId) === String(this.target?.id)) this._queueExternalRender();
+            };
+            this.grid.modules.on?.('space:components-changed', this._onSpaceComponentsChanged);
+        }
+        this.render();
+        return this.root;
+    }
+
+    _queueExternalRender() {
+        if (this._externalRenderQueued || this._destroyed) return;
+        this._externalRenderQueued = true;
+        queueMicrotask(() => {
+            this._externalRenderQueued = false;
+            if (!this._destroyed && this.root?.isConnected) this.render();
+        });
+    }
+
+    destroy() {
+        this._destroyed = true;
+        this._draggedComponentId = null;
+        for (const timer of this._timers) clearTimeout(timer);
+        this._timers.clear();
+        this._statusTimer = null;
+        if (this._onComponentChanged) {
+            this.grid.modules.off?.('component:changed', this._onComponentChanged);
+            this._onComponentChanged = null;
+        }
+        if (this._onEntityChanged) {
+            this.grid.modules.off?.('entity:changed', this._onEntityChanged);
+            this._onEntityChanged = null;
+        }
+        if (this._onSpaceComponentsChanged) {
+            this.grid.modules.off?.('space:components-changed', this._onSpaceComponentsChanged);
+            this._onSpaceComponentsChanged = null;
+        }
+        this.root = null;
+    }
+
+    _api() {
+        return this.grid.modules.get('core.components')?.api || null;
+    }
+
+    _definitions(targetKind = this.targetKind) {
+        try {
+            return asArray(this._api()?.listDefinitions?.(targetKind));
+        } catch (error) {
+            this.inlineError = error?.message || 'Component definitions could not be loaded.';
+            return [];
+        }
+    }
+
+    _components() {
+        try {
+            return asArray(this._api()?.getComponents?.(this.target));
+        } catch (error) {
+            this.inlineError = error?.message || 'Components could not be loaded.';
+            return [];
+        }
+    }
+
+    render() {
+        if (!this.root || this._destroyed) return;
+        const api = this._api();
+        if (!api) {
+            const unavailable = document.createElement('div');
+            unavailable.className = 'ce-message warning';
+            unavailable.textContent = 'Components are unavailable while the component module is loading.';
+            this.root.replaceChildren(unavailable);
+            return;
+        }
+
+        this.inlineError = null;
+        const definitions = this._definitions();
+        const allDefinitions = this._definitions(null);
+        const definitionByType = new Map(allDefinitions.map((definition) => [definition.type, definition]));
+        const components = this._components();
+        if (this._firstRender && components[0]?.id) this.expanded.add(components[0].id);
+        this._firstRender = false;
+
+        const fragment = document.createDocumentFragment();
+        if (this.intro) {
+            const intro = document.createElement('div');
+            intro.className = 'ce-intro';
+            intro.textContent = this.intro;
+            fragment.appendChild(intro);
+        }
+
+        const toolbar = document.createElement('div');
+        toolbar.className = 'ce-toolbar';
+        const summary = document.createElement('span');
+        summary.className = 'ce-summary';
+        summary.textContent = `${components.length} component${components.length === 1 ? '' : 's'}`;
+        const add = document.createElement('button');
+        add.className = 'ce-btn primary';
+        add.type = 'button';
+        add.textContent = this.addOpen ? 'Close' : '+ Add Component';
+        add.disabled = this.readOnly;
+        add.addEventListener('click', () => {
+            this.addOpen = !this.addOpen;
+            this.render();
+        });
+        toolbar.append(summary, add);
+        fragment.appendChild(toolbar);
+
+        const editorError = this.inlineError || this.mutationError;
+        if (editorError) fragment.appendChild(this._message('error', editorError));
+        if (this.addOpen) fragment.appendChild(this._buildAddPanel(definitions, components));
+
+        if (!components.length) {
+            const empty = document.createElement('div');
+            empty.className = 'ce-empty';
+            empty.textContent = this.readOnly
+                ? 'No components are attached.'
+                : `No components yet. Add a capability to this ${this.targetKind}.`;
+            fragment.appendChild(empty);
+        } else {
+            for (const [index, component] of components.entries()) {
+                if (!component || typeof component !== 'object' || Array.isArray(component)) {
+                    const malformed = document.createElement('section');
+                    malformed.className = 'ce-card unknown';
+                    const body = document.createElement('div');
+                    body.className = 'ce-card-body';
+                    body.appendChild(this._message(
+                        'warning',
+                        `Component record ${index + 1} is malformed. GRID preserved it, but it cannot run or be edited.`
+                    ));
+                    malformed.appendChild(body);
+                    fragment.appendChild(malformed);
+                    continue;
+                }
+                fragment.appendChild(this._buildCard(
+                    component, definitionByType.get(component.type), components));
+            }
+        }
+        this.root.replaceChildren(fragment);
+    }
+
+    _message(kind, text) {
+        const message = document.createElement('div');
+        message.className = `ce-message ${kind}`;
+        message.textContent = text;
+        return message;
+    }
+
+    _buildAddPanel(definitions, components) {
+        const panel = document.createElement('div');
+        panel.className = 'ce-add-panel';
+        const search = document.createElement('input');
+        search.type = 'search';
+        search.className = 'ce-search';
+        search.placeholder = 'Search component types';
+        search.value = this.addQuery;
+        search.addEventListener('keydown', (event) => event.stopPropagation());
+        panel.appendChild(search);
+
+        const results = document.createElement('div');
+        panel.appendChild(results);
+        const renderResults = () => {
+            const query = search.value.trim().toLocaleLowerCase();
+            this.addQuery = search.value;
+            const visible = definitions.filter((definition) => !query || [
+                definition.type,
+                definition.displayName,
+                definition.description,
+                definition.category
+            ].some((value) => String(value || '').toLocaleLowerCase().includes(query)));
+            const groups = new Map();
+            for (const definition of visible) {
+                const category = definition.category || 'General';
+                if (!groups.has(category)) groups.set(category, []);
+                groups.get(category).push(definition);
+            }
+            results.replaceChildren();
+            if (!visible.length) {
+                const empty = document.createElement('div');
+                empty.className = 'ce-empty';
+                empty.textContent = definitions.length ? 'No matching components.' : 'No components can be attached here.';
+                results.appendChild(empty);
+                return;
+            }
+            for (const [category, entries] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+                const group = document.createElement('section');
+                group.className = 'ce-category';
+                const title = document.createElement('h4');
+                title.className = 'ce-category-title';
+                title.textContent = category;
+                group.appendChild(title);
+                entries.sort((a, b) => (a.displayName || a.type).localeCompare(b.displayName || b.type));
+                for (const definition of entries) {
+                    const row = document.createElement('div');
+                    row.className = 'ce-definition';
+                    const copy = document.createElement('div');
+                    copy.className = 'ce-definition-copy';
+                    const name = document.createElement('div');
+                    name.className = 'ce-definition-name';
+                    name.textContent = definition.displayName || humanize(definition.type);
+                    const description = document.createElement('div');
+                    description.className = 'ce-definition-description';
+                    description.textContent = definition.description || definition.type;
+                    copy.append(name, description);
+                    const button = document.createElement('button');
+                    button.className = 'ce-btn';
+                    button.type = 'button';
+                    button.textContent = 'Add';
+                    const alreadyAttached = components.some((component) =>
+                        component?.type === definition.type);
+                    button.disabled = this.readOnly || (definition.allowMultiple === false && alreadyAttached);
+                    button.title = button.disabled && alreadyAttached
+                        ? 'Only one instance of this component is allowed.'
+                        : `Add ${definition.displayName || definition.type}`;
+                    button.addEventListener('click', () => this._mutate(async () => {
+                        const created = await this._api().addComponent(this.target, definition.type);
+                        if (created?.id) this.expanded.add(created.id);
+                        this.addOpen = false;
+                        return created;
+                    }, `Added ${definition.displayName || humanize(definition.type)}`));
+                    row.append(copy, button);
+                    group.appendChild(row);
+                }
+                results.appendChild(group);
+            }
+        };
+        search.addEventListener('input', renderResults);
+        renderResults();
+        return panel;
+    }
+
+    _buildCard(component, definition, components) {
+        const expanded = this.expanded.has(component.id);
+        const versionMismatch = !!definition && component.version !== definition.version;
+        const stableId = typeof component.id === 'string' && component.id.length > 0
+            && components.filter((candidate) => candidate?.id === component.id).length === 1;
+        const canTarget = !this.readOnly && stableId;
+        const card = document.createElement('section');
+        card.className = `ce-card${component.enabled === false ? ' disabled' : ''}${definition ? '' : ' unknown'}`;
+        if (stableId) card.dataset.componentId = component.id;
+
+        const head = document.createElement('div');
+        head.className = 'ce-card-head';
+        const drag = document.createElement('button');
+        drag.className = 'ce-drag-handle';
+        drag.type = 'button';
+        drag.textContent = '⠿';
+        drag.disabled = !canTarget;
+        drag.draggable = canTarget;
+        drag.title = stableId
+            ? 'Drag to reorder. Arrow keys also move this component.'
+            : 'This preserved record has no unique stable component ID and cannot be reordered.';
+        drag.setAttribute('aria-label', `Reorder ${definition?.displayName || humanize(component.type)}`);
+        drag.addEventListener('dragstart', (event) => {
+            if (!canTarget) return;
+            this._draggedComponentId = component.id;
+            card.classList.add('dragging');
+            if (event.dataTransfer) {
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData(COMPONENT_DRAG_MIME, component.id);
+                event.dataTransfer.setData('text/plain', component.id);
+            }
+        });
+        drag.addEventListener('dragend', () => this._clearDragState());
+        drag.addEventListener('keydown', (event) => {
+            if (!canTarget || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+            const index = components.findIndex((candidate) => candidate?.id === component.id);
+            const anchor = event.key === 'ArrowUp' ? components[index - 1] : components[index + 1];
+            if (!anchor?.id) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const placement = event.key === 'ArrowUp'
+                ? { beforeId: anchor.id }
+                : { afterId: anchor.id };
+            void this._mutate(
+                () => this._api().moveComponent(this.target, component.id, placement),
+                `Moved ${definition?.displayName || humanize(component.type)}`,
+                { focusComponentId: component.id }
+            );
+        });
+        card.addEventListener('dragover', (event) => {
+            if (!canTarget || !this._draggedComponentId || this._draggedComponentId === component.id) return;
+            event.preventDefault();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+            const rect = card.getBoundingClientRect();
+            const after = event.clientY >= rect.top + rect.height / 2;
+            this._clearDropIndicators();
+            card.classList.add(after ? 'drop-after' : 'drop-before');
+            card.dataset.dropPosition = after ? 'after' : 'before';
+        });
+        card.addEventListener('dragleave', (event) => {
+            if (event.relatedTarget && card.contains(event.relatedTarget)) return;
+            card.classList.remove('drop-before', 'drop-after');
+            delete card.dataset.dropPosition;
+        });
+        card.addEventListener('drop', (event) => {
+            const draggedId = this._draggedComponentId
+                || event.dataTransfer?.getData?.(COMPONENT_DRAG_MIME)
+                || event.dataTransfer?.getData?.('text/plain');
+            if (!canTarget || !draggedId || draggedId === component.id) return;
+            event.preventDefault();
+            const after = card.dataset.dropPosition === 'after';
+            this._clearDragState();
+            void this._mutate(
+                () => this._api().moveComponent(
+                    this.target,
+                    draggedId,
+                    after ? { afterId: component.id } : { beforeId: component.id }
+                ),
+                'Component order updated'
+            );
+        });
+        const expand = document.createElement('button');
+        expand.className = 'ce-expand';
+        expand.type = 'button';
+        expand.textContent = expanded ? '▼' : '▶';
+        expand.setAttribute('aria-label', expanded ? 'Collapse component' : 'Expand component');
+        const title = document.createElement('div');
+        title.className = 'ce-card-title';
+        const name = document.createElement('span');
+        name.className = 'ce-card-name';
+        name.textContent = definition?.displayName || humanize(component.type) || 'Unknown component';
+        const meta = document.createElement('span');
+        meta.className = 'ce-card-meta';
+        const shortId = String(component.id || '').slice(0, 8);
+        meta.textContent = [
+            component.type,
+            `v${component.version ?? definition?.version ?? '?'}`,
+            shortId || null
+        ].filter(Boolean).join(' · ');
+        if (component.id) meta.title = `Component ID: ${component.id}`;
+        title.append(name, meta);
+        const toggleExpanded = () => {
+            if (expanded) this.expanded.delete(component.id);
+            else this.expanded.add(component.id);
+            this.render();
+        };
+        expand.addEventListener('click', toggleExpanded);
+        title.addEventListener('click', toggleExpanded);
+
+        const enabled = document.createElement('label');
+        enabled.className = 'ce-switch';
+        const enabledBox = document.createElement('input');
+        enabledBox.type = 'checkbox';
+        enabledBox.checked = component.enabled !== false;
+        enabledBox.disabled = !canTarget || !definition || versionMismatch;
+        enabledBox.setAttribute('aria-label', `Enable ${name.textContent}`);
+        enabledBox.addEventListener('change', () => this._mutate(
+            () => this._api().setComponentEnabled(this.target, component.id, enabledBox.checked),
+            `${name.textContent} ${enabledBox.checked ? 'enabled' : 'disabled'}`));
+        const enabledText = document.createElement('span');
+        enabledText.textContent = 'On';
+        enabled.append(enabledBox, enabledText);
+
+        const remove = document.createElement('button');
+        remove.className = 'ce-btn danger';
+        remove.type = 'button';
+        remove.textContent = 'Remove';
+        remove.disabled = !canTarget;
+        remove.setAttribute('aria-label', `Remove ${name.textContent}`);
+        remove.addEventListener('click', () => {
+            if (!remove.dataset.armed) {
+                remove.dataset.armed = '1';
+                remove.textContent = 'Confirm';
+                remove.setAttribute('aria-label', `Confirm removing ${name.textContent}`);
+                const timer = setTimeout(() => {
+                    this._timers.delete(timer);
+                    if (!remove.isConnected) return;
+                    delete remove.dataset.armed;
+                    remove.textContent = 'Remove';
+                    remove.setAttribute('aria-label', `Remove ${name.textContent}`);
+                }, 2500);
+                this._timers.add(timer);
+                return;
+            }
+            this.expanded.delete(component.id);
+            void this._mutate(
+                () => this._api().removeComponent(this.target, component.id),
+                `Removed ${name.textContent}`);
+        });
+        head.append(drag, expand, title, enabled, remove);
+        card.appendChild(head);
+
+        if (!expanded) return card;
+        const body = document.createElement('div');
+        body.className = 'ce-card-body';
+        if (definition?.description) {
+            const description = document.createElement('div');
+            description.className = 'ce-description';
+            description.textContent = definition.description;
+            body.appendChild(description);
+        }
+
+        if (!definition) {
+            body.appendChild(this._message(
+                'warning',
+                'This component type is not installed. Its saved configuration is preserved, but it cannot run or be edited here.'
+            ));
+            card.appendChild(body);
+            return card;
+        }
+
+        if (!stableId) {
+            body.appendChild(this._message(
+                'warning',
+                'This saved record has no unique stable component ID. GRID preserved it read-only so it can be repaired by a compatible module or migration.'
+            ));
+            card.appendChild(body);
+            return card;
+        }
+
+        let validation = null;
+        let runtimeStatus = null;
+        try { validation = this._api().validateComponent?.(component, this.targetKind); } catch (error) {
+            validation = { valid: false, errors: [error?.message || 'Validation failed'] };
+        }
+        try { runtimeStatus = this._api().getComponentStatus?.(this.target, component.id); } catch (error) {
+            runtimeStatus = { error: error?.message || 'Runtime status unavailable' };
+        }
+        if (['loading', 'updating'].includes(runtimeStatus?.state)) this._scheduleStatusRefresh();
+        for (const message of [...validationMessages(validation), ...statusMessages(runtimeStatus)]) {
+            body.appendChild(this._message(message.kind, message.text));
+        }
+
+        if (versionMismatch) {
+            body.appendChild(this._message(
+                'warning',
+                `This editor supports ${definition.displayName || definition.type} v${definition.version}; ` +
+                `saved v${component.version ?? '?'} configuration is preserved read-only.`
+            ));
+            card.appendChild(body);
+            return card;
+        }
+
+        const visibleProperties = {
+            ...(definition.defaultProperties || {}),
+            ...(component.properties || {})
+        };
+        const entries = descriptorEntries(definition).filter(([, schema]) =>
+            fieldIsVisible(schema, visibleProperties));
+        if (!entries.length) {
+            const empty = document.createElement('div');
+            empty.className = 'ce-empty';
+            empty.textContent = 'This component has no editable properties.';
+            body.appendChild(empty);
+        }
+        for (const [key, schema] of entries) {
+            body.appendChild(this._buildField(component, definition, key, schema, components));
+        }
+        card.appendChild(body);
+        return card;
+    }
+
+    _clearDropIndicators() {
+        for (const card of this.root?.querySelectorAll?.('.ce-card') || []) {
+            card.classList.remove('drop-before', 'drop-after');
+            delete card.dataset.dropPosition;
+        }
+    }
+
+    _clearDragState() {
+        this._draggedComponentId = null;
+        for (const card of this.root?.querySelectorAll?.('.ce-card') || []) {
+            card.classList.remove('dragging', 'drop-before', 'drop-after');
+            delete card.dataset.dropPosition;
+        }
+    }
+
+    _buildField(component, definition, key, schema, components) {
+        const field = document.createElement('label');
+        field.className = 'ce-field';
+        const label = document.createElement('span');
+        label.className = 'ce-field-label';
+        label.textContent = schema.label || humanize(key);
+        const value = component.properties?.[key] ?? definition.defaultProperties?.[key] ?? schema.default;
+        const type = fieldType(schema, value);
+        field.appendChild(label);
+
+        let control;
+        if (type === 'asset') {
+            control = this._buildAssetControl(component, key, schema, value);
+        } else if (type === 'actions') {
+            field.classList.add('ce-actions-field');
+            control = this._buildActionsControl(component, key, value, components);
+        } else if (type === 'boolean') {
+            control = document.createElement('input');
+            control.type = 'checkbox';
+            control.className = 'ce-checkbox';
+            control.checked = value === true;
+            control.disabled = this.readOnly;
+            control.addEventListener('change', () => this._setProperty(component, key, control.checked));
+        } else if (type === 'number' || type === 'integer') {
+            control = document.createElement('input');
+            control.type = 'number';
+            control.className = 'ce-input';
+            control.value = Number.isFinite(Number(value)) ? String(value) : '';
+            if (schema.min !== undefined) control.min = String(schema.min);
+            if (schema.max !== undefined) control.max = String(schema.max);
+            if (schema.step !== undefined) control.step = String(schema.step);
+            else if (type === 'integer') control.step = '1';
+            control.disabled = this.readOnly;
+            control.addEventListener('change', () => {
+                const next = type === 'integer' ? Number.parseInt(control.value, 10) : Number(control.value);
+                if (Number.isFinite(next)) this._setProperty(component, key, next);
+            });
+        } else if (type === 'enum') {
+            control = document.createElement('select');
+            control.className = 'ce-select';
+            for (const [optionValue, optionLabel] of optionEntries(schema)) {
+                const option = document.createElement('option');
+                option.value = String(optionValue);
+                option.textContent = optionLabel;
+                control.appendChild(option);
+            }
+            control.value = String(value ?? '');
+            control.disabled = this.readOnly;
+            control.addEventListener('change', () => {
+                const option = optionEntries(schema).find(([optionValue]) => String(optionValue) === control.value);
+                this._setProperty(component, key, option ? option[0] : control.value);
+            });
+        } else if (type === 'behavior') {
+            control = document.createElement('select');
+            control.className = 'ce-select';
+            control.appendChild(new Option('Choose a built-in behavior', ''));
+            const behaviors = asArray(this._api()?.listBehaviors?.());
+            for (const behavior of behaviors) {
+                control.appendChild(new Option(behavior.displayName || humanize(behavior.type), behavior.type));
+            }
+            if (value && !behaviors.some((behavior) => behavior.type === value)) {
+                control.appendChild(new Option(`${value} (not installed)`, value));
+            }
+            control.value = value || '';
+            control.disabled = this.readOnly;
+            control.addEventListener('change', () => this._setProperty(component, key, control.value));
+        } else if (type === 'object') {
+            control = this._message('info', 'This structured property needs a specialized editor. Its saved value is preserved.');
+        } else {
+            control = schema.multiline || schema.editor === 'textarea'
+                ? document.createElement('textarea')
+                : document.createElement('input');
+            if (control.tagName === 'INPUT') control.type = 'text';
+            control.className = control.tagName === 'TEXTAREA' ? 'ce-textarea' : 'ce-input';
+            control.value = value ?? '';
+            control.placeholder = schema.placeholder || '';
+            if (schema.maxLength) control.maxLength = schema.maxLength;
+            control.disabled = this.readOnly;
+            control.addEventListener('keydown', (event) => event.stopPropagation());
+            control.addEventListener('change', () => this._setProperty(component, key, control.value));
+        }
+        field.appendChild(control);
+        if (schema.description) {
+            const description = document.createElement('span');
+            description.className = 'ce-field-description';
+            description.textContent = schema.description;
+            field.appendChild(description);
+        }
+        return field;
+    }
+
+    _scheduleStatusRefresh() {
+        if (this._statusTimer || this._destroyed) return;
+        const timer = setTimeout(() => {
+            this._timers.delete(timer);
+            this._statusTimer = null;
+            if (this.root?.isConnected && !this._destroyed) this.render();
+        }, 400);
+        this._statusTimer = timer;
+        this._timers.add(timer);
+    }
+
+    _setProperty(component, key, value) {
+        void this._mutate(
+            () => this._api().setComponentProperty(this.target, component.id, key, value)
+        );
+    }
+
+    _buildAssetControl(component, key, schema, value) {
+        const container = document.createElement('div');
+        container.className = 'ce-asset-control';
+        const current = document.createElement('div');
+        current.className = 'ce-asset-current';
+        const name = document.createElement('span');
+        name.className = 'ce-asset-name';
+        name.textContent = value?.name || (typeof value === 'string' ? value : 'No asset selected');
+        name.title = value?.hash || value?.fileId || name.textContent;
+        const actions = document.createElement('span');
+        const choose = document.createElement('button');
+        choose.className = 'ce-btn';
+        choose.type = 'button';
+        choose.textContent = value ? 'Replace' : 'Choose';
+        choose.disabled = this.readOnly;
+        const clear = document.createElement('button');
+        clear.className = 'ce-btn';
+        clear.type = 'button';
+        clear.textContent = 'Clear';
+        clear.disabled = this.readOnly || !value;
+        clear.addEventListener('click', () => this._setProperty(component, key, null));
+        actions.append(choose, clear);
+        current.append(name, actions);
+        container.appendChild(current);
+
+        choose.addEventListener('click', () => {
+            const existing = container.querySelector('.ce-asset-picker');
+            if (existing) {
+                existing.remove();
+                return;
+            }
+            const picker = document.createElement('div');
+            picker.className = 'ce-asset-picker';
+            const search = document.createElement('input');
+            search.type = 'search';
+            search.className = 'ce-search';
+            search.placeholder = `Search ${schema.assetKind || 'compatible'} assets`;
+            search.addEventListener('keydown', (event) => event.stopPropagation());
+            const list = document.createElement('div');
+            list.className = 'ce-asset-list';
+            list.appendChild(this._message('info', 'Loading assets…'));
+            picker.append(search, list);
+            container.appendChild(picker);
+
+            let files = [];
+            const renderFiles = () => {
+                const query = search.value.trim().toLocaleLowerCase();
+                const visible = files.filter((file) => !query || [
+                    file.name, file.hash, file.mimeType, ...(file.aliases || [])
+                ].some((candidate) => String(candidate || '').toLocaleLowerCase().includes(query)));
+                list.replaceChildren();
+                if (!visible.length) {
+                    const empty = document.createElement('div');
+                    empty.className = 'ce-empty';
+                    empty.textContent = 'No compatible assets found. Add a file to this space or local storage first.';
+                    list.appendChild(empty);
+                    return;
+                }
+                for (const file of visible.slice(0, 150)) {
+                    const row = document.createElement('button');
+                    row.type = 'button';
+                    row.className = 'ce-asset-row';
+                    row.disabled = file.broken === true || !file.hash;
+                    const main = document.createElement('span');
+                    main.className = 'ce-asset-row-main';
+                    const fileName = document.createElement('div');
+                    fileName.className = 'ce-asset-row-name';
+                    fileName.textContent = file.name;
+                    const meta = document.createElement('div');
+                    meta.className = 'ce-asset-row-meta';
+                    meta.textContent = [file.mimeType, formatBytes(file.size), file.available === false ? 'Remote' : 'Available']
+                        .filter(Boolean).join(' · ');
+                    main.append(fileName, meta);
+                    row.appendChild(main);
+                    row.addEventListener('click', () => this._setProperty(component, key, this._assetManifest(file)));
+                    list.appendChild(row);
+                }
+            };
+            search.addEventListener('input', renderFiles);
+            void this._loadAssets(schema.assetKind).then((loaded) => {
+                if (!picker.isConnected || this._destroyed) return;
+                files = loaded;
+                renderFiles();
+            }).catch((error) => {
+                if (!picker.isConnected || this._destroyed) return;
+                list.replaceChildren(this._message('error', error?.message || 'Assets could not be loaded.'));
+            });
+        });
+        return container;
+    }
+
+    _assetManifest(file) {
+        const manifest = {
+            ...(file.fileId ? { fileId: file.fileId } : {}),
+            hash: file.hash,
+            name: file.name,
+            mimeType: file.mimeType || 'application/octet-stream',
+            size: Number(file.size) || 0,
+            ...(file.owner ? { owner: file.owner } : {}),
+            ...(file.shareCapability ? { shareCapability: cloneJSON(file.shareCapability) } : {})
+        };
+        return manifest;
+    }
+
+    async _loadAssets(assetKind = null) {
+        if (!this._assetPromise) {
+            this._assetPromise = (async () => {
+                const api = this.grid.modules.get('core.files')?.api;
+                if (!api) return [];
+                const results = await Promise.allSettled([
+                    api.listCurrentSpaceFiles?.() || [],
+                    api.listLocalStorageFiles?.() || []
+                ]);
+                const rows = [];
+                for (const result of results) {
+                    if (result.status === 'fulfilled') rows.push(...asArray(result.value));
+                }
+                const byKey = new Map();
+                for (const raw of rows) {
+                    const fileId = raw.fileId || raw.entityId || raw.id || raw.manifest?.id || null;
+                    const live = fileId
+                        ? this.grid.modules.get('core.entities')?.api?.get?.(fileId)
+                        : null;
+                    const source = { ...(raw.manifest || raw.data || raw), ...(live?.data || {}) };
+                    const file = {
+                        fileId,
+                        hash: source.hash || raw.hash || null,
+                        name: source.name || raw.name || `Stored file ${(source.hash || '').slice(0, 8)}`,
+                        aliases: raw.aliases || [],
+                        mimeType: source.mimeType || raw.mimeType || 'application/octet-stream',
+                        size: source.size ?? raw.size ?? 0,
+                        owner: source.owner || raw.owner || null,
+                        shareCapability: source.shareCapability || raw.shareCapability || null,
+                        available: raw.available,
+                        broken: raw.broken === true
+                    };
+                    if (!file.hash) continue;
+                    const dedupeKey = file.hash || `id:${file.fileId}`;
+                    const current = byKey.get(dedupeKey);
+                    // Prefer a current-space manifest because it carries the
+                    // stable object id, owner and sharing capability. A valid
+                    // remote grant must also not be masked by an earlier
+                    // same-hash row that has no grant.
+                    if (!current || file.fileId && !current.fileId ||
+                        file.shareCapability && !current.shareCapability) {
+                        byKey.set(dedupeKey, file);
+                    }
+                }
+                this._assetCache = [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name));
+                return this._assetCache;
+            })();
+        }
+        const all = await this._assetPromise;
+        return all.filter((file) => this._assetMatchesKind(file, assetKind));
+    }
+
+    _assetMatchesKind(file, kind) {
+        const normalized = String(kind || '').toLocaleLowerCase();
+        if (!normalized || normalized === 'any' || normalized === 'file') return true;
+        const mime = String(file.mimeType || '').toLocaleLowerCase();
+        const extension = fileExtension(file.name);
+        if (normalized === 'model') {
+            return MODEL_EXTENSIONS.has(extension) ||
+                [...MODEL_EXTENSIONS].some((candidate) => mime.includes(candidate));
+        }
+        if (normalized === 'audio') {
+            return mime.startsWith('audio/') || AUDIO_EXTENSIONS.has(extension);
+        }
+        if (normalized === 'script') {
+            return SCRIPT_EXTENSIONS.has(extension) ||
+                ['application/javascript', 'text/javascript', 'application/typescript', 'text/typescript']
+                    .includes(mime);
+        }
+        return mime.startsWith(`${normalized}/`);
+    }
+
+    _buildActionsControl(component, key, value, components) {
+        const container = document.createElement('div');
+        container.className = 'ce-actions';
+        const actions = Array.isArray(value) ? value : [];
+        if (!actions.length) {
+            const empty = document.createElement('div');
+            empty.className = 'ce-empty';
+            empty.textContent = 'No actions. Add an operation to run when this trigger fires.';
+            container.appendChild(empty);
+        }
+        actions.forEach((action, index) => {
+            container.appendChild(this._buildActionCard(component, key, actions, action, index, components));
+        });
+
+        const add = document.createElement('button');
+        add.type = 'button';
+        add.className = 'ce-btn';
+        add.textContent = '+ Add Action';
+        add.disabled = this.readOnly;
+        add.addEventListener('click', () => {
+            const audio = components.find((candidate) => candidate.type === 'audio-source');
+            const next = [...actions, {
+                id: componentId(),
+                type: 'toggle-audio',
+                target: {
+                    kind: 'component',
+                    objectId: 'self',
+                    componentId: audio?.id || ''
+                }
+            }];
+            this._setProperty(component, key, next);
+        });
+        container.appendChild(add);
+        return container;
+    }
+
+    _buildActionCard(ownerComponent, propertyKey, actions, action, index, components) {
+        const card = document.createElement('div');
+        card.className = 'ce-action';
+        const actionKey = action.id || `${ownerComponent.id}:${index}`;
+        const replaceAction = (patch) => {
+            const next = actions.map((candidate, candidateIndex) => candidateIndex === index
+                ? { ...candidate, ...patch }
+                : candidate);
+            this._setProperty(ownerComponent, propertyKey, next);
+        };
+        const replaceTarget = (patch) => replaceAction({
+            target: { ...(action.target || {}), ...patch }
+        });
+
+        const head = document.createElement('div');
+        head.className = 'ce-action-head';
+        const type = document.createElement('select');
+        type.className = 'ce-select';
+        for (const [value, label] of ACTION_TYPES) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = label;
+            type.appendChild(option);
+        }
+        if (action.type && !ACTION_TYPES.some(([value]) => value === action.type)) {
+            const unknown = document.createElement('option');
+            unknown.value = action.type;
+            unknown.textContent = `${humanize(action.type)} (unsupported)`;
+            type.appendChild(unknown);
+        }
+        type.value = action.type || 'toggle-audio';
+        type.disabled = this.readOnly;
+        type.addEventListener('change', () => {
+            const componentTarget = COMPONENT_ACTIONS.has(type.value);
+            replaceAction({
+                type: type.value,
+                target: {
+                    ...(action.target || {}),
+                    kind: componentTarget ? 'component' : 'object',
+                    objectId: action.target?.objectId || 'self',
+                    ...(componentTarget ? {} : { componentId: undefined })
+                }
+            });
+        });
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.className = 'ce-btn danger';
+        remove.textContent = 'Remove';
+        remove.disabled = this.readOnly;
+        remove.addEventListener('click', () => {
+            this._externalActionTargets.delete(actionKey);
+            this._setProperty(
+                ownerComponent,
+                propertyKey,
+                actions.filter((_, candidateIndex) => candidateIndex !== index)
+            );
+        });
+        head.append(type, remove);
+        card.appendChild(head);
+
+        const grid = document.createElement('div');
+        grid.className = 'ce-action-grid';
+        const addRow = (labelText, control) => {
+            const label = document.createElement('span');
+            label.className = 'ce-action-label';
+            label.textContent = labelText;
+            grid.append(label, control);
+        };
+
+        const scope = document.createElement('select');
+        scope.className = 'ce-select';
+        scope.append(new Option('This object', 'self'), new Option('Object ID', 'object'));
+        const usesExternalTarget = this._externalActionTargets.has(actionKey) ||
+            (!!action.target?.objectId && action.target.objectId !== 'self');
+        scope.value = usesExternalTarget ? 'object' : 'self';
+        scope.disabled = this.readOnly;
+        scope.addEventListener('change', () => {
+            if (scope.value === 'self') this._externalActionTargets.delete(actionKey);
+            else this._externalActionTargets.add(actionKey);
+            replaceTarget({ objectId: scope.value === 'self' ? 'self' : '' });
+        });
+        addRow('Target object', scope);
+
+        if (scope.value === 'object') {
+            const objectId = document.createElement('input');
+            objectId.className = 'ce-input';
+            objectId.type = 'text';
+            objectId.placeholder = 'Stable object ID';
+            objectId.value = action.target?.objectId || '';
+            objectId.disabled = this.readOnly;
+            objectId.addEventListener('keydown', (event) => event.stopPropagation());
+            objectId.addEventListener('change', () => replaceTarget({ objectId: objectId.value.trim() }));
+            addRow('Object ID', objectId);
+        }
+
+        const usesComponent = COMPONENT_ACTIONS.has(action.type);
+        let targetComponent = null;
+        if (usesComponent) {
+            const candidates = AUDIO_ACTIONS.has(action.type)
+                ? components.filter((candidate) => candidate.type === 'audio-source')
+                : components;
+            if (scope.value === 'self') {
+                const select = document.createElement('select');
+                select.className = 'ce-select';
+                const empty = document.createElement('option');
+                empty.value = '';
+                empty.textContent = candidates.length ? 'Choose a component' : 'No compatible component';
+                select.appendChild(empty);
+                const definitions = new Map(this._definitions().map((definition) => [definition.type, definition]));
+                for (const candidate of candidates) {
+                    const option = document.createElement('option');
+                    option.value = candidate.id;
+                    const displayName = definitions.get(candidate.type)?.displayName || humanize(candidate.type);
+                    option.textContent = `${displayName} · ${String(candidate.id).slice(0, 8)}`;
+                    select.appendChild(option);
+                }
+                if (action.target?.componentId && !candidates.some((candidate) => candidate.id === action.target.componentId)) {
+                    const missing = document.createElement('option');
+                    missing.value = action.target.componentId;
+                    missing.textContent = `${action.target.componentId} (missing)`;
+                    select.appendChild(missing);
+                }
+                select.value = action.target?.componentId || '';
+                select.disabled = this.readOnly;
+                select.addEventListener('change', () => replaceTarget({ componentId: select.value }));
+                addRow('Component', select);
+                targetComponent = components.find((candidate) => candidate.id === select.value) || null;
+            } else {
+                const input = document.createElement('input');
+                input.className = 'ce-input';
+                input.type = 'text';
+                input.placeholder = 'Stable component ID';
+                input.value = action.target?.componentId || '';
+                input.disabled = this.readOnly;
+                input.addEventListener('keydown', (event) => event.stopPropagation());
+                input.addEventListener('change', () => replaceTarget({ componentId: input.value.trim() }));
+                addRow('Component ID', input);
+            }
+        }
+
+        if (action.type === 'set-property') {
+            const definition = targetComponent
+                ? this._definitions().find((candidate) => candidate.type === targetComponent.type)
+                : null;
+            const properties = descriptorEntries(definition);
+            let propertyControl;
+            if (definition && scope.value === 'self') {
+                propertyControl = document.createElement('select');
+                propertyControl.className = 'ce-select';
+                propertyControl.appendChild(new Option('Choose a property', ''));
+                for (const [key, schema] of properties) {
+                    if (['actions', 'asset'].includes(fieldType(schema))) continue;
+                    propertyControl.appendChild(new Option(schema.label || humanize(key), key));
+                }
+            } else {
+                propertyControl = document.createElement('input');
+                propertyControl.className = 'ce-input';
+                propertyControl.type = 'text';
+                propertyControl.placeholder = 'Property name';
+            }
+            propertyControl.value = action.property || '';
+            propertyControl.disabled = this.readOnly;
+            propertyControl.addEventListener('change', () => replaceAction({ property: propertyControl.value }));
+            addRow('Property', propertyControl);
+
+            const propertySchema = properties.find(([property]) => property === action.property)?.[1] || {};
+            const valueControl = this._buildActionValueControl(action.value, propertySchema, (nextValue) => {
+                replaceAction({ value: nextValue });
+            });
+            addRow('Value', valueControl);
+        } else if (action.type === 'emit-message') {
+            const message = document.createElement('input');
+            message.className = 'ce-input';
+            message.type = 'text';
+            message.placeholder = 'Message name';
+            message.value = action.message || '';
+            message.disabled = this.readOnly;
+            message.addEventListener('keydown', (event) => event.stopPropagation());
+            message.addEventListener('change', () => replaceAction({ message: message.value.trim() }));
+            addRow('Message', message);
+        }
+        card.appendChild(grid);
+        return card;
+    }
+
+    _buildActionValueControl(value, schema, onChange) {
+        const type = fieldType(schema, value);
+        let control;
+        if (type === 'boolean') {
+            control = document.createElement('input');
+            control.type = 'checkbox';
+            control.className = 'ce-checkbox';
+            control.checked = value === true;
+            control.addEventListener('change', () => onChange(control.checked));
+        } else if (type === 'number' || type === 'integer') {
+            control = document.createElement('input');
+            control.type = 'number';
+            control.className = 'ce-input';
+            control.value = Number.isFinite(Number(value)) ? String(value) : '';
+            if (schema.min !== undefined) control.min = schema.min;
+            if (schema.max !== undefined) control.max = schema.max;
+            if (schema.step !== undefined) control.step = schema.step;
+            control.addEventListener('change', () => {
+                const next = type === 'integer' ? Number.parseInt(control.value, 10) : Number(control.value);
+                if (Number.isFinite(next)) onChange(next);
+            });
+        } else if (type === 'enum') {
+            control = document.createElement('select');
+            control.className = 'ce-select';
+            for (const [optionValue, optionLabel] of optionEntries(schema)) {
+                control.appendChild(new Option(optionLabel, optionValue));
+            }
+            control.value = value ?? '';
+            control.addEventListener('change', () => {
+                const selected = optionEntries(schema).find(([optionValue]) => String(optionValue) === control.value);
+                onChange(selected ? selected[0] : control.value);
+            });
+        } else {
+            control = document.createElement('input');
+            control.type = 'text';
+            control.className = 'ce-input';
+            control.value = value ?? '';
+            control.addEventListener('keydown', (event) => event.stopPropagation());
+            control.addEventListener('change', () => onChange(control.value));
+        }
+        control.disabled = this.readOnly;
+        return control;
+    }
+
+    async _mutate(operation, successMessage = null, { focusComponentId = null } = {}) {
+        if (this.readOnly || this._destroyed) return;
+        try {
+            const result = await operation();
+            if (result === false || result === null) throw new Error('The component change was rejected.');
+            this.mutationError = null;
+            if (successMessage) {
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(successMessage, 1800);
+            }
+        } catch (error) {
+            console.error('[ComponentEditor] Component change failed:', error);
+            this.mutationError = error?.message || 'The component change could not be applied.';
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(this.mutationError, 3000);
+        }
+        this.render();
+        if (focusComponentId) {
+            for (const handle of this.root?.querySelectorAll?.('.ce-drag-handle') || []) {
+                if (handle.parentNode?.parentNode?.dataset?.componentId !== focusComponentId) continue;
+                handle.focus?.();
+                break;
+            }
+        }
+    }
+}
