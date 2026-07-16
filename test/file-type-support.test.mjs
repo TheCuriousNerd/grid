@@ -589,6 +589,31 @@ test('bezel-free image and video surfaces remain double-sided', () => {
     assert.equal(oldFrame.visible, false);
 });
 
+test('new image meshes stand upright at zero entity rotation', () => {
+    const entity = Object.create(FileEntity.prototype);
+    entity.data = { name: 'photo.png', mimeType: 'image/png', showBezel: true };
+    entity.grid = null;
+
+    const group = entity.createImageMesh();
+    group.updateMatrixWorld(true);
+
+    assert.deepEqual(entity.bezelMesh.geometry.parameters, {
+        width: 0.65,
+        height: 0.5,
+        depth: 0.05,
+        widthSegments: 1,
+        heightSegments: 1,
+        depthSegments: 1
+    });
+    assert.equal(entity.imagePlane.rotation.x, 0);
+    assert.equal(entity.imagePlane.position.y, 0);
+    assert.equal(entity.imagePlane.position.z, 0.03);
+
+    const normal = new THREE.Vector3(0, 0, 1)
+        .applyQuaternion(entity.imagePlane.getWorldQuaternion(new THREE.Quaternion()));
+    assert.ok(normal.distanceTo(new THREE.Vector3(0, 0, 1)) < 1e-12);
+});
+
 test('hot reload refreshes the complete GIF preview lifecycle surface', () => {
     const stale = () => {};
     const entity = {
