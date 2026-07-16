@@ -3,6 +3,8 @@ export class SpaceUsersComponentRuntime {
         this.context = context;
         this.destroyed = false;
         this.needsUpdate = false;
+        this.displacedWalkMode = null;
+        this.activeEnforcedMode = null;
     }
 
     _getEnforcedMode() {
@@ -33,12 +35,36 @@ export class SpaceUsersComponentRuntime {
         );
     }
 
+    _restoreDisplacedMode() {
+        if (typeof this.displacedWalkMode !== 'boolean') return false;
+        const restoreWalkMode = this.displacedWalkMode;
+        this.displacedWalkMode = null;
+        this.activeEnforcedMode = null;
+        return this._applyMode(restoreWalkMode ? 'walk' : 'fly', { enforced: true });
+    }
+
     _syncEnforcement() {
         const enforcedMode = this._getEnforcedMode();
         this.needsUpdate = enforcedMode !== 'none';
-        return this.needsUpdate
-            ? this._applyMode(enforcedMode, { enforced: true })
-            : false;
+        if (!this.needsUpdate) return this._restoreDisplacedMode();
+
+        const scene = this.context.grid.modules.get('core.scene');
+        if (!scene?.api?.getWalkMode) {
+            throw new Error('User movement controls are unavailable');
+        }
+        const currentWalkMode = scene.api.getWalkMode() === true;
+        const desiredWalkMode = enforcedMode === 'walk';
+        if (typeof this.displacedWalkMode !== 'boolean') {
+            this.displacedWalkMode = currentWalkMode;
+        } else if (this.activeEnforcedMode === enforcedMode
+            && currentWalkMode !== desiredWalkMode) {
+            // A user may choose a new personal mode while this component is
+            // forcing the runtime back. Restore that latest choice when the
+            // enforcement ends instead of the value from initial entry.
+            this.displacedWalkMode = currentWalkMode;
+        }
+        this.activeEnforcedMode = enforcedMode;
+        return this._applyMode(enforcedMode, { enforced: true });
     }
 
     start() {
@@ -66,6 +92,8 @@ export class SpaceUsersComponentRuntime {
 
     destroy() {
         if (this.destroyed) return;
+        this.needsUpdate = false;
+        this._restoreDisplacedMode();
         this.destroyed = true;
     }
 }

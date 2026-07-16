@@ -164,9 +164,79 @@ test('Users runtime immediately enforces fly or walk without changing the person
     component.properties.enforceMode = 'none';
     runtime.update();
     assert.equal(runtime.needsUpdate, false);
+    assert.equal(walkMode, false, 'stopping enforcement restores the displaced mode');
+    assert.deepEqual(changes.at(-1), {
+        enabled: false,
+        options: { persist: false, updatePreference: false }
+    });
     walkMode = true;
     runtime.updateFrame();
     assert.equal(changes.at(-1).enabled, false, 'none stops correcting user changes');
+});
+
+test('Users runtime restores the latest mode selected while enforcement is active', () => {
+    const component = {
+        properties: { startingMode: 'walk', enforceMode: 'walk' }
+    };
+    const changes = [];
+    let walkMode = true;
+    const runtime = new SpaceUsersComponentRuntime({
+        target: { kind: 'space', id: '3' },
+        getComponent: () => component,
+        grid: { modules: { get: () => ({ api: {
+            getWalkMode: () => walkMode,
+            setWalkMode(enabled, options) {
+                walkMode = enabled;
+                changes.push({ enabled, options: { ...options } });
+            }
+        } }) } }
+    });
+
+    runtime.start();
+    assert.deepEqual(changes, [], 'matching enforcement does not rewrite the mode');
+
+    walkMode = false;
+    runtime.updateFrame();
+    assert.equal(walkMode, true, 'the attempted toggle is corrected while enforced');
+
+    component.properties.enforceMode = 'none';
+    runtime.update();
+    assert.equal(walkMode, false, 'ending enforcement restores the latest user choice');
+    assert.deepEqual(changes.at(-1), {
+        enabled: false,
+        options: { persist: false, updatePreference: false }
+    });
+});
+
+test('Users runtime restores the displaced movement mode when disabled or detached', () => {
+    const component = {
+        properties: { startingMode: 'fly', enforceMode: 'fly' }
+    };
+    const changes = [];
+    let walkMode = true;
+    const runtime = new SpaceUsersComponentRuntime({
+        target: { kind: 'space', id: '3' },
+        getComponent: () => component,
+        grid: { modules: { get: () => ({ api: {
+            getWalkMode: () => walkMode,
+            setWalkMode(enabled, options) {
+                walkMode = enabled;
+                changes.push({ enabled, options: { ...options } });
+            }
+        } }) } }
+    });
+
+    runtime.start();
+    assert.equal(walkMode, false);
+    runtime.destroy();
+    assert.equal(walkMode, true);
+    assert.deepEqual(changes.at(-1), {
+        enabled: true,
+        options: { persist: false, updatePreference: false }
+    });
+
+    runtime.destroy();
+    assert.equal(changes.length, 2, 'repeated cleanup does not restore twice');
 });
 
 test('Users runtime gives an enforced mode precedence on space entry', () => {
