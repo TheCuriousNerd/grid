@@ -35,6 +35,20 @@ const FILE_VISUAL_METHODS = [
     'globalPlaybackVolume',
     'setGlobalPlaybackVolume',
     'applyVolume',
+    '_ensureMissingFileGroups',
+    'createMissingFileGroup',
+    'applyMissingFileState',
+    '_disposeMissingFileGroup',
+    'updateVisualState',
+    'applyStoredAppearance',
+    '_setMeshOpacity',
+    '_setMeshGrayscale',
+    '_showOwnerIndicator',
+    '_removeOwnerIndicator',
+    '_showProgressRing',
+    '_removeProgressRing',
+    'setTransferProgress',
+    'onDestroy',
     'onHoverEnd',
     '_reloadImagePreview',
     '_loadImagePreview',
@@ -224,6 +238,11 @@ export default {
                 applyModelOrientationToEntity(entity);
                 refreshFileVisualBehavior(entity);
                 refreshModelPreviewBehavior(entity);
+                entity._ensureMissingFileGroups();
+                // The missing group is new on pre-feature live entities, so
+                // reapply opacity, grayscale, owner/progress chrome, and
+                // visibility together rather than only toggling the groups.
+                entity.updateVisualState(entity.data?.state || 'remote');
                 entity.refreshMediaControls();
                 if (!entity._previewLoading) entity.applyAnimationLoop();
                 entity.applyBezelVisibility();
