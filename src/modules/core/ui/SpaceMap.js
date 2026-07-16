@@ -15,6 +15,12 @@
 import { MINIMAP_WIDGET_ID } from './Minimap.js';
 import { ComponentEditor } from './ComponentEditor.js';
 
+function getLayerSpawnPoint(spacesModule, layerId = spacesModule?.api?.getActiveLayer?.()) {
+    return (spacesModule?.api?.getSpaceComponents?.(layerId) || []).find(
+        (component) => component?.type === 'space-spawn-point' && component.enabled !== false
+    ) || null;
+}
+
 export function canModifySpaceComponents(grid, spacesModule) {
     const layerId = spacesModule?.api?.getActiveLayer?.() ?? 0;
     if (layerId === -1) return false;
@@ -64,6 +70,7 @@ export class SpaceMap {
         this.grid.modules.on('context:changed', refresh);
         this.grid.modules.on('permissions:changed', refresh);
         this.grid.modules.on('space:loaded', refresh);
+        this.grid.modules.on('space:components-changed', refresh);
         this.grid.modules.on('world-save:created', refresh);
         this.grid.modules.on('world-save:deleted', refresh);
         this.grid.modules.on('world-save:restored', refresh);
@@ -237,6 +244,49 @@ export class SpaceMap {
         // Navigation
         const nav = document.createElement('div');
         nav.className = 'sm-nav-section';
+
+        const spawnPoint = getLayerSpawnPoint(spacesModule);
+        const components = this.grid.modules.get('core.components');
+        const spawnBtn = document.createElement('button');
+        spawnBtn.className = 'sm-btn sm-spawn-btn';
+        spawnBtn.textContent = '📍 Go to Layer Spawn';
+        spawnBtn.dataset.focusKey = 'go-to-layer-spawn';
+        spawnBtn.disabled = !spawnPoint || !components?.api?.invokeComponentAction;
+        spawnBtn.title = spawnPoint
+            ? 'Jump to the active layer’s spawn point'
+            : 'Add an enabled Spawn Point component to this layer first';
+        spawnBtn.onclick = async () => {
+            if (spawnBtn.disabled) return;
+            spawnBtn.disabled = true;
+            try {
+                // Resolve both modules and the component again so this button
+                // survives a hot reload or component edit while the map is open.
+                const liveSpaces = this.grid.modules.get('core.spaces');
+                const liveSpawnPoint = getLayerSpawnPoint(liveSpaces);
+                const moved = liveSpawnPoint && await this.grid.modules
+                    .get('core.components')?.api?.invokeComponentAction?.(
+                        liveSpawnPoint.id,
+                        'go-to-spawn'
+                    );
+                if (!moved) throw new Error('The active layer has no available spawn point');
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    'Moved to layer spawn',
+                    1800
+                );
+            } catch (error) {
+                console.error('[SpaceMap] Could not go to layer spawn:', error);
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    'Could not go to this layer’s spawn',
+                    2500
+                );
+            } finally {
+                const liveSpaces = this.grid.modules.get('core.spaces');
+                spawnBtn.disabled = !getLayerSpawnPoint(liveSpaces)
+                    || !this.grid.modules.get('core.components')?.api?.invokeComponentAction;
+            }
+        };
+        nav.appendChild(spawnBtn);
+
         if (!inPlaza) {
             const plazaBtn = document.createElement('button');
             plazaBtn.className = 'sm-btn sm-plaza-btn';
@@ -1022,7 +1072,7 @@ export class SpaceMap {
             .sm-load-select { min-width: 130px; }
 
             .sm-nav-section { display: flex; gap: 8px; }
-            .sm-plaza-btn, .sm-home-btn, .sm-add-btn {
+            .sm-plaza-btn, .sm-home-btn, .sm-spawn-btn, .sm-add-btn {
                 flex: 1;
                 padding: 8px 12px;
                 font-size: 13px;
@@ -1040,6 +1090,11 @@ export class SpaceMap {
                 border-color: rgba(34,197,94,0.4);
             }
             .sm-home-btn:hover { background: rgba(34,197,94,0.35); }
+            .sm-spawn-btn {
+                background: rgba(14,165,233,0.2);
+                border-color: rgba(56,189,248,0.4);
+            }
+            .sm-spawn-btn:hover:not(:disabled) { background: rgba(14,165,233,0.35); }
             .sm-add-btn {
                 background: rgba(99,102,241,0.2);
                 border-color: rgba(99,102,241,0.4);
