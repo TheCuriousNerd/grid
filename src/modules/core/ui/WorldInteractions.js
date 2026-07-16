@@ -2,13 +2,13 @@ import * as THREE from 'three';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { UndoHistory } from './UndoHistory.js';
 import { createFileDataView } from './FileDataView.js';
 import { ComponentEditor } from './ComponentEditor.js';
+import { createModelGLTFLoader } from '../assets/ModelAssetLoader.js';
 import {
     attachmentPropertiesForWorldMatrix,
     getParentAttachmentComponent,
@@ -3848,8 +3848,10 @@ export class WorldInteractions {
 
         const url = URL.createObjectURL(blob);
         try {
+            // The shared factory carries the Draco/KTX2/meshopt decoders so
+            // compressed GLBs open in the viewer like everywhere else.
             const gltf = await new Promise((resolve, reject) =>
-                new GLTFLoader().load(url, resolve, undefined, reject));
+                createModelGLTFLoader().load(url, resolve, undefined, reject));
             return gltf.scene;
         } finally {
             URL.revokeObjectURL(url);

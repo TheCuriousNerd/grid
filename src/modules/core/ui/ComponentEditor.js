@@ -106,6 +106,7 @@ function fieldType(schema = {}, value) {
     if (schema.editor === 'direction3d' || schema.control === 'direction3d') return 'direction3d';
     if (schema.editor === 'range-number' || schema.control === 'range-number') return 'range-number';
     if (schema.editor === 'json' || schema.control === 'json') return 'json';
+    if (schema.editor === 'runtime-enum' || schema.control === 'runtime-enum') return 'runtime-enum';
     if (schema.type === 'actions' || schema.editor === 'actions' || schema.control === 'actions') return 'actions';
     if (schema.type === 'asset' || schema.format === 'asset' || schema.editor === 'asset' || schema.control === 'asset') return 'asset';
     if (schema.type === 'enum' || schema.enum || schema.options) return 'enum';
@@ -969,6 +970,8 @@ export class ComponentEditor {
                 const option = optionEntries(schema).find(([optionValue]) => String(optionValue) === control.value);
                 this._setProperty(component, key, option ? option[0] : control.value);
             });
+        } else if (type === 'runtime-enum') {
+            control = this._buildRuntimeEnumControl(component, key, schema, value);
         } else if (type === 'behavior') {
             control = document.createElement('select');
             control.className = 'ce-select';
@@ -1962,6 +1965,93 @@ export class ComponentEditor {
         return container;
     }
 
+    _buildRuntimeEnumControl(component, key, schema, value) {
+        const container = document.createElement('span');
+        container.className = 'ce-runtime-enum';
+        const current = value === null || value === undefined ? '' : String(value);
+        const hasEmptyDefault = (schema.default ?? '') === '';
+
+        const readOptions = () => {
+            let editorState = null;
+            try {
+                editorState = this._api()?.getComponentRuntimeState?.(this.target, component.id);
+            } catch {
+                editorState = null;
+            }
+            const options = [];
+            const seen = new Set();
+            for (const entry of asArray(editorState?.[schema.runtimeOptions])) {
+                const optionValue = entry && typeof entry === 'object'
+                    ? entry.value ?? entry.id ?? entry.name
+                    : entry;
+                if (typeof optionValue !== 'string' || !optionValue || seen.has(optionValue)) continue;
+                seen.add(optionValue);
+                options.push([
+                    optionValue,
+                    entry && typeof entry === 'object'
+                        ? String(entry.label || entry.name || optionValue)
+                        : optionValue
+                ]);
+            }
+            return options;
+        };
+
+        const rebuild = (options) => {
+            if (!options.length) {
+                const input = document.createElement('input');
+                input.type = 'text';
+                input.className = 'ce-input';
+                input.value = current;
+                input.placeholder = schema.placeholder || '';
+                input.disabled = this.readOnly;
+                input.addEventListener('keydown', (event) => event.stopPropagation());
+                input.addEventListener('change', () => this._setProperty(component, key, input.value));
+                container.replaceChildren(input);
+                return;
+            }
+            const select = document.createElement('select');
+            select.className = 'ce-select';
+            if (hasEmptyDefault || !current) select.appendChild(new Option('(default)', ''));
+            for (const [optionValue, optionLabel] of options) {
+                select.appendChild(new Option(optionLabel, optionValue));
+            }
+            if (current && !options.some(([optionValue]) => optionValue === current)) {
+                select.appendChild(new Option(`${current} (not in list)`, current));
+            }
+            select.value = current;
+            select.disabled = this.readOnly;
+            select.addEventListener('change', () => this._setProperty(component, key, select.value));
+            container.replaceChildren(select);
+        };
+
+        // Repopulate only when the option list itself changes so polling
+        // never clobbers an open dropdown or in-progress fallback typing.
+        // A focused control also defers the swap to a later poll: replacing
+        // the fallback input mid-keystroke would discard uncommitted text.
+        let signature = null;
+        const refresh = () => {
+            if (container.contains(document.activeElement)) return;
+            const options = readOptions();
+            const nextSignature = options.map(([optionValue]) => optionValue).join('\u0000');
+            if (nextSignature === signature) return;
+            signature = nextSignature;
+            rebuild(options);
+        };
+        const schedule = () => {
+            if (this._destroyed) return;
+            const timer = setTimeout(() => {
+                this._timers.delete(timer);
+                if (this._destroyed || !container.isConnected) return;
+                refresh();
+                schedule();
+            }, 500);
+            this._timers.add(timer);
+        };
+        refresh();
+        schedule();
+        return container;
+    }
+
     _buildAssetControl(component, key, schema, value) {
         const container = document.createElement('div');
         container.className = 'ce-asset-control';
@@ -2145,7 +2235,14 @@ export class ComponentEditor {
                 || SKYBOX_IMAGE_EXTENSIONS.has(extension)
                 || mime.startsWith('video/') || MEDIA_SCREEN_VIDEO_EXTENSIONS.has(extension);
         }
-        return mime.startsWith(`${normalized}/`);
+        // Mime-prefix kinds accept 'image' and 'image/' alike; extension
+        // fallbacks cover store-restored blobs whose mime degraded to
+        // application/octet-stream.
+        const prefix = normalized.endsWith('/') ? normalized.slice(0, -1) : normalized;
+        if (!prefix) return false;
+        return mime.startsWith(`${prefix}/`)
+            || (prefix === 'image' && MEDIA_SCREEN_IMAGE_EXTENSIONS.has(extension))
+            || (prefix === 'video' && MEDIA_SCREEN_VIDEO_EXTENSIONS.has(extension));
     }
 
     _buildActionsControl(component, key, value, components) {
