@@ -1336,20 +1336,31 @@ test('mutating runtime buttons invoke component actions and respect read-only sp
     });
     editor.expanded.add(component.id);
     const card = editor._buildCard(component, definition, [component]);
-    const action = card.querySelector('.ce-runtime-action');
-    assert.ok(action);
-    assert.match(action.querySelector('.ce-runtime-action-description').textContent,
+    const actions = card.querySelectorAll('.ce-runtime-action');
+    assert.equal(actions.length, 2);
+    assert.match(actions[0].querySelector('.ce-runtime-action-description').textContent,
         /current position and facing direction/i);
-    const button = action.querySelector('button');
+    const button = actions[0].querySelector('button');
     assert.equal(button.textContent, 'Set to current location');
     assert.equal(button.disabled, false);
     button.dispatch('click');
+    const goToSpawnButton = actions[1].querySelector('button');
+    assert.equal(goToSpawnButton.textContent, 'Go to spawn');
+    assert.equal(goToSpawnButton.disabled, false);
+    goToSpawnButton.dispatch('click');
     await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(invocations, [{
-        componentId: component.id,
-        action: 'set-current-location',
-        args: {}
-    }]);
+    assert.deepEqual(invocations, [
+        {
+            componentId: component.id,
+            action: 'set-current-location',
+            args: {}
+        },
+        {
+            componentId: component.id,
+            action: 'go-to-spawn',
+            args: {}
+        }
+    ]);
     editor.destroy();
 
     const readOnly = new ComponentEditor(harness.grid, {
@@ -1359,10 +1370,9 @@ test('mutating runtime buttons invoke component actions and respect read-only sp
     });
     readOnly.expanded.add(component.id);
     const readOnlyCard = readOnly._buildCard(component, definition, [component]);
-    assert.equal(
-        readOnlyCard.querySelector('.ce-runtime-action').querySelector('button').disabled,
-        true
-    );
+    const readOnlyActions = readOnlyCard.querySelectorAll('.ce-runtime-action');
+    assert.equal(readOnlyActions[0].querySelector('button').disabled, true);
+    assert.equal(readOnlyActions[1].querySelector('button').disabled, false);
     readOnly.destroy();
 });
 
