@@ -335,6 +335,11 @@ test('minimize creates a standalone bottom box and restore reopens the window', 
         document.getElementById('grid-window-styles').textContent,
         /\.grid-window\[hidden\]\s*\{\s*display:\s*none;/
     );
+    assert.equal(win.body.className, 'grid-window-body');
+    assert.match(
+        document.getElementById('grid-window-styles').textContent,
+        /\.grid-window-body::\-webkit-scrollbar-thumb/
+    );
 
     win.minimizeBtn.dispatch('click');
 
