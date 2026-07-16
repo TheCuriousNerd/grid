@@ -479,7 +479,7 @@ export class SpaceMap {
             target: { kind: 'space', id: String(layerId) },
             targetKind: 'space',
             readOnly: !canModify,
-            intro: 'Configure capabilities owned by this space, such as ambient audio, lighting, skyboxes, and future multiplayer settings.'
+            intro: 'Configure capabilities owned by this space, such as ambient audio, lighting, skyboxes, and user movement rules.'
         });
         root._componentEditor = editor;
         const content = editor.build();
