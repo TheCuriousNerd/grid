@@ -207,6 +207,13 @@ test('new spawns default upright and face the user without replacing authored ro
 
     const position = { x: -1, y: 1, z: -4 };
     const expected = getSpawnFacingRotation(camera, position);
+    const flat = getSpawnFacingRotation(camera, position, { flat: true });
+    const flatNormal = new THREE.Vector3(0, 0, 1).applyEuler(new THREE.Euler(
+        flat.x,
+        flat.y,
+        flat.z
+    ));
+    assert.ok(flatNormal.distanceTo(new THREE.Vector3(0, 1, 0)) < 1e-12);
     const spawned = await entitiesModule.api.spawn.call(receiver, 'test:panel', {
         id: 'default-facing',
         position

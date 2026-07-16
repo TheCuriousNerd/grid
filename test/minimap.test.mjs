@@ -164,6 +164,16 @@ function findByTag(root, tagName) {
     return null;
 }
 
+function findAllByTag(root, tagName) {
+    const matches = [];
+    const visit = (node) => {
+        if (node.tagName === tagName.toUpperCase()) matches.push(node);
+        for (const child of node.children || []) visit(child);
+    };
+    visit(root);
+    return matches;
+}
+
 test('world X/Z projection is north-up and clips to the circular range', () => {
     const center = { x: 10, z: 20 };
     assert.deepEqual(
@@ -373,4 +383,48 @@ test('Space Map and Settings controls synchronize the same minimap widget id', (
     assert.equal(minimapBox.checked, false);
     assert.equal(otherBox.checked, true);
     assert.equal(findByTag(spaceMap._buildMinimapToggle(), 'input').checked, false);
+});
+
+test('Settings persists the opt-in flat image and PDF placement preference', async (t) => {
+    const { document } = installFakeDOM(t);
+    const writes = [];
+    const events = [];
+    const settings = {
+        doubleClickMouseLook: true,
+        inventoryCopyOnDragOut: false,
+        spawnImagesAndPdfsFlat: false
+    };
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.storage') return { api: {
+                    getUserSettings: async () => ({ ...settings }),
+                    setUserSetting: async (key, value) => {
+                        writes.push({ key, value });
+                        settings[key] = value;
+                        return true;
+                    }
+                } };
+                if (id === 'core.ui') return { api: { listWidgets: () => [] } };
+                return null;
+            },
+            emit(event, payload) { events.push({ event, payload }); }
+        }
+    };
+    const menu = new MainMenu(grid);
+    menu.contentArea = document.createElement('div');
+
+    await menu.renderSettingsContent();
+    const toggles = findAllByTag(menu.contentArea, 'input');
+    assert.equal(toggles.length, 3);
+    assert.equal(toggles[1].checked, false);
+
+    toggles[1].checked = true;
+    toggles[1].dispatch('change');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes, [{ key: 'spawnImagesAndPdfsFlat', value: true }]);
+    assert.deepEqual(events, [{
+        event: 'settings:changed',
+        payload: { key: 'spawnImagesAndPdfsFlat', value: true }
+    }]);
 });

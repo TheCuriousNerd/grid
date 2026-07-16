@@ -130,8 +130,8 @@ export class CyberdeckWindow {
             this.grid.modules.on(event, ({ id }) => this._moduleErrors.delete(id));
         }
 
-        // Module rows drag out via HTML5 DnD; drops land anywhere on the
-        // 3D canvas (document-level, like the inventory).
+        // Module rows drag out via HTML5 DnD; releasing anywhere on the
+        // 3D canvas places the chip in front of the camera.
         this._onDocDragOver = (e) => {
             if (!e.dataTransfer?.types?.includes(MODULE_MIME)) return;
             e.preventDefault();
@@ -1096,27 +1096,17 @@ export class CyberdeckWindow {
 
     // --- Module chips: drag out / drag in ---
 
-    // Drop point on the ground plane under the cursor (the inventory's
-    // approach); falls back to just in front of the camera.
-    _dropPosition(clientX, clientY) {
+    // Module chips dragged out of the Cyberdeck materialize in front of the
+    // user, matching files and inventory objects.
+    _dropPosition(_clientX, _clientY) {
         const scene = this.grid.modules.get('core.scene');
-        const THREE = window.THREE;
-        if (scene?.camera && scene?.renderer && THREE) {
-            const rect = scene.renderer.domElement.getBoundingClientRect();
-            const x = ((clientX - rect.left) / rect.width) * 2 - 1;
-            const y = -((clientY - rect.top) / rect.height) * 2 + 1;
-            const raycaster = new THREE.Raycaster();
-            raycaster.setFromCamera({ x, y }, scene.camera);
-            const hit = new THREE.Vector3();
-            if (raycaster.ray.intersectPlane(
-                new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), hit)) {
-                return { x: hit.x, y: 0.6, z: hit.z };
-            }
-            const dir = scene.camera.getWorldDirection(new THREE.Vector3());
+        if (scene?.camera) {
+            const dir = scene.camera.getWorldDirection(
+                scene.camera.position.clone().set(0, 0, 0));
             const p = scene.camera.position.clone().addScaledVector(dir, 3);
             return { x: p.x, y: Math.max(0.6, p.y), z: p.z };
         }
-        return { x: 0, y: 0.6, z: 0 };
+        return { x: 0, y: 0.6, z: -3 };
     }
 
     async _dropModuleIntoWorld(e) {

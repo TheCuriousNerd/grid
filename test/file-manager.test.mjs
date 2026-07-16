@@ -29,6 +29,31 @@ test('OS file drop handling ignores every GRID-internal drag type', () => {
     }
 });
 
+test('OS file drops spawn three metres in front of the camera', async () => {
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(-3, 5, 8);
+    camera.lookAt(2, 1, -4);
+    camera.updateMatrixWorld(true);
+    const manager = Object.create(FileManager.prototype);
+    manager.grid = {
+        modules: { get: (id) => id === 'core.scene' ? { camera } : null }
+    };
+    const expected = camera.position.clone().addScaledVector(
+        camera.getWorldDirection(new THREE.Vector3()),
+        3
+    );
+
+    assert.deepEqual(await manager._getDropPosition(0, 0), {
+        x: expected.x,
+        y: Math.max(expected.y, 0.5),
+        z: expected.z
+    });
+    assert.deepEqual(
+        await manager._getDropPosition(9999, -9999),
+        await manager._getDropPosition(0, 0)
+    );
+});
+
 test('video autoplay reports one policy block and manual Play clears it', async () => {
     const notifications = [];
     const emitted = [];
