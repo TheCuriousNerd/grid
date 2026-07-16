@@ -27,6 +27,7 @@ const ACTION_TYPES = [
     ['toggle-audio', 'Toggle audio'],
     ['enable-component', 'Enable component'],
     ['disable-component', 'Disable component'],
+    ['toggle-component', 'Toggle component'],
     ['set-property', 'Set component property'],
     ['invoke-component-action', 'Invoke component action'],
     ['emit-message', 'Emit message']
@@ -39,6 +40,7 @@ const COMPONENT_ACTIONS = new Set([
     ...AUDIO_ACTIONS,
     'enable-component',
     'disable-component',
+    'toggle-component',
     'set-property',
     'invoke-component-action'
 ]);

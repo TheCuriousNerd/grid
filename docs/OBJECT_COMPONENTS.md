@@ -492,7 +492,7 @@ event is `interact`; the event representation can also carry named messages.
 Supported operations are:
 
 - play, pause, stop, or toggle an Audio Source
-- enable or disable a component
+- enable, disable, or toggle a component
 - set a property declared by the target component's schema
 - invoke any named action exposed by a target component, with optional JSON
   arguments

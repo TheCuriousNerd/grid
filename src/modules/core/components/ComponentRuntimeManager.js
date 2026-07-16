@@ -770,12 +770,20 @@ export class ComponentRuntimeManager {
                 }
             );
         }
-        if (action.type === 'enable-component' || action.type === 'disable-component') {
+        if (['enable-component', 'disable-component', 'toggle-component'].includes(action.type)) {
             if (!target.componentId) return false;
+            let enabled = action.type === 'enable-component';
+            if (action.type === 'toggle-component') {
+                const targetHost = this.getHost(mutationTarget) || this.reconcileTarget(mutationTarget);
+                const targetComponent = targetHost?.components.find((component) =>
+                    component?.id === target.componentId);
+                if (!targetComponent) return false;
+                enabled = targetComponent.enabled === false;
+            }
             return this.module.api.setComponentEnabled(
                 mutationTarget,
                 target.componentId,
-                action.type === 'enable-component'
+                enabled
             );
         }
         if (action.type === 'set-property') {
