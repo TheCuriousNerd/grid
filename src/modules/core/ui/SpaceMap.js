@@ -70,6 +70,7 @@ export class SpaceMap {
         this.grid.modules.on('context:changed', refresh);
         this.grid.modules.on('permissions:changed', refresh);
         this.grid.modules.on('space:loaded', refresh);
+        this.grid.modules.on('space:components-changed', refresh);
         this.grid.modules.on('world-save:created', refresh);
         this.grid.modules.on('world-save:deleted', refresh);
         this.grid.modules.on('world-save:restored', refresh);

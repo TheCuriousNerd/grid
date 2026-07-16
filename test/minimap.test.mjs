@@ -383,6 +383,10 @@ test('Space Map and Settings controls synchronize the same minimap widget id', (
     assert.equal(minimapBox.checked, false);
     assert.equal(otherBox.checked, true);
     assert.equal(findByTag(spaceMap._buildMinimapToggle(), 'input').checked, false);
+
+    grid.modules.emit('space:components-changed', { layerId: 0 });
+    assert.equal(spaceMapRefreshes, 3,
+        'an open Map tab refreshes when its Spawn Point component changes');
 });
 
 test('Space Map can jump to the active layer spawn component', async (t) => {
