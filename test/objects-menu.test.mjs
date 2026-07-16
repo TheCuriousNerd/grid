@@ -582,6 +582,114 @@ test('an owned placed Properties window persists its selected tab on the anchor'
     object.mesh.material.dispose();
 });
 
+test('multi-selection context menu opens an undoable shared-toggle inspector', async (t) => {
+    const first = makeEntity('first-object', 'core:cube', { name: 'First' });
+    const second = makeEntity('second-object', 'core:sphere', { name: 'Second' });
+    for (const entity of [first, second]) {
+        entity.position = new THREE.Vector3();
+        entity.rotation = new THREE.Euler();
+        entity.scale = new THREE.Vector3(1, 1, 1);
+        entity.mesh = new THREE.Group();
+        Object.assign(entity.data, { animate: false, rotate: false, bob: false });
+    }
+    first.data.movementLocked = true;
+    second.data.movementLocked = false;
+    first.nameTag = { update() {} };
+
+    const harness = createHarness(t, {
+        entities: [first, second],
+        activeIds: [first.id, second.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id) || null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => commits.push(id);
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.selection.set(first.id, { entity: first, helper: { update() {} } });
+    interactions.selection.set(second.id, { entity: second, helper: { update() {} } });
+    interactions._onEntityRightClick({
+        entityId: first.id,
+        screenX: 44,
+        screenY: 55,
+        source: 'world'
+    });
+
+    const menu = harness.contextMenus.at(-1).items;
+    const multiProperties = menu.find((item) => item.label === 'Multi-Properties');
+    assert.ok(multiProperties);
+    multiProperties.action();
+
+    const win = harness.windowManager.created;
+    assert.equal(win.kind, 'multi-entity-properties');
+    assert.equal(win.title, 'Multi-Properties — 2 Objects');
+    const row = (label) => win.content.children.find((candidate) =>
+        candidate.children[1]?.children[0]?.textContent === label);
+    assert.deepEqual(
+        win.content.children
+            .map((candidate) => candidate.children[1]?.children[0]?.textContent)
+            .filter(Boolean),
+        ['Lock movement', 'Spinner', 'Rotate Y', 'Bobbing'],
+        'only toggles exposed by every selected object are shown'
+    );
+
+    let lock = row('Lock movement').children[0];
+    assert.equal(lock.indeterminate, true);
+    lock.checked = true;
+    lock.dispatch('change');
+
+    assert.equal(first.data.movementLocked, true);
+    assert.equal(second.data.movementLocked, true);
+    assert.deepEqual(commits, [first.id, second.id]);
+    lock = row('Lock movement').children[0];
+    assert.equal(lock.indeterminate, false);
+    assert.equal(lock.checked, true);
+    assert.equal(interactions.history.undoStack.length, 1);
+
+    await interactions.history.undo();
+    assert.equal(first.data.movementLocked, true);
+    assert.equal(second.data.movementLocked, false);
+    assert.equal(row('Lock movement').children[0].indeterminate, true);
+
+    assert.equal(
+        interactions._showMultiProperties([second, first], 80, 90),
+        win,
+        'the same selection reuses its pinned inspector'
+    );
+    assert.equal(win.activateCount, 1);
+});
+
+test('multi-selection undo syncs defaults for originally implicit toggles', async (t) => {
+    const first = makeEntity('implicit-first', 'core:cube');
+    const second = makeEntity('implicit-second', 'core:sphere');
+    const harness = createHarness(t, {
+        entities: [first, second],
+        activeIds: [first.id, second.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id) || null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id, options) => {
+        commits.push({ id, options });
+    };
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    assert.equal(
+        interactions._setSharedToggleForEntities([first.id, second.id], 'animate', true),
+        true
+    );
+    assert.equal(first.data.animate, true);
+    assert.equal(second.data.animate, true);
+
+    await interactions.history.undo();
+    assert.equal(Object.prototype.hasOwnProperty.call(first.data, 'animate'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(second.data, 'animate'), false);
+    assert.deepEqual(commits.slice(-2), [
+        { id: first.id, options: { propertyOverrides: { animate: false } } },
+        { id: second.id, options: { propertyOverrides: { animate: false } } }
+    ]);
+});
+
 test('trigger-only interactions supply the context label and own double-click', (t) => {
     const object = makeEntity('trigger-object', 'core:cube', { name: 'Radio' });
     const harness = createHarness(t, {
@@ -1335,6 +1443,32 @@ test('tag chips filter their own hierarchy and row actions reuse the entity cont
     assert.equal(harness.emitted.length, beforeNestedKey);
 });
 
+test('Objects menu XYZ readouts update in place every frame', (t) => {
+    const entity = makeEntity('moving-object', 'core:cube', {
+        name: 'Moving Object',
+        position: { x: 1, y: 2, z: 3 }
+    });
+    const harness = createHarness(t, {
+        entities: [entity],
+        activeIds: [entity.id]
+    });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const row = root.querySelector('.objects-menu-row');
+    const position = row.querySelector('.objects-menu-position');
+    assert.equal(position.textContent, '1.0  2.0  3.0');
+
+    entity.position.x = -4.25;
+    entity.position.y = 8.75;
+    entity.position.z = 0.04;
+    harness.menu.update();
+
+    assert.equal(root.querySelector('.objects-menu-row'), row,
+        'live values do not rebuild the focused hierarchy row');
+    assert.equal(position.textContent, '-4.3  8.8  0.0');
+    assert.equal(position.title, 'Position: -4.3, 8.8, 0.0');
+});
+
 test('object and player hierarchy menus expose Go To', () => {
     const entity = {
         id: 'cube-1',
@@ -1678,6 +1812,39 @@ test('movement lock persists through transient folder metadata', (t) => {
         harness.emitted.filter(({ event }) => event === 'entity:changed').length,
         2
     );
+});
+
+test('multi-properties retains explicit folder-child toggle values', (t) => {
+    const childMeta = { cid: 'child-file', name: 'notes.txt', bob: true };
+    let rootCommits = 0;
+    const parent = {
+        id: 'parent-folder',
+        children: [childMeta],
+        _commitRoot() { rootCommits++; }
+    };
+    const child = {
+        id: 'child-view',
+        type: 'core:file',
+        data: {
+            parentDir: parent.id,
+            childId: childMeta.cid,
+            owner: 'owner',
+            bob: true
+        }
+    };
+    const harness = createHarness(t, {
+        entities: [parent, child],
+        activeIds: [parent.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === parent.id ? parent : id === child.id ? child : null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    assert.equal(interactions._setSharedToggleForEntities([child.id], 'bob', false), true);
+    assert.equal(child.data.bob, false);
+    assert.equal(childMeta.bob, false,
+        'the authored false survives file entities whose implicit bob default is true');
+    assert.equal(rootCommits, 1);
 });
 
 test('movement lock and permissions keep ineligible selection members out of direct drags', async (t) => {

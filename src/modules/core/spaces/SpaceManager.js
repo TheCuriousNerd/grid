@@ -1335,7 +1335,7 @@ export class SpaceManager {
 
     // Called after an entity's transform was changed locally (e.g. move tool)
     // so the change is persisted and synced.
-    _entityPropertyPatch(entity, { includeComponents = true } = {}) {
+    _entityPropertyPatch(entity, { includeComponents = true, propertyOverrides = null } = {}) {
         const patch = {};
         if (includeComponents && Array.isArray(entity?.data?.components)) {
             patch.components = this._cloneComponentRecords(entity.data.components, []);
@@ -1351,6 +1351,12 @@ export class SpaceManager {
         }
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'movementLocked')) {
             patch.movementLocked = entity.data.movementLocked === true;
+        }
+        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'bob')) {
+            patch.bob = entity.data.bob === true;
+        }
+        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'showNameTag')) {
+            patch.showNameTag = entity.data.showNameTag !== false;
         }
 
         if (entity?.type === 'core:directory') {
@@ -1374,6 +1380,15 @@ export class SpaceManager {
             }
             if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'showBezel')) {
                 patch.showBezel = entity.data.showBezel !== false;
+            }
+            if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'showModel')) {
+                patch.showModel = entity.data.showModel !== false;
+            }
+        }
+
+        if (propertyOverrides && typeof propertyOverrides === 'object') {
+            for (const [key, value] of Object.entries(propertyOverrides)) {
+                if (value !== undefined) patch[key] = value;
             }
         }
 
@@ -1411,6 +1426,18 @@ export class SpaceManager {
         if (Object.prototype.hasOwnProperty.call(properties, 'movementLocked')
             && typeof properties.movementLocked === 'boolean') {
             entity.data.movementLocked = properties.movementLocked;
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'bob')
+            && typeof properties.bob === 'boolean') {
+            entity.data.bob = properties.bob;
+            if (!properties.bob) entity.mesh?.position?.copy?.(entity.position);
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'showNameTag')
+            && typeof properties.showNameTag === 'boolean') {
+            entity.data.showNameTag = properties.showNameTag;
+            entity.nameTag?.update?.(entity);
             applied = true;
         }
 
@@ -1473,6 +1500,12 @@ export class SpaceManager {
             if (!updated) entity.applyBezelVisibility?.();
             applied = true;
         }
+        if (Object.prototype.hasOwnProperty.call(properties, 'showModel')
+            && typeof properties.showModel === 'boolean') {
+            entity.data.showModel = properties.showModel;
+            entity.applyModelVisibility?.();
+            applied = true;
+        }
         return applied;
     }
 
@@ -1500,7 +1533,8 @@ export class SpaceManager {
             rotation: { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z },
             scale: { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z },
             properties: this._entityPropertyPatch(entity, {
-                includeComponents: options.components === true
+                includeComponents: options.components === true,
+                propertyOverrides: options.propertyOverrides
             })
         };
 
