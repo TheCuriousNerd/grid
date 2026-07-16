@@ -5,7 +5,10 @@ import * as THREE from 'three';
 import { FileManager } from '../src/modules/core/files/FileManager.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
-import { refreshAnimationLoopBehavior } from '../src/modules/core/files/index.js';
+import {
+    applyMediaSpawnOrientation,
+    refreshAnimationLoopBehavior
+} from '../src/modules/core/files/index.js';
 import { InventoryManager } from '../src/modules/core/inventory/InventoryManager.js';
 import {
     applyModelOrientationToEntity,
@@ -89,6 +92,54 @@ test('generic MIME declarations fall back to the filename', () => {
     assert.equal(resolveMimeType(null, 'restored.pdf'), 'application/pdf');
     assert.equal(resolveMimeType('image/custom', 'photo.png'), 'image/custom');
     assert.equal(resolveMimeType('text/plain; charset=utf-8', 'notes.txt'), 'text/plain');
+});
+
+test('flat media preference only authors new image and PDF rotations', () => {
+    const rotations = [];
+    const getRotation = (position, options) => {
+        rotations.push({ position, options });
+        return { x: -Math.PI / 2, y: 0, z: 0 };
+    };
+    const image = { name: 'photo.png', mimeType: 'image/png', position: { x: 1, y: 2, z: 3 } };
+    const pdf = { name: 'scan.pdf', mimeType: 'application/octet-stream', position: { x: 4, y: 5, z: 6 } };
+
+    assert.deepEqual(applyMediaSpawnOrientation(image, 'core:file', {
+        spawnFlat: true,
+        getRotation
+    }), {
+        ...image,
+        rotation: { x: -Math.PI / 2, y: 0, z: 0 }
+    });
+    assert.deepEqual(applyMediaSpawnOrientation(pdf, 'core:file', {
+        spawnFlat: true,
+        getRotation
+    }), {
+        ...pdf,
+        rotation: { x: -Math.PI / 2, y: 0, z: 0 }
+    });
+    assert.deepEqual(rotations, [
+        { position: image.position, options: { flat: true } },
+        { position: pdf.position, options: { flat: true } }
+    ]);
+
+    const authored = { ...image, rotation: { x: 0.1, y: 0.2, z: 0.3 } };
+    assert.equal(applyMediaSpawnOrientation(authored, 'core:file', {
+        spawnFlat: true,
+        getRotation
+    }), authored);
+    assert.equal(applyMediaSpawnOrientation(image, 'core:file', {
+        spawnFlat: false,
+        getRotation
+    }), image);
+    const video = { name: 'clip.mp4' };
+    assert.equal(applyMediaSpawnOrientation(video, 'core:file', {
+        spawnFlat: true,
+        getRotation
+    }), video);
+    assert.equal(applyMediaSpawnOrientation(image, 'core:cube', {
+        spawnFlat: true,
+        getRotation
+    }), image);
 });
 
 test('only videos and GIFs expose animation looping', () => {
@@ -612,6 +663,42 @@ test('new image meshes stand upright at zero entity rotation', () => {
     const normal = new THREE.Vector3(0, 0, 1)
         .applyQuaternion(entity.imagePlane.getWorldQuaternion(new THREE.Quaternion()));
     assert.ok(normal.distanceTo(new THREE.Vector3(0, 0, 1)) < 1e-12);
+});
+
+test('new PDF meshes stand upright at zero entity rotation', async () => {
+    const entity = Object.create(FileEntity.prototype);
+    entity.data = { name: 'document.pdf', mimeType: 'application/pdf' };
+
+    const group = await entity.createMeshForType('application/pdf');
+    group.updateMatrixWorld(true);
+    const slab = group.children[0];
+    const header = group.children[1];
+
+    assert.equal(slab.geometry.parameters.width, 0.5);
+    assert.equal(slab.geometry.parameters.height, 0.7);
+    assert.equal(slab.geometry.parameters.depth, 0.02);
+    assert.deepEqual(header.position.toArray(), [0, 0.28, 0.015]);
+});
+
+test('inventory drag-outs spawn three metres in front of the camera', () => {
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(2, 4, 6);
+    camera.lookAt(-1, 1, 0);
+    camera.updateMatrixWorld(true);
+    const manager = new InventoryManager({
+        modules: { get: (id) => id === 'core.scene' ? { camera } : null }
+    });
+    const expected = camera.position.clone().addScaledVector(
+        camera.getWorldDirection(new THREE.Vector3()),
+        3
+    );
+
+    assert.deepEqual(manager.dropPosition(0, 0), {
+        x: expected.x,
+        y: Math.max(expected.y, 0.5),
+        z: expected.z
+    });
+    assert.deepEqual(manager.dropPosition(9999, -9999), manager.dropPosition(0, 0));
 });
 
 test('hot reload refreshes the complete GIF preview lifecycle surface', () => {

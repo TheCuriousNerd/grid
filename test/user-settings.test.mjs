@@ -55,6 +55,7 @@ test('getUserSettings upgrades missing defaults without replacing saved or unkno
 
     assert.equal(settings.cameraFov, 92);
     assert.equal(settings.walkMode, false);
+    assert.equal(settings.spawnImagesAndPdfsFlat, false);
     assert.equal(settings.extensionPreference, 'kept');
     assert.equal(writes.length, 1);
     assert.deepEqual(writes[0], settings);
