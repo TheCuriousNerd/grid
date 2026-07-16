@@ -1319,6 +1319,7 @@ export class SpaceManager {
                 // Hide the current context only after the signed snapshot has
                 // passed all non-destructive validation.
                 const previousActiveLayer = this.activeLayer;
+                const previousContext = { ...this.context };
                 if (previousActiveLayer >= 0) {
                     this._stagePersistedLayerSnapshot(previousActiveLayer);
                     await this._persistState();
@@ -1335,7 +1336,9 @@ export class SpaceManager {
                 });
                 if (!replaced) {
                     this.activeLayer = previousActiveLayer;
+                    this.context = previousContext;
                     this._setLayerVisibility(previousActiveLayer, true);
+                    this._refreshPendingEntityVisibility();
                     return false;
                 }
 
@@ -1346,7 +1349,40 @@ export class SpaceManager {
                         // A large ingest can finish while that construction is
                         // awaiting async entity work, so take the same stable
                         // flush/release path used by personal layer switches.
-                        await this._releaseLayerRuntime(previousActiveLayer);
+                        try {
+                            await this._releaseLayerRuntime(previousActiveLayer);
+                        } catch (error) {
+                            // The remote runtime is not committed until the
+                            // previous personal layer is durably released. A
+                            // live-phase write failure leaves that runtime in
+                            // memory; a later queued-write failure leaves its
+                            // complete staged snapshot. Roll back either form.
+                            try {
+                                await this.unloadLayer(VISITING_LAYER);
+                            } catch (rollbackError) {
+                                console.error('[Spaces] Failed to discard remote entry after release error:', rollbackError);
+                            }
+                            this.activeLayer = previousActiveLayer;
+                            this.context = previousContext;
+                            if (this.layerEntities.has(previousActiveLayer)) {
+                                this._setLayerVisibility(previousActiveLayer, true);
+                            } else {
+                                const previousSnapshot = this._getPersistedLayerSnapshot(previousActiveLayer);
+                                if (previousSnapshot) {
+                                    try {
+                                        await this._loadSnapshotIntoLayer(
+                                            previousSnapshot,
+                                            previousActiveLayer,
+                                            { isRemote: false }
+                                        );
+                                    } catch (rollbackError) {
+                                        console.error('[Spaces] Failed to restore personal layer after release error:', rollbackError);
+                                    }
+                                }
+                            }
+                            this._refreshPendingEntityVisibility();
+                            throw error;
+                        }
                     } else {
                         await this.unloadLayer(previousActiveLayer);
                     }
