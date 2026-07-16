@@ -7,6 +7,7 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 
 const MODEL_FORMATS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx']);
+const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
 
 // Model parsers can expand a compact source file into substantially larger CPU
 // and GPU allocations. File objects and Model components share these guards so
@@ -117,6 +118,10 @@ export async function parseModelAsset(blob, meta = {}) {
             new GLTFLoader().load(url, resolve, undefined, reject);
         });
         if (!gltf?.scene) throw new Error('The glTF asset did not contain a scene');
+        // GLTFLoader returns animation clips beside the scene. Preserve them
+        // on the Object3D root so cached templates, SkeletonUtils clones, file
+        // entities, and Model components all expose the same animation source.
+        gltf.scene.animations = Array.isArray(gltf.animations) ? gltf.animations : [];
         return gltf.scene;
     } finally {
         URL.revokeObjectURL(url);
@@ -151,11 +156,43 @@ export function cloneModelAsset(model) {
 }
 
 /**
+ * Material / Surface components temporarily replace mesh material pointers
+ * with private clones. Model disposal can race the component's next frame when
+ * an attached model is rebuilt, so unwrap those clones before deciding which
+ * resources the model owns. The symbol avoids serializing runtime pointers.
+ */
+export function unwrapMaterialSurfaceOverrides(model) {
+    const disposed = new Set();
+    model?.traverse?.((object) => {
+        const source = Array.isArray(object.material)
+            ? object.material
+            : object.material ? [object.material] : [];
+        if (!source.some((material) => material?.[MATERIAL_SURFACE_ORIGINAL])) return;
+        const restored = source.map((material) => {
+            let current = material;
+            while (current?.[MATERIAL_SURFACE_ORIGINAL]) {
+                const override = current;
+                current = override[MATERIAL_SURFACE_ORIGINAL];
+                delete override[MATERIAL_SURFACE_ORIGINAL];
+                if (!disposed.has(override)) {
+                    disposed.add(override);
+                    override.dispose?.();
+                }
+            }
+            return current;
+        });
+        object.material = Array.isArray(object.material) ? restored : restored[0];
+    });
+    return disposed.size;
+}
+
+/**
  * Release resources unique to a leased clone without touching geometry or
  * textures shared by the cached parsed template.
  */
 export function disposeModelAssetInstance(model) {
     if (!model) return;
+    unwrapMaterialSurfaceOverrides(model);
     const materials = new Set();
     const boneTextures = new Set();
     model.traverse?.((object) => {
@@ -209,6 +246,7 @@ function disposeTextureValue(value, textures, visited) {
  */
 export function disposeModelAsset(model) {
     if (!model) return;
+    unwrapMaterialSurfaceOverrides(model);
     const geometries = new Set();
     const materials = new Set();
     const textures = new Set();

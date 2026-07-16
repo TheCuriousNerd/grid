@@ -1,0 +1,194 @@
+function templateIcon(type) {
+    return {
+        'core:cube': '⬛',
+        'core:sphere': '⚪',
+        'core:pyramid': '🔺',
+        'core:file': '📄',
+        'core:directory': '📁'
+    }[type] || '🔷';
+}
+
+export class ObjectTemplatePane {
+    constructor(grid, manager) {
+        this.grid = grid;
+        this.manager = manager;
+        this.placements = new Set();
+    }
+
+    build() {
+        const pane = document.createElement('div');
+        pane.className = 'ginv-pane ginv-template-pane';
+        pane.setAttribute('role', 'tabpanel');
+        pane.hidden = true;
+        pane._templateState = { query: '' };
+
+        const toolbar = document.createElement('div');
+        toolbar.className = 'ginv-toolbar';
+        const search = document.createElement('input');
+        search.type = 'search';
+        search.className = 'ginv-search';
+        search.placeholder = 'Search templates…';
+        search.addEventListener('input', () => {
+            pane._templateState.query = search.value;
+            this.render(pane);
+        });
+        search.addEventListener('keydown', (event) => event.stopPropagation());
+        toolbar.appendChild(search);
+
+        const summary = document.createElement('div');
+        summary.className = 'ginv-local-summary';
+        pane._templateSummary = summary;
+
+        const list = document.createElement('div');
+        list.className = 'ginv-list ginv-grid gtemplate-list';
+        pane._templateList = list;
+        pane.append(toolbar, summary, list);
+        this.render(pane);
+        return pane;
+    }
+
+    refreshAll() {
+        for (const pane of document.querySelectorAll('.ginv-template-pane')) this.render(pane);
+    }
+
+    render(pane) {
+        const list = pane?._templateList;
+        const summary = pane?._templateSummary;
+        if (!list || !summary) return;
+        const query = String(pane._templateState?.query || '').trim().toLocaleLowerCase();
+        const templates = this.manager.list()
+            .filter((template) => !query || [template.name, template.type]
+                .some((value) => String(value || '').toLocaleLowerCase().includes(query)))
+            .sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0));
+        summary.textContent = query
+            ? `${templates.length} of ${this.manager.templates.length} templates`
+            : `${templates.length} template${templates.length === 1 ? '' : 's'} · Right-click an object to save it`;
+        list.replaceChildren();
+        if (!templates.length) {
+            const empty = document.createElement('div');
+            empty.className = 'ginv-empty';
+            empty.textContent = query
+                ? `No templates match “${pane._templateState.query.trim()}”`
+                : 'No object templates yet. Right-click an object and choose Save as Template.';
+            list.appendChild(empty);
+            return;
+        }
+        for (const template of templates) list.appendChild(this._card(template));
+    }
+
+    _card(template) {
+        const card = document.createElement('div');
+        card.className = 'ginv-tile gtemplate-card';
+        card.tabIndex = 0;
+        card.style.cssText = 'position:relative;min-height:90px;justify-content:center;padding-bottom:8px;';
+
+        const icon = document.createElement('div');
+        icon.className = 'ginv-icon';
+        icon.textContent = templateIcon(template.type);
+        const name = document.createElement('div');
+        name.className = 'ginv-name gtemplate-name';
+        name.textContent = template.name;
+        name.title = template.name;
+        const kind = document.createElement('div');
+        kind.className = 'ginv-sub';
+        const externalCount = template.externalTargets?.length || 0;
+        kind.textContent = template.type.replace(/^core:/, '') +
+            (externalCount ? ` · ${externalCount} external link${externalCount === 1 ? '' : 's'}` : '');
+        if (externalCount) {
+            kind.style.color = '#fbbf24';
+            kind.title = 'External object targets are preserved and may be unresolved in another space';
+        }
+        const place = document.createElement('button');
+        place.type = 'button';
+        place.className = 'ginv-btn';
+        place.textContent = 'Place';
+        place.style.marginTop = '4px';
+        place.addEventListener('click', (event) => {
+            event.stopPropagation();
+            // The second click in a pointer double-click must not place a
+            // duplicate. Keyboard activation reports detail 0 and remains
+            // available.
+            if (event.detail > 1) return;
+            void this._place(template);
+        });
+        place.addEventListener('dblclick', (event) => event.stopPropagation());
+        place.addEventListener('keydown', (event) => event.stopPropagation());
+        card.append(icon, name, kind, place);
+        card.addEventListener('dblclick', (event) => {
+            if (event.target === card || !event.target?.closest?.('button, input')) {
+                void this._place(template);
+            }
+        });
+        card.addEventListener('keydown', (event) => {
+            if (event.target === card && event.key === 'Enter') void this._place(template);
+        });
+        card.addEventListener('contextmenu', (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            this.grid.modules.get('core.ui')?.api?.showContextMenu?.(
+                event.clientX,
+                event.clientY,
+                [
+                    { header: template.name },
+                    { label: 'Place in Space', icon: '✥', action: () => this._place(template) },
+                    { label: 'Rename', icon: '✏️', action: () => this._beginRename(card, template) },
+                    { separator: true },
+                    {
+                        label: 'Delete Template',
+                        icon: '🗑',
+                        action: () => this._delete(template)
+                    }
+                ],
+                { templateId: template.id }
+            );
+        });
+        return card;
+    }
+
+    async _place(template) {
+        if (this.placements.has(template.id)) return;
+        this.placements.add(template.id);
+        try {
+            const entity = await this.manager.instantiate(template.id);
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                entity ? `Placed ${template.name}` : `Could not place ${template.name}`,
+                2500
+            );
+        } catch (error) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                error?.message || 'Could not place object template', 3500);
+        } finally {
+            this.placements.delete(template.id);
+        }
+    }
+
+    _beginRename(card, template) {
+        const name = card.querySelector('.gtemplate-name');
+        if (!name) return;
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'ginv-rename';
+        input.value = template.name;
+        name.replaceWith(input);
+        let finished = false;
+        const finish = async (save) => {
+            if (finished) return;
+            finished = true;
+            if (save) await this.manager.rename(template.id, input.value);
+            else this.refreshAll();
+        };
+        input.addEventListener('keydown', (event) => {
+            event.stopPropagation();
+            if (event.key === 'Enter') void finish(true);
+            if (event.key === 'Escape') void finish(false);
+        });
+        input.addEventListener('blur', () => void finish(true));
+        input.focus();
+        input.select();
+    }
+
+    async _delete(template) {
+        if (!window.confirm(`Delete the template “${template.name}”?`)) return;
+        await this.manager.remove(template.id);
+    }
+}

@@ -9,6 +9,10 @@ import { UndoHistory } from './UndoHistory.js';
 import { createFileDataView } from './FileDataView.js';
 import { ComponentEditor } from './ComponentEditor.js';
 import {
+    DEFAULT_OBJECT_ROTATION_SPEED,
+    normalizeObjectRotationSpeed
+} from '../entities/Entity.js';
+import {
     applyModelOrientationToEntity,
     getModelOrientationCorrection,
     getPortableModelUpAxis,
@@ -232,8 +236,15 @@ export class WorldInteractions {
         this.grid.modules.on('entity:spawned', ({ entity }) => {
             if (entity?.id) this._refreshPropertiesWindows(entity.id);
         });
-        this.grid.modules.on('entity:changed', ({ id, entity }) => {
+        this.grid.modules.on('entity:changed', ({ id, entity, reason }) => {
             if (id) this._syncPropertiesWindowTitles(id, entity);
+            // Remote commits arrive after the peer releases a transform, so
+            // refreshing the ordinary Properties tab here is both useful and
+            // bounded. Local property controls refresh themselves only when a
+            // different surface (such as the context menu) changes their state.
+            if (id && reason === 'remote-transform') {
+                this._refreshPropertiesWindows(id, 'Properties');
+            }
         });
         this.grid.modules.on('file:autoplay-state-changed', ({ entityId }) => {
             if (entityId) this._refreshPropertiesWindows(entityId);
@@ -509,7 +520,26 @@ export class WorldInteractions {
     }
 
     // --- Duplicate (Ctrl+D on the selection, or via Alt+drag) ---
-    _cloneData(entity, offset = { x: 0, y: 0, z: 0 }) {
+    _remapDirectComponentObjectIds(components, entityIdMap) {
+        if (!Array.isArray(components) || !(entityIdMap instanceof Map)) return false;
+        let changed = false;
+        for (const component of components) {
+            if (!component?.properties) continue;
+            const key = component.type === 'parent-attachment'
+                ? 'parentObjectId'
+                : component.type === 'portal-spawn'
+                    ? 'targetObjectId'
+                    : null;
+            if (!key) continue;
+            const objectId = String(component.properties[key] || '').trim();
+            if (!objectId || objectId === 'self' || !entityIdMap.has(objectId)) continue;
+            component.properties[key] = entityIdMap.get(objectId);
+            changed = true;
+        }
+        return changed;
+    }
+
+    _cloneData(entity, offset = { x: 0, y: 0, z: 0 }, entityIdMap = null) {
         const data = JSON.parse(JSON.stringify(entity.data || {}));
         delete data.id;
         delete data.owner; // duplicate belongs to whoever made it
@@ -524,6 +554,7 @@ export class WorldInteractions {
             // the copied collection must continue to point at one another.
             data.components = this.grid.modules.get('core.components')?.api
                 ?.cloneComponents?.(data.components) || data.components;
+            this._remapDirectComponentObjectIds(data.components, entityIdMap);
         }
         data.position = {
             x: entity.position.x + offset.x,
@@ -538,18 +569,49 @@ export class WorldInteractions {
     async _duplicateEntities(targets, offset) {
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
-        const spawned = [];
+        const components = this.grid.modules.get('core.components');
         // Generated views (module-chip info files) have memory-only bytes;
         // a copy would be a permanently unopenable husk.
         targets = targets.filter((t) => !t.data?.generated);
+        const plannedIdBySource = new Map();
+        const reservedIds = new Set();
         for (const target of targets) {
-            const copy = await entities?.api?.spawn?.(target.type, this._cloneData(target, offset));
+            let plannedId;
+            do {
+                plannedId = crypto.randomUUID();
+            } while (reservedIds.has(plannedId) || entities?.api?.get?.(plannedId));
+            reservedIds.add(plannedId);
+            plannedIdBySource.set(target.id, plannedId);
+        }
+
+        const records = [];
+        for (const target of targets) {
+            const data = this._cloneData(target, offset, plannedIdBySource);
+            data.id = plannedIdBySource.get(target.id);
+            const copy = await entities?.api?.spawn?.(target.type, data);
             if (copy) {
-                spaces?.api?.commitEntityTransform?.(copy.id);
-                spawned.push(copy);
+                records.push({ sourceId: target.id, copy });
             }
         }
-        return spawned;
+
+        // Spawn hooks are allowed to rewrite data.id, and an individual spawn
+        // may fail. Repair planned attachment targets against the IDs that
+        // actually landed; a missing copied parent falls back to the original
+        // rather than leaving the child attached to a nonexistent UUID.
+        const actualIdBySource = new Map(records.map(({ sourceId, copy }) => [sourceId, copy.id]));
+        const finalIdByPlanned = new Map();
+        for (const [sourceId, plannedId] of plannedIdBySource) {
+            finalIdByPlanned.set(plannedId, actualIdBySource.get(sourceId) || sourceId);
+        }
+        for (const { copy } of records) {
+            const remapped = this._remapDirectComponentObjectIds(
+                copy.data?.components,
+                finalIdByPlanned
+            );
+            if (remapped) components?.api?.reconcileObject?.(copy);
+            spaces?.api?.commitEntityTransform?.(copy.id);
+        }
+        return records.map(({ copy }) => copy);
     }
 
     async _duplicateSelection() {
@@ -605,6 +667,12 @@ export class WorldInteractions {
                 icon: '📋',
                 disabled: !canSpawn,
                 action: () => this._pasteFromClipboard(point)
+            },
+            { separator: true },
+            {
+                label: 'Object Templates…',
+                icon: '📦',
+                action: () => this.grid.modules.get('core.inventory')?.api?.openTemplates?.()
             }
         ];
 
@@ -719,6 +787,7 @@ export class WorldInteractions {
             // data.state is upgraded asynchronously when bytes exist in the
             // persistent store, so it survives restarts (memory blobs don't).
             const isLocal = entity.data?.state === 'local';
+            const canPreview = getFileDoubleClickActions(entity).includes('viewer');
             if (isLocal && entity.isMediaFile?.()) {
                 const playing = entity.isMediaPlaying?.();
                 items.push({
@@ -727,13 +796,36 @@ export class WorldInteractions {
                     action: () => entity.togglePlayback?.()
                 });
             }
-            items.push({
-                label: isLocal ? 'Open' : 'Download',
-                icon: isLocal ? '📄' : '⬇️',
-                // This is an explicit action, independent of the object's
-                // configured/default double-click behavior.
-                action: () => entity.open?.()
-            });
+            if (canPreview) {
+                items.push({
+                    label: 'Open',
+                    icon: is3DModelFileEntity(entity) ? '🧊' : '🖼️',
+                    // Keep this explicit action independent of the object's
+                    // configured/default double-click behavior. Open in the
+                    // managed desktop viewer first; its standard cube control
+                    // can place the preview into 3D afterward.
+                    action: () => this.grid.modules.emit?.('file:open-viewer', {
+                        entityId: entity.id
+                    })
+                });
+                // Inline previews can still refuse oversized or malformed
+                // content. Keep the OS path available under an explicit label
+                // without overloading the in-space Open action.
+                items.push({
+                    label: isLocal ? 'Open Externally' : 'Download & Open Externally',
+                    icon: isLocal ? '🌐' : '⬇️',
+                    action: () => entity.open?.()
+                });
+            } else {
+                // Formats without an in-app preview keep their existing OS
+                // fallback, but label it explicitly so "Open" never silently
+                // leaves Grid.
+                items.push({
+                    label: isLocal ? 'Open Externally' : 'Download & Open Externally',
+                    icon: isLocal ? '🌐' : '⬇️',
+                    action: () => entity.open?.()
+                });
+            }
         }
 
         if (entity.type === 'core:directory') {
@@ -789,7 +881,28 @@ export class WorldInteractions {
             });
         }
 
-        items.push(
+        if (inventoryApi?.createObjectTemplate) {
+            items.push({
+                label: 'Save as Template',
+                icon: '📦',
+                disabled: !(inventoryApi.canCreateObjectTemplate?.(entity) ?? false),
+                action: async () => {
+                    try {
+                        const template = await this.grid.modules.get('core.inventory')?.api
+                            ?.createObjectTemplate?.(entity.id);
+                        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                            `Saved “${template?.name || entity.data?.name || 'Object'}” to Templates`,
+                            2800
+                        );
+                    } catch (error) {
+                        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                            error?.message || 'Could not save object template', 3500);
+                    }
+                }
+            });
+        }
+
+        const editItems = [
             {
                 label: 'Move',
                 icon: '✥',
@@ -814,21 +927,36 @@ export class WorldInteractions {
                 submenu: this._transformMenuItems(entity, canModify)
             },
             {
+                label: entity.data?.movementLocked
+                    ? 'Unlock Drag Movement'
+                    : 'Lock Drag Movement',
+                icon: entity.data?.movementLocked ? '🔓' : '🔒',
+                disabled: !canModify,
+                action: () => this._setEntityMovementLocked(
+                    entity, entity.data?.movementLocked !== true)
+            },
+            {
                 label: 'Clone',
                 icon: '⧉',
                 disabled: !canSpawn,
                 action: () => this._clone(entity)
             }
-        );
+        ];
 
         if (entity.nameTag) {
-            items.push({
+            editItems.push({
                 label: 'Rename',
                 icon: '✏️',
                 disabled: !canModify,
                 action: () => this._beginRename(entity, screenX, screenY)
             });
         }
+
+        items.push({
+            label: 'Edit',
+            icon: '✏️',
+            submenu: editItems
+        });
 
         items.push(
             {
@@ -974,7 +1102,8 @@ export class WorldInteractions {
 
         // Movement is smoothed, so discard pre-teleport momentum rather than
         // letting it immediately slide the player away from the destination.
-        scene.velocity?.set?.(0, 0, 0);
+        if (scene.api?.resetMovement) scene.api.resetMovement();
+        else scene.velocity?.set?.(0, 0, 0);
         if (scene.freeLookDelta) {
             scene.freeLookDelta.x = 0;
             scene.freeLookDelta.y = 0;
@@ -991,12 +1120,17 @@ export class WorldInteractions {
     }
 
     async spawnEntity(type, position) {
+        return await this.spawnEntityFromData(type, { position }, 'spawn');
+    }
+
+    async spawnEntityFromData(type, data, historyLabel = 'spawn') {
         if (!this._canLocally('entity:spawn')) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 'You do not have permission to spawn entities here', 2500);
             return null;
         }
 
+        const position = data?.position;
         const coordinates = [position?.x, position?.y, position?.z];
         if (typeof type !== 'string' || !type.trim()
             || !coordinates.every((value) => typeof value === 'number' && Number.isFinite(value))) {
@@ -1006,15 +1140,13 @@ export class WorldInteractions {
         const entities = this.grid.modules.get('core.entities');
         if (!entities?.api?.spawn) return null;
 
-        const entity = await entities.api.spawn(type, {
-            position: { x: position.x, y: position.y, z: position.z }
-        });
+        const entity = await entities.api.spawn(type, data);
 
         if (!entity) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(`Could not spawn ${type}`, 2500);
             return null;
         }
-        this._pushSpawnUndo('spawn', [entity]);
+        this._pushSpawnUndo(historyLabel, [entity]);
         return entity;
     }
 
@@ -1570,10 +1702,11 @@ export class WorldInteractions {
         return `Properties — ${name || fallback}`;
     }
 
-    _refreshPropertiesWindows(entityId) {
+    _refreshPropertiesWindows(entityId, tab = null) {
         for (const win of [...(this.windowManager?.windows || [])]) {
             if (win.kind !== 'entity-properties') continue;
             if (String(win.params?.entityId) !== String(entityId)) continue;
+            if (tab && win.params?.tab !== tab) continue;
             win.refresh?.();
         }
     }
@@ -1789,6 +1922,41 @@ export class WorldInteractions {
             undo: () => this._applyModelOrientationState(entity.id, before),
             redo: () => this._applyModelOrientationState(entity.id, after)
         });
+    }
+
+    _setEntityMovementLocked(entity, locked, { refresh = true } = {}) {
+        if (!entity?.data || !this._canLocally('entity:modify', entity.data.owner)) {
+            return false;
+        }
+
+        const next = locked === true;
+        if ((entity.data.movementLocked === true) === next) return true;
+        entity.data.movementLocked = next;
+
+        // Expanded-folder children are transient views. Mirror the lock into
+        // their durable child record and commit the outer folder. An inspector
+        // pinned to the child still needs its own refresh event.
+        const entities = this.grid.modules.get('core.entities');
+        const parent = entity.data.parentDir
+            ? entities?.api?.get?.(entity.data.parentDir)
+            : null;
+        const meta = parent?.children?.find?.((child) => child.cid === entity.data.childId);
+        if (meta) {
+            if (next) meta.movementLocked = true;
+            else delete meta.movementLocked;
+            parent._commitRoot?.();
+            this.grid.modules.emit?.('entity:changed', {
+                id: entity.id,
+                entity,
+                reason: 'movement-lock'
+            });
+            if (refresh) this._refreshPropertiesWindows(entity.id, 'Properties');
+            return true;
+        }
+
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        if (refresh) this._refreshPropertiesWindows(entity.id, 'Properties');
+        return true;
     }
 
     _buildPropertiesPane(entity) {
@@ -2187,18 +2355,92 @@ export class WorldInteractions {
             addRow('Name tag', tagBox);
         }
 
-        // Spinner: generic rotation animation, available on every object
-        const checkbox = document.createElement('input');
-        checkbox.type = 'checkbox';
-        checkbox.checked = !!entity.data.animate;
-        checkbox.disabled = !canModify;
-        checkbox.style.cursor = 'pointer';
-        checkbox.title = 'Continuously rotate this object';
-        checkbox.addEventListener('change', () => {
-            entity.data.animate = checkbox.checked;
+        // Protect deliberate layouts from accidental pickup/carry dragging.
+        // Explicit editing tools remain available so a locked object can
+        // always be repositioned without first unlocking it.
+        const movementLockBox = document.createElement('input');
+        movementLockBox.type = 'checkbox';
+        movementLockBox.checked = entity.data.movementLocked === true;
+        movementLockBox.disabled = !canModify;
+        movementLockBox.style.cursor = 'pointer';
+        movementLockBox.title =
+            'Prevent direct click-and-drag movement; Move and Transform tools remain available';
+        movementLockBox.addEventListener('change', () => {
+            this._setEntityMovementLocked(entity, movementLockBox.checked, { refresh: false });
+        });
+        addRow('Lock movement', movementLockBox);
+
+        // Original fixed-speed X+Y tumble, preserved for existing objects.
+        const spinnerBox = document.createElement('input');
+        spinnerBox.type = 'checkbox';
+        spinnerBox.checked = !!entity.data.animate;
+        spinnerBox.disabled = !canModify;
+        spinnerBox.style.cursor = 'pointer';
+        spinnerBox.title = 'Original fixed-speed X and Y tumble';
+        spinnerBox.addEventListener('change', () => {
+            entity.data.animate = spinnerBox.checked;
             commit();
         });
-        addRow('Spinner', checkbox);
+        addRow('Spinner', spinnerBox);
+
+        // Authored Y-axis rotation, available on every object.
+        const rotateBox = document.createElement('input');
+        rotateBox.type = 'checkbox';
+        rotateBox.checked = !!entity.data.rotate;
+        rotateBox.disabled = !canModify;
+        rotateBox.style.cursor = 'pointer';
+        rotateBox.title = 'Continuously rotate this object around its Y axis';
+        rotateBox.addEventListener('change', () => {
+            entity.data.rotate = rotateBox.checked;
+            commit();
+        });
+        addRow('Rotate Y', rotateBox);
+
+        const rotateSpeed = document.createElement('input');
+        rotateSpeed.type = 'range';
+        rotateSpeed.min = '0';
+        rotateSpeed.max = '360';
+        rotateSpeed.step = '5';
+        rotateSpeed.disabled = !canModify;
+        rotateSpeed.style.cssText = 'flex:1;min-width:0;cursor:pointer;';
+        rotateSpeed.title = 'Y-axis rotation speed in degrees per second';
+
+        const rotateSpeedNumber = document.createElement('input');
+        rotateSpeedNumber.type = 'number';
+        rotateSpeedNumber.min = '0';
+        rotateSpeedNumber.max = '1440';
+        rotateSpeedNumber.step = '5';
+        rotateSpeedNumber.disabled = !canModify;
+        rotateSpeedNumber.title = 'Y-axis rotation speed in degrees per second (0–1440)';
+        rotateSpeedNumber.style.cssText =
+            'width:52px;flex-shrink:0;box-sizing:border-box;text-align:right;background:#222;' +
+            'color:#eee;border:1px solid #555;border-radius:3px;padding:2px 4px;' +
+            'font-variant-numeric:tabular-nums;';
+
+        const syncRotateSpeed = () => {
+            const value = normalizeObjectRotationSpeed(entity.data.rotationSpeed);
+            rotateSpeed.value = String(Math.min(360, value));
+            rotateSpeedNumber.value = String(Math.round(value * 100) / 100);
+        };
+        const applyRotateSpeed = (value) => {
+            entity.data.rotationSpeed = normalizeObjectRotationSpeed(value);
+            syncRotateSpeed();
+        };
+        rotateSpeed.addEventListener('input', () => applyRotateSpeed(rotateSpeed.value));
+        rotateSpeed.addEventListener('change', commit);
+        rotateSpeedNumber.addEventListener('change', () => {
+            applyRotateSpeed(rotateSpeedNumber.value || DEFAULT_OBJECT_ROTATION_SPEED);
+            commit();
+        });
+        rotateSpeedNumber.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') rotateSpeedNumber.blur();
+            event.stopPropagation();
+        });
+        syncRotateSpeed();
+        const speedUnit = document.createElement('span');
+        speedUnit.textContent = '°/s';
+        speedUnit.style.cssText = 'color:#999;white-space:nowrap;';
+        addRow('Y speed', rotateSpeed, rotateSpeedNumber, speedUnit);
 
         // Bobbing: subtle vertical hover (files/directories default on)
         const bobBox = document.createElement('input');
@@ -2517,32 +2759,34 @@ export class WorldInteractions {
         return `${owner.slice(0, 12)}…`;
     }
 
-    // --- In-space file viewer window ---
+    // --- Managed file viewer window ---
     _openFileViewer(target) {
         if (!this.windowManager) return;
         const params = normalizeFileViewerTarget(target);
         if (!params) return;
 
+        const matchesTarget = (w) =>
+            (params.entityId && w.params?.entityId === params.entityId) ||
+            (params.localFile && w.params?.localFile?.hash === params.localFile.hash);
+
         // One desktop viewer per file: re-invoking focuses it.
         const existing = [...this.windowManager.windows].find(
-            (w) => w.kind === 'file-viewer' && !w.entityId && (
-                (params.entityId && w.params?.entityId === params.entityId) ||
-                (params.localFile && w.params?.localFile?.hash === params.localFile.hash)
-            ));
+            (w) => w.kind === 'file-viewer' && !w.entityId && matchesTarget(w));
         if (existing) {
             existing.activate();
-            return;
+            return existing;
         }
 
         const options = this._buildFileViewerOptions(params);
         if (!options) return;
-        this.windowManager.create({
+        const win = this.windowManager.create({
             ...options,
             x: Math.max(24, Math.round(window.innerWidth / 2 - (options.width || 480) / 2)),
             y: 60,
             kind: 'file-viewer',
             params
         });
+        return win;
     }
 
     _buildFileViewerOptions(target) {
@@ -3391,9 +3635,6 @@ export class WorldInteractions {
             return;
         }
 
-        const scene = this.grid.modules.get('core.scene');
-        if (!scene?.camera) return;
-
         // Grabbing a selected entity drags the whole selection along,
         // keeping relative offsets; grabbing anything else drops the
         // selection and drags just that entity.
@@ -3403,6 +3644,23 @@ export class WorldInteractions {
         } else {
             this._clearSelection();
         }
+
+        // The lock is deliberately narrow: it blocks pickup/carry dragging,
+        // but not explicit Move/Transform tools. In a mixed selection, locked
+        // members stay anchored while the unlocked members can still move.
+        if (entity.data?.movementLocked === true) {
+            if (entity.type === 'core:file' && entity.isMediaFile?.()) {
+                this._watchMediaToggleClick(entity, screenX, screenY);
+            }
+            return;
+        }
+        group = group.filter((member) =>
+            member.data?.movementLocked !== true
+            && this._canLocally('entity:modify', member.data?.owner));
+        if (!group.length) return;
+
+        const scene = this.grid.modules.get('core.scene');
+        if (!scene?.camera) return;
 
         // Alt+drag drags off copies: the originals stay put and the drag
         // carries freshly spawned duplicates. A plain Alt+click (drag never
@@ -3818,6 +4076,7 @@ export class WorldInteractions {
             name: data.name || (entity.type === 'core:directory' ? 'Folder' : 'File'),
             isDirectory: entity.type === 'core:directory'
         };
+        if (data.movementLocked === true) meta.movementLocked = true;
         if (meta.isDirectory) {
             meta.origin = data.origin || 'imported';
             meta.children = JSON.parse(JSON.stringify(data.children || []));

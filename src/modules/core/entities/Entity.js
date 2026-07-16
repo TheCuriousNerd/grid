@@ -1,5 +1,19 @@
 import * as THREE from 'three';
 
+export const DEFAULT_OBJECT_ROTATION_SPEED = 60;
+export const MAX_OBJECT_ROTATION_SPEED = 1440;
+
+export function normalizeObjectRotationSpeed(value) {
+    const numeric = Number(value);
+    if (!Number.isFinite(numeric)) return DEFAULT_OBJECT_ROTATION_SPEED;
+    return Math.min(MAX_OBJECT_ROTATION_SPEED, Math.max(0, numeric));
+}
+
+function finiteTransformNumber(value, fallback) {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? numeric : fallback;
+}
+
 export class Entity {
     constructor(id, type, data = {}, moduleManager) {
         this.id = id;
@@ -10,7 +24,11 @@ export class Entity {
         // Position/Rotation/Scale
         this.position = new THREE.Vector3(data.position?.x || 0, data.position?.y || 0, data.position?.z || 0);
         this.rotation = new THREE.Euler(data.rotation?.x || 0, data.rotation?.y || 0, data.rotation?.z || 0);
-        this.scale = new THREE.Vector3(data.scale?.x || 1, data.scale?.y || 1, data.scale?.z || 1);
+        this.scale = new THREE.Vector3(
+            finiteTransformNumber(data.scale?.x, 1),
+            finiteTransformNumber(data.scale?.y, 1),
+            finiteTransformNumber(data.scale?.z, 1)
+        );
 
         // Three.js object
         this.mesh = null;
@@ -36,11 +54,20 @@ export class Entity {
     }
 
     onUpdate(deltaTime) {
-        // Spinner: generic rotation animation, toggleable per object in the
-        // Properties panel (data.animate).
+        // Preserve the original Spinner behavior: tumble around X and Y at a
+        // fixed one radian per second. Existing saved `animate` flags keep
+        // exactly the behavior they had before authored rotation speed existed.
         if (this.data.animate) {
             this.rotation.x += deltaTime;
             this.rotation.y += deltaTime;
+        }
+
+        // The new general Rotate control is a separate, authored Y-axis spin.
+        // Store speed in degrees/second so the Properties value is readable.
+        if (this.data.rotate) {
+            this.rotation.y += THREE.MathUtils.degToRad(
+                normalizeObjectRotationSpeed(this.data.rotationSpeed)
+            ) * deltaTime;
         }
 
         // Sync mesh transform

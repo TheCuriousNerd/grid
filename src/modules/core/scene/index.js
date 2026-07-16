@@ -1,8 +1,16 @@
 import * as THREE from 'three';
+import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
 
 export const DEFAULT_CAMERA_FOV = 75;
 export const MIN_CAMERA_FOV = 30;
 export const MAX_CAMERA_FOV = 120;
+export const DEFAULT_WALK_EYE_HEIGHT = 1.7;
+export const WALK_DOUBLE_TAP_MS = 300;
+export const WALK_JUMP_SPEED = 5.5;
+export const WALK_GRAVITY = -16;
+export const WALK_MAX_PHYSICS_DELTA = 0.1;
+export const WALK_PLAYER_RADIUS = 0.3;
+export const WALK_STEP_HEIGHT = 0.45;
 
 export const DEFAULT_SCENE_BACKGROUND_COLOR = '#111111';
 export const DEFAULT_SCENE_LIGHTING = Object.freeze({
@@ -13,9 +21,272 @@ export const DEFAULT_SCENE_LIGHTING = Object.freeze({
     directionalIntensity: 1.6,
     directionalPosition: Object.freeze({ x: 8, y: 14, z: 6 })
 });
+export const DEFAULT_SCENE_GRID = Object.freeze({
+    showGrid: true,
+    centerLineColor: '#444444',
+    gridLineColor: '#222222',
+    showBackground: false,
+    backgroundColor: '#111111'
+});
 
 const MAX_LIGHT_INTENSITY = 100;
 const MAX_LIGHT_POSITION = 10000;
+const MAX_WALK_COLLIDER_SIZE = 10000;
+const WALK_COLLISION_EPSILON = 1e-5;
+
+function finiteWalkNumber(value, fallback, min = -Infinity, max = Infinity) {
+    const numeric = Number(value);
+    return Number.isFinite(numeric)
+        ? THREE.MathUtils.clamp(numeric, min, max)
+        : fallback;
+}
+
+/**
+ * Normalize the world-space, renderer-free collider records lent to the scene
+ * by component runtimes. These records intentionally contain only numbers and
+ * booleans: they cannot participate in raycasting or retain entity resources.
+ */
+export function normalizeWalkCollider(value = {}) {
+    const input = value && typeof value === 'object' ? value : {};
+    const shape = input.shape === 'sphere' ? 'sphere' : 'box';
+    const center = {
+        x: finiteWalkNumber(input.center?.x, 0, -MAX_WALK_COLLIDER_SIZE, MAX_WALK_COLLIDER_SIZE),
+        y: finiteWalkNumber(input.center?.y, 0, -MAX_WALK_COLLIDER_SIZE, MAX_WALK_COLLIDER_SIZE),
+        z: finiteWalkNumber(input.center?.z, 0, -MAX_WALK_COLLIDER_SIZE, MAX_WALK_COLLIDER_SIZE)
+    };
+    const normalized = {
+        shape,
+        center,
+        solid: input.solid !== false,
+        walkable: input.walkable !== false,
+        objectId: typeof input.objectId === 'string' ? input.objectId : null
+    };
+    if (shape === 'sphere') {
+        normalized.radius = finiteWalkNumber(
+            input.radius, 0.5, WALK_COLLISION_EPSILON, MAX_WALK_COLLIDER_SIZE);
+    } else {
+        normalized.halfSize = {
+            x: finiteWalkNumber(
+                input.halfSize?.x, 0.5, WALK_COLLISION_EPSILON, MAX_WALK_COLLIDER_SIZE),
+            y: finiteWalkNumber(
+                input.halfSize?.y, 0.5, WALK_COLLISION_EPSILON, MAX_WALK_COLLIDER_SIZE),
+            z: finiteWalkNumber(
+                input.halfSize?.z, 0.5, WALK_COLLISION_EPSILON, MAX_WALK_COLLIDER_SIZE)
+        };
+    }
+    return normalized;
+}
+
+function colliderVerticalRange(collider) {
+    if (collider.shape === 'sphere') {
+        return {
+            min: collider.center.y - collider.radius,
+            max: collider.center.y + collider.radius
+        };
+    }
+    return {
+        min: collider.center.y - collider.halfSize.y,
+        max: collider.center.y + collider.halfSize.y
+    };
+}
+
+function colliderSurfaceY(collider, x, z) {
+    if (!collider.walkable) return null;
+    const dx = x - collider.center.x;
+    const dz = z - collider.center.z;
+    if (collider.shape === 'sphere') {
+        const horizontalSq = dx * dx + dz * dz;
+        const radiusSq = collider.radius * collider.radius;
+        if (horizontalSq > radiusSq) return null;
+        return collider.center.y + Math.sqrt(Math.max(0, radiusSq - horizontalSq));
+    }
+    if (Math.abs(dx) > collider.halfSize.x || Math.abs(dz) > collider.halfSize.z) return null;
+    return collider.center.y + collider.halfSize.y;
+}
+
+/** Highest authored walkable surface below maxY, with the legacy y=0 floor. */
+export function computeWalkGroundY(colliders, x, z, maxY = Infinity) {
+    const numericMax = Number(maxY);
+    const ceiling = Number.isFinite(numericMax) ? numericMax : Infinity;
+    let ground = 0;
+    for (const raw of colliders || []) {
+        const collider = normalizeWalkCollider(raw);
+        const surface = colliderSurfaceY(collider, x, z);
+        if (surface === null || surface > ceiling + WALK_COLLISION_EPSILON) continue;
+        if (surface > ground) ground = surface;
+    }
+    return ground;
+}
+
+function colliderCeilingY(collider, x, z, radius) {
+    if (!collider.solid) return null;
+    const dx = x - collider.center.x;
+    const dz = z - collider.center.z;
+    if (collider.shape === 'box') {
+        if (Math.abs(dx) > collider.halfSize.x + radius
+            || Math.abs(dz) > collider.halfSize.z + radius) return null;
+        return collider.center.y - collider.halfSize.y;
+    }
+
+    // The walking user is a vertical cylinder. Find the nearest point in the
+    // player's horizontal head disc, then use the sphere's actual lower arc;
+    // expanding the sphere vertically by the player radius would make low
+    // ceilings block too early.
+    const horizontalDistance = Math.hypot(dx, dz);
+    const nearestDistance = Math.max(0, horizontalDistance - radius);
+    if (nearestDistance > collider.radius) return null;
+    return collider.center.y - Math.sqrt(Math.max(
+        0,
+        collider.radius * collider.radius - nearestDistance * nearestDistance
+    ));
+}
+
+/** Lowest solid underside crossed by an upward head movement, or null. */
+export function computeWalkCeilingY(
+    colliders,
+    x,
+    z,
+    previousHeadY,
+    nextHeadY,
+    radius = WALK_PLAYER_RADIUS
+) {
+    const start = finiteWalkNumber(previousHeadY, 0);
+    const end = finiteWalkNumber(nextHeadY, start);
+    if (end <= start + WALK_COLLISION_EPSILON) return null;
+    const playerRadius = finiteWalkNumber(radius, WALK_PLAYER_RADIUS, 0.01, 10);
+    let ceiling = Infinity;
+    for (const raw of colliders || []) {
+        const collider = normalizeWalkCollider(raw);
+        const underside = colliderCeilingY(collider, x, z, playerRadius);
+        if (underside === null
+            || underside < start - WALK_COLLISION_EPSILON
+            || underside > end + WALK_COLLISION_EPSILON) continue;
+        if (underside < ceiling) ceiling = underside;
+    }
+    return Number.isFinite(ceiling) ? ceiling : null;
+}
+
+function colliderBlocksAt(collider, x, z, feetY, headY, radius, stepHeight) {
+    if (!collider.solid) return false;
+    const range = colliderVerticalRange(collider);
+    if (headY <= range.min + WALK_COLLISION_EPSILON
+        || feetY >= range.max - WALK_COLLISION_EPSILON) return false;
+
+    const surface = collider.shape === 'box'
+        ? (collider.walkable ? range.max : null)
+        : colliderSurfaceY(collider, x, z);
+    if (surface !== null && surface <= feetY + stepHeight + WALK_COLLISION_EPSILON) {
+        return false;
+    }
+    if (collider.shape === 'sphere') {
+        return Math.hypot(x - collider.center.x, z - collider.center.z)
+            < collider.radius + radius - WALK_COLLISION_EPSILON;
+    }
+    return Math.abs(x - collider.center.x) < collider.halfSize.x + radius - WALK_COLLISION_EPSILON
+        && Math.abs(z - collider.center.z) < collider.halfSize.z + radius - WALK_COLLISION_EPSILON;
+}
+
+function colliderHorizontalPenetration(collider, x, z, feetY, headY, radius, stepHeight) {
+    if (!colliderBlocksAt(collider, x, z, feetY, headY, radius, stepHeight)) return 0;
+    if (collider.shape === 'sphere') {
+        return Math.max(0, collider.radius + radius
+            - Math.hypot(x - collider.center.x, z - collider.center.z));
+    }
+    const penetrationX = collider.halfSize.x + radius - Math.abs(x - collider.center.x);
+    const penetrationZ = collider.halfSize.z + radius - Math.abs(z - collider.center.z);
+    // Sum both horizontal overlaps so movement toward any exit face reduces
+    // the score, including when the nearest face lies on the other axis.
+    return Math.max(0, penetrationX) + Math.max(0, penetrationZ);
+}
+
+/**
+ * Resolve a horizontal walk step one axis at a time. Each axis advances in
+ * radius-sized bounded increments, so ordinary frame hitches cannot tunnel
+ * through thin bounds and the free axis can still slide along a wall.
+ */
+export function resolveWalkHorizontalMovement({
+    previous,
+    desired,
+    feetY,
+    eyeHeight = DEFAULT_WALK_EYE_HEIGHT,
+    radius = WALK_PLAYER_RADIUS,
+    stepHeight = WALK_STEP_HEIGHT
+} = {}, colliders = []) {
+    const startX = finiteWalkNumber(previous?.x, 0);
+    const startZ = finiteWalkNumber(previous?.z, 0);
+    const desiredX = finiteWalkNumber(desired?.x, startX);
+    const desiredZ = finiteWalkNumber(desired?.z, startZ);
+    const foot = finiteWalkNumber(feetY, 0);
+    const playerHeight = finiteWalkNumber(eyeHeight, DEFAULT_WALK_EYE_HEIGHT, 0.1, 100);
+    const playerRadius = finiteWalkNumber(radius, WALK_PLAYER_RADIUS, 0.01, 10);
+    const step = finiteWalkNumber(stepHeight, WALK_STEP_HEIGHT, 0, 10);
+    const normalized = [...(colliders || [])].map(normalizeWalkCollider);
+    const head = foot + playerHeight;
+
+    const advanceAxis = (start, end, sample) => {
+        const distance = Math.abs(end - start);
+        if (distance <= WALK_COLLISION_EPSILON) return { value: end, blocked: false };
+        const count = Math.min(256, Math.max(1, Math.ceil(distance / Math.max(0.05, playerRadius / 2))));
+        const initialPenetrations = normalized.map((collider) => sample(collider, start));
+        let value = start;
+        for (let index = 1; index <= count; index++) {
+            const candidate = start + (end - start) * (index / count);
+            const blocked = normalized.some((collider, colliderIndex) => {
+                const penetration = sample(collider, candidate);
+                if (penetration <= WALK_COLLISION_EPSILON) return false;
+                const initial = initialPenetrations[colliderIndex];
+                // A player who starts overlapped may move only while reducing
+                // every existing penetration. New overlaps and movement toward
+                // a collider's center remain blocked normally.
+                return initial <= WALK_COLLISION_EPSILON
+                    || penetration >= initial - WALK_COLLISION_EPSILON;
+            });
+            if (blocked) {
+                return { value, blocked: true };
+            }
+            value = candidate;
+        }
+        return { value, blocked: false };
+    };
+
+    const xResult = advanceAxis(startX, desiredX, (collider, candidate) =>
+        colliderHorizontalPenetration(
+            collider, candidate, startZ, foot, head, playerRadius, step));
+    const x = xResult.value;
+    const zResult = advanceAxis(startZ, desiredZ, (collider, candidate) =>
+        colliderHorizontalPenetration(
+            collider, x, candidate, foot, head, playerRadius, step));
+    const z = zResult.value;
+    const blockedX = xResult.blocked;
+    const blockedZ = zResult.blocked;
+
+    return { x, z, blockedX, blockedZ };
+}
+
+export function resolveWalkRuntimeState(previousState, cameraY) {
+    const hasPreviousWalkMode = typeof previousState?.walkMode === 'boolean';
+    const walkMode = hasPreviousWalkMode ? previousState.walkMode : false;
+    let walkVerticalVelocity = Number.isFinite(previousState?.walkVerticalVelocity)
+        ? previousState.walkVerticalVelocity
+        : 0;
+    let resolvedCameraY = Number.isFinite(cameraY) ? cameraY : DEFAULT_WALK_EYE_HEIGHT;
+    let walkGrounded = false;
+    if (!walkMode) {
+        walkVerticalVelocity = 0;
+    } else if (resolvedCameraY < DEFAULT_WALK_EYE_HEIGHT
+        || (resolvedCameraY <= DEFAULT_WALK_EYE_HEIGHT && walkVerticalVelocity <= 0)) {
+        resolvedCameraY = DEFAULT_WALK_EYE_HEIGHT;
+        walkVerticalVelocity = 0;
+        walkGrounded = true;
+    }
+    return {
+        hasPreviousWalkMode,
+        walkMode,
+        walkVerticalVelocity,
+        walkGrounded,
+        cameraY: resolvedCameraY
+    };
+}
 
 function parseSceneColor(value) {
     if (value?.isColor) return `#${value.getHexString()}`;
@@ -88,6 +359,87 @@ export function normalizeSceneLighting(value = {}) {
     };
 }
 
+export function normalizeSceneGrid(value = {}) {
+    const grid = value && typeof value === 'object' ? value : {};
+    return {
+        showGrid: typeof grid.showGrid === 'boolean'
+            ? grid.showGrid
+            : DEFAULT_SCENE_GRID.showGrid,
+        centerLineColor: normalizeSceneColor(
+            grid.centerLineColor, DEFAULT_SCENE_GRID.centerLineColor),
+        gridLineColor: normalizeSceneColor(
+            grid.gridLineColor, DEFAULT_SCENE_GRID.gridLineColor),
+        showBackground: typeof grid.showBackground === 'boolean'
+            ? grid.showBackground
+            : DEFAULT_SCENE_GRID.showBackground,
+        backgroundColor: normalizeSceneColor(
+            grid.backgroundColor, DEFAULT_SCENE_GRID.backgroundColor)
+    };
+}
+
+export function createSceneGridFloorMaterials() {
+    return {
+        background: new THREE.MeshBasicMaterial({
+            color: DEFAULT_SCENE_GRID.backgroundColor,
+            side: THREE.DoubleSide,
+            depthTest: true,
+            depthWrite: true,
+            polygonOffset: true,
+            polygonOffsetFactor: 2,
+            polygonOffsetUnits: 2
+        }),
+        texture: new THREE.MeshBasicMaterial({
+            color: 0xffffff,
+            side: THREE.DoubleSide,
+            transparent: true,
+            alphaTest: 0.001,
+            depthTest: true,
+            depthWrite: true,
+            polygonOffset: true,
+            polygonOffsetFactor: 1,
+            polygonOffsetUnits: 1
+        })
+    };
+}
+
+function applyGridHelperColors(helper, centerLineColor, gridLineColor) {
+    const colors = helper?.geometry?.getAttribute?.('color');
+    if (!colors || colors.itemSize !== 3 || colors.count < 4) return false;
+    const groupCount = Math.floor(colors.count / 4);
+    const centerGroup = Math.floor((groupCount - 1) / 2);
+    const center = new THREE.Color(centerLineColor);
+    const line = new THREE.Color(gridLineColor);
+    for (let group = 0; group < groupCount; group++) {
+        const color = group === centerGroup ? center : line;
+        const offset = group * 4;
+        for (let vertex = 0; vertex < 4; vertex++) {
+            colors.setXYZ(offset + vertex, color.r, color.g, color.b);
+        }
+    }
+    colors.needsUpdate = true;
+    return true;
+}
+
+function applySceneGridResources(sceneModule, value = {}) {
+    const appearance = normalizeSceneGrid(value);
+    const texture = value?.texture?.isTexture ? value.texture : null;
+    sceneModule.gridHelper.visible = appearance.showGrid;
+    applyGridHelperColors(
+        sceneModule.gridHelper,
+        appearance.centerLineColor,
+        appearance.gridLineColor
+    );
+    sceneModule.gridFloorBackground.visible = appearance.showBackground;
+    sceneModule.gridFloorBackground.material.color.set(appearance.backgroundColor);
+    const textureMaterial = sceneModule.gridFloorTexture.material;
+    if (textureMaterial.map !== texture) {
+        textureMaterial.map = texture;
+        textureMaterial.needsUpdate = true;
+    }
+    sceneModule.gridFloorTexture.visible = !!texture;
+    return appearance;
+}
+
 export function normalizeCameraFov(value, fallback = DEFAULT_CAMERA_FOV) {
     const normalizedFallback = Number.isFinite(Number(fallback))
         ? Number(fallback)
@@ -128,6 +480,11 @@ export default {
         // ownership through its own hot-reload state.
         this._lightingOwner = null;
         this._backgroundOwner = null;
+        this._gridOwner = null;
+        this.walkColliders = ctx?.previousState?.walkColliders instanceof Map
+            ? new Map(ctx.previousState.walkColliders)
+            : new Map();
+        this._walkColliderRegistryToken = {};
         this.scene.background = new THREE.Color(DEFAULT_SCENE_BACKGROUND_COLOR);
 
         // Lighting: hemisphere fill (sky/ground tint) plus a directional key
@@ -152,13 +509,54 @@ export default {
         );
         this.scene.add(this.directionalLight);
 
-        // Grid Helper
-        const gridHelper = new THREE.GridHelper(100, 100, 0x444444, 0x222222);
-        this.scene.add(gridHelper);
+        // The legacy 100x100 helper remains the no-component default. Floor
+        // resources are scene-owned and untagged so they never participate in
+        // object selection; space components only borrow them through the
+        // token-guarded API below.
+        this.gridHelper = new THREE.GridHelper(
+            100,
+            100,
+            DEFAULT_SCENE_GRID.centerLineColor,
+            DEFAULT_SCENE_GRID.gridLineColor
+        );
+        this.gridHelper.name = 'grid-scene-grid';
+        this.gridHelper.renderOrder = 0;
+        this.scene.add(this.gridHelper);
+
+        // All three layers are intentionally coplanar: unoffset grid lines are
+        // closest, the texture uses polygon offset 1, and the solid underlay
+        // uses offset 2. This remains stable when depth precision is low at
+        // shallow or distant camera angles.
+        this.gridFloorGeometry = new THREE.PlaneGeometry(100, 100);
+        const gridFloorMaterials = createSceneGridFloorMaterials();
+        this.gridFloorBackground = new THREE.Mesh(
+            this.gridFloorGeometry,
+            gridFloorMaterials.background
+        );
+        this.gridFloorBackground.name = 'grid-scene-floor-background';
+        this.gridFloorBackground.rotation.x = -Math.PI / 2;
+        this.gridFloorBackground.position.y = 0;
+        this.gridFloorBackground.renderOrder = -2;
+        this.gridFloorBackground.visible = false;
+        this.gridFloorBackground.raycast = () => {};
+        this.scene.add(this.gridFloorBackground);
+
+        this.gridFloorTexture = new THREE.Mesh(
+            this.gridFloorGeometry,
+            gridFloorMaterials.texture
+        );
+        this.gridFloorTexture.name = 'grid-scene-floor-texture';
+        this.gridFloorTexture.rotation.x = -Math.PI / 2;
+        this.gridFloorTexture.position.y = 0;
+        this.gridFloorTexture.renderOrder = -1;
+        this.gridFloorTexture.visible = false;
+        this.gridFloorTexture.raycast = () => {};
+        this.scene.add(this.gridFloorTexture);
 
         // Camera default — unless this is a hot reload, in which case the
         // player picks back up exactly where they were.
-        const prevCamera = ctx?.previousState?.camera;
+        const previousState = ctx?.previousState || null;
+        const prevCamera = previousState?.camera;
         if (prevCamera) {
             this.camera.position.copy(prevCamera.position);
             this.camera.quaternion.copy(prevCamera.quaternion);
@@ -173,18 +571,38 @@ export default {
         // avatar disc floats getPlayerPose() ahead of the camera; presence
         // and the self avatar follow that pose). Movement, picking, and
         // rendering always use this.camera in both modes.
-        this.cameraMode = ctx?.previousState?.cameraMode || 'first';
+        this.cameraMode = previousState?.cameraMode || 'first';
         this.thirdPersonDistance = 4;
-        if (!ctx?.previousState?.cameraMode || prevCamera?.fov == null) {
+        const restoredWalk = resolveWalkRuntimeState(previousState, this.camera.position.y);
+        const { hasPreviousWalkMode } = restoredWalk;
+        this.walkMode = restoredWalk.walkMode;
+        this.walkVerticalVelocity = restoredWalk.walkVerticalVelocity;
+        this.walkGrounded = restoredWalk.walkGrounded;
+        this._lastWalkUpTapAt = null;
+        this._lastWalkUpTapCode = null;
+        this._walkSettingTouched = hasPreviousWalkMode;
+        this._restoringWalkPreference = false;
+        this._walkDestroyed = false;
+
+        if (!previousState?.cameraMode || prevCamera?.fov == null || !hasPreviousWalkMode) {
             // Cold boot: restore persisted camera preferences. Hot reload keeps
             // the live values returned by onUnload instead.
             this.grid.modules.get('core.storage')?.api?.getUserSettings?.()
                 .then((s) => {
-                    if (!ctx?.previousState?.cameraMode && s?.cameraMode === 'third') {
+                    if (ctx?.signal?.aborted || this._walkDestroyed) return;
+                    if (!previousState?.cameraMode && s?.cameraMode === 'third') {
                         this.api.setCameraMode('third');
                     }
                     if (prevCamera?.fov == null) {
                         this.api.setCameraFov(s?.cameraFov, { persist: false });
+                    }
+                    if (!hasPreviousWalkMode && !this._walkSettingTouched) {
+                        this._restoringWalkPreference = true;
+                        try {
+                            this.api.setWalkMode(s?.walkMode === true, { persist: false });
+                        } finally {
+                            this._restoringWalkPreference = false;
+                        }
                     }
                 })
                 .catch(() => {});
@@ -204,6 +622,23 @@ export default {
         this.rotateSpeed = 1.5; // rad/s
         this.lookSpeed = 0.005; // rad/px — full turn in ~1250px of mouse travel
         this.velocity = new THREE.Vector3();
+        this.camera.position.y = restoredWalk.cameraY;
+
+        // Walk/jump uses the rebindable vertical-up action owned by core.input.
+        // The foreign listener is explicitly removed/rebound across dependency
+        // reloads so scene HMR never stacks gesture handlers.
+        this._walkUpHandler = (event) => this._onWalkUpAction(event);
+        this._walkSuppressedHandler = ({ action }) => {
+            if (action === 'up') this._resetWalkTapGesture();
+        };
+        this._walkInputApi = null;
+        this._bindWalkInput();
+        grid.modules.on('module:before-unload', ({ id }) => {
+            if (id === 'core.input') this._unbindWalkInput();
+        });
+        grid.modules.on('module:loaded', ({ id }) => {
+            if (id === 'core.input') this._bindWalkInput();
+        });
 
         // Raycaster for click detection
         this.raycaster = new THREE.Raycaster();
@@ -237,6 +672,7 @@ export default {
             .catch(() => {});
         grid.modules.on('settings:changed', ({ key, value }) => {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
+            if (key === 'walkMode') this.api.setWalkMode(value === true, { persist: false });
         });
         ctx.addDOMListener(document, 'pointerlockchange', () => {
             const locked = document.pointerLockElement === this.renderer.domElement;
@@ -269,6 +705,15 @@ export default {
     },
 
     onUnload(grid, { reloading } = {}) {
+        const retainedWalkColliders = reloading && this.walkColliders instanceof Map
+            ? new Map(this.walkColliders)
+            : null;
+        this._walkDestroyed = true;
+        this._unbindWalkInput?.();
+        this._walkUpHandler = null;
+        this._walkSuppressedHandler = null;
+        this._resetWalkTapGesture?.();
+
         // Flush hover state so entities (name tags) don't stay stuck in
         // their hovered look — no more hover events will ever fire from
         // this instance.
@@ -280,16 +725,39 @@ export default {
         // Canvas listeners die with the canvas; the window/document ones
         // were context-tracked and are removed by the manager.
         this.renderer?.domElement?.remove();
+        this.crosshair?.remove();
+        this.crosshair = null;
+        this.gridHelper?.removeFromParent?.();
+        this.gridHelper?.geometry?.dispose?.();
+        const gridMaterials = Array.isArray(this.gridHelper?.material)
+            ? this.gridHelper.material
+            : [this.gridHelper?.material];
+        for (const material of gridMaterials) material?.dispose?.();
+        this.gridFloorBackground?.removeFromParent?.();
+        this.gridFloorTexture?.removeFromParent?.();
+        this.gridFloorGeometry?.dispose?.();
+        this.gridFloorBackground?.material?.dispose?.();
+        if (this.gridFloorTexture?.material) {
+            // The active space runtime owns and disposes its borrowed texture.
+            this.gridFloorTexture.material.map = null;
+            this.gridFloorTexture.material.dispose?.();
+        }
+        this.gridHelper = null;
+        this.gridFloorGeometry = null;
+        this.gridFloorBackground = null;
+        this.gridFloorTexture = null;
         this.renderer?.dispose();
         // Give the GPU context back — browsers only allow a handful.
         this.renderer?.forceContextLoss?.();
-        this.crosshair?.remove();
-        this.crosshair = null;
         this.renderer = null;
         this.hemisphereLight = null;
         this.directionalLight = null;
         this._lightingOwner = null;
         this._backgroundOwner = null;
+        this._gridOwner = null;
+        this.walkColliders?.clear?.();
+        this.walkColliders = null;
+        this._walkColliderRegistryToken = null;
 
         // Live entity meshes are re-parented into the fresh scene by
         // core.entities when it sees this module load again.
@@ -301,6 +769,11 @@ export default {
                     fov: this.camera.fov,
                 },
                 cameraMode: this.cameraMode,
+                walkMode: this.walkMode === true,
+                walkVerticalVelocity: Number.isFinite(this.walkVerticalVelocity)
+                    ? this.walkVerticalVelocity
+                    : 0,
+                walkColliders: retainedWalkColliders,
             };
         }
     },
@@ -324,6 +797,92 @@ export default {
 
         toggleCameraMode() {
             return this.api.setCameraMode(this.cameraMode === 'first' ? 'third' : 'first');
+        },
+
+        getWalkMode() {
+            return this.walkMode === true;
+        },
+
+        setWalkMode(enabled, { persist = true } = {}) {
+            const next = enabled === true;
+            if (!this._restoringWalkPreference) this._walkSettingTouched = true;
+            this._resetWalkTapGesture();
+            if (next === (this.walkMode === true)) return next;
+
+            this.walkMode = next;
+            if (this.velocity) this.velocity.y = 0;
+            this.walkVerticalVelocity = 0;
+            if (next && this.camera) {
+                const groundEyeY = computeWalkGroundY(
+                    this.walkColliders?.values?.() || [],
+                    this.camera.position.x,
+                    this.camera.position.z,
+                    this.camera.position.y - DEFAULT_WALK_EYE_HEIGHT + WALK_STEP_HEIGHT
+                ) + DEFAULT_WALK_EYE_HEIGHT;
+                if (this.camera.position.y <= groundEyeY) {
+                    this.camera.position.y = groundEyeY;
+                    this.walkGrounded = true;
+                } else {
+                    // Switching to walk while flying starts a natural fall.
+                    this.walkGrounded = false;
+                }
+            } else {
+                this.walkGrounded = false;
+            }
+
+            if (persist) {
+                this.grid.modules.get('core.storage')?.api?.setUserSetting?.('walkMode', next);
+            }
+            this.grid.modules.emit('camera:walk-mode-changed', { enabled: next });
+            return next;
+        },
+
+        toggleWalkMode() {
+            return this.api.setWalkMode(!this.walkMode);
+        },
+
+        resetMovement() {
+            this.velocity?.set?.(0, 0, 0);
+            this.walkVerticalVelocity = 0;
+            this._resetWalkTapGesture();
+            if (this.walkMode && this.camera) {
+                const groundEyeY = computeWalkGroundY(
+                    this.walkColliders?.values?.() || [],
+                    this.camera.position.x,
+                    this.camera.position.z,
+                    this.camera.position.y - DEFAULT_WALK_EYE_HEIGHT + WALK_STEP_HEIGHT
+                ) + DEFAULT_WALK_EYE_HEIGHT;
+                if (this.camera.position.y <= groundEyeY) {
+                    this.camera.position.y = groundEyeY;
+                    this.walkGrounded = true;
+                } else {
+                    this.walkGrounded = false;
+                }
+            } else {
+                this.walkGrounded = false;
+            }
+            return true;
+        },
+
+        registerWalkCollider(ownerToken, value = {}) {
+            if (ownerToken === null || ownerToken === undefined || !this.walkColliders) return false;
+            this.walkColliders.set(ownerToken, normalizeWalkCollider(value));
+            return true;
+        },
+
+        getWalkColliderRegistryToken() {
+            return this._walkColliderRegistryToken;
+        },
+
+        updateWalkCollider(ownerToken, value = {}) {
+            if (ownerToken === null || ownerToken === undefined || !this.walkColliders) return false;
+            this.walkColliders.set(ownerToken, normalizeWalkCollider(value));
+            return true;
+        },
+
+        unregisterWalkCollider(ownerToken) {
+            if (ownerToken === null || ownerToken === undefined || !this.walkColliders) return false;
+            return this.walkColliders.delete(ownerToken);
         },
 
         getCameraFov() {
@@ -413,12 +972,55 @@ export default {
             return true;
         },
 
+        // Grid/floor resources are owned by core.scene. The component may
+        // lend one texture, but the scene only assigns it to its material and
+        // never disposes it. Independent visibility toggles support a hidden
+        // floor, texture-only, texture-plus-lines, and solid-under-lines.
+        applyGridAppearance(ownerToken, value = {}) {
+            if (ownerToken === null || ownerToken === undefined
+                || !this.gridHelper || !this.gridFloorBackground
+                || !this.gridFloorTexture) return false;
+            applySceneGridResources(this, value);
+            this._gridOwner = ownerToken;
+            return true;
+        },
+
+        resetGridAppearance(ownerToken) {
+            if (ownerToken === null || ownerToken === undefined
+                || this._gridOwner !== ownerToken
+                || !this.gridHelper || !this.gridFloorBackground
+                || !this.gridFloorTexture) return false;
+            applySceneGridResources(this, DEFAULT_SCENE_GRID);
+            this._gridOwner = null;
+            return true;
+        },
+
         // Where the player "is" for presence, avatars, and spatial features:
         // the camera itself in first person, the point the third-person
         // avatar occupies ahead of the camera otherwise.
         getPlayerPose() {
             if (!this.camera) return null;
             const rotation = { y: this.camera.rotation.y };
+            if (this.walkMode) {
+                const position = this.camera.position.clone();
+                if (this.cameraMode === 'third') {
+                    const horizontal = new THREE.Vector3();
+                    this.camera.getWorldDirection(horizontal);
+                    horizontal.y = 0;
+                    if (horizontal.lengthSq() > 0) {
+                        horizontal.normalize();
+                        position.addScaledVector(horizontal, this.thirdPersonDistance);
+                    }
+                }
+                // Presence/avatar positions are body roots. The camera remains
+                // at eye height while a grounded avatar sits exactly on y=0;
+                // jumps lift both by the same amount.
+                position.y = this.camera.position.y - DEFAULT_WALK_EYE_HEIGHT;
+                return {
+                    position: { x: position.x, y: position.y, z: position.z },
+                    rotation
+                };
+            }
             if (this.cameraMode !== 'third') {
                 const p = this.camera.position;
                 return { position: { x: p.x, y: p.y, z: p.z }, rotation };
@@ -486,8 +1088,14 @@ export default {
 
     handleInput(deltaTime = 0.016) {
         // Get input module
-        if (!this.grid.modules.has('core.input')) return;
-        const input = this.grid.modules.get('core.input');
+        if (!this.camera) return;
+        const input = this.grid.modules.has('core.input')
+            ? this.grid.modules.get('core.input')
+            : null;
+        if (!input) {
+            this._updateWalkVertical(deltaTime);
+            return;
+        }
 
         const keys = input.getKeys();
         const { forward, backward, left, right, up, down, sprint, rotateLeft, rotateRight } = keys;
@@ -507,8 +1115,8 @@ export default {
         if (backward) wish.sub(direction);
         if (right) wish.add(rightVec);
         if (left) wish.sub(rightVec);
-        if (up) wish.y += 1;
-        if (down) wish.y -= 1;
+        if (!this.walkMode && up) wish.y += 1;
+        if (!this.walkMode && down) wish.y -= 1;
         if (wish.lengthSq() > 0) wish.normalize();
 
         const targetSpeed = this.moveSpeed * (sprint ? this.sprintMultiplier : 1);
@@ -518,13 +1126,27 @@ export default {
         // gives gentle acceleration and a short glide on release.
         const smoothing = 1 - Math.exp(-10 * deltaTime);
         this.velocity.lerp(wish, smoothing);
+        if (this.walkMode) this.velocity.y = 0;
 
         // Snap tiny residual drift to zero so we settle cleanly.
         if (wish.lengthSq() === 0 && this.velocity.lengthSq() < 0.0004) {
             this.velocity.set(0, 0, 0);
         }
 
+        const previousPosition = this.camera.position.clone();
         this.camera.position.addScaledVector(this.velocity, deltaTime);
+        if (this.walkMode) {
+            const resolved = resolveWalkHorizontalMovement({
+                previous: previousPosition,
+                desired: this.camera.position,
+                feetY: previousPosition.y - DEFAULT_WALK_EYE_HEIGHT
+            }, this.walkColliders?.values?.() || []);
+            this.camera.position.x = resolved.x;
+            this.camera.position.z = resolved.z;
+            if (resolved.blockedX) this.velocity.x = 0;
+            if (resolved.blockedZ) this.velocity.z = 0;
+        }
+        this._updateWalkVertical(deltaTime);
 
         if (rotateLeft) this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), this.rotateSpeed * deltaTime);
         if (rotateRight) this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), -this.rotateSpeed * deltaTime);
@@ -543,6 +1165,125 @@ export default {
             this.freeLookDelta.x = 0;
             this.freeLookDelta.y = 0;
         }
+    },
+
+    _bindWalkInput() {
+        const api = this.grid?.modules?.get?.('core.input')?.api;
+        if (!api?.on || !this._walkUpHandler || this._walkInputApi === api) return false;
+        this._unbindWalkInput();
+        api.on('up', this._walkUpHandler);
+        api.onSuppressedKeyDown?.(this._walkSuppressedHandler);
+        this._walkInputApi = api;
+        return true;
+    },
+
+    _unbindWalkInput() {
+        if (!this._walkInputApi || !this._walkUpHandler) {
+            this._walkInputApi = null;
+            this._resetWalkTapGesture();
+            return false;
+        }
+        this._walkInputApi.off?.('up', this._walkUpHandler);
+        this._walkInputApi.offSuppressedKeyDown?.(this._walkSuppressedHandler);
+        this._walkInputApi = null;
+        this._resetWalkTapGesture();
+        return true;
+    },
+
+    _resetWalkTapGesture() {
+        this._lastWalkUpTapAt = null;
+        this._lastWalkUpTapCode = null;
+    },
+
+    _onWalkUpAction(event) {
+        if (event?.defaultPrevented || event?.isComposing
+            || event?.repeat || event?.ctrlKey || event?.metaKey || event?.altKey
+            || keyboardEventTargetsInteractiveUI(event)) {
+            this._resetWalkTapGesture();
+            return 'ignored';
+        }
+
+        const eventTime = Number(event?.timeStamp);
+        const now = Number.isFinite(eventTime)
+            ? eventTime
+            : (globalThis.performance?.now?.() ?? Date.now());
+        const code = typeof event?.code === 'string' && event.code ? event.code : null;
+        const elapsed = this._lastWalkUpTapAt === null
+            ? Infinity
+            : now - this._lastWalkUpTapAt;
+        const doubleTap = !!code && code === this._lastWalkUpTapCode
+            && elapsed >= 0 && elapsed <= WALK_DOUBLE_TAP_MS;
+
+        if (doubleTap) {
+            this._resetWalkTapGesture();
+            this.api.toggleWalkMode();
+            return 'toggle';
+        }
+        this._lastWalkUpTapAt = now;
+        this._lastWalkUpTapCode = code;
+        if (this.walkMode && this.walkGrounded) {
+            this.walkGrounded = false;
+            this.walkVerticalVelocity = WALK_JUMP_SPEED;
+            return 'jump';
+        }
+        return 'tap';
+    },
+
+    _updateWalkVertical(deltaTime) {
+        if (!this.walkMode || !this.camera) return;
+        const feetY = this.camera.position.y - DEFAULT_WALK_EYE_HEIGHT;
+        const groundedCeiling = feetY + (this.walkGrounded ? WALK_STEP_HEIGHT : 0);
+        const groundY = computeWalkGroundY(
+            this.walkColliders?.values?.() || [],
+            this.camera.position.x,
+            this.camera.position.z,
+            groundedCeiling
+        );
+        const groundEyeY = groundY + DEFAULT_WALK_EYE_HEIGHT;
+        if (this.walkGrounded && Math.abs(groundY - feetY) <= WALK_STEP_HEIGHT) {
+            this.camera.position.y = groundEyeY;
+            this.walkVerticalVelocity = 0;
+            this.walkGrounded = true;
+            return;
+        }
+        if (this.camera.position.y <= groundEyeY && this.walkVerticalVelocity <= 0) {
+            this.camera.position.y = groundEyeY;
+            this.walkVerticalVelocity = 0;
+            this.walkGrounded = true;
+            return;
+        }
+
+        const numericDelta = Number(deltaTime);
+        const dt = Number.isFinite(numericDelta) && numericDelta > 0
+            ? Math.min(numericDelta, WALK_MAX_PHYSICS_DELTA)
+            : 0;
+        if (dt === 0) return;
+        this.walkGrounded = false;
+        this.walkVerticalVelocity += WALK_GRAVITY * dt;
+        const previousHeadY = this.camera.position.y;
+        const nextHeadY = previousHeadY + this.walkVerticalVelocity * dt;
+        const ceilingY = computeWalkCeilingY(
+            this.walkColliders?.values?.() || [],
+            this.camera.position.x,
+            this.camera.position.z,
+            previousHeadY,
+            nextHeadY
+        );
+        if (ceilingY !== null) {
+            this.camera.position.y = ceilingY;
+            this.walkVerticalVelocity = 0;
+            return;
+        }
+        this.camera.position.y = nextHeadY;
+        if (this.camera.position.y <= groundEyeY) {
+            this.camera.position.y = groundEyeY;
+            this.walkVerticalVelocity = 0;
+            this.walkGrounded = true;
+        }
+    },
+
+    _getWalkGroundY(x, z, maxY = Infinity) {
+        return computeWalkGroundY(this.walkColliders?.values?.() || [], x, z, maxY);
     },
 
     onCanvasMouseDown(event) {

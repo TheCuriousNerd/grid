@@ -1,4 +1,5 @@
 import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
+import { ObjectTemplatePane } from './ObjectTemplatePane.js';
 
 export const INVENTORY_MIME = 'application/x-grid-inventory';
 export const LOCAL_FILE_MIME = 'application/x-grid-local-file';
@@ -63,9 +64,13 @@ export function canOpenLocalFileInSpace(file) {
  * only for their owner; other users keep the placeholder panel.
  */
 export class InventoryWindow {
-    constructor(grid, manager) {
+    constructor(grid, manager, templateManager = null) {
         this.grid = grid;
         this.manager = manager;
+        this.templateManager = templateManager;
+        this.templatePane = templateManager
+            ? new ObjectTemplatePane(grid, templateManager)
+            : null;
     }
 
     init() {
@@ -86,6 +91,7 @@ export class InventoryWindow {
 
         // Module bus registrations are auto-removed when this module unloads.
         this.grid.modules.on('inventory:changed', () => this._refreshAll());
+        this.grid.modules.on('templates:changed', () => this.templatePane?.refreshAll());
         const refreshLocalSpaceState = () => this._scheduleLocalSpaceRefresh();
         for (const event of [
             'entity:spawned',
@@ -151,23 +157,27 @@ export class InventoryWindow {
         this.open();
     }
 
-    open() {
+    open(tab = null) {
         const ui = this.grid.modules.get('core.ui');
         const windowManager = ui?.windowManager;
         const existing = [...(windowManager?.windows || [])].find(
             (w) => w.kind === 'inventory' && !w.entityId);
         if (existing) {
             existing.activate();
+            if (tab) {
+                const root = existing.body?.querySelector?.('.ginv-root');
+                if (root) this._setTab(root, tab);
+            }
             return existing;
         }
 
         const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
         return ui?.api?.createWindow?.({
-            ...this._buildOptions({ owner: myKey }),
+            ...this._buildOptions({ owner: myKey, tab }),
             x: window.innerWidth - 400,
             y: 110,
             kind: 'inventory',
-            params: { owner: myKey }
+            params: { owner: myKey, tab }
         });
     }
 
@@ -179,7 +189,7 @@ export class InventoryWindow {
 
         return {
             title: 'Inventory',
-            content: this._buildContent(),
+            content: this._buildContent(params?.tab),
             width: 340,
             height: 400,
             minWidth: 260,
@@ -274,7 +284,7 @@ export class InventoryWindow {
         document.head.appendChild(style);
     }
 
-    _buildContent() {
+    _buildContent(initialTab = null) {
         const root = document.createElement('div');
         root.className = 'ginv-root';
         root.dataset.gridInventoryWindow = '1';
@@ -293,7 +303,11 @@ export class InventoryWindow {
         tabs.setAttribute('role', 'tablist');
         const inventoryTab = this._makeTabButton('Inventory', 'inventory', root);
         const localTab = this._makeTabButton('Local Files', 'local', root);
+        const templateTab = this.templatePane
+            ? this._makeTabButton('Templates', 'templates', root)
+            : null;
         tabs.append(inventoryTab, localTab);
+        if (templateTab) tabs.appendChild(templateTab);
         root.appendChild(tabs);
 
         const inventoryPane = document.createElement('div');
@@ -335,8 +349,13 @@ export class InventoryWindow {
 
         inventoryPane.appendChild(list);
         root.append(inventoryPane, this._buildLocalPane(root));
+        if (this.templatePane) {
+            root._templatePane = this.templatePane.build();
+            root.appendChild(root._templatePane);
+        }
         root._invTabs = { inventory: inventoryTab, local: localTab };
-        this._setTab(root, 'inventory');
+        if (templateTab) root._invTabs.templates = templateTab;
+        this._setTab(root, initialTab || 'inventory');
         this._renderInto(root);
         return root;
     }
@@ -353,16 +372,19 @@ export class InventoryWindow {
 
     _setTab(root, tab) {
         const state = root._invState;
-        if (!state || !['inventory', 'local'].includes(tab)) return;
+        if (!state || !['inventory', 'local', 'templates'].includes(tab)) return;
+        if (tab === 'templates' && !root._templatePane) tab = 'inventory';
         state.activeTab = tab;
         root._invPane.hidden = tab !== 'inventory';
         root._localPane.hidden = tab !== 'local';
+        if (root._templatePane) root._templatePane.hidden = tab !== 'templates';
         for (const [name, button] of Object.entries(root._invTabs || {})) {
             button.setAttribute('aria-selected', String(name === tab));
         }
         if (tab === 'local' && !root._localState.loaded) {
             void this._refreshLocalFiles(root);
         }
+        if (tab === 'templates') this.templatePane?.render(root._templatePane);
     }
 
     _buildLocalPane(root) {
@@ -509,6 +531,9 @@ export class InventoryWindow {
         for (const root of document.querySelectorAll('.ginv-root')) {
             this._renderInto(root);
             if (root._invState?.activeTab === 'local') void this._refreshLocalFiles(root);
+            if (root._invState?.activeTab === 'templates') {
+                this.templatePane?.render(root._templatePane);
+            }
         }
     }
 

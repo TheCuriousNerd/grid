@@ -15,6 +15,21 @@ import { createTriggerComponentDefinition } from './builtins/TriggerComponent.js
 import { createBehaviorComponentDefinition } from './builtins/BehaviorComponent.js';
 import { createSpaceLightingComponentDefinition } from './builtins/SpaceLightingComponent.js';
 import { createSpaceSkyboxComponentDefinition } from './builtins/SpaceSkyboxComponent.js';
+import { createLightComponentDefinition } from './builtins/LightComponent.js';
+import { createBillboardComponentDefinition } from './builtins/BillboardComponent.js';
+import { createSpaceGridComponentDefinition } from './builtins/SpaceGridComponent.js';
+import { createTriggerVolumeComponentDefinition } from './builtins/TriggerVolumeComponent.js';
+import { createTimerSequenceComponentDefinition } from './builtins/TimerSequenceComponent.js';
+import { createStateMachineComponentDefinition } from './builtins/StateMachineComponent.js';
+import { createTransformAnimatorComponentDefinition } from './builtins/TransformAnimatorComponent.js';
+import { createColliderWalkableComponentDefinition } from './builtins/ColliderWalkableComponent.js';
+import { createPortalSpawnComponentDefinition } from './builtins/PortalSpawnComponent.js';
+import { createParentAttachmentComponentDefinition } from './builtins/ParentAttachmentComponent.js';
+import { createModelAnimationComponentDefinition } from './builtins/ModelAnimationComponent.js';
+import { createTextSignComponentDefinition } from './builtins/TextSignComponent.js';
+import { createMaterialSurfaceComponentDefinition } from './builtins/MaterialSurfaceComponent.js';
+import { createParticleEffectsComponentDefinition } from './builtins/ParticleEffectsComponent.js';
+import { createMediaScreenComponentDefinition } from './builtins/MediaScreenComponent.js';
 
 const BUILTIN_DEFINITIONS = [
     createModelComponentDefinition,
@@ -23,7 +38,22 @@ const BUILTIN_DEFINITIONS = [
     createTriggerComponentDefinition,
     createBehaviorComponentDefinition,
     createSpaceLightingComponentDefinition,
-    createSpaceSkyboxComponentDefinition
+    createSpaceSkyboxComponentDefinition,
+    createLightComponentDefinition,
+    createBillboardComponentDefinition,
+    createSpaceGridComponentDefinition,
+    createTriggerVolumeComponentDefinition,
+    createTimerSequenceComponentDefinition,
+    createStateMachineComponentDefinition,
+    createTransformAnimatorComponentDefinition,
+    createColliderWalkableComponentDefinition,
+    createPortalSpawnComponentDefinition,
+    createParentAttachmentComponentDefinition,
+    createModelAnimationComponentDefinition,
+    createTextSignComponentDefinition,
+    createMaterialSurfaceComponentDefinition,
+    createParticleEffectsComponentDefinition,
+    createMediaScreenComponentDefinition
 ];
 
 function normalizeTarget(target, grid) {
@@ -106,33 +136,50 @@ export default {
                     message: `${id} is unloading`
                 });
             }
-            if (id === 'core.assets') this.runtime?.suspendTypes('model', 'Asset loader is reloading');
+            if (id === 'core.assets') {
+                this.runtime?.suspendTypes(
+                    ['model', 'model-animation'],
+                    'Asset loader is reloading'
+                );
+            }
             if (id === 'core.audio') this.runtime?.suspendTypes('audio-source', 'Audio system is reloading');
             if (id === 'core.scene') {
                 this.runtime?.suspendTypes(
-                    ['space-lighting', 'space-skybox'],
+                    ['space-lighting', 'space-skybox', 'space-grid', 'collider-walkable'],
                     'Scene environment is reloading'
                 );
             }
             if (id === 'core.files') {
                 this._unbindFileEvents();
                 this.runtime?.suspendTypes(
-                    ['model', 'audio-source', 'space-skybox'],
+                    [
+                        'model', 'model-animation', 'audio-source',
+                        'media-screen', 'space-skybox', 'space-grid'
+                    ],
                     'File storage is reloading'
                 );
+            }
+            if (id === 'core.ui') {
+                this.runtime?.suspendTypes('media-screen', 'UI surface manager is reloading');
             }
             if (id === 'core.spaces') this.runtime?.detachSpaces();
         });
         grid.modules.on('module:loaded', ({ id }) => {
-            if (id === 'core.assets') this.runtime?.refreshTypes('model');
+            if (id === 'core.assets') this.runtime?.refreshTypes(['model', 'model-animation']);
             if (id === 'core.audio') this.runtime?.refreshTypes('audio-source');
             if (id === 'core.scene') {
-                this.runtime?.refreshTypes(['space-lighting', 'space-skybox']);
+                this.runtime?.refreshTypes([
+                    'space-lighting', 'space-skybox', 'space-grid', 'collider-walkable'
+                ]);
             }
             if (id === 'core.files') {
                 this._bindFileEvents();
-                this.runtime?.refreshTypes(['model', 'audio-source', 'space-skybox']);
+                this.runtime?.refreshTypes([
+                    'model', 'model-animation', 'audio-source',
+                    'media-screen', 'space-skybox', 'space-grid'
+                ]);
             }
+            if (id === 'core.ui') this.runtime?.refreshTypes('media-screen');
             if (id === 'core.spaces') {
                 this.runtime?.syncActiveObjects();
                 this.runtime?.syncActiveSpace();

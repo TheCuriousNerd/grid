@@ -400,9 +400,16 @@ export class ComponentRegistry {
             } else if (field.type === 'color' &&
                 (typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value))) {
                 errors.push({ path, message: `${field.label || key} must be a six-digit hex color` });
-            } else if (field.type === 'number') {
+            } else if (field.type === 'number' || field.type === 'integer') {
                 if (typeof value !== 'number' || !Number.isFinite(value)) {
-                    errors.push({ path, message: `${field.label || key} must be a finite number` });
+                    errors.push({
+                        path,
+                        message: field.type === 'integer'
+                            ? `${field.label || key} must be an integer`
+                            : `${field.label || key} must be a finite number`
+                    });
+                } else if (field.type === 'integer' && !Number.isSafeInteger(value)) {
+                    errors.push({ path, message: `${field.label || key} must be an integer` });
                 } else {
                     if (Number.isFinite(field.min) && value < field.min) {
                         errors.push({ path, message: `${field.label || key} must be at least ${field.min}` });
@@ -450,12 +457,29 @@ export function cloneComponentInstances(components, idFactory = createStableId) 
         const nextId = idFactory();
         if (oldId) idMap.set(oldId, nextId);
         component.id = nextId;
-        if (Array.isArray(component.properties?.actions)) {
-            for (const action of component.properties.actions) {
-                if (isPlainObject(action)) action.id = idFactory('action');
-            }
-        }
     }
+
+    // No-code action lists also live inside State Machine states/transitions,
+    // not only at properties.actions. Regenerate every structurally identified
+    // action ID so duplicated/template-instantiated objects never share editor
+    // identities with their source.
+    const regenerateActionIds = (value, parentKey = null) => {
+        if (Array.isArray(value)) {
+            for (const child of value) {
+                if (['actions', 'onEnter', 'onExit'].includes(parentKey)
+                    && isPlainObject(child)
+                    && typeof child.type === 'string'
+                    && isPlainObject(child.target)) {
+                    child.id = idFactory('action');
+                }
+                regenerateActionIds(child, null);
+            }
+            return;
+        }
+        if (!isPlainObject(value)) return;
+        for (const [key, child] of Object.entries(value)) regenerateActionIds(child, key);
+    };
+    for (const component of clones) regenerateActionIds(component?.properties);
 
     const remap = (value, parentKey = null) => {
         if (Array.isArray(value)) {

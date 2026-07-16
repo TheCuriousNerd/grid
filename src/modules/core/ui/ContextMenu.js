@@ -197,7 +197,17 @@ export class ContextMenu {
      * @param {Object} context - Optional context data passed to actions
      */
     show(x, y, items, context = {}) {
-        this.returnFocus = document.activeElement;
+        // A second context-menu invocation can arrive while a submenu chain is
+        // still open (for example, right-clicking another object). Remove that
+        // separately-mounted DOM before replacing the main menu so stale
+        // actions cannot remain visible or escape the next hide(). Preserve
+        // the original return target rather than adopting a submenu item that
+        // is about to be detached.
+        const previousReturnFocus = this.visible ? this.returnFocus : null;
+        this._hideSubmenus();
+        this.returnFocus = previousReturnFocus?.isConnected
+            ? previousReturnFocus
+            : document.activeElement;
         // Build menu content
         this.container.innerHTML = '';
         this.activeSubmenus = [];

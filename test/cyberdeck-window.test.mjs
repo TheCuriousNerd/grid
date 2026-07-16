@@ -1,0 +1,292 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { CyberdeckWindow } from '../src/modules/core/ui/CyberdeckWindow.js';
+
+class FakeElement {
+    constructor(tagName, document) {
+        this.tagName = tagName.toUpperCase();
+        this.ownerDocument = document;
+        this.parentNode = null;
+        this.children = [];
+        this.listeners = new Map();
+        this.attributes = new Map();
+        this.style = {};
+        this.className = '';
+        this.id = '';
+        this.textContent = '';
+        this.value = '';
+        this.type = '';
+        this.title = '';
+        this.disabled = false;
+        this._innerHTML = '';
+    }
+
+    append(...nodes) {
+        for (const node of nodes) this.appendChild(node);
+    }
+
+    appendChild(node) {
+        if (node.parentNode) node.parentNode.removeChild(node);
+        this.children.push(node);
+        node.parentNode = this;
+        return node;
+    }
+
+    removeChild(node) {
+        const index = this.children.indexOf(node);
+        if (index >= 0) this.children.splice(index, 1);
+        node.parentNode = null;
+        return node;
+    }
+
+    remove() {
+        this.parentNode?.removeChild(this);
+    }
+
+    contains(node) {
+        return this === node || this.children.some((child) => child.contains(node));
+    }
+
+    matches(selector) {
+        if (selector.startsWith('.')) {
+            return this.className.split(/\s+/).includes(selector.slice(1));
+        }
+        if (selector.startsWith('#')) return this.id === selector.slice(1);
+        return this.tagName === selector.toUpperCase();
+    }
+
+    querySelector(selector) {
+        return this.querySelectorAll(selector)[0] || null;
+    }
+
+    querySelectorAll(selector) {
+        const matches = [];
+        const visit = (node) => {
+            for (const child of node.children) {
+                if (child.matches(selector)) matches.push(child);
+                visit(child);
+            }
+        };
+        visit(this);
+        return matches;
+    }
+
+    setAttribute(name, value) {
+        this.attributes.set(name, String(value));
+    }
+
+    getAttribute(name) {
+        return this.attributes.get(name) ?? null;
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(listener);
+    }
+
+    dispatch(type, overrides = {}) {
+        const event = {
+            code: '',
+            key: '',
+            preventDefault() {},
+            stopPropagation() {},
+            target: this,
+            currentTarget: this,
+            ...overrides
+        };
+        for (const listener of this.listeners.get(type) || []) listener(event);
+        return event;
+    }
+
+    set innerHTML(value) {
+        this._innerHTML = String(value);
+    }
+
+    get innerHTML() {
+        return this._innerHTML;
+    }
+}
+
+class FakeDocument {
+    constructor() {
+        this.head = new FakeElement('head', this);
+        this.body = new FakeElement('body', this);
+        this.activeElement = null;
+        this.listeners = new Map();
+    }
+
+    createElement(tagName) {
+        return new FakeElement(tagName, this);
+    }
+
+    getElementById(id) {
+        return this.head.querySelector(`#${id}`) || this.body.querySelector(`#${id}`);
+    }
+
+    querySelectorAll(selector) {
+        return [
+            ...this.head.querySelectorAll(selector),
+            ...this.body.querySelectorAll(selector)
+        ];
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(listener);
+    }
+
+    removeEventListener(type, listener) {
+        this.listeners.get(type)?.delete(listener);
+    }
+}
+
+function createHarness(t) {
+    const previousDocument = globalThis.document;
+    const document = new FakeDocument();
+    globalThis.document = document;
+
+    const listeners = new Map();
+    let walkMode = false;
+    let originalToggleCalls = 0;
+    let replacementToggleCalls = 0;
+
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.scene') return { api: activeSceneApi };
+                if (id === 'core.users') {
+                    return { api: { on() {}, off() {} } };
+                }
+                return null;
+            },
+            on(event, listener) {
+                if (!listeners.has(event)) listeners.set(event, new Set());
+                listeners.get(event).add(listener);
+            },
+            emit(event, payload) {
+                for (const listener of listeners.get(event) || []) listener(payload);
+            },
+            list() {
+                return [];
+            }
+        }
+    };
+
+    const makeSceneApi = (onToggle) => ({
+        getCameraMode: () => 'first',
+        setCameraMode() {},
+        getCameraFov: () => 75,
+        setCameraFov: (value) => Number(value),
+        getWalkMode: () => walkMode,
+        setWalkMode(enabled) {
+            walkMode = enabled === true;
+            grid.modules.emit('camera:walk-mode-changed', { enabled: walkMode });
+            return walkMode;
+        },
+        toggleWalkMode() {
+            onToggle();
+            return this.setWalkMode(!walkMode);
+        }
+    });
+    let activeSceneApi = makeSceneApi(() => { originalToggleCalls++; });
+
+    const windowManager = {
+        windows: new Set(),
+        registerKind(kind, builder) {
+            this.kind = kind;
+            this.builder = builder;
+        }
+    };
+    const cyberdeck = new CyberdeckWindow(grid, windowManager);
+    cyberdeck.init();
+
+    t.after(() => {
+        cyberdeck.destroy();
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    return {
+        cyberdeck,
+        document,
+        grid,
+        replaceSceneApi() {
+            activeSceneApi = makeSceneApi(() => { replacementToggleCalls++; });
+        },
+        counts() {
+            return { originalToggleCalls, replacementToggleCalls };
+        }
+    };
+}
+
+test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open copy', (t) => {
+    const harness = createHarness(t);
+    const info = {
+        isSelf: true,
+        key: 'local-user',
+        name: 'Local User',
+        profile: {
+            publicKey: 'local-user',
+            name: 'Local User',
+            color: '#6366f1'
+        }
+    };
+    const panes = [harness.document.createElement('div'), harness.document.createElement('div')];
+    for (const pane of panes) {
+        harness.document.body.appendChild(pane);
+        harness.cyberdeck._renderAvatarPane(pane, info);
+    }
+
+    const buttons = panes.map((pane) => pane.querySelector('.cyb-walk-mode-btn'));
+    assert.ok(buttons.every(Boolean));
+    for (const button of buttons) {
+        assert.equal(button.type, 'button');
+        assert.equal(button.getAttribute('aria-pressed'), 'false');
+        assert.match(button.textContent, /Walk Mode: Off/);
+        assert.equal(button.disabled, false);
+    }
+
+    const hint = panes[0].querySelector('.cyb-hint');
+    assert.ok(panes[0].querySelectorAll('.cyb-label')
+        .some((label) => label.textContent === 'Camera & movement'));
+    assert.match(hint.textContent, /Walk Mode adds gravity/i);
+    assert.match(hint.textContent, /Jump\/Fly Up key once to jump/i);
+    assert.match(hint.textContent, /double-press.*Walk and Fly.*Space by default/i);
+
+    let stopped = 0;
+    let prevented = 0;
+    buttons[0].dispatch('keydown', {
+        code: 'Space',
+        key: ' ',
+        stopPropagation: () => { stopped++; },
+        preventDefault: () => { prevented++; }
+    });
+    buttons[0].dispatch('keyup', {
+        code: 'Space',
+        key: ' ',
+        stopPropagation: () => { stopped++; },
+        preventDefault: () => { prevented++; }
+    });
+    assert.equal(stopped, 1, 'keydown activation does not reach world Space handlers');
+    assert.equal(prevented, 0, 'native keyboard click activation remains available');
+
+    harness.replaceSceneApi();
+    buttons[0].onclick();
+    assert.deepEqual(harness.counts(), {
+        originalToggleCalls: 0,
+        replacementToggleCalls: 1
+    }, 'the click resolves a hot-swapped core.scene API');
+    for (const button of buttons) {
+        assert.equal(button.getAttribute('aria-pressed'), 'true');
+        assert.match(button.textContent, /Walk Mode: On/);
+        assert.match(button.className, /\bactive\b/);
+    }
+
+    harness.grid.modules.emit('camera:walk-mode-changed', { enabled: false });
+    for (const button of buttons) {
+        assert.equal(button.getAttribute('aria-pressed'), 'false');
+        assert.match(button.textContent, /Walk Mode: Off/);
+        assert.doesNotMatch(button.className, /\bactive\b/);
+    }
+});

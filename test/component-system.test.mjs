@@ -29,10 +29,24 @@ import {
     createSpaceSkyboxComponentDefinition,
     SpaceSkyboxComponentRuntime
 } from '../src/modules/core/components/builtins/SpaceSkyboxComponent.js';
+import {
+    createSpaceGridComponentDefinition,
+    normalizeTextureRepeat,
+    SpaceGridComponentRuntime
+} from '../src/modules/core/components/builtins/SpaceGridComponent.js';
+import {
+    createLightComponentDefinition,
+    LightComponentRuntime
+} from '../src/modules/core/components/builtins/LightComponent.js';
+import {
+    BillboardComponentRuntime,
+    createBillboardComponentDefinition
+} from '../src/modules/core/components/builtins/BillboardComponent.js';
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
 import { INLINE_MODEL_PREVIEW_MAX_VERTICES } from '../src/modules/core/assets/ModelAssetLoader.js';
 import {
     DEFAULT_SCENE_BACKGROUND_COLOR,
+    DEFAULT_SCENE_GRID,
     DEFAULT_SCENE_LIGHTING
 } from '../src/modules/core/scene/index.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
@@ -382,6 +396,17 @@ test('core components registers space environment types and rebuilds dependency-
 
     assert.equal(module.registry.get('space-lighting')?.allowMultiple, false);
     assert.equal(module.registry.get('space-skybox')?.allowMultiple, false);
+    assert.equal(module.registry.get('space-grid')?.allowMultiple, false);
+    assert.equal(module.registry.get('light')?.allowMultiple, true);
+    assert.equal(module.registry.get('billboard')?.allowMultiple, false);
+    for (const type of [
+        'trigger-volume', 'timer-sequence', 'state-machine', 'transform-animator',
+        'collider-walkable', 'portal-spawn', 'parent-attachment',
+        'model-animation', 'text-sign', 'material-surface',
+        'particle-effects', 'media-screen'
+    ]) {
+        assert.ok(module.registry.get(type), `${type} is registered as a core component`);
+    }
 
     const lifecycle = [];
     module.runtime.suspendTypes = (types, message) => lifecycle.push(['suspend', types, message]);
@@ -390,17 +415,33 @@ test('core components registers space environment types and rebuilds dependency-
     for (const handler of listeners.get('module:before-unload') || []) {
         handler({ id: 'core.scene' });
         handler({ id: 'core.files' });
+        handler({ id: 'core.assets' });
+        handler({ id: 'core.ui' });
     }
     for (const handler of listeners.get('module:loaded') || []) {
         handler({ id: 'core.scene' });
         handler({ id: 'core.files' });
+        handler({ id: 'core.assets' });
+        handler({ id: 'core.ui' });
     }
 
     assert.deepEqual(lifecycle, [
-        ['suspend', ['space-lighting', 'space-skybox'], 'Scene environment is reloading'],
-        ['suspend', ['model', 'audio-source', 'space-skybox'], 'File storage is reloading'],
-        ['refresh', ['space-lighting', 'space-skybox']],
-        ['refresh', ['model', 'audio-source', 'space-skybox']]
+        ['suspend', [
+            'space-lighting', 'space-skybox', 'space-grid', 'collider-walkable'
+        ], 'Scene environment is reloading'],
+        ['suspend', [
+            'model', 'model-animation', 'audio-source',
+            'media-screen', 'space-skybox', 'space-grid'
+        ], 'File storage is reloading'],
+        ['suspend', ['model', 'model-animation'], 'Asset loader is reloading'],
+        ['suspend', 'media-screen', 'UI surface manager is reloading'],
+        ['refresh', ['space-lighting', 'space-skybox', 'space-grid', 'collider-walkable']],
+        ['refresh', [
+            'model', 'model-animation', 'audio-source',
+            'media-screen', 'space-skybox', 'space-grid'
+        ]],
+        ['refresh', ['model', 'model-animation']],
+        ['refresh', 'media-screen']
     ]);
 
     module.onUnload(grid, {});
@@ -451,6 +492,42 @@ test('duplicating component configuration regenerates IDs and remaps self target
     assert.equal(clone[1].properties.actions[0].target.componentId, 'copy-1');
     assert.equal(clone[1].properties.actions[1].target.componentId, 'audio-original');
     assert.deepEqual(source[1].properties.actions[0].target.componentId, 'audio-original');
+});
+
+test('duplicating state machines regenerates nested action IDs and remaps self component targets', () => {
+    let sequence = 0;
+    const clone = cloneComponentInstances([{
+        id: 'machine-original',
+        type: 'state-machine',
+        version: 1,
+        enabled: true,
+        properties: {
+            states: [{
+                name: 'open',
+                onEnter: [{
+                    id: 'enter-original',
+                    type: 'invoke-component-action',
+                    actionName: 'reset',
+                    target: { kind: 'component', objectId: 'self', componentId: 'machine-original' }
+                }],
+                onExit: []
+            }],
+            transitions: [{
+                event: 'close', from: 'open', to: 'closed',
+                actions: [{
+                    id: 'transition-original',
+                    type: 'disable-component',
+                    target: { kind: 'component', objectId: 'self', componentId: 'machine-original' }
+                }]
+            }]
+        }
+    }], () => `nested-copy-${++sequence}`);
+
+    assert.equal(clone[0].id, 'nested-copy-1');
+    assert.equal(clone[0].properties.states[0].onEnter[0].id, 'nested-copy-2');
+    assert.equal(clone[0].properties.transitions[0].actions[0].id, 'nested-copy-3');
+    assert.equal(clone[0].properties.states[0].onEnter[0].target.componentId, 'nested-copy-1');
+    assert.equal(clone[0].properties.transitions[0].actions[0].target.componentId, 'nested-copy-1');
 });
 
 test('component asset reference IDs encode plugin property names unambiguously', () => {
@@ -2172,6 +2249,293 @@ test('Space Skybox rejects stale async texture loads and preserves the newest ge
     }
 });
 
+test('Space Grid preserves legacy defaults, owns its floor texture, and updates presentation in place', async () => {
+    const definition = createSpaceGridComponentDefinition();
+    assert.equal(definition.type, 'space-grid');
+    assert.deepEqual(definition.targets, ['space']);
+    assert.equal(definition.allowMultiple, false);
+    assert.deepEqual(definition.defaultProperties, {
+        ...DEFAULT_SCENE_GRID,
+        textureRepeat: 1,
+        texture: null
+    });
+    assert.equal(definition.propertySchema.texture.type, 'asset');
+    assert.equal(definition.propertySchema.texture.assetKind, 'image');
+    assert.equal(definition.propertySchema.textureRepeat.type, 'integer');
+    assert.equal(definition.propertySchema.textureRepeat.min, 1);
+    assert.equal(definition.propertySchema.textureRepeat.max, 100);
+    assert.equal(normalizeTextureRepeat(undefined), 1);
+    assert.equal(normalizeTextureRepeat(4.6), 5);
+    assert.equal(normalizeTextureRepeat(-20), 1);
+    assert.equal(normalizeTextureRepeat(1000), 100);
+    const registry = new ComponentRegistry();
+    registry.register(definition);
+    assert.deepEqual(registry.validateProperty('space-grid', 'textureRepeat', 5), []);
+    assert.match(
+        registry.validateProperty('space-grid', 'textureRepeat', 4.5)[0].message,
+        /must be an integer/
+    );
+
+    const asset = {
+        hash: 'e'.repeat(64),
+        name: 'floor.png',
+        mimeType: 'image/png',
+        size: 64
+    };
+    const component = {
+        id: 'space-grid-1',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            gridLineColor: '#abcdef',
+            centerLineColor: '#fedcba',
+            showBackground: true,
+            backgroundColor: '#123456',
+            textureRepeat: 4,
+            texture: asset
+        }
+    };
+    const applications = [];
+    const releases = [];
+    const statuses = [];
+    const revoked = [];
+    let activeOwner = null;
+    let resolveCalls = 0;
+    let textureDisposals = 0;
+    const texture = new THREE.Texture();
+    texture.dispose = () => { textureDisposals++; };
+    const scene = { api: {
+        applyGridAppearance(owner, value) {
+            activeOwner = owner;
+            applications.push({ owner, value: { ...value } });
+            return true;
+        },
+        resetGridAppearance(owner) {
+            if (owner !== activeOwner) return false;
+            activeOwner = null;
+            return true;
+        }
+    } };
+    const context = {
+        grid: { modules: { get: (id) => id === 'core.scene' ? scene : null } },
+        getComponent: () => component,
+        resolveAsset: async () => {
+            resolveCalls++;
+            return { blob: new Blob(['floor']), referenceId: 'floor-ref' };
+        },
+        releaseAsset: (referenceId) => releases.push(referenceId),
+        setStatus: (state, message) => statuses.push({ state, message })
+    };
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => 'blob:space-grid';
+    URL.revokeObjectURL = (url) => revoked.push(url);
+    try {
+        const runtime = new SpaceGridComponentRuntime(context);
+        runtime._loadTexture = async () => texture;
+        assert.equal(await runtime.start(), true);
+        assert.equal(applications.length, 2);
+        assert.equal(applications[0].value.texture, null,
+            'lines and underlay apply while the texture resolves');
+        assert.equal(applications[0].value.showBackground, true);
+        assert.equal(applications[1].value.texture, texture);
+        assert.equal(texture.colorSpace, THREE.SRGBColorSpace);
+        assert.equal(texture.wrapS, THREE.RepeatWrapping);
+        assert.equal(texture.wrapT, THREE.RepeatWrapping);
+        assert.deepEqual(texture.repeat.toArray(), [4, 4]);
+        const configuredTextureVersion = texture.version;
+        assert.equal(configuredTextureVersion, 1,
+            'decoded texture color and sampler setup triggers one upload');
+        assert.equal(resolveCalls, 1);
+        assert.deepEqual(releases, [], 'the live texture retains its asset reference');
+        assert.deepEqual(revoked, ['blob:space-grid']);
+
+        let previous = JSON.stringify(component);
+        component.properties.showGrid = false;
+        component.properties.backgroundColor = '#654321';
+        assert.equal(await runtime.update(component, previous), true);
+        assert.equal(applications.length, 3);
+        assert.equal(applications[2].value.texture, texture);
+        assert.equal(applications[2].value.showGrid, false);
+        assert.equal(applications[2].value.backgroundColor, '#654321');
+        assert.deepEqual(texture.repeat.toArray(), [4, 4]);
+        assert.equal(texture.version, configuredTextureVersion,
+            'ordinary retained-texture edits do not trigger an image upload');
+
+        previous = JSON.stringify(component);
+        component.properties.textureRepeat = 7;
+        assert.equal(await runtime.update(component, previous), true);
+        assert.equal(applications.length, 4);
+        assert.equal(applications[3].value.texture, texture);
+        assert.deepEqual(texture.repeat.toArray(), [7, 7]);
+        assert.equal(texture.version, configuredTextureVersion,
+            'repeat is a texture-transform edit and does not trigger an image upload');
+        assert.equal(resolveCalls, 1, 'non-asset edits do not reload the image');
+        assert.deepEqual(statuses.at(-1), { state: 'ready', message: '' });
+
+        runtime.destroy();
+        runtime.destroy();
+        assert.equal(activeOwner, null);
+        assert.equal(textureDisposals, 1);
+        assert.deepEqual(releases, ['floor-ref']);
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+    }
+});
+
+test('Space Grid keeps line and underlay settings active when its floor texture fails', async () => {
+    const definition = createSpaceGridComponentDefinition();
+    const component = {
+        id: 'space-grid-failure',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            showGrid: true,
+            showBackground: true,
+            backgroundColor: '#334455',
+            texture: { hash: 'f'.repeat(64), name: 'broken.png', mimeType: 'image/png' }
+        }
+    };
+    const applications = [];
+    const releases = [];
+    const statuses = [];
+    let activeOwner = null;
+    const scene = { api: {
+        applyGridAppearance(owner, value) {
+            activeOwner = owner;
+            applications.push({ ...value });
+            return true;
+        },
+        resetGridAppearance(owner) {
+            if (owner !== activeOwner) return false;
+            activeOwner = null;
+            return true;
+        }
+    } };
+    const context = {
+        grid: { modules: { get: (id) => id === 'core.scene' ? scene : null } },
+        getComponent: () => component,
+        resolveAsset: async () => ({ blob: new Blob(['bad']), referenceId: 'broken-floor-ref' }),
+        releaseAsset: (referenceId) => releases.push(referenceId),
+        setStatus: (state, message) => statuses.push({ state, message })
+    };
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => 'blob:broken-grid';
+    URL.revokeObjectURL = () => {};
+    try {
+        const runtime = new SpaceGridComponentRuntime(context);
+        runtime._loadTexture = async () => { throw new Error('decode failed'); };
+        assert.equal(await runtime.start(), false);
+        assert.equal(applications.length, 1);
+        assert.equal(applications[0].texture, null);
+        assert.equal(applications[0].showGrid, true);
+        assert.equal(applications[0].showBackground, true);
+        assert.equal(applications[0].backgroundColor, '#334455');
+        assert.deepEqual(releases, ['broken-floor-ref']);
+        assert.equal(statuses.at(-1).state, 'error');
+        assert.match(statuses.at(-1).message, /settings remain active.*decode failed/i);
+        runtime.destroy();
+        assert.equal(activeOwner, null);
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+    }
+});
+
+test('Space Grid rejects stale async floor loads and preserves the newest generation', async () => {
+    const definition = createSpaceGridComponentDefinition();
+    const firstAsset = { hash: '1'.repeat(64), name: 'first.png', mimeType: 'image/png' };
+    const secondAsset = { hash: '2'.repeat(64), name: 'second.png', mimeType: 'image/png' };
+    const component = {
+        id: 'space-grid-stale',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: { ...definition.defaultProperties, texture: firstAsset }
+    };
+    const applications = [];
+    const releases = [];
+    const revoked = [];
+    let activeOwner = null;
+    const scene = { api: {
+        applyGridAppearance(owner, value) {
+            activeOwner = owner;
+            applications.push({ ...value });
+            return true;
+        },
+        resetGridAppearance(owner) {
+            if (owner !== activeOwner) return false;
+            activeOwner = null;
+            return true;
+        }
+    } };
+    const context = {
+        grid: { modules: { get: (id) => id === 'core.scene' ? scene : null } },
+        getComponent: () => component,
+        resolveAsset: async (asset) => ({
+            blob: new Blob([asset.hash[0]]),
+            referenceId: `floor-ref-${asset.hash[0]}`
+        }),
+        releaseAsset: (referenceId) => releases.push(referenceId),
+        setStatus() {}
+    };
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    let objectUrlSequence = 0;
+    URL.createObjectURL = () => `blob:space-grid-${++objectUrlSequence}`;
+    URL.revokeObjectURL = (url) => revoked.push(url);
+    try {
+        const pendingLoads = [];
+        const runtime = new SpaceGridComponentRuntime(context);
+        runtime._loadTexture = (url) => new Promise((resolve) => pendingLoads.push({ url, resolve }));
+        const first = runtime.start();
+        await waitForAsyncWork(2);
+        const previous = JSON.stringify(component);
+        component.properties = {
+            ...component.properties,
+            showGrid: false,
+            textureRepeat: 3,
+            texture: secondAsset
+        };
+        const second = runtime.update(component, previous);
+        await waitForAsyncWork(2);
+        assert.equal(pendingLoads.length, 2);
+
+        let staleDisposals = 0;
+        const staleTexture = new THREE.Texture();
+        staleTexture.dispose = () => { staleDisposals++; };
+        pendingLoads[0].resolve(staleTexture);
+        assert.equal(await first, false);
+        assert.equal(staleDisposals, 1);
+        assert.deepEqual(releases, ['floor-ref-1']);
+
+        let currentDisposals = 0;
+        const currentTexture = new THREE.Texture();
+        currentTexture.dispose = () => { currentDisposals++; };
+        pendingLoads[1].resolve(currentTexture);
+        assert.equal(await second, true);
+        assert.equal(applications.filter((value) => value.texture).length, 1);
+        assert.equal(applications.find((value) => value.texture)?.texture, currentTexture);
+        assert.equal(applications.find((value) => value.texture)?.showGrid, false);
+        assert.deepEqual(currentTexture.repeat.toArray(), [3, 3]);
+        assert.deepEqual(revoked, ['blob:space-grid-1', 'blob:space-grid-2']);
+
+        runtime.destroy();
+        assert.equal(activeOwner, null);
+        assert.equal(currentDisposals, 1);
+        assert.deepEqual(releases, ['floor-ref-1', 'floor-ref-2']);
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+    }
+});
+
 test('Audio Source teardown stops media and releases every browser/audio resource', async () => {
     const calls = [];
     const originalRevoke = URL.revokeObjectURL;
@@ -2264,6 +2628,145 @@ test('Audio Source setup failure unregisters a resolved asset reference', async 
     }
 });
 
+test('Object Light supports point, spot, and directional modes with deterministic cleanup', () => {
+    const definition = createLightComponentDefinition();
+    assert.equal(definition.type, 'light');
+    assert.deepEqual(definition.targets, ['object']);
+    assert.equal(definition.allowMultiple, true);
+
+    const component = {
+        id: 'object-light-1',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: { ...definition.defaultProperties }
+    };
+    const root = new THREE.Group();
+    const statuses = [];
+    const context = {
+        object: { id: 'lit-object', mesh: root },
+        getComponent: () => component,
+        setStatus: (state, message) => statuses.push({ state, message })
+    };
+    const runtime = new LightComponentRuntime(context);
+    runtime.start();
+    const point = runtime.light;
+    assert.equal(point.isPointLight, true);
+    assert.equal(point.parent, root);
+    assert.equal(runtime.target, null);
+    assert.equal(point.intensity, 5);
+    assert.equal(point.distance, 12);
+
+    let previous = JSON.stringify(component);
+    component.properties.intensity = 7.5;
+    component.properties.offsetY = 2;
+    runtime.update(component, previous);
+    assert.equal(runtime.light, point, 'same light type updates in place');
+    assert.equal(point.intensity, 7.5);
+    assert.equal(point.position.y, 2);
+
+    previous = JSON.stringify(component);
+    component.properties.lightType = 'spot';
+    component.properties.angle = 30;
+    component.properties.penumbra = 0.6;
+    component.properties.directionX = 1;
+    component.properties.directionY = -2;
+    component.properties.directionZ = 3;
+    runtime.update(component, previous);
+    const spot = runtime.light;
+    const spotTarget = runtime.target;
+    assert.equal(point.parent, null);
+    assert.equal(spot.isSpotLight, true);
+    assert.equal(spot.parent, root);
+    assert.equal(spotTarget.parent, root);
+    assert.ok(Math.abs(spot.angle - THREE.MathUtils.degToRad(30)) < 1e-9);
+    assert.equal(spot.penumbra, 0.6);
+    assert.deepEqual(spotTarget.position.toArray(), [1, 0, 3]);
+
+    previous = JSON.stringify(component);
+    component.properties.lightType = 'directional';
+    runtime.update(component, previous);
+    const directional = runtime.light;
+    const directionalTarget = runtime.target;
+    assert.equal(spot.parent, null);
+    assert.equal(spotTarget.parent, null);
+    assert.equal(directional.isDirectionalLight, true);
+    assert.equal(directional.parent, root);
+    assert.equal(directionalTarget.parent, root);
+    assert.deepEqual(statuses.at(-1), { state: 'ready', message: '' });
+
+    runtime.destroy();
+    runtime.destroy();
+    assert.equal(directional.parent, null);
+    assert.equal(directionalTarget.parent, null);
+    assert.equal(runtime.light, null);
+    assert.equal(runtime.target, null);
+});
+
+test('Billboard keeps flat image objects upright and camera-facing without mutating their transform', () => {
+    const definition = createBillboardComponentDefinition();
+    assert.equal(definition.type, 'billboard');
+    assert.deepEqual(definition.targets, ['object']);
+    assert.equal(definition.allowMultiple, false);
+
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(5, 8, 4);
+    camera.updateMatrixWorld(true);
+    const authoredRotation = new THREE.Euler(0.2, 0.3, 0.4);
+    const mesh = new THREE.Group();
+    mesh.position.set(1, 2, -1);
+    mesh.rotation.copy(authoredRotation);
+    mesh.updateMatrixWorld(true);
+    let nameTagUpdates = 0;
+    const object = {
+        id: 'image-object',
+        type: 'core:file',
+        data: { mimeType: 'image/png' },
+        mesh,
+        rotation: authoredRotation.clone(),
+        nameTag: { update: () => { nameTagUpdates++; } }
+    };
+    const component = {
+        id: 'billboard-1',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: { ...definition.defaultProperties }
+    };
+    const runtime = new BillboardComponentRuntime({
+        object,
+        getComponent: () => component,
+        setStatus() {},
+        grid: { modules: { get: (id) => id === 'core.scene' ? { camera } : null } }
+    });
+    runtime.start();
+
+    const expected = new THREE.Vector3(
+        camera.position.x - mesh.position.x,
+        0,
+        camera.position.z - mesh.position.z
+    ).normalize();
+    const flatImageNormal = new THREE.Vector3(0, 1, 0)
+        .applyQuaternion(mesh.quaternion)
+        .normalize();
+    assert.ok(flatImageNormal.dot(expected) > 0.999999);
+    assert.ok(Math.abs(flatImageNormal.y) < 1e-9);
+    assert.ok(object.rotation.equals(authoredRotation));
+    assert.equal(nameTagUpdates, 1);
+
+    component.properties.sourceOrientation = 'upright';
+    runtime.update();
+    const uprightForward = new THREE.Vector3(0, 0, 1)
+        .applyQuaternion(mesh.quaternion)
+        .normalize();
+    assert.ok(uprightForward.dot(expected) > 0.999999);
+
+    runtime.destroy();
+    assert.ok(mesh.rotation.equals(object.rotation));
+    assert.equal(runtime.needsUpdate, false);
+    assert.equal(nameTagUpdates, 3);
+});
+
 test('Model component v1 migration preserves orientation while new models use Auto', () => {
     const registry = new ComponentRegistry();
     registry.register(createModelComponentDefinition());
@@ -2284,13 +2787,17 @@ test('Model component v1 migration preserves orientation while new models use Au
         }
     }, 'object');
     assert.equal(prepared.migrated, true);
-    assert.equal(prepared.component.version, 2);
+    assert.equal(prepared.component.version, 3);
     assert.equal(prepared.component.properties.showModel, true);
     assert.equal(prepared.component.properties.modelUpAxis, 'legacy');
+    assert.equal(prepared.component.properties.opacity, 1);
+    assert.equal(prepared.component.properties.doubleSided, false);
 
     const created = registry.create('model', {}, { targetKind: 'object' });
     assert.equal(created.properties.showModel, true);
     assert.equal(created.properties.modelUpAxis, 'auto');
+    assert.equal(created.properties.offsetY, 0);
+    assert.equal(created.properties.wireframe, false);
 });
 
 test('Model component applies local axis and visibility controls and releases its lease', async () => {
@@ -2313,14 +2820,24 @@ test('Model component applies local axis and visibility controls and releases it
             modelUpAxis: 'z-up',
             fitSize: 1,
             center: true,
-            replaceBaseVisual: true
+            replaceBaseVisual: true,
+            offsetX: 1,
+            offsetY: 2,
+            offsetZ: 3,
+            rotationX: 10,
+            rotationY: 20,
+            rotationZ: 30,
+            opacity: 0.4,
+            wireframe: true,
+            doubleSided: true
         }
     };
     let releases = 0;
     let unregisters = 0;
+    const modelMaterial = new THREE.MeshStandardMaterial({ color: 0x888888 });
     const model = new THREE.Mesh(
         new THREE.BoxGeometry(2, 1, 1),
-        new THREE.MeshStandardMaterial({ color: 0x888888 })
+        modelMaterial
     );
     const modules = new Map([
         ['core.files', { api: {
@@ -2347,6 +2864,31 @@ test('Model component applies local axis and visibility controls and releases it
     assert.ok(object.rotation.equals(originalRotation), 'source correction never changes object rotation');
     assert.equal(baseMaterial.visible, false);
     assert.equal(object.mesh.children.includes(runtime.root), true);
+    assert.deepEqual(runtime.root.position.toArray(), [1, 2, 3]);
+    assert.ok(Math.abs(runtime.root.rotation.x - THREE.MathUtils.degToRad(10)) < 1e-9);
+    assert.ok(Math.abs(runtime.root.rotation.y - THREE.MathUtils.degToRad(20)) < 1e-9);
+    assert.ok(Math.abs(runtime.root.rotation.z - THREE.MathUtils.degToRad(30)) < 1e-9);
+    assert.equal(modelMaterial.opacity, 0.4);
+    assert.equal(modelMaterial.transparent, true);
+    assert.equal(modelMaterial.depthWrite, false);
+    assert.equal(modelMaterial.wireframe, true);
+    assert.equal(modelMaterial.side, THREE.DoubleSide);
+
+    const presentationSnapshot = JSON.stringify({ properties: { ...component.properties } });
+    component.properties.offsetX = -2;
+    component.properties.rotationY = -45;
+    component.properties.opacity = 1;
+    component.properties.wireframe = false;
+    component.properties.doubleSided = false;
+    await runtime.update(component, presentationSnapshot);
+    assert.equal(runtime.root.position.x, -2);
+    assert.ok(Math.abs(runtime.root.rotation.y - THREE.MathUtils.degToRad(-45)) < 1e-9);
+    assert.equal(modelMaterial.opacity, 1);
+    assert.equal(modelMaterial.transparent, false);
+    assert.equal(modelMaterial.depthWrite, true);
+    assert.equal(modelMaterial.wireframe, false);
+    assert.equal(modelMaterial.side, THREE.FrontSide);
+    assert.equal(releases, 0, 'presentation changes retain the parsed model lease');
 
     const visibleSnapshot = JSON.stringify({ properties: { ...component.properties } });
     component.properties.showModel = false;
@@ -2368,8 +2910,15 @@ test('Model component applies local axis and visibility controls and releases it
     assert.equal(releases, 1);
     assert.equal(unregisters, 1);
     assert.equal(runtime.root, null);
+    assert.equal(modelMaterial.opacity, 1);
+    assert.equal(modelMaterial.transparent, false);
+    assert.equal(modelMaterial.depthWrite, true);
+    assert.equal(modelMaterial.wireframe, false);
+    assert.equal(modelMaterial.side, THREE.FrontSide);
     baseGeometry.dispose();
     baseMaterial.dispose();
+    model.geometry.dispose();
+    modelMaterial.dispose();
 });
 
 test('a failed Model replacement releases both the old and partially acquired leases', async () => {

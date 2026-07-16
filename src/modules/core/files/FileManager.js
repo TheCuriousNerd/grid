@@ -240,14 +240,16 @@ export class FileManager {
             if (this._isValidHash(manifest?.hash)) keep.add(manifest.hash);
         }
 
-        // Saved inventories and explicit world saves reference blobs too —
+        // Saved inventories, object templates, and explicit world saves
+        // reference blobs too —
         // every profile's, and format-agnostically (any nested `hash` field),
         // so this holds even when the owning module isn't loaded.
         const files = await storage.api.listFiles?.() || [];
         for (const name of files) {
             const isInventory = /^inventory_[A-Za-z0-9]*\.json$/.test(name);
+            const isObjectTemplates = /^object_templates_[A-Za-z0-9]*\.json$/.test(name);
             const isWorldSaves = /^world_saves_[A-Za-z0-9]*\.json$/.test(name);
-            if (!isInventory && !isWorldSaves) continue;
+            if (!isInventory && !isObjectTemplates && !isWorldSaves) continue;
             this._collectHashesDeep(await storage.api.readFile?.(name), keep);
         }
 
