@@ -4910,6 +4910,11 @@ export class WorldInteractions {
             const sy = (-v.y + 1) / 2 * window.innerHeight;
             if (sx < minX || sx > maxX || sy < minY || sy > maxY) continue;
 
+            if (entity.data?.movementLocked === true) {
+                if (toggle && this.selection.has(entity.id)) this._deselect(entity.id);
+                continue;
+            }
+
             if (toggle && this.selection.has(entity.id)) {
                 this._deselect(entity.id);
                 continue;

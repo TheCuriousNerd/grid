@@ -1565,17 +1565,18 @@ test('shift box selection toggles selected objects while adding unselected objec
     camera.updateProjectionMatrix();
 
     const scene = new THREE.Scene();
-    const makeSelectable = (id, x) => {
+    const makeSelectable = (id, x, movementLocked = false) => {
         const position = new THREE.Vector3(x, 0, 0);
         const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
         mesh.position.copy(position);
         scene.add(mesh);
-        return { id, type: 'core:cube', data: {}, position, mesh };
+        return { id, type: 'core:cube', data: { movementLocked }, position, mesh };
     };
     const left = makeSelectable('left', -2);
     const middle = makeSelectable('middle', 0);
+    const locked = makeSelectable('locked', 1, true);
     const right = makeSelectable('right', 2);
-    harness.state.entities.push(left, middle, right);
+    harness.state.entities.push(left, middle, locked, right);
     harness.modulesById.set('core.scene', { camera, scene });
 
     const screenX = (entity) => (entity.position.clone().project(camera).x + 1) * 50;
@@ -1595,10 +1596,19 @@ test('shift box selection toggles selected objects while adding unselected objec
     });
     interactions._onBoxMouseMove({ clientX: screenX(right) + 2, clientY: 100 });
     interactions._onBoxMouseUp({ button: 0, shiftKey: false });
-    assert.deepEqual([...interactions.selection.keys()], ['left', 'right']);
+    assert.deepEqual([...interactions.selection.keys()], ['left', 'right'],
+        'the marquee ignores movement-locked objects inside its bounds');
+
+    const lockedHelper = new THREE.BoxHelper(locked.mesh, 0x44aaff);
+    scene.add(lockedHelper);
+    interactions.selection.set(locked.id, { entity: locked, helper: lockedHelper });
+    interactions._selectInRect(
+        screenX(locked) - 2, 0, screenX(locked) + 2, 100, { toggle: true });
+    assert.deepEqual([...interactions.selection.keys()], ['left', 'right'],
+        'a Shift marquee can deselect an already-selected locked object');
 
     interactions._clearSelection();
-    for (const entity of [left, middle, right]) entity.mesh.geometry.dispose();
+    for (const entity of [left, middle, locked, right]) entity.mesh.geometry.dispose();
     await new Promise((resolve) => setTimeout(resolve, 0));
 });
 
