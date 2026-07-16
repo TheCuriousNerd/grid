@@ -295,6 +295,7 @@ export class ComponentEditor {
             .ce-btn:disabled, .ce-field input:disabled, .ce-field select:disabled, .ce-field textarea:disabled { opacity:.45;cursor:not-allowed; }
             .ce-add-panel { padding:9px;border:1px solid rgba(99,102,241,.3);border-radius:9px;background:rgba(15,23,42,.75); }
             .ce-search, .ce-input, .ce-select, .ce-textarea { box-sizing:border-box;width:100%;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:#111827;color:#f8fafc;padding:6px 8px;font:inherit; }
+            .ce-textarea { min-height:84px;resize:vertical;line-height:1.35;white-space:pre-wrap; }
             .ce-search:focus, .ce-input:focus, .ce-select:focus, .ce-textarea:focus, .ce-color:focus { outline:2px solid rgba(129,140,248,.55);outline-offset:1px; }
             .ce-category { margin-top:9px; }
             .ce-category-title { color:#94a3b8;text-transform:uppercase;letter-spacing:.08em;font-size:9px;font-weight:700;margin:0 0 5px; }
@@ -1053,6 +1054,10 @@ export class ComponentEditor {
             control.className = control.tagName === 'TEXTAREA' ? 'ce-textarea' : 'ce-input';
             control.value = value ?? '';
             control.placeholder = schema.placeholder || '';
+            if (control.tagName === 'TEXTAREA') {
+                control.rows = Math.max(2, Math.round(Number(schema.rows) || 4));
+                control.wrap = 'soft';
+            }
             if (schema.maxLength) control.maxLength = schema.maxLength;
             control.disabled = this.readOnly;
             control.addEventListener('keydown', (event) => event.stopPropagation());

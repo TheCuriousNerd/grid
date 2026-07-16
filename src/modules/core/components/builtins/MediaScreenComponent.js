@@ -16,6 +16,12 @@ const VIDEO_EXTENSIONS = new Set([
 export const MEDIA_SCREEN_MAX_TEXTURE_DIMENSION = 2048;
 const WEB_OCCLUSION_INTERVAL_SECONDS = 0.1;
 const WEB_OCCLUSION_EPSILON = 0.001;
+const WEB_OCCLUSION_COLUMNS = 9;
+const WEB_OCCLUSION_ROWS = 5;
+const WEB_OCCLUSION_ALPHA_EPSILON = 0.01;
+const PARTICLE_ALPHA_EPSILON = 0.001;
+const PARTICLE_SIZE_SCALE = 300;
+const GRID_PARTICLE_NAME_PREFIX = 'grid-particle-effect:';
 
 function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
     const numeric = value === null || (typeof value === 'string' && value.trim() === '')
@@ -127,8 +133,37 @@ export class MediaScreenComponentRuntime {
         this.occlusionElapsed = WEB_OCCLUSION_INTERVAL_SECONDS;
         this.raycaster = new THREE.Raycaster();
         this.cameraWorldPosition = new THREE.Vector3();
-        this.screenWorldPosition = new THREE.Vector3();
-        this.screenDirection = new THREE.Vector3();
+        this.viewportSize = new THREE.Vector2();
+        this.pointLocalPosition = new THREE.Vector3();
+        this.pointWorldPosition = new THREE.Vector3();
+        this.pointViewPosition = new THREE.Vector3();
+        this.pointProjectedPosition = new THREE.Vector3();
+        this.textureSampleUv = new THREE.Vector2();
+        this.occlusionSamples = Array.from(
+            { length: WEB_OCCLUSION_COLUMNS * WEB_OCCLUSION_ROWS },
+            () => ({
+                worldPosition: new THREE.Vector3(),
+                direction: new THREE.Vector3(),
+                pixel: new THREE.Vector2(),
+                distance: 0,
+                viewDepth: 0,
+                occluded: false
+            })
+        );
+        this.occlusionSampleBounds = {
+            minX: Infinity,
+            maxX: -Infinity,
+            minY: Infinity,
+            maxY: -Infinity
+        };
+        this.occlusionCandidates = [];
+        this.occlusionPointObjects = [];
+        this.occlusionTraversalStack = [];
+        this.occlusionHits = [];
+        this.occlusionSampleCanvas = null;
+        this.occlusionSampleContext = null;
+        this.unsampleableTextureSources = new WeakSet();
+        this.webOcclusionSignature = null;
         this.generation = 0;
         this.destroyed = false;
     }
@@ -516,6 +551,7 @@ export class MediaScreenComponentRuntime {
             interactive: true,
             doubleSided: properties.doubleSided === true
         });
+        this.webOcclusionSignature = null;
         this.needsUpdate = true;
         this.occlusionElapsed = WEB_OCCLUSION_INTERVAL_SECONDS;
         this._syncWebOcclusion();
@@ -549,54 +585,377 @@ export class MediaScreenComponentRuntime {
         const camera = sceneModule?.camera;
         const sceneRoot = sceneModule?.scene;
         if (!this.webAnchor || !this.webFrame || !camera || !sceneRoot) {
-            if (this.webFrame?.style) this.webFrame.style.visibility = '';
+            this._applyWebOcclusionMask(null);
             return false;
         }
-
-        this.webAnchor.getWorldPosition(this.screenWorldPosition);
+        camera.updateWorldMatrix?.(true, false);
         camera.getWorldPosition?.(this.cameraWorldPosition);
         if (!camera.getWorldPosition) this.cameraWorldPosition.copy(camera.position);
-        this.screenDirection.subVectors(this.screenWorldPosition, this.cameraWorldPosition);
-        const distance = this.screenDirection.length();
-        if (!Number.isFinite(distance) || distance <= WEB_OCCLUSION_EPSILON) {
-            this.webFrame.style.visibility = '';
-            return false;
-        }
-
-        this.raycaster.set(this.cameraWorldPosition, this.screenDirection.multiplyScalar(1 / distance));
-        this.raycaster.near = camera.near || 0;
-        this.raycaster.far = Math.max(0, distance - WEB_OCCLUSION_EPSILON);
         // Sprite.raycast reads raycaster.camera.matrixWorld. Raycaster.set()
-        // does not populate camera (setFromCamera does), so name tags and
-        // other sprites otherwise crash webpage screens during occlusion.
+        // does not populate it (setFromCamera does), so keep the active camera
+        // attached while testing name tags and other sprites.
         this.raycaster.camera = camera;
         if (camera.layers) this.raycaster.layers.mask = camera.layers.mask;
+        const properties = this.context.getComponent()?.properties || {};
+        const width = finiteNumber(properties.width, 1.6, 0.05, 1000);
+        const height = finiteNumber(properties.height, 0.9, 0.05, 1000);
+        const viewportSize = this._getDrawingBufferSize(sceneModule, camera);
+        this.root.updateWorldMatrix?.(true, false);
+        const samples = this._prepareOcclusionSamples(width, height, camera, viewportSize);
+        this._collectOcclusionObjects(sceneRoot);
 
-        const entities = this.context.grid.modules.get('core.entities');
-        const roots = (entities?.api?.getAll?.() || [])
-            .map((entity) => entity?.mesh)
-            .filter(Boolean);
-        const candidates = roots.length ? roots : sceneRoot.children;
-        const occluded = this.raycaster.intersectObjects(candidates, true)
-            .some((hit) => this._isOccludingObject(hit.object));
-        this.webFrame.style.visibility = occluded ? 'hidden' : '';
-        return occluded;
+        for (const sample of samples) {
+            if (!Number.isFinite(sample.distance) || sample.distance <= WEB_OCCLUSION_EPSILON) {
+                continue;
+            }
+            this.raycaster.set(this.cameraWorldPosition, sample.direction);
+            this.raycaster.near = camera.near || 0;
+            this.raycaster.far = Math.max(0, sample.distance - WEB_OCCLUSION_EPSILON);
+            sample.occluded = this._raycastOcclusionCandidates();
+        }
+        this._applyProjectedPointOcclusion(samples, camera, viewportSize);
+        const mask = samples.map((sample) => sample.occluded);
+        const occludedCount = mask.reduce((count, occluded) => count + Number(occluded), 0);
+        this._applyWebOcclusionMask(mask);
+        return occludedCount > 0;
     }
 
-    _isOccludingObject(object) {
+    _getDrawingBufferSize(sceneModule, camera) {
+        const renderer = sceneModule?.renderer;
+        this.viewportSize.set(0, 0);
+        if (renderer?.getDrawingBufferSize) {
+            try {
+                const size = renderer.getDrawingBufferSize(this.viewportSize);
+                if (size && size !== this.viewportSize) this.viewportSize.copy(size);
+            } catch { /* renderer can be between contexts during reload */ }
+        }
+        let width = Number(this.viewportSize.x || renderer?.domElement?.width);
+        const height = Number(renderer?.domElement?.height);
+        let resolvedHeight = Number(this.viewportSize.y);
+        if (!Number.isFinite(resolvedHeight) || resolvedHeight <= 0) resolvedHeight = height;
+        if ((!Number.isFinite(width) || width <= 0) && resolvedHeight > 0 && camera?.aspect > 0) {
+            width = resolvedHeight * camera.aspect;
+        }
+        this.viewportSize.set(
+            Number.isFinite(width) && width > 0 ? width : 0,
+            Number.isFinite(resolvedHeight) && resolvedHeight > 0 ? resolvedHeight : 0
+        );
+        return this.viewportSize;
+    }
+
+    _prepareOcclusionSamples(width, height, camera, viewportSize) {
+        const bounds = this.occlusionSampleBounds;
+        bounds.minX = Infinity;
+        bounds.maxX = -Infinity;
+        bounds.minY = Infinity;
+        bounds.maxY = -Infinity;
+        let index = 0;
+        for (let row = 0; row < WEB_OCCLUSION_ROWS; row++) {
+            const localY = height * (0.5 - (row + 0.5) / WEB_OCCLUSION_ROWS);
+            for (let column = 0; column < WEB_OCCLUSION_COLUMNS; column++) {
+                const localX = width * ((column + 0.5) / WEB_OCCLUSION_COLUMNS - 0.5);
+                const sample = this.occlusionSamples[index++];
+                sample.worldPosition.set(localX, localY, this.webAnchor.position.z)
+                    .applyMatrix4(this.root.matrixWorld);
+                sample.direction.subVectors(sample.worldPosition, this.cameraWorldPosition);
+                sample.distance = sample.direction.length();
+                if (sample.distance > 0) sample.direction.multiplyScalar(1 / sample.distance);
+                this.pointViewPosition.copy(sample.worldPosition)
+                    .applyMatrix4(camera.matrixWorldInverse);
+                sample.viewDepth = -this.pointViewPosition.z;
+                sample.occluded = false;
+                if (viewportSize.x > 0 && viewportSize.y > 0) {
+                    this.pointProjectedPosition.copy(this.pointViewPosition)
+                        .applyMatrix4(camera.projectionMatrix);
+                    sample.pixel.set(
+                        (this.pointProjectedPosition.x * 0.5 + 0.5) * viewportSize.x,
+                        (0.5 - this.pointProjectedPosition.y * 0.5) * viewportSize.y
+                    );
+                    bounds.minX = Math.min(bounds.minX, sample.pixel.x);
+                    bounds.maxX = Math.max(bounds.maxX, sample.pixel.x);
+                    bounds.minY = Math.min(bounds.minY, sample.pixel.y);
+                    bounds.maxY = Math.max(bounds.maxY, sample.pixel.y);
+                } else {
+                    sample.pixel.set(NaN, NaN);
+                }
+            }
+        }
+        return this.occlusionSamples;
+    }
+
+    _collectOcclusionObjects(sceneRoot) {
+        this.occlusionCandidates.length = 0;
+        this.occlusionPointObjects.length = 0;
+        this.occlusionTraversalStack.length = 0;
+        this.occlusionTraversalStack.push(...(sceneRoot?.children || []));
+        while (this.occlusionTraversalStack.length) {
+            const object = this.occlusionTraversalStack.pop();
+            if (!object || object === this.root || object.visible === false) continue;
+            if (object.children?.length) this.occlusionTraversalStack.push(...object.children);
+            const layerVisible = !object.layers || object.layers.test(this.raycaster.layers);
+            if (!layerVisible) continue;
+            if (object.isPoints) {
+                const geometry = object.geometry;
+                if (String(object.name || '').startsWith(GRID_PARTICLE_NAME_PREFIX) &&
+                    geometry?.getAttribute?.('position') &&
+                    geometry.getAttribute('aSize') && geometry.getAttribute('aAlpha')) {
+                    this.occlusionPointObjects.push(object);
+                }
+                continue;
+            }
+            if (object.material && typeof object.raycast === 'function') {
+                this.occlusionCandidates.push(object);
+            }
+        }
+    }
+
+    _raycastOcclusionCandidates() {
+        for (const object of this.occlusionCandidates) {
+            this.occlusionHits.length = 0;
+            try {
+                object.raycast(this.raycaster, this.occlusionHits);
+            } catch {
+                continue;
+            }
+            for (const hit of this.occlusionHits) {
+                if (!Number.isFinite(hit?.distance) || hit.distance < this.raycaster.near ||
+                    hit.distance > this.raycaster.far) continue;
+                if (this._isOccludingHit(hit)) return true;
+            }
+        }
+        return false;
+    }
+
+    _applyProjectedPointOcclusion(samples, camera, viewportSize) {
+        const bounds = this.occlusionSampleBounds;
+        if (!camera?.isPerspectiveCamera || viewportSize.x <= 0 || viewportSize.y <= 0 ||
+            !Number.isFinite(bounds.minX) || samples.every((sample) => sample.occluded)) return;
+        for (const object of this.occlusionPointObjects) {
+            const material = Array.isArray(object.material) ? object.material[0] : object.material;
+            if (!material || material.visible === false || material.colorWrite === false) continue;
+            const geometry = object.geometry;
+            const position = geometry.getAttribute('position');
+            const sizes = geometry.getAttribute('aSize');
+            const alphas = geometry.getAttribute('aAlpha');
+            const index = geometry.index;
+            const available = index?.count ?? position.count;
+            const start = Math.max(0, Math.floor(Number(geometry.drawRange?.start) || 0));
+            const requestedCount = Number(geometry.drawRange?.count);
+            const count = Number.isFinite(requestedCount)
+                ? Math.max(0, Math.floor(requestedCount))
+                : available - start;
+            const end = Math.min(available, start + count);
+
+            for (let cursor = start; cursor < end; cursor++) {
+                const pointIndex = index ? index.getX(cursor) : cursor;
+                if (pointIndex >= position.count || pointIndex >= sizes.count ||
+                    pointIndex >= alphas.count) continue;
+                const alpha = Number(alphas.getX(pointIndex));
+                const size = Number(sizes.getX(pointIndex));
+                if (!Number.isFinite(alpha) || alpha < PARTICLE_ALPHA_EPSILON ||
+                    !Number.isFinite(size)) continue;
+                this.pointLocalPosition.fromBufferAttribute(position, pointIndex);
+                this.pointWorldPosition.copy(this.pointLocalPosition).applyMatrix4(object.matrixWorld);
+                this.pointViewPosition.copy(this.pointWorldPosition)
+                    .applyMatrix4(camera.matrixWorldInverse);
+                const viewDepth = -this.pointViewPosition.z;
+                if (!Number.isFinite(viewDepth) || viewDepth < camera.near ||
+                    viewDepth > camera.far) continue;
+                this.pointProjectedPosition.copy(this.pointViewPosition)
+                    .applyMatrix4(camera.projectionMatrix);
+                if (this.pointProjectedPosition.z < -1 || this.pointProjectedPosition.z > 1) continue;
+                const pixelX = (this.pointProjectedPosition.x * 0.5 + 0.5) * viewportSize.x;
+                const pixelY = (0.5 - this.pointProjectedPosition.y * 0.5) * viewportSize.y;
+                const radius = 0.5 * Math.max(
+                    1,
+                    Math.max(0, size) * PARTICLE_SIZE_SCALE / Math.max(0.1, viewDepth)
+                );
+                if (pixelX + radius < bounds.minX || pixelX - radius > bounds.maxX ||
+                    pixelY + radius < bounds.minY || pixelY - radius > bounds.maxY) continue;
+                const radiusSquared = radius * radius;
+                for (const sample of samples) {
+                    if (sample.occluded || viewDepth >= sample.viewDepth - WEB_OCCLUSION_EPSILON) {
+                        continue;
+                    }
+                    const dx = pixelX - sample.pixel.x;
+                    const dy = pixelY - sample.pixel.y;
+                    if (dx * dx + dy * dy <= radiusSquared) sample.occluded = true;
+                }
+                if (samples.every((sample) => sample.occluded)) return;
+            }
+        }
+    }
+
+    _applyWebOcclusionMask(samples) {
+        if (!this.webFrame?.style) return;
+        const signature = Array.isArray(samples)
+            ? samples.map((occluded) => occluded ? '1' : '0').join('')
+            : '';
+        if (signature === this.webOcclusionSignature) return;
+        this.webOcclusionSignature = signature;
+        const style = this.webFrame.style;
+        const clearMask = () => {
+            style.maskImage = '';
+            style.webkitMaskImage = '';
+            style.maskSize = '';
+            style.webkitMaskSize = '';
+            style.maskRepeat = '';
+            style.webkitMaskRepeat = '';
+        };
+        if (!samples?.some(Boolean)) {
+            style.visibility = '';
+            clearMask();
+            return;
+        }
+        if (samples.every(Boolean)) {
+            style.visibility = 'hidden';
+            clearMask();
+            return;
+        }
+
+        const visibleCells = [];
+        samples.forEach((occluded, index) => {
+            if (occluded) return;
+            const x = index % WEB_OCCLUSION_COLUMNS;
+            const y = Math.floor(index / WEB_OCCLUSION_COLUMNS);
+            visibleCells.push(`<rect x="${x - 0.01}" y="${y - 0.01}" width="1.02" height="1.02" fill="white"/>`);
+        });
+        const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 '
+            + `${WEB_OCCLUSION_COLUMNS} ${WEB_OCCLUSION_ROWS}">`
+            + `${visibleCells.join('')}</svg>`;
+        const mask = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+        style.visibility = '';
+        style.maskImage = mask;
+        style.webkitMaskImage = mask;
+        style.maskSize = '100% 100%';
+        style.webkitMaskSize = '100% 100%';
+        style.maskRepeat = 'no-repeat';
+        style.webkitMaskRepeat = 'no-repeat';
+    }
+
+    _isOccludingHit(hit) {
+        const object = hit?.object;
+        if (object?.isPoints) return false;
         let current = object;
         while (current) {
             if (current === this.root) return false;
             if (current.visible === false) return false;
             current = current.parent;
         }
-        const materials = Array.isArray(object?.material) ? object.material : [object?.material];
-        return materials.some((material) => material
-            && material.visible !== false
-            && material.depthTest !== false
-            && material.depthWrite !== false
-            && material.colorWrite !== false
-            && (!material.transparent || Number(material.opacity) > 0.01));
+        const material = this._materialForHit(hit);
+        if (!material || material.visible === false || material.colorWrite === false) return false;
+
+        const opacity = finiteNumber(material.opacity, 1, 0, 1);
+        if (material.transparent === true && opacity <= WEB_OCCLUSION_ALPHA_EPSILON) return false;
+
+        let effectiveAlpha = opacity;
+        const usesFragmentAlpha = material.transparent === true || Number(material.alphaTest) > 0;
+        if (material.map && usesFragmentAlpha) {
+            const sampledAlpha = this._sampleTextureChannel(material.map, hit, 'alpha');
+            // Cross-origin and unsupported sources deliberately fall back to
+            // treating the texel as visible; skipping them could reveal a web
+            // surface through geometry that the renderer actually draws.
+            if (sampledAlpha !== null) effectiveAlpha *= sampledAlpha;
+        }
+        if (material.alphaMap && usesFragmentAlpha) {
+            // Three's alpha-map shader consumes the green channel, and the
+            // alpha map can have independent UV transforms from the color map.
+            const sampledAlphaMap = this._sampleTextureChannel(material.alphaMap, hit, 'green');
+            if (sampledAlphaMap !== null) effectiveAlpha *= sampledAlphaMap;
+        }
+        const alphaTest = finiteNumber(material.alphaTest, 0, 0, 1);
+        if (alphaTest > 0 && effectiveAlpha < alphaTest) return false;
+        return material.transparent !== true || effectiveAlpha > WEB_OCCLUSION_ALPHA_EPSILON;
+    }
+
+    _materialForHit(hit) {
+        const material = hit?.object?.material;
+        if (!Array.isArray(material)) return material || null;
+        const index = Number(hit?.face?.materialIndex);
+        return material[Number.isInteger(index) ? index : 0] || null;
+    }
+
+    _sampleTextureChannel(texture, hit, channel) {
+        const source = texture?.image;
+        const uvChannel = Math.max(0, Math.floor(Number(texture?.channel) || 0));
+        const sourceUv = uvChannel > 0
+            ? (hit?.[`uv${uvChannel}`] || (uvChannel === 1 ? hit?.uv2 : null) || hit?.uv)
+            : hit?.uv;
+        if (!source || !sourceUv || !texture?.transformUv) return null;
+        this.textureSampleUv.copy(sourceUv);
+        if (texture.matrixAutoUpdate !== false) texture.updateMatrix?.();
+        texture.transformUv(this.textureSampleUv);
+        if (!Number.isFinite(this.textureSampleUv.x) ||
+            !Number.isFinite(this.textureSampleUv.y)) return null;
+
+        const width = Math.floor(Number(source.naturalWidth || source.videoWidth || source.width));
+        const height = Math.floor(Number(source.naturalHeight || source.videoHeight || source.height));
+        if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
+            return null;
+        }
+        const x = THREE.MathUtils.clamp(Math.floor(this.textureSampleUv.x * width), 0, width - 1);
+        const y = THREE.MathUtils.clamp(Math.floor(this.textureSampleUv.y * height), 0, height - 1);
+        if (ArrayBuffer.isView(source.data)) {
+            return this._sampleDataTextureChannel(texture, source.data, width, height, x, y, channel);
+        }
+        if ((typeof source !== 'object' && typeof source !== 'function') ||
+            this.unsampleableTextureSources.has(source)) return null;
+        const context = this._getOcclusionSampleContext();
+        if (!context) return null;
+        try {
+            context.clearRect(0, 0, 1, 1);
+            context.drawImage(source, x, y, 1, 1, 0, 0, 1, 1);
+            const data = context.getImageData(0, 0, 1, 1).data;
+            return data[channel === 'green' ? 1 : 3] / 255;
+        } catch {
+            // A tainted canvas or a source Chromium cannot draw remains a
+            // conservative occluder, and is not retried on every sample.
+            this.unsampleableTextureSources.add(source);
+            return null;
+        }
+    }
+
+    _sampleDataTextureChannel(texture, data, width, height, x, y, channel) {
+        const pixels = width * height;
+        const channels = pixels > 0 ? data.length / pixels : 0;
+        if (!Number.isInteger(channels) || channels <= 0) return null;
+        const component = channel === 'green' ? 1 : 3;
+        if (component >= channels) return channel === 'alpha' ? 1 : null;
+        const value = Number(data[(y * width + x) * channels + component]);
+        if (!Number.isFinite(value)) return null;
+        if (data instanceof Uint8Array || data instanceof Uint8ClampedArray) {
+            return THREE.MathUtils.clamp(value / 255, 0, 1);
+        }
+        if (data instanceof Float32Array && texture.type === THREE.FloatType) {
+            return THREE.MathUtils.clamp(value, 0, 1);
+        }
+        if (texture.type === THREE.UnsignedShortType) {
+            return THREE.MathUtils.clamp(value / 65535, 0, 1);
+        }
+        if (texture.type === THREE.UnsignedIntType) {
+            return THREE.MathUtils.clamp(value / 4294967295, 0, 1);
+        }
+        return null;
+    }
+
+    _getOcclusionSampleContext() {
+        if (this.occlusionSampleContext) return this.occlusionSampleContext;
+        try {
+            const canvas = typeof globalThis.OffscreenCanvas === 'function'
+                ? new globalThis.OffscreenCanvas(1, 1)
+                : globalThis.document?.createElement?.('canvas');
+            if (!canvas) return null;
+            canvas.width = 1;
+            canvas.height = 1;
+            const context = canvas.getContext?.('2d', { willReadFrequently: true });
+            if (!context?.drawImage || !context?.getImageData || !context?.clearRect) return null;
+            context.imageSmoothingEnabled = false;
+            this.occlusionSampleCanvas = canvas;
+            this.occlusionSampleContext = context;
+            return context;
+        } catch {
+            return null;
+        }
     }
 
     _activateWebSurface(url = this.webUrl) {
@@ -763,6 +1122,15 @@ export class MediaScreenComponentRuntime {
         this.generation++;
         this.webSurface?.destroy?.();
         this.webSurface = null;
+        this.webOcclusionSignature = null;
+        this.occlusionCandidates.length = 0;
+        this.occlusionPointObjects.length = 0;
+        this.occlusionTraversalStack.length = 0;
+        this.occlusionHits.length = 0;
+        this.raycaster.camera = null;
+        this.occlusionSampleCanvas = null;
+        this.occlusionSampleContext = null;
+        this.unsampleableTextureSources = new WeakSet();
         this.needsUpdate = false;
         this.webFrame = null;
         this.webConsent = null;
