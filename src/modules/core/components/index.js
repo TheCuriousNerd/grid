@@ -24,6 +24,7 @@ import { createStateMachineComponentDefinition } from './builtins/StateMachineCo
 import { createTransformAnimatorComponentDefinition } from './builtins/TransformAnimatorComponent.js';
 import { createColliderWalkableComponentDefinition } from './builtins/ColliderWalkableComponent.js';
 import { createPortalSpawnComponentDefinition } from './builtins/PortalSpawnComponent.js';
+import { createSpaceSpawnPointComponentDefinition } from './builtins/SpaceSpawnPointComponent.js';
 import { createParentAttachmentComponentDefinition } from './builtins/ParentAttachmentComponent.js';
 import { createModelAnimationComponentDefinition } from './builtins/ModelAnimationComponent.js';
 import { createTextSignComponentDefinition } from './builtins/TextSignComponent.js';
@@ -48,6 +49,7 @@ const BUILTIN_DEFINITIONS = [
     createTransformAnimatorComponentDefinition,
     createColliderWalkableComponentDefinition,
     createPortalSpawnComponentDefinition,
+    createSpaceSpawnPointComponentDefinition,
     createParentAttachmentComponentDefinition,
     createModelAnimationComponentDefinition,
     createTextSignComponentDefinition,
@@ -105,15 +107,36 @@ export default {
             if (reason !== 'pending-layer-membership' && reason !== 'layer-membership') return;
             this.runtime?.reconcileObject(entity || id);
         });
-        for (const event of [
-            'space:loaded', 'layer:changed', 'context:changed',
-            'space:components-changed', 'world:replaced'
-        ]) {
-            grid.modules.on(event, () => {
+        const syncTargets = () => {
+            this.runtime?.syncActiveObjects();
+            this.runtime?.syncActiveSpace();
+        };
+        for (const event of ['context:changed', 'space:components-changed', 'world:replaced']) {
+            grid.modules.on(event, syncTargets);
+        }
+        const enterActiveSpace = (reason, payload = {}) => {
+            syncTargets();
+            const spaces = this.grid.modules.get('core.spaces');
+            const layerId = spaces?.api?.getActiveLayer?.();
+            if (layerId === undefined || layerId === null) return;
+            this.runtime?.dispatchSpaceEvent?.(layerId, 'space-enter', {
+                ...payload,
+                reason
+            });
+        };
+        grid.modules.on('space:loaded', (payload = {}) => {
+            const activeLayer = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.();
+            if (Number(payload.layer) !== Number(activeLayer)) {
                 this.runtime?.syncActiveObjects();
                 this.runtime?.syncActiveSpace();
-            });
-        }
+                return;
+            }
+            enterActiveSpace('space-loaded', payload);
+        });
+        grid.modules.on('layer:changed', (payload = {}) =>
+            enterActiveSpace('layer-changed', payload));
+        grid.modules.on('layer:visiting', (payload = {}) =>
+            enterActiveSpace('layer-visiting', payload));
         grid.modules.on('module:unloaded', ({ id }) => {
             const removedTypes = this.registry?.purgeByOwner(id) || [];
             const removedBehaviors = this.behaviors?.purgeByOwner(id) || [];
@@ -471,20 +494,48 @@ export default {
         },
 
         async setComponentProperty(rawTarget, componentId, property, value) {
+            return await this.api.setComponentProperties(
+                rawTarget,
+                componentId,
+                { [property]: value }
+            );
+        },
+
+        async setComponentProperties(rawTarget, componentId, updates = {}) {
             let resolved = this._resolveMutableTarget(rawTarget);
             let component = resolved?.components.find((item) => item?.id === componentId);
-            if (!component || typeof property !== 'string' || !property) return false;
+            if (!component || !updates || typeof updates !== 'object' || Array.isArray(updates)) {
+                return false;
+            }
+            const entries = Object.entries(updates);
+            if (!entries.length || entries.some(([property]) =>
+                typeof property !== 'string' || !property)) return false;
             const definition = this.registry.get(component.type);
             if (!definition || component.version !== definition.version) return false;
-            const field = definition?.propertySchema?.[property];
-            if (!field) return false;
-            let preparedValue = cloneJSON(value, value);
-            if (field?.type === 'asset' && preparedValue) {
-                preparedValue = await this.grid.modules.get('core.files')?.api
-                    ?.prepareManifestForCurrentSpace?.(preparedValue) || preparedValue;
+            const preparedUpdates = {};
+            for (const [property, value] of entries) {
+                const field = definition?.propertySchema?.[property];
+                if (!field) return false;
+                // Preserve scalar values exactly until validation. JSON
+                // cloning would silently turn NaN/Infinity into null, making
+                // an invalid numeric batch look like an intentional clear.
+                let preparedValue = value && typeof value === 'object'
+                    ? cloneJSON(value, value)
+                    : value;
+                if (field.type === 'asset' && preparedValue) {
+                    preparedValue = await this.grid.modules.get('core.files')?.api
+                        ?.prepareManifestForCurrentSpace?.(preparedValue) || preparedValue;
+                }
+                const errors = this.registry.validateProperty(
+                    component.type,
+                    property,
+                    preparedValue
+                );
+                if (errors.length) {
+                    throw new Error(errors.map((error) => error.message).join('; '));
+                }
+                preparedUpdates[property] = preparedValue;
             }
-            const errors = this.registry.validateProperty(component.type, property, preparedValue);
-            if (errors.length) throw new Error(errors.map((error) => error.message).join('; '));
             resolved = this._resolveMutableTarget(resolved.target);
             component = resolved?.components.find((item) => item?.id === componentId);
             if (!component || component.type !== definition.type
@@ -493,7 +544,7 @@ export default {
                 || Array.isArray(component.properties)) {
                 component.properties = {};
             }
-            component.properties[property] = preparedValue;
+            Object.assign(component.properties, preparedUpdates);
             this.runtime.reconcileTarget(resolved.target);
             this._commitTarget(resolved.target);
             return true;
