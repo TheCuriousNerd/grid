@@ -185,6 +185,92 @@ const SPAWNABLE = [
     { label: 'Pyramid', icon: '🔺', type: 'core:pyramid' }
 ];
 
+// Boolean controls that can be mass-edited when every selected object exposes
+// the same control in its ordinary Properties pane. A mixed selection gets the
+// intersection of these definitions, not a lowest-common-denominator clone of
+// one arbitrarily chosen entity.
+const SHARED_TOGGLE_DEFINITIONS = Object.freeze([
+    {
+        key: 'movementLocked',
+        label: 'Lock movement',
+        description: 'Prevent direct click-and-drag movement',
+        defaultValue: false,
+        applies: () => true,
+        read: (entity) => entity.data?.movementLocked === true
+    },
+    {
+        key: 'animate',
+        label: 'Spinner',
+        description: 'Use the original fixed-speed X and Y tumble',
+        defaultValue: false,
+        applies: () => true,
+        read: (entity) => entity.data?.animate === true
+    },
+    {
+        key: 'rotate',
+        label: 'Rotate Y',
+        description: 'Continuously rotate around the Y axis',
+        defaultValue: false,
+        applies: () => true,
+        read: (entity) => entity.data?.rotate === true
+    },
+    {
+        key: 'bob',
+        label: 'Bobbing',
+        description: 'Hover up and down',
+        defaultValue: false,
+        applies: () => true,
+        read: (entity) => entity.data?.bob === true
+    },
+    {
+        key: 'showNameTag',
+        label: 'Name tag',
+        description: 'Show the floating object name',
+        defaultValue: true,
+        applies: (entity) => !!entity.nameTag,
+        read: (entity) => entity.data?.showNameTag !== false
+    },
+    {
+        key: 'showModel',
+        label: 'Show model',
+        description: 'Show the imported model instead of its placeholder',
+        defaultValue: true,
+        applies: (entity) => entity.data?.showModel !== undefined,
+        read: (entity) => entity.data?.showModel !== false
+    },
+    {
+        key: 'loopAnimation',
+        label: 'Loop',
+        description: 'Continuously repeat video or GIF playback',
+        defaultValue: false,
+        applies: (entity) => entity.type === 'core:file'
+            && isLoopableAnimationType(entity.data?.mimeType, entity.data?.name),
+        read: (entity) => entity.animationLoops?.() === true
+            || entity.data?.loopAnimation === true
+    },
+    {
+        key: 'autoplay',
+        label: 'Autoplay',
+        description: 'Attempt playback when the video appears',
+        defaultValue: false,
+        applies: (entity) => entity.type === 'core:file'
+            && resolveMimeType(entity.data?.mimeType, entity.data?.name).startsWith('video/'),
+        read: (entity) => entity.data?.autoplay === true
+    },
+    {
+        key: 'showBezel',
+        label: 'Bezel',
+        description: 'Show the frame around an image or video',
+        defaultValue: true,
+        applies: (entity) => {
+            if (entity.type !== 'core:file') return false;
+            const mime = resolveMimeType(entity.data?.mimeType, entity.data?.name);
+            return mime.startsWith('image/') || mime.startsWith('video/');
+        },
+        read: (entity) => entity.data?.showBezel !== false
+    }
+]);
+
 export class WorldInteractions {
     constructor(grid, windowManager = null) {
         this.grid = grid;
@@ -232,9 +318,13 @@ export class WorldInteractions {
             this._deselect(id);
             if (this.freeTransform?.entity.id === id) this._endFreeTransform();
             this._refreshPropertiesWindows(id);
+            this._refreshMultiPropertiesWindows(id);
         });
         this.grid.modules.on('entity:spawned', ({ entity }) => {
-            if (entity?.id) this._refreshPropertiesWindows(entity.id);
+            if (entity?.id) {
+                this._refreshPropertiesWindows(entity.id);
+                this._refreshMultiPropertiesWindows(entity.id);
+            }
         });
         this.grid.modules.on('entity:changed', ({ id, entity, reason }) => {
             if (id) this._syncPropertiesWindowTitles(id, entity);
@@ -244,6 +334,9 @@ export class WorldInteractions {
             // different surface (such as the context menu) changes their state.
             if (id && reason === 'remote-transform') {
                 this._refreshPropertiesWindows(id, 'Properties');
+            }
+            if (id && !this._applyingSharedToggle) {
+                this._refreshMultiPropertiesWindows(id);
             }
         });
         this.grid.modules.on('file:autoplay-state-changed', ({ entityId }) => {
@@ -259,6 +352,8 @@ export class WorldInteractions {
         // live from their anchor entity (on reload, or by other users).
         this.windowManager?.registerKind?.('entity-properties', (params) =>
             this._buildPropertiesOptions(params?.entityId, params?.tab, params));
+        this.windowManager?.registerKind?.('multi-entity-properties', (params) =>
+            this._buildMultiPropertiesOptions(params?.entityIds, params));
 
         // In-space file viewer (text/PDF/image content in a window; can be
         // placed into 3D like any window). Opened by double-clicking
@@ -311,6 +406,7 @@ export class WorldInteractions {
         // WindowManager when their anchors are replaced.
         for (const win of [...(this.windowManager?.windows || [])]) {
             if (!win.entityId && (win.kind === 'entity-properties' ||
+                win.kind === 'multi-entity-properties' ||
                 (win.kind === 'file-viewer' && win.params?.entityId))) {
                 win.close();
             }
@@ -1305,6 +1401,11 @@ export class WorldInteractions {
                     distribute('x'), distribute('y'), distribute('z')
                 ]
             },
+            {
+                label: 'Multi-Properties',
+                icon: '⚙',
+                action: () => this._showMultiProperties(targets, screenX, screenY)
+            },
             { separator: true },
             {
                 label: `Delete ${n} Objects`,
@@ -1652,6 +1753,283 @@ export class WorldInteractions {
     _gizmoBusy() {
         const controls = this.freeTransform?.controls;
         return !!controls && (controls.dragging || !!controls.axis);
+    }
+
+    // --- Multi-Properties window: shared boolean controls for a selection ---
+    _normalizeMultiEntityIds(entityIds) {
+        return [...new Set((Array.isArray(entityIds) ? entityIds : [])
+            .map((id) => String(id || ''))
+            .filter(Boolean))]
+            .sort((a, b) => a.localeCompare(b));
+    }
+
+    _showMultiProperties(targets, x, y) {
+        if (!this.windowManager) return null;
+        const entityIds = this._normalizeMultiEntityIds(
+            (Array.isArray(targets) ? targets : []).map((entity) => entity?.id)
+        );
+        if (entityIds.length < 2) return null;
+
+        const selectionKey = entityIds.join('\u0000');
+        const existing = [...this.windowManager.windows].find((win) =>
+            win.kind === 'multi-entity-properties'
+            && this._normalizeMultiEntityIds(win.params?.entityIds).join('\u0000') === selectionKey);
+        if (existing) {
+            existing.activate?.();
+            return existing;
+        }
+
+        const params = { entityIds };
+        const options = this._buildMultiPropertiesOptions(entityIds, params);
+        return this.windowManager.create({
+            ...options,
+            x, y,
+            kind: 'multi-entity-properties',
+            params
+        });
+    }
+
+    _multiPropertiesTitle(count) {
+        if (!count) return 'Multi-Properties — Unavailable objects';
+        return `Multi-Properties — ${count} Object${count === 1 ? '' : 's'}`;
+    }
+
+    _refreshMultiPropertiesWindows(entityId = null) {
+        for (const win of [...(this.windowManager?.windows || [])]) {
+            if (win.kind !== 'multi-entity-properties') continue;
+            const ids = this._normalizeMultiEntityIds(win.params?.entityIds);
+            if (entityId !== null && !ids.includes(String(entityId))) continue;
+            win.refresh?.();
+        }
+    }
+
+    _getMultiPropertyTargets(entityIds) {
+        const entities = this.grid.modules.get('core.entities');
+        return this._normalizeMultiEntityIds(entityIds)
+            .map((id) => entities?.api?.get?.(id))
+            .filter((entity) => entity && entity.type !== 'core:avatar');
+    }
+
+    _buildMultiPropertiesOptions(entityIds, paramsRef = null) {
+        const params = paramsRef || { entityIds: this._normalizeMultiEntityIds(entityIds) };
+        params.entityIds = this._normalizeMultiEntityIds(params.entityIds || entityIds);
+        const content = document.createElement('div');
+        content.style.cssText = 'display:flex;flex-direction:column;gap:10px;min-height:0;';
+
+        const render = (win = null) => {
+            const targets = this._getMultiPropertyTargets(params.entityIds);
+            win?.setTitle?.(this._multiPropertiesTitle(targets.length));
+            content.replaceChildren();
+
+            if (!targets.length) {
+                const unavailable = document.createElement('div');
+                unavailable.style.cssText =
+                    'padding:28px 16px;text-align:center;color:#cbd5e1;border:1px dashed #475569;' +
+                    'border-radius:8px;background:rgba(15,23,42,.55);';
+                const title = document.createElement('strong');
+                title.textContent = 'The selected objects are no longer available';
+                title.style.cssText = 'display:block;color:#f8fafc;margin-bottom:7px;';
+                const detail = document.createElement('span');
+                detail.textContent = 'This window will reconnect if any of them return.';
+                detail.style.cssText = 'font-size:11px;color:#94a3b8;';
+                unavailable.append(title, detail);
+                content.appendChild(unavailable);
+                return;
+            }
+
+            const editable = targets.filter((entity) =>
+                this._canLocally('entity:modify', entity.data?.owner));
+            const shared = SHARED_TOGGLE_DEFINITIONS.filter((definition) =>
+                targets.every((entity) => definition.applies(entity)));
+
+            const intro = document.createElement('div');
+            intro.style.cssText =
+                'padding:9px 10px;border-radius:6px;background:rgba(99,102,241,.12);' +
+                'border:1px solid rgba(129,140,248,.2);color:#cbd5e1;font-size:11px;line-height:1.45;';
+            const missing = params.entityIds.length - targets.length;
+            intro.textContent = editable.length === targets.length
+                ? `Editing ${targets.length} selected objects. Mixed values are shown until you choose a setting.`
+                : `${editable.length} of ${targets.length} available objects can be edited. Mixed values are shown until you choose a setting.`;
+            if (missing > 0) {
+                intro.textContent += ` ${missing} selected object${missing === 1 ? ' is' : 's are'} unavailable.`;
+            }
+            content.appendChild(intro);
+
+            if (!shared.length) {
+                const empty = document.createElement('div');
+                empty.textContent = 'These objects do not share any editable toggles.';
+                empty.style.cssText = 'padding:18px 8px;text-align:center;color:#94a3b8;';
+                content.appendChild(empty);
+                return;
+            }
+
+            for (const definition of shared) {
+                const values = targets.map((entity) => definition.read(entity));
+                const first = values[0];
+                const mixed = values.some((value) => value !== first);
+
+                const row = document.createElement('label');
+                row.style.cssText =
+                    'display:flex;align-items:center;gap:10px;padding:8px 9px;border-radius:6px;' +
+                    'border:1px solid rgba(255,255,255,.09);background:rgba(255,255,255,.035);';
+
+                const checkbox = document.createElement('input');
+                checkbox.type = 'checkbox';
+                checkbox.checked = mixed ? false : first;
+                checkbox.indeterminate = mixed;
+                checkbox.disabled = editable.length === 0;
+                checkbox.title = definition.description;
+                checkbox.setAttribute('aria-label', `${definition.label} for ${targets.length} selected objects`);
+                checkbox.setAttribute('aria-checked', mixed ? 'mixed' : String(first));
+                checkbox.addEventListener('change', () => {
+                    this._setSharedToggleForEntities(
+                        params.entityIds,
+                        definition.key,
+                        checkbox.checked
+                    );
+                });
+
+                const copy = document.createElement('span');
+                copy.style.cssText = 'display:flex;flex:1;min-width:0;flex-direction:column;gap:2px;';
+                const label = document.createElement('strong');
+                label.textContent = definition.label;
+                label.style.cssText = 'color:#f1f5f9;font-size:12px;font-weight:600;';
+                const detail = document.createElement('span');
+                detail.textContent = mixed ? `${definition.description} · Mixed` : definition.description;
+                detail.style.cssText = `font-size:10px;color:${mixed ? '#fbbf24' : '#94a3b8'};`;
+                copy.append(label, detail);
+                row.append(checkbox, copy);
+                content.appendChild(row);
+            }
+        };
+        render();
+
+        return {
+            title: this._multiPropertiesTitle(this._getMultiPropertyTargets(params.entityIds).length),
+            content,
+            width: 370,
+            height: 430,
+            resizable: true,
+            minWidth: 300,
+            minHeight: 220,
+            refresh: (win) => render(win)
+        };
+    }
+
+    _captureSharedToggleSnapshots(targets, key) {
+        return targets.map((entity) => ({
+            id: entity.id,
+            key,
+            hasValue: Object.prototype.hasOwnProperty.call(entity.data || {}, key),
+            value: entity.data?.[key]
+        }));
+    }
+
+    _setSharedToggleForEntities(entityIds, key, value) {
+        const definition = SHARED_TOGGLE_DEFINITIONS.find((candidate) => candidate.key === key);
+        if (!definition) return false;
+        const targets = this._getMultiPropertyTargets(entityIds).filter((entity) =>
+            definition.applies(entity)
+            && this._canLocally('entity:modify', entity.data?.owner));
+        if (!targets.length) return false;
+
+        const before = this._captureSharedToggleSnapshots(targets, key);
+        this._applyingSharedToggle = (this._applyingSharedToggle || 0) + 1;
+        try {
+            for (const entity of targets) {
+                this._writeSharedToggle(entity, definition, {
+                    hasValue: true,
+                    value: value === true
+                });
+            }
+        } finally {
+            this._applyingSharedToggle--;
+        }
+
+        const after = this._captureSharedToggleSnapshots(targets, key);
+        if (JSON.stringify(before) === JSON.stringify(after)) return false;
+        this.history.push({
+            label: `mass edit ${definition.label.toLowerCase()}`,
+            undo: () => this._applySharedToggleSnapshots(before),
+            redo: () => this._applySharedToggleSnapshots(after)
+        });
+        this._refreshSharedToggleInspectors(targets.map((entity) => entity.id));
+        return true;
+    }
+
+    _applySharedToggleSnapshots(snapshots) {
+        const entities = this.grid.modules.get('core.entities');
+        this._applyingSharedToggle = (this._applyingSharedToggle || 0) + 1;
+        try {
+            for (const snapshot of snapshots) {
+                const entity = entities?.api?.get?.(snapshot.id);
+                const definition = SHARED_TOGGLE_DEFINITIONS.find(
+                    (candidate) => candidate.key === snapshot.key);
+                if (!entity || !definition) continue;
+                this._writeSharedToggle(entity, definition, snapshot);
+            }
+        } finally {
+            this._applyingSharedToggle--;
+        }
+        this._refreshSharedToggleInspectors(snapshots.map(({ id }) => id));
+    }
+
+    _refreshSharedToggleInspectors(entityIds) {
+        const unique = [...new Set(entityIds.map(String))];
+        for (const id of unique) this._refreshPropertiesWindows(id, 'Properties');
+        this._refreshMultiPropertiesWindows();
+    }
+
+    _writeSharedToggle(entity, definition, snapshot) {
+        if (!entity?.data) return;
+        if (snapshot.hasValue) entity.data[definition.key] = snapshot.value === true;
+        else delete entity.data[definition.key];
+
+        this._applySharedToggleRuntime(entity, definition.key);
+
+        // Expanded-folder children are transient. Store their authored value
+        // on the durable child metadata and commit the containing folder.
+        const entities = this.grid.modules.get('core.entities');
+        const parent = entity.data.parentDir
+            ? entities?.api?.get?.(entity.data.parentDir)
+            : null;
+        const meta = parent?.children?.find?.((child) => child.cid === entity.data.childId);
+        if (meta) {
+            if (!snapshot.hasValue || Object.is(snapshot.value === true, definition.defaultValue)) {
+                delete meta[definition.key];
+            } else {
+                meta[definition.key] = snapshot.value === true;
+            }
+            parent._commitRoot?.();
+            this.grid.modules.emit?.('entity:changed', {
+                id: entity.id,
+                entity,
+                reason: 'shared-properties'
+            });
+            return;
+        }
+
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+    }
+
+    _applySharedToggleRuntime(entity, key) {
+        const files = this.grid.modules.get('core.files');
+        if (key === 'bob' && entity.data.bob !== true) {
+            entity.mesh?.position?.copy?.(entity.position);
+        } else if (key === 'showNameTag') {
+            entity.nameTag?.update?.(entity);
+        } else if (key === 'showModel') {
+            entity.applyModelVisibility?.();
+        } else if (key === 'loopAnimation') {
+            const applied = files?.api?.applyAnimationLoop?.(entity.id);
+            if (!applied) entity.applyAnimationLoop?.();
+        } else if (key === 'autoplay') {
+            const applied = files?.api?.applyAutoplay?.(entity.id);
+            if (!applied) entity.applyAutoplay?.();
+        } else if (key === 'showBezel') {
+            const applied = files?.api?.applyBezelVisibility?.(entity.id);
+            if (!applied) entity.applyBezelVisibility?.();
+        }
     }
 
     // --- Properties window: transform, color, animation flag ---

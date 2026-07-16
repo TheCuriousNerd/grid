@@ -638,6 +638,26 @@ export class ObjectsMenu {
         }
     }
 
+    // Position changes happen continuously during drags, move mode, gizmo
+    // transforms, animation, and remote presence updates. Rebuilding the
+    // hierarchy at frame rate would throw away focused controls and open-menu
+    // focus, so update only the lightweight XYZ readouts in place.
+    update() {
+        const roots = [...document.querySelectorAll('.objects-menu-root')];
+        if (!roots.length) return;
+
+        const currentById = new Map(
+            this._getCurrentEntities().map((entity) => [String(entity.id), entity])
+        );
+        for (const root of roots) {
+            for (const row of root.querySelectorAll('.objects-menu-row')) {
+                const entity = currentById.get(String(row.dataset.entityId));
+                const position = row.querySelector('.objects-menu-position');
+                if (entity && position) this._updatePositionReadout(position, entity);
+            }
+        }
+    }
+
     _scheduleRefresh() {
         if (this._refreshTimer !== null) return;
         // Entity spawning is async and core.spaces records layer membership
@@ -1040,11 +1060,7 @@ export class ObjectsMenu {
 
         const pos = document.createElement('span');
         pos.className = 'objects-menu-position';
-        const x = Number(entity.position?.x || 0).toFixed(1);
-        const y = Number(entity.position?.y || 0).toFixed(1);
-        const z = Number(entity.position?.z || 0).toFixed(1);
-        pos.textContent = `${x}  ${y}  ${z}`;
-        pos.title = `Position: ${x}, ${y}, ${z}`;
+        this._updatePositionReadout(pos, entity);
 
         const syntheticLocalUser = !!entity.data?.listOnly && !!entity.data?.localUser;
         const actionable = !entity.data?.listOnly || syntheticLocalUser;
@@ -1083,6 +1099,17 @@ export class ObjectsMenu {
 
         row.append(icon, main, pos, action);
         return row;
+    }
+
+    _updatePositionReadout(element, entity) {
+        const values = ['x', 'y', 'z'].map((axis) => {
+            const value = Number(entity.position?.[axis]);
+            return (Number.isFinite(value) ? value : 0).toFixed(1);
+        });
+        const text = values.join('  ');
+        if (element.textContent !== text) element.textContent = text;
+        const title = `Position: ${values.join(', ')}`;
+        if (element.title !== title) element.title = title;
     }
 
     _openEntityMenu(entity, screenX, screenY) {

@@ -1352,6 +1352,12 @@ export class SpaceManager {
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'movementLocked')) {
             patch.movementLocked = entity.data.movementLocked === true;
         }
+        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'bob')) {
+            patch.bob = entity.data.bob === true;
+        }
+        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'showNameTag')) {
+            patch.showNameTag = entity.data.showNameTag !== false;
+        }
 
         if (entity?.type === 'core:directory') {
             patch.directoryChildren = JSON.parse(JSON.stringify(
@@ -1374,6 +1380,9 @@ export class SpaceManager {
             }
             if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'showBezel')) {
                 patch.showBezel = entity.data.showBezel !== false;
+            }
+            if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'showModel')) {
+                patch.showModel = entity.data.showModel !== false;
             }
         }
 
@@ -1411,6 +1420,18 @@ export class SpaceManager {
         if (Object.prototype.hasOwnProperty.call(properties, 'movementLocked')
             && typeof properties.movementLocked === 'boolean') {
             entity.data.movementLocked = properties.movementLocked;
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'bob')
+            && typeof properties.bob === 'boolean') {
+            entity.data.bob = properties.bob;
+            if (!properties.bob) entity.mesh?.position?.copy?.(entity.position);
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'showNameTag')
+            && typeof properties.showNameTag === 'boolean') {
+            entity.data.showNameTag = properties.showNameTag;
+            entity.nameTag?.update?.(entity);
             applied = true;
         }
 
@@ -1471,6 +1492,12 @@ export class SpaceManager {
             const currentFiles = this.grid.modules.get('core.files');
             const updated = currentFiles?.api?.applyBezelVisibility?.(entity.id);
             if (!updated) entity.applyBezelVisibility?.();
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'showModel')
+            && typeof properties.showModel === 'boolean') {
+            entity.data.showModel = properties.showModel;
+            entity.applyModelVisibility?.();
             applied = true;
         }
         return applied;

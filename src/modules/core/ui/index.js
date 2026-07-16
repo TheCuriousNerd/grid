@@ -235,6 +235,9 @@ export default {
     onUpdate(deltaTime) {
         // Keeps dragged/held objects anchored to the camera while moving.
         this.worldInteractions?.onUpdate?.(deltaTime);
+        // Keep the Objects hierarchy XYZ readouts live without rebuilding its
+        // focused/searchable DOM every frame.
+        this.objectsMenu?.update?.(deltaTime);
         // Renders windows placed into 3D space.
         this.windowManager?.onUpdate?.(deltaTime);
         // Lightweight Canvas2D redraw, throttled internally and skipped while hidden.
