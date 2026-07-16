@@ -602,7 +602,17 @@ export class ComponentRuntimeManager {
             .filter((entry) => typeof entry === 'string')
             .slice(-32);
         const invocationKey = `${componentId}\n${actionName}`;
-        if (trace.length >= 32 || trace.includes(invocationKey)) {
+        // State Machine transition actions carry the currently draining
+        // transition token. A same-machine trigger with that token is not
+        // recursive execution: the runtime's reentrant queue defers it until
+        // the active transition finishes. Let that one narrow case reach the
+        // queue while retaining the global depth bound and cycle protection
+        // for every other component action.
+        const reentrantStateMachineTrigger = actionName === 'trigger'
+            && record.component.type === 'state-machine'
+            && typeof runtime.activeTransitionToken === 'string'
+            && trace.includes(runtime.activeTransitionToken);
+        if (trace.length >= 32 || (trace.includes(invocationKey) && !reentrantStateMachineTrigger)) {
             this.grid.modules.emit('component:action-blocked', {
                 componentId,
                 actionName,

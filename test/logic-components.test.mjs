@@ -430,6 +430,47 @@ test('State Machine keeps state transient and runs conditional transitions and s
     harness.runtime.destroy();
 });
 
+test('State Machine queues a chained trigger authored by the entered state', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createStateMachineComponentDefinition());
+    const harness = createHarness(registry);
+    const object = {
+        id: 'chained-state-object',
+        data: {
+            components: [registry.create('state-machine', {
+                initialState: 'a',
+                states: [
+                    { name: 'a', onEnter: [], onExit: [] },
+                    {
+                        name: 'b',
+                        onEnter: [action('chained-machine', 'trigger', { event: 'to-c' })],
+                        onExit: []
+                    },
+                    { name: 'c', onEnter: [], onExit: [] }
+                ],
+                transitions: [
+                    { event: 'to-b', from: 'a', to: 'b', conditions: [], actions: [] },
+                    { event: 'to-c', from: 'b', to: 'c', conditions: [], actions: [] }
+                ]
+            }, { id: 'chained-machine', targetKind: 'object' })]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    assert.equal(await harness.runtime.invokeComponentAction(
+        'chained-machine', 'trigger', { event: 'to-b' }), true);
+    await waitForAsyncWork();
+
+    assert.equal(harness.runtime.getRecord('chained-machine').runtime.currentState, 'c');
+    assert.deepEqual(harness.emitted.filter((entry) =>
+        entry.name === 'component:state-changed').map((entry) => entry.payload.state), ['b', 'c']);
+    assert.equal(harness.emitted.some((entry) =>
+        entry.name === 'component:action-blocked'), false);
+    harness.runtime.destroy();
+});
+
 test('State Machine serializes overlapping transitions and normalizes authored names at runtime', async () => {
     const registry = new ComponentRegistry();
     const operations = [];

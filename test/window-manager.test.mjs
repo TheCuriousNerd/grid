@@ -209,6 +209,43 @@ test('placed-window wheel controls receive their own wheel gesture', (t) => {
     assert.equal(stopped, 0);
 });
 
+test('interactive world surfaces consume Chromium-misdirected wheel input without a placed window', (t) => {
+    const { document, manager } = createHarness(t);
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= new THREE.Scene();
+        manager.cssRenderer ||= { render() {}, domElement: { remove() {} } };
+    };
+    const frame = document.createElement('div');
+    const iframe = document.createElement('iframe');
+    frame.appendChild(iframe);
+    const surface = manager.createWorldSurface({
+        element: frame,
+        anchor: new THREE.Object3D(),
+        interactive: true
+    });
+    document.elementFromPoint = () => iframe;
+    let prevented = 0;
+    let stopped = 0;
+    const wheel = () => manager._onGlobalWheel({
+        clientX: 20,
+        clientY: 20,
+        deltaY: 100,
+        preventDefault: () => { prevented += 1; },
+        stopPropagation: () => { stopped += 1; }
+    });
+
+    wheel();
+
+    assert.equal(prevented, 1);
+    assert.equal(stopped, 1);
+
+    surface.setInteractive(false);
+    wheel();
+
+    assert.equal(prevented, 1, 'non-interactive surfaces remain transparent to wheel input');
+    assert.equal(stopped, 1, 'non-interactive surfaces do not block world input');
+});
+
 test('a locked placed-window title bar reaches the entity drag funnel without starting a drag', (t) => {
     const { document, grid, manager } = createHarness(t);
     const entity = {
@@ -273,6 +310,7 @@ test('managed world surfaces follow Three.js anchors and clean up idempotently',
 
     const surface = manager.createWorldSurface({ element, anchor, interactive: false });
     assert.equal(manager.worldSurfaces.has(surface), true);
+    assert.equal(surface.interactive, false);
     assert.deepEqual(surface.cssObj.matrix.elements, anchor.matrixWorld.elements,
         'the CSS surface preserves the full world matrix, including parent shear');
     assert.equal(surface.cssObj.matrixAutoUpdate, false);
@@ -280,6 +318,7 @@ test('managed world surfaces follow Three.js anchors and clean up idempotently',
     assert.equal(element.style.backfaceVisibility, 'hidden');
 
     assert.equal(surface.setInteractive(true), true);
+    assert.equal(surface.interactive, true);
     assert.equal(element.style.pointerEvents, 'auto');
     assert.equal(surface.setDoubleSided(true), true);
     assert.equal(element.style.backfaceVisibility, 'visible');
