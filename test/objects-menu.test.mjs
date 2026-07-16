@@ -1918,6 +1918,57 @@ test('movement lock and permissions keep ineligible selection members out of dir
     interactions._clearSelection();
 });
 
+test('camera-follow drag yaw stays on world Y for tilted objects', (t) => {
+    const harness = createHarness(t);
+    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1000);
+    const cameraYaw = 0.45;
+    camera.lookAt(Math.sin(cameraYaw), 0, Math.cos(cameraYaw));
+    camera.updateMatrixWorld(true);
+    harness.modulesById.set('core.scene', { camera, scene: new THREE.Scene() });
+
+    const entity = {
+        id: 'tilted-object',
+        type: 'core:cube',
+        data: {},
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(Math.PI / 2, 0.25, -0.4),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group()
+    };
+    const before = new THREE.Quaternion().setFromEuler(entity.rotation);
+    const offset = new THREE.Vector3(1, 0, 0);
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.dragState = {
+        entity,
+        members: [{ entity, offset }],
+        active: true,
+        distance: 4,
+        camYaw: 0,
+        lastX: 100,
+        lastY: 100,
+        snap: false
+    };
+    interactions._mouseRay = () => ({
+        origin: new THREE.Vector3(),
+        direction: new THREE.Vector3(0, 0, 1)
+    });
+    interactions._updateDropTargetHighlight = () => {};
+    interactions._updateDomDropHover = () => {};
+
+    interactions._updateDragPosition();
+
+    const expectedYaw = new THREE.Quaternion().setFromAxisAngle(
+        new THREE.Vector3(0, 1, 0), cameraYaw);
+    const expectedOrientation = before.clone().premultiply(expectedYaw);
+    const actualOrientation = new THREE.Quaternion().setFromEuler(entity.rotation);
+    assert.ok(1 - Math.abs(expectedOrientation.dot(actualOrientation)) < 1e-12,
+        'camera motion applies an explicit world-up turn regardless of the starting tilt');
+
+    const expectedOffset = new THREE.Vector3(1, 0, 0)
+        .applyAxisAngle(new THREE.Vector3(0, 1, 0), cameraYaw);
+    assert.ok(offset.distanceTo(expectedOffset) < 1e-12);
+});
+
 test('locked media still routes plain body clicks to its local controls', async (t) => {
     const media = {
         id: 'locked-video',

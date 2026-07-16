@@ -4205,9 +4205,21 @@ export class WorldInteractions {
 
         const anchor = ray.origin.clone().addScaledVector(ray.direction, drag.distance);
         const yAxis = new THREE.Vector3(0, 1, 0);
+        const yawRotation = new THREE.Quaternion().setFromAxisAngle(yAxis, deltaYaw);
         for (const member of drag.members) {
             if (deltaYaw !== 0) {
-                member.entity.rotation.y += deltaYaw;
+                // Apply camera-follow yaw in world space. Incrementing the
+                // Euler Y component only matches a world-up turn for objects
+                // that have no starting X/Z tilt; angled objects (especially
+                // formerly-flat images stood up with a 90-degree X rotation)
+                // could roll or tumble as the camera turned.
+                const orientation = new THREE.Quaternion()
+                    .setFromEuler(member.entity.rotation)
+                    .premultiply(yawRotation);
+                member.entity.rotation.setFromQuaternion(
+                    orientation,
+                    member.entity.rotation.order
+                );
                 member.offset.applyAxisAngle(yAxis, deltaYaw);
             }
             member.entity.position.copy(anchor).add(member.offset);
