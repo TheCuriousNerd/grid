@@ -131,8 +131,9 @@ alive across their own reloads:
   a renderer swap.
 
 `core.storage`, `core.crypto`, and `core.permissions` keep no carry-over
-state: everything they own is persisted, so a reload simply
-re-initializes from disk (crypto re-loads the same identity keys).
+state: everything they own is persisted, so a reload simply re-initializes
+from disk. During a profile session, `core.crypto` re-imports the already
+unlocked vault identity as a non-extractable signing key.
 
 ## Writing hot-reload-safe modules
 

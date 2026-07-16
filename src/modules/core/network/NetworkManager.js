@@ -256,7 +256,7 @@ export class NetworkManager {
             signature: signed.signature,
             signer: signed.signer
         });
-        return true;
+        return signed;
     }
 
     // Broadcast a signed message to all peers
@@ -283,6 +283,7 @@ export class NetworkManager {
                 signer: signed.signer
             }
         });
+        return signed;
     }
 
     // Verify a signed message
@@ -303,7 +304,7 @@ export class NetworkManager {
             this.verifiedPeers.set(msg.signer, true);
         }
 
-        return { verified, data: msg.data, signer: msg.signer };
+        return { verified, data: msg.data, signer: msg.signer, signature: msg.signature };
     }
 
     _validateSignerMatchesPeer(fromPeerId, signerKey) {
@@ -461,6 +462,7 @@ export class NetworkManager {
                         from: msg.from,
                         data: direct.data,
                         signer: direct.signer,
+                        signature: direct.signature,
                         verified: true
                     };
                     this._emit('signed-message', signedPayload);
@@ -469,6 +471,7 @@ export class NetworkManager {
                             ...direct.data,
                             fromPeerId: msg.from,
                             signer: direct.signer,
+                            signature: direct.signature,
                             verified: true
                         });
                     }
@@ -509,6 +512,7 @@ export class NetworkManager {
                                 ...result.data,
                                 fromPeerId: msg.from,
                                 signer: result.signer,
+                                signature: result.signature,
                                 verified: true
                             });
                         }
@@ -538,6 +542,7 @@ export class NetworkManager {
                             ...verified.data,
                             fromPeerId: msg.from,
                             signer: verified.signer,
+                            signature: verified.signature,
                             verified: true
                         });
                     }

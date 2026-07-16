@@ -10,8 +10,11 @@ export class UserManager {
         const storage = this.grid.modules.get('core.storage');
         const cryptoModule = this.grid.modules.get('core.crypto');
 
+        const unlockedProfile = this.grid.profileManager?.getSession?.()?.profile;
+        if (unlockedProfile) this.profile = { ...unlockedProfile };
+
         // Load existing profile
-        if (storage) {
+        if (!this.profile && storage) {
             this.profile = storage.api.get('userProfile');
         }
 
@@ -77,7 +80,11 @@ export class UserManager {
     update(data) {
         this.profile = { ...this.profile, ...data };
         const storage = this.grid.modules.get('core.storage');
-        if (storage) {
+        if (this.grid.profileManager?.getSession?.()) {
+            this.grid.profileManager.updateProfile(data).catch((error) => {
+                console.error('[Users] Failed to persist encrypted profile:', error);
+            });
+        } else if (storage) {
             storage.api.set('userProfile', this.profile);
         }
         this._emit('profile-updated', this.profile);

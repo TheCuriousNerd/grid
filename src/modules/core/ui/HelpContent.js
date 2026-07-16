@@ -137,7 +137,8 @@ export const HELP_PAGES = [
                     <kbd>SPACE</kbd> to fly up, <kbd>L-CTRL</kbd> or <kbd>Z</kbd> to fly down,
                     and hold <kbd>L-SHIFT</kbd> to sprint. Double-tap <kbd>SPACE</kbd> to switch to
                     Walk Mode, where a single press jumps. Hold the right mouse button and drag to look around.</li>
-                <li><strong>Open the main menu</strong> — press <kbd>ESC</kbd> for spaces, settings, and keybinds.
+                <li><strong>Open the main menu</strong> — press <kbd>ESC</kbd> for spaces, settings, keybinds,
+                    and profile switching, locking, or creation.
                     Press <kbd>C</kbd> for your profile, avatar, camera, modules, and local data.</li>
                 <li><strong>Explore spaces</strong> — press <kbd>M</kbd> to open the Space Map and hop between
                     your layers or visit the public Plaza.</li>
@@ -245,7 +246,8 @@ export const HELP_PAGES = [
             <p>Press <kbd>C</kbd> to open your <strong>Cyberdeck</strong>. It collects the controls and
             information tied to your identity and this device.</p>
             <ul>
-                <li><strong>Profile</strong> — edit your display name and bio, and inspect your public identity.</li>
+                <li><strong>Profile</strong> — edit your display name and bio, inspect your public identity,
+                    change your password, or export an encrypted profile backup.</li>
                 <li><strong>Avatar</strong> — choose your avatar color, switch first- or third-person camera,
                     toggle Walk/Fly Mode, and adjust the camera field of view.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
@@ -254,8 +256,9 @@ export const HELP_PAGES = [
                 <li><strong>Data</strong> — review transfer/storage usage and current-space files, inspect
                     previews, set automatic download/cache rules, and configure large-file storage.</li>
             </ul>
-            <p class="help-note">Your private Cyberdeck tabs are local-only. If you place the window in the
-            world, other people can see your read-only profile, never your module controls or local data.</p>
+            <p class="help-note">Import backups from the profile picker. Profile switching, locking, and
+            creating another profile live in the <kbd>ESC</kbd> menu. Your private Cyberdeck tabs are local-only;
+            other people can see only your read-only public profile.</p>
         `
     },
     {
@@ -563,8 +566,8 @@ export const HELP_PAGES = [
             <p>The friends list shows people you have connected with. Form a party to stick together as a
             group — the party HUD keeps your group visible on screen.</p>
             <h3>Network panel (<kbd>N</kbd>)</h3>
-            <p>Shows your connection status. All messages between users are cryptographically signed with
-            your identity key, so people are always who they say they are.</p>
+            <p>Shows your connection status. Direct and room chat messages are cryptographically signed with
+            the unlocked identity key and retain their signature with local history.</p>
         `
     },
     {
@@ -696,9 +699,10 @@ export const HELP_PAGES = [
             <p>Grid runs on your machine and stores your data locally. A lightweight local server handles
             file storage; networking with other users is opt-in.</p>
             <h3>Identity</h3>
-            <p>Your identity is a cryptographic keypair generated on your device — no account, no password,
-            no server that owns your profile. Messages you send are signed so others can verify they came
-            from you.</p>
+            <p>Each local profile owns a cryptographic keypair generated on your device. Its private key is
+            encrypted with your profile password and unlocked only after you select that profile. Grid has no
+            remote account service that owns the identity. Chat messages are signed so recipients can verify
+            which identity sent them.</p>
             <h3>Under the hood</h3>
             <ul>
                 <li><strong>Three.js</strong> — 3D rendering</li>

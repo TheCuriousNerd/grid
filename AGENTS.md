@@ -44,7 +44,7 @@ There is no lint script or broad unit-test suite. For most code changes, run `np
 - Do not change the packaged app back to `file://`. Workers, blob workers, and the PDF WASM/font assets require an HTTP origin.
 - The backend tries port 312 and increments if it is occupied. Electron passes the selected port in `?serverPort=`.
 - Query parameters support local multi-client testing: `profile`, `serverHost`, `serverPort`, and `serverProtocol=ws|wss`. `profile` isolates localStorage identity/preferences on one browser origin.
-- Browser preferences and identity metadata live in namespaced localStorage. Spaces, settings, machine identity, and content-addressed blobs live under the backend data directory.
+- The launch profile picker reads public descriptors and password-encrypted identity vaults from the backend data directory. Profile-scoped browser preferences use namespaced localStorage; spaces, settings, signed message history, machine identity, and content-addressed blobs live under the backend data directory. See `docs/PROFILES.md`.
 - `DEV_LOCAL_DATA=true` places Electron data in this repository's `grid_data/`; production Electron uses its application data directory.
 - `GRID_DISABLE_P2P=true` disables the server mesh. `GRID_P2P_NO_UDP=true` keeps a mesh test from using LAN discovery.
 
@@ -53,6 +53,7 @@ There is no lint script or broad unit-test suite. For most code changes, run `np
 ```text
 src/
 ├── main.js                         Browser entry; exposes window.grid
+├── profiles/                       Pre-engine profile picker and encrypted identity vaults
 ├── core/
 │   ├── Engine.js                   Module load order, HMR boundary, update loop
 │   ├── ModuleManager.js            Lifecycle, event bus, dependency checks
@@ -245,7 +246,7 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
 
 - W/A/S/D: move; Space: up; Left Ctrl or Z: down; Left Shift: sprint
 - Q/E: rotate; right-drag: look
-- Escape: main menu/cancel active interaction
+- Escape: main menu/cancel active interaction; profile switch, create, and lock live in the menu
 - M: Space Map; O: Objects; N: Network; H: Help; backquote: console
 - Ctrl/Cmd+Z: undo; Ctrl/Cmd+Shift+Z or Ctrl+Y: redo; Ctrl/Cmd+D: duplicate
 - Shift during transforms: snap; 1/2/3 during free transform: move/rotate/scale
@@ -266,6 +267,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, cleanup |
 | PDF or Electron loading | `npm run build`; packaged/static HTTP path; real image-bearing PDF and fallback |
 | Multiplayer/permissions | At least two isolated profiles; owner and visitor behavior; reconnect/reload |
+| Profiles/identity/chat signing | Create, wrong-password rejection, unlock, switch/lock, password change, backup/import, legacy migration, and signed-message reload |
 
 The automated smoke suite covers server boot, peer discovery, room broadcast, direct-message routing, and voice signaling. It is not a UI or Electron end-to-end suite.
 

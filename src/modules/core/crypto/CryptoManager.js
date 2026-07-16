@@ -9,6 +9,15 @@ export class CryptoManager {
     async init() {
         const storage = this.grid.modules.get('core.storage');
 
+        const profileIdentity = this.grid.profileManager?._getRuntimeIdentity?.();
+        if (profileIdentity) {
+            this.keyPair = profileIdentity.keyPair;
+            this.publicKeyHex = profileIdentity.publicKeyHex;
+            this.publicKeyJwk = profileIdentity.publicKeyJwk;
+            console.log('[Crypto] Loaded unlocked profile identity:', this.publicKeyHex.slice(0, 16) + '...');
+            return;
+        }
+
         // Try to load existing identity
         if (storage) {
             const savedIdentity = await this._loadIdentity();
@@ -27,6 +36,9 @@ export class CryptoManager {
     }
 
     async generateKeyPair() {
+        if (this.grid.profileManager?.getSession?.()) {
+            throw new Error('A profile identity cannot be rotated in place; create a new profile instead');
+        }
         // Generate ECDSA P-256 key pair
         this.keyPair = await crypto.subtle.generateKey(
             { name: 'ECDSA', namedCurve: 'P-256' },
@@ -56,13 +68,17 @@ export class CryptoManager {
         // Export private key as JWK for storage
         const privateKeyJwk = await crypto.subtle.exportKey('jwk', this.keyPair.privateKey);
 
-        // Store in localStorage via storage module
-        // Note: For production, consider encrypting with user passphrase
-        storage.api.set('identity', {
+        // Profile sessions keep this object inside the password-encrypted
+        // vault. The localStorage fallback exists only for legacy migration.
+        const identity = {
             publicKeyHex: this.publicKeyHex,
             publicKeyJwk: this.publicKeyJwk,
             privateKeyJwk: privateKeyJwk
-        });
+        };
+        if (this.grid.profileManager?.getSession?.()) {
+            throw new Error('Refusing to replace an unlocked profile identity');
+        }
+        storage.api.set('identity', identity);
     }
 
     async _loadIdentity() {
@@ -73,32 +89,36 @@ export class CryptoManager {
         if (!saved) return null;
 
         try {
-            // Import keys from JWK
-            const publicKey = await crypto.subtle.importKey(
-                'jwk',
-                saved.publicKeyJwk,
-                { name: 'ECDSA', namedCurve: 'P-256' },
-                true,
-                ['verify']
-            );
-
-            const privateKey = await crypto.subtle.importKey(
-                'jwk',
-                saved.privateKeyJwk,
-                { name: 'ECDSA', namedCurve: 'P-256' },
-                true,
-                ['sign']
-            );
-
-            return {
-                keyPair: { publicKey, privateKey },
-                publicKeyHex: saved.publicKeyHex,
-                publicKeyJwk: saved.publicKeyJwk
-            };
+            return await this._importIdentity(saved);
         } catch (e) {
             console.error('[Crypto] Failed to load identity:', e);
             return null;
         }
+    }
+
+    async _importIdentity(saved) {
+        const publicKey = await crypto.subtle.importKey(
+            'jwk',
+            saved.publicKeyJwk,
+            { name: 'ECDSA', namedCurve: 'P-256' },
+            true,
+            ['verify']
+        );
+        // Once a vault is open the private key only needs to sign. Keeping the
+        // live CryptoKey non-extractable prevents ordinary module code from
+        // exporting it back out of WebCrypto.
+        const privateKey = await crypto.subtle.importKey(
+            'jwk',
+            saved.privateKeyJwk,
+            { name: 'ECDSA', namedCurve: 'P-256' },
+            false,
+            ['sign']
+        );
+        return {
+            keyPair: { publicKey, privateKey },
+            publicKeyHex: saved.publicKeyHex,
+            publicKeyJwk: saved.publicKeyJwk
+        };
     }
 
     getPublicKey() {

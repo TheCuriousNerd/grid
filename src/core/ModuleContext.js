@@ -201,6 +201,7 @@ export function createScopedGrid(engine, manager, context) {
     const scopedModules = new ScopedModules(manager, context);
     return {
         engine,
+        profileManager: engine.profileManager,
         modules: scopedModules,
         hooks: context.hooks,
         ctx: context,
