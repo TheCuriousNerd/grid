@@ -1,5 +1,5 @@
 export class StorageManager {
-    constructor(namespace = 'grid', profileSession = null) {
+    constructor(namespace = 'grid', profileSession = null, profileManager = null) {
         const params = new URLSearchParams(window.location.search);
 
         // Optional profile isolates localStorage (identity, prefs) so multiple
@@ -8,6 +8,7 @@ export class StorageManager {
         const profile = params.get('profile');
         this.legacyNamespace = profile ? `${namespace}-${profile}` : namespace;
         this.profileSession = profileSession || window.gridProfileSession || null;
+        this.profileManager = profileManager;
         this.profileId = String(this.profileSession?.profileId || '').replace(/[^a-zA-Z0-9]/g, '');
         this.legacyFiles = this.profileSession?.legacyFiles === true;
         this.namespace = this.profileId
@@ -121,6 +122,73 @@ export class StorageManager {
         }
     }
 
+    async _deletePhysicalFile(filename) {
+        try {
+            const response = await fetch(`${this.apiBase}/file/${encodeURIComponent(filename)}`, {
+                method: 'DELETE'
+            });
+            if (response.status === 404) return { success: true, deleted: false };
+            const result = await response.json().catch(() => ({}));
+            if (!response.ok || result.error) {
+                return { error: result.error || `Storage returned ${response.status}` };
+            }
+            return result;
+        } catch (e) {
+            console.error('File delete error:', e);
+            return { error: e.message };
+        }
+    }
+
+    async _listPhysicalFiles() {
+        try {
+            const response = await fetch(`${this.apiBase}/list`);
+            if (!response.ok) throw new Error(`Storage returned ${response.status}`);
+            const files = await response.json();
+            return Array.isArray(files) ? files : [];
+        } catch (e) {
+            console.error('File list error:', e);
+            return null;
+        }
+    }
+
+    _isLegacyProfileDocument(filename) {
+        return typeof filename === 'string'
+            && !filename.startsWith('profile_')
+            && filename !== 'profiles_index.json'
+            && !this._isMachineFile(filename);
+    }
+
+    async completeLegacyFileMigration() {
+        if (!this.filePrefix || !this.legacyFiles) return true;
+        const files = await this._listPhysicalFiles();
+        if (!files) return false;
+
+        const physicalFiles = new Set(files);
+        const legacyDocuments = files.filter((filename) => this._isLegacyProfileDocument(filename));
+        for (const filename of legacyDocuments) {
+            const scoped = this._physicalFilename(filename);
+            if (!physicalFiles.has(scoped)) {
+                const legacy = await this._readPhysicalFile(filename);
+                if (legacy === null) return false;
+                const saved = await this._savePhysicalFile(scoped, legacy);
+                if (saved?.error) return false;
+                const verified = await this._readPhysicalFile(scoped);
+                if (verified === null || JSON.stringify(verified) !== JSON.stringify(legacy)) {
+                    return false;
+                }
+                physicalFiles.add(scoped);
+            }
+
+            const removed = await this._deletePhysicalFile(filename);
+            if (removed?.error) return false;
+        }
+
+        this.legacyFiles = false;
+        if (this.profileSession) this.profileSession.legacyFiles = false;
+        await this.profileManager?.completeLegacyFileMigration?.(this.profileId);
+        return true;
+    }
+
     async readFile(filename) {
         const physical = this._physicalFilename(filename);
         const current = await this._readPhysicalFile(physical);
@@ -136,9 +204,9 @@ export class StorageManager {
     }
 
     async listFiles() {
+        const files = await this._listPhysicalFiles();
+        if (!files) return [];
         try {
-            const response = await fetch(`${this.apiBase}/list`);
-            const files = await response.json();
             if (!this.filePrefix) return files;
 
             const logical = new Set();

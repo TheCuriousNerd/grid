@@ -1393,6 +1393,17 @@ test('current-space file rows preserve remote grants for component asset picking
                     shareCapability: directoryGrant
                 }]
             }
+        }, {
+            id: 'remote-directory-copy',
+            type: 'core:file',
+            data: {
+                name: 'song-copy.mp3',
+                hash: directoryHash,
+                size: 123,
+                mimeType: 'audio/mpeg',
+                owner: 'directory-provider',
+                shareCapability: directoryGrant
+            }
         }],
         componentReferences: [{
             id: 'component:object:remote:model:asset',
@@ -1410,6 +1421,7 @@ test('current-space file rows preserve remote grants for component asset picking
     t.after(() => manager.destroy());
 
     const rows = await manager.listCurrentSpaceFiles();
+    assert.equal(rows.length, 2, 'identical content is listed once per hash');
     const byHash = new Map(rows.map((row) => [row.hash, row]));
     assert.deepEqual(byHash.get(directoryHash)?.shareCapability, directoryGrant);
     assert.deepEqual(byHash.get(componentHash)?.shareCapability, componentGrant);
@@ -1417,6 +1429,14 @@ test('current-space file rows preserve remote grants for component asset picking
         'catalog rows must not expose mutable space configuration');
     assert.equal(byHash.get(directoryHash)?.available, false);
     assert.equal(byHash.get(componentHash)?.available, false);
+    assert.equal(byHash.get(directoryHash)?.instanceCount, 2);
+    assert.deepEqual(byHash.get(directoryHash)?.instanceIds.sort(), [
+        'remote-directory-copy',
+        'remote-directory/song.mp3'
+    ]);
+    assert.deepEqual(byHash.get(directoryHash)?.aliases, ['song.mp3']);
+    assert.equal(byHash.get(directoryHash)?.id, 'remote-directory-copy',
+        'a live entity represents the grouped row when possible');
 
     const preparedDirectory = await manager.prepareManifestForCurrentSpace(byHash.get(directoryHash));
     const preparedComponent = await manager.prepareManifestForCurrentSpace(byHash.get(componentHash));

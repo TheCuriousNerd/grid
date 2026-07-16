@@ -3766,7 +3766,32 @@ export class FileManager {
                 }
             }
         }
-        return manifests.map((manifest) => {
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const grouped = new Map();
+        for (const manifest of manifests) {
+            const key = this._isValidHash(manifest.hash)
+                ? `hash:${manifest.hash}`
+                : `id:${manifest.id}`;
+            const current = grouped.get(key);
+            if (!current) {
+                grouped.set(key, {
+                    manifest,
+                    aliases: new Set([manifest.name].filter(Boolean)),
+                    instanceIds: new Set([manifest.id].filter(Boolean))
+                });
+                continue;
+            }
+            if (manifest.name) current.aliases.add(manifest.name);
+            if (manifest.id) current.instanceIds.add(manifest.id);
+            // Prefer a real world entity as the representative so Details
+            // remains usable when the same bytes are also referenced by a
+            // directory child or component asset record.
+            if (!entities?.get?.(current.manifest.id) && entities?.get?.(manifest.id)) {
+                current.manifest = manifest;
+            }
+        }
+
+        return [...grouped.values()].map(({ manifest, aliases, instanceIds }) => {
             // A failed bulk catalog must not degrade into one HEAD request per
             // manifest. The next five-second refresh can retry the catalog;
             // in-memory sources remain known immediately.
@@ -3786,6 +3811,9 @@ export class FileManager {
                 mimeType: manifest.mimeType || 'application/octet-stream',
                 hash: manifest.hash || null,
                 owner: manifest.owner || null,
+                aliases: [...aliases].filter((name) => name !== manifest.name),
+                instanceCount: instanceIds.size,
+                instanceIds: [...instanceIds],
                 ...(shareCapability ? { shareCapability } : {}),
                 available,
                 state: available ? 'available' : (activeTransfer?.state || 'manifest'),

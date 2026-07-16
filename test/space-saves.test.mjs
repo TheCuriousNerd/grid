@@ -785,6 +785,105 @@ test('renaming an unloaded layer survives persistence and manager re-instantiati
     assert.deepEqual(reloaded._getPersistedLayerSnapshot(layerId)?.entities, [savedEntity]);
 });
 
+test('switching personal layers snapshots and unloads inactive runtime objects', async () => {
+    const harness = createHarness();
+    const nextLayer = PERSONAL_LAYER + 1;
+    const current = harness.addEntity(makeEntity('current-cube', 'core:cube', {
+        position: { x: 4, y: 5, z: 6 },
+        rotation: { x: 0.1, y: 0.2, z: 0.3 },
+        scale: { x: 2, y: 3, z: 4 }
+    }));
+    harness.manager.layerInfo.set(nextLayer, {
+        id: nextLayer,
+        name: 'Next Layer',
+        owner: OWNER_KEY,
+        spaceId: 'studio',
+        created: 12346
+    });
+    harness.manager.persistedState = {
+        version: 1,
+        savedAt: 1,
+        activeLayer: PERSONAL_LAYER,
+        layers: {
+            [nextLayer]: {
+                spaceId: 'studio',
+                layerInfo: clone(harness.manager.layerInfo.get(nextLayer)),
+                components: [],
+                entities: [makeSavedEntity('next-sphere', 'core:sphere', {
+                    position: { x: 9, y: 8, z: 7 }
+                })]
+            }
+        }
+    };
+
+    await harness.manager.switchLayer(nextLayer);
+    assert.equal(harness.entities.has(current.id), false,
+        'the previous layer object is destroyed instead of remaining hidden');
+    assert.equal(harness.manager.layerEntities.has(PERSONAL_LAYER), false);
+    assert.deepEqual(
+        harness.manager._getPersistedLayerSnapshot(PERSONAL_LAYER).entities[0].data.scale,
+        { x: 2, y: 3, z: 4 },
+        'the exact authored transform is staged before runtime teardown'
+    );
+    assert.deepEqual([...harness.entities.keys()], ['next-sphere']);
+
+    await harness.manager.switchLayer(PERSONAL_LAYER);
+    assert.equal(harness.entities.has('next-sphere'), false,
+        'the second layer is also released when it becomes inactive');
+    assert.deepEqual([...harness.entities.keys()], ['current-cube']);
+    const restored = harness.entities.get('current-cube');
+    assert.deepEqual(
+        {
+            position: { x: restored.position.x, y: restored.position.y, z: restored.position.z },
+            rotation: { x: restored.rotation.x, y: restored.rotation.y, z: restored.rotation.z },
+            scale: { x: restored.scale.x, y: restored.scale.y, z: restored.scale.z }
+        },
+        {
+            position: { x: 4, y: 5, z: 6 },
+            rotation: { x: 0.1, y: 0.2, z: 0.3 },
+            scale: { x: 2, y: 3, z: 4 }
+        }
+    );
+});
+
+test('loading a space into an inactive personal layer stages objects without instantiating them', async () => {
+    const harness = createHarness();
+    const nextLayer = PERSONAL_LAYER + 1;
+    harness.manager.layerInfo.set(nextLayer, {
+        id: nextLayer,
+        name: 'Gallery',
+        owner: OWNER_KEY,
+        spaceId: null,
+        created: 12346
+    });
+    harness.manager.register('gallery', {
+        name: 'Gallery',
+        components: [{ id: 'ambient', type: 'test:ambient', enabled: true, properties: {} }],
+        entities: [{
+            type: 'core:cube',
+            data: {
+                position: { x: 7, y: 8, z: 9 },
+                rotation: { x: 0.1, y: 0.2, z: 0.3 },
+                scale: { x: 2, y: 3, z: 4 }
+            }
+        }]
+    });
+
+    assert.equal(await harness.manager.load('gallery', nextLayer), true);
+    assert.equal(harness.manager.layerEntities.has(nextLayer), false);
+    assert.equal(harness.manager.layers.has(nextLayer), false);
+    assert.equal(harness.entities.size, 0, 'inactive definitions do not allocate runtime entities');
+    assert.equal(harness.manager.getLayerInfo(nextLayer).spaceId, 'gallery');
+    const staged = harness.manager._getPersistedLayerSnapshot(nextLayer);
+    assert.equal(staged.spaceId, 'gallery');
+    assert.equal(staged.entities.length, 1);
+    assert.equal(staged.entities[0].type, 'core:cube');
+    assert.deepEqual(staged.entities[0].data.scale, { x: 2, y: 3, z: 4 });
+    assert.deepEqual(staged.components, [
+        { id: 'ambient', type: 'test:ambient', enabled: true, properties: {} }
+    ]);
+});
+
 test('a save from another layer remaps global entity ids and nested references', async () => {
     const harness = createHarness();
     harness.addEntity(makeEntity('target-old', 'core:cube'));

@@ -358,7 +358,7 @@ export class SpaceMap {
                 actions.appendChild(switchBtn);
             }
 
-            if (layer.loaded && layer.spaceId) {
+            if (layer.spaceId) {
                 const clearBtn = document.createElement('button');
                 clearBtn.className = 'sm-btn danger';
                 clearBtn.textContent = 'Clear';

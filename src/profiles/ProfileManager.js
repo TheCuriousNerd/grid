@@ -351,6 +351,20 @@ export class ProfileManager {
         return clone(descriptor);
     }
 
+    async completeLegacyFileMigration(profileId = this.session?.profileId) {
+        const descriptor = this.index.profiles.find((profile) => profile.id === profileId);
+        if (!descriptor) return false;
+        if (!descriptor.legacyFiles) return true;
+
+        descriptor.legacyFiles = false;
+        if (this.session?.profileId === descriptor.id) {
+            this.session.legacyFiles = false;
+            if (globalThis.window) globalThis.window.gridProfileSession = clone(this.session);
+        }
+        await this._saveIndex();
+        return true;
+    }
+
     async exitSession(action = 'switch') {
         await this.#vaultWriteQueue;
         if (globalThis.window?.grid?.shutdown) {

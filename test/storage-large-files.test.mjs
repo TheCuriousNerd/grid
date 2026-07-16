@@ -911,6 +911,17 @@ test('private local-file references avoid copies, fail closed, survive restart, 
         })
     });
     assert.equal(overwriteCatalog.status, 403);
+    const migrationDocument = 'legacy-profile-document.json';
+    const savedMigrationDocument = await fetch(`${base}/save`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: migrationDocument, content: { migrated: true } })
+    });
+    assert.equal(savedMigrationDocument.status, 200);
+    assert.equal((await fetch(`${base}/file/${migrationDocument}`, { method: 'DELETE' })).status, 200);
+    assert.equal((await fetch(`${base}/load/${migrationDocument}`)).status, 404);
+    assert.equal((await fetch(`${base}/file/blob_references.json`, { method: 'DELETE' })).status, 404,
+        'the migration cleanup route cannot delete reserved storage catalogs');
     assert.equal((await fetch(`${base}/blob/${completed.hash}`, { method: 'HEAD' })).status, 200);
 
     // Cancelling immediately after launch fences a queued/active hash and does

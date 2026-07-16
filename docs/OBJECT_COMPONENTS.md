@@ -578,7 +578,9 @@ linear/ease-in/ease-out/ease-in-out timing, looping, ping-pong, autoplay, and
 does not create persistence or network churn. Deliberate reset and finish
 actions commit once through the existing transform path; automatic endpoints
 stay local so a relative autoplay animation cannot accumulate its offset after
-every reload.
+every reload. Generic space persistence also reads the animator's authored
+baseline rather than its current presentation frame, preserving the original
+position, Euler rotation, and non-uniform XYZ scale across crashes and restarts.
 
 ### Collider / Walkable Surface
 

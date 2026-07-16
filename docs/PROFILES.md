@@ -59,8 +59,10 @@ dropped, then reloads the profile picker.
 
 An installation with the older plaintext localStorage identity gets a one-time
 **Secure existing legacy profile** path. Grid writes and verifies the encrypted
-vault before deleting the legacy plaintext identity. Existing profile files are
-copied into the new namespace on first read.
+vault before deleting the legacy plaintext identity. On the first secured
+startup, existing profile documents are copied and verified in the new namespace;
+only then are the unprefixed legacy copies removed so they cannot appear twice or
+be mistaken for a second live profile.
 
 ## Signed chat
 

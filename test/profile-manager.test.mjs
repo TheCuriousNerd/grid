@@ -214,3 +214,59 @@ test('profile storage namespaces preferences and document filenames', async (t) 
         'plaza_state.json'
     ]);
 });
+
+test('legacy profile documents are verified in the scoped namespace before duplicate copies are removed', async (t) => {
+    const priorWindow = globalThis.window;
+    const priorStorage = globalThis.localStorage;
+    globalThis.window = {
+        location: { search: '' },
+        gridProfileSession: { profileId: 'profile-one', legacyFiles: true }
+    };
+    globalThis.localStorage = new MemoryStorage();
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+        if (priorStorage === undefined) delete globalThis.localStorage;
+        else globalThis.localStorage = priorStorage;
+    });
+
+    const completed = [];
+    const manager = new StorageManager(
+        'grid',
+        globalThis.window.gridProfileSession,
+        { completeLegacyFileMigration: async (id) => completed.push(id) }
+    );
+    const files = new Map([
+        ['space_state.json', { revision: 1 }],
+        ['profile_profileone_space_state.json', { revision: 2 }],
+        ['world_saves_user.json', { saves: [{ id: 'save-1' }] }],
+        ['plaza_state.json', { entities: [] }],
+        ['profiles_index.json', { profiles: [] }],
+        ['profile_other_space_state.json', { revision: 9 }]
+    ]);
+    const deleted = [];
+    manager._listPhysicalFiles = async () => [...files.keys()];
+    manager._readPhysicalFile = async (filename) => structuredClone(files.get(filename) ?? null);
+    manager._savePhysicalFile = async (filename, content) => {
+        files.set(filename, structuredClone(content));
+        return { success: true };
+    };
+    manager._deletePhysicalFile = async (filename) => {
+        deleted.push(filename);
+        files.delete(filename);
+        return { success: true, deleted: true };
+    };
+
+    assert.equal(await manager.completeLegacyFileMigration(), true);
+    assert.deepEqual(deleted.sort(), ['space_state.json', 'world_saves_user.json']);
+    assert.deepEqual(files.get('profile_profileone_space_state.json'), { revision: 2 },
+        'a newer scoped document wins over its stale rollback copy');
+    assert.deepEqual(files.get('profile_profileone_world_saves_user.json'), {
+        saves: [{ id: 'save-1' }]
+    });
+    assert.ok(files.has('plaza_state.json'), 'machine-wide Plaza state remains unprefixed');
+    assert.ok(files.has('profiles_index.json'), 'the profile index is not a profile document');
+    assert.ok(files.has('profile_other_space_state.json'), 'another profile is never touched');
+    assert.deepEqual(completed, ['profileone']);
+    assert.equal(manager.legacyFiles, false);
+});
