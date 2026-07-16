@@ -1,4 +1,11 @@
 import * as THREE from 'three';
+import {
+    createWireSphereGizmo,
+    disposeComponentGizmo,
+    syncComponentGizmoWorldTransform,
+    tagComponentGizmo
+} from '../ComponentGizmos.js';
+import { mediaPlaybackState, seekMediaElement } from './mediaPlayback.js';
 
 export class AudioSourceComponentRuntime {
     constructor(context) {
@@ -7,10 +14,14 @@ export class AudioSourceComponentRuntime {
         this.mediaPending = null;
         this.mediaGeneration = 0;
         this.destroyed = false;
+        this.volumeGizmo = null;
+        this.updatePriority = 110;
+        this._gizmoPosition = new THREE.Vector3();
     }
 
     async start() {
         const component = this.context.getComponent();
+        this._updateVolumeGizmo(component);
         if (!component.properties.asset) {
             this.context.setStatus('ready', 'Choose an audio asset');
             return;
@@ -123,6 +134,51 @@ export class AudioSourceComponentRuntime {
         }
     }
 
+    _updateVolumeGizmo(component = this.context.getComponent()) {
+        disposeComponentGizmo(this.volumeGizmo);
+        this.volumeGizmo = null;
+        const properties = component?.properties || {};
+        if (this.destroyed
+            || properties.showVolume !== true
+            || properties.spatial === false
+            || this.context.target?.kind !== 'object'
+            || !this.context.object?.mesh?.add) return;
+        const componentId = component?.id;
+        const root = tagComponentGizmo(new THREE.Group(), componentId);
+        root.name = `grid-audio-volume:${componentId || 'unknown'}`;
+        root.add(
+            createWireSphereGizmo({
+                radius: Math.max(0.01, Number(properties.referenceDistance) || 1),
+                color: 0xfacc15,
+                opacity: 0.7,
+                componentId
+            }),
+            createWireSphereGizmo({
+                radius: Math.max(0.01, Number(properties.maxDistance) || 25),
+                color: 0x38bdf8,
+                opacity: 0.42,
+                componentId
+            })
+        );
+        this.volumeGizmo = root;
+        this.context.object.mesh.add(root);
+        this._syncVolumeGizmoWorldTransform();
+    }
+
+    _syncVolumeGizmoWorldTransform() {
+        const mesh = this.context.object?.mesh;
+        if (!this.volumeGizmo || !mesh || this.destroyed) return;
+        mesh.updateWorldMatrix?.(true, false);
+        mesh.getWorldPosition(this._gizmoPosition);
+        syncComponentGizmoWorldTransform(this.volumeGizmo, mesh, {
+            position: this._gizmoPosition
+        });
+    }
+
+    updateFrame() {
+        this._syncVolumeGizmoWorldTransform();
+    }
+
     async play() {
         const media = await this._ensureMedia();
         if (!media || this.destroyed) return false;
@@ -132,6 +188,14 @@ export class AudioSourceComponentRuntime {
         }
         await media.element.play();
         return true;
+    }
+
+    seek(value) {
+        return seekMediaElement(this.media?.element, value);
+    }
+
+    getEditorState() {
+        return { playback: mediaPlaybackState(this.media?.element) };
     }
 
     pause() {
@@ -159,6 +223,7 @@ export class AudioSourceComponentRuntime {
         try { previous = JSON.parse(previousSnapshot || 'null'); } catch { /* rebuild */ }
         const next = nextComponent.properties || {};
         const before = previous?.properties || {};
+        this._updateVolumeGizmo(nextComponent);
         const requiresRebuild = before.asset?.hash !== next.asset?.hash
             || before.spatial !== next.spatial;
         const wasPlaying = !!this.media && !this.media.element.paused && !this.media.element.ended;
@@ -208,6 +273,8 @@ export class AudioSourceComponentRuntime {
 
     async destroy() {
         this.destroyed = true;
+        disposeComponentGizmo(this.volumeGizmo);
+        this.volumeGizmo = null;
         await this._disposeMedia();
     }
 }
@@ -215,8 +282,8 @@ export class AudioSourceComponentRuntime {
 export function createAudioSourceComponentDefinition() {
     const invoke = (method) => ({
         displayName: `${method.charAt(0).toUpperCase()}${method.slice(1)} audio`,
-        execute(runtime) {
-            return runtime[method]();
+        execute(runtime, args) {
+            return runtime[method](args);
         }
     });
     return {
@@ -233,6 +300,7 @@ export function createAudioSourceComponentDefinition() {
             loop: false,
             autoplay: false,
             spatial: true,
+            showVolume: false,
             referenceDistance: 1,
             maxDistance: 25,
             rolloffFactor: 1
@@ -249,6 +317,11 @@ export function createAudioSourceComponentDefinition() {
                 type: 'boolean', label: 'Spatial audio',
                 description: 'Space-level audio is ambient and ignores spatial placement.'
             },
+            showVolume: {
+                type: 'boolean', label: 'Show playback volume',
+                description: 'Shows full-volume and maximum-distance spheres for object spatial audio.',
+                visibleWhen: { property: 'spatial', equals: true }
+            },
             referenceDistance: {
                 type: 'number', label: 'Full-volume distance', min: 0.01, max: 10000, step: 0.1
             },
@@ -263,8 +336,15 @@ export function createAudioSourceComponentDefinition() {
             play: invoke('play'),
             pause: invoke('pause'),
             stop: invoke('stop'),
-            toggle: invoke('toggle')
+            toggle: invoke('toggle'),
+            seek: invoke('seek')
         },
+        runtimeControls: [{
+            type: 'time-progress',
+            stateKey: 'playback',
+            action: 'seek',
+            label: 'Playback'
+        }],
         createRuntime: (context) => new AudioSourceComponentRuntime(context)
     };
 }

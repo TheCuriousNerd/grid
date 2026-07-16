@@ -10,6 +10,7 @@ import {
     normalizeFileDataPolicy
 } from '../src/modules/core/files/FileManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
+import { Entity } from '../src/modules/core/entities/Entity.js';
 import CoreFiles, { refreshFileVisualBehavior } from '../src/modules/core/files/index.js';
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
@@ -1135,6 +1136,52 @@ test('an unavailable file restores its original material color when local bytes 
     assert.equal(material.color.getHex(), 0x3366cc);
     material.dispose();
     entity.mesh.children[0].geometry.dispose();
+});
+
+test('serialized object alpha restores generically and composes with file availability', () => {
+    const legacy = new Entity('legacy-appearance', 'ext:appearance', {
+        color: null,
+        opacity: null
+    }, { modules: { get: () => null } });
+    legacy.mesh = new THREE.Group();
+    const legacyMaterial = new THREE.MeshBasicMaterial({ color: 0x123456 });
+    legacy.mesh.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), legacyMaterial));
+    assert.equal(legacy.applyStoredAppearance(), false,
+        'legacy null appearance fields are treated as absent');
+    assert.equal(legacyMaterial.color.getHex(), 0x123456);
+    assert.equal(legacyMaterial.opacity, 1);
+
+    const generic = new Entity('appearance', 'ext:appearance', {
+        color: '#33669980'
+    }, { modules: { get: () => null } });
+    generic.mesh = new THREE.Group();
+    const genericMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    generic.mesh.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), genericMaterial));
+    assert.equal(generic.applyStoredAppearance(), true);
+    assert.equal(genericMaterial.color.getHexString(), '336699');
+    assert.ok(Math.abs(genericMaterial.opacity - (128 / 255)) < 1e-9);
+    assert.equal(genericMaterial.transparent, true);
+
+    const file = new FileEntity('appearance-file', 'core:file', {
+        state: 'local',
+        color: 0xaa5500,
+        opacity: 0.5
+    }, { modules: { get: () => null } });
+    file.mesh = new THREE.Group();
+    const fileMaterial = new THREE.MeshBasicMaterial({ color: 0xffffff });
+    file.mesh.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), fileMaterial));
+    file.updateVisualState('remote');
+    assert.equal(fileMaterial.color.getHex(), 0xaa5500);
+    assert.equal(fileMaterial.opacity, 0.3);
+    file.applyStoredAppearance();
+    assert.equal(fileMaterial.opacity, 0.3,
+        'the generic post-create hook retains the file availability fade');
+    file.updateVisualState('local');
+    assert.equal(fileMaterial.opacity, 0.5);
+
+    legacy.onDestroy();
+    generic.onDestroy();
+    file.onDestroy();
 });
 
 test('inventory manifests rebind locally held bytes to the destination space', async (t) => {

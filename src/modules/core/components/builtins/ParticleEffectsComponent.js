@@ -1,4 +1,10 @@
 import * as THREE from 'three';
+import { splitSerializedColor } from '../../../../core/color.js';
+import {
+    createDirectionGizmo,
+    createWireSphereGizmo,
+    disposeComponentGizmo
+} from '../ComponentGizmos.js';
 
 export const MAX_PARTICLE_COUNT = 2000;
 
@@ -14,9 +20,8 @@ function integer(value, fallback, min, max) {
 }
 
 function safeColor(value, fallback) {
-    return /^#[0-9a-f]{6}$/i.test(String(value || ''))
-        ? new THREE.Color(value)
-        : new THREE.Color(fallback);
+    const color = splitSerializedColor(value, fallback);
+    return { color: new THREE.Color(color.rgb), alpha: color.alpha };
 }
 
 const VERTEX_SHADER = `
@@ -50,6 +55,8 @@ export class ParticleEffectsComponentRuntime {
         this.points = null;
         this.geometry = null;
         this.material = null;
+        this.directionGizmo = null;
+        this.volumeGizmo = null;
         this.particles = [];
         this.emitting = false;
         this.emissionAccumulator = 0;
@@ -124,6 +131,57 @@ export class ParticleEffectsComponentRuntime {
             finiteNumber(properties.offsetY, 0, -10000, 10000),
             finiteNumber(properties.offsetZ, 0, -10000, 10000)
         );
+        this._updateGizmos(component);
+    }
+
+    _updateGizmos(component = this.context.getComponent()) {
+        disposeComponentGizmo(this.directionGizmo);
+        disposeComponentGizmo(this.volumeGizmo);
+        this.directionGizmo = null;
+        this.volumeGizmo = null;
+        if (!this.object?.mesh?.add || this.destroyed) return;
+        const properties = component?.properties || {};
+        const offset = new THREE.Vector3(
+            finiteNumber(properties.offsetX, 0, -10000, 10000),
+            finiteNumber(properties.offsetY, 0, -10000, 10000),
+            finiteNumber(properties.offsetZ, 0, -10000, 10000)
+        );
+        const lifetime = finiteNumber(properties.lifetime, 2, 0.05, 120);
+        const speed = finiteNumber(properties.speed, 1.5, 0, 1000);
+        const direction = new THREE.Vector3(
+            finiteNumber(properties.directionX, 0, -1, 1),
+            finiteNumber(properties.directionY, 1, -1, 1),
+            finiteNumber(properties.directionZ, 0, -1, 1)
+        );
+        if (direction.lengthSq() < 1e-8) direction.set(0, 1, 0);
+        if (properties.showGizmo === true) {
+            this.directionGizmo = createDirectionGizmo({
+                direction,
+                length: Math.max(0.5, speed * Math.min(lifetime, 5)),
+                angle: THREE.MathUtils.degToRad(
+                    finiteNumber(properties.spread, 35, 0, 180)
+                ),
+                color: 0xfb7185,
+                componentId: component?.id
+            });
+            this.directionGizmo.position.copy(offset);
+            this.object.mesh.add(this.directionGizmo);
+        }
+        if (properties.showVolume === true) {
+            const gravity = Math.abs(finiteNumber(properties.gravity, -1.5, -1000, 1000));
+            const radius = Math.min(10000, Math.max(
+                finiteNumber(properties.startSize, 0.08, 0.001, 100),
+                speed * lifetime + 0.5 * gravity * lifetime * lifetime
+            ));
+            this.volumeGizmo = createWireSphereGizmo({
+                radius,
+                color: 0x38bdf8,
+                opacity: 0.46,
+                componentId: component?.id
+            });
+            this.volumeGizmo.position.copy(offset);
+            this.object.mesh.add(this.volumeGizmo);
+        }
     }
 
     startEmission() {
@@ -230,8 +288,10 @@ export class ParticleEffectsComponentRuntime {
                 lifetime: lifetime * (0.8 + Math.random() * 0.4),
                 startSize,
                 endSize,
-                startColor: startColor.clone(),
-                endColor: endColor.clone()
+                startColor: startColor.color.clone(),
+                endColor: endColor.color.clone(),
+                startAlpha: startColor.alpha,
+                endAlpha: endColor.alpha
             });
         }
     }
@@ -250,7 +310,11 @@ export class ParticleEffectsComponentRuntime {
             this._colors[offset + 1] = color.g;
             this._colors[offset + 2] = color.b;
             this._sizes[index] = THREE.MathUtils.lerp(particle.startSize, particle.endSize, progress);
-            this._alphas[index] = 1 - progress;
+            this._alphas[index] = THREE.MathUtils.lerp(
+                particle.startAlpha ?? 1,
+                particle.endAlpha ?? 1,
+                progress
+            ) * (1 - progress);
         });
         this.geometry.setDrawRange(0, this.particles.length);
         for (const name of ['position', 'color', 'aSize', 'aAlpha']) {
@@ -269,11 +333,15 @@ export class ParticleEffectsComponentRuntime {
         this.emitting = false;
         this.particles.length = 0;
         this.points?.removeFromParent?.();
+        disposeComponentGizmo(this.directionGizmo);
+        disposeComponentGizmo(this.volumeGizmo);
         this.geometry?.dispose?.();
         this.material?.dispose?.();
         this.points = null;
         this.geometry = null;
         this.material = null;
+        this.directionGizmo = null;
+        this.volumeGizmo = null;
         this._positions = null;
         this._colors = null;
         this._sizes = null;
@@ -317,7 +385,9 @@ export function createParticleEffectsComponentDefinition() {
             endSize: 0.015,
             offsetX: 0,
             offsetY: 0,
-            offsetZ: 0
+            offsetZ: 0,
+            showGizmo: false,
+            showVolume: false
         },
         propertySchema: {
             autoplay: { type: 'boolean', label: 'Autoplay' },
@@ -327,10 +397,29 @@ export function createParticleEffectsComponentDefinition() {
             lifetime: { type: 'number', label: 'Lifetime seconds', min: 0.05, max: 120, step: 0.05 },
             speed: { type: 'number', label: 'Initial speed', min: 0, max: 1000, step: 0.1 },
             spread: { type: 'number', label: 'Spread degrees', min: 0, max: 180, step: 1 },
+            showGizmo: {
+                type: 'boolean', label: 'Show direction gizmo',
+                description: 'Shows the emitter direction and authored emission solid angle.'
+            },
+            showVolume: {
+                type: 'boolean', label: 'Show estimated volume',
+                description: 'Shows an approximate maximum travel volume from speed, lifetime, and gravity.'
+            },
             gravity: { type: 'number', label: 'Vertical gravity', min: -1000, max: 1000, step: 0.1 },
-            directionX: { type: 'number', label: 'Direction X', min: -1, max: 1, step: 0.1 },
-            directionY: { type: 'number', label: 'Direction Y', min: -1, max: 1, step: 0.1 },
-            directionZ: { type: 'number', label: 'Direction Z', min: -1, max: 1, step: 0.1 },
+            directionX: {
+                type: 'number', label: 'Direction', min: -1, max: 1, step: 0.1,
+                editor: 'direction3d',
+                keys: ['directionX', 'directionY', 'directionZ'],
+                defaultDirection: { x: 0, y: 1, z: 0 }
+            },
+            directionY: {
+                type: 'number', label: 'Direction Y', min: -1, max: 1, step: 0.1,
+                editor: 'hidden'
+            },
+            directionZ: {
+                type: 'number', label: 'Direction Z', min: -1, max: 1, step: 0.1,
+                editor: 'hidden'
+            },
             startColor: { type: 'color', label: 'Start color' },
             endColor: { type: 'color', label: 'End color' },
             startSize: { type: 'number', label: 'Start size', min: 0.001, max: 100, step: 0.005 },

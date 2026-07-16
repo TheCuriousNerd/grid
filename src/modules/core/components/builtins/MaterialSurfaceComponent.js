@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { splitSerializedColor } from '../../../../core/color.js';
 
 export const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
 
@@ -10,9 +11,8 @@ function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
 }
 
 function safeColor(value, fallback) {
-    return /^#[0-9a-f]{6}$/i.test(String(value || ''))
-        ? new THREE.Color(value)
-        : new THREE.Color(fallback);
+    const color = splitSerializedColor(value, fallback);
+    return { color: new THREE.Color(color.rgb), alpha: color.alpha };
 }
 
 function isIgnoredVisual(object, boundary) {
@@ -106,10 +106,14 @@ export class MaterialSurfaceComponentRuntime {
 
     _applyRecord(record, force) {
         const properties = this.context.getComponent()?.properties || {};
-        this._tint.copy(safeColor(properties.tint, '#ffffff'));
-        this._emissive.copy(safeColor(properties.emissive, '#000000'));
-        const opacity = finiteNumber(properties.opacity, 1, 0, 1);
-        const emissiveIntensity = finiteNumber(properties.emissiveIntensity, 1, 0, 100);
+        const tint = safeColor(properties.tint, '#ffffff');
+        const emissive = safeColor(properties.emissive, '#000000');
+        this._tint.copy(tint.color);
+        this._emissive.copy(emissive.color);
+        const opacity = finiteNumber(properties.opacity, 1, 0, 1) * tint.alpha;
+        const emissiveIntensity = finiteNumber(
+            properties.emissiveIntensity, 1, 0, 100
+        ) * emissive.alpha;
         const roughness = finiteNumber(properties.roughness, 0.5, 0, 1);
         const metalness = finiteNumber(properties.metalness, 0, 0, 1);
 

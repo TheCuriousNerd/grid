@@ -7,6 +7,7 @@ import {
     createParentAttachmentComponentDefinition,
     resolveAttachmentWorldMatrix
 } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
+import { Entity } from '../src/modules/core/entities/Entity.js';
 
 function makeObject(id, {
     position = [0, 0, 0],
@@ -136,6 +137,24 @@ test('parent attachment runtime applies only mesh transforms and restores the se
     assert.ok(child.position.equals(new THREE.Vector3(20, 3, 4)), 'serialized fallback stays untouched');
     assert.equal(statuses.at(-1).state, 'ready');
 
+    parent._suspendParentAttachment = true;
+    parent.position.x = 8;
+    runtime.updateFrame();
+    assert.ok(child.mesh.position.distanceTo(new THREE.Vector3(9, 0, 0)) < 1e-9,
+        'descendants follow an ancestor world-transform preview');
+    parent.position.x = 5;
+    delete parent._suspendParentAttachment;
+    runtime.updateFrame();
+
+    child._suspendParentAttachment = true;
+    child.mesh.position.set(9, 8, 7);
+    runtime.updateFrame();
+    assert.ok(child.mesh.position.equals(new THREE.Vector3(9, 8, 7)),
+        'an active world-transform gesture owns the preview mesh');
+    delete child._suspendParentAttachment;
+    runtime.updateFrame();
+    assert.ok(child.mesh.position.distanceTo(new THREE.Vector3(6, 0, 0)) < 1e-9);
+
     runtime.destroy();
     assert.ok(child.mesh.position.equals(child.position));
     assert.deepEqual(child.mesh.rotation.toArray(), child.rotation.toArray());
@@ -144,4 +163,28 @@ test('parent attachment runtime applies only mesh transforms and restores the se
     const definition = createParentAttachmentComponentDefinition();
     assert.equal(definition.allowMultiple, false);
     assert.equal(definition.category, 'Structure');
+});
+
+test('base entity updates never overwrite an active attachment after module reordering', () => {
+    const entity = new Entity('attached', 'core:cube', {
+        position: { x: 20, y: 3, z: 4 },
+        components: [{
+            id: 'attachment-attached',
+            type: 'parent-attachment',
+            enabled: true,
+            properties: { parentObjectId: 'parent', localX: 1 }
+        }]
+    }, { modules: { get: () => null } });
+    entity.mesh = new THREE.Object3D();
+    entity.mesh.position.set(6, 0, 0);
+
+    entity.onUpdate(1 / 60);
+    assert.ok(entity.mesh.position.equals(new THREE.Vector3(6, 0, 0)),
+        'the attachment pose survives even when the entity module updates later');
+
+    entity._suspendParentAttachment = true;
+    entity.position.set(9, 8, 7);
+    entity.onUpdate(1 / 60);
+    assert.ok(entity.mesh.position.equals(new THREE.Vector3(9, 8, 7)),
+        'an editor preview can temporarily materialize a world pose');
 });

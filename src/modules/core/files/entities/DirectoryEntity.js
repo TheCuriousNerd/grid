@@ -17,7 +17,7 @@ import { getDefaultModelUpAxis, resolveMimeType } from '../FileTypeSupport.js';
  * Contents live in data.children (persisted with the entity): an array of
  * { cid, name, isDirectory, size, mimeType, modelUpAxis, animate, rotate, bob,
  *   showNameTag, showModel, loopAnimation, autoplay, animationSpeed, showBezel,
- *   movementLocked, hash, lastModified, children }.
+ *   movementLocked, color, opacity, hash, lastModified, children }.
  * Expanding spawns transient child entities from that metadata; they are
  * never tracked as layer content themselves.
  *
@@ -322,6 +322,8 @@ export class DirectoryEntity extends Entity {
                 transient: true,
                 parentDir: this.id,
                 childId: child.cid,
+                ...(child.color !== undefined ? { color: child.color } : {}),
+                ...(child.opacity !== undefined ? { opacity: child.opacity } : {}),
                 ...this._childBooleanProperties(child, [
                     'movementLocked',
                     'animate',
