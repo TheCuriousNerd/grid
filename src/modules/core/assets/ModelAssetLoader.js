@@ -1,13 +1,84 @@
 import * as THREE from 'three';
+import { DRACOLoader } from 'three/examples/jsm/loaders/DRACOLoader.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import { KTX2Loader } from 'three/examples/jsm/loaders/KTX2Loader.js';
 import { OBJLoader } from 'three/examples/jsm/loaders/OBJLoader.js';
 import { PLYLoader } from 'three/examples/jsm/loaders/PLYLoader.js';
 import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
+import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { clone as cloneSkeleton } from 'three/examples/jsm/utils/SkeletonUtils.js';
 
 const MODEL_FORMATS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx']);
 const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
+
+// Decoder assets are checked in under public/decoders/ so compressed
+// marketplace GLBs work offline; Vite serves public/ under BASE_URL, which
+// production builds set to './' so the app can host from a subpath — a
+// root-absolute '/decoders/' would 404 there.
+const PUBLIC_BASE = (typeof import.meta !== 'undefined' && import.meta.env?.BASE_URL) || '/';
+export const DRACO_DECODER_PATH = `${PUBLIC_BASE}${PUBLIC_BASE.endsWith('/') ? '' : '/'}decoders/draco/`;
+export const BASIS_TRANSCODER_PATH = `${PUBLIC_BASE}${PUBLIC_BASE.endsWith('/') ? '' : '/'}decoders/basis/`;
+
+let sharedDracoLoader = null;
+let sharedKTX2Loader = null;
+let ktx2RendererConfigured = false;
+
+function dracoLoader() {
+    if (!sharedDracoLoader) {
+        sharedDracoLoader = new DRACOLoader().setDecoderPath(DRACO_DECODER_PATH);
+    }
+    return sharedDracoLoader;
+}
+
+function ktx2Loader() {
+    if (!sharedKTX2Loader) {
+        sharedKTX2Loader = new KTX2Loader().setTranscoderPath(BASIS_TRANSCODER_PATH);
+        // Transcoding targets the GPU's compressed-texture formats, which only
+        // the live renderer can report. Until configureModelLoaders() provides
+        // it, surface an actionable message instead of three's internal one.
+        const load = sharedKTX2Loader.load.bind(sharedKTX2Loader);
+        sharedKTX2Loader.load = (url, onLoad, onProgress, onError) => {
+            if (!ktx2RendererConfigured) {
+                const error = new Error(
+                    'This model uses KTX2 compressed textures, but no renderer has been '
+                    + 'provided for transcoding; core.assets configures it from core.scene'
+                );
+                if (typeof onError === 'function') {
+                    onError(error);
+                    return;
+                }
+                throw error;
+            }
+            return load(url, onLoad, onProgress, onError);
+        };
+    }
+    return sharedKTX2Loader;
+}
+
+/**
+ * Provide the live renderer so KTX2/Basis textures can transcode to the
+ * formats this GPU supports. core.assets calls this once the scene module is
+ * available and again whenever the scene module reloads with a new renderer.
+ */
+export function configureModelLoaders({ renderer } = {}) {
+    if (!renderer) return false;
+    ktx2Loader().detectSupport(renderer);
+    ktx2RendererConfigured = true;
+    return true;
+}
+
+/**
+ * Every GLTFLoader Grid constructs shares the same Draco/KTX2/meshopt
+ * decoders, so compressed glTF assets parse identically through the Model
+ * component, file previews, and the AssetManager URL cache.
+ */
+export function createModelGLTFLoader() {
+    return new GLTFLoader()
+        .setDRACOLoader(dracoLoader())
+        .setKTX2Loader(ktx2Loader())
+        .setMeshoptDecoder(MeshoptDecoder);
+}
 
 // Model parsers can expand a compact source file into substantially larger CPU
 // and GPU allocations. File objects and Model components share these guards so
@@ -115,17 +186,37 @@ export async function parseModelAsset(blob, meta = {}) {
     const url = URL.createObjectURL(blob);
     try {
         const gltf = await new Promise((resolve, reject) => {
-            new GLTFLoader().load(url, resolve, undefined, reject);
+            createModelGLTFLoader().load(url, resolve, undefined, reject);
         });
         if (!gltf?.scene) throw new Error('The glTF asset did not contain a scene');
         // GLTFLoader returns animation clips beside the scene. Preserve them
         // on the Object3D root so cached templates, SkeletonUtils clones, file
         // entities, and Model components all expose the same animation source.
         gltf.scene.animations = Array.isArray(gltf.animations) ? gltf.animations : [];
+        markGltfMaterialConvention(gltf.scene);
         return gltf.scene;
     } finally {
         URL.revokeObjectURL(url);
     }
+}
+
+// glTF keeps top-left-origin UVs: GLTFLoader marks flipY=false on textures it
+// creates, but a textureless material carries no such witness, so a map added
+// later (e.g. by Material / Surface) would render upside down. Stamp the
+// convention on every parsed material — userData survives Material.copy, so
+// per-lease clones and appearance-component overrides inherit it.
+export function markGltfMaterialConvention(root) {
+    root?.traverse?.((node) => {
+        if (!node?.isMesh || !node.material) return;
+        const materials = Array.isArray(node.material) ? node.material : [node.material];
+        for (const material of materials) {
+            if (!material) continue;
+            if (!material.userData || typeof material.userData !== 'object') {
+                material.userData = {};
+            }
+            material.userData.gridTextureFlipY = false;
+        }
+    });
 }
 
 /**

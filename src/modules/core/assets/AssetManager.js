@@ -1,9 +1,10 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {
     cloneModelAsset,
+    createModelGLTFLoader,
     disposeModelAsset,
     disposeModelAssetInstance,
+    markGltfMaterialConvention,
     parseModelAsset
 } from './ModelAssetLoader.js';
 
@@ -16,7 +17,7 @@ export class AssetManager {
 
         // Loaders
         this.textureLoader = new THREE.TextureLoader();
-        this.gltfLoader = new GLTFLoader();
+        this.gltfLoader = createModelGLTFLoader();
         this.audioLoader = new THREE.AudioLoader();
         this.fileLoader = new THREE.FileLoader(); // Basic text/buffer
     }
@@ -72,7 +73,10 @@ export class AssetManager {
 
     _loadGLTF(url) {
         return new Promise((resolve, reject) => {
-            this.gltfLoader.load(url, resolve, undefined, reject);
+            this.gltfLoader.load(url, (gltf) => {
+                markGltfMaterialConvention(gltf?.scene);
+                resolve(gltf);
+            }, undefined, reject);
         });
     }
 

@@ -203,6 +203,26 @@ instances. A later reload or reinstall reconciles the preserved records and can
 activate them again. The component module itself carries owner-tagged
 registrations across its own hot reload and rebuilds transient runtimes.
 
+### Editor hint: `runtime-enum`
+
+A string property can declare `editor: 'runtime-enum'` plus a `runtimeOptions`
+key to populate its inspector dropdown from live component runtime state
+instead of a static `options` list:
+
+```js
+clip: { type: 'string', editor: 'runtime-enum', runtimeOptions: 'clips' }
+```
+
+The editor reads `getComponentRuntimeState(target, componentId)[runtimeOptions]`
+— an array of strings or `{ value, label }` objects — and renders a select
+from it. The saved value stays selectable even when the runtime list does not
+contain it (shown as `(not in list)`), the control re-polls every ~500ms and
+repopulates only when the list actually changes (never clobbering an open
+dropdown or focused input), and it degrades to a plain text input while the
+runtime exposes no options so authoring is never blocked. Components opt in by
+returning the option array from their `getEditorState()`, e.g. Model Animation
+exposes `{ clips, activeClip, playing }`.
+
 ### Runtime lifecycle
 
 For each enabled, valid attachment, `createRuntime(context)` may return an
@@ -266,6 +286,25 @@ component adds a model capability to that object rather than turning it into a
 second kind of object. Existing version 1 Model records migrate without an
 orientation correction so saved spaces retain their previous appearance; new
 attachments default to Auto.
+
+The glTF pipeline decodes Draco-compressed geometry, KTX2/Basis compressed
+textures, and meshopt buffers. Decoder assets are checked in under
+`public/decoders/draco/` and `public/decoders/basis/`, so optimized
+marketplace GLBs work fully offline. Every `GLTFLoader` Grid constructs — the
+Model component, file-object previews, the model viewer, and the `core.assets`
+URL cache — comes from `createModelGLTFLoader()`
+(`src/modules/core/assets/ModelAssetLoader.js`) and shares one decoder set.
+KTX2 transcoding needs the live renderer: `core.assets` calls
+`configureModelLoaders({ renderer })` at startup and after scene reloads;
+until then a KTX2 texture fails its individual load with an explicit message
+rather than aborting the whole parse.
+
+`castShadow` and `receiveShadow` (default true) let imported meshes
+participate in the scene's shadow maps via the same fast path as
+opacity/wireframe — no asset reload. `scaleMode` chooses `fit` (legacy
+default — longest dimension normalized to `fitSize`) or `native`, which keeps
+authored units multiplied by `scaleMultiplier` (0.001–1000) — e.g. `native`
+at 0.01 for centimeter-authored sources.
 
 ### Object Light
 
@@ -579,6 +618,19 @@ modes, cross-fades, autoplay, and `play`, `pause`, `stop`, `toggle`, and
 `restart` actions. The shared model loader preserves glTF animation clips on
 cached templates and their skeleton-safe lease clones.
 
+The `clip` property uses the `runtime-enum` editor: the inspector dropdown is
+populated live from the runtime's `getEditorState()` (`{ clips, activeClip,
+playing }`), while the stored value stays a free-text string so a saved name
+missing from the current list is preserved. `speed` accepts −8..8; negative
+speeds play in reverse (a reversed one-shot starts from the clip's end). When
+a non-looping clip finishes, the component runs its `onFinished` action list
+(the same validated no-code operations as Trigger/Timer/State Machine) and
+emits an `animation-finished` component message so message triggers can
+chain. The `play` action accepts optional `{ clip, fadeSeconds, speed }` and
+`restart` accepts `{ clip }`: transient overrides for the current playback
+only — authored properties are never mutated, and editing `clip` or `speed`
+clears the matching override.
+
 ### Text / Sign
 
 `text-sign` creates a canvas-backed, raycast-tagged sign with wrapped multiline
@@ -595,6 +647,25 @@ added emissive color, optional roughness and metalness overrides, wireframe,
 and double-sided rendering. Component-owned signs and particles opt out. On
 disable, replacement, model disposal, or teardown, temporary clones are
 unwrapped and disposed while exact original material pointers are restored.
+
+Six texture map slots layer onto the override clones: **Albedo** (sRGB),
+**Normal** (+ strength 0–5), **Roughness**, **Metalness**, **Emissive**
+(sRGB; a black emissive base is lifted to white when a map is assigned so the
+map is visible), and **Occlusion** (+ strength; the texture's UV `channel` is
+forced to 0 so meshes without a second UV set still darken). Maps load once
+per slot through the component asset pipeline (reference-counted,
+generation-guarded, cached outside the per-frame reconcile), re-apply after
+every authored-material resync, follow the authored material's `flipY`
+convention so glTF-imported models are never upside down, and skip materials
+that lack the slot. **Tiling X/Y** and **offset X/Y** apply to every loaded
+map without reloading images.
+
+A **Transparency** mode (default `inherit` = the previous opacity-driven
+behavior) adds explicit paths: `opaque` forces solid rendering, `cutout`
+discards pixels below the **Alpha cutoff** while staying in the depth-writing
+pass (opacity/tint-alpha still scale the tested alpha, enabling dissolves),
+and `fade` forces alpha blending even at full opacity. All new properties are
+optional with safe defaults — no version bump, existing saves unaffected.
 
 ### Media Screen
 
@@ -621,13 +692,50 @@ and bounded startup policy as the managed file viewer.
 
 ### Particle / Effects
 
-`particle-effects` supplies a bounded local point-particle emitter with rate,
-maximum live count, burst count, lifetime, velocity, cone spread, gravity,
-direction, start/end colors and sizes, and local offset. `start`, `stop`,
-`burst`, and `reset` actions make effects composable with the no-code logic
-components. Runtime buffers cap at 2,000 particles and are fully disposed on
-teardown. Optional non-pickable helpers show the emission direction/cone and
-the bounded particle volume while authoring.
+`particle-effects` (version 2) is a Shuriken-lite emitter. Color and size use
+Tier 2 field types: **`colorOverLife`** is an alpha-aware gradient sampled per
+particle from an interpolated lookup table, **`sizeOverLife`** is a curve
+(min 0), and the old forced end-of-life fade is the explicit **`fadeOut`**
+boolean. Saved v1 components migrate automatically — `startColor`/`endColor`
+become a two-stop gradient, `startSize`/`endSize` a two-key curve, scalar
+`gravity` a vector, and `fadeOut` is forced on — so existing content renders
+identically.
+
+**Emitter shapes** (`shape`): `point` (legacy default), `sphere`,
+`hemisphere`, `box`, `circle`, and `cone`, with `shapeRadius`,
+`radiusThickness` (0 = fill the volume, 1 = surface/edge only), `arc`
+(azimuth degrees for the radius shapes), and `boxSize`. Point, cone, and box
+emit along the authored direction with `spread`; sphere/hemisphere emit
+outward from their shell; circle emits radially in its disc. Every shape is
+oriented by the authored direction.
+
+**Motion**: `gravity` is a full vector3; `speedVariance`/`lifetimeVariance`
+(defaults 0.25/0.2 match the old hardcoded ranges) randomize per particle;
+`damping` applies drag; `noiseStrength` + `noiseFrequency` add cheap
+pseudo-curl turbulence. **`simulationSpace: 'world'`** parents the points to
+the scene root and spawns at the emitter's world transform, so smoke trails
+detach and stay put while the object moves (`local` remains the default).
+
+**Rendering**: `blending` picks normal or additive; an optional image
+**`texture`** replaces the procedural soft disc (sRGB, loaded through the
+component asset pipeline so P2P transfer and blob GC keep working);
+`tilesX`/`tilesY` (1–16) turn it into a flipbook whose frame is computed
+in-shader from particle progress when `frameOverLife` is on. `startRotation`
+(random ±degrees), `rotationSpeed` (deg/s), and `rotationSpeedVariance`
+rotate sprites per particle.
+
+**Emission timing**: `duration` (0 = infinite) with `looping`, `startDelay`,
+scheduled bursts via `burstInterval` + `burstCount` (the `burst` action still
+accepts `args.count`), and `prewarm` to start fully populated. The `start`,
+`stop`, `burst`, and `reset` actions are unchanged and stay composable with
+the no-code logic components.
+
+**Performance**: particle objects are pooled (no allocation per emit), GPU
+buffers are sized to the authored `maxParticles` and re-uploaded only over
+the live range, and the hard cap is 5,000 particles (default `maxParticles`
+stays 256). Everything is disposed on teardown. Optional non-pickable helpers
+show the direction (with the spread cone for shapes that travel along it) and
+the emitter volume or estimated travel bounds while authoring.
 
 ## Behaviors and script assets
 
@@ -881,9 +989,9 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   particle state, media playback position, and web activation consent are
   transient per client. Persisting selected runtime state needs explicit
   authority and replication semantics rather than per-frame property writes.
-- Model Animation selects a clip by typed name with discovered names in status;
-  an asset-aware clip dropdown can follow when the editor has asynchronous
-  runtime choices. Particles are untextured point sprites without collision,
+- Model Animation clips are picked from a live runtime-populated dropdown
+  (`runtime-enum`), falling back to free text while clips load. Particles
+  support textures, flipbooks, and emitter shapes but still have no collision,
   and Text / Sign uses available system fonts.
 - Media Screen web surfaces follow the same CSS3D overlay constraints as
   placed windows: remote sites may block framing, and WebGL geometry cannot

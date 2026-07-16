@@ -21,7 +21,7 @@ entity UX) on 2026-07-16.
 Tiers are ordered by dependency: Tier 1 changes how every space looks immediately,
 Tier 2 is the infrastructure the later tiers consume.
 
-**Status:** Tiers 1 and 2 landed 2026-07-16 — all suites green (component/objects/
+**Status:** Tiers 1-4 landed 2026-07-16 (Tier 1+2: PR #68; Tier 3+4 stacked on it) — all suites green (component/objects/
 spaces/templates/scene-environment, 250 tests), reviewed with adversarial
 verification, and verified live in the browser (shadows, IBL, new primitives,
 and every new field editor exercised end to end).
@@ -64,30 +64,30 @@ migrations.
 
 ## Tier 3 — Particles overhaul (Shuriken-lite)
 
-- [ ] Blending mode enum (normal/additive) — the sparks/glow look
-- [ ] Texture sprites + flipbook (texture sheet) animation
-- [ ] Emitter shapes: sphere, hemisphere, box, circle, cone-with-radius (+ arc)
-- [ ] World-space simulation toggle (smoke trails detach from moving objects)
-- [ ] Gradient color-over-lifetime + curve size-over-lifetime (consumes Tier 2)
-- [ ] Authorable speed/lifetime variance (replace hardcoded ±25% / ±20%)
-- [ ] Per-particle rotation (start rotation + rotation over lifetime)
-- [ ] Scheduled/looping bursts; duration/looping/start-delay/prewarm
-- [ ] 3D gravity vector + drag; optional noise/turbulence
-- [ ] Optional fade-out toggle (stop force-multiplying alpha by 1-progress)
-- [ ] Perf: particle pooling, partial buffer uploads, then raise the 2000 cap
+- [x] Blending mode enum (normal/additive) — the sparks/glow look
+- [x] Texture sprites + flipbook (texture sheet) animation
+- [x] Emitter shapes: sphere, hemisphere, box, circle, cone-with-radius (+ arc)
+- [x] World-space simulation toggle (smoke trails detach from moving objects)
+- [x] Gradient color-over-lifetime + curve size-over-lifetime (consumes Tier 2)
+- [x] Authorable speed/lifetime variance (replace hardcoded ±25% / ±20%)
+- [x] Per-particle rotation (start rotation + rotation over lifetime)
+- [x] Scheduled/looping bursts; duration/looping/start-delay/prewarm
+- [x] 3D gravity vector + drag; optional noise/turbulence
+- [x] Optional fade-out toggle (stop force-multiplying alpha by 1-progress)
+- [x] Perf: particle pooling, partial buffer uploads, then raise the 2000 cap
 
 ## Tier 4 — Materials & models
 
-- [ ] Texture map slots on Material Surface: albedo, normal (+scale), roughness,
+- [x] Texture map slots on Material Surface: albedo, normal (+scale), roughness,
       metalness, emissive, AO — with tiling/offset (asset pipeline already proven
       in SpaceGridComponent)
-- [ ] Transparency mode enum: opaque / cutout (alphaTest) / fade
-- [ ] Draco + KTX2 + meshopt decoders wired into GLTFLoader (bundled locally) —
+- [x] Transparency mode enum: opaque / cutout (alphaTest) / fade
+- [x] Draco + KTX2 + meshopt decoders wired into GLTFLoader (bundled locally) —
       unblocks optimized marketplace GLBs
-- [ ] castShadow/receiveShadow toggles on Model component
-- [ ] Animation clip dropdown (from loaded clips) instead of free-text field
-- [ ] Animation finished events surfaced to triggers; `play {clip, fade, speed}` args
-- [ ] Native-scale mode (`fit` vs `native × multiplier`) for real-world-unit models
+- [x] castShadow/receiveShadow toggles on Model component
+- [x] Animation clip dropdown (from loaded clips) instead of free-text field
+- [x] Animation finished events surfaced to triggers; `play {clip, fade, speed}` args
+- [x] Native-scale mode (`fit` vs `native × multiplier`) for real-world-unit models
 - [ ] Per-material-slot targeting for overrides (stretch)
 
 ## Tier 5 — Logic & editor power
