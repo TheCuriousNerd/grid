@@ -539,7 +539,10 @@ async function invokeTransfer(grid, method, entityId, manifest, options) {
     if (typeof fn !== 'function') throw new Error(`${method} is not available yet`);
     let result;
     if (method === 'requestTransfer') {
-        result = await fn(entityId, manifest?.owner || manifest?.provider || null, options);
+        result = await fn(entityId, manifest?.owner || manifest?.provider || null, {
+            ...(options || {}),
+            manifest
+        });
     } else {
         result = await fn(entityId);
     }
@@ -824,16 +827,19 @@ function fallbackSpaceFiles(grid) {
         .map((entity) => ({ entityId: entity.id, ...entity.data }));
 }
 
-function normalizeSpaceFile(row = {}) {
+export function normalizeSpaceFile(row = {}) {
     const manifest = row.manifest || row.data || row;
     return {
         raw: row,
         id: row.entityId || row.fileId || row.id || manifest.entityId || manifest.fileId || manifest.id,
+        detailsId: row.detailsId || manifest.detailsId || null,
         name: row.name || manifest.name || 'Untitled file',
         size: firstNumber(row.size, manifest.size),
         owner: row.owner || manifest.owner || null,
         mimeType: row.mimeType || manifest.mimeType || manifest.type || null,
         hash: row.hash || manifest.hash || null,
+        aliases: Array.isArray(row.aliases) ? row.aliases : [],
+        instanceCount: Math.max(1, Math.round(firstNumber(row.instanceCount, 1))),
         state: row.state || row.status || manifest.state || 'remote',
         transfer: row.transfer || row.transferSnapshot || null
     };
@@ -851,7 +857,8 @@ function compactFileRow(grid, file, transfer) {
     name.title = file.name;
     const meta = document.createElement('div');
     meta.className = 'file-data-file-meta';
-    meta.textContent = `${formatDataBytes(file.size)} · ${transferLabel(transfer)}`;
+    const uses = file.instanceCount > 1 ? ` · ${file.instanceCount} uses` : '';
+    meta.textContent = `${formatDataBytes(file.size)} · ${transferLabel(transfer)}${uses}`;
     main.append(name, meta);
 
     const progress = document.createElement('div');
@@ -869,9 +876,10 @@ function compactFileRow(grid, file, transfer) {
     const actions = document.createElement('div');
     actions.className = 'file-data-row-actions';
     const details = button('Details', 'Open this file’s Properties Data tab', () => {
-        grid.modules.emit('file:show-data', { entityId: file.id });
+        grid.modules.emit('file:show-data', { entityId: file.detailsId || file.id });
     });
-    details.disabled = !grid.modules.get('core.entities')?.api?.get?.(file.id);
+    details.disabled = !grid.modules.get('core.entities')?.api
+        ?.get?.(file.detailsId || file.id);
     actions.appendChild(details);
     if (!isAvailable(transfer) && ![
         'preparing', 'downloading', 'transferring', 'queued', 'verifying'
@@ -962,7 +970,8 @@ function createSpaceFilesPane(grid) {
             file,
             transfer: normalizeTransfer(file.transfer || {}, file)
         }))
-            .filter(({ file }) => !query || file.name.toLowerCase().includes(query));
+            .filter(({ file }) => !query || [file.name, ...file.aliases]
+                .some((name) => String(name).toLowerCase().includes(query)));
         if (sort.value === 'size') {
             visible.sort((a, b) => b.file.size - a.file.size || a.file.name.localeCompare(b.file.name));
         } else if (sort.value === 'status') {
@@ -979,7 +988,7 @@ function createSpaceFilesPane(grid) {
         const pageSnapshots = await Promise.all(pageRows.map(async ({ file, transfer }) => {
             if (typeof api?.getTransferSnapshot !== 'function' || !file.id) return transfer;
             try {
-                const live = await api.getTransferSnapshot(file.id);
+                const live = await api.getTransferSnapshot(file.id, file);
                 if (live) file.transfer = live;
                 return normalizeTransfer(live || file.transfer || {}, file);
             } catch (error) {
@@ -993,17 +1002,20 @@ function createSpaceFilesPane(grid) {
         }));
 
         const signature = `${currentPage}|` + renderedRows.map(({ file, transfer }) =>
-            `${file.id}:${file.name}:${file.size}:${transfer.state}:${transfer.completedChunks}:` +
+            `${file.id}:${file.name}:${file.size}:${file.instanceCount}:${transfer.state}:` +
+            `${transfer.completedChunks}:` +
             `${transfer.availableChunks}:${Math.round(transfer.progress * 1000)}`).join('|');
         if (signature !== lastSignature) {
             lastSignature = signature;
             list.replaceChildren(...renderedRows.map(({ file, transfer }) => compactFileRow(grid, file, transfer)));
         }
-        const logical = rows.reduce((sum, file) => sum + file.size, 0);
+        const logical = rows.reduce((sum, file) => sum + (file.size * file.instanceCount), 0);
         const unique = new Map();
         for (const file of rows) unique.set(file.hash || `id:${file.id}`, file.size);
         const uniqueBytes = [...unique.values()].reduce((sum, size) => sum + size, 0);
-        summary.textContent = `${visible.length} of ${rows.length} files · ${formatDataBytes(logical)} logical · ${formatDataBytes(uniqueBytes)} unique`;
+        const uses = rows.reduce((sum, file) => sum + file.instanceCount, 0);
+        summary.textContent = `${visible.length} of ${rows.length} unique files · ${uses} uses · ` +
+            `${formatDataBytes(logical)} logical · ${formatDataBytes(uniqueBytes)} unique`;
         pager.hidden = visible.length <= SPACE_FILES_PAGE_SIZE;
         previousPage.disabled = currentPage === 0;
         nextPage.disabled = currentPage >= pageCount - 1;
