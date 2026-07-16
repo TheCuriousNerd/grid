@@ -1,21 +1,17 @@
 export class SpaceUsersComponentRuntime {
     constructor(context) {
         this.context = context;
-        this.ownerToken = Symbol('space-users-runtime');
         this.destroyed = false;
     }
 
-    _apply() {
+    _applyStartingMode() {
         if (this.destroyed) return false;
         const scene = this.context.grid.modules.get('core.scene');
-        if (!scene?.api?.applyUserMovementPolicy) {
+        if (!scene?.api?.setWalkMode) {
             throw new Error('User movement controls are unavailable');
         }
-        const applied = scene.api.applyUserMovementPolicy(
-            this.ownerToken,
-            this.context.getComponent()?.properties || {}
-        );
-        if (!applied) throw new Error('User movement controls could not be applied');
+        const properties = this.context.getComponent()?.properties || {};
+        scene.api.setWalkMode(properties.startingMode === 'walk', { persist: false });
         return true;
     }
 
@@ -23,44 +19,58 @@ export class SpaceUsersComponentRuntime {
         if (this.context.target?.kind !== 'space') {
             throw new Error('Users requires a space host');
         }
-        this._apply();
     }
 
     update() {
-        this._apply();
+        // Starting mode changes apply the next time a user enters the space.
+    }
+
+    handleEvent(eventName) {
+        if (eventName !== 'space-enter' || this.destroyed) return false;
+        return this._applyStartingMode();
     }
 
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
-        this.context.grid.modules.get('core.scene')?.api
-            ?.resetUserMovementPolicy?.(this.ownerToken);
     }
 }
 
 export function createSpaceUsersComponentDefinition() {
     return {
         type: 'space-users',
-        version: 1,
+        version: 2,
         displayName: 'Users',
-        description: 'Controls how users may move while they are in this space.',
+        description: 'Selects how users begin moving when they enter this space.',
         category: 'Space',
         targets: ['space'],
         allowMultiple: false,
         defaultProperties: {
-            blockFlying: false,
-            forceWalking: false
+            startingMode: 'fly'
         },
         propertySchema: {
-            blockFlying: {
-                type: 'boolean',
-                label: 'Block flying',
-                description: 'Disables vertical movement in Fly Mode. Walk Mode jumping still works.'
-            },
-            forceWalking: {
-                type: 'boolean',
-                label: 'Force Walk Mode',
-                description: 'Turns on gravity and jumping and prevents users from switching to Fly Mode.'
+            startingMode: {
+                type: 'enum',
+                label: 'Starting mode',
+                description: 'Sets the movement mode on entry. Users can switch modes afterward.',
+                options: [
+                    { value: 'fly', label: 'Fly Mode' },
+                    { value: 'walk', label: 'Walk Mode' }
+                ]
+            }
+        },
+        migrations: {
+            1(component) {
+                const properties = { ...(component.properties || {}) };
+                properties.startingMode = properties.forceWalking === true ? 'walk' : 'fly';
+                delete properties.blockFlying;
+                delete properties.forceWalking;
+                return {
+                    ...component,
+                    version: 2,
+                    enabled: component.enabled !== false,
+                    properties
+                };
             }
         },
         createRuntime: (context) => new SpaceUsersComponentRuntime(context)

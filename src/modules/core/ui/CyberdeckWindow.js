@@ -115,8 +115,6 @@ export class CyberdeckWindow {
         // (the general refresh deliberately skips roots with active inputs).
         this.grid.modules.on('camera:walk-mode-changed', ({ enabled } = {}) =>
             this._syncWalkModeControls(enabled));
-        this.grid.modules.on('camera:movement-policy-changed', () =>
-            this._syncWalkModeControls());
 
         // Modules tab live refresh + error capture (bus, auto-cleaned).
         for (const event of ['module:loaded', 'module:unloaded', 'module:reloaded',
@@ -1004,23 +1002,13 @@ export class CyberdeckWindow {
         if (!button) return;
         const available = typeof sceneApi?.toggleWalkMode === 'function'
             || typeof sceneApi?.setWalkMode === 'function';
-        const movementPolicy = sceneApi?.getUserMovementPolicy?.() || {};
-        const forced = movementPolicy.forceWalking === true;
         button.className = 'cyb-btn cyb-cam-btn cyb-walk-mode-btn' +
             (enabled ? ' active' : '');
-        button.textContent = forced
-            ? '🚶 Walk Mode: Required'
-            : (enabled ? '🚶 Walk Mode: On' : '🚶 Walk Mode: Off');
-        button.disabled = !available || forced;
-        if (forced) {
-            button.title = 'Walk Mode is required by this space.';
-        } else if (movementPolicy.blockFlying === true) {
-            button.title = 'This space blocks vertical flying. Walk Mode remains optional.';
-        } else {
-            button.title =
-                'Walk Mode adds gravity and jumping. Double-press your Jump/Fly Up key ' +
-                '(Space by default) to switch between Walk and Fly.';
-        }
+        button.textContent = enabled ? '🚶 Walk Mode: On' : '🚶 Walk Mode: Off';
+        button.disabled = !available;
+        button.title =
+            'Walk Mode adds gravity and jumping. Double-press your Jump/Fly Up key ' +
+            '(Space by default) to switch between Walk and Fly.';
         button.setAttribute('aria-pressed', String(enabled));
     }
 

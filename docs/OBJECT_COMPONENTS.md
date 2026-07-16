@@ -612,17 +612,10 @@ who are already in the space; it takes effect on their next entry.
 ### Users
 
 `space-users` is a single-instance space component that controls local movement
-rules for every user while they are in the space. **Block flying** suppresses
-the vertical up/down axes in Fly Mode without enabling gravity, while **Force
-Walk Mode** turns on gravity and jumping and prevents switching back to Fly
-Mode. The controls are independent, so a space can block vertical flight,
-require walking, or do both.
-
-The scene owns enforcement behind a token-guarded policy API. Forced movement
-changes never overwrite the user's saved Walk Mode preference, and disabling
-the component or leaving the space restores the preference that was active
-before enforcement. Stale cleanup cannot remove a replacement space's policy,
-and the component suspends and reapplies across scene hot reloads.
+for every user when they enter the space. **Starting mode** is a mutually
+exclusive Fly Mode or Walk Mode choice. It selects the mode on entry without
+preventing the user from switching afterward. Editing the choice affects the
+next entry rather than changing the mode of users already in the space.
 
 ### Parent / Attachment
 

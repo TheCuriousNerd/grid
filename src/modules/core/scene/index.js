@@ -12,17 +12,6 @@ export const WALK_GRAVITY = -16;
 export const WALK_MAX_PHYSICS_DELTA = 0.1;
 export const WALK_PLAYER_RADIUS = 0.3;
 export const WALK_STEP_HEIGHT = 0.45;
-export const DEFAULT_USER_MOVEMENT_POLICY = Object.freeze({
-    blockFlying: false,
-    forceWalking: false
-});
-
-export function normalizeUserMovementPolicy(value = {}) {
-    return {
-        blockFlying: value?.blockFlying === true,
-        forceWalking: value?.forceWalking === true
-    };
-}
 
 export const DEFAULT_SCENE_BACKGROUND_COLOR = '#111111';
 export const DEFAULT_SCENE_LIGHTING = Object.freeze({
@@ -954,8 +943,6 @@ export default {
         this.walkMode = restoredWalk.walkMode;
         this.walkVerticalVelocity = restoredWalk.walkVerticalVelocity;
         this.walkGrounded = restoredWalk.walkGrounded;
-        this.userMovementPolicy = { ...DEFAULT_USER_MOVEMENT_POLICY };
-        this._userMovementPolicyOwner = null;
         this._preferredWalkMode = typeof previousState?.preferredWalkMode === 'boolean'
             ? previousState.preferredWalkMode
             : this.walkMode;
@@ -1199,66 +1186,12 @@ export default {
             return this.walkMode === true;
         },
 
-        getUserMovementPolicy() {
-            return normalizeUserMovementPolicy(this.userMovementPolicy);
-        },
-
-        applyUserMovementPolicy(ownerToken, value = {}) {
-            if (ownerToken === null || ownerToken === undefined) return false;
-            const previous = normalizeUserMovementPolicy(this.userMovementPolicy);
-            const next = normalizeUserMovementPolicy(value);
-            this._userMovementPolicyOwner = ownerToken;
-            this.userMovementPolicy = next;
-            if (next.blockFlying && !previous.blockFlying && this.velocity) {
-                this.velocity.y = 0;
-            }
-            if (next.forceWalking) {
-                this.api.setWalkMode(true, {
-                    persist: false,
-                    ignorePolicy: true,
-                    updatePreference: false
-                });
-            } else if (previous.forceWalking) {
-                this.api.setWalkMode(this._preferredWalkMode === true, {
-                    persist: false,
-                    ignorePolicy: true,
-                    updatePreference: false
-                });
-            }
-            this.grid.modules.emit('camera:movement-policy-changed', { ...next });
-            return true;
-        },
-
-        resetUserMovementPolicy(ownerToken) {
-            if (ownerToken === null || ownerToken === undefined
-                || this._userMovementPolicyOwner !== ownerToken) return false;
-            const previous = normalizeUserMovementPolicy(this.userMovementPolicy);
-            this._userMovementPolicyOwner = null;
-            this.userMovementPolicy = { ...DEFAULT_USER_MOVEMENT_POLICY };
-            if (previous.forceWalking) {
-                this.api.setWalkMode(this._preferredWalkMode === true, {
-                    persist: false,
-                    ignorePolicy: true,
-                    updatePreference: false
-                });
-            }
-            this.grid.modules.emit('camera:movement-policy-changed', {
-                ...DEFAULT_USER_MOVEMENT_POLICY
-            });
-            return true;
-        },
-
         setWalkMode(enabled, {
             persist = true,
-            ignorePolicy = false,
             updatePreference = true
         } = {}) {
             const next = enabled === true;
             this._resetWalkTapGesture();
-            if (!next && !ignorePolicy && this.userMovementPolicy?.forceWalking === true) {
-                this.grid.modules.emit('camera:walk-mode-blocked', { reason: 'space-policy' });
-                return this.walkMode === true;
-            }
             if (updatePreference) {
                 if (!this._restoringWalkPreference) this._walkSettingTouched = true;
                 this._preferredWalkMode = next;
@@ -1619,9 +1552,8 @@ export default {
         if (backward) wish.sub(direction);
         if (right) wish.add(rightVec);
         if (left) wish.sub(rightVec);
-        const flyingBlocked = this.userMovementPolicy?.blockFlying === true;
-        if (!this.walkMode && !flyingBlocked && up) wish.y += 1;
-        if (!this.walkMode && !flyingBlocked && down) wish.y -= 1;
+        if (!this.walkMode && up) wish.y += 1;
+        if (!this.walkMode && down) wish.y -= 1;
         if (wish.lengthSq() > 0) wish.normalize();
 
         const targetSpeed = this.moveSpeed * (sprint ? this.sprintMultiplier : 1);
@@ -1721,10 +1653,6 @@ export default {
 
         if (doubleTap) {
             this._resetWalkTapGesture();
-            if (this.walkMode && this.userMovementPolicy?.forceWalking === true) {
-                this.grid.modules.emit('camera:walk-mode-blocked', { reason: 'space-policy' });
-                return 'blocked';
-            }
             this.api.toggleWalkMode();
             return 'toggle';
         }
