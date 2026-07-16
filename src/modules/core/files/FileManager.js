@@ -38,7 +38,8 @@ const GRID_INTERNAL_DRAG_TYPES = Object.freeze([
     'application/x-grid-inventory',
     'application/x-grid-local-file',
     'application/x-grid-module',
-    'application/x-grid-component'
+    'application/x-grid-component',
+    'application/x-grid-object-hierarchy'
 ]);
 
 export function isGridInternalDrag(event) {
@@ -298,8 +299,9 @@ export class FileManager {
     _setupDragDrop() {
         // Handlers are kept so destroy() can remove them — otherwise a
         // reloaded module handles every OS file drop twice.
-        // Grid-internal drags (inventory items, cyberdeck module rows) are
-        // handled by their own modules, not the OS file drop zone.
+        // Grid-internal drags (inventory items, hierarchy rows, cyberdeck
+        // modules, and components) are handled by their own modules, not the
+        // OS file drop zone.
         this._dropHandlers = {
             dragover: (e) => {
                 if (isGridInternalDrag(e)) return;
