@@ -24,6 +24,10 @@ import {
 const INLINE_IMAGE_PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
 export const WORLD_IMAGE_PREVIEW_MAX_DIMENSION = 2048;
 export const WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION = 1024;
+// File image planes must populate depth before ordinary transparent effects.
+// Keeping the ordering on this one surface avoids forcing particles above
+// unrelated depth-write-free signs, name tags, and overlays.
+export const WORLD_IMAGE_RENDER_ORDER = -1;
 
 const FRAME_UPDATED_IMAGE_MIME_TYPES = new Set([
     'image/apng',
@@ -454,13 +458,19 @@ export class FileEntity extends Entity {
         const imageMaterial = new THREE.MeshBasicMaterial({
             color: 0x6366f1,
             side: THREE.DoubleSide,
-            transparent: true
+            transparent: true,
+            // Images contribute their visible pixels to the depth buffer.
+            // Fully transparent PNG pixels must be discarded or their
+            // invisible quad would still hide particles behind it.
+            alphaTest: 0.001,
+            depthWrite: true
         });
         // Three renders transparent double-sided materials in two passes by
         // default. A flat image plane needs only one, so this halves its draw
         // submissions without changing the visible front/back behavior.
         imageMaterial.forceSinglePass = true;
         this.imagePlane = new THREE.Mesh(imageGeometry, imageMaterial);
+        this.imagePlane.renderOrder = WORLD_IMAGE_RENDER_ORDER;
         this.imagePlane.position.z = 0.03;
         group.add(this.imagePlane);
         this.applyBezelVisibility();

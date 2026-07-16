@@ -340,6 +340,7 @@ export class ParticleEffectsComponentRuntime {
             },
             vertexColors: true,
             transparent: true,
+            depthTest: true,
             depthWrite: false,
             blending: THREE.NormalBlending,
             toneMapped: false
