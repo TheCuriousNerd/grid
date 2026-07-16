@@ -646,14 +646,16 @@ test('core components registers space environment types and rebuilds dependency-
         ], 'Scene environment is reloading'],
         ['suspend', [
             'model', 'model-animation', 'audio-source',
-            'media-screen', 'space-skybox', 'space-grid'
+            'media-screen', 'space-skybox', 'space-grid',
+            'particle-effects', 'material-surface'
         ], 'File storage is reloading'],
         ['suspend', ['model', 'model-animation'], 'Asset loader is reloading'],
         ['suspend', 'media-screen', 'UI surface manager is reloading'],
         ['refresh', ['space-lighting', 'space-skybox', 'space-grid', 'collider-walkable']],
         ['refresh', [
             'model', 'model-animation', 'audio-source',
-            'media-screen', 'space-skybox', 'space-grid'
+            'media-screen', 'space-skybox', 'space-grid',
+            'particle-effects', 'material-surface'
         ]],
         ['refresh', ['model', 'model-animation']],
         ['refresh', 'media-screen']

@@ -1,7 +1,7 @@
 import * as THREE from 'three';
-import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import {
     cloneModelAsset,
+    createModelGLTFLoader,
     disposeModelAsset,
     disposeModelAssetInstance,
     parseModelAsset
@@ -16,7 +16,7 @@ export class AssetManager {
 
         // Loaders
         this.textureLoader = new THREE.TextureLoader();
-        this.gltfLoader = new GLTFLoader();
+        this.gltfLoader = createModelGLTFLoader();
         this.audioLoader = new THREE.AudioLoader();
         this.fileLoader = new THREE.FileLoader(); // Basic text/buffer
     }
