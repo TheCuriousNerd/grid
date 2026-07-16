@@ -830,6 +830,101 @@ test('rollback capabilities are generation-bound and adoption wins before rollba
     assert.deepEqual(await fs.readFile(disposableSource), disposableBytes);
 });
 
+test('shared blob cleanup preserves every profile and fails closed on unreadable documents', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-profile-blob-gc-'));
+    const started = await startServer(34000 + (process.pid % 1000), dataDir);
+    const base = `http://127.0.0.1:${started.port}/api/storage`;
+    t.after(async () => {
+        await closeStartedServer(started);
+        await fs.rm(dataDir, { recursive: true, force: true });
+    });
+
+    const upload = async (label, origin) => await json(await fetch(`${base}/blob`, {
+        method: 'POST',
+        headers: {
+            'Content-Type': 'application/octet-stream',
+            'X-Grid-Blob-Origin': origin
+        },
+        body: Buffer.from(label)
+    }));
+    const ageBlob = async (hash) => {
+        const old = new Date(Date.now() - (2 * 60 * 60 * 1000));
+        await fs.utimes(path.join(dataDir, 'blobs', hash), old, old);
+    };
+    const save = async (filename, content) => await json(await fetch(`${base}/save`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename, content })
+    }));
+
+    const ownedByAnotherProfile = await upload('owned by another profile', 'owned');
+    const orphanedOwned = await upload('orphaned owned bytes', 'owned');
+    const cachedByAnotherProfile = await upload('cached by another profile', 'remote');
+    const orphanedCache = await upload('orphaned remote cache', 'remote');
+    await Promise.all([
+        ownedByAnotherProfile.hash,
+        orphanedOwned.hash,
+        cachedByAnotherProfile.hash,
+        orphanedCache.hash
+    ].map(ageBlob));
+
+    await save('profile_owner_space_state.json', {
+        layers: {
+            0: {
+                entities: [{
+                    type: 'core:file',
+                    data: { hash: ownedByAnotherProfile.hash }
+                }],
+                components: [{
+                    type: 'media-screen',
+                    properties: { asset: { hash: cachedByAnotherProfile.hash } }
+                }]
+            }
+        }
+    });
+    await save('profile_guest_space_state.json', { layers: {} });
+
+    const gc = await json(await fetch(`${base}/blobs/gc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keep: [] })
+    }));
+    assert.equal(gc.deletedBlobs, 1, 'only the unreferenced owned blob is collected');
+    assert.equal((await fetch(`${base}/blob/${ownedByAnotherProfile.hash}`, { method: 'HEAD' })).status, 200);
+    assert.equal((await fetch(`${base}/blob/${orphanedOwned.hash}`, { method: 'HEAD' })).status, 404);
+
+    const cleanup = await json(await fetch(`${base}/blobs/cleanup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keep: [], olderThanMs: 0, targetRemoteBytes: 0 })
+    }));
+    assert.equal(cleanup.deletedBlobs, 1, 'only the unreferenced remote cache is collected');
+    assert.equal((await fetch(`${base}/blob/${cachedByAnotherProfile.hash}`, { method: 'HEAD' })).status, 200);
+    assert.equal((await fetch(`${base}/blob/${orphanedCache.hash}`, { method: 'HEAD' })).status, 404);
+
+    const gcFailClosed = await upload('survives unreadable document during GC', 'owned');
+    const cleanupFailClosed = await upload('survives unreadable document during cleanup', 'remote');
+    await ageBlob(gcFailClosed.hash);
+    await save('profile_broken_space_state.json', '{not valid JSON');
+
+    const rejectedGc = await fetch(`${base}/blobs/gc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keep: [] })
+    });
+    assert.equal(rejectedGc.status, 500);
+    assert.match((await rejectedGc.json()).error, /persisted blob references/i);
+    assert.equal((await fetch(`${base}/blob/${gcFailClosed.hash}`, { method: 'HEAD' })).status, 200);
+
+    const rejectedCleanup = await fetch(`${base}/blobs/cleanup`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ keep: [], olderThanMs: 0, targetRemoteBytes: 0 })
+    });
+    assert.equal(rejectedCleanup.status, 500);
+    assert.equal((await fetch(`${base}/blob/${cleanupFailClosed.hash}`, { method: 'HEAD' })).status, 200);
+});
+
 test('private local-file references avoid copies, fail closed, survive restart, and GC metadata only', async (t) => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-reference-storage-'));
     const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-reference-sources-'));

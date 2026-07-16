@@ -241,10 +241,10 @@ export class FileManager {
             if (this._isValidHash(manifest?.hash)) keep.add(manifest.hash);
         }
 
-        // Saved inventories, object templates, and explicit world saves
-        // reference blobs too —
-        // every profile's, and format-agnostically (any nested `hash` field),
-        // so this holds even when the owning module isn't loaded.
+        // Saved inventories, object templates, and explicit world saves in the
+        // active profile reference blobs too. The shared backend independently
+        // unions every persisted profile document before deleting anything, so
+        // this profile-scoped list cannot hide another profile's assets.
         const files = await storage.api.listFiles?.() || [];
         for (const name of files) {
             const isInventory = /^inventory_[A-Za-z0-9]*\.json$/.test(name);
