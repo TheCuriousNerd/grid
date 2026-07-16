@@ -660,11 +660,10 @@ export class ParticleEffectsComponentRuntime {
             active = -this._delayRemaining;
             this._delayRemaining = 0;
         }
-        if (config.duration > 0 && !config.looping) {
+        if (config.duration > 0) {
             const remaining = config.duration - this._emissionElapsed;
             if (remaining <= 0) {
-                this.emitting = false;
-                this._setStatus();
+                this._completeEmissionWindow(config);
                 return;
             }
             active = Math.min(active, remaining);
@@ -696,11 +695,26 @@ export class ParticleEffectsComponentRuntime {
                 this._burstTimer %= config.burstInterval;
             }
         }
-        if (config.duration > 0 && !config.looping
-            && this._emissionElapsed >= config.duration) {
-            this.emitting = false;
-            this._setStatus();
+        if (config.duration > 0 && this._emissionElapsed >= config.duration) {
+            this._completeEmissionWindow(config);
         }
+    }
+
+    // The looping contract restarts the emission window when the duration
+    // elapses: the rate accumulator, scheduled-burst timer, and start delay
+    // all re-arm, so duration + startDelay authors pulsing emitters and
+    // duration-aligned bursts fire every cycle. Prewarm is a start-only
+    // affordance and never re-runs on a loop wrap.
+    _completeEmissionWindow(config) {
+        if (config.looping) {
+            this.emissionAccumulator = 0;
+            this._emissionElapsed = 0;
+            this._burstTimer = 0;
+            this._delayRemaining = config.startDelay || 0;
+            return;
+        }
+        this.emitting = false;
+        this._setStatus();
     }
 
     _emit(count, config) {
