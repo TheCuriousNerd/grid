@@ -462,6 +462,15 @@ spawn only for an owned layer; `return-to-spawn` validates that ownership again
 before switching and teleporting. Portal activation moves no world objects and
 clears pre-teleport camera momentum.
 
+### Space Spawn Point
+
+`space-spawn-point` is a single-instance space component that places each local
+user at the configured position and yaw when they enter that space. Its editor
+keeps the coordinates directly editable and provides **Set to current
+location** to capture the author's current camera position and facing direction
+in one persisted, synchronized update. Editing the point does not move users
+who are already in the space; it takes effect on their next entry.
+
 ### Parent / Attachment
 
 `parent-attachment` visually composes one object's mesh from another object's

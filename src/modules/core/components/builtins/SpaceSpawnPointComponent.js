@@ -1,0 +1,121 @@
+import * as THREE from 'three';
+import { teleportSceneCamera } from './PortalSpawnComponent.js';
+
+const MAX_COORDINATE = 1000000;
+
+function finiteNumber(value, fallback = 0, min = -MAX_COORDINATE, max = MAX_COORDINATE) {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? THREE.MathUtils.clamp(numeric, min, max) : fallback;
+}
+
+export function spawnPointDestination(properties = {}) {
+    return {
+        position: {
+            x: finiteNumber(properties.x),
+            y: finiteNumber(properties.y, 5),
+            z: finiteNumber(properties.z, 10)
+        },
+        yaw: finiteNumber(properties.yaw, 0, -36000, 36000)
+    };
+}
+
+export function captureSceneCameraSpawnPoint(scene) {
+    const camera = scene?.camera;
+    if (!camera?.position || !camera?.quaternion) return null;
+    const position = {
+        x: Number(camera.position.x),
+        y: Number(camera.position.y),
+        z: Number(camera.position.z)
+    };
+    if (!Object.values(position).every(Number.isFinite)) return null;
+    const orientation = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
+    const yaw = THREE.MathUtils.radToDeg(orientation.y);
+    if (!Number.isFinite(yaw)) return null;
+    return {
+        ...position,
+        yaw: THREE.MathUtils.euclideanModulo(yaw + 180, 360) - 180
+    };
+}
+
+export class SpaceSpawnPointComponentRuntime {
+    constructor(context) {
+        this.context = context;
+        this.destroyed = false;
+    }
+
+    start() {
+        if (this.context.target?.kind !== 'space') {
+            throw new Error('Spawn Point requires a space host');
+        }
+    }
+
+    update() {
+        // Editing the coordinates must not move someone who is already in the
+        // space. The new point is applied only on the next space-enter event.
+    }
+
+    handleEvent(eventName) {
+        if (eventName !== 'space-enter' || this.destroyed) return false;
+        const scene = this.context.grid.modules.get('core.scene');
+        return teleportSceneCamera(
+            scene,
+            spawnPointDestination(this.context.getComponent()?.properties)
+        );
+    }
+
+    async setCurrentLocation() {
+        if (this.destroyed) return false;
+        const scene = this.context.grid.modules.get('core.scene');
+        const point = captureSceneCameraSpawnPoint(scene);
+        if (!point) return false;
+        const components = this.context.grid.modules.get('core.components');
+        return await components?.api?.setComponentProperties?.(
+            this.context.target,
+            this.context.getComponent()?.id,
+            point
+        ) === true;
+    }
+
+    destroy() {
+        this.destroyed = true;
+    }
+}
+
+export function createSpaceSpawnPointComponentDefinition() {
+    return {
+        type: 'space-spawn-point',
+        version: 1,
+        displayName: 'Spawn Point',
+        description: 'Places each local user at these coordinates when they enter this space.',
+        category: 'Navigation',
+        targets: ['space'],
+        allowMultiple: false,
+        defaultProperties: {
+            x: 0,
+            y: 5,
+            z: 10,
+            yaw: 0
+        },
+        propertySchema: {
+            x: { type: 'number', label: 'Position X', min: -MAX_COORDINATE, max: MAX_COORDINATE, step: 0.1 },
+            y: { type: 'number', label: 'Position Y', min: -MAX_COORDINATE, max: MAX_COORDINATE, step: 0.1 },
+            z: { type: 'number', label: 'Position Z', min: -MAX_COORDINATE, max: MAX_COORDINATE, step: 0.1 },
+            yaw: { type: 'number', label: 'Facing yaw degrees', min: -36000, max: 36000, step: 1 }
+        },
+        actions: {
+            'set-current-location': {
+                displayName: 'Set to current location',
+                execute: (runtime) => runtime.setCurrentLocation()
+            }
+        },
+        runtimeControls: [{
+            type: 'button',
+            action: 'set-current-location',
+            label: 'Set to current location',
+            description: 'Capture your current position and facing direction as this space’s spawn point.',
+            successMessage: 'Spawn point set to your current location',
+            requiresWrite: true
+        }],
+        createRuntime: (context) => new SpaceSpawnPointComponentRuntime(context)
+    };
+}

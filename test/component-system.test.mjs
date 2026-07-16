@@ -402,6 +402,7 @@ test('core components registers space environment types and rebuilds dependency-
     assert.equal(module.registry.get('space-lighting')?.allowMultiple, false);
     assert.equal(module.registry.get('space-skybox')?.allowMultiple, false);
     assert.equal(module.registry.get('space-grid')?.allowMultiple, false);
+    assert.equal(module.registry.get('space-spawn-point')?.allowMultiple, false);
     assert.equal(module.registry.get('light')?.allowMultiple, true);
     assert.equal(module.registry.get('billboard')?.allowMultiple, false);
     for (const type of [
@@ -414,8 +415,29 @@ test('core components registers space environment types and rebuilds dependency-
     }
 
     const lifecycle = [];
+    const spaceEntries = [];
     module.runtime.suspendTypes = (types, message) => lifecycle.push(['suspend', types, message]);
     module.runtime.refreshTypes = (types) => lifecycle.push(['refresh', types]);
+    module.runtime.dispatchSpaceEvent = (layerId, event, payload) => {
+        spaceEntries.push({ layerId, event, payload });
+        return true;
+    };
+
+    grid.modules.get = (id) => id === 'core.spaces'
+        ? { api: {
+            getActiveLayer: () => 3,
+            getActiveEntityIds: () => new Set(),
+            getSpaceComponents: () => []
+        } }
+        : null;
+    for (const handler of listeners.get('layer:changed') || []) {
+        handler({ from: 2, to: 3, spaceId: 'gallery' });
+    }
+    assert.deepEqual(spaceEntries, [{
+        layerId: 3,
+        event: 'space-enter',
+        payload: { from: 2, to: 3, spaceId: 'gallery', reason: 'layer-changed' }
+    }]);
 
     for (const handler of listeners.get('module:before-unload') || []) {
         handler({ id: 'core.scene' });
