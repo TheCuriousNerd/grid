@@ -2532,18 +2532,17 @@ export class SpaceManager {
         this._releasingLayers.set(layerId, releaseState);
         try {
             if (layerId >= 0) {
-                this._stagePersistedLayerSnapshot(layerId);
-                // Switching should never depend on the debounce firing before a
-                // crash or app exit. Flush while the authoritative live objects are
-                // still available, then let later writes update the active layer.
-                await this._persistState();
-
-                // A completion during the write stays attached to the live
-                // layer. Flush until no newly committed ingest remains before
-                // crossing the unload boundary.
-                while (releaseState.dirty) {
+                // Switching must flush a stable live generation before any
+                // runtime object is destroyed. This covers pending ingests as
+                // well as ordinary spawn/remove/transform/property mutations
+                // that land while the storage write is awaiting I/O.
+                while (true) {
                     releaseState.dirty = false;
+                    this._stagePersistedLayerSnapshot(layerId);
+                    const flushGeneration = this._persistedStateGeneration;
                     await this._persistState();
+                    if (!releaseState.dirty
+                        && this._persistedStateGeneration === flushGeneration) break;
                 }
             }
             releaseState.phase = 'unloading';

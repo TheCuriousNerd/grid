@@ -974,6 +974,66 @@ test('a pending ingest completed during layer release is flushed before unload',
     );
 });
 
+test('an ordinary live mutation during layer release is flushed before unload', async () => {
+    const harness = createHarness();
+    const nextLayer = PERSONAL_LAYER + 1;
+    harness.addEntity(makeEntity('release-base'));
+    const nextInfo = {
+        id: nextLayer,
+        name: 'Next Layer',
+        owner: OWNER_KEY,
+        spaceId: 'studio',
+        created: 12346
+    };
+    harness.manager.layerInfo.set(nextLayer, clone(nextInfo));
+    harness.manager.persistedState = {
+        version: 1,
+        savedAt: 1,
+        activeLayer: PERSONAL_LAYER,
+        layers: {
+            [nextLayer]: {
+                spaceId: 'studio',
+                layerInfo: clone(nextInfo),
+                components: [],
+                entities: []
+            }
+        }
+    };
+
+    const storage = harness.grid.modules.get('core.storage').api;
+    const saveFile = storage.saveFile.bind(storage);
+    let saveCalls = 0;
+    let releaseFirstSave;
+    let markFirstSaveStarted;
+    const firstSaveGate = new Promise((resolve) => { releaseFirstSave = resolve; });
+    const firstSaveStarted = new Promise((resolve) => { markFirstSaveStarted = resolve; });
+    storage.saveFile = async (filename, content) => {
+        saveCalls++;
+        if (saveCalls === 1) {
+            markFirstSaveStarted();
+            await firstSaveGate;
+        }
+        return await saveFile(filename, content);
+    };
+    harness.manager._schedulePersist = () => {
+        harness.manager._markPersistedStateMutation();
+    };
+
+    const switching = harness.manager.switchLayer(nextLayer);
+    await firstSaveStarted;
+    harness.addEntity(makeEntity('release-late-spawn'));
+    harness.manager._schedulePersist();
+    releaseFirstSave();
+    await switching;
+
+    assert.ok(saveCalls >= 2, 'a changed live generation forces another write');
+    assert.deepEqual(
+        harness.manager._getPersistedLayerSnapshot(PERSONAL_LAYER).entities
+            .map((entry) => entry.id).sort(),
+        ['release-base', 'release-late-spawn']
+    );
+});
+
 test('a failed release write retains a mid-flight completion and schedules retry', async () => {
     const harness = createHarness();
     const nextLayer = PERSONAL_LAYER + 1;
