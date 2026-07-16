@@ -474,6 +474,41 @@ test('disposing object Properties releases the active component editor', (t) => 
     assert.equal(harness.listeners.get('entity:changed')?.size || 0, beforeEntity);
 });
 
+test('the empty-world spawn menu groups primitive shapes into a submenu', (t) => {
+    const harness = createHarness(t);
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const point = { x: 1, y: 2, z: 3 };
+    const spawnCalls = [];
+    interactions._spawn = (type, target) => spawnCalls.push({ type, target });
+
+    interactions._onWorldRightClick({ point, screenX: 40, screenY: 60 });
+
+    assert.equal(harness.contextMenus.length, 1);
+    const [{ x, y, items, context }] = harness.contextMenus;
+    assert.equal(x, 40);
+    assert.equal(y, 60);
+    assert.equal(context.point, point);
+    assert.deepEqual(
+        items.filter((item) => item.label).map((item) => item.label),
+        ['Shapes', 'New Folder', 'Paste From Clipboard', 'Object Templates…']
+    );
+
+    const shapes = items.find((item) => item.label === 'Shapes');
+    assert.deepEqual(
+        shapes.submenu.map((item) => item.label),
+        ['Cube', 'Sphere', 'Pyramid', 'Cylinder', 'Plane', 'Capsule', 'Torus']
+    );
+    shapes.submenu.at(-1).action();
+    assert.deepEqual(spawnCalls, [{ type: 'core:torus', target: point }]);
+
+    harness.modulesById.set('core.permissions', { api: { can: () => false } });
+    interactions._onWorldRightClick({ point, screenX: 80, screenY: 100 });
+    const deniedShapes = harness.contextMenus.at(-1).items
+        .find((item) => item.label === 'Shapes');
+    assert.equal(deniedShapes.disabled, true);
+    assert.ok(deniedShapes.submenu.every((item) => item.disabled));
+});
+
 test('Properties windows stay pinned per object and reuse only the same object', (t) => {
     const first = makeEntity('radio', 'core:cube', { name: 'Old Radio' });
     const second = makeEntity('lamp', 'core:sphere', { name: 'Desk Lamp' });
