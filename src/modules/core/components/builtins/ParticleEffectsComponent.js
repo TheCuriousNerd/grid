@@ -14,13 +14,6 @@ import {
 
 export const MAX_PARTICLE_COUNT = 5000;
 export const COLOR_LUT_SIZE = 64;
-// Transparent objects are otherwise sorted from their object origins. A
-// particle batch can spread far away from its emitter, so an image whose
-// origin is closer to the camera may be painted over every particle in the
-// batch, including particles that are physically in front of it. Render the
-// batch after ordinary transparent surfaces and let the depth buffer decide
-// the result per particle fragment.
-export const PARTICLE_RENDER_ORDER = 10;
 
 const MAX_PREWARM_STEPS = 240;
 const MAX_SCHEDULED_BURSTS_PER_FRAME = 16;
@@ -357,7 +350,6 @@ export class ParticleEffectsComponentRuntime {
         this.points.userData.entityId = this.object.id;
         this.points.userData.componentId = component.id;
         this.points.userData.materialSurfaceIgnore = true;
-        this.points.renderOrder = PARTICLE_RENDER_ORDER;
         this.points.frustumCulled = false;
         this._applyPlacement(config, component);
         this._applyMaterialSettings(config);

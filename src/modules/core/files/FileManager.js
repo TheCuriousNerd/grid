@@ -2167,8 +2167,12 @@ export class FileManager {
         const network = this.grid.modules.get('core.network');
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
         const fileData = this.files.get(fileId);
-        const hash = entity?.data?.hash || fileData?.hash;
-        const provider = providerPublicKey || entity?.data?.owner || fileData?.owner || null;
+        const manifest = options?.manifest && typeof options.manifest === 'object'
+            ? options.manifest
+            : null;
+        const hash = entity?.data?.hash || fileData?.hash || manifest?.hash;
+        const provider = providerPublicKey || entity?.data?.owner || fileData?.owner
+            || manifest?.owner || null;
         const automatic = options?.automatic === true;
         this.autoDownloadQueue.delete(fileId);
 
@@ -2200,7 +2204,7 @@ export class FileManager {
             completedRanges: [],
             receivedBytes: 0,
             total: null,
-            size: finiteNonNegative(entity?.data?.size ?? fileData?.size, 0),
+            size: finiteNonNegative(entity?.data?.size ?? fileData?.size ?? manifest?.size, 0),
             chunkSize: TRANSFER_CHUNK_BYTES,
             startedAt: Date.now(),
             updatedAt: Date.now(),
@@ -2258,7 +2262,10 @@ export class FileManager {
             return { ok: false, reason: starting.error };
         }
 
-        const declaredSize = finiteNonNegative(entity?.data?.size ?? fileData?.size, 0);
+        const declaredSize = finiteNonNegative(
+            entity?.data?.size ?? fileData?.size ?? manifest?.size,
+            0
+        );
         const partial = await storage?.api?.getPartial?.(hash);
         starting.partialSession = partial?.session || crypto.randomUUID();
         if (!startIsActive()) return { ok: false, reason: 'cancelled' };
@@ -3250,19 +3257,19 @@ export class FileManager {
         };
     }
 
-    getTransferSnapshot(fileId) {
+    getTransferSnapshot(fileId, manifest = null) {
         const ingest = this.localIngests.get(fileId);
         if (ingest) return this._snapshotTransfer(ingest);
         const autoQueued = this.autoDownloadQueue.get(fileId);
         if (autoQueued) return this._snapshotTransfer(autoQueued);
-        const live = this._findTransferForFile(fileId);
+        const live = this._findTransferForFile(fileId, manifest);
         if (live) return this._snapshotTransfer(live);
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
         const file = this.files.get(fileId);
-        const hash = entity?.data?.hash || file?.hash;
+        const hash = entity?.data?.hash || file?.hash || manifest?.hash;
         const partial = hash && this.persistedPartialsByHash.get(hash);
         if (!partial) return null;
-        return this._snapshotPersistedPartial(fileId, partial, entity?.data || file || {});
+        return this._snapshotPersistedPartial(fileId, partial, entity?.data || file || manifest || {});
     }
 
     async getAuthoritativeFileSize(fileId, meta = null) {
@@ -3336,9 +3343,9 @@ export class FileManager {
         };
     }
 
-    _findTransferForFile(fileId) {
+    _findTransferForFile(fileId, manifest = null) {
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
-        const hash = entity?.data?.hash || this.files.get(fileId)?.hash;
+        const hash = entity?.data?.hash || this.files.get(fileId)?.hash || manifest?.hash;
         if (hash && this.transfersByHash.has(hash)) return this.transfersByHash.get(hash);
         for (const transfer of this.transfersByHash.values()) {
             if (transfer.fileId === fileId || transfer.fileIds?.includes(fileId)) return transfer;
@@ -3766,14 +3773,69 @@ export class FileManager {
                 }
             }
         }
-        return manifests.map((manifest) => {
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const network = this.grid.modules.get('core.network')?.api;
+        const grouped = new Map();
+        for (const manifest of manifests) {
+            const key = this._isValidHash(manifest.hash)
+                ? `hash:${manifest.hash}`
+                : `id:${manifest.id}`;
+            const current = grouped.get(key);
+            if (!current) {
+                grouped.set(key, {
+                    manifests: [manifest],
+                    aliases: new Set([manifest.name].filter(Boolean)),
+                    instanceIds: new Set([manifest.id].filter(Boolean))
+                });
+                continue;
+            }
+            current.manifests.push(manifest);
+            if (manifest.name) current.aliases.add(manifest.name);
+            if (manifest.id) current.instanceIds.add(manifest.id);
+        }
+
+        const rankManifest = (manifest) => {
+            const transfer = manifest.id ? this.getTransferSnapshot(manifest.id, manifest) : null;
+            const active = transfer
+                && ['starting', 'queued', 'downloading', 'verifying'].includes(transfer.state)
+                && transfer.fileId === manifest.id;
+            const reachable = !!(manifest.owner
+                && network?.getPeerByPublicKey?.(manifest.owner));
+            const grant = !!cloneShareCapability(manifest.shareCapability);
+            return [
+                active ? 1 : 0,
+                reachable && grant ? 1 : 0,
+                reachable ? 1 : 0,
+                grant ? 1 : 0,
+                manifest.owner ? 1 : 0,
+                entities?.get?.(manifest.id) ? 1 : 0
+            ];
+        };
+        const compareRank = (left, right) => {
+            for (let index = 0; index < left.length; index++) {
+                if (left[index] !== right[index]) return left[index] - right[index];
+            }
+            return 0;
+        };
+
+        return [...grouped.values()].map(({ manifests, aliases, instanceIds }) => {
+            let manifest = manifests[0];
+            let rank = rankManifest(manifest);
+            for (const candidate of manifests.slice(1)) {
+                const candidateRank = rankManifest(candidate);
+                if (compareRank(candidateRank, rank) > 0) {
+                    manifest = candidate;
+                    rank = candidateRank;
+                }
+            }
+            const detailsManifest = manifests.find((candidate) => entities?.get?.(candidate.id));
             // A failed bulk catalog must not degrade into one HEAD request per
             // manifest. The next five-second refresh can retry the catalog;
             // in-memory sources remain known immediately.
             const available = availableHashes
                 ? availableHashes.has(manifest.hash)
                 : this.blobsByHash.has(manifest.hash);
-            const transfer = manifest.id ? this.getTransferSnapshot(manifest.id) : null;
+            const transfer = manifest.id ? this.getTransferSnapshot(manifest.id, manifest) : null;
             const activeTransfer = transfer && transfer.state !== 'available'
                 ? transfer
                 : null;
@@ -3781,11 +3843,15 @@ export class FileManager {
             return {
                 id: manifest.id,
                 fileId: manifest.id,
+                detailsId: detailsManifest?.id || null,
                 name: manifest.name || 'file',
                 size: finiteNonNegative(manifest.size, 0),
                 mimeType: manifest.mimeType || 'application/octet-stream',
                 hash: manifest.hash || null,
                 owner: manifest.owner || null,
+                aliases: [...aliases].filter((name) => name !== manifest.name),
+                instanceCount: instanceIds.size,
+                instanceIds: [...instanceIds],
                 ...(shareCapability ? { shareCapability } : {}),
                 available,
                 state: available ? 'available' : (activeTransfer?.state || 'manifest'),

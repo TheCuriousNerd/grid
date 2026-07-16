@@ -287,3 +287,117 @@ test('profile storage namespaces preferences and document filenames', async (t) 
         'plaza_state.json'
     ]);
 });
+
+test('legacy profile documents are verified in the scoped namespace before duplicate copies are removed', async (t) => {
+    const priorWindow = globalThis.window;
+    const priorStorage = globalThis.localStorage;
+    globalThis.window = {
+        location: { search: '' },
+        gridProfileSession: { profileId: 'profile-one-1111', legacyFiles: true }
+    };
+    globalThis.localStorage = new MemoryStorage();
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+        if (priorStorage === undefined) delete globalThis.localStorage;
+        else globalThis.localStorage = priorStorage;
+    });
+
+    const completed = [];
+    const manager = new StorageManager(
+        'grid',
+        globalThis.window.gridProfileSession,
+        {
+            async completeLegacyFileMigration(id) {
+                completed.push(id);
+                return true;
+            }
+        }
+    );
+    assert.equal(manager.profileSessionId, 'profile-one-1111');
+    assert.equal(manager.profileId, 'profileone1111');
+    const files = new Map([
+        ['space_state.json', { revision: 1 }],
+        ['profile_profileone1111_space_state.json', { revision: 2 }],
+        ['world_saves_user.json', { saves: [{ id: 'save-1' }] }],
+        ['plaza_state.json', { entities: [] }],
+        ['profiles_index.json', { profiles: [] }],
+        ['profile_other_space_state.json', { revision: 9 }]
+    ]);
+    const deleted = [];
+    manager._listPhysicalFiles = async () => [...files.keys()];
+    manager._readPhysicalFile = async (filename) => structuredClone(files.get(filename) ?? null);
+    manager._savePhysicalFile = async (filename, content) => {
+        files.set(filename, structuredClone(content));
+        return { success: true };
+    };
+    manager._deletePhysicalFile = async (filename) => {
+        deleted.push(filename);
+        files.delete(filename);
+        return { success: true, deleted: true };
+    };
+
+    assert.equal(await manager.completeLegacyFileMigration(), true);
+    assert.deepEqual(deleted.sort(), ['space_state.json', 'world_saves_user.json']);
+    assert.deepEqual(files.get('profile_profileone1111_space_state.json'), { revision: 2 },
+        'a newer scoped document wins over its stale rollback copy');
+    assert.deepEqual(files.get('profile_profileone1111_world_saves_user.json'), {
+        saves: [{ id: 'save-1' }]
+    });
+    assert.ok(files.has('plaza_state.json'), 'machine-wide Plaza state remains unprefixed');
+    assert.ok(files.has('profiles_index.json'), 'the profile index is not a profile document');
+    assert.ok(files.has('profile_other_space_state.json'), 'another profile is never touched');
+    assert.deepEqual(completed, ['profile-one-1111']);
+    assert.equal(manager.legacyFiles, false);
+});
+
+test('legacy migration markers remain retryable when the profile index write fails', async (t) => {
+    const priorWindow = globalThis.window;
+    globalThis.window = { location: { search: '' } };
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+    });
+
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport);
+    const profileId = 'profile-retry-1111';
+    const descriptor = { id: profileId, legacyFiles: true };
+    manager.index = { version: 1, lastUsedId: profileId, profiles: [descriptor] };
+    manager.session = { profileId, legacyFiles: true };
+    globalThis.window.gridProfileSession = structuredClone(manager.session);
+
+    const save = transport.save.bind(transport);
+    let failIndexWrite = true;
+    transport.save = async (filename, content) => {
+        if (filename === 'profiles_index.json' && failIndexWrite) {
+            throw new Error('index write failed');
+        }
+        return await save(filename, content);
+    };
+
+    await assert.rejects(
+        manager.completeLegacyFileMigration(profileId),
+        /index write failed/
+    );
+    assert.equal(descriptor.legacyFiles, true);
+    assert.equal(manager.session.legacyFiles, true);
+    assert.equal(globalThis.window.gridProfileSession.legacyFiles, true);
+
+    failIndexWrite = false;
+    assert.equal(await manager.completeLegacyFileMigration(profileId), true);
+    assert.equal(descriptor.legacyFiles, false);
+    assert.equal(manager.session.legacyFiles, false);
+    assert.equal((await transport.load('profiles_index.json')).profiles[0].legacyFiles, false);
+
+    const retrySession = { profileId: 'profile-storage-retry', legacyFiles: true };
+    const storageManager = new StorageManager('grid', retrySession, {
+        async completeLegacyFileMigration() {
+            throw new Error('profile marker unavailable');
+        }
+    });
+    storageManager._listPhysicalFiles = async () => [];
+    assert.equal(await storageManager.completeLegacyFileMigration(), false);
+    assert.equal(storageManager.legacyFiles, true);
+    assert.equal(retrySession.legacyFiles, true);
+});

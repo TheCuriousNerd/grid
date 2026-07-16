@@ -8,6 +8,7 @@ import {
     constrainImagePreviewDimensions,
     FileEntity,
     WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION,
+    WORLD_IMAGE_RENDER_ORDER,
     WORLD_IMAGE_PREVIEW_MAX_DIMENSION
 } from '../src/modules/core/files/entities/FileEntity.js';
 import {
@@ -824,6 +825,9 @@ test('new image meshes stand upright at zero entity rotation', () => {
     assert.equal(entity.imagePlane.material.forceSinglePass, true);
     assert.equal(entity.imagePlane.material.depthWrite, true);
     assert.equal(entity.imagePlane.material.alphaTest, 0.001);
+    assert.equal(entity.imagePlane.renderOrder, WORLD_IMAGE_RENDER_ORDER);
+    assert.ok(entity.imagePlane.renderOrder < 0,
+        'visible image pixels populate depth before ordinary transparent effects');
 
     const normal = new THREE.Vector3(0, 0, 1)
         .applyQuaternion(entity.imagePlane.getWorldQuaternion(new THREE.Quaternion()));

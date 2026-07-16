@@ -492,7 +492,7 @@ event is `interact`; the event representation can also carry named messages.
 Supported operations are:
 
 - play, pause, stop, or toggle an Audio Source
-- enable or disable a component
+- enable, disable, or toggle a component
 - set a property declared by the target component's schema
 - invoke any named action exposed by a target component, with optional JSON
   arguments
@@ -578,7 +578,9 @@ linear/ease-in/ease-out/ease-in-out timing, looping, ping-pong, autoplay, and
 does not create persistence or network churn. Deliberate reset and finish
 actions commit once through the existing transform path; automatic endpoints
 stay local so a relative autoplay animation cannot accumulate its offset after
-every reload.
+every reload. Generic space persistence also reads the animator's authored
+baseline rather than its current presentation frame, preserving the original
+position, Euler rotation, and non-uniform XYZ scale across crashes and restarts.
 
 ### Collider / Walkable Surface
 
@@ -616,6 +618,9 @@ for every user when they enter the space. **Starting mode** is a mutually
 exclusive Fly Mode or Walk Mode choice. It selects the mode on entry without
 preventing the user from switching afterward. Editing the choice affects the
 next entry rather than changing the mode of users already in the space.
+**Enforce mode** can be None, Fly Mode, or Walk Mode. Fly Mode and Walk Mode
+take effect immediately and keep every local user in that mode while they
+remain in the space; None leaves movement switching unrestricted.
 
 ### Parent / Attachment
 
@@ -746,9 +751,10 @@ pseudo-curl turbulence. **`simulationSpace: 'world'`** parents the points to
 the scene root and spawns at the emitter's world transform, so smoke trails
 detach and stay put while the object moves (`local` remains the default).
 
-**Rendering**: `blending` picks normal or additive; particle batches render
-after ordinary transparent image planes so per-fragment depth, rather than
-emitter-origin sorting, decides which surface is in front. An optional image
+**Rendering**: `blending` picks normal or additive. World file-image planes
+render early and write depth for visible texels, so per-fragment depth rather
+than emitter-origin sorting decides which image/particle surface is in front
+without forcing particles above unrelated transparent signs. An optional image
 **`texture`** replaces the procedural soft disc (sRGB, loaded through the
 component asset pipeline so P2P transfer and blob GC keep working);
 `tilesX`/`tilesY` (1–16) turn it into a flipbook whose frame is computed
