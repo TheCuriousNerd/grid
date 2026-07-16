@@ -406,6 +406,39 @@ test('emission timing honors start delay, duration, and scheduled bursts', () =>
     prewarmed.runtime.destroy();
 });
 
+test('looping emitters restart their emission window when the duration elapses', () => {
+    // duration + startDelay + looping authors a pulsing emitter: emit for
+    // `duration`, stay silent for `startDelay`, repeat.
+    const pulsed = makeRuntime({
+        rate: 100, duration: 0.2, startDelay: 0.1, looping: true, lifetime: 5
+    });
+    pulsed.runtime.startEmission();
+    pulsed.runtime.updateFrame(0.1);
+    assert.equal(pulsed.runtime.particles.length, 0, 'initial delay is silent');
+    pulsed.runtime.updateFrame(0.2);
+    const firstWindow = pulsed.runtime.particles.length;
+    assert.ok(firstWindow >= 19 && firstWindow <= 21, 'the first window emits its full budget');
+    assert.equal(pulsed.runtime.emitting, true, 'looping keeps the emitter alive past the duration');
+    pulsed.runtime.updateFrame(0.1);
+    assert.equal(pulsed.runtime.particles.length, firstWindow,
+        'the re-armed start delay silences the gap between cycles');
+    pulsed.runtime.updateFrame(0.1);
+    assert.ok(pulsed.runtime.particles.length > firstWindow,
+        'emission resumes when the next cycle begins');
+    pulsed.runtime.destroy();
+
+    // Scheduled bursts are cycle-relative: the timer re-arms on every wrap,
+    // so an interval longer than the cycle can never fire.
+    const outOfWindow = makeRuntime({
+        rate: 0, duration: 0.1, looping: true, burstInterval: 0.15, burstCount: 5, lifetime: 5
+    });
+    outOfWindow.runtime.startEmission();
+    for (let i = 0; i < 6; i++) outOfWindow.runtime.updateFrame(0.05);
+    assert.equal(outOfWindow.runtime.particles.length, 0,
+        'a burst scheduled past the cycle length never fires');
+    outOfWindow.runtime.destroy();
+});
+
 test('rotation, blending, damping, and noise properties drive the simulation', () => {
     const { runtime, harness, component } = makeRuntime({
         startRotation: 90,
