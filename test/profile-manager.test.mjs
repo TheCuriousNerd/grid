@@ -99,6 +99,40 @@ test('profile vault encrypts identity, rejects a wrong password, and rotates pas
     assert.equal(manager._getRuntimeIdentity().publicKeyHex, runtimeIdentity.publicKeyHex);
 });
 
+test('guest profile opens without a password and upgrades in place', async () => {
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport);
+    await manager._loadIndex();
+
+    const guest = await manager.enterGuestProfile();
+    const identity = guest.profile.publicKey;
+    const descriptor = manager.getProfiles()[0];
+    const guestVault = await transport.load(ProfileFiles.profileFile(descriptor.id));
+
+    assert.equal(guest.isGuest, true);
+    assert.equal(descriptor.guest, true);
+    assert.equal(guestVault.protection, 'guest');
+    assert.ok(!JSON.stringify(guestVault).includes('privateKeyJwk'));
+    await assert.rejects(manager.exportCurrentProfile(), /full profile/);
+
+    const reopened = await manager.enterGuestProfile();
+    assert.equal(reopened.profile.publicKey, identity);
+    assert.equal(manager.getProfiles().length, 1);
+
+    const upgraded = await manager.upgradeGuestProfile('guest becomes secure');
+    const protectedVault = await transport.load(ProfileFiles.profileFile(descriptor.id));
+    assert.equal(upgraded.isGuest, false);
+    assert.equal(manager.getProfiles()[0].guest, false);
+    assert.equal(protectedVault.protection, 'password');
+    await assert.rejects(
+        manager.unlockProfile(descriptor.id, 'wrong guest password'),
+        /Incorrect password/
+    );
+    const unlocked = await manager.unlockProfile(descriptor.id, 'guest becomes secure');
+    assert.equal(unlocked.profile.publicKey, identity);
+    assert.equal(unlocked.isGuest, false);
+});
+
 test('legacy migration preserves identity and removes plaintext secrets only after vault verification', async () => {
     const originalIdentity = await generateLegacyIdentity();
     const originalProfile = {

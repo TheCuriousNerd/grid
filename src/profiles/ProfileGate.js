@@ -53,8 +53,8 @@ export class ProfileGate {
 
     _renderPicker(message = '') {
         this._resetPanel();
-        this._heading('Choose a profile', 'Unlock a local identity before Grid connects or loads a world.');
-        if (message) this._status(message, 'success');
+        this._heading('Choose a profile', 'Unlock a local identity, or enter as a guest without a password.');
+        const status = this._status(message, message ? 'success' : 'error');
 
         const profiles = [...this.manager.getProfiles()].sort((a, b) =>
             (b.lastUsed || 0) - (a.lastUsed || 0));
@@ -65,12 +65,20 @@ export class ProfileGate {
             button.type = 'button';
             button.className = 'profile-card';
             button.style.setProperty('--profile-color', profile.color || '#6366f1');
-            button.setAttribute('aria-label', `Unlock ${profile.name}`);
+            button.setAttribute('aria-label', profile.guest
+                ? `Enter ${profile.name} without a password`
+                : `Unlock ${profile.name}`);
 
             const text = this.document.createElement('span');
             text.className = 'profile-card-copy';
             const name = this.document.createElement('strong');
             name.textContent = profile.name;
+            if (profile.guest) {
+                const badge = this.document.createElement('small');
+                badge.className = 'profile-guest-badge';
+                badge.textContent = 'GUEST';
+                name.append(' ', badge);
+            }
             const identity = this.document.createElement('span');
             identity.textContent = `Identity ${this._fingerprint(profile.publicKey)}`;
             text.append(name, identity);
@@ -78,7 +86,12 @@ export class ProfileGate {
             used.className = 'profile-card-used';
             used.textContent = profile.lastUsed ? this._formatWhen(profile.lastUsed) : 'Not used yet';
             button.append(text, used);
-            button.onclick = () => this._renderUnlock(profile);
+            button.onclick = profile.guest
+                ? () => this._run(button, status, null, async () => {
+                    const session = await this.manager.unlockGuestProfile(profile.id);
+                    this._finish(session);
+                })
+                : () => this._renderUnlock(profile);
             list.appendChild(button);
         }
         this.panel.appendChild(list);
@@ -94,6 +107,15 @@ export class ProfileGate {
         actions.className = 'profile-actions';
         const create = this._button('Make New Profile', 'primary');
         create.onclick = () => this._renderCreate();
+        const guest = profiles.some((profile) => profile.guest)
+            ? null
+            : this._button('Continue as Guest', 'secondary');
+        if (guest) {
+            guest.onclick = () => this._run(guest, status, 'Entering…', async () => {
+                const session = await this.manager.enterGuestProfile();
+                this._finish(session);
+            });
+        }
         const importButton = this._button('Import Backup', 'secondary');
         const input = this.document.createElement('input');
         input.type = 'file';
@@ -101,7 +123,9 @@ export class ProfileGate {
         input.hidden = true;
         input.addEventListener('change', () => this._importFile(input.files?.[0]));
         importButton.onclick = () => input.click();
-        actions.append(create, importButton, input);
+        actions.append(create);
+        if (guest) actions.append(guest);
+        actions.append(importButton, input);
         this.panel.appendChild(actions);
     }
 
@@ -168,9 +192,21 @@ export class ProfileGate {
             });
         });
         this.panel.appendChild(form);
+        const guestStatus = this._status('', 'error');
+        const guestAction = this.document.createElement('div');
+        guestAction.className = 'profile-guest-action';
+        const separator = this.document.createElement('span');
+        separator.textContent = 'or';
+        const guest = this._button('Continue as Guest', 'secondary');
+        guest.onclick = () => this._run(guest, guestStatus, 'Entering…', async () => {
+            const session = await this.manager.enterGuestProfile();
+            this._finish(session);
+        });
+        guestAction.append(separator, guest);
+        this.panel.append(guestStatus, guestAction);
         const note = this.document.createElement('p');
         note.className = 'profile-note';
-        note.textContent = 'Grid cannot reset a forgotten local password. Export an encrypted backup from the Cyberdeck after signing in.';
+        note.textContent = 'Guests reopen without a password and can be upgraded later from the Cyberdeck. Grid cannot reset a forgotten profile password.';
         this.panel.appendChild(note);
         queueMicrotask(() => name.input.focus());
     }
@@ -234,7 +270,7 @@ export class ProfileGate {
         this._busy = true;
         const original = button.textContent;
         button.disabled = true;
-        button.textContent = busyLabel;
+        if (busyLabel) button.textContent = busyLabel;
         status.textContent = '';
         await new Promise((resolve) => requestAnimationFrame(() => resolve()));
         try {
@@ -245,7 +281,7 @@ export class ProfileGate {
             this._busy = false;
             if (button.isConnected) {
                 button.disabled = false;
-                button.textContent = original;
+                if (busyLabel) button.textContent = original;
             }
         }
     }
@@ -339,9 +375,10 @@ export class ProfileGate {
             .profile-card:hover,.profile-card:focus-visible { border-color:rgba(129,140,248,.7);background:rgba(99,102,241,.11);outline:none; }
             .profile-card-copy { min-width:0;display:flex;flex-direction:column;gap:5px; }
             .profile-card-copy strong { overflow:hidden;text-overflow:ellipsis;font-size:16px; }
+            .profile-guest-badge { display:inline-block;padding:2px 5px;border:1px solid rgba(129,140,248,.45);border-radius:4px;color:#c7d2fe;font:700 9px ui-monospace,SFMono-Regular,Menlo,monospace;letter-spacing:.08em;vertical-align:2px; }
             .profile-card-copy span,.profile-card-used { color:rgba(255,255,255,.47);font:12px ui-monospace,SFMono-Regular,Menlo,monospace; }
             .profile-card-used { flex-shrink:0;font-family:inherit; }
-            .profile-actions { display:flex;gap:10px;margin-top:14px; }
+            .profile-actions { display:flex;flex-wrap:wrap;gap:10px;margin-top:14px; }
             .profile-button { min-height:38px;padding:8px 14px;border:1px solid rgba(255,255,255,.16);border-radius:7px;background:rgba(255,255,255,.07);color:#fff;font:600 13px inherit;cursor:pointer; }
             .profile-button:hover:not(:disabled),.profile-button:focus-visible { background:rgba(255,255,255,.14);outline:none; }
             .profile-button.primary { background:#6366f1;border-color:#6366f1; }
@@ -358,6 +395,9 @@ export class ProfileGate {
             .profile-status:empty { display:none; }
             .profile-status.success { color:#86efac;margin-bottom:12px; }
             .profile-note { margin:18px 0 0;color:rgba(255,255,255,.4);font-size:12px;line-height:1.5; }
+            .profile-guest-action { display:flex;align-items:center;gap:12px;margin-top:4px; }
+            .profile-guest-action::before,.profile-guest-action::after { content:'';height:1px;flex:1;background:rgba(255,255,255,.1); }
+            .profile-guest-action span { color:rgba(255,255,255,.35);font-size:12px; }
             .profile-legacy-summary { display:flex;flex-direction:column;gap:5px;margin-bottom:18px;padding:15px;border:1px solid rgba(99,102,241,.3);border-radius:9px;background:rgba(99,102,241,.08); }
             .profile-legacy-summary span { color:rgba(255,255,255,.5);font:12px ui-monospace,SFMono-Regular,Menlo,monospace; }
             .profile-back { margin-bottom:20px; }
