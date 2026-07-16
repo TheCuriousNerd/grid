@@ -4,6 +4,7 @@ import {
     createModelGLTFLoader,
     disposeModelAsset,
     disposeModelAssetInstance,
+    markGltfMaterialConvention,
     parseModelAsset
 } from './ModelAssetLoader.js';
 
@@ -72,7 +73,10 @@ export class AssetManager {
 
     _loadGLTF(url) {
         return new Promise((resolve, reject) => {
-            this.gltfLoader.load(url, resolve, undefined, reject);
+            this.gltfLoader.load(url, (gltf) => {
+                markGltfMaterialConvention(gltf?.scene);
+                resolve(gltf);
+            }, undefined, reject);
         });
     }
 

@@ -173,14 +173,19 @@ export class MaterialSurfaceComponentRuntime {
 
     // TextureLoader decodes with flipY=true (three's geometry convention),
     // but glTF materials keep top-left-origin UVs and expect flipY=false —
-    // GLTFLoader sets it on its own textures. Match whatever convention the
-    // authored material already uses so maps are never upside down; a lazily
-    // created clone (shared image, separate flip) serves the glTF case.
+    // GLTFLoader sets it on its own textures, and the model loader stamps
+    // userData.gridTextureFlipY=false on every parsed glTF material so even
+    // textureless imports carry the convention. Match whatever the authored
+    // material declares so maps are never upside down; a lazily created
+    // clone (shared image, separate flip) serves the no-flip case.
     _textureForSlot(slot, original) {
         const entry = this.textures.get(slot.property);
         if (!entry) return null;
         const reference = original[slot.materialKey] || original.map || null;
-        if (!reference || reference.flipY === true) return entry.texture;
+        const flipY = reference
+            ? reference.flipY === true
+            : original.userData?.gridTextureFlipY !== false;
+        if (flipY) return entry.texture;
         if (!entry.noFlip) {
             entry.noFlip = entry.texture.clone();
             entry.noFlip.flipY = false;

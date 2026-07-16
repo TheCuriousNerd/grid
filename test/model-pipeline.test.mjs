@@ -12,6 +12,7 @@ import {
     configureModelLoaders,
     createModelGLTFLoader,
     disposeModelAsset,
+    markGltfMaterialConvention,
     parseModelAsset
 } from '../src/modules/core/assets/ModelAssetLoader.js';
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
@@ -492,4 +493,30 @@ test('switching scale settings rebuilds the model while shadows use the fast pat
         'shadow settings re-apply after a rebuild');
     await runtime.destroy();
     assert.equal(harness.leases[1].released, 1);
+});
+
+test('markGltfMaterialConvention stamps every material so textureless imports keep glTF UVs', () => {
+    const group = new THREE.Group();
+    const single = new THREE.Mesh(new THREE.BoxGeometry(), new THREE.MeshStandardMaterial());
+    const multiA = new THREE.MeshStandardMaterial();
+    const multiB = new THREE.MeshStandardMaterial();
+    const multi = new THREE.Mesh(new THREE.BoxGeometry(), [multiA, multiB]);
+    group.add(single, multi);
+
+    markGltfMaterialConvention(group);
+    assert.equal(single.material.userData.gridTextureFlipY, false);
+    assert.equal(multiA.userData.gridTextureFlipY, false);
+    assert.equal(multiB.userData.gridTextureFlipY, false);
+
+    // Material.copy JSON-clones userData, so per-lease clones and
+    // appearance-component overrides inherit the convention marker.
+    const clone = single.material.clone();
+    assert.equal(clone.userData.gridTextureFlipY, false);
+
+    clone.dispose();
+    single.material.dispose();
+    single.geometry.dispose();
+    multiA.dispose();
+    multiB.dispose();
+    multi.geometry.dispose();
 });

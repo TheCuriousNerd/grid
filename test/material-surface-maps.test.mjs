@@ -330,3 +330,36 @@ test('destroy disposes loaded textures and releases their asset references', asy
         original.dispose();
     });
 });
+
+test('added maps follow the material texture convention, including textureless glTF imports', async () => {
+    await withFakeObjectUrls(async () => {
+        // A textureless glTF material carries the model loader's convention
+        // stamp; a map added through the component must not flip its UVs.
+        const gltfOriginal = new THREE.MeshStandardMaterial();
+        gltfOriginal.userData.gridTextureFlipY = false;
+        const gltfMesh = new THREE.Mesh(new THREE.BoxGeometry(), gltfOriginal);
+        const gltfComponent = makeComponent({ albedoMap: imageAsset('a', 'albedo.png') });
+        const gltfHarness = makeContext(gltfComponent, { id: 'gltf-host', mesh: gltfMesh });
+        const gltfRuntime = new MaterialSurfaceComponentRuntime(gltfHarness.context);
+        gltfRuntime._loadTexture = async () => new THREE.Texture();
+        assert.equal(await gltfRuntime.start(), true);
+        assert.equal(gltfMesh.material.map.flipY, false,
+            'the convention stamp wins when the slot and base map are both empty');
+        gltfRuntime.destroy();
+        gltfMesh.geometry.dispose();
+        gltfOriginal.dispose();
+
+        // Unmarked textureless materials keep three's default orientation.
+        const plainOriginal = new THREE.MeshStandardMaterial();
+        const plainMesh = new THREE.Mesh(new THREE.BoxGeometry(), plainOriginal);
+        const plainComponent = makeComponent({ albedoMap: imageAsset('b', 'albedo.png') });
+        const plainHarness = makeContext(plainComponent, { id: 'plain-host', mesh: plainMesh });
+        const plainRuntime = new MaterialSurfaceComponentRuntime(plainHarness.context);
+        plainRuntime._loadTexture = async () => new THREE.Texture();
+        assert.equal(await plainRuntime.start(), true);
+        assert.equal(plainMesh.material.map.flipY, true);
+        plainRuntime.destroy();
+        plainMesh.geometry.dispose();
+        plainOriginal.dispose();
+    });
+});
