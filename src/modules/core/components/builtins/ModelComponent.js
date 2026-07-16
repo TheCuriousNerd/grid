@@ -148,9 +148,17 @@ export class ModelComponentRuntime {
         const bounds = new THREE.Box3().setFromObject(modelGroup);
         const size = bounds.getSize(new THREE.Vector3());
         const maxDimension = Math.max(size.x, size.y, size.z);
-        const fitSize = Number(component.properties.fitSize) || 1;
-        if (maxDimension > 0 && Number.isFinite(maxDimension)) {
-            model.scale.multiplyScalar(fitSize / maxDimension);
+        if (component.properties.scaleMode === 'native') {
+            // Real-world-unit models keep their authored size; the multiplier
+            // converts source units (for example centimeters) to GRID meters.
+            model.scale.multiplyScalar(
+                finiteNumber(component.properties.scaleMultiplier, 1, 0.001, 1000)
+            );
+        } else {
+            const fitSize = Number(component.properties.fitSize) || 1;
+            if (maxDimension > 0 && Number.isFinite(maxDimension)) {
+                model.scale.multiplyScalar(fitSize / maxDimension);
+            }
         }
         modelGroup.updateMatrixWorld?.(true);
         bounds.setFromObject(modelGroup);
@@ -195,6 +203,7 @@ export class ModelComponentRuntime {
         this.modelGroup = modelGroup;
         this._applyLocalTransform(component);
         this._applyMaterialSettings(component);
+        this._applyShadowSettings(component);
         this._applyVisibility(component);
         this.object.nameTag?.refreshBounds?.(this.object.mesh);
     }
@@ -234,6 +243,20 @@ export class ModelComponentRuntime {
         }
     }
 
+    _applyShadowSettings(component = this.context.getComponent()) {
+        if (!this.modelGroup) return;
+        const properties = component?.properties || {};
+        const castShadow = properties.castShadow !== false;
+        const receiveShadow = properties.receiveShadow !== false;
+        // The imported meshes belong to this runtime's leased clone, so the
+        // flags need no restoration; disposal releases the whole clone.
+        this.modelGroup.traverse((child) => {
+            if (!child.isMesh) return;
+            child.castShadow = castShadow;
+            child.receiveShadow = receiveShadow;
+        });
+    }
+
     _applyVisibility(component = this.context.getComponent()) {
         const showModel = component?.properties?.showModel !== false;
         if (this.root) this.root.visible = showModel;
@@ -255,12 +278,15 @@ export class ModelComponentRuntime {
         const sameAsset = before.asset?.hash && before.asset.hash === next.asset?.hash;
         const sameGeometrySettings = before.modelUpAxis === next.modelUpAxis
             && before.fitSize === next.fitSize
-            && before.center === next.center;
-        // Visibility and base-visual changes do not invalidate parsed model
-        // data. Keep the lease warm so a hide/show cycle is instant.
+            && before.center === next.center
+            && before.scaleMode === next.scaleMode
+            && before.scaleMultiplier === next.scaleMultiplier;
+        // Visibility, shadow, and base-visual changes do not invalidate parsed
+        // model data. Keep the lease warm so a hide/show cycle is instant.
         if (this.root && this.lease && sameAsset && sameGeometrySettings) {
             this._applyLocalTransform(nextComponent);
             this._applyMaterialSettings(nextComponent);
+            this._applyShadowSettings(nextComponent);
             this._applyVisibility(nextComponent);
             this.object.nameTag?.refreshBounds?.(this.object.mesh);
             return;
@@ -326,9 +352,13 @@ export function createModelComponentDefinition() {
             asset: null,
             showModel: true,
             modelUpAxis: 'auto',
+            scaleMode: 'fit',
             fitSize: 1,
+            scaleMultiplier: 1,
             center: true,
             replaceBaseVisual: true,
+            castShadow: true,
+            receiveShadow: true,
             offsetX: 0,
             offsetY: 0,
             offsetZ: 0,
@@ -362,13 +392,32 @@ export function createModelComponentDefinition() {
                     { value: 'legacy', label: 'As authored (no correction)' }
                 ]
             },
+            scaleMode: {
+                type: 'enum',
+                label: 'Scale mode',
+                description: 'Fit normalizes the longest dimension; Native keeps the authored units.',
+                options: [
+                    { value: 'fit', label: 'Fit to size' },
+                    { value: 'native', label: 'Native units × multiplier' }
+                ]
+            },
             fitSize: {
                 type: 'number',
                 label: 'Fit size',
                 description: 'Longest model dimension in GRID units.',
                 min: 0.01,
                 max: 1000,
-                step: 0.1
+                step: 0.1,
+                visibleWhen: { property: 'scaleMode', equals: 'fit' }
+            },
+            scaleMultiplier: {
+                type: 'number',
+                label: 'Scale multiplier',
+                description: 'Multiplies the model’s authored units, e.g. 0.01 for a centimeter source.',
+                min: 0.001,
+                max: 1000,
+                step: 0.001,
+                visibleWhen: { property: 'scaleMode', equals: 'native' }
             },
             center: { type: 'boolean', label: 'Center model' },
             replaceBaseVisual: {
@@ -376,6 +425,8 @@ export function createModelComponentDefinition() {
                 label: 'Replace base visual',
                 description: 'Hide the object’s original visual while the model is attached.'
             },
+            castShadow: { type: 'boolean', label: 'Cast shadows' },
+            receiveShadow: { type: 'boolean', label: 'Receive shadows' },
             offsetX: { type: 'number', label: 'Local offset X', min: -10000, max: 10000, step: 0.1 },
             offsetY: { type: 'number', label: 'Local offset Y', min: -10000, max: 10000, step: 0.1 },
             offsetZ: { type: 'number', label: 'Local offset Z', min: -10000, max: 10000, step: 0.1 },

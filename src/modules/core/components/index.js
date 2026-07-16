@@ -177,7 +177,8 @@ export default {
                 this.runtime?.suspendTypes(
                     [
                         'model', 'model-animation', 'audio-source',
-                        'media-screen', 'space-skybox', 'space-grid'
+                        'media-screen', 'space-skybox', 'space-grid',
+                        'particle-effects', 'material-surface'
                     ],
                     'File storage is reloading'
                 );
@@ -199,7 +200,8 @@ export default {
                 this._bindFileEvents();
                 this.runtime?.refreshTypes([
                     'model', 'model-animation', 'audio-source',
-                    'media-screen', 'space-skybox', 'space-grid'
+                    'media-screen', 'space-skybox', 'space-grid',
+                    'particle-effects', 'material-surface'
                 ]);
             }
             if (id === 'core.ui') this.runtime?.refreshTypes('media-screen');
