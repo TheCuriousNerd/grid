@@ -247,7 +247,7 @@ export const HELP_PAGES = [
             information tied to your identity and this device.</p>
             <ul>
                 <li><strong>Profile</strong> — edit your display name and bio, inspect your public identity,
-                    change your password, or export an encrypted profile backup.</li>
+                    upgrade a passwordless guest, change your password, or export an encrypted profile backup.</li>
                 <li><strong>Avatar</strong> — choose your avatar color, switch first- or third-person camera,
                     toggle Walk/Fly Mode, and adjust the camera field of view.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
@@ -701,10 +701,10 @@ export const HELP_PAGES = [
             <p>Grid runs on your machine and stores your data locally. A lightweight local server handles
             file storage; networking with other users is opt-in.</p>
             <h3>Identity</h3>
-            <p>Each local profile owns a cryptographic keypair generated on your device. Its private key is
-            encrypted with your profile password and unlocked only after you select that profile. Grid has no
-            remote account service that owns the identity. Chat messages are signed so recipients can verify
-            which identity sent them.</p>
+            <p>Each local profile owns a cryptographic keypair generated on your device. A full profile encrypts
+            its private key with your password. A guest keeps the same kind of identity and local data but opens
+            without a password until you upgrade it in the Cyberdeck. Grid has no remote account service that owns
+            the identity. Chat messages are signed so recipients can verify which identity sent them.</p>
             <h3>Under the hood</h3>
             <ul>
                 <li><strong>Three.js</strong> — 3D rendering</li>
