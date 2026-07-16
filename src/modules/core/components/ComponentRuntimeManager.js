@@ -658,6 +658,14 @@ export class ComponentRuntimeManager {
         return this._dispatchObjectEvent(objectId, eventName, payload).delivered;
     }
 
+    dispatchSpaceEvent(layerId, eventName, payload = {}) {
+        return this._dispatchTargetEvent(
+            { kind: 'space', id: String(layerId) },
+            eventName,
+            payload
+        ).delivered;
+    }
+
     _dispatchObjectEvent(objectId, eventName, payload = {}) {
         return this._dispatchTargetEvent({ kind: 'object', id: objectId }, eventName, payload);
     }

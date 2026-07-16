@@ -35,6 +35,7 @@ import {
     yawPitchFromDirection
 } from '../src/modules/core/ui/ComponentEditor.js';
 import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
+import { createSpaceSpawnPointComponentDefinition } from '../src/modules/core/components/builtins/SpaceSpawnPointComponent.js';
 import { resolveAttachmentWorldMatrix } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
 
 class FakeClassList {
@@ -1308,6 +1309,61 @@ test('runtime control visibility can depend on persistent component properties',
     card = editor._buildCard(component, definition, [component]);
     assert.ok(card.querySelector('.ce-time-progress'));
     editor.destroy();
+});
+
+test('mutating runtime buttons invoke component actions and respect read-only space inspectors', async (t) => {
+    const harness = createHarness(t);
+    const definition = createSpaceSpawnPointComponentDefinition();
+    const component = {
+        id: 'space-spawn-ui',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: { ...definition.defaultProperties }
+    };
+    const invocations = [];
+    harness.modulesById.set('core.components', { api: {
+        validateComponent: () => ({ valid: true, errors: [] }),
+        getComponentStatus: () => ({ state: 'ready' }),
+        async invokeComponentAction(componentId, action, args) {
+            invocations.push({ componentId, action, args });
+            return true;
+        }
+    } });
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'space', id: '4' },
+        targetKind: 'space'
+    });
+    editor.expanded.add(component.id);
+    const card = editor._buildCard(component, definition, [component]);
+    const action = card.querySelector('.ce-runtime-action');
+    assert.ok(action);
+    assert.match(action.querySelector('.ce-runtime-action-description').textContent,
+        /current position and facing direction/i);
+    const button = action.querySelector('button');
+    assert.equal(button.textContent, 'Set to current location');
+    assert.equal(button.disabled, false);
+    button.dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(invocations, [{
+        componentId: component.id,
+        action: 'set-current-location',
+        args: {}
+    }]);
+    editor.destroy();
+
+    const readOnly = new ComponentEditor(harness.grid, {
+        target: { kind: 'space', id: '4' },
+        targetKind: 'space',
+        readOnly: true
+    });
+    readOnly.expanded.add(component.id);
+    const readOnlyCard = readOnly._buildCard(component, definition, [component]);
+    assert.equal(
+        readOnlyCard.querySelector('.ce-runtime-action').querySelector('button').disabled,
+        true
+    );
+    readOnly.destroy();
 });
 
 test('component runtime playback controls show seconds, poll transient state, and seek locally', async (t) => {
