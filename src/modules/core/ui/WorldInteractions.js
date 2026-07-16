@@ -4901,6 +4901,7 @@ export class WorldInteractions {
 
         for (const entity of entities.api.getAll()) {
             if (entity.type === 'core:avatar' || !entity.mesh?.visible) continue;
+            if (entity.data?.movementLocked === true) continue;
             if (!this._canLocally('entity:modify', entity.data?.owner)) continue;
 
             const v = entity.position.clone().project(scene.camera);
