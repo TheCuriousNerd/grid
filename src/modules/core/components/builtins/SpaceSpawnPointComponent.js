@@ -56,6 +56,11 @@ export class SpaceSpawnPointComponentRuntime {
 
     handleEvent(eventName) {
         if (eventName !== 'space-enter' || this.destroyed) return false;
+        return this.goToSpawn();
+    }
+
+    goToSpawn() {
+        if (this.destroyed) return false;
         const scene = this.context.grid.modules.get('core.scene');
         return teleportSceneCamera(
             scene,
@@ -106,16 +111,29 @@ export function createSpaceSpawnPointComponentDefinition() {
             'set-current-location': {
                 displayName: 'Set to current location',
                 execute: (runtime) => runtime.setCurrentLocation()
+            },
+            'go-to-spawn': {
+                displayName: 'Go to spawn',
+                execute: (runtime) => runtime.goToSpawn()
             }
         },
-        runtimeControls: [{
-            type: 'button',
-            action: 'set-current-location',
-            label: 'Set to current location',
-            description: 'Capture your current position and facing direction as this space’s spawn point.',
-            successMessage: 'Spawn point set to your current location',
-            requiresWrite: true
-        }],
+        runtimeControls: [
+            {
+                type: 'button',
+                action: 'set-current-location',
+                label: 'Set to current location',
+                description: 'Capture your current position and facing direction as this space’s spawn point.',
+                successMessage: 'Spawn point set to your current location',
+                requiresWrite: true
+            },
+            {
+                type: 'button',
+                action: 'go-to-spawn',
+                label: 'Go to spawn',
+                description: 'Jump to this space’s spawn point without changing it.',
+                successMessage: 'Moved to layer spawn'
+            }
+        ],
         createRuntime: (context) => new SpaceSpawnPointComponentRuntime(context)
     };
 }
