@@ -193,10 +193,30 @@ export async function parseModelAsset(blob, meta = {}) {
         // on the Object3D root so cached templates, SkeletonUtils clones, file
         // entities, and Model components all expose the same animation source.
         gltf.scene.animations = Array.isArray(gltf.animations) ? gltf.animations : [];
+        markGltfMaterialConvention(gltf.scene);
         return gltf.scene;
     } finally {
         URL.revokeObjectURL(url);
     }
+}
+
+// glTF keeps top-left-origin UVs: GLTFLoader marks flipY=false on textures it
+// creates, but a textureless material carries no such witness, so a map added
+// later (e.g. by Material / Surface) would render upside down. Stamp the
+// convention on every parsed material — userData survives Material.copy, so
+// per-lease clones and appearance-component overrides inherit it.
+export function markGltfMaterialConvention(root) {
+    root?.traverse?.((node) => {
+        if (!node?.isMesh || !node.material) return;
+        const materials = Array.isArray(node.material) ? node.material : [node.material];
+        for (const material of materials) {
+            if (!material) continue;
+            if (!material.userData || typeof material.userData !== 'object') {
+                material.userData = {};
+            }
+            material.userData.gridTextureFlipY = false;
+        }
+    });
 }
 
 /**
