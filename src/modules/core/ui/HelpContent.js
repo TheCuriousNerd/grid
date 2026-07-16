@@ -371,6 +371,7 @@ export const HELP_PAGES = [
             'interaction', 'trigger', 'trigger volume', 'action', 'no code', 'asset', 'lighting', 'light',
             'billboard', 'face user', 'skybox', 'ambient audio', 'grid', 'floor', 'timer', 'sequence',
             'state machine', 'transform animator', 'collider', 'walkable', 'portal', 'spawn point',
+            'users', 'block flying', 'force walk mode', 'movement policy',
             'parent', 'attachment', 'text', 'sign', 'material', 'particle', 'effects', 'media screen',
             'website', 'autoplay'],
         html: `
@@ -399,7 +400,8 @@ export const HELP_PAGES = [
             <h3>Space components</h3>
             <p>Open <strong>Space Map → Components</strong> for capabilities owned by the active space.
             Spaces support Audio Source, Behavior, Timer / Sequence, and State Machine as well as
-            <strong>Space Lighting</strong>, <strong>Space Skybox</strong>, and <strong>Grid &amp; Floor</strong>.
+            <strong>Space Lighting</strong>, <strong>Space Skybox</strong>, <strong>Grid &amp; Floor</strong>,
+            and <strong>Users</strong>. Users can block vertical flying, force Walk Mode, or do both.
             Grid &amp; Floor can independently show or hide the lines, recolor ordinary and center lines, add a
             solid underlay, resize or retile the footprint, switch it between square and circle, or tile an image
             beneath the lines (or use the image by itself). Space Skybox accepts animated images and videos.
