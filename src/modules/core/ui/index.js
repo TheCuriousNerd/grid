@@ -7,6 +7,7 @@ import { WorldInteractions } from './WorldInteractions.js';
 import { WindowManager } from './WindowManager.js';
 import { WidgetManager } from './WidgetManager.js';
 import { Minimap } from './Minimap.js';
+import { FPSCounter } from './FPSCounter.js';
 import { ObjectsMenu } from './ObjectsMenu.js';
 import { HelpMenu } from './HelpMenu.js';
 import { CyberdeckWindow } from './CyberdeckWindow.js';
@@ -40,6 +41,9 @@ export default {
 
         this.minimap = new Minimap(grid, this.widgetManager);
         this.minimap.init();
+
+        this.fpsCounter = new FPSCounter(grid, this.widgetManager, ctx);
+        this.fpsCounter.init();
 
         this.spaceMap = new SpaceMap(grid, this.windowManager);
         this.spaceMap.init();
@@ -259,7 +263,7 @@ export default {
             this.partyHUD, this.friendsList, this.cyberdeck, this.helpMenu,
             this.objectsMenu,
             this.worldInteractions, this.chatPanel, this.contextMenu,
-            this.spaceMap, this.minimap, this.widgetManager, this.windowManager,
+            this.spaceMap, this.fpsCounter, this.minimap, this.widgetManager, this.windowManager,
             this.mainMenu, this.manager,
         ];
         for (const component of components) {
@@ -271,7 +275,7 @@ export default {
         }
         this.partyHUD = this.friendsList = this.cyberdeck = this.helpMenu = this.objectsMenu = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
-        this.spaceMap = this.minimap = this.widgetManager = this.windowManager = null;
+        this.spaceMap = this.fpsCounter = this.minimap = this.widgetManager = this.windowManager = null;
         this.mainMenu = this.manager = null;
 
         if (windowKinds || widgetState) return { windowKinds, widgetState };

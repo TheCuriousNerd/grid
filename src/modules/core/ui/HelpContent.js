@@ -295,7 +295,7 @@ export const HELP_PAGES = [
             to <em>Owner</em>. Locked layers need the owner to grant you access.</p>
             <p class="help-note">You can choose whether Grid starts in the Plaza or in your home layer from
             the main menu (<kbd>ESC</kbd>). Under <strong>Settings → Widgets</strong>, you can also show,
-            hide, or reposition the minimap.</p>
+            hide, or reposition managed widgets such as the minimap and FPS counter.</p>
         `
     },
     {
