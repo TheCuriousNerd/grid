@@ -106,9 +106,89 @@ provide:
 
 The current schema supports text, numbers with ranges, linked slider/number
 controls, booleans, alpha-aware colors, choices, assets, three-dimensional
-direction controls, objects, arrays, behavior selectors, JSON textareas, and
-trigger action lists. Asset fields are content-addressed manifests, not media
-bytes.
+direction controls, objects, arrays, behavior selectors, JSON textareas,
+trigger action lists, two- and three-axis vectors, animation curves, color
+gradients, and references to objects, components, and built-in behaviors.
+Asset fields are content-addressed manifests, not media bytes.
+
+### Structured field types
+
+The canonical value shapes for the structured field types live in
+`src/modules/core/components/PropertyValues.js`, which the registry, the
+editor, and component runtimes share (`normalizeVector2/3`, `sanitizeCurve`,
+`evaluateCurve`, `sanitizeGradient`, `evaluateGradient`, `isValidCurve`,
+`isValidGradient`).
+
+**`vector2` / `vector3`** serialize as plain objects of finite numbers:
+
+```json
+{ "x": 0.5, "y": 1 }
+{ "x": 0, "y": 1, "z": 0 }
+```
+
+Schema options: `min`, `max`, and `step` apply to every axis. The editor
+renders one row of linked X/Y/Z number inputs and commits the whole vector as
+a single property change.
+
+**`curve`** serializes as an ascending key list over normalized time:
+
+```json
+[
+  { "t": 0, "v": 0 },
+  { "t": 0.4, "v": 1, "inTangent": 2, "outTangent": 0 },
+  { "t": 1, "v": 0.2 }
+]
+```
+
+`t` is clamped to 0..1 and must ascend; `v` must be finite. Optional
+`inTangent`/`outTangent` are slopes (dv/dt); a segment with tangents on either
+end evaluates as a cubic Hermite spline and otherwise interpolates linearly.
+Evaluation outside the keyed range clamps to the end values; zero- and
+one-key curves evaluate to `0` and the single key's value respectively.
+Schema options: `minValue`/`maxValue` bound `v` during validation and set the
+editor's vertical axis labels (default 0..1). The editor is a canvas strip:
+drag keys (commits on release), double-click empty space to add a key, and
+right-click a key to remove it.
+
+**`gradient`** serializes as 1-32 ascending stops of serialized hex colors:
+
+```json
+[
+  { "t": 0, "color": "#ff8800" },
+  { "t": 1, "color": "#2244ff80" }
+]
+```
+
+Colors use the shared `#RRGGBB` / `#RRGGBBAA` form, so alpha survives the
+same way it does for `color` fields. `evaluateGradient` lerps the RGB
+channels and alpha between neighboring stops and returns a serialized color
+string. The editor shows the gradient over an alpha checkerboard, drags stop
+handles along the bar (commits on release), adds a stop with the interpolated
+color when the empty bar is clicked, and edits the selected stop with the
+standard color+alpha control; the last stop cannot be removed.
+
+**`objectRef`** is `null` or a non-empty stable object ID string (at most 128
+characters). The editor lists the entities in the active space by display
+name, type, and shortened ID; `(none)` commits `null`, and a saved ID that no
+longer resolves stays selectable marked `(missing)`.
+
+**`componentRef`** is `null` or an object addressing a component:
+
+```json
+{ "componentId": "804522e8-3bd8-438f-90cd-7a4137494572" }
+{ "objectId": "radio-1", "componentId": "804522e8-3bd8-438f-90cd-7a4137494572" }
+```
+
+`componentId` is required and non-empty; `objectId` is optional and omitted
+when the reference targets the record's own object or space. The editor pairs
+an object dropdown (starting with "This object"/"This space") with a
+component dropdown populated from the chosen target's attached components.
+
+**`behavior`** is `null` or a behavior type string (the empty string means
+"no behavior chosen"). The editor lists the registered built-in behaviors and
+preserves an uninstalled saved value marked "(not installed)".
+
+All six types degrade to read-only controls in read-only inspectors.
 
 On attachment or load, the registry clones JSON, applies defaults, migrates
 older known versions one step at a time, and validates the result for its

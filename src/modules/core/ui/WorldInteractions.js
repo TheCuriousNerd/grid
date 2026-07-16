@@ -188,7 +188,11 @@ export function normalizeFileViewerTarget(target) {
 const SPAWNABLE = [
     { label: 'Cube', icon: '⬛', type: 'core:cube' },
     { label: 'Sphere', icon: '⚪', type: 'core:sphere' },
-    { label: 'Pyramid', icon: '🔺', type: 'core:pyramid' }
+    { label: 'Pyramid', icon: '🔺', type: 'core:pyramid' },
+    { label: 'Cylinder', icon: '🛢️', type: 'core:cylinder' },
+    { label: 'Plane', icon: '⬜', type: 'core:plane' },
+    { label: 'Capsule', icon: '💊', type: 'core:capsule' },
+    { label: 'Torus', icon: '🍩', type: 'core:torus' }
 ];
 
 // Boolean controls that can be mass-edited when every selected object exposes
@@ -227,6 +231,14 @@ const SHARED_TOGGLE_DEFINITIONS = Object.freeze([
         defaultValue: false,
         applies: () => true,
         read: (entity) => entity.data?.bob === true
+    },
+    {
+        key: 'wireframe',
+        label: 'Wireframe',
+        description: 'Render the shape as a wireframe instead of a solid surface',
+        defaultValue: false,
+        applies: (entity) => typeof entity.applyWireframe === 'function',
+        read: (entity) => entity.data?.wireframe === true
     },
     {
         key: 'showNameTag',
@@ -2273,6 +2285,8 @@ export class WorldInteractions {
         const files = this.grid.modules.get('core.files');
         if (key === 'bob' && entity.data.bob !== true) {
             entity.mesh?.position?.copy?.(entity.position);
+        } else if (key === 'wireframe') {
+            entity.applyWireframe?.();
         } else if (key === 'showNameTag') {
             entity.nameTag?.update?.(entity);
         } else if (key === 'showModel') {
@@ -2787,6 +2801,7 @@ export class WorldInteractions {
                         }
                     }
                 });
+                entity._syncShadowCasting?.();
                 syncAlpha(resolved.alpha);
             };
 
@@ -3086,6 +3101,23 @@ export class WorldInteractions {
                 'border-radius:3px;padding:2px 4px;font:inherit;cursor:pointer;';
             upAxis.addEventListener('change', () => this._setModelUpAxis(entity, upAxis.value));
             addRow('Model up', upAxis);
+        }
+
+        // Primitive shapes render solid by default; wireframe is a per-object
+        // opt-in applied straight to the live material.
+        if (typeof entity.applyWireframe === 'function') {
+            const wireBox = document.createElement('input');
+            wireBox.type = 'checkbox';
+            wireBox.checked = entity.data.wireframe === true;
+            wireBox.disabled = !canModify;
+            wireBox.style.cursor = 'pointer';
+            wireBox.title = 'Render the shape as a wireframe instead of a solid surface';
+            wireBox.addEventListener('change', () => {
+                entity.data.wireframe = wireBox.checked;
+                entity.applyWireframe();
+                commit();
+            });
+            addRow('Wireframe', wireBox);
         }
 
         // Name tag: objects with a floating name label (files, directories)
@@ -3444,7 +3476,15 @@ export class WorldInteractions {
     _kindIcon(entity) {
         if (entity.type === 'core:directory') return '📁';
         if (entity.type !== 'core:file') {
-            return { 'core:cube': '⬛', 'core:sphere': '⚪', 'core:pyramid': '🔺' }[entity.type] || '🔷';
+            return {
+                'core:cube': '⬛',
+                'core:sphere': '⚪',
+                'core:pyramid': '🔺',
+                'core:cylinder': '🛢️',
+                'core:plane': '⬜',
+                'core:capsule': '💊',
+                'core:torus': '🍩'
+            }[entity.type] || '🔷';
         }
         const mime = (entity.data.mimeType || '').toLowerCase();
         if (mime.startsWith('image/')) return '🖼️';
