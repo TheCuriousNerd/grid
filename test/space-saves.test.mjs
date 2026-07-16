@@ -1688,6 +1688,60 @@ test('a personal ingest completed during remote entry is flushed before release'
     );
 });
 
+test('a failed personal-layer release rolls remote entry back to the live personal world', async () => {
+    const harness = createHarness();
+    const personal = harness.addEntity(makeEntity('personal-base', 'core:cube'));
+    const previousContext = harness.manager.getContext();
+    const storage = harness.grid.modules.get('core.storage').api;
+    const saveFile = storage.saveFile.bind(storage);
+    let saveCalls = 0;
+    storage.saveFile = async (filename, content) => {
+        saveCalls++;
+        if (saveCalls === 2) throw new Error('disk unavailable during release');
+        return await saveFile(filename, content);
+    };
+
+    harness.networkApi.sendToPublicKey = (_publicKey, request) => {
+        queueMicrotask(() => harness.manager._onLayerResponse({
+            type: 'space-layer-response',
+            payload: {
+                requestId: request.requestId,
+                ownerPublicKey: OWNER_KEY,
+                layerId: 7,
+                denied: false,
+                worldRevision: 10,
+                snapshot: {
+                    spaceId: 'remote-space',
+                    entities: [makeSavedEntity('remote-base', 'core:sphere')]
+                }
+            },
+            timestamp: Date.now(),
+            fromPeerId: 'owner-peer',
+            signer: OWNER_KEY,
+            verified: true
+        }));
+        return true;
+    };
+
+    await assert.rejects(
+        harness.manager.enterUserLayer(OWNER_KEY, 7),
+        /disk unavailable during release/
+    );
+
+    assert.equal(saveCalls, 2);
+    assert.equal(harness.manager.activeLayer, PERSONAL_LAYER);
+    assert.deepEqual(harness.manager.getContext(), previousContext);
+    assert.equal(harness.manager.layerEntities.get(PERSONAL_LAYER)?.has(personal.id), true);
+    assert.equal(personal.mesh.visible, true);
+    assert.equal(harness.manager.layerEntities.has(VISITING_LAYER), false);
+    assert.equal(harness.entities.has('remote-base'), false);
+    assert.deepEqual(
+        harness.manager._getPersistedLayerSnapshot(PERSONAL_LAYER).entities
+            .map((entity) => entity.id),
+        ['personal-base']
+    );
+});
+
 test('save waits for a mandatory follow-up resync after layer entry', async () => {
     const harness = createHarness({
         currentUserKey: VISITOR_KEY,
