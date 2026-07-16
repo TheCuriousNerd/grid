@@ -693,6 +693,7 @@ export class InventoryWindow {
                     modelUpAxis: file.modelUpAxis,
                     loopAnimation: file.loopAnimation,
                     animationSpeed: file.animationSpeed,
+                    volume: file.volume,
                     showBezel: file.showBezel
                 }
             }));

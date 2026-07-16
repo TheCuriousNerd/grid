@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import * as THREE from 'three';
+import {
+    MediaControls,
+    VOLUME_HIDE_DELAY_MS
+} from '../src/modules/core/files/MediaControls.js';
+
+function installBrowserStubs(t) {
+    const previousDocument = globalThis.document;
+    const previousWindow = globalThis.window;
+    const listeners = new Map();
+
+    globalThis.document = {
+        createElement(tagName) {
+            assert.equal(tagName, 'canvas');
+            return {
+                width: 0,
+                height: 0,
+                getContext: () => ({
+                    clearRect() {},
+                    fillText() {},
+                    font: '',
+                    fillStyle: '',
+                    textAlign: '',
+                    textBaseline: ''
+                })
+            };
+        }
+    };
+    globalThis.window = {
+        innerWidth: 1280,
+        innerHeight: 720,
+        addEventListener(type, handler) { listeners.set(type, handler); },
+        removeEventListener(type, handler) {
+            if (listeners.get(type) === handler) listeners.delete(type);
+        }
+    };
+
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    });
+    return listeners;
+}
+
+test('video sound control reveals, adjusts, times out, and closes on look-away', (t) => {
+    installBrowserStubs(t);
+    const volumes = [];
+    const commits = [];
+    const controls = new MediaControls(null, 'video-1', {
+        width: 0.94,
+        initialVolume: 0.75,
+        onVolume: (volume) => volumes.push(volume),
+        onVolumeCommit: (volume) => commits.push(volume)
+    });
+    t.after(() => controls.dispose());
+    controls.group.updateMatrixWorld(true);
+
+    assert.equal(controls.hasVolumeControl, true);
+    assert.equal(controls.volumePopover.visible, false);
+    const button = controls.group.children.find(
+        (child) => child.userData.mediaAction === 'volume-toggle'
+    );
+    assert.ok(button);
+    assert.equal(controls.handleMouseDown(button), true);
+    assert.equal(controls.volumePopover.visible, true);
+
+    const midpoint = controls.volumeTrack.localToWorld(new THREE.Vector3());
+    assert.equal(controls.handleMouseDown(controls.volumeTrack, midpoint), true);
+    assert.ok(Math.abs(volumes.at(-1) - 0.5) < 1e-12);
+    controls._onVolumeUp();
+    assert.ok(Math.abs(commits.at(-1) - 0.5) < 1e-12);
+
+    const lastInteraction = controls._volumeLastInteraction;
+    controls.updateTransientState(lastInteraction + VOLUME_HIDE_DELAY_MS - 1);
+    assert.equal(controls.volumePopover.visible, true);
+    controls.updateTransientState(lastInteraction + VOLUME_HIDE_DELAY_MS);
+    assert.equal(controls.volumePopover.visible, false);
+
+    controls.showVolumeSlider();
+    controls.handleLookAway();
+    assert.equal(controls.volumePopover.visible, false);
+});
+
+test('audio controls keep the original layout without a sound button', (t) => {
+    installBrowserStubs(t);
+    const controls = new MediaControls(null, 'audio-1', { width: 0.62 });
+    t.after(() => controls.dispose());
+
+    assert.equal(controls.hasVolumeControl, false);
+    assert.equal(controls.volumePopover, undefined);
+    assert.equal(controls.group.children.some(
+        (child) => child.userData.mediaAction === 'volume-toggle'
+    ), false);
+});
+
+test('opened volume slider raycasts in front of the overlapping video surface', (t) => {
+    installBrowserStubs(t);
+    const controls = new MediaControls(null, 'video-1', { width: 0.94, onVolume() {} });
+    t.after(() => controls.dispose());
+    const root = new THREE.Group();
+    const screen = new THREE.Mesh(
+        new THREE.PlaneGeometry(0.88, 0.495),
+        new THREE.MeshBasicMaterial()
+    );
+    screen.position.z = 0.028;
+    screen.userData.entityId = 'video-1';
+    root.add(screen);
+    controls.group.position.set(0, -0.375, 0.01);
+    root.add(controls.group);
+    controls.showVolumeSlider();
+    root.updateMatrixWorld(true);
+
+    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 100);
+    camera.position.z = 2;
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    const point = controls.volumeTrack.getWorldPosition(new THREE.Vector3()).project(camera);
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(new THREE.Vector2(point.x, point.y), camera);
+    const clickables = [];
+    root.traverseVisible((object) => {
+        if (object.isMesh && object.userData.entityId) clickables.push(object);
+    });
+
+    const first = raycaster.intersectObjects(clickables, false)[0]?.object;
+    assert.equal(first?.userData.mediaAction, 'volume');
+});

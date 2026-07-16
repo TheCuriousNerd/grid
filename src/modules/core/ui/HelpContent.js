@@ -437,9 +437,13 @@ export const HELP_PAGES = [
             </ul>
             <h3>Media &amp; models</h3>
             <p>Video and audio play where they sit in the world, with controls on the object and spatial sound.
-            Animated GIFs also play directly on their world surface. Open <strong>Properties</strong> to adjust
-            media volume, GIF speed, video/GIF looping, video autoplay, image/video bezel visibility, or the
-            file's double-click behavior.</p>
+            The video sound button opens the shared volume slider; changes apply to everyone, and the slider
+            closes after 10 seconds without interaction or when you look away. Animated GIFs also play directly
+            on their world surface. Open
+            <strong>Properties</strong> to adjust media volume, GIF speed, video/GIF looping, video autoplay,
+            image/video bezel visibility, or the file's double-click behavior.</p>
+            <p>New images and videos start without a bezel. Enable <strong>Bezel</strong> in Properties when you
+            want the surrounding frame.</p>
             <p>New images and PDFs stand upright and face you. To place them face-up instead, enable
             <strong>Spawn images and PDFs flat</strong> under <strong>Settings → Placement</strong>.</p>
             <p>Video autoplay makes one playback attempt when the object appears. Browser policy may block
