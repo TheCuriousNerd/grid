@@ -4,7 +4,7 @@ import * as THREE from 'three';
 
 import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
 import uiModule from '../src/modules/core/ui/index.js';
-import entitiesModule from '../src/modules/core/entities/index.js';
+import entitiesModule, { getSpawnFacingRotation } from '../src/modules/core/entities/index.js';
 
 function commandHarness(moduleId) {
     const commands = new Map();
@@ -167,6 +167,63 @@ test('navigation commands register metadata and resolve entity and colocated use
     assert.ok(harness.logs.some(({ message }) => message.includes('remote user was not moved')));
     assert.ok(harness.logs.some(({ message }) => message.includes('all coordinates must be finite numbers')));
     assert.ok(harness.logs.some(({ message }) => message.includes("Use 'space visit <user>'")));
+});
+
+test('new spawns default upright and face the user without replacing authored rotation', async () => {
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(4, 3, 2);
+    camera.lookAt(0, 1, 0);
+    camera.updateMatrixWorld(true);
+    const emitted = [];
+    const modules = new Map([
+        ['core.scene', { camera }]
+    ]);
+    const grid = {
+        hooks: { filter: async (_name, data) => data },
+        modules: {
+            get: (id) => modules.get(id) || null,
+            emit: (...args) => emitted.push(args)
+        }
+    };
+    class FacingEntity {
+        constructor(id, type, data) {
+            this.id = id;
+            this.type = type;
+            this.data = data;
+            this.rotation = new THREE.Euler(
+                data.rotation?.x || 0,
+                data.rotation?.y || 0,
+                data.rotation?.z || 0
+            );
+            this.mesh = null;
+        }
+        async onCreate() {}
+    }
+    const receiver = {
+        grid,
+        types: new Map([['test:panel', { classRef: FacingEntity, owner: 'test' }]]),
+        entities: new Map()
+    };
+
+    const position = { x: -1, y: 1, z: -4 };
+    const expected = getSpawnFacingRotation(camera, position);
+    const spawned = await entitiesModule.api.spawn.call(receiver, 'test:panel', {
+        id: 'default-facing',
+        position
+    });
+    assert.equal(spawned.rotation.x, 0);
+    assert.equal(spawned.rotation.y, Math.atan2(5, 6));
+    assert.equal(spawned.rotation.y, expected.y);
+    assert.equal(spawned.rotation.z, 0);
+
+    const authoredRotation = { x: 0.2, y: -0.7, z: 0.3 };
+    const authored = await entitiesModule.api.spawn.call(receiver, 'test:panel', {
+        id: 'authored-facing',
+        position,
+        rotation: authoredRotation
+    });
+    assert.deepEqual(authored.data.rotation, authoredRotation);
+    assert.equal(emitted.filter(([name]) => name === 'entity:spawned').length, 2);
 });
 
 test('entity commands expose metadata, list matches, and route strict spawn syntax through UI', async () => {

@@ -9,6 +9,36 @@ import {
     resolveEntityTarget
 } from '../console/CommandUtils.js';
 
+/**
+ * Default upright rotation for a newly-authored object, with its local +Z
+ * front aimed toward the user. Persisted, replicated, and deliberately
+ * authored rotations are passed to spawn explicitly and bypass this default.
+ */
+export function getSpawnFacingRotation(camera, position) {
+    const objectX = Number(position?.x ?? 0);
+    const objectZ = Number(position?.z ?? 0);
+    const cameraX = Number(camera?.position?.x);
+    const cameraZ = Number(camera?.position?.z);
+    if (![objectX, objectZ, cameraX, cameraZ].every(Number.isFinite)) {
+        return { x: 0, y: 0, z: 0 };
+    }
+
+    let towardUserX = cameraX - objectX;
+    let towardUserZ = cameraZ - objectZ;
+    if (Math.hypot(towardUserX, towardUserZ) < 1e-8) {
+        const forward = camera.getWorldDirection?.(new THREE.Vector3());
+        if (forward && Number.isFinite(forward.x) && Number.isFinite(forward.z)) {
+            towardUserX = -forward.x;
+            towardUserZ = -forward.z;
+        }
+    }
+
+    const y = Math.hypot(towardUserX, towardUserZ) >= 1e-8
+        ? Math.atan2(towardUserX, towardUserZ)
+        : 0;
+    return { x: 0, y, z: 0 };
+}
+
 export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
@@ -296,6 +326,15 @@ export default {
             if (!data.owner) {
                 const users = this.grid.modules.get('core.users');
                 data.owner = users?.api?.getCurrentUser?.()?.publicKey || null;
+            }
+
+            // A new object with no authored rotation should start upright and
+            // face the person who spawned it. Saved/shared objects always
+            // serialize a rotation, so restoring them remains deterministic
+            // and does not depend on the receiving user's camera.
+            if (data.rotation === undefined) {
+                const camera = this.grid.modules.get('core.scene')?.camera;
+                data.rotation = getSpawnFacingRotation(camera, data.position);
             }
 
             // Create instance
