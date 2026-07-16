@@ -12,7 +12,7 @@ import {
  *
  * Items use the same child-metadata shape as DirectoryEntity children
  * ({ cid, name, isDirectory, size, mimeType, modelUpAxis, loopAnimation,
- * autoplay, animationSpeed, volume, showBezel, movementLocked, hash, lastModified,
+ * autoplay, animationSpeed, volume, showBezel, movementLocked, visible, hash, lastModified,
  * children, origin }), so
  * world folders and the inventory can exchange contents
  * losslessly: capturing a world entity stores its metadata here and removes
@@ -362,6 +362,7 @@ export class InventoryManager {
         if (Array.isArray(data.components) && data.components.length) {
             meta.components = JSON.parse(JSON.stringify(data.components));
         }
+        if (data.visible === false) meta.visible = false;
         if (data.movementLocked === true) meta.movementLocked = true;
         if (meta.isDirectory) {
             meta.origin = data.origin || 'imported';
@@ -596,6 +597,7 @@ export class InventoryManager {
                 origin: prepared.origin || 'grid',
                 children: JSON.parse(JSON.stringify(prepared.children || [])),
                 ...(components ? { components } : {}),
+                ...(prepared.visible === false ? { visible: false } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),
                 owner: prepared.owner || myKey,
                 expanded: false
@@ -623,6 +625,7 @@ export class InventoryManager {
                     ? { volume: Math.max(0, Number(prepared.volume)) }
                     : {}),
                 ...(prepared.showBezel === true ? { showBezel: true } : {}),
+                ...(prepared.visible === false ? { visible: false } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),
                 hash: prepared.hash || null,
                 lastModified: prepared.lastModified,

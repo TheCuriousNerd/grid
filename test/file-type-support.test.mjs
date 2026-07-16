@@ -4,7 +4,12 @@ import test from 'node:test';
 import * as THREE from 'three';
 import { FileManager } from '../src/modules/core/files/FileManager.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
-import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
+import {
+    constrainImagePreviewDimensions,
+    FileEntity,
+    WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION,
+    WORLD_IMAGE_PREVIEW_MAX_DIMENSION
+} from '../src/modules/core/files/entities/FileEntity.js';
 import {
     applyMediaSpawnOrientation,
     refreshAnimationLoopBehavior
@@ -554,6 +559,109 @@ test('animated GIF, WebP, APNG, and AVIF sequences request frame uploads', async
     assert.equal(await imageNeedsFrameUpdates(webp({ animated: true })), true);
 });
 
+test('world image preview dimensions cap decoded GPU textures while preserving aspect ratio', () => {
+    assert.deepEqual(
+        constrainImagePreviewDimensions(6000, 4000),
+        { width: WORLD_IMAGE_PREVIEW_MAX_DIMENSION, height: 1365 }
+    );
+    assert.deepEqual(
+        constrainImagePreviewDimensions(640, 480),
+        { width: 640, height: 480 }
+    );
+    assert.deepEqual(
+        constrainImagePreviewDimensions(4000, 2000, 1024),
+        { width: 1024, height: 512 }
+    );
+});
+
+test('restored static WebP previews inspect stored bytes instead of uploading every frame', async () => {
+    const originalLoad = THREE.TextureLoader.prototype.load;
+    let ensureCalls = 0;
+    const files = { api: {
+        getAuthoritativeFileSize: async () => 21,
+        getFileBlob: () => null,
+        hasBlobFor: async () => true,
+        getBlobUrl: () => '/api/storage/blob/static-webp',
+        ensureBlob: async () => {
+            ensureCalls++;
+            return webp({ animated: false });
+        }
+    } };
+    THREE.TextureLoader.prototype.load = (_url, onLoad) => {
+        const texture = new THREE.Texture();
+        texture.image = { naturalWidth: 640, naturalHeight: 480 };
+        queueMicrotask(() => onLoad(texture));
+        return texture;
+    };
+
+    const entity = Object.create(FileEntity.prototype);
+    entity.id = 'static-webp';
+    entity.data = {
+        name: 'photo.webp',
+        mimeType: 'image/webp',
+        hash: 'a'.repeat(64),
+        size: 21
+    };
+    entity.grid = { modules: { get: (id) => id === 'core.files' ? files : null } };
+    entity.imagePlane = {
+        material: { map: null, color: new THREE.Color(), needsUpdate: false }
+    };
+    entity._destroyed = false;
+    entity._previewLoaded = false;
+    entity._previewLoading = false;
+    entity._fitImagePlane = () => {};
+    entity._makeLowResTexture = () => null;
+    entity.applyImageHidden = () => {};
+    try {
+        await entity._loadImagePreview();
+        assert.equal(ensureCalls, 1);
+        assert.equal(entity._previewLoaded, true);
+        assert.equal(entity._previewNeedsFrameUpdates, false);
+    } finally {
+        entity._disposeImagePreview();
+        THREE.TextureLoader.prototype.load = originalLoad;
+    }
+});
+
+test('animated world image canvases use the lower frame-upload resolution cap', async () => {
+    const previousDocument = globalThis.document;
+    const previousDecoder = globalThis.ImageDecoder;
+    const draws = [];
+    const canvas = {
+        width: 0,
+        height: 0,
+        getContext: () => ({
+            drawImage: (...args) => draws.push(args)
+        })
+    };
+    globalThis.document = { createElement: () => canvas };
+    globalThis.ImageDecoder = undefined;
+
+    const entity = Object.create(FileEntity.prototype);
+    entity.id = 'animated-preview';
+    entity.data = { name: 'animation.webp', mimeType: 'image/webp' };
+    entity.grid = { modules: { get: () => null } };
+    entity._destroyed = false;
+    const image = { naturalWidth: 8000, naturalHeight: 4000, isConnected: false };
+    let texture = null;
+    try {
+        texture = await entity._createAnimatedWorldTexture(image, webp({ animated: true }));
+        assert.equal(canvas.width, WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION);
+        assert.equal(canvas.height, WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION / 2);
+        assert.deepEqual(draws[0].slice(1), [
+            0,
+            0,
+            WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION,
+            WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION / 2
+        ]);
+        assert.equal(entity._animatedImageSource, image);
+    } finally {
+        texture?.dispose();
+        globalThis.document = previousDocument;
+        globalThis.ImageDecoder = previousDecoder;
+    }
+});
+
 test('animated preview textures refresh only while the full image is visible', () => {
     const texture = new THREE.Texture();
     const entity = Object.create(FileEntity.prototype);
@@ -713,6 +821,7 @@ test('new image meshes stand upright at zero entity rotation', () => {
     assert.equal(entity.imagePlane.rotation.x, 0);
     assert.equal(entity.imagePlane.position.y, 0);
     assert.equal(entity.imagePlane.position.z, 0.03);
+    assert.equal(entity.imagePlane.material.forceSinglePass, true);
 
     const normal = new THREE.Vector3(0, 0, 1)
         .applyQuaternion(entity.imagePlane.getWorldQuaternion(new THREE.Quaternion()));
@@ -760,6 +869,7 @@ test('hot reload refreshes the complete GIF preview lifecycle surface', () => {
     const entity = {
         type: 'core:file',
         data: { name: 'animation.gif', mimeType: 'image/gif' },
+        imagePlane: { material: { forceSinglePass: false } },
         _disposeImagePreview: stale,
         _updateAnimatedImageTexture: stale
     };
@@ -771,6 +881,7 @@ test('hot reload refreshes the complete GIF preview lifecycle surface', () => {
     assert.equal(entity._decodeAnimatedImageFrame, FileEntity.prototype._decodeAnimatedImageFrame);
     assert.equal(entity.animationSpeed, FileEntity.prototype.animationSpeed);
     assert.equal(entity.applyBezelVisibility, FileEntity.prototype.applyBezelVisibility);
+    assert.equal(entity.imagePlane.material.forceSinglePass, true);
     assert.equal(entity.data.loopAnimation, false);
     assert.equal(entity.data.animationSpeed, 1);
     assert.equal(entity.data.showBezel, false);

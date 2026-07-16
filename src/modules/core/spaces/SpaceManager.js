@@ -361,6 +361,36 @@ export class SpaceManager {
         return true;
     }
 
+    _setEntityLayerVisibility(entity, layerVisible) {
+        if (!entity?.mesh) return false;
+        if (typeof entity.applyVisibility === 'function') {
+            return entity.applyVisibility(layerVisible === true);
+        }
+        entity.mesh.visible = layerVisible === true && entity.data?.visible !== false;
+        return true;
+    }
+
+    refreshEntityVisibility(entityId) {
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        if (!entity?.mesh) return false;
+
+        const pending = this.pendingLocalEntities.get(entityId);
+        if (pending) {
+            return this._setEntityLayerVisibility(
+                entity,
+                this._pendingContextIsActive(pending)
+            );
+        }
+
+        let layerVisible = true;
+        for (const [layerId, entityIds] of this.layerEntities) {
+            if (!entityIds.has(entityId)) continue;
+            layerVisible = layerId === this.activeLayer;
+            break;
+        }
+        return this._setEntityLayerVisibility(entity, layerVisible);
+    }
+
     registerPendingEntity(entityId) {
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity) return null;
@@ -373,7 +403,7 @@ export class SpaceManager {
             ready: false
         };
         this.pendingLocalEntities.set(entityId, pending);
-        if (entity.mesh) entity.mesh.visible = this._pendingContextIsActive(pending);
+        this._setEntityLayerVisibility(entity, this._pendingContextIsActive(pending));
         this.grid.modules.emit('entity:changed', {
             id: entityId,
             entity,
@@ -407,7 +437,7 @@ export class SpaceManager {
         // exact remote context is active again.
         if (pending.context.type === 'visiting' && !this._pendingContextIsActive(pending)) {
             pending.ready = true;
-            if (entity.mesh) entity.mesh.visible = false;
+            this._setEntityLayerVisibility(entity, false);
             return true;
         }
 
@@ -427,7 +457,7 @@ export class SpaceManager {
             this.layerEntities.set(pending.layerId, new Set());
         }
         this.layerEntities.get(pending.layerId).add(entityId);
-        if (entity.mesh) entity.mesh.visible = this._pendingContextIsActive(pending);
+        this._setEntityLayerVisibility(entity, this._pendingContextIsActive(pending));
         this.grid.modules.emit('entity:changed', {
             id: entityId,
             entity,
@@ -489,7 +519,7 @@ export class SpaceManager {
         for (const [id, pending] of this.pendingLocalEntities) {
             const matches = this._pendingContextIsActive(pending);
             const entity = entities?.api?.get?.(id);
-            if (entity?.mesh) entity.mesh.visible = matches;
+            this._setEntityLayerVisibility(entity, matches);
             if (matches && pending.ready) ready.push(id);
         }
         for (const id of ready) this.commitPendingEntity(id);
@@ -864,9 +894,7 @@ export class SpaceManager {
                         this.layerEntities.get(layer).add(entity.id);
 
                         // Set visibility based on active layer
-                        if (entity.mesh) {
-                            entity.mesh.visible = isLayerActive;
-                        }
+                        this._setEntityLayerVisibility(entity, isLayerActive);
                     }
                 }
             } finally {
@@ -987,14 +1015,15 @@ export class SpaceManager {
         const entityIds = this.layerEntities.get(layerId) || [];
         for (const id of entityIds) {
             const entity = entitiesModule.api.get(id);
-            if (entity && entity.mesh) {
-                entity.mesh.visible = visible;
-            }
+            this._setEntityLayerVisibility(entity, visible);
         }
         for (const [id, pending] of this.pendingLocalEntities) {
             if (pending.layerId !== layerId) continue;
             const entity = entitiesModule.api.get(id);
-            if (entity?.mesh) entity.mesh.visible = visible && this._pendingContextIsActive(pending);
+            this._setEntityLayerVisibility(
+                entity,
+                visible && this._pendingContextIsActive(pending)
+            );
         }
     }
 
@@ -1352,6 +1381,9 @@ export class SpaceManager {
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'movementLocked')) {
             patch.movementLocked = entity.data.movementLocked === true;
         }
+        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'visible')) {
+            patch.visible = entity.data.visible !== false;
+        }
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'bob')) {
             patch.bob = entity.data.bob === true;
         }
@@ -1433,6 +1465,13 @@ export class SpaceManager {
         if (Object.prototype.hasOwnProperty.call(properties, 'movementLocked')
             && typeof properties.movementLocked === 'boolean') {
             entity.data.movementLocked = properties.movementLocked;
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'visible')
+            && typeof properties.visible === 'boolean') {
+            entity.data.visible = properties.visible;
+            const live = this.grid.modules.get('core.entities')?.api?.get?.(entity.id);
+            if (live === entity) this.refreshEntityVisibility(entity.id);
             applied = true;
         }
         if (Object.prototype.hasOwnProperty.call(properties, 'bob')
@@ -1871,9 +1910,7 @@ export class SpaceManager {
                             this.layerEntities.set(layerId, new Set());
                         }
                         this.layerEntities.get(layerId).add(entity.id);
-                        if (entity.mesh) {
-                            entity.mesh.visible = layerId === this.activeLayer;
-                        }
+                        this._setEntityLayerVisibility(entity, layerId === this.activeLayer);
                         this.grid.modules.emit('entity:changed', {
                             id: entity.id,
                             entity,
@@ -1892,6 +1929,7 @@ export class SpaceManager {
             } else if (delta.action === 'move' && delta.entityId) {
                 const entity = entitiesModule.api.get(delta.entityId);
                 if (entity && this.layerEntities.get(layerId)?.has(delta.entityId)) {
+                    const visibilityBefore = entity.data?.visible !== false;
                     if (delta.position) {
                         entity.position.set(delta.position.x || 0, delta.position.y || 0, delta.position.z || 0);
                     }
@@ -1902,10 +1940,13 @@ export class SpaceManager {
                         entity.scale.set(delta.scale.x || 1, delta.scale.y || 1, delta.scale.z || 1);
                     }
                     this._applyEntityPropertyPatch(entity, delta.properties);
+                    const visibilityChanged = Object.prototype.hasOwnProperty.call(
+                        delta.properties || {}, 'visible')
+                        && visibilityBefore !== (entity.data?.visible !== false);
                     this.grid.modules.emit('entity:changed', {
                         id: entity.id,
                         entity,
-                        reason: 'remote-transform'
+                        reason: visibilityChanged ? 'remote-visibility' : 'remote-transform'
                     });
                     applied = true;
                 }
@@ -2705,7 +2746,7 @@ export class SpaceManager {
                     throw new Error(`Could not restore entity '${entityDef.id}' (${entityDef.type})`);
                 }
                 tracked.add(entity.id);
-                if (entity.mesh) entity.mesh.visible = layerId === this.activeLayer;
+                this._setEntityLayerVisibility(entity, layerId === this.activeLayer);
             }
         } finally {
             this._syncSuspendDepth--;
@@ -2873,9 +2914,7 @@ export class SpaceManager {
                 if (!entity) continue;
 
                 this.layerEntities.get(layerId).add(entity.id);
-                if (entity.mesh) {
-                    entity.mesh.visible = isLayerActive;
-                }
+                this._setEntityLayerVisibility(entity, isLayerActive);
             }
         } finally {
             this._syncSuspendDepth--;
@@ -2960,9 +2999,7 @@ export class SpaceManager {
                 if (!entity) continue;
 
                 tracked.add(entity.id);
-                if (entity.mesh) {
-                    entity.mesh.visible = this.activeLayer === PLAZA_LAYER;
-                }
+                this._setEntityLayerVisibility(entity, this.activeLayer === PLAZA_LAYER);
             }
 
             for (const [id, t] of Object.entries(this.plazaState.overrides)) {

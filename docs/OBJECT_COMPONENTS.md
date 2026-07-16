@@ -364,6 +364,25 @@ The lock is serialized with the object, duplicated and captured by object
 templates, synchronized through the multiplayer property patch, and preserved
 when files or folders move through expanded-folder metadata or the inventory.
 
+### Resizable
+
+The single-instance `resizable` component grants an object a dedicated
+**Edit → Resize** action while the component is enabled. Resize uses local X/Y
+handles for width and height and keeps the object's depth unchanged, which
+makes it suitable for ordinary image and video file objects as well as Media
+Screen image, video, PDF, and web surfaces. Scaling the host keeps already
+loaded media and web content alive during the gesture.
+
+**Preserve proportions** is the default mode and keeps the starting X:Y ratio;
+**Free width and height** allows independent planar scaling. Configurable
+minimum and maximum scale bounds prevent a handle drag from collapsing or
+exploding the object. Each completed drag creates one ordinary transform undo
+entry and uses the existing persistence and multiplayer transform path. If the
+component is disabled, removed, made invalid, or reconfigured during an active
+drag, the unfinished drag is cancelled immediately. Free Transform and the
+numeric Scale fields remain deliberate authoring tools even without this
+runtime capability.
+
 ### Audio Source
 
 The `audio-source` component attaches to an object or a space. It supports an
@@ -674,7 +693,10 @@ object surface. File sources use content-addressed component asset references;
 images and PDFs become owned textures, while video adds autoplay, loop, mute,
 volume, speed, and generic playback actions. Contain, cover, and stretch fit
 modes share authored size, local position/rotation, opacity, background color,
-and double-sided controls.
+double-sided controls, plus an optional **Replace base visual** toggle. Still
+images are downsampled to a 2048-pixel maximum dimension before GPU upload and
+skip mipmap generation so large source files do not consume unbounded world
+texture memory.
 
 Video screens expose a live elapsed/total-time progress control in their
 expanded component card and can seek without persisting playback position.
@@ -803,6 +825,13 @@ event handlers are invoked, so reordering remains deterministic after save and
 reload. Actions inside one Trigger are awaited sequentially; separate component
 handlers begin in order but may finish independently when they perform
 asynchronous work.
+
+Each component card has **Copy**, and every object/space component editor has
+**Paste**. GRID keeps a reliable in-app copy and also writes versioned JSON to
+the system clipboard when browser permission allows it. Paste accepts only an
+installed component type compatible with the target and current edit
+permissions; it prepares referenced assets, enforces `allowMultiple`, creates
+fresh component/action IDs, remaps self-references, and preserves enabled state.
 
 All component color controls pair the native color well with alpha controls.
 Opaque values retain the compact `#RRGGBB` form and translucent values serialize
@@ -994,9 +1023,10 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   support textures, flipbooks, and emitter shapes but still have no collision,
   and Text / Sign uses available system fonts.
 - Media Screen web surfaces follow the same CSS3D overlay constraints as
-  placed windows: remote sites may block framing, and WebGL geometry cannot
-  depth-occlude the DOM iframe. Noninteractive snapshots or a compositor-level
-  depth bridge would be needed for exact mixed-renderer occlusion.
+  placed windows: remote sites may block framing. A throttled center-depth ray
+  hides a surface that is behind world geometry, but exact partial clipping of
+  a DOM iframe against WebGL geometry would still require a compositor-level
+  depth bridge or a noninteractive snapshot.
 - Cross-object targets use stable IDs but the editor currently emphasizes
   components on `self`; richer object and space target pickers can be added
   without changing the action record shape.

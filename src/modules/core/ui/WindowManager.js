@@ -205,6 +205,7 @@ export class WindowManager {
 
         const scene = this.grid.modules.get('core.scene');
         const entities = this.grid.modules.get('core.entities');
+        const activeEntityIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
         if (!scene?.camera) return;
 
         // Anchor live windows to their world entities.
@@ -215,6 +216,7 @@ export class WindowManager {
             win.cssObj.position.copy(entity.position);
             win.cssObj.rotation.copy(entity.rotation);
             win.cssObj.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
+            this._syncPlacedWindowVisibility(win, entity, activeEntityIds);
         }
 
         for (const surface of this.worldSurfaces) this._syncWorldSurface(surface);
@@ -249,7 +251,9 @@ export class WindowManager {
             setInteractive: (enabled) => {
                 if (surface.destroyed) return false;
                 surface.interactive = Boolean(enabled);
-                element.style.pointerEvents = surface.interactive ? 'auto' : 'none';
+                element.style.pointerEvents = surface.interactive && cssObj.visible !== false
+                    ? 'auto'
+                    : 'none';
                 return true;
             },
             setDoubleSided: (enabled) => {
@@ -281,6 +285,30 @@ export class WindowManager {
         // matching WebGL plane.
         surface.cssObj.matrix.copy(surface.anchor.matrixWorld);
         surface.cssObj.matrixWorldNeedsUpdate = true;
+        const visible = this._isObjectHierarchyVisible(surface.anchor);
+        surface.cssObj.visible = visible;
+        surface.element.style.pointerEvents = visible && surface.interactive ? 'auto' : 'none';
+    }
+
+    _isObjectHierarchyVisible(object) {
+        for (let current = object; current; current = current.parent) {
+            if (current.visible === false) return false;
+        }
+        return true;
+    }
+
+    _syncPlacedWindowVisibility(win, entity, activeEntityIds = null) {
+        if (!win?.cssObj || !entity) return false;
+        const layerVisible = !(activeEntityIds instanceof Set) || activeEntityIds.has(entity.id);
+        const visible = layerVisible && entity.data?.visible !== false;
+        win.cssObj.visible = visible;
+        win.el.style.pointerEvents = visible ? 'auto' : 'none';
+
+        // A live CSS view replaces the core:window placeholder. Keep that
+        // placeholder suppressed independently of authored/layer visibility;
+        // the CSS object above is the visible representation while attached.
+        if (entity.mesh) entity.mesh.visible = false;
+        return visible;
     }
 
     create({
@@ -684,7 +712,14 @@ export class WindowManager {
     // its placeholder panel again.
     _detach(win) {
         const entity = this.grid.modules.get('core.entities')?.api?.get?.(win.entityId);
-        if (entity?.mesh) entity.mesh.visible = true;
+        if (entity?.mesh) {
+            const refreshed = this.grid.modules.get('core.spaces')?.api
+                ?.refreshEntityVisibility?.(entity.id);
+            if (!refreshed) {
+                if (typeof entity.applyVisibility === 'function') entity.applyVisibility(true);
+                else entity.mesh.visible = entity.data?.visible !== false;
+            }
+        }
         this._discard(win);
     }
 
@@ -791,6 +826,11 @@ export class WindowManager {
         win.cssObj.rotation.copy(entity.rotation);
         win.cssObj.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
         this.cssScene.add(win.cssObj);
+        this._syncPlacedWindowVisibility(
+            win,
+            entity,
+            this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.()
+        );
     }
 
     // Wheel-scrolling for placed windows and interactive world surfaces.
@@ -845,7 +885,8 @@ export class WindowManager {
         }
 
         for (const surface of this.worldSurfaces) {
-            if (surface.destroyed || !surface.interactive || !surface.element?.contains?.(hit)) continue;
+            if (surface.destroyed || !surface.interactive || surface.cssObj?.visible === false
+                || !surface.element?.contains?.(hit)) continue;
             // A world surface owns input only while explicitly interactive.
             // Consume the Chromium-misdirected wheel event so it cannot reach
             // the WebGL camera or an in-progress entity drag underneath.

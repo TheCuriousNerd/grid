@@ -3,6 +3,7 @@ import {
     cloneComponentInstances,
     cloneJSON
 } from './ComponentRegistry.js';
+import { parseComponentClipboardPayload } from './ComponentClipboard.js';
 import { BehaviorRegistry } from './BehaviorRegistry.js';
 import {
     ComponentRuntimeManager,
@@ -31,6 +32,10 @@ import { createTextSignComponentDefinition } from './builtins/TextSignComponent.
 import { createMaterialSurfaceComponentDefinition } from './builtins/MaterialSurfaceComponent.js';
 import { createParticleEffectsComponentDefinition } from './builtins/ParticleEffectsComponent.js';
 import { createMediaScreenComponentDefinition } from './builtins/MediaScreenComponent.js';
+import {
+    createResizableComponentDefinition,
+    resolveObjectResizePolicy
+} from './builtins/ResizableComponent.js';
 
 const BUILTIN_DEFINITIONS = [
     createModelComponentDefinition,
@@ -55,7 +60,8 @@ const BUILTIN_DEFINITIONS = [
     createTextSignComponentDefinition,
     createMaterialSurfaceComponentDefinition,
     createParticleEffectsComponentDefinition,
-    createMediaScreenComponentDefinition
+    createMediaScreenComponentDefinition,
+    createResizableComponentDefinition
 ];
 
 function normalizeTarget(target, grid) {
@@ -448,6 +454,64 @@ export default {
             return cloneJSON(component, null);
         },
 
+        async pasteComponent(rawTarget, clipboardPayload) {
+            let resolved = this._resolveMutableTarget(rawTarget);
+            if (!resolved) return null;
+
+            const payload = parseComponentClipboardPayload(clipboardPayload);
+            let prepared = this.registry.prepare(payload.component, resolved.target.kind);
+            if (!prepared.known) {
+                throw new Error(`Component type '${payload.component.type || 'unknown'}' is not installed`);
+            }
+            if (prepared.unsupportedVersion || prepared.errors.length) {
+                throw new Error(prepared.errors.map((error) => error.message).join('; '));
+            }
+            let definition = prepared.definition;
+            if (!definition.allowMultiple && resolved.components.some((item) =>
+                item?.type === definition.type)) {
+                throw new Error(`${definition.displayName} can only be attached once`);
+            }
+
+            const properties = cloneJSON(prepared.component.properties, {});
+            for (const [key, field] of Object.entries(definition.propertySchema || {})) {
+                if (field.type !== 'asset' || !properties[key]) continue;
+                properties[key] = await this.grid.modules.get('core.files')?.api
+                    ?.prepareManifestForCurrentSpace?.(properties[key]) || properties[key];
+            }
+
+            // Asset preparation may cross a permission, layer, registry, or
+            // concurrent-edit boundary. Resolve and validate everything again
+            // immediately before the single live mutation.
+            resolved = this._resolveMutableTarget(resolved.target);
+            if (!resolved) return null;
+            prepared = this.registry.prepare({
+                ...prepared.component,
+                properties
+            }, resolved.target.kind);
+            if (!prepared.known) {
+                throw new Error(`Component type '${payload.component.type || 'unknown'}' is not installed`);
+            }
+            if (prepared.unsupportedVersion || prepared.errors.length) {
+                throw new Error(prepared.errors.map((error) => error.message).join('; '));
+            }
+            definition = prepared.definition;
+            if (!definition.allowMultiple && resolved.components.some((item) =>
+                item?.type === definition.type)) {
+                throw new Error(`${definition.displayName} can only be attached once`);
+            }
+
+            const [component] = cloneComponentInstances([prepared.component]);
+            const finalPrepared = this.registry.prepare(component, resolved.target.kind);
+            if (!finalPrepared.known || finalPrepared.unsupportedVersion || finalPrepared.errors.length) {
+                throw new Error(finalPrepared.errors.map((error) => error.message).join('; ')
+                    || 'The copied component is not compatible with this target');
+            }
+            resolved.components.push(finalPrepared.component);
+            this.runtime.reconcileTarget(resolved.target);
+            this._commitTarget(resolved.target);
+            return cloneJSON(finalPrepared.component, null);
+        },
+
         removeComponent(rawTarget, componentId) {
             const resolved = this._resolveMutableTarget(rawTarget);
             if (!resolved) return false;
@@ -597,6 +661,11 @@ export default {
         getInteraction(objectId) {
             const object = this.grid.modules.get('core.entities')?.api?.get?.(objectId);
             return resolveObjectInteraction(object?.data?.components, this.registry);
+        },
+
+        getResizePolicy(objectId, componentId = null) {
+            const object = this.grid.modules.get('core.entities')?.api?.get?.(objectId);
+            return resolveObjectResizePolicy(object?.data?.components, this.registry, componentId);
         },
 
         collectAssetReferences(options = {}) {

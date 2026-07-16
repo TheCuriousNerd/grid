@@ -316,9 +316,24 @@ test('managed world surfaces follow Three.js anchors and clean up idempotently',
     assert.equal(surface.cssObj.matrixAutoUpdate, false);
     assert.equal(element.style.pointerEvents, 'none');
     assert.equal(element.style.backfaceVisibility, 'hidden');
+    assert.equal(surface.cssObj.visible, true);
 
     assert.equal(surface.setInteractive(true), true);
     assert.equal(surface.interactive, true);
+    assert.equal(element.style.pointerEvents, 'auto');
+    parent.visible = false;
+    manager._syncWorldSurface(surface);
+    assert.equal(surface.cssObj.visible, false,
+        'a CSS surface follows the complete Three.js ancestor visibility chain');
+    assert.equal(element.style.pointerEvents, 'none',
+        'hidden DOM surfaces cannot intercept world input');
+    assert.equal(surface.setInteractive(false), true);
+    assert.equal(surface.setInteractive(true), true);
+    assert.equal(element.style.pointerEvents, 'none',
+        'interaction mode cannot re-enable a hidden surface');
+    parent.visible = true;
+    manager._syncWorldSurface(surface);
+    assert.equal(surface.cssObj.visible, true);
     assert.equal(element.style.pointerEvents, 'auto');
     assert.equal(surface.setDoubleSided(true), true);
     assert.equal(element.style.backfaceVisibility, 'visible');
@@ -780,6 +795,55 @@ test('placing a window hides minimize until it returns to the desktop', (t) => {
     manager._restoreTo2D(win);
     assert.equal(win.minimizeBtn.hidden, false);
     assert.equal(win.entityId, null);
+});
+
+test('placed window DOM follows authored visibility and active-layer membership', (t) => {
+    const { grid, manager } = createHarness(t);
+    const activeIds = new Set(['visible-window']);
+    const entity = {
+        id: 'visible-window',
+        data: { visible: true },
+        mesh: { visible: true },
+        position: new THREE.Vector3(1, 2, 3),
+        rotation: new THREE.Euler(0, 0.5, 0),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    const camera = new THREE.PerspectiveCamera();
+    grid.modules.get = (id) => {
+        if (id === 'core.scene') return { camera };
+        if (id === 'core.entities') return { api: { get: (entityId) => entityId === entity.id ? entity : null } };
+        if (id === 'core.spaces') return { api: { getActiveEntityIds: () => new Set(activeIds) } };
+        return null;
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= { add() {}, remove() {} };
+        manager.cssRenderer ||= { render() {}, domElement: { remove() {} } };
+    };
+    const win = manager.create({ title: 'Placed visibility' });
+    manager._attachTo3D(win, entity);
+
+    assert.equal(win.cssObj.visible, true);
+    assert.equal(win.el.style.pointerEvents, 'auto');
+    assert.equal(entity.mesh.visible, false,
+        'the hidden placeholder does not hide its replacing CSS view');
+
+    entity.data.visible = false;
+    manager.onUpdate();
+    assert.equal(win.cssObj.visible, false);
+    assert.equal(win.el.style.pointerEvents, 'none');
+
+    entity.data.visible = true;
+    activeIds.delete(entity.id);
+    manager.onUpdate();
+    assert.equal(win.cssObj.visible, false,
+        'placed windows disappear when their layer is inactive');
+
+    activeIds.add(entity.id);
+    manager.onUpdate();
+    assert.equal(win.cssObj.visible, true);
+    assert.equal(win.el.style.pointerEvents, 'auto');
+    assert.equal(entity.mesh.visible, false,
+        'per-frame layer reconciliation does not reveal the placeholder');
 });
 
 test('closing a window during async placement removes the late anchor', async (t) => {
