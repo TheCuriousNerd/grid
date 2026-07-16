@@ -235,18 +235,21 @@ export class WindowManager {
         this._ensureCss3d();
         const cssObj = new CSS3DObject(element);
         cssObj.matrixAutoUpdate = false;
+        const initiallyInteractive = Boolean(interactive);
         // CSS3DObject initializes pointer events to auto, so apply the
         // authored interaction mode after construction.
-        element.style.pointerEvents = interactive ? 'auto' : 'none';
+        element.style.pointerEvents = initiallyInteractive ? 'auto' : 'none';
         element.style.backfaceVisibility = doubleSided ? 'visible' : 'hidden';
         const surface = {
             element,
             anchor,
             cssObj,
+            interactive: initiallyInteractive,
             destroyed: false,
             setInteractive: (enabled) => {
                 if (surface.destroyed) return false;
-                element.style.pointerEvents = enabled ? 'auto' : 'none';
+                surface.interactive = Boolean(enabled);
+                element.style.pointerEvents = surface.interactive ? 'auto' : 'none';
                 return true;
             },
             setDoubleSided: (enabled) => {
@@ -758,18 +761,28 @@ export class WindowManager {
         this.cssScene.add(win.cssObj);
     }
 
-    // Wheel-scrolling for placed windows. Chromium's wheel hit-testing
+    // Wheel-scrolling for placed windows and interactive world surfaces.
+    // Chromium's wheel hit-testing
     // doesn't reach into 3D-transformed DOM (the event targets the WebGL
     // canvas underneath — regular mouse events are fine), so wheel events
     // are intercepted document-wide, re-hit-tested with elementFromPoint
-    // (which does understand the transforms), and applied to the nearest
-    // scrollable node inside the placed window.
+    // (which does understand the transforms), and either applied to the
+    // nearest scrollable node inside a placed window or consumed by an
+    // interactive surface before it can zoom/drag the world underneath.
     _onGlobalWheel(e) {
-        let anyPlaced = false;
+        let anyCssWheelTarget = false;
         for (const win of this.windows) {
-            if (win.entityId) { anyPlaced = true; break; }
+            if (win.entityId) { anyCssWheelTarget = true; break; }
         }
-        if (!anyPlaced) return;
+        if (!anyCssWheelTarget) {
+            for (const surface of this.worldSurfaces) {
+                if (!surface.destroyed && surface.interactive) {
+                    anyCssWheelTarget = true;
+                    break;
+                }
+            }
+        }
+        if (!anyCssWheelTarget) return;
 
         const hit = document.elementFromPoint(e.clientX, e.clientY);
         if (!hit) return;
@@ -794,6 +807,16 @@ export class WindowManager {
             }
             // Consumed by the window either way — never zoom/drag the world
             // through a window you're pointing at.
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+        }
+
+        for (const surface of this.worldSurfaces) {
+            if (surface.destroyed || !surface.interactive || !surface.element?.contains?.(hit)) continue;
+            // A world surface owns input only while explicitly interactive.
+            // Consume the Chromium-misdirected wheel event so it cannot reach
+            // the WebGL camera or an in-progress entity drag underneath.
             e.preventDefault();
             e.stopPropagation();
             return;
