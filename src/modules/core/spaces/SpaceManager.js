@@ -1,7 +1,8 @@
 import { normalizeAnimationSpeed } from '../files/FileTypeSupport.js';
 import {
     getEntityPersistenceTransform,
-    normalizeObjectRotationSpeed
+    normalizeObjectRotationSpeed,
+    reconcileEntityPersistenceTransform
 } from '../entities/Entity.js';
 
 // Special layer IDs.
@@ -50,6 +51,7 @@ export class SpaceManager {
         // Keep their original layer/context stable across long ingests.
         this.pendingLocalEntities = new Map();
         this.layerGenerations = new Map();
+        this._releasingLayers = new Map();
 
         this.activeLayer = 0;
 
@@ -66,6 +68,8 @@ export class SpaceManager {
         this.persistTimer = null;
         this._persistSuspendDepth = 0;
         this._persistPending = false;
+        this._persistQueue = Promise.resolve();
+        this._persistedStateGeneration = 0;
         this.pendingLayerRequests = new Map();
 
         // Explicit named snapshots shown in Space Map > Saves. They are
@@ -150,6 +154,9 @@ export class SpaceManager {
             this.activeLayer = previousState.activeLayer;
             this.context = previousState.context;
             this.persistedState = previousState.persistedState;
+            this._persistedStateGeneration = Number.isSafeInteger(
+                previousState.persistedStateGeneration
+            ) ? previousState.persistedStateGeneration : 0;
             const carriedPlaza = previousState.plazaState || {};
             this.plazaState = {
                 entities: Array.isArray(carriedPlaza.entities) ? carriedPlaza.entities : [],
@@ -194,6 +201,7 @@ export class SpaceManager {
             activeLayer: this.activeLayer,
             context: this.context,
             persistedState: this.persistedState,
+            persistedStateGeneration: this._persistedStateGeneration,
             plazaState: this.plazaState,
             worldSaves: this.worldSaves,
             worldRevisions: this.worldRevisions,
@@ -214,7 +222,8 @@ export class SpaceManager {
         await Promise.allSettled([
             this._worldSaveMutations,
             this._worldRestoreQueue,
-            this._remoteLayerWork
+            this._remoteLayerWork,
+            this._persistQueue
         ]);
         await this._authoritativeBroadcastQueue.catch(() => {});
     }
@@ -455,6 +464,49 @@ export class SpaceManager {
             }
         }
 
+        const broadcastLocalSpawn = () => {
+            if (pending.context.type === 'visiting') return;
+            const scope = pending.context.type === 'plaza'
+                ? { context: 'plaza' }
+                : {
+                    context: 'layer',
+                    ownerPublicKey: pending.context.owner,
+                    layerId: pending.layerId
+                };
+            this._broadcastEntityDeltaNow('spawn', { entity: serialized }, scope);
+        };
+
+        // Before unload, completions stay live and force another flush. Once
+        // unloading starts, queue them for the inactive snapshot instead of
+        // recreating a partial runtime layer in the await boundary.
+        const releaseState = pending.context.type === 'personal'
+            ? this._releasingLayers.get(pending.layerId)
+            : null;
+        if (releaseState && releaseState.phase !== 'live') {
+            this.pendingLocalEntities.delete(entityId);
+            releaseState.queued.set(entityId, serialized);
+            broadcastLocalSpawn();
+            entities?.api?.remove?.(entityId, { reason: 'releasing-pending-ingest-committed' });
+            return true;
+        }
+
+        // A personal layer can be released while a large file or directory is
+        // still preparing. Merge that completion into the durable staged
+        // snapshot instead of recreating a partial live layer containing only
+        // the newly completed entity.
+        const inactivePersonalLayer = pending.context.type === 'personal'
+            && pending.layerId >= 0
+            && pending.layerId !== this.activeLayer
+            && !this.layerEntities.has(pending.layerId);
+        if (inactivePersonalLayer) {
+            if (!this._stagePendingEntitySnapshot(pending.layerId, serialized)) return false;
+            this.pendingLocalEntities.delete(entityId);
+            broadcastLocalSpawn();
+            entities?.api?.remove?.(entityId, { reason: 'inactive-pending-ingest-committed' });
+            this._schedulePersist();
+            return true;
+        }
+
         this.pendingLocalEntities.delete(entityId);
         if (!this.layerEntities.has(pending.layerId)) {
             this.layerEntities.set(pending.layerId, new Set());
@@ -467,16 +519,8 @@ export class SpaceManager {
             reason: 'layer-membership'
         });
 
-        if (pending.context.type !== 'visiting') {
-            const scope = pending.context.type === 'plaza'
-                ? { context: 'plaza' }
-                : {
-                    context: 'layer',
-                    ownerPublicKey: pending.context.owner,
-                    layerId: pending.layerId
-                };
-            this._broadcastEntityDeltaNow('spawn', { entity: serialized }, scope);
-        }
+        if (releaseState?.phase === 'live') releaseState.dirty = true;
+        broadcastLocalSpawn();
         if (pending.layerId >= 0) this._schedulePersist();
         return true;
     }
@@ -795,6 +839,7 @@ export class SpaceManager {
                 ...info,
                 id: layerId
             };
+            this._markPersistedStateMutation();
         }
         this.grid.modules.emit('layer:renamed', { layerId, name: info.name });
         this._schedulePersist();
@@ -815,11 +860,6 @@ export class SpaceManager {
             return false;
         }
 
-        this._invalidatePendingLayer(layerId, {
-            type: 'personal',
-            owner: this.layerInfo.get(layerId)?.owner || null,
-            targetLayer: layerId
-        });
         await this.unloadLayer(layerId, { clearPersisted: true });
         this.layerInfo.delete(layerId);
 
@@ -842,7 +882,15 @@ export class SpaceManager {
             return false;
         }
 
-        // 1. Unload existing content at this layer
+        // 1. Loading a definition replaces this layer incarnation. Pending
+        // ingests from the previous contents must not finish into the new one.
+        this._invalidatePendingLayer(layer, layer === this.activeLayer
+            ? this.context
+            : {
+                type: 'personal',
+                owner: this.layerInfo.get(layer)?.owner || null,
+                targetLayer: layer
+            });
         await this.unloadLayer(layer);
 
         // 2. Set up layer metadata if not already present
@@ -911,6 +959,7 @@ export class SpaceManager {
                 entities
             };
             this.persistedState.savedAt = Date.now();
+            this._markPersistedStateMutation();
             this.grid.modules.emit('space:components-changed', { layerId: layer, components: [] });
             this._schedulePersist();
             return true;
@@ -965,6 +1014,15 @@ export class SpaceManager {
     }
 
     async unloadLayer(layer, { clearPersisted = false } = {}) {
+        if (clearPersisted) {
+            this._invalidatePendingLayer(layer, layer === this.activeLayer
+                ? this.context
+                : {
+                    type: 'personal',
+                    owner: this.layerInfo.get(layer)?.owner || null,
+                    targetLayer: layer
+                });
+        }
         // Clearing must drop the persisted snapshot even if the layer isn't
         // currently loaded, otherwise old content resurrects on next switch.
         if (clearPersisted && this.persistedState?.layers) {
@@ -975,15 +1033,21 @@ export class SpaceManager {
             }
         }
 
+        if (clearPersisted) {
+            const info = this.layerInfo.get(layer);
+            if (info) info.spaceId = null;
+            this._markPersistedStateMutation();
+        }
+
         if (clearPersisted) this.layerComponents.delete(layer);
 
-        if (!this.layerEntities.has(layer)) return;
-
-        console.log(`Unloading layer ${layer}`);
         const entitiesModule = this.grid.modules.get('core.entities');
-        const entityIds = this.layerEntities.get(layer);
+        const entityIds = this.layerEntities.get(layer) || new Set();
 
-        if (entitiesModule) {
+        if (this.layerEntities.has(layer)) {
+            console.log(`Unloading layer ${layer}`);
+        }
+        if (entitiesModule && entityIds.size) {
             this._syncSuspendDepth++;
             try {
                 for (const id of entityIds) {
@@ -1343,6 +1407,7 @@ export class SpaceManager {
         this._refreshPendingEntityVisibility();
 
         this.grid.modules.emit('context:changed', this.context);
+        this._markPersistedStateMutation();
         this._schedulePersist();
         return true;
     }
@@ -1635,6 +1700,11 @@ export class SpaceManager {
 
         const tracked = this.layerEntities.get(this.activeLayer);
         if (!tracked?.has(entityId)) return;
+
+        // Presentation components can keep a stable authored transform for
+        // persistence while animating the live object. Give the owner a chance
+        // to adopt a manual/external transform before this commit is saved.
+        reconcileEntityPersistenceTransform(entity);
 
         this.grid.modules.emit('entity:changed', {
             id: entity.id,
@@ -2067,6 +2137,7 @@ export class SpaceManager {
             }
         }
 
+        this._markPersistedStateMutation();
         this._schedulePersist();
         return true;
     }
@@ -2406,20 +2477,111 @@ export class SpaceManager {
             entities: snapshot.entities
         };
         this.persistedState.savedAt = Date.now();
+        this._markPersistedStateMutation();
+        return true;
+    }
+
+    _stagePendingEntitySnapshot(layerId, serialized) {
+        if (!Number.isSafeInteger(layerId) || layerId < 0 || !serialized?.id) return false;
+        if (!this.persistedState || typeof this.persistedState !== 'object') {
+            this.persistedState = {
+                version: 1,
+                savedAt: Date.now(),
+                activeLayer: this.activeLayer >= 0 ? this.activeLayer : layerId,
+                layers: {}
+            };
+        }
+        if (!this.persistedState.layers || typeof this.persistedState.layers !== 'object') {
+            this.persistedState.layers = {};
+        }
+
+        let snapshot = this._getPersistedLayerSnapshot(layerId);
+        if (!snapshot) {
+            const info = this.layerInfo.get(layerId) || null;
+            snapshot = {
+                spaceId: info?.spaceId || null,
+                layerInfo: this._cloneJSON(info),
+                components: this.getSpaceComponents(layerId),
+                entities: []
+            };
+            this.persistedState.layers[layerId] = snapshot;
+        }
+
+        const entities = Array.isArray(snapshot.entities)
+            ? snapshot.entities.map((entry) => this._cloneJSON(entry))
+            : [];
+        const index = entities.findIndex((entry) => entry?.id === serialized.id);
+        const saved = this._cloneJSON(serialized);
+        if (index >= 0) entities[index] = saved;
+        else entities.push(saved);
+        snapshot.entities = entities;
+        const info = this.layerInfo.get(layerId);
+        if (info) snapshot.layerInfo = this._cloneJSON(info);
+        this.persistedState.savedAt = Date.now();
+        this._markPersistedStateMutation();
         return true;
     }
 
     async _releaseLayerRuntime(layerId) {
         if (!this.layerEntities.has(layerId)) return false;
-        if (layerId >= 0) {
-            this._stagePersistedLayerSnapshot(layerId);
-            // Switching should never depend on the debounce firing before a
-            // crash or app exit. Flush while the authoritative live objects are
-            // still available, then let later writes update the active layer.
-            await this._persistState();
+        const releaseState = {
+            phase: 'live',
+            dirty: false,
+            queued: new Map()
+        };
+        this._releasingLayers.set(layerId, releaseState);
+        try {
+            if (layerId >= 0) {
+                this._stagePersistedLayerSnapshot(layerId);
+                // Switching should never depend on the debounce firing before a
+                // crash or app exit. Flush while the authoritative live objects are
+                // still available, then let later writes update the active layer.
+                await this._persistState();
+
+                // A completion during the write stays attached to the live
+                // layer. Flush until no newly committed ingest remains before
+                // crossing the unload boundary.
+                while (releaseState.dirty) {
+                    releaseState.dirty = false;
+                    await this._persistState();
+                }
+            }
+            releaseState.phase = 'unloading';
+            await this.unloadLayer(layerId);
+
+            // Completions can arrive during either the initial write or a
+            // follow-up write. Drain stable batches until no queued entity is
+            // left, preserving the rest of the staged layer on every pass.
+            while (releaseState.queued.size) {
+                const batch = [...releaseState.queued.values()];
+                releaseState.queued.clear();
+                for (const serialized of batch) {
+                    if (!this._stagePendingEntitySnapshot(layerId, serialized)) {
+                        throw new Error(`Could not stage pending entity '${serialized?.id || ''}'`);
+                    }
+                }
+                await this._persistState();
+            }
+            return true;
+        } catch (error) {
+            if (releaseState.phase === 'live') {
+                // The runtime is still authoritative. Capture any completion
+                // that landed after the failed write so retry cannot omit it.
+                this._stagePersistedLayerSnapshot(layerId);
+            } else {
+                // Once unloading starts, queued completions no longer have a
+                // live entity. Preserve every unsaved batch in memory before
+                // dropping the release record.
+                for (const serialized of releaseState.queued.values()) {
+                    this._stagePendingEntitySnapshot(layerId, serialized);
+                }
+                releaseState.queued.clear();
+            }
+            this._schedulePersist();
+            throw error;
+        } finally {
+            this._releasingLayers.delete(layerId);
         }
-        await this.unloadLayer(layerId);
-        return true;
     }
 
     _cloneJSON(value) {
@@ -2860,6 +3022,7 @@ export class SpaceManager {
     }
 
     _schedulePersist() {
+        this._markPersistedStateMutation();
         if (this._persistSuspendDepth > 0) {
             this._persistPending = true;
             return;
@@ -2876,9 +3039,21 @@ export class SpaceManager {
         }, 200);
     }
 
-    async _persistState() {
+    _markPersistedStateMutation() {
+        this._persistedStateGeneration++;
+    }
+
+    _persistState() {
+        const run = () => this._persistStateNow();
+        const pending = this._persistQueue.then(run, run);
+        this._persistQueue = pending.catch(() => {});
+        return pending;
+    }
+
+    async _persistStateNow() {
         const storage = this.grid.modules.get('core.storage');
         if (!storage?.api?.saveFile) return;
+        const snapshotGeneration = this._persistedStateGeneration;
 
         const layerIds = new Set();
         for (const id of this.layerInfo.keys()) {
@@ -2916,7 +3091,14 @@ export class SpaceManager {
 
         const result = await storage.api.saveFile(SPACE_STATE_FILE, payload);
         if (result?.error) throw new Error(result.error);
-        this.persistedState = payload;
+        if (this._persistedStateGeneration === snapshotGeneration) {
+            this.persistedState = payload;
+        } else {
+            // A cold-layer edit or late ingest changed the authoritative
+            // staged state while this write was in flight. Keep that newer
+            // in-memory state and guarantee a serialized follow-up write.
+            this._schedulePersist();
+        }
     }
 
     async _loadPersistedState() {

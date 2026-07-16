@@ -357,11 +357,16 @@ export class ProfileManager {
         if (!descriptor.legacyFiles) return true;
 
         descriptor.legacyFiles = false;
+        try {
+            await this._saveIndex();
+        } catch (error) {
+            descriptor.legacyFiles = true;
+            throw error;
+        }
         if (this.session?.profileId === descriptor.id) {
             this.session.legacyFiles = false;
             if (globalThis.window) globalThis.window.gridProfileSession = clone(this.session);
         }
-        await this._saveIndex();
         return true;
     }
 

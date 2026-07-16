@@ -846,6 +846,362 @@ test('switching personal layers snapshots and unloads inactive runtime objects',
     );
 });
 
+test('a pending ingest completed after layer release merges into the staged snapshot', async () => {
+    const harness = createHarness();
+    const nextLayer = PERSONAL_LAYER + 1;
+    harness.addEntity(makeEntity('existing-cube', 'core:cube', {
+        label: 'Preserve me'
+    }));
+    const pending = harness.addEntity(makeEntity('pending-file', 'core:file', {
+        name: 'large.glb',
+        hash: 'a'.repeat(64),
+        size: 1234,
+        mimeType: 'model/gltf-binary'
+    }), { tracked: false });
+    harness.manager.registerPendingEntity(pending.id);
+
+    const nextInfo = {
+        id: nextLayer,
+        name: 'Next Layer',
+        owner: OWNER_KEY,
+        spaceId: 'studio',
+        created: 12346
+    };
+    harness.manager.layerInfo.set(nextLayer, clone(nextInfo));
+    harness.manager.persistedState = {
+        version: 1,
+        savedAt: 1,
+        activeLayer: PERSONAL_LAYER,
+        layers: {
+            [nextLayer]: {
+                spaceId: 'studio',
+                layerInfo: clone(nextInfo),
+                components: [],
+                entities: []
+            }
+        }
+    };
+
+    await harness.manager.switchLayer(nextLayer);
+    assert.equal(harness.manager.layerEntities.has(PERSONAL_LAYER), false);
+    assert.deepEqual(
+        harness.manager._getPersistedLayerSnapshot(PERSONAL_LAYER).entities.map((entry) => entry.id),
+        ['existing-cube']
+    );
+
+    assert.equal(harness.manager.commitPendingEntity(pending.id), true);
+    assert.equal(harness.manager.layerEntities.has(PERSONAL_LAYER), false,
+        'an inactive completion must not mark a partial runtime layer as loaded');
+    assert.equal(harness.entities.has(pending.id), false,
+        'the completed inactive placeholder is released after staging');
+    assert.deepEqual(
+        harness.manager._getPersistedLayerSnapshot(PERSONAL_LAYER).entities
+            .map((entry) => entry.id).sort(),
+        ['existing-cube', 'pending-file']
+    );
+
+    await harness.manager._persistState();
+    const persisted = harness.storageWrites.at(-1).content.layers[PERSONAL_LAYER];
+    assert.deepEqual(persisted.entities.map((entry) => entry.id).sort(), [
+        'existing-cube',
+        'pending-file'
+    ]);
+});
+
+test('a pending ingest completed during layer release is flushed before unload', async () => {
+    const harness = createHarness();
+    const nextLayer = PERSONAL_LAYER + 1;
+    const pending = harness.addEntity(makeEntity('mid-release-file', 'core:file', {
+        name: 'large.glb',
+        hash: 'b'.repeat(64),
+        size: 4321,
+        mimeType: 'model/gltf-binary'
+    }), { tracked: false });
+    harness.manager.registerPendingEntity(pending.id);
+
+    const nextInfo = {
+        id: nextLayer,
+        name: 'Next Layer',
+        owner: OWNER_KEY,
+        spaceId: 'studio',
+        created: 12346
+    };
+    harness.manager.layerInfo.set(nextLayer, clone(nextInfo));
+    harness.manager.persistedState = {
+        version: 1,
+        savedAt: 1,
+        activeLayer: PERSONAL_LAYER,
+        layers: {
+            [nextLayer]: {
+                spaceId: 'studio',
+                layerInfo: clone(nextInfo),
+                components: [],
+                entities: []
+            }
+        }
+    };
+
+    const storage = harness.grid.modules.get('core.storage').api;
+    const saveFile = storage.saveFile.bind(storage);
+    let saveCalls = 0;
+    let releaseFirstSave;
+    let markFirstSaveStarted;
+    const firstSaveGate = new Promise((resolve) => { releaseFirstSave = resolve; });
+    const firstSaveStarted = new Promise((resolve) => { markFirstSaveStarted = resolve; });
+    storage.saveFile = async (filename, content) => {
+        saveCalls++;
+        if (saveCalls === 1) {
+            markFirstSaveStarted();
+            await firstSaveGate;
+        }
+        return await saveFile(filename, content);
+    };
+
+    const switching = harness.manager.switchLayer(nextLayer);
+    await firstSaveStarted;
+    assert.equal(harness.manager._releasingLayers.has(PERSONAL_LAYER), true);
+    assert.equal(harness.manager.commitPendingEntity(pending.id), true);
+    releaseFirstSave();
+    await switching;
+
+    assert.ok(saveCalls >= 2, 'a completion during the first write forces a follow-up flush');
+    assert.equal(harness.manager.layerEntities.has(PERSONAL_LAYER), false);
+    assert.equal(harness.entities.has(pending.id), false);
+    assert.deepEqual(
+        harness.manager._getPersistedLayerSnapshot(PERSONAL_LAYER).entities
+            .map((entry) => entry.id),
+        [pending.id]
+    );
+});
+
+test('a failed release write retains a mid-flight completion and schedules retry', async () => {
+    const harness = createHarness();
+    const nextLayer = PERSONAL_LAYER + 1;
+    harness.addEntity(makeEntity('release-existing'));
+    const pending = harness.addEntity(makeEntity('release-failure-file', 'core:file', {
+        name: 'retry.bin',
+        hash: 'd'.repeat(64),
+        size: 101,
+        mimeType: 'application/octet-stream'
+    }), { tracked: false });
+    harness.manager.registerPendingEntity(pending.id);
+    harness.manager.layerInfo.set(nextLayer, {
+        id: nextLayer,
+        name: 'Next Layer',
+        owner: OWNER_KEY,
+        spaceId: 'studio',
+        created: 12346
+    });
+
+    let failFirstSave;
+    let markFirstSaveStarted;
+    const firstSaveGate = new Promise((resolve) => { failFirstSave = resolve; });
+    const firstSaveStarted = new Promise((resolve) => { markFirstSaveStarted = resolve; });
+    harness.grid.modules.get('core.storage').api.saveFile = async () => {
+        markFirstSaveStarted();
+        await firstSaveGate;
+        throw new Error('disk unavailable');
+    };
+    let retrySchedules = 0;
+    harness.manager._schedulePersist = () => { retrySchedules++; };
+
+    const switching = harness.manager.switchLayer(nextLayer);
+    await firstSaveStarted;
+    assert.equal(harness.manager.commitPendingEntity(pending.id), true);
+    failFirstSave();
+    await assert.rejects(switching, /disk unavailable/);
+
+    assert.ok(retrySchedules >= 2,
+        'the completion and failed release both retain a persistence retry');
+    assert.equal(harness.manager.activeLayer, PERSONAL_LAYER);
+    assert.equal(harness.manager.layerEntities.get(PERSONAL_LAYER)?.has(pending.id), true);
+    assert.equal(harness.entities.has(pending.id), true);
+    assert.deepEqual(
+        harness.manager._getPersistedLayerSnapshot(PERSONAL_LAYER).entities
+            .map((entry) => entry.id).sort(),
+        ['release-existing', 'release-failure-file']
+    );
+});
+
+test('an inactive pending completion survives an already in-flight persistence write', async () => {
+    const harness = createHarness();
+    const inactiveLayer = PERSONAL_LAYER + 1;
+    const info = {
+        id: inactiveLayer,
+        name: 'Inactive Layer',
+        owner: OWNER_KEY,
+        spaceId: 'studio',
+        created: 12346
+    };
+    harness.manager.layerInfo.set(inactiveLayer, clone(info));
+    harness.manager.persistedState = {
+        version: 1,
+        savedAt: 1,
+        activeLayer: PERSONAL_LAYER,
+        layers: {
+            [inactiveLayer]: {
+                spaceId: 'studio',
+                layerInfo: clone(info),
+                components: [],
+                entities: [makeSavedEntity('existing-inactive')]
+            }
+        }
+    };
+
+    const pending = makeEntity('concurrent-pending-file', 'core:file', {
+        name: 'concurrent.bin',
+        hash: 'c'.repeat(64),
+        size: 99,
+        mimeType: 'application/octet-stream'
+    });
+    harness.entities.set(pending.id, pending);
+    const layerKey = `layer:${inactiveLayer}`;
+    harness.manager.pendingLocalEntities.set(pending.id, {
+        layerId: inactiveLayer,
+        context: { type: 'personal', owner: OWNER_KEY, targetLayer: inactiveLayer },
+        layerKey,
+        generation: 0,
+        ready: false
+    });
+
+    const storage = harness.grid.modules.get('core.storage').api;
+    const saveFile = storage.saveFile.bind(storage);
+    let releaseFirstSave;
+    let markFirstSaveStarted;
+    const firstSaveGate = new Promise((resolve) => { releaseFirstSave = resolve; });
+    const firstSaveStarted = new Promise((resolve) => { markFirstSaveStarted = resolve; });
+    let saveCalls = 0;
+    storage.saveFile = async (filename, content) => {
+        saveCalls++;
+        if (saveCalls === 1) {
+            markFirstSaveStarted();
+            await firstSaveGate;
+        }
+        return await saveFile(filename, content);
+    };
+
+    const firstPersist = harness.manager._persistState();
+    await firstSaveStarted;
+    assert.equal(harness.manager.commitPendingEntity(pending.id), true);
+    const followUpPersist = harness.manager._persistState();
+    releaseFirstSave();
+    await Promise.all([firstPersist, followUpPersist]);
+
+    assert.equal(saveCalls, 2, 'persistence writes are serialized');
+    const expectedIds = ['concurrent-pending-file', 'existing-inactive'];
+    assert.deepEqual(
+        harness.manager._getPersistedLayerSnapshot(inactiveLayer).entities
+            .map((entry) => entry.id).sort(),
+        expectedIds
+    );
+    assert.deepEqual(
+        harness.storageWrites.at(-1).content.layers[inactiveLayer].entities
+            .map((entry) => entry.id).sort(),
+        expectedIds
+    );
+});
+
+test('clearing or replacing a layer invalidates pending ingests and resets its space id', async () => {
+    const clearHarness = createHarness();
+    const clearedLayer = PERSONAL_LAYER + 1;
+    const clearedInfo = {
+        id: clearedLayer,
+        name: 'Clear Me',
+        owner: OWNER_KEY,
+        spaceId: 'old-space',
+        created: 12346
+    };
+    clearHarness.manager.layerInfo.set(clearedLayer, clone(clearedInfo));
+    clearHarness.manager.persistedState = {
+        version: 1,
+        savedAt: 1,
+        activeLayer: PERSONAL_LAYER,
+        layers: {
+            [clearedLayer]: {
+                spaceId: 'old-space',
+                layerInfo: clone(clearedInfo),
+                components: [],
+                entities: [makeSavedEntity('old-object')]
+            }
+        }
+    };
+    const pendingClear = makeEntity('pending-clear', 'core:file');
+    clearHarness.entities.set(pendingClear.id, pendingClear);
+    const layerKey = `layer:${clearedLayer}`;
+    const stalePending = {
+        layerId: clearedLayer,
+        context: { type: 'personal', owner: OWNER_KEY, targetLayer: clearedLayer },
+        layerKey,
+        generation: 0,
+        ready: false
+    };
+    clearHarness.manager.pendingLocalEntities.set(pendingClear.id, stalePending);
+
+    await clearHarness.manager.unloadLayer(clearedLayer, { clearPersisted: true });
+
+    assert.equal(clearHarness.manager.layerGenerations.get(layerKey), 1);
+    assert.equal(clearHarness.entities.has(pendingClear.id), false);
+    assert.equal(clearHarness.manager.pendingLocalEntities.has(pendingClear.id), false);
+    assert.equal(clearHarness.manager.listLayers()
+        .find((layer) => layer.id === clearedLayer).spaceId, null);
+
+    const staleCompletion = makeEntity(pendingClear.id, 'core:file');
+    clearHarness.entities.set(staleCompletion.id, staleCompletion);
+    clearHarness.manager.pendingLocalEntities.set(staleCompletion.id, stalePending);
+    assert.equal(clearHarness.manager.commitPendingEntity(staleCompletion.id), true);
+    assert.equal(clearHarness.entities.has(staleCompletion.id), false,
+        'a stale completion after clear is retired');
+    assert.equal(clearHarness.manager.layerEntities.has(clearedLayer), false,
+        'a stale completion cannot recreate the cleared runtime layer');
+
+    await clearHarness.manager._persistState();
+    const clearedSnapshot = clearHarness.storageWrites.at(-1).content.layers[clearedLayer];
+    assert.equal(clearedSnapshot.spaceId, null);
+    assert.equal(clearedSnapshot.layerInfo.spaceId, null);
+    assert.deepEqual(clearedSnapshot.entities, []);
+
+    const reloadHarness = createHarness();
+    reloadHarness.grid.modules.get('core.storage').api.readFile = async (filename) => (
+        filename === 'space_state.json'
+            ? clone(clearHarness.storageWrites.at(-1).content)
+            : null
+    );
+    const reloaded = new SpaceManager(reloadHarness.grid);
+    await reloaded._loadPersistedState();
+    assert.equal(reloaded.listLayers().find((layer) => layer.id === clearedLayer).spaceId, null,
+        'the cleared space id stays absent after a manager restart');
+
+    const replaceHarness = createHarness();
+    const pendingReplace = replaceHarness.addEntity(makeEntity('pending-replace', 'core:file'), {
+        tracked: false
+    });
+    replaceHarness.manager.registerPendingEntity(pendingReplace.id);
+    const staleReplacementPending = clone(
+        replaceHarness.manager.pendingLocalEntities.get(pendingReplace.id)
+    );
+    replaceHarness.manager.register('replacement', {
+        name: 'Replacement',
+        entities: []
+    });
+
+    assert.equal(await replaceHarness.manager.load('replacement', PERSONAL_LAYER), true);
+    assert.equal(replaceHarness.entities.has(pendingReplace.id), false);
+    assert.equal(replaceHarness.manager.pendingLocalEntities.has(pendingReplace.id), false);
+    assert.equal(replaceHarness.manager.layerInfo.get(PERSONAL_LAYER).spaceId, 'replacement');
+    assert.ok(
+        replaceHarness.manager.layerGenerations.get(staleReplacementPending.layerKey)
+            > staleReplacementPending.generation
+    );
+
+    const lateReplacement = makeEntity(pendingReplace.id, 'core:file');
+    replaceHarness.entities.set(lateReplacement.id, lateReplacement);
+    replaceHarness.manager.pendingLocalEntities.set(lateReplacement.id, staleReplacementPending);
+    assert.equal(replaceHarness.manager.commitPendingEntity(lateReplacement.id), true);
+    assert.equal(replaceHarness.entities.has(lateReplacement.id), false,
+        'a stale completion cannot populate the replacement layer');
+    assert.deepEqual(replaceHarness.manager._snapshotLayer(PERSONAL_LAYER).entities, []);
+});
+
 test('loading a space into an inactive personal layer stages objects without instantiating them', async () => {
     const harness = createHarness();
     const nextLayer = PERSONAL_LAYER + 1;

@@ -9,7 +9,8 @@ export class StorageManager {
         this.legacyNamespace = profile ? `${namespace}-${profile}` : namespace;
         this.profileSession = profileSession || window.gridProfileSession || null;
         this.profileManager = profileManager;
-        this.profileId = String(this.profileSession?.profileId || '').replace(/[^a-zA-Z0-9]/g, '');
+        this.profileSessionId = String(this.profileSession?.profileId || '');
+        this.profileId = this.profileSessionId.replace(/[^a-zA-Z0-9]/g, '');
         this.legacyFiles = this.profileSession?.legacyFiles === true;
         this.namespace = this.profileId
             ? `${namespace}-profile-${this.profileId}`
@@ -183,9 +184,18 @@ export class StorageManager {
             if (removed?.error) return false;
         }
 
+        if (this.profileManager?.completeLegacyFileMigration) {
+            try {
+                const completed = await this.profileManager.completeLegacyFileMigration(
+                    this.profileSessionId);
+                if (completed !== true) return false;
+            } catch (error) {
+                console.warn('[Storage] Could not finalize legacy profile migration:', error);
+                return false;
+            }
+        }
         this.legacyFiles = false;
         if (this.profileSession) this.profileSession.legacyFiles = false;
-        await this.profileManager?.completeLegacyFileMigration?.(this.profileId);
         return true;
     }
 

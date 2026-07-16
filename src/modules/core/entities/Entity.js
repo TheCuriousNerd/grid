@@ -57,6 +57,12 @@ export function getEntityPersistenceTransform(entity) {
     return entity?.[PERSISTENCE_TRANSFORM_OVERRIDE]?.transform || entity || null;
 }
 
+export function reconcileEntityPersistenceTransform(entity) {
+    const owner = entity?.[PERSISTENCE_TRANSFORM_OVERRIDE]?.owner;
+    if (typeof owner?.reconcilePersistenceTransform !== 'function') return false;
+    return owner.reconcilePersistenceTransform() === true;
+}
+
 function parentAttachmentOwnsMeshTransform(entity) {
     if (entity?._suspendParentAttachment === true) return false;
     const components = entity?.data?.components;

@@ -539,7 +539,10 @@ async function invokeTransfer(grid, method, entityId, manifest, options) {
     if (typeof fn !== 'function') throw new Error(`${method} is not available yet`);
     let result;
     if (method === 'requestTransfer') {
-        result = await fn(entityId, manifest?.owner || manifest?.provider || null, options);
+        result = await fn(entityId, manifest?.owner || manifest?.provider || null, {
+            ...(options || {}),
+            manifest
+        });
     } else {
         result = await fn(entityId);
     }
@@ -824,11 +827,12 @@ function fallbackSpaceFiles(grid) {
         .map((entity) => ({ entityId: entity.id, ...entity.data }));
 }
 
-function normalizeSpaceFile(row = {}) {
+export function normalizeSpaceFile(row = {}) {
     const manifest = row.manifest || row.data || row;
     return {
         raw: row,
         id: row.entityId || row.fileId || row.id || manifest.entityId || manifest.fileId || manifest.id,
+        detailsId: row.detailsId || manifest.detailsId || null,
         name: row.name || manifest.name || 'Untitled file',
         size: firstNumber(row.size, manifest.size),
         owner: row.owner || manifest.owner || null,
@@ -872,9 +876,10 @@ function compactFileRow(grid, file, transfer) {
     const actions = document.createElement('div');
     actions.className = 'file-data-row-actions';
     const details = button('Details', 'Open this file’s Properties Data tab', () => {
-        grid.modules.emit('file:show-data', { entityId: file.id });
+        grid.modules.emit('file:show-data', { entityId: file.detailsId || file.id });
     });
-    details.disabled = !grid.modules.get('core.entities')?.api?.get?.(file.id);
+    details.disabled = !grid.modules.get('core.entities')?.api
+        ?.get?.(file.detailsId || file.id);
     actions.appendChild(details);
     if (!isAvailable(transfer) && ![
         'preparing', 'downloading', 'transferring', 'queued', 'verifying'
@@ -983,7 +988,7 @@ function createSpaceFilesPane(grid) {
         const pageSnapshots = await Promise.all(pageRows.map(async ({ file, transfer }) => {
             if (typeof api?.getTransferSnapshot !== 'function' || !file.id) return transfer;
             try {
-                const live = await api.getTransferSnapshot(file.id);
+                const live = await api.getTransferSnapshot(file.id, file);
                 if (live) file.transfer = live;
                 return normalizeTransfer(live || file.transfer || {}, file);
             } catch (error) {

@@ -415,8 +415,8 @@ export default {
             return await this.manager.maybeAutoDownload(fileId);
         },
 
-        getTransferSnapshot(fileId) {
-            return this.manager.getTransferSnapshot(fileId);
+        getTransferSnapshot(fileId, manifest = null) {
+            return this.manager.getTransferSnapshot(fileId, manifest);
         },
 
         async getAuthoritativeFileSize(fileId, meta = null) {
