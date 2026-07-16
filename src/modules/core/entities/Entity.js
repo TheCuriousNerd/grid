@@ -3,6 +3,7 @@ import { splitSerializedColor } from '../../../core/color.js';
 
 export const DEFAULT_OBJECT_ROTATION_SPEED = 60;
 export const MAX_OBJECT_ROTATION_SPEED = 1440;
+const PERSISTENCE_TRANSFORM_OVERRIDE = Symbol.for('grid.entity.persistenceTransformOverride');
 
 export function normalizeObjectRotationSpeed(value) {
     const numeric = Number(value);
@@ -13,6 +14,47 @@ export function normalizeObjectRotationSpeed(value) {
 function finiteTransformNumber(value, fallback) {
     const numeric = Number(value);
     return Number.isFinite(numeric) ? numeric : fallback;
+}
+
+function persistenceVector(value, fallback) {
+    return {
+        x: finiteTransformNumber(value?.x, fallback?.x ?? 0),
+        y: finiteTransformNumber(value?.y, fallback?.y ?? 0),
+        z: finiteTransformNumber(value?.z, fallback?.z ?? 0)
+    };
+}
+
+export function setEntityPersistenceTransform(entity, owner, transform) {
+    if (!entity || !owner || !transform) return false;
+    const fallback = {
+        position: entity.position,
+        rotation: entity.rotation,
+        scale: entity.scale
+    };
+    Object.defineProperty(entity, PERSISTENCE_TRANSFORM_OVERRIDE, {
+        configurable: true,
+        writable: true,
+        value: {
+            owner,
+            transform: {
+                position: persistenceVector(transform.position, fallback.position),
+                rotation: persistenceVector(transform.rotation, fallback.rotation),
+                scale: persistenceVector(transform.scale, fallback.scale)
+            }
+        }
+    });
+    return true;
+}
+
+export function clearEntityPersistenceTransform(entity, owner) {
+    const current = entity?.[PERSISTENCE_TRANSFORM_OVERRIDE];
+    if (!current || current.owner !== owner) return false;
+    delete entity[PERSISTENCE_TRANSFORM_OVERRIDE];
+    return true;
+}
+
+export function getEntityPersistenceTransform(entity) {
+    return entity?.[PERSISTENCE_TRANSFORM_OVERRIDE]?.transform || entity || null;
 }
 
 function parentAttachmentOwnsMeshTransform(entity) {

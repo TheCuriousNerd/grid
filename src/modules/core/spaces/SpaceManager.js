@@ -1,5 +1,8 @@
 import { normalizeAnimationSpeed } from '../files/FileTypeSupport.js';
-import { normalizeObjectRotationSpeed } from '../entities/Entity.js';
+import {
+    getEntityPersistenceTransform,
+    normalizeObjectRotationSpeed
+} from '../entities/Entity.js';
 
 // Special layer IDs.
 const PLAZA_LAYER = -1;
@@ -842,12 +845,7 @@ export class SpaceManager {
         // 1. Unload existing content at this layer
         await this.unloadLayer(layer);
 
-        // 2. Initialize layer tracking
-        this.layers.set(layer, id);
-        this.layerEntities.set(layer, new Set());
-        this.layerComponents.set(layer, this._cloneComponentRecords(definition.components, []));
-
-        // 2b. Set up layer metadata if not already present
+        // 2. Set up layer metadata if not already present
         if (!this.layerInfo.has(layer)) {
             const users = this.grid.modules.get('core.users');
             const currentUser = users?.api?.getCurrentUser?.();
@@ -877,10 +875,54 @@ export class SpaceManager {
                 });
             }
         }
+        const info = this.layerInfo.get(layer);
+        if (info) info.spaceId = id;
 
-        // 3. Spawn new entities
-        const entitiesModule = this.grid.modules.get('core.entities');
         const isLayerActive = (layer === this.activeLayer);
+        const components = this._cloneComponentRecords(definition.components, []);
+
+        // Loading a definition into an inactive personal layer should update
+        // its durable snapshot, not create a second hidden scene. The objects
+        // are instantiated only when the user switches to that layer.
+        if (layer >= 0 && !isLayerActive) {
+            if (!this.persistedState || typeof this.persistedState !== 'object') {
+                this.persistedState = {
+                    version: 1,
+                    savedAt: Date.now(),
+                    activeLayer: this.activeLayer,
+                    layers: {}
+                };
+            }
+            if (!this.persistedState.layers || typeof this.persistedState.layers !== 'object') {
+                this.persistedState.layers = {};
+            }
+            const entities = (definition.entities || []).map((entityDef) => {
+                const data = this._cloneJSON(entityDef.data || {});
+                const entityId = typeof data.id === 'string' && data.id
+                    ? data.id
+                    : crypto.randomUUID();
+                data.id = entityId;
+                return { id: entityId, type: entityDef.type, data };
+            });
+            this.persistedState.layers[layer] = {
+                spaceId: id,
+                layerInfo: this._cloneJSON(info || null),
+                components,
+                entities
+            };
+            this.persistedState.savedAt = Date.now();
+            this.grid.modules.emit('space:components-changed', { layerId: layer, components: [] });
+            this._schedulePersist();
+            return true;
+        }
+
+        // 3. Initialize active/special layer runtime tracking.
+        this.layers.set(layer, id);
+        this.layerEntities.set(layer, new Set());
+        this.layerComponents.set(layer, components);
+
+        // 4. Spawn new entities
+        const entitiesModule = this.grid.modules.get('core.entities');
 
         if (definition.entities && entitiesModule) {
             this._syncSuspendDepth++;
@@ -902,7 +944,7 @@ export class SpaceManager {
             }
         }
 
-        // 4. Update state (if active layer, notify)
+        // 5. Update state (if active layer, notify)
         if (isLayerActive) {
             this.grid.modules.emit('space:loaded', {
                 id,
@@ -970,10 +1012,16 @@ export class SpaceManager {
 
         console.log(`Switching to layer ${layerId}`);
         const previousLayer = this.activeLayer;
-        this.activeLayer = layerId;
 
-        // Toggle visibility
-        this._setLayerVisibility(previousLayer, false);
+        // Personal layers are durable snapshots, not a hidden second scene.
+        // Capture and flush the layer while its live objects still exist, then
+        // release their meshes, media, component runtimes, and update work.
+        if (previousLayer >= 0) {
+            await this._releaseLayerRuntime(previousLayer);
+        } else {
+            this._setLayerVisibility(previousLayer, false);
+        }
+        this.activeLayer = layerId;
 
         if (this.layerEntities.has(layerId)) {
             this._setLayerVisibility(layerId, true);
@@ -1036,13 +1084,13 @@ export class SpaceManager {
     async loadPlaza() {
         console.log('[Spaces] Loading Plaza...');
 
+        const previousActiveLayer = this.activeLayer;
         if (this.activeLayer === VISITING_LAYER) {
             await this.unloadLayer(VISITING_LAYER);
-        }
-
-        // Hide current layer entities first
-        if (this.activeLayer !== PLAZA_LAYER) {
-            this._setLayerVisibility(this.activeLayer, false);
+        } else if (this.activeLayer >= 0) {
+            await this._releaseLayerRuntime(this.activeLayer);
+        } else if (this.activeLayer !== PLAZA_LAYER) {
+            await this.unloadLayer(this.activeLayer);
         }
 
         // Set activeLayer BEFORE loading so entities are spawned visible
@@ -1065,6 +1113,7 @@ export class SpaceManager {
         this._refreshPendingEntityVisibility();
 
         this.grid.modules.emit('context:changed', this.context);
+        if (previousActiveLayer >= 0) this._schedulePersist();
         return true;
     }
 
@@ -1174,6 +1223,10 @@ export class SpaceManager {
                 // Hide the current context only after the signed snapshot has
                 // passed all non-destructive validation.
                 const previousActiveLayer = this.activeLayer;
+                if (previousActiveLayer >= 0) {
+                    this._stagePersistedLayerSnapshot(previousActiveLayer);
+                    await this._persistState();
+                }
                 this._setLayerVisibility(previousActiveLayer, false);
                 this.activeLayer = VISITING_LAYER;
                 const replaced = await this._replaceLayerTransaction(normalized, VISITING_LAYER, {
@@ -1188,6 +1241,10 @@ export class SpaceManager {
                     this.activeLayer = previousActiveLayer;
                     this._setLayerVisibility(previousActiveLayer, true);
                     return false;
+                }
+
+                if (previousActiveLayer !== VISITING_LAYER) {
+                    await this.unloadLayer(previousActiveLayer);
                 }
 
                 const spaceId = remapped.snapshot.spaceId || null;
@@ -1245,13 +1302,17 @@ export class SpaceManager {
     async loadPersonalLayer(layerId = 0) {
         console.log(`[Spaces] Loading personal layer ${layerId}...`);
 
-        if (this.activeLayer === VISITING_LAYER) {
-            await this.unloadLayer(VISITING_LAYER);
+        const previousActiveLayer = this.activeLayer;
+        if (previousActiveLayer === layerId && this.layerEntities.has(layerId)) {
+            this._setLayerVisibility(layerId, true);
+            return true;
         }
-
-        // Hide current layer entities
-        if (this.activeLayer !== layerId) {
-            this._setLayerVisibility(this.activeLayer, false);
+        if (previousActiveLayer !== layerId) {
+            if (previousActiveLayer >= 0) {
+                await this._releaseLayerRuntime(previousActiveLayer);
+            } else {
+                await this.unloadLayer(previousActiveLayer);
+            }
         }
 
         // Set activeLayer BEFORE loading so entities are spawned visible
@@ -2259,21 +2320,22 @@ export class SpaceManager {
 
     _serializeEntity(entity) {
         const data = JSON.parse(JSON.stringify(entity.data || {}));
+        const persistenceTransform = getEntityPersistenceTransform(entity);
         data.id = entity.id;
         data.position = {
-            x: entity.position.x,
-            y: entity.position.y,
-            z: entity.position.z
+            x: persistenceTransform.position.x,
+            y: persistenceTransform.position.y,
+            z: persistenceTransform.position.z
         };
         data.rotation = {
-            x: entity.rotation.x,
-            y: entity.rotation.y,
-            z: entity.rotation.z
+            x: persistenceTransform.rotation.x,
+            y: persistenceTransform.rotation.y,
+            z: persistenceTransform.rotation.z
         };
         data.scale = {
-            x: entity.scale.x,
-            y: entity.scale.y,
-            z: entity.scale.z
+            x: persistenceTransform.scale.x,
+            y: persistenceTransform.scale.y,
+            z: persistenceTransform.scale.z
         };
 
         return {
@@ -2318,6 +2380,46 @@ export class SpaceManager {
             components: this.getSpaceComponents(layerId),
             entities
         };
+    }
+
+    _stagePersistedLayerSnapshot(layerId) {
+        if (!Number.isSafeInteger(layerId) || layerId < 0 || !this.layerEntities.has(layerId)) {
+            return false;
+        }
+        if (!this.persistedState || typeof this.persistedState !== 'object') {
+            this.persistedState = {
+                version: 1,
+                savedAt: Date.now(),
+                activeLayer: layerId,
+                layers: {}
+            };
+        }
+        if (!this.persistedState.layers || typeof this.persistedState.layers !== 'object') {
+            this.persistedState.layers = {};
+        }
+
+        const snapshot = this._snapshotLayer(layerId);
+        this.persistedState.layers[layerId] = {
+            spaceId: snapshot.spaceId,
+            layerInfo: snapshot.layerInfo,
+            components: snapshot.components,
+            entities: snapshot.entities
+        };
+        this.persistedState.savedAt = Date.now();
+        return true;
+    }
+
+    async _releaseLayerRuntime(layerId) {
+        if (!this.layerEntities.has(layerId)) return false;
+        if (layerId >= 0) {
+            this._stagePersistedLayerSnapshot(layerId);
+            // Switching should never depend on the debounce firing before a
+            // crash or app exit. Flush while the authoritative live objects are
+            // still available, then let later writes update the active layer.
+            await this._persistState();
+        }
+        await this.unloadLayer(layerId);
+        return true;
     }
 
     _cloneJSON(value) {
