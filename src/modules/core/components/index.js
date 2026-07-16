@@ -516,6 +516,11 @@ export default {
             return this.api.getComponentStatus(rawTarget, componentId);
         },
 
+        getComponentRuntimeState(rawTarget, componentId) {
+            const target = normalizeTarget(rawTarget, this.grid);
+            return target ? this.runtime.getEditorState(target, componentId) : null;
+        },
+
         attachObject(object) {
             return this.runtime.attachObject(object);
         },

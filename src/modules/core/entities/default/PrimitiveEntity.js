@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { splitSerializedColor } from '../../../../core/color.js';
 import { Entity } from '../Entity.js';
 
 const PALETTE = [0x00ff88, 0xff5555, 0x5599ff, 0xffcc00, 0xcc66ff, 0x00ccff];
@@ -27,8 +28,20 @@ export class PrimitiveEntity extends Entity {
             this.data.color = PALETTE[Math.floor(Math.random() * PALETTE.length)];
         }
 
+        const rawColor = this.data.color;
+        const color = typeof rawColor === 'string'
+            ? splitSerializedColor(rawColor, '#00ff88')
+            : splitSerializedColor(`#${(rawColor >>> 0).toString(16).padStart(6, '0')}`, '#00ff88');
+        const rawOpacity = this.data.opacity;
+        const storedOpacity = Number(rawOpacity);
+        const opacity = rawOpacity !== null && rawOpacity !== undefined
+            && Number.isFinite(storedOpacity)
+            ? Math.min(1, Math.max(0, storedOpacity))
+            : color.alpha;
         const material = new THREE.MeshBasicMaterial({
-            color: this.data.color,
+            color: color.rgb,
+            transparent: opacity < 1,
+            opacity,
             wireframe: this.data.wireframe !== false
         });
 

@@ -1,3 +1,8 @@
+import {
+    serializeColor,
+    splitSerializedColor
+} from '../../../core/color.js';
+
 const ACTION_TYPES = [
     ['play-audio', 'Play audio'],
     ['pause-audio', 'Pause audio'],
@@ -85,6 +90,8 @@ function optionEntries(schema = {}) {
 }
 
 function fieldType(schema = {}, value) {
+    if (schema.editor === 'direction3d' || schema.control === 'direction3d') return 'direction3d';
+    if (schema.editor === 'range-number' || schema.control === 'range-number') return 'range-number';
     if (schema.editor === 'json' || schema.control === 'json') return 'json';
     if (schema.type === 'actions' || schema.editor === 'actions' || schema.control === 'actions') return 'actions';
     if (schema.type === 'asset' || schema.format === 'asset' || schema.editor === 'asset' || schema.control === 'asset') return 'asset';
@@ -93,6 +100,29 @@ function fieldType(schema = {}, value) {
     if (typeof value === 'boolean') return 'boolean';
     if (typeof value === 'number') return 'number';
     return 'string';
+}
+
+export function yawPitchFromDirection(x = 0, y = 0, z = 1) {
+    const vector = [Number(x), Number(y), Number(z)];
+    if (!vector.every(Number.isFinite) || Math.hypot(...vector) < 1e-8) {
+        return { yaw: 0, pitch: 0 };
+    }
+    const length = Math.hypot(...vector);
+    return {
+        yaw: Math.atan2(vector[0], vector[2]) * 180 / Math.PI,
+        pitch: Math.asin(Math.max(-1, Math.min(1, vector[1] / length))) * 180 / Math.PI
+    };
+}
+
+export function directionFromYawPitch(yaw = 0, pitch = 0) {
+    const yawRadians = Number(yaw) * Math.PI / 180;
+    const pitchRadians = Number(pitch) * Math.PI / 180;
+    const horizontal = Math.cos(pitchRadians);
+    return {
+        x: Math.sin(yawRadians) * horizontal,
+        y: Math.sin(pitchRadians),
+        z: Math.cos(yawRadians) * horizontal
+    };
 }
 
 function fieldIsVisible(schema = {}, properties = {}) {
@@ -104,6 +134,17 @@ function fieldIsVisible(schema = {}, properties = {}) {
     }
     if (Array.isArray(condition.oneOf)) return condition.oneOf.includes(current);
     return true;
+}
+
+function runtimeControlIsVisible(descriptor = {}, properties = {}, component = null) {
+    if (typeof descriptor.visibleWhen === 'function') {
+        try {
+            return descriptor.visibleWhen(properties, component) !== false;
+        } catch {
+            return false;
+        }
+    }
+    return fieldIsVisible(descriptor, properties);
 }
 
 function statusMessages(value) {
@@ -164,11 +205,25 @@ function formatBytes(bytes) {
     return `${value >= 10 ? value.toFixed(0) : value.toFixed(1)} ${units[unit]}`;
 }
 
+export function formatMediaTime(value, { unknown = '--:--' } = {}) {
+    if (value === null || value === undefined || value === '') return unknown;
+    const seconds = Number(value);
+    if (!Number.isFinite(seconds) || seconds < 0) return unknown;
+    const totalSeconds = Math.floor(seconds);
+    const hours = Math.floor(totalSeconds / 3600);
+    const minutes = Math.floor((totalSeconds % 3600) / 60);
+    const remainder = totalSeconds % 60;
+    return hours > 0
+        ? `${hours}:${String(minutes).padStart(2, '0')}:${String(remainder).padStart(2, '0')}`
+        : `${minutes}:${String(remainder).padStart(2, '0')}`;
+}
+
 /**
  * Registry-driven editor shared by object and space inspectors.
  *
- * The editor knows only the public core.components API. Runtime objects,
- * playback state and unsupported component records never become editor state.
+ * The editor knows only the public core.components API. Runtime objects never
+ * cross that boundary; optional runtime controls receive cloned, transient
+ * inspector state (for example playback time) that is never persisted.
  */
 export class ComponentEditor {
     constructor(grid, {
@@ -254,6 +309,36 @@ export class ComponentEditor {
             .ce-checkbox { justify-self:start;accent-color:#6366f1; }
             .ce-color { box-sizing:border-box;width:100%;height:32px;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:#111827;padding:3px;cursor:pointer; }
             .ce-color:disabled { opacity:.45;cursor:not-allowed; }
+            .ce-color-control { display:grid;grid-template-columns:minmax(56px,.65fr) auto minmax(70px,1fr) 50px;gap:5px;align-items:center;min-width:0; }
+            .ce-alpha-label { color:#94a3b8;font-size:11px; }
+            .ce-alpha-range { width:100%;accent-color:#818cf8; }
+            .ce-alpha-number { box-sizing:border-box;width:100%;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:#111827;color:#f8fafc;padding:6px 4px;font:inherit;text-align:right; }
+            .ce-range-number { display:grid;grid-template-columns:minmax(100px,1fr) 76px;gap:7px;align-items:center;min-width:0; }
+            .ce-range-number input[type="range"] { width:100%;accent-color:#818cf8; }
+            .ce-direction-control { display:flex;flex-direction:column;gap:7px;min-width:0;padding:7px;border:1px solid rgba(129,140,248,.2);border-radius:7px;background:rgba(15,23,42,.55); }
+            .ce-direction-preview { position:relative;height:76px;border-radius:6px;overflow:hidden;background:radial-gradient(circle at 50% 50%,rgba(99,102,241,.18),rgba(2,6,23,.76));border:1px solid rgba(255,255,255,.08);perspective:180px; }
+            .ce-direction-axis { position:absolute;left:50%;top:50%;width:66%;height:1px;transform-origin:50% 50%;opacity:.48; }
+            .ce-direction-axis::after { content:attr(data-axis);position:absolute;right:-10px;top:-6px;font:8px/1 ui-monospace,SFMono-Regular,Menlo,monospace; }
+            .ce-direction-axis.x { background:linear-gradient(90deg,rgba(248,113,113,.16),rgba(248,113,113,.8));transform:translate(-50%,-50%) rotate(21deg);color:#f87171; }
+            .ce-direction-axis.y { background:linear-gradient(90deg,rgba(74,222,128,.16),rgba(74,222,128,.8));transform:translate(-50%,-50%) rotate(-90deg);color:#4ade80; }
+            .ce-direction-axis.z { background:linear-gradient(90deg,rgba(96,165,250,.16),rgba(96,165,250,.8));transform:translate(-50%,-50%) rotate(154deg);color:#60a5fa; }
+            .ce-direction-origin { position:absolute;left:50%;top:50%;width:6px;height:6px;border:1px solid rgba(255,255,255,.7);border-radius:50%;background:#111827;transform:translate(-50%,-50%);box-shadow:0 0 6px rgba(255,255,255,.28); }
+            .ce-direction-arrow { position:absolute;left:50%;top:50%;width:29px;height:3px;border-radius:3px;background:#facc15;transform-origin:0 50%;box-shadow:0 0 7px rgba(250,204,21,.72); }
+            .ce-direction-arrow::before { content:"";position:absolute;right:-5px;top:-4px;border-top:5px solid transparent;border-bottom:5px solid transparent;border-left:8px solid #facc15; }
+            .ce-direction-readout { position:absolute;right:6px;bottom:4px;color:#94a3b8;font-size:9px;font-variant-numeric:tabular-nums; }
+            .ce-direction-sliders { display:grid;grid-template-columns:48px 1fr 42px;gap:5px;align-items:center;color:#94a3b8;font-size:9px; }
+            .ce-direction-sliders input[type="range"] { width:100%;accent-color:#818cf8; }
+            .ce-direction-vector { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px; }
+            .ce-direction-axis-input { display:grid;grid-template-columns:13px 1fr;align-items:center;gap:3px;color:#64748b;font-size:9px; }
+            .ce-direction-vector input { min-width:0;box-sizing:border-box;width:100%;border:1px solid rgba(255,255,255,.13);border-radius:5px;background:#111827;color:#f8fafc;padding:5px;font:inherit; }
+            .ce-runtime-controls { display:flex;flex-direction:column;gap:7px;padding-top:2px; }
+            .ce-time-progress { display:flex;flex-direction:column;gap:5px;padding:7px 8px;border:1px solid rgba(129,140,248,.2);border-radius:7px;background:rgba(15,23,42,.55); }
+            .ce-time-progress-head { display:flex;align-items:center;justify-content:space-between;gap:8px; }
+            .ce-time-progress-label { color:#cbd5e1;font-size:11px; }
+            .ce-time-progress-time { color:#94a3b8;font:10px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace;font-variant-numeric:tabular-nums;white-space:nowrap; }
+            .ce-time-progress input[type="range"] { width:100%;margin:0;accent-color:#818cf8;cursor:pointer; }
+            .ce-time-progress input[type="range"]:disabled { cursor:not-allowed; }
+            .ce-time-progress-state { min-height:12px;color:#64748b;font-size:9px; }
             .ce-asset-control { display:flex;flex-direction:column;gap:6px;min-width:0; }
             .ce-asset-current { display:flex;align-items:center;justify-content:space-between;gap:6px;min-width:0; }
             .ce-asset-name { min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e2e8f0; }
@@ -743,7 +828,9 @@ export class ComponentEditor {
         };
         const entries = descriptorEntries(definition).filter(([, schema]) =>
             fieldIsVisible(schema, visibleProperties));
-        if (!entries.length) {
+        const runtimeControls = asArray(definition.runtimeControls).filter((descriptor) =>
+            runtimeControlIsVisible(descriptor, visibleProperties, component));
+        if (!entries.length && !runtimeControls.length) {
             const empty = document.createElement('div');
             empty.className = 'ce-empty';
             empty.textContent = 'This component has no editable properties.';
@@ -751,6 +838,15 @@ export class ComponentEditor {
         }
         for (const [key, schema] of entries) {
             body.appendChild(this._buildField(component, definition, key, schema, components));
+        }
+        if (runtimeControls.length) {
+            const runtime = document.createElement('div');
+            runtime.className = 'ce-runtime-controls';
+            for (const descriptor of runtimeControls) {
+                const control = this._buildRuntimeControl(component, descriptor);
+                if (control) runtime.appendChild(control);
+            }
+            if (runtime.children.length) body.appendChild(runtime);
         }
         card.appendChild(body);
         return card;
@@ -799,12 +895,16 @@ export class ComponentEditor {
             control.disabled = this.readOnly;
             control.addEventListener('change', () => this._setProperty(component, key, control.checked));
         } else if (type === 'color') {
-            control = document.createElement('input');
-            control.type = 'color';
-            control.className = 'ce-color';
-            control.value = /^#[0-9a-f]{6}$/i.test(String(value || '')) ? value : '#000000';
-            control.disabled = this.readOnly;
-            control.addEventListener('change', () => this._setProperty(component, key, control.value));
+            control = this._buildColorControl(
+                value,
+                (nextValue) => this._setProperty(component, key, nextValue)
+            );
+        } else if (type === 'range-number') {
+            control = this._buildRangeNumberControl(value, schema, (nextValue) => {
+                this._setProperty(component, key, nextValue);
+            });
+        } else if (type === 'direction3d') {
+            control = this._buildDirectionControl(component, schema);
         } else if (type === 'number' || type === 'integer') {
             control = document.createElement('input');
             control.type = 'number';
@@ -873,6 +973,244 @@ export class ComponentEditor {
         return field;
     }
 
+    _buildColorControl(value, onChange) {
+        const color = splitSerializedColor(value, '#000000');
+        const container = document.createElement('span');
+        container.className = 'ce-color-control';
+        const picker = document.createElement('input');
+        picker.type = 'color';
+        picker.className = 'ce-color';
+        picker.value = color.rgb;
+        picker.disabled = this.readOnly;
+        picker.setAttribute('aria-label', 'Color');
+        const alphaLabel = document.createElement('span');
+        alphaLabel.className = 'ce-alpha-label';
+        alphaLabel.textContent = 'α';
+        alphaLabel.title = 'Alpha';
+        const alphaRange = document.createElement('input');
+        alphaRange.type = 'range';
+        alphaRange.className = 'ce-alpha-range';
+        alphaRange.min = '0';
+        alphaRange.max = '100';
+        alphaRange.step = '1';
+        alphaRange.value = String(Math.round(color.alpha * 100));
+        alphaRange.disabled = this.readOnly;
+        alphaRange.setAttribute('aria-label', 'Color alpha percent');
+        const alphaNumber = document.createElement('input');
+        alphaNumber.type = 'number';
+        alphaNumber.className = 'ce-alpha-number';
+        alphaNumber.min = '0';
+        alphaNumber.max = '100';
+        alphaNumber.step = '1';
+        alphaNumber.value = alphaRange.value;
+        alphaNumber.disabled = this.readOnly;
+        alphaNumber.setAttribute('aria-label', 'Color alpha percent');
+        alphaNumber.title = 'Alpha %';
+        const emit = () => {
+            const percent = Math.min(100, Math.max(0, Number(alphaNumber.value) || 0));
+            onChange(serializeColor(picker.value, percent / 100));
+        };
+        picker.addEventListener('change', emit);
+        alphaRange.addEventListener('input', () => { alphaNumber.value = alphaRange.value; });
+        alphaRange.addEventListener('change', () => {
+            alphaNumber.value = alphaRange.value;
+            emit();
+        });
+        alphaNumber.addEventListener('input', () => {
+            const numeric = Math.min(100, Math.max(0, Number(alphaNumber.value) || 0));
+            alphaRange.value = String(numeric);
+        });
+        alphaNumber.addEventListener('change', () => {
+            const numeric = Math.min(100, Math.max(0, Number(alphaNumber.value) || 0));
+            alphaNumber.value = String(numeric);
+            alphaRange.value = String(numeric);
+            emit();
+        });
+        container.append(picker, alphaLabel, alphaRange, alphaNumber);
+        return container;
+    }
+
+    _buildRangeNumberControl(value, schema, onChange) {
+        const container = document.createElement('span');
+        container.className = 'ce-range-number';
+        const range = document.createElement('input');
+        range.type = 'range';
+        range.min = String(schema.min ?? 0);
+        range.max = String(schema.max ?? 100);
+        range.step = String(schema.step ?? (schema.type === 'integer' ? 1 : 0.1));
+        range.value = Number.isFinite(Number(value)) ? String(value) : range.min;
+        range.disabled = this.readOnly;
+        range.setAttribute('aria-label', `${schema.label || 'Value'} slider`);
+        const number = document.createElement('input');
+        number.type = 'number';
+        number.className = 'ce-input';
+        number.min = range.min;
+        number.max = range.max;
+        number.step = range.step;
+        number.value = range.value;
+        number.disabled = this.readOnly;
+        number.setAttribute('aria-label', `${schema.label || 'Value'} number`);
+        const normalize = (raw) => {
+            const numeric = Number(raw);
+            if (!Number.isFinite(numeric)) return null;
+            const bounded = Math.min(Number(range.max), Math.max(Number(range.min), numeric));
+            return schema.type === 'integer' ? Math.round(bounded) : bounded;
+        };
+        const emit = (raw) => {
+            const next = normalize(raw);
+            if (next === null) return;
+            range.value = String(next);
+            number.value = String(next);
+            onChange(next);
+        };
+        range.addEventListener('input', () => { number.value = range.value; });
+        range.addEventListener('change', () => emit(range.value));
+        number.addEventListener('input', () => {
+            const next = normalize(number.value);
+            if (next !== null) range.value = String(next);
+        });
+        number.addEventListener('change', () => emit(number.value));
+        container.append(range, number);
+        return container;
+    }
+
+    _buildDirectionControl(component, schema) {
+        const keys = Array.isArray(schema.keys) && schema.keys.length === 3
+            ? schema.keys
+            : ['directionX', 'directionY', 'directionZ'];
+        const defaults = schema.defaultDirection || { x: 0, y: 0, z: 1 };
+        const fallbackDirection = [defaults.x, defaults.y, defaults.z].map((value, index) => {
+            const numeric = Number(value);
+            return Number.isFinite(numeric) ? numeric : (index === 2 ? 1 : 0);
+        });
+        if (Math.hypot(...fallbackDirection) < 1e-8) fallbackDirection.splice(0, 3, 0, 0, 1);
+        const read = () => {
+            const values = keys.map((key, index) => {
+                const fallback = fallbackDirection[index];
+                const numeric = Number(component.properties?.[key]);
+                return Number.isFinite(numeric) ? numeric : fallback;
+            });
+            if (Math.hypot(...values) < 1e-8) return [...fallbackDirection];
+            return values;
+        };
+        const container = document.createElement('div');
+        container.className = 'ce-direction-control';
+        const preview = document.createElement('div');
+        preview.className = 'ce-direction-preview';
+        const axisX = document.createElement('span');
+        axisX.className = 'ce-direction-axis x';
+        axisX.setAttribute('data-axis', 'X');
+        const axisY = document.createElement('span');
+        axisY.className = 'ce-direction-axis y';
+        axisY.setAttribute('data-axis', 'Y');
+        const axisZ = document.createElement('span');
+        axisZ.className = 'ce-direction-axis z';
+        axisZ.setAttribute('data-axis', 'Z');
+        const origin = document.createElement('span');
+        origin.className = 'ce-direction-origin';
+        const arrow = document.createElement('span');
+        arrow.className = 'ce-direction-arrow';
+        const readout = document.createElement('span');
+        readout.className = 'ce-direction-readout';
+        preview.append(axisX, axisY, axisZ, origin, arrow, readout);
+
+        const sliderGrid = document.createElement('div');
+        sliderGrid.className = 'ce-direction-sliders';
+        const makeSlider = (labelText, min, max) => {
+            const label = document.createElement('span');
+            label.textContent = labelText;
+            const slider = document.createElement('input');
+            slider.type = 'range';
+            slider.min = String(min);
+            slider.max = String(max);
+            slider.step = '1';
+            slider.disabled = this.readOnly;
+            slider.setAttribute('aria-label', `${labelText} degrees`);
+            const valueLabel = document.createElement('span');
+            sliderGrid.append(label, slider, valueLabel);
+            return { slider, valueLabel };
+        };
+        const yawControl = makeSlider('Yaw', -180, 180);
+        const pitchControl = makeSlider('Pitch', -90, 90);
+
+        const vectorGrid = document.createElement('div');
+        vectorGrid.className = 'ce-direction-vector';
+        const vectorInputs = ['X', 'Y', 'Z'].map((axis) => {
+            const label = document.createElement('span');
+            label.className = 'ce-direction-axis-input';
+            const text = document.createElement('span');
+            text.textContent = axis;
+            const input = document.createElement('input');
+            input.type = 'number';
+            input.min = '-1';
+            input.max = '1';
+            input.step = '0.01';
+            input.disabled = this.readOnly;
+            input.setAttribute('aria-label', `Direction ${axis}`);
+            label.append(text, input);
+            vectorGrid.appendChild(label);
+            return input;
+        });
+
+        const draw = (direction, { updateSliders = true } = {}) => {
+            const [x, y, z] = direction;
+            const angles = yawPitchFromDirection(x, y, z);
+            if (updateSliders) {
+                yawControl.slider.value = String(Math.round(angles.yaw));
+                pitchControl.slider.value = String(Math.round(angles.pitch));
+            }
+            yawControl.valueLabel.textContent = `${Math.round(Number(yawControl.slider.value))}°`;
+            pitchControl.valueLabel.textContent = `${Math.round(Number(pitchControl.slider.value))}°`;
+            vectorInputs.forEach((input, index) => {
+                input.value = Number(direction[index]).toFixed(3).replace(/\.000$/, '');
+            });
+            // Project the normalized vector onto the same isometric X/Y/Z
+            // basis drawn behind it. Unlike a flat yaw arrow, this makes up,
+            // down, toward, and away directions visibly distinct.
+            const length = Math.hypot(x, y, z) || 1;
+            const nx = x / length;
+            const ny = y / length;
+            const nz = z / length;
+            const projectedX = nx * 0.82 - nz * 0.62;
+            const projectedY = nx * 0.32 - ny * 0.95 + nz * 0.30;
+            const projectionLength = Math.hypot(projectedX, projectedY);
+            const angle = Math.atan2(projectedY, projectedX) * 180 / Math.PI;
+            const arrowLength = 0.38 + Math.min(1, projectionLength) * 0.82;
+            const depth = Math.min(1, Math.max(
+                -1,
+                nx * 0.38 + ny * 0.18 + nz * 0.38
+            ));
+            arrow.style.transform = `translateY(-50%) rotate(${angle}deg) scaleX(${arrowLength})`;
+            arrow.style.opacity = String(0.62 + (depth + 1) * 0.16);
+            readout.textContent = `${x.toFixed(2)}, ${y.toFixed(2)}, ${z.toFixed(2)}`;
+        };
+        const commit = (direction) => {
+            const updates = Object.fromEntries(keys.map((key, index) => [key, direction[index]]));
+            this._setProperties(component, updates);
+        };
+        const fromSliders = ({ commitChange = false } = {}) => {
+            const next = directionFromYawPitch(yawControl.slider.value, pitchControl.slider.value);
+            const direction = [next.x, next.y, next.z];
+            draw(direction, { updateSliders: false });
+            if (commitChange) commit(direction);
+        };
+        for (const control of [yawControl.slider, pitchControl.slider]) {
+            control.addEventListener('input', () => fromSliders());
+            control.addEventListener('change', () => fromSliders({ commitChange: true }));
+        }
+        vectorInputs.forEach((input) => input.addEventListener('change', () => {
+            const direction = vectorInputs.map((candidate) => Number(candidate.value));
+            if (!direction.every(Number.isFinite) || Math.hypot(...direction) < 1e-8) return;
+            const length = Math.hypot(...direction);
+            const normalized = direction.map((coordinate) => coordinate / length);
+            draw(normalized);
+            commit(normalized);
+        }));
+        draw(read());
+        container.append(preview, sliderGrid, vectorGrid);
+        return container;
+    }
+
     _scheduleStatusRefresh() {
         if (this._statusTimer || this._destroyed) return;
         const timer = setTimeout(() => {
@@ -888,6 +1226,149 @@ export class ComponentEditor {
         void this._mutate(
             () => this._api().setComponentProperty(this.target, component.id, key, value)
         );
+    }
+
+    _setProperties(component, updates) {
+        void this._mutate(async () => {
+            const results = await Promise.all(Object.entries(updates).map(([key, value]) =>
+                this._api().setComponentProperty(this.target, component.id, key, value)));
+            return results.every((result) => result !== false && result !== null);
+        });
+    }
+
+    _buildRuntimeControl(component, descriptor = {}) {
+        if (descriptor?.type === 'time-progress') {
+            return this._buildTimeProgressControl(component, descriptor);
+        }
+        return null;
+    }
+
+    _buildTimeProgressControl(component, descriptor = {}) {
+        const container = document.createElement('div');
+        container.className = 'ce-time-progress';
+        const header = document.createElement('div');
+        header.className = 'ce-time-progress-head';
+        const label = document.createElement('span');
+        label.className = 'ce-time-progress-label';
+        label.textContent = descriptor.label || 'Playback';
+        const readout = document.createElement('output');
+        readout.className = 'ce-time-progress-time';
+        readout.textContent = '0:00 / --:--';
+        header.append(label, readout);
+
+        const progress = document.createElement('input');
+        progress.type = 'range';
+        progress.min = '0';
+        progress.max = '0';
+        progress.step = '0.01';
+        progress.value = '0';
+        progress.disabled = true;
+        progress.setAttribute('aria-label', `${label.textContent} position`);
+        progress.setAttribute('aria-valuetext', '0:00 of unknown duration');
+
+        const stateText = document.createElement('div');
+        stateText.className = 'ce-time-progress-state';
+        stateText.textContent = 'Media is not loaded';
+        container.append(header, progress, stateText);
+
+        let scrubbing = false;
+        let lastState = null;
+        const stateKey = descriptor.stateKey || 'playback';
+        const updateReadout = (currentTime, duration) => {
+            const current = formatMediaTime(currentTime, { unknown: '0:00' });
+            const total = formatMediaTime(duration);
+            readout.textContent = `${current} / ${total}`;
+            progress.setAttribute(
+                'aria-valuetext',
+                `${current} of ${total === '--:--' ? 'unknown duration' : total}`
+            );
+        };
+        const refresh = () => {
+            let editorState = null;
+            try {
+                editorState = this._api()?.getComponentRuntimeState?.(
+                    this.target,
+                    component.id
+                );
+            } catch {
+                editorState = null;
+            }
+            const playback = editorState?.[stateKey];
+            lastState = playback && typeof playback === 'object' ? playback : null;
+            const available = lastState?.available === true;
+            const currentTime = available && Number.isFinite(Number(lastState.currentTime))
+                ? Math.max(0, Number(lastState.currentTime))
+                : 0;
+            const duration = available
+                && lastState.duration !== null
+                && lastState.duration !== undefined
+                && Number.isFinite(Number(lastState.duration))
+                && Number(lastState.duration) >= 0
+                ? Number(lastState.duration)
+                : null;
+            const seekable = duration !== null && duration > 0
+                && typeof descriptor.action === 'string' && descriptor.action;
+            progress.disabled = !seekable;
+            progress.max = seekable ? String(duration) : '0';
+            if (!scrubbing) progress.value = seekable
+                ? String(Math.min(duration, currentTime))
+                : '0';
+            if (!scrubbing) updateReadout(currentTime, duration);
+            stateText.textContent = !available
+                ? 'Media is not loaded'
+                : duration === null
+                    ? 'Waiting for media duration'
+                    : lastState.ended === true
+                        ? 'Ended'
+                        : lastState.paused === true
+                            ? 'Paused'
+                            : 'Playing';
+        };
+
+        progress.addEventListener('input', () => {
+            scrubbing = true;
+            updateReadout(Number(progress.value), Number(lastState?.duration));
+        });
+        progress.addEventListener('change', async () => {
+            const seconds = Number(progress.value);
+            scrubbing = false;
+            if (!Number.isFinite(seconds) || !descriptor.action) {
+                refresh();
+                return;
+            }
+            try {
+                const result = await this._api()?.invokeComponentAction?.(
+                    component.id,
+                    descriptor.action,
+                    { seconds }
+                );
+                if (result === false || result === null) {
+                    throw new Error('Playback is not ready to seek.');
+                }
+            } catch (error) {
+                const message = error?.message || 'Playback could not be changed.';
+                stateText.textContent = message;
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    message,
+                    2200
+                );
+            }
+            refresh();
+        });
+
+        const schedule = () => {
+            if (this._destroyed) return;
+            const timer = setTimeout(() => {
+                this._timers.delete(timer);
+                if (this._destroyed || !container.isConnected) return;
+                refresh();
+                schedule();
+            }, 250);
+            this._timers.add(timer);
+        };
+        refresh();
+        schedule();
+        return container;
     }
 
     _buildAssetControl(component, key, schema, value) {
@@ -1066,6 +1547,10 @@ export class ComponentEditor {
         if (normalized === 'media-screen') {
             return mime === 'application/pdf' || extension === 'pdf'
                 || mime.startsWith('image/') || MEDIA_SCREEN_IMAGE_EXTENSIONS.has(extension)
+                || mime.startsWith('video/') || MEDIA_SCREEN_VIDEO_EXTENSIONS.has(extension);
+        }
+        if (normalized === 'skybox-media') {
+            return mime.startsWith('image/') || MEDIA_SCREEN_IMAGE_EXTENSIONS.has(extension)
                 || mime.startsWith('video/') || MEDIA_SCREEN_VIDEO_EXTENSIONS.has(extension);
         }
         return mime.startsWith(`${normalized}/`);
@@ -1372,12 +1857,10 @@ export class ComponentEditor {
             control.checked = value === true;
             control.addEventListener('change', () => onChange(control.checked));
         } else if (type === 'color') {
-            control = document.createElement('input');
-            control.type = 'color';
-            control.className = 'ce-color';
-            control.value = /^#[0-9a-f]{6}$/i.test(String(value || '')) ? value : '#000000';
-            control.addEventListener('change', () => onChange(control.value));
-        } else if (type === 'number' || type === 'integer') {
+            return this._buildColorControl(value, onChange);
+        } else if (type === 'range-number') {
+            return this._buildRangeNumberControl(value, schema, onChange);
+        } else if (type === 'number' || type === 'integer' || type === 'direction3d') {
             control = document.createElement('input');
             control.type = 'number';
             control.className = 'ce-input';

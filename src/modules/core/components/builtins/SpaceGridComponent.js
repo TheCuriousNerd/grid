@@ -1,5 +1,11 @@
 import * as THREE from 'three';
-import { DEFAULT_SCENE_GRID } from '../../scene/index.js';
+import {
+    DEFAULT_SCENE_GRID,
+    MAX_SCENE_GRID_SIZE,
+    MAX_SCENE_GRID_TILES,
+    MIN_SCENE_GRID_SIZE,
+    MIN_SCENE_GRID_TILES
+} from '../../scene/index.js';
 
 const DEFAULT_TEXTURE_REPEAT = 1;
 const MAX_TEXTURE_REPEAT = 100;
@@ -221,6 +227,29 @@ export function createSpaceGridComponentDefinition() {
             texture: null
         },
         propertySchema: {
+            size: {
+                type: 'number',
+                editor: 'range-number',
+                label: 'Grid side length',
+                min: MIN_SCENE_GRID_SIZE,
+                max: MAX_SCENE_GRID_SIZE,
+                step: 1,
+                description: 'World-space length of one side; also the diameter in circle mode.'
+            },
+            tileCount: {
+                type: 'integer',
+                editor: 'range-number',
+                label: 'Tiles per side',
+                min: MIN_SCENE_GRID_TILES,
+                max: MAX_SCENE_GRID_TILES,
+                step: 1,
+                description: 'Number of evenly spaced grid tiles across the full diameter or side.'
+            },
+            circular: {
+                type: 'boolean',
+                label: 'Circular floor',
+                description: 'Clips grid lines and floor layers to a circle whose diameter is the side length.'
+            },
             showGrid: {
                 type: 'boolean',
                 label: 'Show grid lines'
@@ -239,7 +268,7 @@ export function createSpaceGridComponentDefinition() {
                 type: 'asset',
                 assetKind: 'image',
                 label: 'Floor texture',
-                description: 'Optional image tiled across the 100 × 100 GRID floor.'
+                description: 'Optional image tiled across the authored GRID floor.'
             },
             textureRepeat: {
                 type: 'integer',

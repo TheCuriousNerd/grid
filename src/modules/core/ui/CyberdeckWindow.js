@@ -1,4 +1,5 @@
 import { ModuleEntity } from './ModuleEntity.js';
+import { serializeColor, splitSerializedColor } from '../../../core/color.js';
 import {
     createDataManagerView,
     removeFileDataStyles
@@ -498,7 +499,7 @@ export class CyberdeckWindow {
     // The color can come from a remote peer's broadcast, so it is validated
     // before being interpolated into markup.
     _avatarPreview(color, size = 64) {
-        const safe = /^#[0-9a-fA-F]{3,8}$/.test(color) ? color : '#6366f1';
+        const safe = splitSerializedColor(color, '#6366f1').serialized;
         const wrap = document.createElement('div');
         wrap.className = 'cyb-avatar';
         wrap.style.width = `${size}px`;
@@ -600,12 +601,14 @@ export class CyberdeckWindow {
     // --- Avatar tab ---
 
     _renderAvatarPane(pane, info) {
-        const color = this._color(info);
+        const color = splitSerializedColor(this._color(info), '#6366f1');
+        let currentRgb = color.rgb;
+        let currentAlpha = color.alpha;
 
         // Live preview: swatch clicks and picker drags update it before commit.
         const preview = document.createElement('div');
         preview.className = 'cyb-avatar-stage';
-        preview.appendChild(this._avatarPreview(color, 96));
+        preview.appendChild(this._avatarPreview(color.serialized, 96));
         const previewName = document.createElement('div');
         previewName.className = 'cyb-avatar-stage-name';
         previewName.textContent = info.name;
@@ -613,9 +616,12 @@ export class CyberdeckWindow {
         pane.appendChild(preview);
 
         const repaint = (value) => {
+            const resolved = splitSerializedColor(value, '#6366f1');
+            currentRgb = resolved.rgb;
+            currentAlpha = resolved.alpha;
             const svg = preview.querySelector('svg');
-            svg?.querySelector('ellipse')?.setAttribute('stroke', value);
-            svg?.querySelector('circle')?.setAttribute('fill', value);
+            svg?.querySelector('ellipse')?.setAttribute('stroke', resolved.serialized);
+            svg?.querySelector('circle')?.setAttribute('fill', resolved.serialized);
         };
 
         const form = document.createElement('div');
@@ -630,12 +636,14 @@ export class CyberdeckWindow {
         swatches.className = 'cyb-swatches';
         for (const preset of AVATAR_PRESETS) {
             const swatch = document.createElement('button');
-            swatch.className = 'cyb-swatch' + (preset.toLowerCase() === color.toLowerCase() ? ' active' : '');
+            swatch.className = 'cyb-swatch' + (preset.toLowerCase() === color.rgb ? ' active' : '');
             swatch.style.background = preset;
             swatch.title = preset;
             swatch.onclick = () => {
-                repaint(preset);
-                this._commit({ color: preset });
+                picker.value = preset;
+                const serialized = serializeColor(preset, currentAlpha);
+                repaint(serialized);
+                this._commit({ color: serialized });
             };
             swatches.appendChild(swatch);
         }
@@ -647,10 +655,63 @@ export class CyberdeckWindow {
         const picker = document.createElement('input');
         picker.type = 'color';
         picker.className = 'cyb-color-picker';
-        picker.value = /^#[0-9a-fA-F]{6}$/.test(color) ? color : '#6366f1';
+        picker.value = color.rgb;
         picker.title = 'Pick a custom color';
-        picker.addEventListener('input', () => repaint(picker.value)); // live preview while dragging
-        picker.addEventListener('change', () => this._commit({ color: picker.value }));
+        picker.setAttribute('aria-label', 'Avatar color');
+        picker.addEventListener('input', () =>
+            repaint(serializeColor(picker.value, currentAlpha))); // live preview while dragging
+        picker.addEventListener('change', () =>
+            this._commit({ color: serializeColor(picker.value, currentAlpha) }));
+
+        const alphaRange = document.createElement('input');
+        alphaRange.type = 'range';
+        alphaRange.min = '0';
+        alphaRange.max = '100';
+        alphaRange.step = '1';
+        alphaRange.value = String(Math.round(color.alpha * 100));
+        alphaRange.className = 'cyb-color-alpha';
+        alphaRange.title = 'Avatar color transparency';
+        alphaRange.setAttribute('aria-label', 'Avatar color alpha percent');
+
+        const alphaNumber = document.createElement('input');
+        alphaNumber.type = 'number';
+        alphaNumber.min = '0';
+        alphaNumber.max = '100';
+        alphaNumber.step = '1';
+        alphaNumber.value = alphaRange.value;
+        alphaNumber.className = 'cyb-input cyb-color-alpha-number';
+        alphaNumber.title = 'Avatar color alpha percentage';
+        alphaNumber.setAttribute('aria-label', 'Avatar color alpha percent');
+
+        const alphaUnit = document.createElement('span');
+        alphaUnit.className = 'cyb-color-alpha-unit';
+        alphaUnit.textContent = '%';
+
+        const setAlpha = (percent) => {
+            const numeric = Number(percent);
+            if (!Number.isFinite(numeric)) return false;
+            const serialized = serializeColor(currentRgb,
+                Math.min(100, Math.max(0, numeric)) / 100);
+            repaint(serialized);
+            const display = String(Math.round(currentAlpha * 100));
+            alphaRange.value = display;
+            alphaNumber.value = display;
+            return true;
+        };
+        alphaRange.addEventListener('input', () => setAlpha(alphaRange.value));
+        alphaRange.addEventListener('change', () =>
+            this._commit({ color: serializeColor(currentRgb, currentAlpha) }));
+        alphaNumber.addEventListener('change', () => {
+            if (!setAlpha(alphaNumber.value)) {
+                alphaNumber.value = String(Math.round(currentAlpha * 100));
+                return;
+            }
+            this._commit({ color: serializeColor(currentRgb, currentAlpha) });
+        });
+        alphaNumber.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') alphaNumber.blur();
+            event.stopPropagation();
+        });
 
         const reset = document.createElement('button');
         reset.className = 'cyb-btn cyb-btn-small';
@@ -660,11 +721,13 @@ export class CyberdeckWindow {
             const derived = this.grid.modules.get('core.crypto')?.api
                 ?.generateColorFromKey?.(info.profile?.publicKey);
             if (!derived) return;
-            repaint(derived);
-            this._commit({ color: derived });
+            picker.value = splitSerializedColor(derived, '#6366f1').rgb;
+            const serialized = serializeColor(picker.value, currentAlpha);
+            repaint(serialized);
+            this._commit({ color: serialized });
         };
 
-        pickerLine.append(picker, reset);
+        pickerLine.append(picker, alphaRange, alphaNumber, alphaUnit, reset);
         colorRow.appendChild(pickerLine);
         form.appendChild(colorRow);
 
@@ -1367,6 +1430,25 @@ export class CyberdeckWindow {
                 border-radius: 6px;
                 background: transparent;
                 cursor: pointer;
+            }
+            .cyb-color-alpha {
+                flex: 1;
+                min-width: 70px;
+                accent-color: #6366f1;
+                cursor: pointer;
+            }
+            .cyb-color-alpha-number {
+                width: 50px;
+                flex-shrink: 0;
+                box-sizing: border-box;
+                padding: 4px 5px;
+                text-align: right;
+                font-variant-numeric: tabular-nums;
+            }
+            .cyb-color-alpha-unit {
+                margin-left: -5px;
+                font-size: 11px;
+                color: rgba(255,255,255,0.45);
             }
 
             .cyb-cam-buttons { display: flex; gap: 8px; }

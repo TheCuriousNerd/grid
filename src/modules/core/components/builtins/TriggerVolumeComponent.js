@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import {
+    createWireBoxGizmo,
+    createWireSphereGizmo,
+    disposeComponentGizmo
+} from '../ComponentGizmos.js';
 
 const MOVEMENT_MODES = new Set(['any', 'walk', 'fly']);
 
@@ -19,10 +24,12 @@ export class TriggerVolumeComponentRuntime {
         this.lastEnterAt = -Infinity;
         this.localPlayerPoint = new THREE.Vector3();
         this.inverseRotation = new THREE.Quaternion();
+        this.volumeGizmo = null;
     }
 
     start() {
         if (!this.context.object) throw new Error('Trigger Volumes require an object');
+        this._updateVolumeGizmo();
         this.context.setStatus('ready', 'Waiting for the local player');
     }
 
@@ -32,7 +39,36 @@ export class TriggerVolumeComponentRuntime {
         this.inside = false;
         this.activeInside = false;
         this.lastEnterAt = -Infinity;
+        this._updateVolumeGizmo();
         this.context.setStatus('ready', 'Waiting for the local player');
+    }
+
+    _updateVolumeGizmo() {
+        disposeComponentGizmo(this.volumeGizmo);
+        this.volumeGizmo = null;
+        const component = this.context.getComponent();
+        const properties = component?.properties || {};
+        const root = this.context.object?.mesh;
+        if (this.destroyed || properties.showVolume !== true || !root?.add) return;
+        this.volumeGizmo = properties.shape === 'sphere'
+            ? createWireSphereGizmo({
+                radius: Math.max(0.01, finite(properties.radius, 2)),
+                color: 0x22d3ee,
+                componentId: component?.id
+            })
+            : createWireBoxGizmo({
+                width: Math.max(0.01, finite(properties.width, 2)),
+                height: Math.max(0.01, finite(properties.height, 2)),
+                depth: Math.max(0.01, finite(properties.depth, 2)),
+                color: 0x22d3ee,
+                componentId: component?.id
+            });
+        this.volumeGizmo.position.set(
+            finite(properties.offsetX, 0),
+            finite(properties.offsetY, 1),
+            finite(properties.offsetZ, 0)
+        );
+        root.add(this.volumeGizmo);
     }
 
     _movementModeMatches(properties, scene) {
@@ -127,6 +163,8 @@ export class TriggerVolumeComponentRuntime {
         this.destroyed = true;
         this.inside = false;
         this.activeInside = false;
+        disposeComponentGizmo(this.volumeGizmo);
+        this.volumeGizmo = null;
     }
 }
 
@@ -148,6 +186,7 @@ export function createTriggerVolumeComponentDefinition() {
             height: 2,
             depth: 2,
             radius: 2,
+            showVolume: false,
             movementMode: 'any',
             cooldown: 0
         },
@@ -157,6 +196,10 @@ export function createTriggerVolumeComponentDefinition() {
                     { value: 'box', label: 'Box' },
                     { value: 'sphere', label: 'Sphere' }
                 ]
+            },
+            showVolume: {
+                type: 'boolean', label: 'Show trigger volume',
+                description: 'Shows the invisible trigger bounds while editing.'
             },
             offsetX: { type: 'number', label: 'Center X', min: -10000, max: 10000, step: 0.1 },
             offsetY: { type: 'number', label: 'Center Y', min: -10000, max: 10000, step: 0.1 },

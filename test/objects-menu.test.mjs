@@ -4,7 +4,9 @@ import * as THREE from 'three';
 
 import {
     DEFAULT_OBJECTS_MENU_VIEW,
+    OBJECTS_MENU_ENTITY_DRAG_MIME,
     ObjectsMenu,
+    arrangeObjectMenuHierarchy,
     formatFileSize,
     getEntityCategory,
     getEntityFileSize,
@@ -27,9 +29,13 @@ import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import {
     COMPONENT_DRAG_MIME,
-    ComponentEditor
+    ComponentEditor,
+    directionFromYawPitch,
+    formatMediaTime,
+    yawPitchFromDirection
 } from '../src/modules/core/ui/ComponentEditor.js';
 import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
+import { resolveAttachmentWorldMatrix } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
 
 class FakeClassList {
     constructor(element) {
@@ -1104,7 +1110,7 @@ test('component reorder controls require stable IDs and retain keyboard focus', 
     editor.destroy();
 });
 
-test('component color fields use native color controls for properties and trigger values', async (t) => {
+test('component color fields pair native color controls with persisted alpha', async (t) => {
     const harness = createHarness(t);
     const changes = [];
     harness.modulesById.set('core.components', { api: {
@@ -1122,7 +1128,7 @@ test('component color fields use native color controls for properties and trigge
         type: 'space-lighting',
         version: 1,
         enabled: true,
-        properties: { skyColor: '#123456' }
+        properties: { skyColor: '#12345680' }
     };
     const definition = {
         type: 'space-lighting',
@@ -1139,28 +1145,261 @@ test('component color fields use native color controls for properties and trigge
         [component]
     );
     const propertyControl = field.children[1];
-    assert.equal(propertyControl.type, 'color');
-    assert.equal(propertyControl.value, '#123456');
-    propertyControl.value = '#abcdef';
-    propertyControl.dispatch('change');
+    assert.equal(propertyControl.className, 'ce-color-control');
+    const propertyPicker = propertyControl.children[0];
+    const propertyAlpha = propertyControl.children[3];
+    assert.equal(propertyPicker.type, 'color');
+    assert.equal(propertyPicker.value, '#123456');
+    assert.equal(propertyAlpha.value, '50');
+    propertyPicker.value = '#abcdef';
+    propertyPicker.dispatch('change');
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(changes, [{
         target: { kind: 'space', id: '4' },
         componentId: 'lighting-1',
         key: 'skyColor',
-        value: '#abcdef'
+        value: '#abcdef80'
     }]);
+
+    propertyAlpha.value = '25';
+    propertyAlpha.dispatch('change');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(changes.at(-1).value, '#abcdef40');
 
     let actionValue = null;
     const actionControl = editor._buildActionValueControl(
-        '#010203',
+        '#01020380',
         definition.propertySchema.skyColor,
         (value) => { actionValue = value; }
     );
-    assert.equal(actionControl.type, 'color');
-    actionControl.value = '#fedcba';
-    actionControl.dispatch('change');
-    assert.equal(actionValue, '#fedcba');
+    assert.equal(actionControl.className, 'ce-color-control');
+    const actionPicker = actionControl.children[0];
+    assert.equal(actionPicker.type, 'color');
+    actionPicker.value = '#fedcba';
+    actionPicker.dispatch('change');
+    assert.equal(actionValue, '#fedcba80');
+    editor.destroy();
+});
+
+test('component range-number and direction controls keep linked authored values', async (t) => {
+    const harness = createHarness(t);
+    const changes = [];
+    harness.modulesById.set('core.components', { api: {
+        async setComponentProperty(_target, _componentId, key, value) {
+            changes.push({ key, value });
+            return true;
+        }
+    } });
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'object', id: 'direction-host' },
+        targetKind: 'object'
+    });
+    const component = {
+        id: 'direction-component',
+        properties: { size: 100, directionX: 0, directionY: 0, directionZ: 1 }
+    };
+    const sizeSchema = {
+        type: 'number', editor: 'range-number', label: 'Size', min: 1, max: 200, step: 1
+    };
+    const sizeField = editor._buildField(
+        component,
+        { defaultProperties: {}, propertySchema: { size: sizeSchema } },
+        'size',
+        sizeSchema,
+        [component]
+    );
+    const rangeControl = sizeField.children[1];
+    assert.equal(rangeControl.className, 'ce-range-number');
+    rangeControl.children[0].value = '125';
+    rangeControl.children[0].dispatch('input');
+    assert.equal(rangeControl.children[1].value, '125');
+    rangeControl.children[0].dispatch('change');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(changes.at(-1), { key: 'size', value: 125 });
+
+    assert.ok(Math.abs(directionFromYawPitch(90, 0).x - 1) < 1e-9);
+    assert.ok(Math.abs(yawPitchFromDirection(1, 0, 0).yaw - 90) < 1e-9);
+    const directionSchema = {
+        type: 'number', editor: 'direction3d', label: 'Direction',
+        keys: ['directionX', 'directionY', 'directionZ']
+    };
+    const directionField = editor._buildField(
+        component,
+        { defaultProperties: {}, propertySchema: { directionX: directionSchema } },
+        'directionX',
+        directionSchema,
+        [component]
+    );
+    const sliderGrid = directionField.children[1].children[1];
+    const yaw = sliderGrid.children[1];
+    const pitch = sliderGrid.children[4];
+    yaw.value = '90';
+    pitch.value = '0';
+    yaw.dispatch('change');
+    await new Promise((resolve) => setImmediate(resolve));
+    const directionChanges = changes.slice(-3);
+    assert.deepEqual(directionChanges.map((change) => change.key), [
+        'directionX', 'directionY', 'directionZ'
+    ]);
+    assert.ok(Math.abs(directionChanges[0].value - 1) < 1e-9);
+    assert.ok(Math.abs(directionChanges[1].value) < 1e-9);
+    assert.ok(Math.abs(directionChanges[2].value) < 1e-9);
+
+    const fallbackComponent = {
+        id: 'fallback-direction',
+        properties: { directionX: 0, directionY: 0, directionZ: 0 }
+    };
+    const fallbackSchema = {
+        ...directionSchema,
+        defaultDirection: { x: 0, y: -1, z: 0 }
+    };
+    const fallbackField = editor._buildField(
+        fallbackComponent,
+        { defaultProperties: {}, propertySchema: { directionX: fallbackSchema } },
+        'directionX',
+        fallbackSchema,
+        [fallbackComponent]
+    );
+    const fallbackControl = fallbackField.children[1];
+    const fallbackInputs = fallbackControl.children[2].querySelectorAll('input');
+    assert.deepEqual(fallbackInputs.map((input) => input.value), ['0', '-1', '0']);
+
+    const fallbackSliders = fallbackControl.children[1];
+    const fallbackPitch = fallbackSliders.children[4];
+    const previewArrow = fallbackControl.children[0].children[4];
+    fallbackPitch.value = '45';
+    fallbackPitch.dispatch('input');
+    const upwardProjection = previewArrow.style.transform;
+    fallbackPitch.value = '-45';
+    fallbackPitch.dispatch('input');
+    assert.notEqual(previewArrow.style.transform, upwardProjection,
+        'the isometric preview distinguishes positive and negative elevation');
+    editor.destroy();
+});
+
+test('runtime control visibility can depend on persistent component properties', (t) => {
+    const harness = createHarness(t);
+    harness.modulesById.set('core.components', { api: {
+        validateComponent: () => ({ valid: true, errors: [] }),
+        getComponentStatus: () => ({ state: 'ready' }),
+        getComponentRuntimeState: () => ({ playback: null })
+    } });
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'object', id: 'screen-host' },
+        targetKind: 'object'
+    });
+    const definition = {
+        type: 'media-screen', version: 1, displayName: 'Media Screen',
+        defaultProperties: { sourceMode: 'asset', asset: null },
+        propertySchema: {},
+        runtimeControls: [{
+            type: 'time-progress', stateKey: 'playback', action: 'seek', label: 'Playback',
+            visibleWhen: (properties) => properties.asset?.mimeType === 'video/mp4'
+        }]
+    };
+    const component = {
+        id: 'screen-visibility', type: 'media-screen', version: 1, enabled: true,
+        properties: { sourceMode: 'asset', asset: { name: 'still.png', mimeType: 'image/png' } }
+    };
+    editor.expanded.add(component.id);
+    let card = editor._buildCard(component, definition, [component]);
+    assert.equal(card.querySelector('.ce-time-progress'), null);
+    component.properties.asset = { name: 'movie.mp4', mimeType: 'video/mp4' };
+    card = editor._buildCard(component, definition, [component]);
+    assert.ok(card.querySelector('.ce-time-progress'));
+    editor.destroy();
+});
+
+test('component runtime playback controls show seconds, poll transient state, and seek locally', async (t) => {
+    const harness = createHarness(t);
+    const playback = {
+        available: true,
+        currentTime: 62.4,
+        duration: 3723.9,
+        paused: true,
+        ended: false
+    };
+    const invocations = [];
+    harness.modulesById.set('core.components', { api: {
+        validateComponent: () => ({ valid: true, errors: [] }),
+        getComponentStatus: () => ({ state: 'ready' }),
+        getComponentRuntimeState: () => ({ playback: { ...playback } }),
+        async invokeComponentAction(componentId, action, args) {
+            invocations.push({ componentId, action, args });
+            playback.currentTime = args.seconds;
+            playback.paused = false;
+            return true;
+        }
+    } });
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'object', id: 'screen-host' },
+        targetKind: 'object',
+        readOnly: true
+    });
+    const component = {
+        id: 'screen-1', type: 'media-screen', version: 1, enabled: true, properties: {}
+    };
+    const definition = {
+        type: 'media-screen', version: 1, displayName: 'Media Screen',
+        defaultProperties: {}, propertySchema: {},
+        runtimeControls: [{
+            type: 'time-progress', stateKey: 'playback', action: 'seek', label: 'Playback'
+        }]
+    };
+    editor.expanded.add(component.id);
+    const card = editor._buildCard(component, definition, [component]);
+    harness.document.body.appendChild(card);
+
+    assert.equal(formatMediaTime(0), '0:00');
+    assert.equal(formatMediaTime(65.9), '1:05');
+    assert.equal(formatMediaTime(3723.9), '1:02:03');
+    assert.equal(formatMediaTime(null), '--:--');
+    const runtime = card.querySelector('.ce-time-progress');
+    assert.ok(runtime, 'definition runtimeControls are rendered in the expanded card');
+    const readout = runtime.querySelector('.ce-time-progress-time');
+    const progress = runtime.querySelector('input');
+    const state = runtime.querySelector('.ce-time-progress-state');
+    assert.equal(readout.textContent, '1:02 / 1:02:03');
+    assert.equal(progress.min, '0');
+    assert.equal(progress.max, '3723.9');
+    assert.equal(progress.value, '62.4');
+    assert.equal(progress.disabled, false, 'runtime-only seeking stays available in a read-only inspector');
+    assert.equal(state.textContent, 'Paused');
+
+    progress.value = '125.5';
+    progress.dispatch('input');
+    assert.equal(readout.textContent, '2:05 / 1:02:03');
+    progress.dispatch('change');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(invocations, [{
+        componentId: 'screen-1', action: 'seek', args: { seconds: 125.5 }
+    }]);
+    assert.equal(readout.textContent, '2:05 / 1:02:03');
+    assert.equal(state.textContent, 'Playing');
+
+    playback.duration = null;
+    const unavailable = editor._buildTimeProgressControl(component, definition.runtimeControls[0]);
+    harness.document.body.appendChild(unavailable);
+    assert.equal(unavailable.querySelector('input').disabled, true);
+    assert.equal(unavailable.querySelector('.ce-time-progress-time').textContent, '2:05 / --:--');
+    assert.equal(unavailable.querySelector('.ce-time-progress-state').textContent, 'Waiting for media duration');
+    editor.destroy();
+});
+
+test('skybox asset picker offers images and video but excludes PDF and audio', (t) => {
+    const harness = createHarness(t);
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'space', id: '4' },
+        targetKind: 'space'
+    });
+    assert.equal(editor._assetMatchesKind(
+        { name: 'panorama.gif', mimeType: 'image/gif' }, 'skybox-media'), true);
+    assert.equal(editor._assetMatchesKind(
+        { name: 'panorama.webm', mimeType: 'video/webm' }, 'skybox-media'), true);
+    assert.equal(editor._assetMatchesKind(
+        { name: 'document.pdf', mimeType: 'application/pdf' }, 'skybox-media'), false);
+    assert.equal(editor._assetMatchesKind(
+        { name: 'ambience.mp3', mimeType: 'audio/mpeg' }, 'skybox-media'), false);
     editor.destroy();
 });
 
@@ -1295,6 +1534,509 @@ test('hierarchy filters to active entities, keeps queries per window, and includ
     assert.equal(second.querySelectorAll('.objects-menu-row').length, 3);
     assert.equal(firstSearch.value, 'tag:lighting');
     assert.equal(first.querySelectorAll('.objects-menu-row').length, 1);
+});
+
+test('hover highlighting is persisted and uses the shared selection BoxHelper effect', (t) => {
+    const entity = makeEntity('hover-cube', 'core:cube', { name: 'Hover Cube' });
+    entity.position = new THREE.Vector3(1, 2, 3);
+    entity.rotation = new THREE.Euler();
+    entity.scale = new THREE.Vector3(1, 1, 1);
+    entity.mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1));
+    entity.mesh.position.copy(entity.position);
+    const harness = createHarness(t, {
+        entities: [entity],
+        activeIds: [entity.id]
+    });
+    const scene = new THREE.Scene();
+    harness.modulesById.set('core.scene', { scene });
+    harness.modulesById.get('core.ui').worldInteractions = {
+        selection: new Map(),
+        _canLocally: () => true
+    };
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const row = root.querySelector('.objects-menu-row');
+
+    row.dispatch('pointerenter');
+    assert.equal(scene.children.length, 1);
+    assert.equal(scene.children[0] instanceof THREE.BoxHelper, true);
+    assert.equal(scene.children[0].material.color.getHex(), 0x44aaff);
+
+    root.querySelector('.objects-menu-view-button').dispatch('click');
+    const highlight = harness.contextMenus.at(-1).items.find(
+        (item) => item.label === 'Highlight hovered objects');
+    assert.equal(highlight.checked, true);
+    highlight.action();
+
+    assert.equal(harness.menu.preferences.highlightOnHover, false);
+    assert.equal(harness.storageWrites.at(-1).value.highlightOnHover, false);
+    assert.equal(scene.children.length, 0);
+});
+
+test('object rows synchronize click, modifier, shift-range, marquee, and drag selection', (t) => {
+    const entities = ['a', 'b', 'c'].map((id) => {
+        const entity = makeEntity(id, 'core:cube', { name: id.toUpperCase() });
+        entity.position = new THREE.Vector3();
+        entity.rotation = new THREE.Euler();
+        entity.scale = new THREE.Vector3(1, 1, 1);
+        entity.mesh = new THREE.Group();
+        return entity;
+    });
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    harness.modulesById.set('core.scene', { scene: new THREE.Scene() });
+    const selection = new Map();
+    const interactions = {
+        selection,
+        _canLocally: () => true,
+        _deselect(id) {
+            const entry = selection.get(id);
+            entry?.helper?.removeFromParent?.();
+            entry?.helper?.dispose?.();
+            selection.delete(id);
+        }
+    };
+    harness.modulesById.get('core.ui').worldInteractions = interactions;
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const rows = root.querySelectorAll('.objects-menu-row');
+
+    rows[0].dispatch('click');
+    rows[2].dispatch('click', { shiftKey: true });
+    assert.deepEqual([...selection.keys()].sort(), ['a', 'b', 'c']);
+    assert.equal(rows.every((row) => row.classList.contains('selected')), true);
+
+    rows[1].dispatch('click', { ctrlKey: true });
+    assert.deepEqual([...selection.keys()], ['a', 'c']);
+    assert.equal(rows[1].classList.contains('selected'), false);
+
+    const transferred = new Map();
+    rows[0].dispatch('dragstart', {
+        dataTransfer: {
+            setData(type, value) { transferred.set(type, value); },
+            getData(type) { return transferred.get(type) || ''; }
+        }
+    });
+    assert.deepEqual(
+        JSON.parse(transferred.get(OBJECTS_MENU_ENTITY_DRAG_MIME)),
+        ['a', 'c']
+    );
+    rows[0].dispatch('dragend');
+
+    const list = root.querySelector('.objects-menu-list');
+    harness.menu._startMarquee({
+        button: 0,
+        clientY: 10,
+        preventDefault() {}
+    }, list);
+    harness.menu._updateMarquee({ clientY: 40, preventDefault() {} });
+    harness.menu._finishMarquee({ preventDefault() {} });
+    assert.deepEqual([...selection.keys()].sort(), ['a', 'b', 'c']);
+});
+
+test('hierarchy ordering nests active attachments and breaks malformed cycles safely', () => {
+    const attachment = (parentObjectId) => [{
+        id: `attachment-${parentObjectId}`,
+        type: 'parent-attachment',
+        version: 1,
+        enabled: true,
+        properties: { parentObjectId }
+    }];
+    const parent = makeEntity('parent', 'core:cube', { name: 'Parent' });
+    const child = makeEntity('child', 'core:cube', { name: 'Child' });
+    child.data.components = attachment(parent.id);
+    assert.deepEqual(
+        arrangeObjectMenuHierarchy([child, parent]).map(({ entity, depth }) => [entity.id, depth]),
+        [['parent', 0], ['child', 1]]
+    );
+
+    const a = makeEntity('cycle-a', 'core:cube');
+    const b = makeEntity('cycle-b', 'core:cube');
+    a.data.components = attachment(b.id);
+    b.data.components = attachment(a.id);
+    assert.deepEqual(
+        arrangeObjectMenuHierarchy([a, b]).map(({ entity, depth }) => [entity.id, depth]),
+        [['cycle-a', 0], ['cycle-b', 0]]
+    );
+});
+
+test('deriving a reparent snapshot leaves the undo attachment immutable', (t) => {
+    const makeObject = (id, x) => {
+        const entity = makeEntity(id, 'core:cube', { name: id });
+        entity.position = new THREE.Vector3(x, 0, 0);
+        entity.rotation = new THREE.Euler();
+        entity.scale = new THREE.Vector3(1, 1, 1);
+        entity.mesh = new THREE.Group();
+        entity.data.components = [];
+        return entity;
+    };
+    const oldParent = makeObject('old-parent', 10);
+    const nextParent = makeObject('next-parent', 20);
+    const child = makeObject('child', 99);
+    child.data.components.push({
+        id: 'attachment-child',
+        type: 'parent-attachment',
+        version: 1,
+        enabled: true,
+        properties: {
+            parentObjectId: oldParent.id,
+            localX: 2,
+            localY: 0,
+            localZ: 0,
+            localRotationX: 0,
+            localRotationY: 0,
+            localRotationZ: 0,
+            localScaleX: 1,
+            localScaleY: 1,
+            localScaleZ: 1
+        }
+    });
+    const entities = [oldParent, nextParent, child];
+    const byId = new Map(entities.map((entity) => [entity.id, entity]));
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    harness.modulesById.get('core.entities').api.get = (id) => byId.get(String(id)) || null;
+
+    const before = harness.menu._captureParentingSnapshot(child);
+    const after = harness.menu._snapshotWithParent(child, nextParent, before);
+
+    assert.equal(before.attachment.properties.parentObjectId, oldParent.id);
+    assert.equal(before.attachment.properties.localX, 2);
+    assert.equal(after.attachment.properties.parentObjectId, nextParent.id);
+    assert.notEqual(after.attachment, before.attachment);
+});
+
+test('batch hierarchy drops preserve world transforms and are undoable', async (t) => {
+    const makeObject = (id, name, x) => {
+        const entity = makeEntity(id, 'core:cube', { name });
+        entity.position = new THREE.Vector3(x, 0, 0);
+        entity.rotation = new THREE.Euler();
+        entity.scale = new THREE.Vector3(1, 1, 1);
+        entity.mesh = new THREE.Group();
+        entity.mesh.position.copy(entity.position);
+        entity.data.components = [];
+        return entity;
+    };
+    const parent = makeObject('parent', 'Parent', 10);
+    const first = makeObject('first', 'Child A', 12);
+    const second = makeObject('second', 'Child B', 14);
+    const entities = [parent, first, second];
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    const byId = new Map(entities.map((entity) => [entity.id, entity]));
+    harness.modulesById.get('core.entities').api.get = (id) => byId.get(String(id)) || null;
+    const commits = [];
+    harness.modulesById.set('core.spaces', { api: {
+        getActiveEntityIds: () => new Set(byId.keys()),
+        commitEntityTransform: (id, options) => commits.push({ id, options })
+    } });
+    let nextComponentId = 1;
+    harness.modulesById.set('core.components', { api: {
+        async addComponent(target, type, properties) {
+            const entity = byId.get(String(target.id));
+            const component = {
+                id: `attachment-${nextComponentId++}`,
+                type,
+                version: 1,
+                enabled: true,
+                properties: structuredClone(properties)
+            };
+            entity.data.components.push(component);
+            commits.push({ id: entity.id, options: { components: true } });
+            return structuredClone(component);
+        },
+        removeComponent(target, componentId) {
+            const entity = byId.get(String(target.id));
+            const index = entity.data.components.findIndex((item) => item.id === componentId);
+            if (index < 0) return false;
+            entity.data.components.splice(index, 1);
+            commits.push({ id: entity.id, options: { components: true } });
+            return true;
+        },
+        async setComponentProperty(target, componentId, key, value) {
+            const entity = byId.get(String(target.id));
+            const component = entity.data.components.find((item) => item.id === componentId);
+            if (!component) return false;
+            component.properties[key] = value;
+            commits.push({ id: entity.id, options: { components: true } });
+            return true;
+        },
+        setComponentEnabled(target, componentId, enabled) {
+            const entity = byId.get(String(target.id));
+            const component = entity.data.components.find((item) => item.id === componentId);
+            if (!component) return false;
+            component.enabled = enabled;
+            commits.push({ id: entity.id, options: { components: true } });
+            return true;
+        },
+        reconcileObject() {}
+    } });
+    const history = [];
+    const selection = new Map([
+        [first.id, { entity: first, helper: { update() {} } }],
+        [second.id, { entity: second, helper: { update() {} } }]
+    ]);
+    harness.modulesById.get('core.ui').worldInteractions = {
+        selection,
+        history: { push: (entry) => history.push(entry) },
+        _canLocally: () => true
+    };
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+
+    assert.equal(await harness.menu._handleHierarchyDrop(
+        [first.id, second.id], parent.id
+    ), true);
+    const firstAttachment = first.data.components[0];
+    const secondAttachment = second.data.components[0];
+    assert.equal(firstAttachment.properties.parentObjectId, parent.id);
+    assert.equal(secondAttachment.properties.parentObjectId, parent.id);
+    assert.ok(Math.abs(firstAttachment.properties.localX - 2) < 1e-9);
+    assert.ok(Math.abs(secondAttachment.properties.localX - 4) < 1e-9);
+    assert.equal(history.length, 1);
+
+    const nestedRows = root.querySelectorAll('.objects-menu-row');
+    assert.deepEqual(
+        nestedRows.map((row) => [row.dataset.entityId, row.dataset.depth]),
+        [['parent', '0'], ['first', '1'], ['second', '1']]
+    );
+
+    await history[0].undo();
+    assert.equal(first.data.components.length, 0);
+    assert.equal(second.data.components.length, 0);
+    await history[0].redo();
+    assert.equal(first.data.components[0].properties.parentObjectId, parent.id);
+    assert.equal(first.data.components[0].id, firstAttachment.id,
+        'redo restores the same component identity for trigger references');
+
+    parent.position.x = 20;
+    const attachmentIds = [
+        first.data.components[0].id,
+        second.data.components[0].id
+    ];
+    assert.equal(await harness.menu._handleHierarchyDrop(
+        [first.id, second.id], null
+    ), true);
+    assert.equal(first.data.components.length, 0);
+    assert.equal(second.data.components.length, 0);
+    assert.ok(Math.abs(first.position.x - 22) < 1e-9);
+    assert.ok(Math.abs(second.position.x - 24) < 1e-9);
+    await history[1].undo();
+    assert.deepEqual([
+        first.data.components[0].id,
+        second.data.components[0].id
+    ], attachmentIds);
+    await history[1].redo();
+    assert.ok(commits.length >= 6, 'component changes commit persistence/sync boundaries');
+});
+
+test('group parenting preserves selected subtrees and rejects descendant cycles', async (t) => {
+    const makeObject = (id, x, parentObjectId = null) => {
+        const entity = makeEntity(id, 'core:cube', { name: id });
+        entity.position = new THREE.Vector3(x, 0, 0);
+        entity.rotation = new THREE.Euler();
+        entity.scale = new THREE.Vector3(1, 1, 1);
+        entity.mesh = new THREE.Group();
+        entity.data.components = parentObjectId ? [{
+            id: `attachment-${id}`,
+            type: 'parent-attachment',
+            version: 1,
+            enabled: true,
+            properties: {
+                parentObjectId,
+                localX: 1,
+                localY: 0,
+                localZ: 0,
+                localRotationX: 0,
+                localRotationY: 0,
+                localRotationZ: 0,
+                localScaleX: 1,
+                localScaleY: 1,
+                localScaleZ: 1
+            }
+        }] : [];
+        return entity;
+    };
+    const target = makeObject('target', 10);
+    const parent = makeObject('branch', 1);
+    const child = makeObject('leaf', 2, parent.id);
+    const entities = [target, parent, child];
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    const byId = new Map(entities.map((entity) => [entity.id, entity]));
+    harness.modulesById.get('core.entities').api.get = (id) => byId.get(String(id)) || null;
+    harness.modulesById.set('core.spaces', { api: {
+        getActiveEntityIds: () => new Set(byId.keys()),
+        commitEntityTransform() {}
+    } });
+    harness.modulesById.set('core.components', { api: {
+        async addComponent(targetInfo, type, properties) {
+            const entity = byId.get(String(targetInfo.id));
+            const component = {
+                id: `added-${entity.id}`,
+                type,
+                version: 1,
+                enabled: true,
+                properties: structuredClone(properties)
+            };
+            entity.data.components.push(component);
+            return component;
+        },
+        removeComponent() { return false; },
+        async setComponentProperty(targetInfo, componentId, key, value) {
+            const component = byId.get(String(targetInfo.id)).data.components
+                .find((item) => item.id === componentId);
+            component.properties[key] = value;
+            return true;
+        },
+        setComponentEnabled() { return true; },
+        reconcileObject() {}
+    } });
+    const notifications = [];
+    const ui = harness.modulesById.get('core.ui');
+    ui.api.showNotification = (message) => notifications.push(message);
+    ui.worldInteractions = {
+        selection: new Map(),
+        history: { push() {} },
+        _canLocally: () => true
+    };
+
+    assert.equal(await harness.menu._handleHierarchyDrop(
+        [parent.id, child.id], target.id
+    ), true);
+    assert.equal(parent.data.components[0].properties.parentObjectId, target.id);
+    assert.equal(child.data.components[0].properties.parentObjectId, parent.id,
+        'selected descendants stay nested under a selected ancestor');
+
+    assert.equal(await harness.menu._handleHierarchyDrop([target.id], child.id), false);
+    assert.equal(target.data.components.length, 0);
+    assert.match(notifications.at(-1), /cycle/i);
+
+    target.data.components.push({
+        id: 'malformed-cycle',
+        type: 'parent-attachment',
+        version: 1,
+        enabled: true,
+        properties: { parentObjectId: child.id }
+    });
+    assert.deepEqual(
+        harness.menu._selectedHierarchyRoots([target.id, parent.id, child.id]).sort(),
+        [child.id, parent.id, target.id].sort(),
+        'all members of a malformed selected cycle remain repairable roots'
+    );
+});
+
+test('world transform edits update attachment locals and undo across selected parent-child moves', async (t) => {
+    const makeObject = (id, x, attachment = null) => {
+        const entity = makeEntity(id, 'core:cube', { name: id });
+        entity.position = new THREE.Vector3(x, 0, 0);
+        entity.rotation = new THREE.Euler();
+        entity.scale = new THREE.Vector3(1, 1, 1);
+        entity.mesh = new THREE.Group();
+        entity.mesh.position.copy(entity.position);
+        entity.data.components = attachment ? [{
+            id: `attachment-${id}`,
+            type: 'parent-attachment',
+            version: 1,
+            enabled: true,
+            properties: attachment
+        }] : [];
+        return entity;
+    };
+    const parent = makeObject('transform-parent', 10);
+    const child = makeObject('transform-child', 99, {
+        parentObjectId: parent.id,
+        localX: 2,
+        localY: 0,
+        localZ: 0,
+        localRotationX: 0,
+        localRotationY: 0,
+        localRotationZ: 0,
+        localScaleX: 1,
+        localScaleY: 1,
+        localScaleZ: 1
+    });
+    const entities = [parent, child];
+    const byId = new Map(entities.map((entity) => [entity.id, entity]));
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    harness.modulesById.get('core.entities').api.get = (id) => byId.get(String(id)) || null;
+    const commits = [];
+    harness.modulesById.set('core.spaces', { api: {
+        getActiveEntityIds: () => new Set(byId.keys()),
+        commitEntityTransform: (id, options) => commits.push({ id, options })
+    } });
+    const reconciled = [];
+    harness.modulesById.set('core.components', { api: {
+        reconcileObject: (id) => reconciled.push(id)
+    } });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const before = interactions._beginTransformEdit([parent, child]);
+    assert.equal(child.position.x, 12, 'the attached world pose is materialized for the tool');
+    assert.equal(child._suspendParentAttachment, true);
+
+    parent.position.x += 3;
+    child.position.x += 3;
+    child.rotation.y = 0.4;
+    child.scale.set(2, 3, 4);
+    interactions._pushTransformUndo('transform', before);
+
+    const attachment = child.data.components[0];
+    assert.ok(Math.abs(attachment.properties.localX - 2) < 1e-9,
+        'moving a selected parent and child preserves their local offset');
+    assert.ok(Math.abs(attachment.properties.localRotationY
+        - THREE.MathUtils.radToDeg(0.4)) < 1e-9);
+    assert.deepEqual([
+        attachment.properties.localScaleX,
+        attachment.properties.localScaleY,
+        attachment.properties.localScaleZ
+    ], [2, 3, 4]);
+    assert.equal(child.position.x, 99, 'the serialized fallback transform is not overwritten');
+    assert.equal(child._suspendParentAttachment, undefined);
+    let resolved = resolveAttachmentWorldMatrix(child, harness.modulesById.get('core.entities').api);
+    let world = interactions._transformFromMatrix(resolved.matrix);
+    assert.ok(Math.abs(world.position.x - 15) < 1e-9);
+    assert.ok(Math.abs(world.rotation.y - 0.4) < 1e-9);
+    assert.deepEqual(commits.at(-1), { id: child.id, options: { components: true } });
+    assert.ok(reconciled.includes(child.id));
+
+    await interactions.history.undo();
+    assert.equal(parent.position.x, 10);
+    assert.equal(attachment.properties.localX, 2);
+    assert.equal(attachment.properties.localRotationY, 0);
+    assert.deepEqual([
+        attachment.properties.localScaleX,
+        attachment.properties.localScaleY,
+        attachment.properties.localScaleZ
+    ], [1, 1, 1]);
+    resolved = resolveAttachmentWorldMatrix(child, harness.modulesById.get('core.entities').api);
+    world = interactions._transformFromMatrix(resolved.matrix);
+    assert.ok(Math.abs(world.position.x - 12) < 1e-9);
+
+    await interactions.history.redo();
+    resolved = resolveAttachmentWorldMatrix(child, harness.modulesById.get('core.entities').api);
+    world = interactions._transformFromMatrix(resolved.matrix);
+    assert.ok(Math.abs(world.position.x - 15) < 1e-9);
+    assert.ok(Math.abs(world.rotation.y - 0.4) < 1e-9);
+
+    const localBeforeNoop = structuredClone(attachment.properties);
+    const noopBefore = interactions._beginTransformEdit([child]);
+    interactions._pushTransformUndo('transform', noopBefore);
+    assert.deepEqual(attachment.properties, localBeforeNoop,
+        'opening and closing a transform tool does not normalize authored locals');
+    assert.equal(interactions.history.undoStack.length, 1,
+        'an unchanged attachment transform does not add history');
 });
 
 test('users view makes the local user actionable through a self-safe menu', (t) => {
@@ -2632,7 +3374,143 @@ test('default hierarchy view preserves the prior objects-and-extensions listing'
         includePlayers: false,
         includeOtherEntities: true,
         showTags: true,
+        highlightOnHover: true,
         sortBy: 'name',
         sortDirection: 'asc'
     });
+});
+
+test('object Properties previews color alpha and commits once per completed gesture', (t) => {
+    const harness = createHarness(t);
+    const material = new THREE.MeshBasicMaterial({
+        color: 0x336699,
+        transparent: false,
+        opacity: 0.75
+    });
+    const entity = {
+        id: 'alpha-cube',
+        type: 'core:cube',
+        data: { color: 0x336699, opacity: 0.25 },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), material)
+    };
+    let commits = 0;
+    harness.modulesById.set('core.spaces', {
+        api: { commitEntityTransform() { commits++; } }
+    });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(entity);
+    const row = pane.children.find((candidate) =>
+        candidate.children[0]?.textContent === 'Color');
+    assert.ok(row);
+    const [, picker, alpha, alphaNumber] = row.children;
+    assert.equal(picker.type, 'color');
+    assert.equal(picker.value, '#336699');
+    assert.equal(picker.getAttribute('aria-label'), 'Object color');
+    assert.equal(alpha.type, 'range');
+    assert.equal(alpha.value, '25');
+    assert.equal(alphaNumber.value, '25');
+    assert.equal(alpha.getAttribute('aria-label'), 'Object color alpha percent');
+
+    alpha.value = '40';
+    alpha.dispatch('input');
+    assert.equal(commits, 0, 'range input is a live preview only');
+    assert.equal(entity.data.color, 0x336699, 'legacy numeric RGB shape is preserved');
+    assert.equal(entity.data.opacity, 0.4);
+    assert.equal(material.opacity, 0.4);
+    assert.equal(material.transparent, true);
+    alpha.dispatch('change');
+    assert.equal(commits, 1);
+
+    picker.value = '#ff0000';
+    picker.dispatch('input');
+    assert.equal(commits, 1, 'native color input does not persist per preview tick');
+    assert.equal(entity.data.color, 0xff0000);
+    picker.dispatch('change');
+    assert.equal(commits, 2);
+
+    alphaNumber.value = '33';
+    alphaNumber.dispatch('change');
+    assert.equal(commits, 3);
+    assert.equal(entity.data.opacity, 84 / 255);
+    assert.equal(material.opacity, 84 / 255);
+});
+
+test('object color alpha persists through transient folder metadata', (t) => {
+    const childMeta = { cid: 'child-cube', name: 'cube' };
+    let rootCommits = 0;
+    const parent = {
+        id: 'parent-folder',
+        children: [childMeta],
+        _commitRoot() { rootCommits++; }
+    };
+    const material = new THREE.MeshBasicMaterial({ color: 0x336699 });
+    const child = {
+        id: 'child-view',
+        type: 'core:cube',
+        data: {
+            color: 0x336699,
+            parentDir: parent.id,
+            childId: childMeta.cid
+        },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), material)
+    };
+    const harness = createHarness(t, {
+        entities: [parent, child],
+        activeIds: [parent.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === parent.id ? parent : id === child.id ? child : null;
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(child);
+    const row = pane.children.find((candidate) =>
+        candidate.children[0]?.textContent === 'Color');
+    const [, picker, alpha] = row.children;
+
+    picker.value = '#ff0000';
+    picker.dispatch('input');
+    alpha.value = '40';
+    alpha.dispatch('input');
+    alpha.dispatch('change');
+
+    assert.equal(childMeta.color, 0xff0000);
+    assert.equal(childMeta.opacity, 102 / 255);
+    assert.equal(rootCommits, 1);
+});
+
+test('default primitive entities restore separately persisted and inline color alpha', async () => {
+    const [{ CubeEntity }, { PrimitiveEntity }] = await Promise.all([
+        import('../src/modules/core/entities/default/CubeEntity.js'),
+        import('../src/modules/core/entities/default/PrimitiveEntity.js')
+    ]);
+    const grid = { modules: { get: () => null } };
+
+    const cube = new CubeEntity('transparent-cube', 'core:cube', {
+        color: 0,
+        opacity: 0.2
+    }, grid);
+    await cube.onCreate();
+    assert.equal(cube.mesh.material.color.getHex(), 0);
+    assert.equal(cube.mesh.material.opacity, 0.2);
+    assert.equal(cube.mesh.material.transparent, true);
+
+    const sphere = new PrimitiveEntity('transparent-sphere', 'core:sphere', {
+        color: '#12345680'
+    }, grid);
+    await sphere.onCreate();
+    assert.equal(sphere.mesh.material.color.getHex(), 0x123456);
+    assert.equal(sphere.mesh.material.opacity, 128 / 255);
+    assert.equal(sphere.mesh.material.transparent, true);
+
+    cube.mesh.geometry.dispose();
+    cube.mesh.material.dispose();
+    sphere.mesh.geometry.dispose();
+    sphere.mesh.material.dispose();
 });

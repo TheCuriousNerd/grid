@@ -1,3 +1,5 @@
+import { isSerializedColor } from '../../../core/color.js';
+
 const COMPONENT_ID_FALLBACK_PREFIX = 'component';
 
 export function cloneJSON(value, fallback = null) {
@@ -397,9 +399,11 @@ export class ComponentRegistry {
 
             if (field.type === 'string' && typeof value !== 'string') {
                 errors.push({ path, message: `${field.label || key} must be text` });
-            } else if (field.type === 'color' &&
-                (typeof value !== 'string' || !/^#[0-9a-f]{6}$/i.test(value))) {
-                errors.push({ path, message: `${field.label || key} must be a six-digit hex color` });
+            } else if (field.type === 'color' && !isSerializedColor(value)) {
+                errors.push({
+                    path,
+                    message: `${field.label || key} must be a six- or eight-digit hex color`
+                });
             } else if (field.type === 'number' || field.type === 'integer') {
                 if (typeof value !== 'number' || !Number.isFinite(value)) {
                     errors.push({
