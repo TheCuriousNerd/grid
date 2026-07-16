@@ -176,3 +176,54 @@ test('room chat broadcasts and accepts only signed room deltas', async () => {
     await tampered.init();
     assert.equal(tampered.getRoomState('room-one').messages[0].authentication, undefined);
 });
+
+test('signed non-message room deltas do not get requeued or block offline chat', async () => {
+    let connected = true;
+    const broadcasts = [];
+    const stored = new Map();
+    const networkApi = eventBusApi({
+        getConnectionStatus: () => connected ? 'connected' : 'disconnected',
+        async broadcastSigned(type, payload) {
+            broadcasts.push({ type, payload });
+            return {
+                signer: 'own-key',
+                signature: `signature-${broadcasts.length}`,
+                data: { type, payload, timestamp: Date.now() }
+            };
+        }
+    });
+    const modules = new Map([
+        ['core.network', { api: networkApi, manager: { blockedPeers: new Set() } }],
+        ['core.storage', { api: {
+            get: (key) => structuredClone(stored.get(key) || null),
+            set: (key, value) => stored.set(key, structuredClone(value)),
+            saveFile: async () => ({ success: true })
+        } }],
+        ['core.crypto', { api: { verify: async () => true } }],
+        ['core.users', { api: { getCurrentUser: () => ({
+            id: 'own-id', publicKey: 'own-key', name: 'Own User', color: '#fff'
+        }) } }],
+        ['core.presence', { api: { getLocalPresence: () => ({ status: 'active' }) } }],
+        ['core.spaces', { api: { getContext: () => ({ spaceId: 'room-one' }) } }]
+    ]);
+    const manager = new RoomChatManager({ modules: { get: (id) => modules.get(id) } });
+    await manager.init();
+
+    manager.updatePlanItem('room-one', 'agenda', 'online plan change');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(manager.offlineQueue.length, 0);
+    assert.equal(broadcasts[0].payload.delta.kind, 'plan');
+
+    connected = false;
+    manager.pinToPlan('room-one', { id: 'queued-pin', label: 'queued plan change' });
+    const queuedMessage = manager.sendMessage('queued after plan delta');
+    assert.deepEqual(manager.offlineQueue.map((delta) => delta.kind), ['plan', 'message']);
+
+    connected = true;
+    await manager._flushOfflineQueue();
+    assert.equal(manager.offlineQueue.length, 0);
+    assert.deepEqual(broadcasts.slice(1).map(({ payload }) => payload.delta.kind), ['plan', 'message']);
+    assert.equal(queuedMessage.authentication.verified, true);
+
+    manager.destroy();
+});
