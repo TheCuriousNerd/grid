@@ -332,6 +332,8 @@ export class ComponentEditor {
             .ce-direction-axis-input { display:grid;grid-template-columns:13px 1fr;align-items:center;gap:3px;color:#64748b;font-size:9px; }
             .ce-direction-vector input { min-width:0;box-sizing:border-box;width:100%;border:1px solid rgba(255,255,255,.13);border-radius:5px;background:#111827;color:#f8fafc;padding:5px;font:inherit; }
             .ce-runtime-controls { display:flex;flex-direction:column;gap:7px;padding-top:2px; }
+            .ce-runtime-action { display:flex;flex-direction:column;align-items:flex-start;gap:4px;padding:7px 8px;border:1px solid rgba(129,140,248,.2);border-radius:7px;background:rgba(15,23,42,.55); }
+            .ce-runtime-action-description { color:#64748b;font-size:9px; }
             .ce-time-progress { display:flex;flex-direction:column;gap:5px;padding:7px 8px;border:1px solid rgba(129,140,248,.2);border-radius:7px;background:rgba(15,23,42,.55); }
             .ce-time-progress-head { display:flex;align-items:center;justify-content:space-between;gap:8px; }
             .ce-time-progress-label { color:#cbd5e1;font-size:11px; }
@@ -1230,6 +1232,13 @@ export class ComponentEditor {
 
     _setProperties(component, updates) {
         void this._mutate(async () => {
+            if (typeof this._api().setComponentProperties === 'function') {
+                return await this._api().setComponentProperties(
+                    this.target,
+                    component.id,
+                    updates
+                );
+            }
             const results = await Promise.all(Object.entries(updates).map(([key, value]) =>
                 this._api().setComponentProperty(this.target, component.id, key, value)));
             return results.every((result) => result !== false && result !== null);
@@ -1237,10 +1246,58 @@ export class ComponentEditor {
     }
 
     _buildRuntimeControl(component, descriptor = {}) {
+        if (descriptor?.type === 'button') {
+            return this._buildRuntimeActionButton(component, descriptor);
+        }
         if (descriptor?.type === 'time-progress') {
             return this._buildTimeProgressControl(component, descriptor);
         }
         return null;
+    }
+
+    _buildRuntimeActionButton(component, descriptor = {}) {
+        if (typeof descriptor.action !== 'string' || !descriptor.action) return null;
+        const container = document.createElement('div');
+        container.className = 'ce-runtime-action';
+        const button = document.createElement('button');
+        button.className = 'ce-btn primary';
+        button.type = 'button';
+        button.textContent = descriptor.label || humanize(descriptor.action);
+        button.disabled = descriptor.requiresWrite === true && this.readOnly;
+        button.addEventListener('click', () => {
+            const operation = () => this._api()?.invokeComponentAction?.(
+                component.id,
+                descriptor.action,
+                cloneJSON(descriptor.args, {})
+            );
+            if (descriptor.requiresWrite === true) {
+                void this._mutate(operation, descriptor.successMessage || null);
+                return;
+            }
+            void Promise.resolve().then(operation).then((result) => {
+                if (result === false || result === null) {
+                    throw new Error(descriptor.errorMessage || 'The component action was rejected.');
+                }
+                if (descriptor.successMessage) {
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                        descriptor.successMessage,
+                        1800
+                    );
+                }
+            }).catch((error) => {
+                const message = error?.message || descriptor.errorMessage ||
+                    'The component action could not be applied.';
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(message, 3000);
+            });
+        });
+        container.appendChild(button);
+        if (descriptor.description) {
+            const description = document.createElement('div');
+            description.className = 'ce-runtime-action-description';
+            description.textContent = descriptor.description;
+            container.appendChild(description);
+        }
+        return container;
     }
 
     _buildTimeProgressControl(component, descriptor = {}) {
