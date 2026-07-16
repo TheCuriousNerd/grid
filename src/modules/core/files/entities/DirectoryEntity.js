@@ -15,9 +15,9 @@ import { getDefaultModelUpAxis, resolveMimeType } from '../FileTypeSupport.js';
  *   space's blob store rather than on disk somewhere.
  *
  * Contents live in data.children (persisted with the entity): an array of
- * { cid, name, isDirectory, size, mimeType, modelUpAxis, loopAnimation,
- *   autoplay, animationSpeed, showBezel, movementLocked, hash, lastModified,
- *   children }.
+ * { cid, name, isDirectory, size, mimeType, modelUpAxis, animate, rotate, bob,
+ *   showNameTag, showModel, loopAnimation, autoplay, animationSpeed, showBezel,
+ *   movementLocked, hash, lastModified, children }.
  * Expanding spawns transient child entities from that metadata; they are
  * never tracked as layer content themselves.
  *
@@ -322,7 +322,13 @@ export class DirectoryEntity extends Entity {
                 transient: true,
                 parentDir: this.id,
                 childId: child.cid,
-                ...(child.movementLocked === true ? { movementLocked: true } : {}),
+                ...this._childBooleanProperties(child, [
+                    'movementLocked',
+                    'animate',
+                    'rotate',
+                    'bob',
+                    'showNameTag'
+                ]),
                 owner: this.data.owner || null
             };
 
@@ -353,12 +359,15 @@ export class DirectoryEntity extends Entity {
                         ...(child.modelUpAxis !== undefined
                             ? { modelUpAxis: child.modelUpAxis }
                             : {}),
-                        ...(child.loopAnimation === true ? { loopAnimation: true } : {}),
-                        ...(child.autoplay === true ? { autoplay: true } : {}),
+                        ...this._childBooleanProperties(child, [
+                            'showModel',
+                            'loopAnimation',
+                            'autoplay',
+                            'showBezel'
+                        ]),
                         ...(child.animationSpeed !== undefined
                             ? { animationSpeed: child.animationSpeed }
                             : {}),
-                        ...(child.showBezel === false ? { showBezel: false } : {}),
                         hash: child.hash || null,
                         lastModified: child.lastModified
                     });
@@ -371,6 +380,14 @@ export class DirectoryEntity extends Entity {
                 console.warn('[DirectoryEntity] Failed to spawn child:', e);
             }
         }
+    }
+
+    _childBooleanProperties(child, keys) {
+        const properties = {};
+        for (const key of keys) {
+            if (typeof child?.[key] === 'boolean') properties[key] = child[key];
+        }
+        return properties;
     }
 
     // Persist a metadata change: transient nested folders aren't layer
