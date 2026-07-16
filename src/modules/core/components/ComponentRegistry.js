@@ -1,4 +1,11 @@
 import { isSerializedColor } from '../../../core/color.js';
+import {
+    GRADIENT_MAX_STOPS,
+    isValidCurve,
+    isValidGradient
+} from './PropertyValues.js';
+
+const OBJECT_REF_MAX_LENGTH = 128;
 
 const COMPONENT_ID_FALLBACK_PREFIX = 'component';
 
@@ -436,6 +443,53 @@ export class ComponentRegistry {
                 }
             } else if (field.type === 'actions' && !Array.isArray(value)) {
                 errors.push({ path, message: `${field.label || key} must be an action list` });
+            } else if (field.type === 'vector2' || field.type === 'vector3') {
+                const axes = field.type === 'vector3' ? ['x', 'y', 'z'] : ['x', 'y'];
+                if (!isPlainObject(value) || !axes.every((axis) => Number.isFinite(value[axis]))) {
+                    errors.push({
+                        path,
+                        message: `${field.label || key} must be a vector with finite ${axes.join('/').toUpperCase()} axes`
+                    });
+                } else {
+                    if (Number.isFinite(field.min) && axes.some((axis) => value[axis] < field.min)) {
+                        errors.push({ path, message: `${field.label || key} axes must be at least ${field.min}` });
+                    }
+                    if (Number.isFinite(field.max) && axes.some((axis) => value[axis] > field.max)) {
+                        errors.push({ path, message: `${field.label || key} axes must be at most ${field.max}` });
+                    }
+                }
+            } else if (field.type === 'curve') {
+                if (!isValidCurve(value, { minValue: field.minValue, maxValue: field.maxValue })) {
+                    errors.push({
+                        path,
+                        message: `${field.label || key} must be an ascending list of curve keys with finite values`
+                    });
+                }
+            } else if (field.type === 'gradient') {
+                if (!isValidGradient(value) || value.length > GRADIENT_MAX_STOPS) {
+                    errors.push({
+                        path,
+                        message: `${field.label || key} must be 1-${GRADIENT_MAX_STOPS} ascending stops with hex colors`
+                    });
+                }
+            } else if (field.type === 'objectRef') {
+                if (typeof value !== 'string' || !value || value.length > OBJECT_REF_MAX_LENGTH) {
+                    errors.push({ path, message: `${field.label || key} must reference an object by stable ID` });
+                }
+            } else if (field.type === 'componentRef') {
+                const validObjectId = value?.objectId === undefined ||
+                    (typeof value.objectId === 'string' && value.objectId &&
+                        value.objectId.length <= OBJECT_REF_MAX_LENGTH);
+                const validComponentId = typeof value?.componentId === 'string' &&
+                    value.componentId && value.componentId.length <= OBJECT_REF_MAX_LENGTH;
+                if (!isPlainObject(value) || !validObjectId || !validComponentId) {
+                    errors.push({
+                        path,
+                        message: `${field.label || key} must reference a component by stable ID`
+                    });
+                }
+            } else if (field.type === 'behavior' && typeof value !== 'string') {
+                errors.push({ path, message: `${field.label || key} must name a behavior type` });
             } else if (field.type === 'object' && !isPlainObject(value)) {
                 errors.push({ path, message: `${field.label || key} must be an object` });
             } else if (field.type === 'array' && !Array.isArray(value)) {

@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { RGBELoader } from 'three/examples/jsm/loaders/RGBELoader.js';
+import { EXRLoader } from 'three/examples/jsm/loaders/EXRLoader.js';
 import { DEFAULT_SCENE_BACKGROUND_COLOR } from '../../scene/index.js';
 import { imageNeedsFrameUpdates } from '../../files/FileTypeSupport.js';
 
@@ -8,6 +10,9 @@ const IMAGE_EXTENSIONS = new Set([
 const VIDEO_EXTENSIONS = new Set(['m4v', 'mov', 'mp4', 'ogv', 'webm']);
 const ANIMATED_IMAGE_EXTENSIONS = new Set(['apng', 'gif']);
 const ANIMATED_IMAGE_MIMES = new Set(['image/apng', 'image/gif']);
+const HDR_IMAGE_EXTENSIONS = new Set(['exr', 'hdr']);
+const HDR_IMAGE_MIMES = new Set(['image/vnd.radiance', 'image/x-exr', 'image/x-hdr']);
+const EXR_MIMES = new Set(['image/x-exr']);
 
 function extension(name) {
     return String(name || '').toLowerCase().match(/\.([a-z0-9]+)(?:[?#].*)?$/)?.[1] || '';
@@ -20,6 +25,7 @@ export function classifySpaceSkyboxAsset(asset = {}) {
     if (ANIMATED_IMAGE_MIMES.has(mime) || ANIMATED_IMAGE_EXTENSIONS.has(ext)) {
         return 'animated-image';
     }
+    if (HDR_IMAGE_MIMES.has(mime) || HDR_IMAGE_EXTENSIONS.has(ext)) return 'hdr-image';
     if (mime.startsWith('image/') || IMAGE_EXTENSIONS.has(ext)) return 'image';
     return null;
 }
@@ -139,13 +145,19 @@ export class SpaceSkyboxComponentRuntime {
         }
         const scene = this._sceneApi();
         if (!scene?.applyBackground) throw new Error('Scene background is unavailable');
+        const live = this.animatedImage || !!this.video;
         if (!scene.applyBackground(this.ownerToken, {
             color,
             texture: this.texture,
-            live: this.animatedImage || !!this.video
+            live,
+            environment: !live && this._environmentRequested()
         })) {
             throw new Error('Scene background could not be applied');
         }
+    }
+
+    _environmentRequested(properties = this.context.getComponent()?.properties || {}) {
+        return properties.affectLighting !== false;
     }
 
     _setStatus(state, message = '') {
@@ -165,6 +177,16 @@ export class SpaceSkyboxComponentRuntime {
     _loadTexture(url) {
         return new Promise((resolve, reject) => {
             new THREE.TextureLoader().load(url, resolve, undefined, reject);
+        });
+    }
+
+    _loadHdrTexture(url, asset = {}) {
+        const mime = String(asset.mimeType || '').toLowerCase();
+        const Loader = extension(asset.name) === 'exr' || EXR_MIMES.has(mime)
+            ? EXRLoader
+            : RGBELoader;
+        return new Promise((resolve, reject) => {
+            new Loader().load(url, resolve, undefined, reject);
         });
     }
 
@@ -303,7 +325,7 @@ export class SpaceSkyboxComponentRuntime {
         if (!assetKind) {
             this._setStatus(
                 'error',
-                'Skybox media must be an equirectangular image, animated GIF/APNG, or video.'
+                'Skybox media must be an equirectangular image, HDR/EXR panorama, animated GIF/APNG, or video.'
             );
             return false;
         }
@@ -329,6 +351,10 @@ export class SpaceSkyboxComponentRuntime {
                 const loaded = await this._loadVideoTexture(objectUrl);
                 texture = loaded.texture;
                 video = loaded.video;
+            } else if (assetKind === 'hdr-image') {
+                texture = await this._loadHdrTexture(objectUrl, asset);
+                this._revokeObjectUrl(objectUrl);
+                objectUrl = null;
             } else {
                 const animationCheck = imageNeedsFrameUpdates(resolved.blob, {
                     mimeType: asset.mimeType,
@@ -350,7 +376,11 @@ export class SpaceSkyboxComponentRuntime {
             }
 
             texture.mapping = THREE.EquirectangularReflectionMapping;
-            texture.colorSpace = THREE.SRGBColorSpace;
+            if (assetKind !== 'hdr-image') {
+                // RGBE/EXR decode to linear float data; only LDR media is
+                // sRGB-encoded.
+                texture.colorSpace = THREE.SRGBColorSpace;
+            }
             if (animatedImage) {
                 texture.generateMipmaps = false;
                 texture.minFilter = THREE.LinearFilter;
@@ -361,9 +391,15 @@ export class SpaceSkyboxComponentRuntime {
                 mountedAnimatedImage = this._mountAnimatedImageSource(texture.image);
             }
             texture.needsUpdate = true;
+            const live = animatedImage || !!video;
             const applied = this._sceneApi()?.applyBackground?.(
                 this.ownerToken,
-                { color: fallbackColor, texture, live: animatedImage || !!video }
+                {
+                    color: fallbackColor,
+                    texture,
+                    live,
+                    environment: !live && this._environmentRequested()
+                }
             );
             if (!applied) throw new Error('Scene background could not be applied');
 
@@ -472,13 +508,14 @@ export function createSpaceSkyboxComponentDefinition() {
         type: 'space-skybox',
         version: 1,
         displayName: 'Space Skybox',
-        description: 'Uses equirectangular image or video media as this space’s background, with a color fallback.',
+        description: 'Uses equirectangular image, HDR/EXR panorama, or video media as this space’s background, with a color fallback.',
         category: 'Environment',
         targets: ['space'],
         allowMultiple: false,
         defaultProperties: {
             asset: null,
             fallbackColor: DEFAULT_SCENE_BACKGROUND_COLOR,
+            affectLighting: true,
             autoplay: true,
             loop: true,
             muted: true,
@@ -490,12 +527,17 @@ export function createSpaceSkyboxComponentDefinition() {
                 type: 'asset',
                 assetKind: 'skybox-media',
                 label: 'Equirectangular image or video',
-                description: 'GIF/APNG and video animate. HDR, EXR, PDFs, and six-face cubemaps are not supported.'
+                description: 'GIF/APNG and video animate; .hdr/.exr panoramas render with full dynamic range. PDFs and six-face cubemaps are not supported.'
             },
             fallbackColor: {
                 type: 'color',
                 label: 'Fallback color',
                 description: 'Shown while the image loads or when it is unavailable.'
+            },
+            affectLighting: {
+                type: 'boolean',
+                label: 'Light the scene',
+                description: 'Still equirectangular images (including HDR/EXR) also provide reflections and ambient light to PBR materials. Animated GIF/APNG and video backgrounds skip environment lighting.'
             },
             autoplay: {
                 type: 'boolean',
@@ -519,7 +561,7 @@ export function createSpaceSkyboxComponentDefinition() {
                 ? []
                 : [{
                     path: 'properties.asset',
-                    message: 'Skybox media must be an image, animated GIF/APNG, or video'
+                    message: 'Skybox media must be an image, HDR/EXR panorama, animated GIF/APNG, or video'
                 }];
         },
         actions: {

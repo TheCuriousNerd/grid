@@ -9,6 +9,12 @@ import {
 
 const LIGHT_TYPES = new Set(['point', 'spot', 'directional']);
 const GIZMO_UP = new THREE.Vector3(0, 1, 0);
+const SHADOW_MAP_SIZES = new Set([512, 1024, 2048]);
+const DEFAULT_SHADOW_MAP_SIZE = 1024;
+const DEFAULT_SHADOW_BIAS = -0.0005;
+const DIRECTIONAL_SHADOW_EXTENT = 60;
+const DIRECTIONAL_SHADOW_NEAR = 0.5;
+const DIRECTIONAL_SHADOW_FAR = 150;
 
 function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
     const numeric = value === null || (typeof value === 'string' && value.trim() === '')
@@ -119,8 +125,42 @@ export class LightComponentRuntime {
                 offsetZ + directionZ
             );
         }
+        this._applyShadow(properties);
         this._updateGizmo(component);
         this.context.setStatus('ready', '');
+    }
+
+    _applyShadow(properties = {}) {
+        const shadow = this.light?.shadow;
+        if (!shadow) return;
+        this.light.castShadow = properties.castShadow === true;
+        const authoredSize = Number(properties.shadowMapSize);
+        const mapSize = SHADOW_MAP_SIZES.has(authoredSize)
+            ? authoredSize
+            : DEFAULT_SHADOW_MAP_SIZE;
+        if (shadow.mapSize.x !== mapSize || shadow.mapSize.y !== mapSize) {
+            shadow.mapSize.set(mapSize, mapSize);
+            // A live shadow map keeps its old allocation; drop it so the
+            // renderer re-creates the render target at the new resolution.
+            shadow.map?.dispose?.();
+            shadow.map = null;
+            shadow.mapPass?.dispose?.();
+            shadow.mapPass = null;
+        }
+        shadow.bias = finiteNumber(properties.shadowBias, DEFAULT_SHADOW_BIAS, -0.05, 0.05);
+        if (this.light.isDirectionalLight && shadow.camera) {
+            // The light is authorable at offsets up to ±10000 from its object;
+            // a fixed far plane would silently drop shadows once the offset
+            // exceeds it, so far scales with the authored reach.
+            const reach = this.light.position.length();
+            shadow.camera.left = -DIRECTIONAL_SHADOW_EXTENT;
+            shadow.camera.right = DIRECTIONAL_SHADOW_EXTENT;
+            shadow.camera.top = DIRECTIONAL_SHADOW_EXTENT;
+            shadow.camera.bottom = -DIRECTIONAL_SHADOW_EXTENT;
+            shadow.camera.near = DIRECTIONAL_SHADOW_NEAR;
+            shadow.camera.far = Math.max(DIRECTIONAL_SHADOW_FAR, reach + DIRECTIONAL_SHADOW_EXTENT * 2);
+            shadow.camera.updateProjectionMatrix();
+        }
     }
 
     _updateGizmo(component = this.context.getComponent()) {
@@ -232,7 +272,10 @@ export function createLightComponentDefinition() {
             directionX: 0,
             directionY: -1,
             directionZ: 0,
-            showGizmo: false
+            showGizmo: false,
+            castShadow: false,
+            shadowMapSize: DEFAULT_SHADOW_MAP_SIZE,
+            shadowBias: DEFAULT_SHADOW_BIAS
         },
         propertySchema: {
             lightType: {
@@ -268,6 +311,24 @@ export function createLightComponentDefinition() {
             penumbra: {
                 type: 'number', label: 'Soft edge', min: 0, max: 1, step: 0.05,
                 visibleWhen: { property: 'lightType', equals: 'spot' }
+            },
+            castShadow: {
+                type: 'boolean', label: 'Cast shadows',
+                description: 'Real-time shadow maps cost GPU time; enable them on the few lights that matter.'
+            },
+            shadowMapSize: {
+                type: 'enum', label: 'Shadow map size',
+                options: [
+                    { value: 512, label: '512' },
+                    { value: 1024, label: '1024' },
+                    { value: 2048, label: '2048' }
+                ],
+                visibleWhen: { property: 'castShadow', equals: true }
+            },
+            shadowBias: {
+                type: 'number', label: 'Shadow bias', min: -0.05, max: 0.05, step: 0.0001,
+                description: 'Small negative values reduce shadow acne; too much detaches shadows.',
+                visibleWhen: { property: 'castShadow', equals: true }
             },
             offsetX: { type: 'number', label: 'Local offset X', min: -10000, max: 10000, step: 0.1 },
             offsetY: { type: 'number', label: 'Local offset Y', min: -10000, max: 10000, step: 0.1 },

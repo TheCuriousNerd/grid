@@ -1,4 +1,9 @@
-import { DEFAULT_SCENE_LIGHTING } from '../../scene/index.js';
+import {
+    DEFAULT_SCENE_ENVIRONMENT,
+    DEFAULT_SCENE_LIGHTING
+} from '../../scene/index.js';
+
+const MIN_FOG_SPAN = 0.01;
 
 export const SPACE_LIGHTING_DEFAULTS = Object.freeze({
     skyColor: DEFAULT_SCENE_LIGHTING.hemisphereSkyColor,
@@ -8,10 +13,24 @@ export const SPACE_LIGHTING_DEFAULTS = Object.freeze({
     keyIntensity: DEFAULT_SCENE_LIGHTING.directionalIntensity,
     keyX: DEFAULT_SCENE_LIGHTING.directionalPosition.x,
     keyY: DEFAULT_SCENE_LIGHTING.directionalPosition.y,
-    keyZ: DEFAULT_SCENE_LIGHTING.directionalPosition.z
+    keyZ: DEFAULT_SCENE_LIGHTING.directionalPosition.z,
+    toneMapping: DEFAULT_SCENE_ENVIRONMENT.toneMapping,
+    exposure: DEFAULT_SCENE_ENVIRONMENT.exposure,
+    keyCastShadow: DEFAULT_SCENE_ENVIRONMENT.keyCastShadow,
+    shadowCatcher: DEFAULT_SCENE_ENVIRONMENT.shadowCatcher,
+    fogEnabled: DEFAULT_SCENE_ENVIRONMENT.fog.enabled,
+    fogColor: DEFAULT_SCENE_ENVIRONMENT.fog.color,
+    fogNear: DEFAULT_SCENE_ENVIRONMENT.fog.near,
+    fogFar: DEFAULT_SCENE_ENVIRONMENT.fog.far
 });
 
 export function toSceneLighting(properties = {}) {
+    const fogNear = Number.isFinite(Number(properties.fogNear))
+        ? Number(properties.fogNear)
+        : SPACE_LIGHTING_DEFAULTS.fogNear;
+    const fogFar = Number.isFinite(Number(properties.fogFar))
+        ? Number(properties.fogFar)
+        : SPACE_LIGHTING_DEFAULTS.fogFar;
     return {
         hemisphereSkyColor: properties.skyColor,
         hemisphereGroundColor: properties.groundColor,
@@ -22,6 +41,16 @@ export function toSceneLighting(properties = {}) {
             x: properties.keyX,
             y: properties.keyY,
             z: properties.keyZ
+        },
+        toneMapping: properties.toneMapping === 'none' ? 'none' : 'aces',
+        exposure: properties.exposure,
+        keyCastShadow: properties.keyCastShadow !== false,
+        shadowCatcher: properties.shadowCatcher !== false,
+        fog: {
+            enabled: properties.fogEnabled === true,
+            color: properties.fogColor,
+            near: fogNear,
+            far: Math.max(fogFar, fogNear + MIN_FOG_SPAN)
         }
     };
 }
@@ -69,7 +98,7 @@ export function createSpaceLightingComponentDefinition() {
         type: 'space-lighting',
         version: 1,
         displayName: 'Space Lighting',
-        description: 'Configures the hemisphere fill and directional key light for this space.',
+        description: 'Configures the hemisphere fill, directional key light, tone mapping, shadows, and fog for this space.',
         category: 'Environment',
         targets: ['space'],
         allowMultiple: false,
@@ -92,6 +121,40 @@ export function createSpaceLightingComponentDefinition() {
             },
             keyZ: {
                 type: 'number', label: 'Key position Z', min: -10000, max: 10000, step: 0.25
+            },
+            toneMapping: {
+                type: 'enum',
+                label: 'Tone mapping',
+                options: [
+                    { value: 'aces', label: 'Filmic (ACES)' },
+                    { value: 'none', label: 'None' }
+                ],
+                description: 'Filmic tone mapping rolls bright highlights off naturally; None keeps raw colors.'
+            },
+            exposure: {
+                type: 'number', label: 'Exposure', min: 0.1, max: 4, step: 0.05
+            },
+            keyCastShadow: {
+                type: 'boolean', label: 'Key light shadows',
+                description: 'The directional key light casts real-time shadows.'
+            },
+            shadowCatcher: {
+                type: 'boolean', label: 'Ground shadow catcher',
+                description: 'A transparent ground plane that only renders shadows falling on it.'
+            },
+            fogEnabled: { type: 'boolean', label: 'Fog' },
+            fogColor: {
+                type: 'color', label: 'Fog color',
+                visibleWhen: { property: 'fogEnabled', equals: true }
+            },
+            fogNear: {
+                type: 'number', label: 'Fog near', min: 0, max: 100000, step: 1,
+                visibleWhen: { property: 'fogEnabled', equals: true }
+            },
+            fogFar: {
+                type: 'number', label: 'Fog far', min: 0, max: 100000, step: 1,
+                description: 'Distance where fog fully obscures the scene; kept beyond fog near.',
+                visibleWhen: { property: 'fogEnabled', equals: true }
             }
         },
         createRuntime: (context) => new SpaceLightingComponentRuntime(context)

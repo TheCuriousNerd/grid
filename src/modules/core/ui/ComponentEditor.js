@@ -1,7 +1,19 @@
 import {
     serializeColor,
+    serializedColorToCSS,
     splitSerializedColor
 } from '../../../core/color.js';
+import {
+    CURVE_MAX_KEYS,
+    evaluateGradient,
+    evaluateSanitizedCurve,
+    GRADIENT_MAX_STOPS,
+    normalizeVector2,
+    normalizeVector3,
+    sanitizeCurve,
+    sanitizeGradient
+} from '../components/PropertyValues.js';
+import { getEntityDisplayName } from '../console/CommandUtils.js';
 
 const ACTION_TYPES = [
     ['play-audio', 'Play audio'],
@@ -33,6 +45,7 @@ const MEDIA_SCREEN_IMAGE_EXTENSIONS = new Set([
     'apng', 'avif', 'bmp', 'gif', 'jpeg', 'jpg', 'png', 'svg', 'webp'
 ]);
 const MEDIA_SCREEN_VIDEO_EXTENSIONS = new Set(['m4v', 'mov', 'mp4', 'ogv', 'webm']);
+const SKYBOX_IMAGE_EXTENSIONS = new Set(['hdr', 'exr']);
 
 function humanize(value) {
     return String(value || '')
@@ -248,6 +261,7 @@ export class ComponentEditor {
         this._assetCache = null;
         this._assetPromise = null;
         this._externalActionTargets = new Set();
+        this._gradientSelections = new Map();
         this._onComponentChanged = null;
         this._onEntityChanged = null;
         this._onSpaceComponentsChanged = null;
@@ -352,6 +366,25 @@ export class ComponentEditor {
             .ce-asset-row-main { min-width:0; }
             .ce-asset-row-name { overflow:hidden;text-overflow:ellipsis;white-space:nowrap; }
             .ce-asset-row-meta { color:#64748b;font-size:9px; }
+            .ce-vector-control { display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;min-width:0; }
+            .ce-vector-control.axes-2 { grid-template-columns:repeat(2,minmax(0,1fr)); }
+            .ce-vector-axis { display:grid;grid-template-columns:13px 1fr;align-items:center;gap:3px;color:#64748b;font-size:9px; }
+            .ce-vector-axis input { min-width:0;box-sizing:border-box;width:100%;border:1px solid rgba(255,255,255,.13);border-radius:5px;background:#111827;color:#f8fafc;padding:5px;font:inherit; }
+            .ce-vector-axis input:disabled { opacity:.45;cursor:not-allowed; }
+            .ce-curve-control { grid-column:1 / -1;display:flex;flex-direction:column;gap:5px;min-width:0; }
+            .ce-curve-canvas { display:block;width:100%;height:96px;border:1px solid rgba(255,255,255,.13);border-radius:7px;background:rgba(2,6,23,.66);touch-action:none; }
+            .ce-curve-canvas:not(.readonly) { cursor:crosshair; }
+            .ce-curve-hint { color:#64748b;font-size:9px; }
+            .ce-gradient-control { grid-column:1 / -1;display:flex;flex-direction:column;gap:6px;min-width:0; }
+            .ce-gradient-bar { position:relative;height:26px;border:1px solid rgba(255,255,255,.13);border-radius:7px;background-color:#94a3b8;background-image:linear-gradient(45deg,#475569 25%,transparent 25%),linear-gradient(-45deg,#475569 25%,transparent 25%),linear-gradient(45deg,transparent 75%,#475569 75%),linear-gradient(-45deg,transparent 75%,#475569 75%);background-size:12px 12px;background-position:0 0,0 6px,6px -6px,-6px 0; }
+            .ce-gradient-fill { position:absolute;inset:0;border-radius:6px; }
+            .ce-gradient-stop { position:absolute;top:-4px;bottom:-4px;width:10px;margin-left:-5px;border:1px solid rgba(255,255,255,.75);border-radius:4px;background:#111827;cursor:ew-resize;padding:0; }
+            .ce-gradient-stop.selected { border-color:#facc15;box-shadow:0 0 6px rgba(250,204,21,.6); }
+            .ce-gradient-stop:disabled { cursor:not-allowed; }
+            .ce-gradient-stop-row { display:flex;align-items:center;gap:6px;min-width:0; }
+            .ce-gradient-stop-row .ce-color-control { flex:1;min-width:0; }
+            .ce-gradient-hint { color:#64748b;font-size:9px; }
+            .ce-ref-control { display:flex;flex-direction:column;gap:5px;min-width:0; }
             .ce-actions { grid-column:1 / -1;display:flex;flex-direction:column;gap:7px; }
             .ce-action { border:1px solid rgba(255,255,255,.12);border-radius:7px;padding:7px;background:rgba(2,6,23,.55);display:flex;flex-direction:column;gap:6px; }
             .ce-action-head { display:flex;align-items:center;gap:6px; }
@@ -950,6 +983,26 @@ export class ComponentEditor {
             control.value = value || '';
             control.disabled = this.readOnly;
             control.addEventListener('change', () => this._setProperty(component, key, control.value));
+        } else if (type === 'vector2' || type === 'vector3') {
+            control = this._buildVectorControl(value, schema, type === 'vector3' ? 3 : 2, (nextValue) => {
+                this._setProperty(component, key, nextValue);
+            });
+        } else if (type === 'curve') {
+            control = this._buildCurveControl(value, schema, (nextValue) => {
+                this._setProperty(component, key, nextValue);
+            });
+        } else if (type === 'gradient') {
+            control = this._buildGradientControl(component, key, value, (nextValue) => {
+                this._setProperty(component, key, nextValue);
+            });
+        } else if (type === 'objectRef') {
+            control = this._buildObjectRefControl(value, (nextValue) => {
+                this._setProperty(component, key, nextValue);
+            });
+        } else if (type === 'componentRef') {
+            control = this._buildComponentRefControl(value, (nextValue) => {
+                this._setProperty(component, key, nextValue);
+            });
         } else if (type === 'object') {
             control = this._message('info', 'This structured property needs a specialized editor. Its saved value is preserved.');
         } else {
@@ -1210,6 +1263,487 @@ export class ComponentEditor {
         }));
         draw(read());
         container.append(preview, sliderGrid, vectorGrid);
+        return container;
+    }
+
+    _buildVectorControl(value, schema, axisCount, onChange) {
+        const axes = axisCount === 3 ? ['x', 'y', 'z'] : ['x', 'y'];
+        const normalized = axisCount === 3
+            ? normalizeVector3(value, normalizeVector3(schema.default))
+            : normalizeVector2(value, normalizeVector2(schema.default));
+        const container = document.createElement('span');
+        container.className = `ce-vector-control axes-${axisCount}`;
+        const inputs = [];
+        const bound = (axis, raw) => {
+            let numeric = Number(raw === '' ? NaN : raw);
+            if (!Number.isFinite(numeric)) numeric = normalized[axis];
+            if (Number.isFinite(Number(schema.min))) numeric = Math.max(Number(schema.min), numeric);
+            if (Number.isFinite(Number(schema.max))) numeric = Math.min(Number(schema.max), numeric);
+            return numeric;
+        };
+        const commit = () => {
+            const next = {};
+            for (const entry of inputs) {
+                next[entry.axis] = bound(entry.axis, entry.input.value);
+                entry.input.value = String(next[entry.axis]);
+            }
+            onChange(next);
+        };
+        for (const axis of axes) {
+            const wrapper = document.createElement('span');
+            wrapper.className = 'ce-vector-axis';
+            const text = document.createElement('span');
+            text.textContent = axis.toUpperCase();
+            const input = document.createElement('input');
+            input.type = 'number';
+            if (schema.min !== undefined) input.min = String(schema.min);
+            if (schema.max !== undefined) input.max = String(schema.max);
+            if (schema.step !== undefined) input.step = String(schema.step);
+            input.value = String(normalized[axis]);
+            input.disabled = this.readOnly;
+            input.setAttribute('aria-label', `${schema.label || 'Vector'} ${axis.toUpperCase()}`);
+            input.addEventListener('keydown', (event) => event.stopPropagation());
+            input.addEventListener('change', commit);
+            wrapper.append(text, input);
+            container.appendChild(wrapper);
+            inputs.push({ axis, input });
+        }
+        return container;
+    }
+
+    _buildCurveControl(value, schema, onChange) {
+        let keys = sanitizeCurve(value);
+        // The registry leaves undeclared bounds unbounded, so the display
+        // range must cover the actual key values or valid out-of-range keys
+        // would render pinned to an edge and be rewritten into 0..1 by drags.
+        const keyValues = keys.map((key) => key.v);
+        const schemaMin = Number(schema.minValue);
+        const schemaMax = Number(schema.maxValue);
+        const minValue = Number.isFinite(schemaMin)
+            ? schemaMin
+            : Math.min(0, ...keyValues);
+        const rawMaxValue = Number.isFinite(schemaMax)
+            ? schemaMax
+            : Math.max(1, ...keyValues);
+        const maxValue = rawMaxValue > minValue ? rawMaxValue : minValue + 1;
+        const container = document.createElement('div');
+        container.className = 'ce-curve-control';
+        const canvas = document.createElement('canvas');
+        canvas.className = `ce-curve-canvas${this.readOnly ? ' readonly' : ''}`;
+        canvas.width = 280;
+        canvas.height = 96;
+        canvas.setAttribute('role', 'img');
+        canvas.setAttribute('aria-label', `${schema.label || 'Curve'} editor`);
+        const hint = document.createElement('span');
+        hint.className = 'ce-curve-hint';
+        hint.textContent = this.readOnly
+            ? `Values range from ${minValue} to ${maxValue}.`
+            : 'Drag keys to edit. Double-click adds a key; right-click removes one.';
+        container.append(canvas, hint);
+
+        const pad = { left: 26, right: 8, top: 8, bottom: 14 };
+        const plotWidth = () => Math.max(1, canvas.width - pad.left - pad.right);
+        const plotHeight = () => Math.max(1, canvas.height - pad.top - pad.bottom);
+        const toX = (t) => pad.left + t * plotWidth();
+        const toY = (v) => {
+            const bounded = Math.min(maxValue, Math.max(minValue, v));
+            return pad.top + (1 - (bounded - minValue) / (maxValue - minValue)) * plotHeight();
+        };
+        const fromPoint = (event) => {
+            const rect = canvas.getBoundingClientRect();
+            const x = (event.clientX - rect.left) * (canvas.width / Math.max(1, rect.width));
+            const y = (event.clientY - rect.top) * (canvas.height / Math.max(1, rect.height));
+            return {
+                x,
+                y,
+                t: Math.min(1, Math.max(0, (x - pad.left) / plotWidth())),
+                v: minValue + Math.min(1, Math.max(0, 1 - (y - pad.top) / plotHeight())) * (maxValue - minValue)
+            };
+        };
+        const keyAt = (x, y) => {
+            let best = -1;
+            let bestDistance = 100;
+            keys.forEach((candidate, index) => {
+                const distance = (toX(candidate.t) - x) ** 2 + (toY(candidate.v) - y) ** 2;
+                if (distance < bestDistance) {
+                    best = index;
+                    bestDistance = distance;
+                }
+            });
+            return best;
+        };
+        const formatBound = (boundValue) => Math.abs(boundValue) >= 100
+            ? String(Math.round(boundValue))
+            : String(Number(boundValue.toFixed(2)));
+        const draw = () => {
+            const context = canvas.getContext?.('2d');
+            if (!context) return;
+            context.clearRect(0, 0, canvas.width, canvas.height);
+            context.strokeStyle = 'rgba(148,163,184,.22)';
+            context.lineWidth = 1;
+            context.strokeRect(pad.left + 0.5, pad.top + 0.5, plotWidth() - 1, plotHeight() - 1);
+            context.beginPath();
+            context.moveTo(pad.left, pad.top + plotHeight() / 2);
+            context.lineTo(pad.left + plotWidth(), pad.top + plotHeight() / 2);
+            context.stroke();
+            context.fillStyle = '#64748b';
+            context.font = '9px ui-monospace,SFMono-Regular,Menlo,monospace';
+            context.textAlign = 'right';
+            context.fillText(formatBound(maxValue), pad.left - 4, pad.top + 8);
+            context.fillText(formatBound(minValue), pad.left - 4, pad.top + plotHeight());
+            context.textAlign = 'left';
+            context.fillText('0', pad.left, canvas.height - 3);
+            context.textAlign = 'right';
+            context.fillText('1', pad.left + plotWidth(), canvas.height - 3);
+            if (keys.length) {
+                context.strokeStyle = '#818cf8';
+                context.lineWidth = 1.6;
+                context.beginPath();
+                // Sanitize once per redraw, not once per sample column: draw()
+                // runs on every pointermove during a key drag.
+                const sortedKeys = sanitizeCurve(keys);
+                const samples = Math.max(24, Math.round(plotWidth() / 3));
+                for (let index = 0; index <= samples; index++) {
+                    const t = index / samples;
+                    const x = toX(t);
+                    const y = toY(evaluateSanitizedCurve(sortedKeys, t));
+                    if (index === 0) context.moveTo(x, y);
+                    else context.lineTo(x, y);
+                }
+                context.stroke();
+            }
+            for (const candidate of keys) {
+                context.beginPath();
+                context.arc(toX(candidate.t), toY(candidate.v), 4, 0, Math.PI * 2);
+                context.fillStyle = '#facc15';
+                context.fill();
+                context.strokeStyle = '#0f172a';
+                context.lineWidth = 1;
+                context.stroke();
+            }
+        };
+
+        let dragIndex = -1;
+        let dragged = false;
+        canvas.addEventListener('pointerdown', (event) => {
+            if (this.readOnly || event.button !== 0) return;
+            const point = fromPoint(event);
+            dragIndex = keyAt(point.x, point.y);
+            dragged = false;
+            if (dragIndex < 0) return;
+            event.preventDefault();
+            canvas.setPointerCapture?.(event.pointerId);
+        });
+        canvas.addEventListener('pointermove', (event) => {
+            if (this.readOnly || dragIndex < 0) return;
+            const point = fromPoint(event);
+            dragged = true;
+            keys[dragIndex] = { ...keys[dragIndex], t: point.t, v: point.v };
+            draw();
+        });
+        canvas.addEventListener('pointerup', (event) => {
+            if (this.readOnly || dragIndex < 0) return;
+            canvas.releasePointerCapture?.(event.pointerId);
+            dragIndex = -1;
+            if (!dragged) return;
+            keys = sanitizeCurve(keys);
+            draw();
+            onChange(keys);
+        });
+        canvas.addEventListener('pointercancel', (event) => {
+            if (dragIndex < 0) return;
+            canvas.releasePointerCapture?.(event.pointerId);
+            dragIndex = -1;
+            keys = sanitizeCurve(value);
+            draw();
+        });
+        canvas.addEventListener('dblclick', (event) => {
+            if (this.readOnly || keys.length >= CURVE_MAX_KEYS) return;
+            const point = fromPoint(event);
+            if (keyAt(point.x, point.y) >= 0) return;
+            keys = sanitizeCurve([...keys, { t: point.t, v: point.v }]);
+            draw();
+            onChange(keys);
+        });
+        canvas.addEventListener('contextmenu', (event) => {
+            if (this.readOnly) return;
+            const point = fromPoint(event);
+            const index = keyAt(point.x, point.y);
+            if (index < 0) return;
+            event.preventDefault();
+            keys = sanitizeCurve(keys.filter((_, candidate) => candidate !== index));
+            draw();
+            onChange(keys);
+        });
+
+        // The canvas backing store can only match the rendered card width
+        // once the control is attached; until then the default width keeps
+        // coordinate mapping valid through getBoundingClientRect scaling.
+        requestAnimationFrame?.(() => {
+            const width = Math.round(canvas.clientWidth || 0);
+            if (canvas.isConnected && width > 40 && canvas.width !== width) canvas.width = width;
+            draw();
+        });
+        draw();
+        return container;
+    }
+
+    _buildGradientControl(component, key, value, onChange) {
+        const selectionKey = `${component.id}:${key}`;
+        let stops = sanitizeGradient(value);
+        if (!stops.length) stops = [{ t: 0, color: '#ffffff' }];
+        let selected = Math.min(
+            Math.max(0, this._gradientSelections.get(selectionKey) ?? 0),
+            stops.length - 1
+        );
+        this._gradientSelections.set(selectionKey, selected);
+
+        const container = document.createElement('div');
+        container.className = 'ce-gradient-control';
+        const bar = document.createElement('div');
+        bar.className = 'ce-gradient-bar';
+        const fill = document.createElement('div');
+        fill.className = 'ce-gradient-fill';
+        bar.appendChild(fill);
+        const stopRow = document.createElement('div');
+        stopRow.className = 'ce-gradient-stop-row';
+        const hint = document.createElement('span');
+        hint.className = 'ce-gradient-hint';
+        hint.textContent = this.readOnly
+            ? 'Gradient stops are read-only here.'
+            : 'Click the bar to add a stop; drag a stop to move it.';
+        container.append(bar, stopRow, hint);
+
+        const handles = [];
+        const refresh = () => {
+            fill.style.background = stops.length === 1
+                ? serializedColorToCSS(stops[0].color)
+                : `linear-gradient(90deg, ${stops
+                    .map((stop) => `${serializedColorToCSS(stop.color)} ${(stop.t * 100).toFixed(1)}%`)
+                    .join(', ')})`;
+            handles.forEach((handle, index) => {
+                handle.style.left = `${(stops[index].t * 100).toFixed(1)}%`;
+                handle.classList.toggle('selected', index === selected);
+            });
+        };
+        const commitStops = (nextStops, selectStop = null) => {
+            const sorted = sanitizeGradient(nextStops);
+            const nextSelected = selectStop
+                ? sorted.findIndex((candidate) =>
+                    candidate.t === selectStop.t && candidate.color === selectStop.color)
+                : -1;
+            this._gradientSelections.set(
+                selectionKey,
+                nextSelected >= 0 ? nextSelected : Math.min(selected, sorted.length - 1)
+            );
+            onChange(sorted);
+        };
+        const buildStopRow = () => {
+            stopRow.replaceChildren();
+            const stop = stops[selected];
+            if (!stop) return;
+            const colorControl = this._buildColorControl(stop.color, (nextColor) => {
+                const next = stops.map((candidate, index) => index === selected
+                    ? { ...candidate, color: nextColor }
+                    : candidate);
+                commitStops(next, next[selected]);
+            });
+            const remove = document.createElement('button');
+            remove.className = 'ce-btn danger';
+            remove.type = 'button';
+            remove.textContent = 'Remove';
+            remove.disabled = this.readOnly || stops.length <= 1;
+            remove.setAttribute('aria-label', `Remove gradient stop ${selected + 1}`);
+            remove.addEventListener('click', () => {
+                if (this.readOnly || stops.length <= 1) return;
+                this._gradientSelections.set(selectionKey, Math.max(0, selected - 1));
+                onChange(sanitizeGradient(stops.filter((_, index) => index !== selected)));
+            });
+            stopRow.append(colorControl, remove);
+        };
+
+        stops.forEach((stop, index) => {
+            const handle = document.createElement('button');
+            handle.type = 'button';
+            handle.className = 'ce-gradient-stop';
+            handle.disabled = this.readOnly;
+            handle.setAttribute('aria-label', `Gradient stop ${index + 1}`);
+            let pointer = null;
+            let moved = false;
+            handle.addEventListener('pointerdown', (event) => {
+                if (this.readOnly || event.button !== 0) return;
+                event.preventDefault();
+                event.stopPropagation();
+                selected = index;
+                this._gradientSelections.set(selectionKey, index);
+                pointer = event.pointerId;
+                moved = false;
+                handle.setPointerCapture?.(event.pointerId);
+                refresh();
+                buildStopRow();
+            });
+            handle.addEventListener('pointermove', (event) => {
+                if (pointer !== event.pointerId) return;
+                const rect = bar.getBoundingClientRect();
+                const t = Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width)));
+                moved = true;
+                stops[index] = { ...stops[index], t };
+                refresh();
+            });
+            handle.addEventListener('pointerup', (event) => {
+                if (pointer !== event.pointerId) return;
+                handle.releasePointerCapture?.(event.pointerId);
+                pointer = null;
+                if (!moved) return;
+                commitStops(stops, stops[index]);
+            });
+            handle.addEventListener('pointercancel', (event) => {
+                if (pointer !== event.pointerId) return;
+                handle.releasePointerCapture?.(event.pointerId);
+                pointer = null;
+                stops = sanitizeGradient(value);
+                if (!stops.length) stops = [{ t: 0, color: '#ffffff' }];
+                refresh();
+            });
+            bar.appendChild(handle);
+            handles.push(handle);
+        });
+
+        bar.addEventListener('pointerdown', (event) => {
+            if (this.readOnly || event.button !== 0) return;
+            if (event.target !== bar && event.target !== fill) return;
+            if (stops.length >= GRADIENT_MAX_STOPS) return;
+            const rect = bar.getBoundingClientRect();
+            const t = Math.min(1, Math.max(0, (event.clientX - rect.left) / Math.max(1, rect.width)));
+            const stop = { t, color: evaluateGradient(stops, t) };
+            commitStops([...stops, stop], stop);
+        });
+
+        refresh();
+        buildStopRow();
+        return container;
+    }
+
+    _listSpaceEntities() {
+        const all = asArray(this.grid.modules.get('core.entities')?.api?.getAll?.());
+        const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+        const scoped = activeIds instanceof Set
+            ? all.filter((entity) => activeIds.has(entity?.id))
+            : all;
+        return scoped
+            .filter((entity) => typeof entity?.id === 'string' && entity.id)
+            .sort((a, b) => getEntityDisplayName(a).localeCompare(
+                getEntityDisplayName(b), undefined, { sensitivity: 'base', numeric: true }));
+    }
+
+    _entityOptionLabel(entity) {
+        return `${getEntityDisplayName(entity)} · ${entity.type || 'unknown'} · ${String(entity.id).slice(0, 8)}`;
+    }
+
+    _buildObjectRefControl(value, onChange) {
+        const control = document.createElement('select');
+        control.className = 'ce-select';
+        control.appendChild(new Option('(none)', ''));
+        const entities = this._listSpaceEntities();
+        for (const entity of entities) {
+            control.appendChild(new Option(this._entityOptionLabel(entity), entity.id));
+        }
+        const current = typeof value === 'string' ? value : '';
+        if (current && !entities.some((entity) => entity.id === current)) {
+            control.appendChild(new Option(`${current.slice(0, 8)} (missing)`, current));
+        }
+        control.value = current;
+        control.disabled = this.readOnly;
+        control.addEventListener('change', () => onChange(control.value || null));
+        return control;
+    }
+
+    _buildComponentRefControl(value, onChange) {
+        const container = document.createElement('span');
+        container.className = 'ce-ref-control';
+        const reference = value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+
+        const objectSelect = document.createElement('select');
+        objectSelect.className = 'ce-select';
+        objectSelect.setAttribute('aria-label', 'Reference target object');
+        objectSelect.appendChild(new Option(
+            this.targetKind === 'space' ? 'This space' : 'This object', ''));
+        // The host is only offered as the canonical self form ('This object'):
+        // duplication remaps self references but cannot remap an explicit
+        // entity id, which would leave clones pointing at the source object.
+        const hostId = this.targetKind === 'object' && typeof this.target?.id === 'string'
+            ? this.target.id
+            : null;
+        const entities = this._listSpaceEntities()
+            .filter((entity) => entity.id !== hostId);
+        for (const entity of entities) {
+            objectSelect.appendChild(new Option(this._entityOptionLabel(entity), entity.id));
+        }
+        const currentObjectId = typeof reference?.objectId === 'string'
+            && reference.objectId !== 'self'
+            && reference.objectId !== hostId
+            ? reference.objectId
+            : '';
+        if (currentObjectId && !entities.some((entity) => entity.id === currentObjectId)) {
+            objectSelect.appendChild(new Option(`${currentObjectId.slice(0, 8)} (missing)`, currentObjectId));
+        }
+        objectSelect.value = currentObjectId;
+        objectSelect.disabled = this.readOnly;
+
+        const componentSelect = document.createElement('select');
+        componentSelect.className = 'ce-select';
+        componentSelect.setAttribute('aria-label', 'Referenced component');
+        componentSelect.disabled = this.readOnly;
+
+        const componentsFor = (objectId) => {
+            try {
+                return asArray(this._api()?.getComponents?.(objectId
+                    ? { kind: 'object', id: objectId }
+                    : this.target));
+            } catch {
+                return [];
+            }
+        };
+        const definitions = new Map(this._definitions(null)
+            .map((definition) => [definition.type, definition]));
+        const renderComponentOptions = () => {
+            const candidates = componentsFor(objectSelect.value).filter((candidate) =>
+                typeof candidate?.id === 'string' && candidate.id);
+            componentSelect.replaceChildren();
+            componentSelect.appendChild(new Option(
+                candidates.length ? '(none)' : 'No components on target', ''));
+            for (const candidate of candidates) {
+                const displayName = definitions.get(candidate.type)?.displayName
+                    || humanize(candidate.type);
+                componentSelect.appendChild(new Option(
+                    `${displayName} · ${String(candidate.id).slice(0, 8)}`, candidate.id));
+            }
+            const currentComponentId = typeof reference?.componentId === 'string'
+                ? reference.componentId
+                : '';
+            const matchesSavedTarget = objectSelect.value === currentObjectId;
+            if (matchesSavedTarget && currentComponentId
+                && !candidates.some((candidate) => candidate.id === currentComponentId)) {
+                componentSelect.appendChild(new Option(
+                    `${currentComponentId.slice(0, 8)} (missing)`, currentComponentId));
+            }
+            componentSelect.value = matchesSavedTarget ? currentComponentId : '';
+        };
+        renderComponentOptions();
+        objectSelect.addEventListener('change', renderComponentOptions);
+        componentSelect.addEventListener('change', () => {
+            if (!componentSelect.value) {
+                onChange(null);
+                return;
+            }
+            const objectId = objectSelect.value && objectSelect.value !== hostId
+                ? objectSelect.value
+                : null;
+            onChange(objectId
+                ? { objectId, componentId: componentSelect.value }
+                : { componentId: componentSelect.value });
+        });
+        container.append(objectSelect, componentSelect);
         return container;
     }
 
@@ -1608,6 +2142,7 @@ export class ComponentEditor {
         }
         if (normalized === 'skybox-media') {
             return mime.startsWith('image/') || MEDIA_SCREEN_IMAGE_EXTENSIONS.has(extension)
+                || SKYBOX_IMAGE_EXTENSIONS.has(extension)
                 || mime.startsWith('video/') || MEDIA_SCREEN_VIDEO_EXTENSIONS.has(extension);
         }
         return mime.startsWith(`${normalized}/`);
@@ -1803,7 +2338,11 @@ export class ComponentEditor {
                 propertyControl.className = 'ce-select';
                 propertyControl.appendChild(new Option('Choose a property', ''));
                 for (const [key, schema] of properties) {
-                    if (['actions', 'asset'].includes(fieldType(schema))) continue;
+                    // Structured types have no action-value editor yet: the
+                    // text fallback would store a string the registry always
+                    // rejects, so keep them out of the dropdown entirely.
+                    if (['actions', 'asset', 'curve', 'gradient', 'vector2', 'vector3', 'componentRef']
+                        .includes(fieldType(schema))) continue;
                     propertyControl.appendChild(new Option(schema.label || humanize(key), key));
                 }
             } else {
