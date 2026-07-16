@@ -267,13 +267,13 @@ const SHARED_TOGGLE_DEFINITIONS = Object.freeze([
         key: 'showBezel',
         label: 'Bezel',
         description: 'Show the frame around an image or video',
-        defaultValue: true,
+        defaultValue: false,
         applies: (entity) => {
             if (entity.type !== 'core:file') return false;
             const mime = resolveMimeType(entity.data?.mimeType, entity.data?.name);
             return mime.startsWith('image/') || mime.startsWith('video/');
         },
-        read: (entity) => entity.data?.showBezel !== false
+        read: (entity) => entity.data?.showBezel === true
     }
 ]);
 
@@ -2998,7 +2998,7 @@ export class WorldInteractions {
         if (fileMimeType.startsWith('image/') || fileMimeType.startsWith('video/')) {
             const bezelBox = document.createElement('input');
             bezelBox.type = 'checkbox';
-            bezelBox.checked = entity.data.showBezel !== false;
+            bezelBox.checked = entity.data.showBezel === true;
             bezelBox.disabled = !canModify;
             bezelBox.style.cursor = 'pointer';
             bezelBox.title = 'Show the frame around this image or video';
@@ -3007,7 +3007,7 @@ export class WorldInteractions {
                 const applied = this.grid.modules.get('core.files')
                     ?.api?.applyBezelVisibility?.(entity.id);
                 if (!applied) entity.applyBezelVisibility?.();
-                commitFileProperty('showBezel', bezelBox.checked, true);
+                commitFileProperty('showBezel', bezelBox.checked, false);
             });
             addRow('Bezel', bezelBox);
         }
@@ -4368,12 +4368,17 @@ export class WorldInteractions {
         let entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
         if (!entity || entity.type === 'core:avatar') return;
 
-        // Presses on media control meshes (play/pause, scrubber) operate the
-        // player instead of grabbing the object. No permission gate: playing
-        // someone's media locally doesn't modify anything.
-        if (object?.userData?.mediaAction &&
-            entity.mediaControls?.handleMouseDown(object, point)) {
-            return;
+        // Presses on media control meshes operate the player instead of
+        // grabbing the object. Play and seek stay local. Volume authors the
+        // shared entity level, so it uses the same modify permission as the
+        // Properties slider and consumes unauthorized presses without opening
+        // a control the viewer cannot change.
+        const mediaAction = object?.userData?.mediaAction;
+        if (mediaAction) {
+            const globalVolumeAction = mediaAction.startsWith('volume');
+            if (globalVolumeAction
+                && !this._canLocally('entity:modify', entity.data?.owner)) return;
+            if (entity.mediaControls?.handleMouseDown(object, point)) return;
         }
 
         if (!this._canLocally('entity:modify', entity.data?.owner)) {
@@ -4869,7 +4874,10 @@ export class WorldInteractions {
                 && normalizeAnimationSpeed(data.animationSpeed) !== 1) {
                 meta.animationSpeed = normalizeAnimationSpeed(data.animationSpeed);
             }
-            if (data.showBezel === false) meta.showBezel = false;
+            if (Number.isFinite(Number(data.volume)) && Number(data.volume) !== 1) {
+                meta.volume = Math.max(0, Number(data.volume));
+            }
+            if (data.showBezel === true) meta.showBezel = true;
             meta.hash = data.hash || null;
             meta.lastModified = data.lastModified;
         }
