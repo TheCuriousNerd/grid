@@ -332,7 +332,17 @@ export class ProfileManager {
         const vault = await this.transport.load(profileFile(id));
         if (!validateVault(vault)) throw new Error('Guest profile vault is missing or damaged');
         if (vault.protection !== 'guest') {
-            throw new Error('This profile has been secured and now requires its password');
+            // The vault is authoritative. This can happen when an upgrade
+            // secured the vault but its following index write was interrupted.
+            descriptor.guest = false;
+            try {
+                await this._saveIndex();
+            } catch (error) {
+                console.warn('[Profiles] Could not repair secured profile metadata:', error);
+            }
+            const error = new Error('This profile has been secured and now requires its password');
+            error.code = 'PROFILE_PASSWORD_REQUIRED';
+            throw error;
         }
 
         let decrypted;
@@ -421,7 +431,14 @@ export class ProfileManager {
             descriptor.guest = false;
             this.session.isGuest = false;
             if (globalThis.window) globalThis.window.gridProfileSession = clone(this.session);
-            await this._saveIndex();
+            // The protected vault is the durable source of truth. If this
+            // secondary metadata write fails, startup reconciliation restores
+            // the password prompt instead of treating the identity as a guest.
+            try {
+                await this._saveIndex();
+            } catch (error) {
+                console.warn('[Profiles] Secured the guest vault; index repair deferred:', error);
+            }
         });
         return clone(this.session);
     }
@@ -495,10 +512,38 @@ export class ProfileManager {
                 : null,
             profiles
         };
+        await this._reconcileProfileProtection();
     }
 
     async _saveIndex() {
         await this.transport.save(INDEX_FILE, this.index);
+    }
+
+    async _reconcileProfileProtection() {
+        const repairs = await Promise.all(this.index.profiles.map(async (descriptor) => {
+            try {
+                const vault = await this.transport.load(profileFile(descriptor.id));
+                if (!validateVault(vault)) return false;
+                const isGuest = vault.protection === 'guest';
+                if (descriptor.guest === isGuest) return false;
+                descriptor.guest = isGuest;
+                return true;
+            } catch (error) {
+                // A temporarily unavailable vault should not block the picker.
+                // unlockGuestProfile has the same mismatch recovery as a
+                // fallback when the user selects the card later.
+                console.warn('[Profiles] Could not verify profile protection metadata:', error);
+                return false;
+            }
+        }));
+        if (!repairs.some(Boolean)) return;
+        try {
+            await this._saveIndex();
+        } catch (error) {
+            // In-memory descriptors already match their vaults, so the current
+            // picker remains usable and a later launch can retry this repair.
+            console.warn('[Profiles] Could not persist repaired profile metadata:', error);
+        }
     }
 
     _readLegacyProfile() {
