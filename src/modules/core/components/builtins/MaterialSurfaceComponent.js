@@ -102,6 +102,11 @@ export class MaterialSurfaceComponentRuntime {
         for (const [mesh, record] of [...this.records]) {
             if (!seen.has(mesh)) this._releaseRecord(mesh, record, true);
         }
+
+        // Component-driven opacity changes the rendered alpha without going
+        // through applyStoredAppearance, so entities that gate shadow casting
+        // on their live material alpha (primitives) re-check here.
+        this.object._syncShadowCasting?.();
     }
 
     _applyRecord(record, force) {
@@ -198,6 +203,9 @@ export class MaterialSurfaceComponentRuntime {
         this.needsUpdate = false;
         for (const [mesh, record] of [...this.records]) this._releaseRecord(mesh, record, true);
         this.records.clear();
+        // Restored originals may carry a different alpha than the overrides
+        // did; let opacity-gated shadow casting settle back to the base look.
+        this.object._syncShadowCasting?.();
     }
 }
 
