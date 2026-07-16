@@ -611,6 +611,7 @@ export class StorageManager {
             cameraFov: 75,
             walkMode: false,
             inventoryCopyOnDragOut: false,
+            spawnImagesAndPdfsFlat: false,
             friends: [],
             friendRequests: {
                 incoming: {},

@@ -640,22 +640,9 @@ export class InventoryManager {
         return { x: pos.x, y: Math.max(pos.y, 0.5), z: pos.z };
     }
 
-    // Ground-plane position under a screen point, for drag-out drops.
-    dropPosition(clientX, clientY) {
-        const scene = this.grid.modules.get('core.scene');
-        if (!scene?.camera || !scene?.renderer) return { x: 0, y: 1, z: -3 };
-
-        const rect = scene.renderer.domElement.getBoundingClientRect();
-        const x = ((clientX - rect.left) / rect.width) * 2 - 1;
-        const y = -((clientY - rect.top) / rect.height) * 2 + 1;
-
-        const raycaster = new THREE.Raycaster();
-        raycaster.setFromCamera({ x, y }, scene.camera);
-        const intersection = new THREE.Vector3();
-        const hit = raycaster.ray.intersectPlane(
-            new THREE.Plane(new THREE.Vector3(0, 1, 0), 0), intersection);
-        if (hit) return { x: hit.x, y: 1, z: hit.z };
-
+    // Drag-outs materialize in front of the user rather than at a distant
+    // ground-plane ray hit under the HTML drag cursor.
+    dropPosition(_clientX, _clientY) {
         return this._positionInFront();
     }
 
