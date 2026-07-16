@@ -554,8 +554,13 @@ export class RoomChatManager {
     }
 
     _markDeltaSigned(delta, signed) {
-        if (!delta?.message || !signed?.signature ||
-            delta.message.author?.publicKey !== signed.signer) return false;
+        if (!delta || !signed?.signature || !signed?.signer) return false;
+
+        // Only message deltas have an author and local authentication state to
+        // update. Other room mutations are still complete once their signed
+        // broadcast succeeds, so they must be allowed to leave the queue.
+        if (!delta.message) return true;
+        if (delta.message.author?.publicKey !== signed.signer) return false;
         const envelope = structuredClone(signed.data);
         delta.message.authentication = {
             signer: signed.signer,
