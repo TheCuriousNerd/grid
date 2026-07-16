@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import vm from 'node:vm';
+import { transform } from 'esbuild';
 import * as THREE from 'three';
 
 import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
@@ -12,7 +14,7 @@ import {
     normalizeMinimapHeading,
     projectWorldToMinimap
 } from '../src/modules/core/ui/Minimap.js';
-import { SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
+import { getLayerSpawnPoint, SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
 
 class FakeText {
     constructor(text) {
@@ -439,6 +441,29 @@ test('Space Map can jump to the active layer spawn component', async (t) => {
         (candidate) => candidate.textContent.includes('Go to Layer Spawn')
     );
     assert.equal(disabledButton.disabled, true);
+});
+
+test('Space Map spawn lookup survives the production browser transform', async () => {
+    const source = `globalThis.getLayerSpawnPoint = (${getLayerSpawnPoint.toString()});`;
+    const transformed = await transform(source, {
+        target: 'chrome87',
+        minify: true,
+        format: 'iife'
+    });
+    const sandbox = {};
+    vm.runInNewContext(transformed.code, sandbox);
+
+    const component = sandbox.getLayerSpawnPoint({ api: {
+        getActiveLayer: () => 7,
+        getSpaceComponents: (layerId) => [{
+            id: 'layer-spawn',
+            type: 'space-spawn-point',
+            enabled: true,
+            layerId
+        }]
+    } });
+    assert.equal(component.id, 'layer-spawn');
+    assert.equal(component.layerId, 7);
 });
 
 test('Settings persists the opt-in flat image and PDF placement preference', async (t) => {
