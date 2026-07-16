@@ -250,24 +250,35 @@ test('generic rotation settings participate in multiplayer property patches', ()
     const manager = new SpaceManager({ modules: { get: () => null } });
     const source = {
         type: 'core:cube',
-        data: { animate: true, rotate: true, rotationSpeed: 135, movementLocked: true }
+        data: { animate: true, rotate: true, rotationSpeed: 135, movementLocked: true, wireframe: true }
     };
     const patch = manager._entityPropertyPatch(source, { includeComponents: false });
     assert.deepEqual(patch, {
         animate: true,
         rotate: true,
         rotationSpeed: 135,
-        movementLocked: true
+        movementLocked: true,
+        wireframe: true
     });
 
-    const target = { type: 'core:sphere', data: {} };
+    let wireframeApplied = 0;
+    const target = {
+        type: 'core:sphere',
+        data: {},
+        applyWireframe() { wireframeApplied++; }
+    };
     assert.equal(manager._applyEntityPropertyPatch(target, patch), true);
     assert.equal(target.data.animate, true);
     assert.equal(target.data.rotate, true);
     assert.equal(target.data.rotationSpeed, 135);
     assert.equal(target.data.movementLocked, true);
+    assert.equal(target.data.wireframe, true);
+    assert.equal(wireframeApplied, 1);
     assert.equal(manager._applyEntityPropertyPatch(target, { movementLocked: false }), true);
     assert.equal(target.data.movementLocked, false);
+    assert.equal(manager._applyEntityPropertyPatch(target, { wireframe: false }), true);
+    assert.equal(target.data.wireframe, false);
+    assert.equal(wireframeApplied, 2);
 });
 
 test('Plaza baseline rotation patches preserve existing component overrides', () => {

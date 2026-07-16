@@ -10,6 +10,17 @@ import {
     ComponentRuntimeManager,
     resolveObjectInteraction
 } from '../src/modules/core/components/ComponentRuntimeManager.js';
+import {
+    evaluateCurve,
+    evaluateGradient,
+    isValidCurve,
+    isValidGradient,
+    normalizeVector2,
+    normalizeVector3,
+    sanitizeCurve,
+    sanitizeGradient
+} from '../src/modules/core/components/PropertyValues.js';
+import { ComponentEditor } from '../src/modules/core/ui/ComponentEditor.js';
 import CoreComponents from '../src/modules/core/components/index.js';
 import { BehaviorRegistry } from '../src/modules/core/components/BehaviorRegistry.js';
 import { createInteractionComponentDefinition } from '../src/modules/core/components/builtins/InteractionComponent.js';
@@ -50,6 +61,7 @@ import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
 import { INLINE_MODEL_PREVIEW_MAX_VERTICES } from '../src/modules/core/assets/ModelAssetLoader.js';
 import {
     DEFAULT_SCENE_BACKGROUND_COLOR,
+    DEFAULT_SCENE_ENVIRONMENT,
     DEFAULT_SCENE_GRID,
     DEFAULT_SCENE_LIGHTING
 } from '../src/modules/core/scene/index.js';
@@ -196,6 +208,182 @@ test('component color fields accept serializable RGB and RGBA hex values', () =>
         registry.validateProperty('color-probe', 'tint', 0x123456)[0].message,
         /six- or eight-digit hex color/
     );
+});
+
+test('structured vector, curve, gradient, and reference fields validate canonical shapes', () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'structured-probe',
+        version: 1,
+        displayName: 'Structured Probe',
+        targets: ['object'],
+        defaultProperties: {
+            anchor: { x: 0, y: 0 },
+            offset: { x: 0, y: 0, z: 0 },
+            fade: [{ t: 0, v: 0 }, { t: 1, v: 1 }],
+            tint: [{ t: 0, color: '#000000' }, { t: 1, color: '#ffffff' }],
+            follow: null,
+            source: null,
+            behaviorType: ''
+        },
+        propertySchema: {
+            anchor: { type: 'vector2', label: 'Anchor', min: -1, max: 1 },
+            offset: { type: 'vector3', label: 'Offset' },
+            fade: { type: 'curve', label: 'Fade', minValue: 0, maxValue: 1 },
+            tint: { type: 'gradient', label: 'Tint' },
+            follow: { type: 'objectRef', label: 'Follow' },
+            source: { type: 'componentRef', label: 'Source' },
+            behaviorType: { type: 'behavior', label: 'Behavior' }
+        }
+    }, { owner: 'test' });
+
+    const created = registry.create('structured-probe', {}, {
+        id: 'structured-1',
+        targetKind: 'object'
+    });
+    assert.deepEqual(created.properties.offset, { x: 0, y: 0, z: 0 });
+
+    assert.deepEqual(registry.validateProperty('structured-probe', 'anchor', { x: 0.5, y: -1 }), []);
+    assert.equal(registry.validateProperty('structured-probe', 'anchor', { x: 0.5 }).length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'anchor', { x: 0, y: Number.NaN }).length, 1);
+    assert.match(
+        registry.validateProperty('structured-probe', 'anchor', { x: 2, y: 0 })[0].message,
+        /at most 1/
+    );
+    assert.match(
+        registry.validateProperty('structured-probe', 'anchor', { x: 0, y: -2 })[0].message,
+        /at least -1/
+    );
+    assert.deepEqual(registry.validateProperty('structured-probe', 'offset', { x: 1, y: 2, z: 3 }), []);
+    assert.equal(registry.validateProperty('structured-probe', 'offset', { x: 1, y: 2 }).length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'offset', [1, 2, 3]).length, 1);
+
+    assert.deepEqual(registry.validateProperty('structured-probe', 'fade', []), []);
+    assert.deepEqual(registry.validateProperty('structured-probe', 'fade', [
+        { t: 0, v: 0, outTangent: 2 },
+        { t: 1, v: 1, inTangent: 0 }
+    ]), []);
+    assert.equal(registry.validateProperty('structured-probe', 'fade', [
+        { t: 1, v: 0 },
+        { t: 0, v: 1 }
+    ]).length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'fade', [{ t: 2, v: 0 }]).length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'fade', [{ t: 0, v: 4 }]).length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'fade', [{ t: 0, v: '1' }]).length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'fade', [
+        { t: 0, v: 0, inTangent: 'steep' }
+    ]).length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'fade', 'linear').length, 1);
+
+    assert.deepEqual(registry.validateProperty('structured-probe', 'tint', [
+        { t: 0, color: '#ff8800' }
+    ]), []);
+    assert.deepEqual(registry.validateProperty('structured-probe', 'tint', [
+        { t: 0, color: '#ff8800' },
+        { t: 1, color: '#2244ff80' }
+    ]), []);
+    assert.equal(registry.validateProperty('structured-probe', 'tint', []).length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'tint', [
+        { t: 0, color: 'red' }
+    ]).length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'tint', [
+        { t: 0.5, color: '#000000' },
+        { t: 0.25, color: '#ffffff' }
+    ]).length, 1);
+    assert.equal(registry.validateProperty(
+        'structured-probe',
+        'tint',
+        Array.from({ length: 33 }, (_, index) => ({ t: index / 32, color: '#123456' }))
+    ).length, 1);
+
+    assert.deepEqual(registry.validateProperty('structured-probe', 'follow', null), []);
+    assert.deepEqual(registry.validateProperty('structured-probe', 'follow', 'entity-1'), []);
+    assert.equal(registry.validateProperty('structured-probe', 'follow', '').length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'follow', 42).length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'follow', 'x'.repeat(129)).length, 1);
+
+    assert.deepEqual(registry.validateProperty('structured-probe', 'source', null), []);
+    assert.deepEqual(registry.validateProperty('structured-probe', 'source', {
+        componentId: 'component-1'
+    }), []);
+    assert.deepEqual(registry.validateProperty('structured-probe', 'source', {
+        objectId: 'radio-1',
+        componentId: 'component-1'
+    }), []);
+    assert.equal(registry.validateProperty('structured-probe', 'source', {
+        componentId: ''
+    }).length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'source', {
+        objectId: '',
+        componentId: 'component-1'
+    }).length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'source', {
+        objectId: 'radio-1'
+    }).length, 1);
+    assert.equal(registry.validateProperty('structured-probe', 'source', 'component-1').length, 1);
+
+    assert.deepEqual(registry.validateProperty('structured-probe', 'behaviorType', ''), []);
+    assert.deepEqual(registry.validateProperty('structured-probe', 'behaviorType', 'spin'), []);
+    assert.equal(registry.validateProperty('structured-probe', 'behaviorType', 7).length, 1);
+});
+
+test('property value helpers normalize vectors and evaluate curves and gradients', () => {
+    assert.deepEqual(normalizeVector2({ x: '3', y: null }, { x: 1, y: 2 }), { x: 3, y: 2 });
+    assert.deepEqual(normalizeVector3(undefined, { x: 1, y: 2, z: 3 }), { x: 1, y: 2, z: 3 });
+    assert.deepEqual(normalizeVector3({ x: Infinity }), { x: 0, y: 0, z: 0 });
+
+    assert.deepEqual(
+        sanitizeCurve([{ t: 1, v: 2 }, { t: 0, v: 0 }, { t: '0.5', v: 1 }, { t: 0.75 }]),
+        [{ t: 0, v: 0 }, { t: 0.5, v: 1 }, { t: 1, v: 2 }]
+    );
+    assert.equal(isValidCurve([{ t: 0, v: 0 }, { t: 0.5, v: 1 }, { t: 1, v: 2 }]), true);
+    assert.equal(isValidCurve([{ t: 0.5, v: 0 }, { t: 0.25, v: 1 }]), false);
+    assert.equal(isValidCurve([{ t: 0, v: 3 }], { maxValue: 2 }), false);
+
+    assert.equal(evaluateCurve([], 0.5), 0);
+    assert.equal(evaluateCurve([{ t: 0.5, v: 4 }], 0.1), 4);
+    assert.equal(evaluateCurve([{ t: 0, v: 0 }, { t: 1, v: 2 }], 0.25), 0.5);
+    assert.equal(evaluateCurve([{ t: 0.2, v: 1 }, { t: 0.8, v: 3 }], 0), 1);
+    assert.equal(evaluateCurve([{ t: 0.2, v: 1 }, { t: 0.8, v: 3 }], 1), 3);
+    const eased = evaluateCurve([
+        { t: 0, v: 0, outTangent: 0 },
+        { t: 1, v: 1, inTangent: 0 }
+    ], 0.25);
+    assert.ok(Math.abs(eased - 0.15625) < 1e-9);
+
+    assert.deepEqual(
+        sanitizeGradient([{ t: 1, color: '#FFFFFF' }, { t: 0, color: '#000000' }, { t: 0.5 }]),
+        [{ t: 0, color: '#000000' }, { t: 1, color: '#ffffff' }]
+    );
+    assert.equal(isValidGradient([]), false);
+    assert.equal(isValidGradient([{ t: 0, color: '#123456' }]), true);
+    assert.equal(evaluateGradient([], 0.5), '#000000');
+    assert.equal(evaluateGradient([{ t: 0.25, color: '#102030' }], 2), '#102030');
+    assert.equal(
+        evaluateGradient([{ t: 0, color: '#000000' }, { t: 1, color: '#ffffff' }], 0.5),
+        '#808080'
+    );
+    assert.equal(
+        evaluateGradient([{ t: 0, color: '#00000000' }, { t: 1, color: '#000000' }], 0.5),
+        '#00000080'
+    );
+    assert.equal(
+        evaluateGradient([{ t: 0.25, color: '#102030' }, { t: 0.75, color: '#405060' }], 0),
+        '#102030'
+    );
+});
+
+test('skybox asset picker accepts HDR and EXR image assets', () => {
+    const editor = new ComponentEditor({ modules: { get: () => null } }, {
+        target: { kind: 'space', id: '0' },
+        targetKind: 'space'
+    });
+    assert.equal(editor._assetMatchesKind(
+        { name: 'sky.hdr', mimeType: 'application/octet-stream' }, 'skybox-media'), true);
+    assert.equal(editor._assetMatchesKind({ name: 'sky.EXR', mimeType: '' }, 'skybox-media'), true);
+    assert.equal(editor._assetMatchesKind({ name: 'sky.png', mimeType: 'image/png' }, 'skybox-media'), true);
+    assert.equal(editor._assetMatchesKind(
+        { name: 'mesh.glb', mimeType: 'model/gltf-binary' }, 'skybox-media'), false);
 });
 
 test('component registry migrates configuration one version at a time', () => {
@@ -2066,7 +2254,15 @@ test('Space Lighting maps the legacy defaults and stale runtime cleanup cannot r
         keyIntensity: DEFAULT_SCENE_LIGHTING.directionalIntensity,
         keyX: DEFAULT_SCENE_LIGHTING.directionalPosition.x,
         keyY: DEFAULT_SCENE_LIGHTING.directionalPosition.y,
-        keyZ: DEFAULT_SCENE_LIGHTING.directionalPosition.z
+        keyZ: DEFAULT_SCENE_LIGHTING.directionalPosition.z,
+        toneMapping: DEFAULT_SCENE_ENVIRONMENT.toneMapping,
+        exposure: DEFAULT_SCENE_ENVIRONMENT.exposure,
+        keyCastShadow: DEFAULT_SCENE_ENVIRONMENT.keyCastShadow,
+        shadowCatcher: DEFAULT_SCENE_ENVIRONMENT.shadowCatcher,
+        fogEnabled: DEFAULT_SCENE_ENVIRONMENT.fog.enabled,
+        fogColor: DEFAULT_SCENE_ENVIRONMENT.fog.color,
+        fogNear: DEFAULT_SCENE_ENVIRONMENT.fog.near,
+        fogFar: DEFAULT_SCENE_ENVIRONMENT.fog.far
     });
 
     const component = {
@@ -2099,13 +2295,26 @@ test('Space Lighting maps the legacy defaults and stale runtime cleanup cannot r
 
     const original = new SpaceLightingComponentRuntime(context);
     original.start();
-    assert.deepEqual(applications[0].value, DEFAULT_SCENE_LIGHTING);
+    assert.deepEqual(applications[0].value, {
+        ...DEFAULT_SCENE_LIGHTING,
+        toneMapping: DEFAULT_SCENE_ENVIRONMENT.toneMapping,
+        exposure: DEFAULT_SCENE_ENVIRONMENT.exposure,
+        keyCastShadow: DEFAULT_SCENE_ENVIRONMENT.keyCastShadow,
+        shadowCatcher: DEFAULT_SCENE_ENVIRONMENT.shadowCatcher,
+        fog: { ...DEFAULT_SCENE_ENVIRONMENT.fog }
+    });
     component.properties.skyColor = '#102030';
     component.properties.keyX = -4;
+    component.properties.fogEnabled = true;
+    component.properties.fogNear = 50;
+    component.properties.fogFar = 20;
     original.update();
     assert.equal(applications[1].owner, applications[0].owner);
     assert.equal(applications[1].value.hemisphereSkyColor, '#102030');
     assert.equal(applications[1].value.directionalPosition.x, -4);
+    assert.equal(applications[1].value.fog.enabled, true);
+    assert.ok(applications[1].value.fog.far > applications[1].value.fog.near,
+        'an inverted fog range is clamped so far stays beyond near');
 
     const replacement = new SpaceLightingComponentRuntime(context);
     replacement.start();

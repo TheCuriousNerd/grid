@@ -75,6 +75,10 @@ export default {
         this.api.registerType('core:cube', CubeEntity, { owner: grid.moduleId, replace: true });
         this.api.registerType('core:sphere', PrimitiveEntity, { owner: grid.moduleId, replace: true });
         this.api.registerType('core:pyramid', PrimitiveEntity, { owner: grid.moduleId, replace: true });
+        this.api.registerType('core:cylinder', PrimitiveEntity, { owner: grid.moduleId, replace: true });
+        this.api.registerType('core:plane', PrimitiveEntity, { owner: grid.moduleId, replace: true });
+        this.api.registerType('core:capsule', PrimitiveEntity, { owner: grid.moduleId, replace: true });
+        this.api.registerType('core:torus', PrimitiveEntity, { owner: grid.moduleId, replace: true });
         this.api.registerType('core:window', WindowEntity, { owner: grid.moduleId, replace: true });
 
         // Route scene hover events to entity hooks (name tags expand to

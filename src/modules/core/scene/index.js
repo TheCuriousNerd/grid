@@ -32,6 +32,43 @@ export const DEFAULT_SCENE_GRID = Object.freeze({
     showBackground: false,
     backgroundColor: '#111111'
 });
+export const DEFAULT_SCENE_ENVIRONMENT = Object.freeze({
+    toneMapping: 'aces',
+    exposure: 1,
+    keyCastShadow: true,
+    shadowCatcher: true,
+    fog: Object.freeze({
+        enabled: false,
+        color: DEFAULT_SCENE_BACKGROUND_COLOR,
+        near: 10,
+        far: 120
+    })
+});
+export const KEY_LIGHT_SHADOW = Object.freeze({
+    mapSize: 2048,
+    bias: -0.0005,
+    normalBias: 0.02,
+    cameraExtent: 60,
+    cameraNear: 0.5,
+    cameraFar: 150
+});
+
+// The key light is authorable anywhere in ±10000, so the shadow frustum must
+// follow it: a fixed far plane silently drops every shadow once the light
+// moves beyond it. Extent stays fixed (it bounds receiver coverage around the
+// origin), far scales with the light's distance to its target.
+export function fitKeyLightShadowCamera(light) {
+    const camera = light?.shadow?.camera;
+    if (!camera) return;
+    const reach = light.position.distanceTo(light.target?.position || camera.position);
+    camera.left = -KEY_LIGHT_SHADOW.cameraExtent;
+    camera.right = KEY_LIGHT_SHADOW.cameraExtent;
+    camera.top = KEY_LIGHT_SHADOW.cameraExtent;
+    camera.bottom = -KEY_LIGHT_SHADOW.cameraExtent;
+    camera.near = KEY_LIGHT_SHADOW.cameraNear;
+    camera.far = Math.max(KEY_LIGHT_SHADOW.cameraFar, reach + KEY_LIGHT_SHADOW.cameraExtent * 2);
+    camera.updateProjectionMatrix();
+}
 
 export const MIN_SCENE_GRID_SIZE = 1;
 export const MAX_SCENE_GRID_SIZE = 10000;
@@ -128,6 +165,15 @@ const MAX_LIGHT_INTENSITY = 100;
 const MAX_LIGHT_POSITION = 10000;
 const MAX_WALK_COLLIDER_SIZE = 10000;
 const WALK_COLLISION_EPSILON = 1e-5;
+const MIN_SCENE_EXPOSURE = 0.01;
+const MAX_SCENE_EXPOSURE = 10;
+const MAX_SCENE_FOG_DISTANCE = 100000;
+const MIN_SCENE_FOG_SPAN = 0.01;
+const SHADOW_CATCHER_SIZE = 400;
+const SHADOW_CATCHER_OPACITY = 0.35;
+// Slightly above the coplanar polygon-offset floor stack at y=0 so the
+// transparent shadow surface can never depth-fight the grid layers.
+const SHADOW_CATCHER_HEIGHT = 0.001;
 
 function finiteWalkNumber(value, fallback, min = -Infinity, max = Infinity) {
     const numeric = Number(value);
@@ -454,6 +500,58 @@ export function normalizeSceneLighting(value = {}) {
     };
 }
 
+export function normalizeSceneEnvironment(value = {}) {
+    const environment = value && typeof value === 'object' ? value : {};
+    const fog = environment.fog && typeof environment.fog === 'object'
+        ? environment.fog
+        : {};
+    const defaults = DEFAULT_SCENE_ENVIRONMENT;
+    const near = normalizeFiniteNumber(
+        fog.near, defaults.fog.near, 0, MAX_SCENE_FOG_DISTANCE);
+    const far = normalizeFiniteNumber(
+        fog.far, defaults.fog.far, 0, MAX_SCENE_FOG_DISTANCE);
+    return {
+        toneMapping: environment.toneMapping === 'none' ? 'none' : defaults.toneMapping,
+        exposure: normalizeFiniteNumber(
+            environment.exposure, defaults.exposure, MIN_SCENE_EXPOSURE, MAX_SCENE_EXPOSURE),
+        keyCastShadow: environment.keyCastShadow !== false,
+        shadowCatcher: environment.shadowCatcher !== false,
+        fog: {
+            enabled: fog.enabled === true,
+            color: splitSerializedColor(normalizeSceneColor(
+                fog.color, defaults.fog.color)).rgb,
+            near,
+            far: Math.max(far, near + MIN_SCENE_FOG_SPAN)
+        }
+    };
+}
+
+function applySceneEnvironment(sceneModule, value = {}) {
+    const environment = normalizeSceneEnvironment(value);
+    if (sceneModule.renderer) {
+        sceneModule.renderer.toneMapping = environment.toneMapping === 'none'
+            ? THREE.NoToneMapping
+            : THREE.ACESFilmicToneMapping;
+        sceneModule.renderer.toneMappingExposure = environment.exposure;
+    }
+    if (sceneModule.directionalLight) {
+        sceneModule.directionalLight.castShadow = environment.keyCastShadow;
+    }
+    if (sceneModule.shadowCatcher) {
+        sceneModule.shadowCatcher.visible = environment.shadowCatcher;
+    }
+    if (sceneModule.scene) {
+        sceneModule.scene.fog = environment.fog.enabled
+            ? new THREE.Fog(
+                new THREE.Color(environment.fog.color),
+                environment.fog.near,
+                environment.fog.far
+            )
+            : null;
+    }
+    return environment;
+}
+
 export function normalizeSceneGrid(value = {}) {
     const grid = value && typeof value === 'object' ? value : {};
     return {
@@ -697,9 +795,14 @@ export default {
         );
         this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
 
-        // Setup
+        // Setup. Filmic tone mapping and soft shadow maps are renderer
+        // defaults so a scene-module reload recreates them with the renderer.
         this.renderer.setSize(window.innerWidth, window.innerHeight);
         this.renderer.setPixelRatio(window.devicePixelRatio);
+        this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        this.renderer.toneMappingExposure = DEFAULT_SCENE_ENVIRONMENT.exposure;
+        this.renderer.shadowMap.enabled = true;
+        this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         document.body.appendChild(this.renderer.domElement);
 
         // Environment state deliberately starts from the legacy defaults on
@@ -738,6 +841,14 @@ export default {
             defaultLighting.directionalPosition.y,
             defaultLighting.directionalPosition.z
         );
+        this.directionalLight.castShadow = DEFAULT_SCENE_ENVIRONMENT.keyCastShadow;
+        this.directionalLight.shadow.mapSize.set(
+            KEY_LIGHT_SHADOW.mapSize,
+            KEY_LIGHT_SHADOW.mapSize
+        );
+        this.directionalLight.shadow.bias = KEY_LIGHT_SHADOW.bias;
+        this.directionalLight.shadow.normalBias = KEY_LIGHT_SHADOW.normalBias;
+        fitKeyLightShadowCamera(this.directionalLight);
         this.scene.add(this.directionalLight);
 
         // The legacy 100x100 grid remains the no-component default. Floor
@@ -787,6 +898,25 @@ export default {
         this.gridFloorTexture.visible = false;
         this.gridFloorTexture.raycast = () => {};
         this.scene.add(this.gridFloorTexture);
+
+        // Shadow catcher: the grid floor is unlit MeshBasicMaterial and can't
+        // receive shadows, so a large ShadowMaterial plane renders them. It
+        // only draws where a shadow-casting light darkens it, so an empty
+        // scene stays untouched.
+        this.shadowCatcher = new THREE.Mesh(
+            new THREE.PlaneGeometry(SHADOW_CATCHER_SIZE, SHADOW_CATCHER_SIZE),
+            new THREE.ShadowMaterial({
+                opacity: SHADOW_CATCHER_OPACITY,
+                depthWrite: false
+            })
+        );
+        this.shadowCatcher.name = 'grid-scene-shadow-catcher';
+        this.shadowCatcher.rotation.x = -Math.PI / 2;
+        this.shadowCatcher.position.y = SHADOW_CATCHER_HEIGHT;
+        this.shadowCatcher.receiveShadow = true;
+        this.shadowCatcher.visible = DEFAULT_SCENE_ENVIRONMENT.shadowCatcher;
+        this.shadowCatcher.raycast = () => {};
+        this.scene.add(this.shadowCatcher);
 
         // Camera default — unless this is a hot reload, in which case the
         // player picks back up exactly where they were.
@@ -990,6 +1120,11 @@ export default {
         this.gridFloorBackground = null;
         this.gridFloorTexture = null;
         this.liveEquirectangularBackground = null;
+        this.shadowCatcher?.removeFromParent?.();
+        this.shadowCatcher?.geometry?.dispose?.();
+        this.shadowCatcher?.material?.dispose?.();
+        this.shadowCatcher = null;
+        this.directionalLight?.shadow?.map?.dispose?.();
         this.renderer?.dispose();
         // Give the GPU context back — browsers only allow a handful.
         this.renderer?.forceContextLoss?.();
@@ -1153,7 +1288,9 @@ export default {
         // Environment writers use opaque, per-runtime owner tokens. A reset
         // from an older runtime is ignored once a replacement has applied its
         // state, preventing stale async cleanup from erasing the new space's
-        // environment.
+        // environment. Beyond the two lights, `value` also accepts renderer
+        // environment options: toneMapping ('aces'|'none'), exposure, fog
+        // ({ enabled, color, near, far }), keyCastShadow, and shadowCatcher.
         applyLighting(ownerToken, value = {}) {
             if (ownerToken === null || ownerToken === undefined
                 || !this.hemisphereLight || !this.directionalLight) return false;
@@ -1168,6 +1305,8 @@ export default {
                 lighting.directionalPosition.y,
                 lighting.directionalPosition.z
             );
+            fitKeyLightShadowCamera(this.directionalLight);
+            applySceneEnvironment(this, value);
             this._lightingOwner = ownerToken;
             return true;
         },
@@ -1187,6 +1326,8 @@ export default {
                 lighting.directionalPosition.y,
                 lighting.directionalPosition.z
             );
+            fitKeyLightShadowCamera(this.directionalLight);
+            applySceneEnvironment(this, DEFAULT_SCENE_ENVIRONMENT);
             this._lightingOwner = null;
             return true;
         },
@@ -1196,6 +1337,8 @@ export default {
         // loading; the same owner may later replace it with { color, texture }.
         // Animated equirectangular sources pass { live: true } to bypass
         // Three's one-time cubemap conversion and sample the texture directly.
+        // Still equirectangular sources may pass { environment: true } to
+        // also drive image-based lighting through scene.environment.
         applyBackground(ownerToken, value = {}) {
             if (ownerToken === null || ownerToken === undefined || !this.scene) return false;
             const directTexture = value?.isTexture ? value : null;
@@ -1230,6 +1373,12 @@ export default {
             } else {
                 this.scene.background = new THREE.Color(backgroundColor.rgb);
             }
+            // Live textures never enter scene.environment: PMREM would freeze
+            // a video/GIF on its first prefiltered frame, exactly like the
+            // cached background cubemap conversion.
+            this.scene.environment = texture && !liveTexture && value?.environment === true
+                ? texture
+                : null;
             this.renderer?.setClearColor?.(backgroundColor.rgb, backgroundColor.alpha);
             this._backgroundOwner = ownerToken;
             return true;
@@ -1239,6 +1388,7 @@ export default {
             if (ownerToken === null || ownerToken === undefined
                 || this._backgroundOwner !== ownerToken || !this.scene) return false;
             this.scene.background = new THREE.Color(DEFAULT_SCENE_BACKGROUND_COLOR);
+            this.scene.environment = null;
             this.renderer?.setClearColor?.(DEFAULT_SCENE_BACKGROUND_COLOR, 1);
             if (this.liveEquirectangularBackground?.material?.uniforms?.tEquirect) {
                 this.liveEquirectangularBackground.material.uniforms.tEquirect.value = null;

@@ -3682,3 +3682,66 @@ test('default primitive entities restore separately persisted and inline color a
     sphere.mesh.geometry.dispose();
     sphere.mesh.material.dispose();
 });
+
+test('default primitives render solid lit materials with opt-in wireframe', async () => {
+    const [{ CubeEntity }, { PrimitiveEntity }] = await Promise.all([
+        import('../src/modules/core/entities/default/CubeEntity.js'),
+        import('../src/modules/core/entities/default/PrimitiveEntity.js')
+    ]);
+    const grid = { modules: { get: () => null } };
+    const spawned = [];
+    const spawn = async (Class, id, type, data = {}) => {
+        const entity = new Class(id, type, { color: 0x123456, ...data }, grid);
+        await entity.onCreate();
+        spawned.push(entity);
+        return entity;
+    };
+
+    // Legacy saves left data.wireframe undefined; they now render solid.
+    const cube = await spawn(CubeEntity, 'solid-cube', 'core:cube');
+    assert.equal(cube.mesh.material.type, 'MeshStandardMaterial');
+    assert.equal(cube.mesh.material.wireframe, false);
+    assert.equal(cube.mesh.material.roughness, 0.55);
+    assert.equal(cube.mesh.material.metalness, 0);
+    assert.equal(cube.mesh.castShadow, true);
+    assert.equal(cube.mesh.receiveShadow, true);
+
+    const sphere = await spawn(PrimitiveEntity, 'solid-sphere', 'core:sphere');
+    assert.equal(sphere.mesh.material.type, 'MeshStandardMaterial');
+    assert.equal(sphere.mesh.material.wireframe, false);
+    assert.equal(sphere.mesh.castShadow, true);
+    assert.equal(sphere.mesh.receiveShadow, true);
+
+    const wired = await spawn(PrimitiveEntity, 'wired-pyramid', 'core:pyramid', { wireframe: true });
+    assert.equal(wired.mesh.material.wireframe, true);
+    wired.data.wireframe = false;
+    wired.applyWireframe();
+    assert.equal(wired.mesh.material.wireframe, false);
+    cube.data.wireframe = true;
+    cube.applyWireframe();
+    assert.equal(cube.mesh.material.wireframe, true);
+
+    const cylinder = await spawn(PrimitiveEntity, 'new-cylinder', 'core:cylinder');
+    assert.equal(cylinder.mesh.geometry.type, 'CylinderGeometry');
+    const capsule = await spawn(PrimitiveEntity, 'new-capsule', 'core:capsule');
+    assert.equal(capsule.mesh.geometry.type, 'CapsuleGeometry');
+    const torus = await spawn(PrimitiveEntity, 'new-torus', 'core:torus');
+    assert.equal(torus.mesh.geometry.type, 'TorusGeometry');
+
+    const plane = await spawn(PrimitiveEntity, 'new-plane', 'core:plane');
+    assert.equal(plane.mesh.geometry.type, 'PlaneGeometry');
+    assert.equal(plane.mesh.material.side, THREE.DoubleSide);
+    assert.equal(plane.mesh.receiveShadow, true);
+    // The face-up orientation is baked into the geometry: its normals point
+    // along +Y while the entity rotation itself stays zero.
+    plane.mesh.geometry.computeBoundingBox();
+    const bounds = plane.mesh.geometry.boundingBox;
+    assert.ok(Math.abs(bounds.max.y - bounds.min.y) < 1e-8);
+    assert.ok(Math.abs(bounds.max.x - bounds.min.x - 1) < 1e-8);
+    assert.ok(Math.abs(bounds.max.z - bounds.min.z - 1) < 1e-8);
+
+    for (const entity of spawned) {
+        entity.mesh.geometry.dispose();
+        entity.mesh.material.dispose();
+    }
+});
