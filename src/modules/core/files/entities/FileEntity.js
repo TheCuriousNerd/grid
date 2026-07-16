@@ -454,7 +454,13 @@ export class FileEntity extends Entity {
         const imageMaterial = new THREE.MeshBasicMaterial({
             color: 0x6366f1,
             side: THREE.DoubleSide,
-            transparent: true
+            transparent: true,
+            // Images render before the late particle pass and contribute
+            // their visible pixels to the depth buffer. Fully transparent PNG
+            // pixels must be discarded or their invisible quad would still
+            // hide particles behind it.
+            alphaTest: 0.001,
+            depthWrite: true
         });
         // Three renders transparent double-sided materials in two passes by
         // default. A flat image plane needs only one, so this halves its draw

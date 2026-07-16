@@ -378,7 +378,11 @@ test('web media screens hide when world geometry is closer to the camera', async
     const hostMaterial = new THREE.MeshBasicMaterial();
     const hostMesh = new THREE.Mesh(new THREE.BoxGeometry(), hostMaterial);
     scene.add(hostMesh);
-    const occluderMaterial = new THREE.MeshBasicMaterial();
+    const occluderMaterial = new THREE.MeshBasicMaterial({
+        transparent: true,
+        opacity: 0.5,
+        depthWrite: false
+    });
     const occluder = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 0.5), occluderMaterial);
     occluder.position.z = 2;
     scene.add(occluder);
@@ -422,6 +426,22 @@ test('web media screens hide when world geometry is closer to the camera', async
         occluder.removeFromParent();
         runtime.updateFrame(0.1);
         assert.equal(runtime.webFrame.style.visibility, '');
+        assert.equal(runtime.webFrame.style.maskImage, '');
+
+        const partialMaterial = new THREE.MeshBasicMaterial();
+        const partial = new THREE.Mesh(new THREE.BoxGeometry(0.3, 2, 0.5), partialMaterial);
+        partial.position.set(0.5, 0, 2);
+        scene.add(partial);
+        scene.updateMatrixWorld(true);
+        runtime.updateFrame(0.1);
+        assert.equal(runtime.webFrame.style.visibility, '');
+        assert.match(runtime.webFrame.style.maskImage, /data:image\/svg\+xml/,
+            'a scene-root visual outside the entity roster receives a partial occlusion mask');
+        partial.removeFromParent();
+        runtime.updateFrame(0.1);
+        assert.equal(runtime.webFrame.style.maskImage, '');
+        partial.geometry.dispose();
+        partialMaterial.dispose();
         await runtime.destroy();
         assert.equal(runtime.needsUpdate, false);
     } finally {

@@ -822,6 +822,8 @@ test('new image meshes stand upright at zero entity rotation', () => {
     assert.equal(entity.imagePlane.position.y, 0);
     assert.equal(entity.imagePlane.position.z, 0.03);
     assert.equal(entity.imagePlane.material.forceSinglePass, true);
+    assert.equal(entity.imagePlane.material.depthWrite, true);
+    assert.equal(entity.imagePlane.material.alphaTest, 0.001);
 
     const normal = new THREE.Vector3(0, 0, 1)
         .applyQuaternion(entity.imagePlane.getWorldQuaternion(new THREE.Quaternion()));

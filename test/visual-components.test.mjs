@@ -14,6 +14,7 @@ import {
 } from '../src/modules/core/components/builtins/MaterialSurfaceComponent.js';
 import {
     MAX_PARTICLE_COUNT,
+    PARTICLE_RENDER_ORDER,
     ParticleEffectsComponentRuntime,
     createParticleEffectsComponentDefinition
 } from '../src/modules/core/components/builtins/ParticleEffectsComponent.js';
@@ -109,6 +110,7 @@ test('visual component definitions expose authored properties and runtime action
 
     assert.equal(text.type, 'text-sign');
     assert.equal(text.propertySchema.text.multiline, true);
+    assert.equal(text.propertySchema.text.rows, 4);
     assert.equal(text.propertySchema.billboard.type, 'boolean');
     assert.equal(surface.allowMultiple, false);
     assert.equal(surface.defaultProperties.tint, '#ffffff');
@@ -206,6 +208,14 @@ test('text sign renders, wraps, billboards, updates, raycast-tags, and disposes 
         if (previousOffscreenCanvas === undefined) delete globalThis.OffscreenCanvas;
         else globalThis.OffscreenCanvas = previousOffscreenCanvas;
     }
+});
+
+test('text sign line wrapping preserves authored line breaks', () => {
+    const context = { measureText: (value) => ({ width: String(value).length * 10 }) };
+    assert.deepEqual(
+        wrapTextLines(context, 'First line\nSecond line\n\nFourth line', 500, 20),
+        ['First line', 'Second line', '', 'Fourth line']
+    );
 });
 
 test('text wrapping preserves explicit blank lines and splits oversized tokens', () => {
@@ -642,8 +652,13 @@ test('particle effects are bounded, action-driven, animated, tagged, and dispose
     let gizmoGeometryDisposals = 0;
     sphericalExtent.geometry.addEventListener('dispose', () => gizmoGeometryDisposals++);
 
+    previous = JSON.stringify(component);
+    component.properties.spread = 0;
+    runtime.update(component, previous);
     assert.equal(runtime.burst({ count: 20 }), true);
     assert.equal(runtime.particles.length, 5);
+    assert.equal(runtime.points.renderOrder, PARTICLE_RENDER_ORDER);
+    assert.equal(runtime.material.depthTest, true);
     assert.equal(runtime.geometry.drawRange.count, 5);
     assert.ok(Math.abs(runtime.geometry.getAttribute('aAlpha').getX(0) - 128 / 255) < 1e-6,
         'authored start-color alpha reaches the particle shader');
