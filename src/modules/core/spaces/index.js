@@ -274,6 +274,7 @@ export default {
         this.api.getActiveEntityIds = this.api.getActiveEntityIds.bind(this);
         this.api.getSpaceComponents = this.api.getSpaceComponents.bind(this);
         this.api.commitSpaceComponents = this.api.commitSpaceComponents.bind(this);
+        this.api.refreshEntityVisibility = this.api.refreshEntityVisibility.bind(this);
         this.api.registerPendingEntity = this.api.registerPendingEntity.bind(this);
         this.api.commitPendingEntity = this.api.commitPendingEntity.bind(this);
         this.api.discardPendingEntity = this.api.discardPendingEntity.bind(this);
@@ -460,6 +461,11 @@ export default {
         // Persist + sync an entity transform changed locally (move tool)
         commitEntityTransform(entityId, options = {}) {
             this.manager.commitEntityTransform(entityId, options);
+        },
+
+        // Reconcile authored object visibility with current layer/context visibility.
+        refreshEntityVisibility(entityId) {
+            return this.manager.refreshEntityVisibility(entityId);
         },
 
         // Get startup preference (plaza or layer0)

@@ -366,6 +366,7 @@ export default {
 
             await entity.onCreate();
             entity.applyStoredAppearance?.();
+            entity.applyVisibility?.(true);
 
             // Tag meshes so the scene raycaster can resolve clicks back to the entity
             if (entity.mesh) {

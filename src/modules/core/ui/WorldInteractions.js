@@ -14,6 +14,7 @@ import {
     getParentAttachmentComponent,
     resolveAttachmentWorldMatrix
 } from '../components/builtins/ParentAttachmentComponent.js';
+import { constrainPlanarResizeScale } from '../components/builtins/ResizableComponent.js';
 import {
     DEFAULT_OBJECT_ROTATION_SPEED,
     normalizeObjectRotationSpeed
@@ -201,6 +202,14 @@ const SPAWNABLE = [
 // one arbitrarily chosen entity.
 const SHARED_TOGGLE_DEFINITIONS = Object.freeze([
     {
+        key: 'visible',
+        label: 'Visible',
+        description: 'Show this object in its active space',
+        defaultValue: true,
+        applies: (entity) => !!entity.mesh,
+        read: (entity) => entity.data?.visible !== false
+    },
+    {
         key: 'movementLocked',
         label: 'Lock movement',
         description: 'Prevent direct click-and-drag movement',
@@ -350,11 +359,24 @@ export class WorldInteractions {
             // refreshing the ordinary Properties tab here is both useful and
             // bounded. Local property controls refresh themselves only when a
             // different surface (such as the context menu) changes their state.
-            if (id && reason === 'remote-transform') {
+            if (id && reason === 'remote-visibility') {
+                this._refreshPropertiesWindows(id);
+            } else if (id && reason === 'remote-transform') {
                 this._refreshPropertiesWindows(id, 'Properties');
             }
             if (id && !this._applyingSharedToggle) {
                 this._refreshMultiPropertiesWindows(id);
+            }
+            if (id) this._endResizeIfCapabilityChanged(id);
+        });
+        this.grid.modules.on('component:changed', ({ target } = {}) => {
+            if (target?.kind === 'object' && target.id) {
+                this._endResizeIfCapabilityChanged(target.id);
+            }
+        });
+        this.grid.modules.on('module:before-unload', ({ id } = {}) => {
+            if (id === 'core.components' && this.freeTransform?.resizeOnly) {
+                this._endFreeTransform({ cancelActive: true });
             }
         });
         this.grid.modules.on('file:autoplay-state-changed', ({ entityId }) => {
@@ -1111,6 +1133,7 @@ export class WorldInteractions {
         const canModify = this._canLocally('entity:modify', owner);
         const canDelete = this._canLocally('entity:delete', owner);
         const canSpawn = this._canLocally('entity:spawn');
+        const resizePolicy = this._getResizePolicy(entity.id);
 
         const typeName = entity.type.split(':')[1] || entity.type;
         const items = [
@@ -1269,6 +1292,12 @@ export class WorldInteractions {
                 disabled: !canModify,
                 action: () => this._beginRotate(entity)
             },
+            ...(resizePolicy ? [{
+                label: 'Resize',
+                icon: '↔',
+                disabled: !canModify,
+                action: () => this._beginResize(entity, resizePolicy.componentId)
+            }] : []),
             {
                 label: 'Free Transform',
                 icon: '🎛️',
@@ -1342,6 +1371,24 @@ export class WorldInteractions {
             console.warn('[WorldInteractions] Could not resolve object interaction:', error);
             return null;
         }
+    }
+
+    _getResizePolicy(objectId, componentId = null) {
+        try {
+            return this.grid.modules.get('core.components')?.api
+                ?.getResizePolicy?.(objectId, componentId) || null;
+        } catch (error) {
+            console.warn('[WorldInteractions] Could not resolve object resize policy:', error);
+            return null;
+        }
+    }
+
+    _endResizeIfCapabilityChanged(objectId) {
+        const session = this.freeTransform;
+        if (!session?.resizeOnly || String(session.entity?.id) !== String(objectId)) return;
+        const live = this._getResizePolicy(objectId, session.resizePolicy?.componentId);
+        if (live && JSON.stringify(live) === JSON.stringify(session.resizePolicy)) return;
+        this._endFreeTransform({ cancelActive: true });
     }
 
     _dispatchObjectInteraction(objectId, source = 'world') {
@@ -1825,12 +1872,32 @@ export class WorldInteractions {
             applied > 1 ? `Pasted ${what} onto ${applied} objects` : `Pasted ${what}`, 2000);
     }
 
+    // A Resizable component grants this deliberately narrow scale-only tool.
+    // Ordinary authoring keeps Free Transform as a recovery path; this is the
+    // simpler interaction that can be enabled per object.
+    _beginResize(entity, componentId = null) {
+        const liveEntity = this.grid.modules.get('core.entities')?.api?.get?.(entity?.id) || entity;
+        const policy = liveEntity?.id
+            ? this._getResizePolicy(liveEntity.id, componentId)
+            : null;
+        if (!policy || !liveEntity?.mesh) return false;
+        if (!this._canLocally('entity:modify', liveEntity.data?.owner)) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                'You do not have permission to resize this object', 2500);
+            return false;
+        }
+        return this._beginFreeTransform(liveEntity, {
+            resizeOnly: true,
+            resizePolicy: policy
+        });
+    }
+
     // --- Free transform: drag gizmos for move / rotate / per-axis scale ---
-    _beginFreeTransform(entity) {
+    _beginFreeTransform(entity, { resizeOnly = false, resizePolicy = null } = {}) {
         this._endFreeTransform();
 
         const scene = this.grid.modules.get('core.scene');
-        if (!scene?.camera || !scene.renderer || !scene.scene || !entity.mesh) return;
+        if (!scene?.camera || !scene.renderer || !scene.scene || !entity.mesh) return false;
 
         // Parent attachments store a local transform while every ordinary
         // editing tool operates in world space. Materialize that visible pose
@@ -1840,12 +1907,26 @@ export class WorldInteractions {
 
         const controls = new TransformControls(scene.camera, scene.renderer.domElement);
         controls.setMode('scale');
+        if (resizeOnly) {
+            controls.setSpace('local');
+            controls.showZ = false;
+        }
         controls.attach(entity.mesh);
         scene.scene.add(controls);
 
         // The gizmo drives the mesh directly; mirror every change back into
         // the entity so the per-frame entity→mesh sync agrees with it.
         controls.addEventListener('objectChange', () => {
+            if (resizeOnly) {
+                const start = this._gizmoResizeStart || entity.mesh.scale;
+                const constrained = constrainPlanarResizeScale(
+                    entity.mesh.scale,
+                    start,
+                    resizePolicy,
+                    controls.axis || ''
+                );
+                entity.mesh.scale.set(constrained.x, constrained.y, constrained.z);
+            }
             if (entity.mesh.position.y < 0) entity.mesh.position.y = 0;
             entity.position.copy(entity.mesh.position);
             entity.rotation.copy(entity.mesh.rotation);
@@ -1856,22 +1937,31 @@ export class WorldInteractions {
         controls.addEventListener('dragging-changed', (e) => {
             if (e.value) {
                 this._gizmoUndoBefore = this._snapshotTransforms([entity]);
+                this._gizmoResizeStart = resizeOnly ? entity.mesh.scale.clone() : null;
             } else {
                 if (this._gizmoUndoBefore) {
-                    this._pushTransformUndo('transform', this._gizmoUndoBefore, {
+                    this._pushTransformUndo(resizeOnly ? 'resize' : 'transform', this._gizmoUndoBefore, {
                         keepSuspended: true
                     });
                     this._gizmoUndoBefore = null;
                 }
+                this._gizmoResizeStart = null;
             }
         });
 
         entity._suspendBob = true;
         if (entity.mesh) entity.mesh.position.copy(entity.position);
-        this.freeTransform = { entity, controls, hud: this._buildGizmoHud(controls) };
+        this.freeTransform = {
+            entity,
+            controls,
+            resizeOnly,
+            resizePolicy,
+            hud: this._buildGizmoHud(controls, { resizeOnly, resizePolicy })
+        };
 
         window.addEventListener('keydown', this._onFreeTransformKeyDown, true);
         window.addEventListener('keyup', this._onFreeTransformKeyUp, true);
+        return true;
     }
 
     _onFreeTransformKeyDown(event) {
@@ -1885,7 +1975,7 @@ export class WorldInteractions {
         }
 
         const mode = { 1: 'translate', 2: 'rotate', 3: 'scale' }[event.key];
-        if (mode) {
+        if (mode && !this.freeTransform.resizeOnly) {
             this.freeTransform.controls.setMode(mode);
             this.freeTransform.hud?.sync();
             event.stopPropagation();
@@ -1911,7 +2001,7 @@ export class WorldInteractions {
 
     // Floating toolbar shown while the gizmo is active: mode buttons, a
     // world/local space toggle, and Done. Doubles as the mode indicator.
-    _buildGizmoHud(controls) {
+    _buildGizmoHud(controls, { resizeOnly = false, resizePolicy = null } = {}) {
         const hud = document.createElement('div');
         hud.style.cssText =
             'position:fixed;left:50%;bottom:24px;transform:translateX(-50%);display:flex;gap:6px;' +
@@ -1931,32 +2021,43 @@ export class WorldInteractions {
             return btn;
         };
 
-        const modeButtons = [
-            ['Move', 'translate', '1'],
-            ['Rotate', 'rotate', '2'],
-            ['Scale', 'scale', '3']
-        ].map(([label, mode, key]) =>
-            [mode, makeButton(label, `${label} mode (${key})`, () => {
+        const modeButtons = (resizeOnly ? [
+            ['Resize', 'scale', 'Drag the local width and height handles']
+        ] : [
+            ['Move', 'translate', 'Move mode (1)'],
+            ['Rotate', 'rotate', 'Rotate mode (2)'],
+            ['Scale', 'scale', 'Scale mode (3)']
+        ]).map(([label, mode, title]) =>
+            [mode, makeButton(label, title, () => {
                 controls.setMode(mode);
                 sync();
             })]);
 
-        const divider = document.createElement('span');
-        divider.style.cssText = 'width:1px;height:16px;background:rgba(255,255,255,0.15);';
-        hud.appendChild(divider);
+        let spaceBtn = null;
+        if (!resizeOnly) {
+            const divider = document.createElement('span');
+            divider.style.cssText = 'width:1px;height:16px;background:rgba(255,255,255,0.15);';
+            hud.appendChild(divider);
 
-        const spaceBtn = makeButton('World', 'Toggle gizmo axes between world and local space', () => {
-            controls.setSpace(controls.space === 'world' ? 'local' : 'world');
-            sync();
-        });
+            spaceBtn = makeButton('World', 'Toggle gizmo axes between world and local space', () => {
+                controls.setSpace(controls.space === 'world' ? 'local' : 'world');
+                sync();
+            });
+        }
 
         const hint = document.createElement('span');
-        hint.textContent = '⇧ snap';
+        hint.textContent = resizeOnly
+            ? `${resizePolicy?.resizeMode === 'free' ? 'Free X/Y' : 'Proportional'} · ⇧ snap`
+            : '⇧ snap';
         hint.title = 'Hold Shift while dragging to snap';
         hint.style.cssText = 'color:#777;padding:0 4px;';
         hud.appendChild(hint);
 
-        const doneBtn = makeButton('Done', 'Finish free transform (Esc)', () => this._endFreeTransform());
+        const doneBtn = makeButton(
+            'Done',
+            resizeOnly ? 'Finish resizing (Esc)' : 'Finish free transform (Esc)',
+            () => this._endFreeTransform()
+        );
         doneBtn.style.color = '#fff';
         doneBtn.style.background = 'rgba(99,102,241,0.5)';
 
@@ -1966,7 +2067,7 @@ export class WorldInteractions {
                 btn.style.color = active ? '#fff' : '#bbb';
                 btn.style.background = active ? 'rgba(99,102,241,0.5)' : 'none';
             }
-            spaceBtn.textContent = controls.space === 'world' ? 'World' : 'Local';
+            if (spaceBtn) spaceBtn.textContent = controls.space === 'world' ? 'World' : 'Local';
         };
         sync();
 
@@ -1974,17 +2075,22 @@ export class WorldInteractions {
         return { el: hud, sync };
     }
 
-    _endFreeTransform() {
+    _endFreeTransform({ cancelActive = false } = {}) {
         if (!this.freeTransform) return;
-        const { entity, controls, hud } = this.freeTransform;
+        const { entity, controls, hud, resizeOnly } = this.freeTransform;
         this.freeTransform = null;
 
         if (this._gizmoUndoBefore) {
-            this._pushTransformUndo('transform', this._gizmoUndoBefore, {
-                keepSuspended: true
-            });
+            if (cancelActive) {
+                this._cancelTransformEdit(this._gizmoUndoBefore);
+            } else {
+                this._pushTransformUndo(resizeOnly ? 'resize' : 'transform', this._gizmoUndoBefore, {
+                    keepSuspended: true
+                });
+            }
             this._gizmoUndoBefore = null;
         }
+        this._gizmoResizeStart = null;
         this._releaseTransformEdit(entity);
 
         entity._suspendBob = false;
@@ -2220,7 +2326,10 @@ export class WorldInteractions {
             undo: () => this._applySharedToggleSnapshots(before),
             redo: () => this._applySharedToggleSnapshots(after)
         });
-        this._refreshSharedToggleInspectors(targets.map((entity) => entity.id));
+        this._refreshSharedToggleInspectors(
+            targets.map((entity) => entity.id),
+            { allTabs: definition.key === 'visible' }
+        );
         return true;
     }
 
@@ -2238,12 +2347,17 @@ export class WorldInteractions {
         } finally {
             this._applyingSharedToggle--;
         }
-        this._refreshSharedToggleInspectors(snapshots.map(({ id }) => id));
+        this._refreshSharedToggleInspectors(
+            snapshots.map(({ id }) => id),
+            { allTabs: snapshots.some(({ key }) => key === 'visible') }
+        );
     }
 
-    _refreshSharedToggleInspectors(entityIds) {
+    _refreshSharedToggleInspectors(entityIds, { allTabs = false } = {}) {
         const unique = [...new Set(entityIds.map(String))];
-        for (const id of unique) this._refreshPropertiesWindows(id, 'Properties');
+        for (const id of unique) {
+            this._refreshPropertiesWindows(id, allTabs ? null : 'Properties');
+        }
         this._refreshMultiPropertiesWindows();
     }
 
@@ -2283,7 +2397,13 @@ export class WorldInteractions {
 
     _applySharedToggleRuntime(entity, key) {
         const files = this.grid.modules.get('core.files');
-        if (key === 'bob' && entity.data.bob !== true) {
+        if (key === 'visible') {
+            const applied = this.grid.modules.get('core.spaces')?.api
+                ?.refreshEntityVisibility?.(entity.id);
+            if (!applied && entity.mesh) {
+                entity.mesh.visible = entity.data.visible !== false;
+            }
+        } else if (key === 'bob' && entity.data.bob !== true) {
             entity.mesh?.position?.copy?.(entity.position);
         } else if (key === 'wireframe') {
             entity.applyWireframe?.();
@@ -2404,10 +2524,38 @@ export class WorldInteractions {
 
             // Tabs: the ordinary object is always the first/default surface;
             // attached capabilities remain independently organized below it.
+            const tools = document.createElement('div');
+            tools.style.cssText =
+                'display:flex;justify-content:flex-end;align-items:center;margin-bottom:6px;';
+            const visibilityButton = document.createElement('button');
+            const isVisible = entity.data?.visible !== false;
+            const canModify = this._canLocally('entity:modify', entity.data?.owner);
+            visibilityButton.className = 'entity-properties-visibility-toggle';
+            visibilityButton.type = 'button';
+            visibilityButton.dataset.visible = String(isVisible);
+            visibilityButton.textContent = isVisible ? '👁 Hide object' : '👁 Show object';
+            visibilityButton.disabled = !canModify;
+            visibilityButton.setAttribute(
+                'aria-label',
+                `${isVisible ? 'Hide' : 'Show'} ${this._propertiesWindowTitle(entity).replace('Properties — ', '')}`
+            );
+            visibilityButton.title = canModify
+                ? `${isVisible ? 'Hide' : 'Show'} this object without removing it from the space`
+                : 'You do not have permission to change this object';
+            visibilityButton.style.cssText =
+                'min-width:90px;padding:4px 9px;border-radius:5px;cursor:pointer;font:inherit;' +
+                `border:1px solid ${isVisible ? '#4b5563' : '#3b82f6'};` +
+                `background:${isVisible ? 'rgba(255,255,255,.04)' : 'rgba(59,130,246,.18)'};` +
+                `color:${isVisible ? '#cbd5e1' : '#bfdbfe'};`;
+            visibilityButton.addEventListener('click', () => {
+                this._setSharedToggleForEntities([entity.id], 'visible', !isVisible);
+            });
+            tools.appendChild(visibilityButton);
+
             const tabBar = document.createElement('div');
             tabBar.style.cssText = 'display:flex;gap:2px;margin-bottom:10px;border-bottom:1px solid #444;';
             const pane = document.createElement('div');
-            content.append(tabBar, pane);
+            content.append(tools, tabBar, pane);
             const panes = {
                 Properties: () => this._buildPropertiesPane(entity),
                 Components: () => this._buildComponentsPane(entity),
@@ -4893,6 +5041,7 @@ export class WorldInteractions {
             name: data.name || (entity.type === 'core:directory' ? 'Folder' : 'File'),
             isDirectory: entity.type === 'core:directory'
         };
+        if (data.visible === false) meta.visible = false;
         if (data.movementLocked === true) meta.movementLocked = true;
         if (meta.isDirectory) {
             meta.origin = data.origin || 'imported';
