@@ -37,6 +37,40 @@ import {
 import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
 import { createSpaceSpawnPointComponentDefinition } from '../src/modules/core/components/builtins/SpaceSpawnPointComponent.js';
 import { resolveAttachmentWorldMatrix } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
+import {
+    SELECTION_BOX_LINE_WIDTH,
+    SelectionBoxHelper
+} from '../src/modules/core/ui/SelectionBoxHelper.js';
+
+test('selection outlines use thick screen-space lines and follow object bounds', () => {
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(2, 4, 6));
+    mesh.position.set(5, 7, 11);
+
+    const helper = new SelectionBoxHelper(mesh);
+    assert.equal(helper.material.linewidth, SELECTION_BOX_LINE_WIDTH);
+    assert.equal(helper.material.depthTest, false);
+    assert.equal(helper.frustumCulled, false);
+    assert.equal(helper.geometry.instanceCount, 12);
+
+    const endpoints = () => helper.geometry.attributes.instanceStart.data.array;
+    const uniqueAxisValues = (axis) => [...new Set(
+        Array.from(endpoints()).filter((_, index) => index % 3 === axis)
+    )].sort((a, b) => a - b);
+
+    assert.deepEqual(uniqueAxisValues(0), [4, 6]);
+    assert.deepEqual(uniqueAxisValues(1), [5, 9]);
+    assert.deepEqual(uniqueAxisValues(2), [8, 14]);
+
+    mesh.position.x = 9;
+    helper.update();
+    assert.deepEqual(uniqueAxisValues(0), [8, 10]);
+
+    helper.onBeforeRender({
+        getSize(target) { target.set(1600, 900); }
+    });
+    assert.deepEqual(helper.material.resolution.toArray(), [1600, 900]);
+    helper.dispose();
+});
 
 class FakeClassList {
     constructor(element) {
@@ -1801,7 +1835,7 @@ test('hierarchy filters to active entities, keeps queries per window, and includ
     assert.equal(first.querySelectorAll('.objects-menu-row').length, 1);
 });
 
-test('hover highlighting is persisted and uses the shared selection BoxHelper effect', (t) => {
+test('hover highlighting is persisted and uses the shared thick selection outline', (t) => {
     const entity = makeEntity('hover-cube', 'core:cube', { name: 'Hover Cube' });
     entity.position = new THREE.Vector3(1, 2, 3);
     entity.rotation = new THREE.Euler();
@@ -1824,7 +1858,8 @@ test('hover highlighting is persisted and uses the shared selection BoxHelper ef
 
     row.dispatch('pointerenter');
     assert.equal(scene.children.length, 1);
-    assert.equal(scene.children[0] instanceof THREE.BoxHelper, true);
+    assert.equal(scene.children[0] instanceof SelectionBoxHelper, true);
+    assert.equal(scene.children[0].material.linewidth, SELECTION_BOX_LINE_WIDTH);
     assert.equal(scene.children[0].material.color.getHex(), 0x44aaff);
 
     root.querySelector('.objects-menu-view-button').dispatch('click');
