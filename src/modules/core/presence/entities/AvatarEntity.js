@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { splitSerializedColor } from '../../../../core/color.js';
 import { Entity } from '../../entities/Entity.js';
 
 /**
@@ -31,8 +32,12 @@ export class AvatarEntity extends Entity {
         // Current appearance; setName/setColor keep these in sync so live
         // profile edits can be diffed against them.
         this._name = this.data.name || 'User';
-        this._color = this.data.color || '#6366f1';
-        const color = new THREE.Color(this._color);
+        const appearance = splitSerializedColor(this.data.color, '#6366f1');
+        this._color = appearance.serialized;
+        this._colorAlpha = appearance.alpha;
+        this._away = false;
+        this.data.color = this._color;
+        const color = new THREE.Color(appearance.rgb);
 
         // Create main group
         this.mesh = new THREE.Group();
@@ -47,7 +52,7 @@ export class AvatarEntity extends Entity {
             color: color,
             side: THREE.DoubleSide,
             transparent: true,
-            opacity: 0.9
+            opacity: 0.9 * this._colorAlpha
         });
         this.ring = new THREE.Mesh(ringGeometry, ringMaterial);
         this.ring.rotation.x = -Math.PI / 2;
@@ -72,7 +77,11 @@ export class AvatarEntity extends Entity {
 
         // Notch (facing indicator) - small bright circle at front of disc
         const notchGeometry = new THREE.CircleGeometry(0.025, 16);
-        const notchMaterial = new THREE.MeshBasicMaterial({ color: color });
+        const notchMaterial = new THREE.MeshBasicMaterial({
+            color: color,
+            transparent: true,
+            opacity: this._colorAlpha
+        });
         this.notch = new THREE.Mesh(notchGeometry, notchMaterial);
         this.notch.position.set(0, 0.002, -0.15);
         this.notch.rotation.x = -Math.PI / 2;
@@ -174,17 +183,35 @@ export class AvatarEntity extends Entity {
     // Live recolor: retint every material that carries the user color,
     // without rebuilding any meshes.
     setColor(color) {
-        if (!color || color === this._color) return;
-        this._color = color;
-        this.data.color = color; // enableVideo re-reads it for the border
-        const c = new THREE.Color(color);
+        if (!color) return;
+        const appearance = splitSerializedColor(color, '#6366f1');
+        if (appearance.serialized === this._color) return;
+        this._color = appearance.serialized;
+        this._colorAlpha = appearance.alpha;
+        this.data.color = appearance.serialized; // enableVideo re-reads it for the border
+        const c = new THREE.Color(appearance.rgb);
+        const setOpacity = (material, opacity) => {
+            if (!material) return;
+            material.opacity = opacity;
+            if (material.transparent !== true) {
+                material.transparent = true;
+                material.needsUpdate = true;
+            }
+        };
         this.ring?.material?.color?.copy(c);
+        setOpacity(this.ring?.material,
+            (this._away ? 0.4 : 0.9) * this._colorAlpha);
         this.notch?.material?.color?.copy(c);
+        setOpacity(this.notch?.material, this._colorAlpha);
         this.gazeRay?.material?.color?.copy(c);
+        setOpacity(this.gazeRay?.material, 0.6 * this._colorAlpha);
         for (const ring of this.speakingRings?.children || []) {
             ring.material?.color?.copy(c);
+            setOpacity(ring.material,
+                (ring.userData.opacityFactor || 0) * this._colorAlpha);
         }
         this.videoBorder?.material?.color?.copy(c);
+        setOpacity(this.videoBorder?.material, this._colorAlpha);
     }
 
     createGazeRay(color) {
@@ -195,7 +222,7 @@ export class AvatarEntity extends Entity {
         const material = new THREE.LineBasicMaterial({
             color: color,
             transparent: true,
-            opacity: 0.6
+            opacity: 0.6 * this._colorAlpha
         });
 
         const line = new THREE.Line(geometry, material);
@@ -219,6 +246,7 @@ export class AvatarEntity extends Entity {
             const ring = new THREE.Mesh(geometry, material);
             ring.rotation.x = -Math.PI / 2;
             ring.userData.phase = i * (Math.PI * 2 / 3); // Offset phases
+            ring.userData.opacityFactor = 0;
             group.add(ring);
         }
 
@@ -312,8 +340,9 @@ export class AvatarEntity extends Entity {
     }
 
     setAwayState(away) {
-        const opacity = away ? 0.4 : 0.9;
-        this.ring.material.opacity = opacity;
+        this._away = away === true;
+        const opacity = this._away ? 0.4 : 0.9;
+        this.ring.material.opacity = opacity * this._colorAlpha;
         this.disc.material.opacity = away ? 0.5 : 0.8;
         this.nameLabel.material.opacity = away ? 0.5 : 1;
     }
@@ -340,8 +369,11 @@ export class AvatarEntity extends Entity {
 
         // Add border ring (kept so setColor can retint it)
         const borderGeometry = new THREE.RingGeometry(0.12, 0.14, 32);
+        const borderColor = splitSerializedColor(this.data.color, '#6366f1');
         const borderMaterial = new THREE.MeshBasicMaterial({
-            color: new THREE.Color(this.data.color || '#6366f1')
+            color: new THREE.Color(borderColor.rgb),
+            transparent: true,
+            opacity: borderColor.alpha
         });
         const border = new THREE.Mesh(borderGeometry, borderMaterial);
         this.videoBorder = border;
@@ -416,7 +448,8 @@ export class AvatarEntity extends Entity {
             // Expand and fade out
             const scale = 1 + (t / (Math.PI * 2)) * 0.5;
             ring.scale.set(scale, scale, 1);
-            ring.material.opacity = Math.max(0, 0.6 * (1 - t / (Math.PI * 2)));
+            ring.userData.opacityFactor = Math.max(0, 0.6 * (1 - t / (Math.PI * 2)));
+            ring.material.opacity = ring.userData.opacityFactor * this._colorAlpha;
         }
     }
 

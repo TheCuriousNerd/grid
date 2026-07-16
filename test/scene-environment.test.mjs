@@ -3,7 +3,10 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 
 import SceneModule, {
+    createSceneGridGeometry,
     createSceneGridFloorMaterials,
+    createSceneGridLineMaterial,
+    createLiveEquirectangularBackground,
     DEFAULT_SCENE_BACKGROUND_COLOR,
     DEFAULT_SCENE_GRID,
     DEFAULT_SCENE_LIGHTING,
@@ -33,26 +36,42 @@ function createHarness() {
         lighting.directionalPosition.y,
         lighting.directionalPosition.z
     );
-    const gridHelper = new THREE.GridHelper(
-        100,
-        100,
-        DEFAULT_SCENE_GRID.centerLineColor,
-        DEFAULT_SCENE_GRID.gridLineColor
+    const gridHelper = new THREE.LineSegments(
+        createSceneGridGeometry(DEFAULT_SCENE_GRID),
+        createSceneGridLineMaterial()
     );
-    const floorGeometry = new THREE.PlaneGeometry(100, 100);
+    const floorGeometry = new THREE.PlaneGeometry(
+        DEFAULT_SCENE_GRID.size,
+        DEFAULT_SCENE_GRID.size
+    );
     const floorMaterials = createSceneGridFloorMaterials();
     const gridFloorBackground = new THREE.Mesh(floorGeometry, floorMaterials.background);
     const gridFloorTexture = new THREE.Mesh(floorGeometry, floorMaterials.texture);
     gridFloorBackground.visible = false;
     gridFloorTexture.visible = false;
+    const liveEquirectangularBackground = createLiveEquirectangularBackground();
+    const renderer = {
+        clearColor: new THREE.Color(DEFAULT_SCENE_BACKGROUND_COLOR),
+        clearAlpha: 1,
+        setClearColor(color, alpha = 1) {
+            this.clearColor.set(color);
+            this.clearAlpha = alpha;
+        },
+        getClearColor(target) { return target.copy(this.clearColor); },
+        getClearAlpha() { return this.clearAlpha; }
+    };
     return {
         scene: new THREE.Scene(),
+        renderer,
         hemisphereLight,
         directionalLight,
         gridHelper,
         gridFloorGeometry: floorGeometry,
         gridFloorBackground,
         gridFloorTexture,
+        liveEquirectangularBackground,
+        _gridLineGeometryKey: `${DEFAULT_SCENE_GRID.size}:${DEFAULT_SCENE_GRID.tileCount}:${DEFAULT_SCENE_GRID.circular}`,
+        _gridFloorGeometryKey: `${DEFAULT_SCENE_GRID.size}:false`,
         _lightingOwner: null,
         _backgroundOwner: null,
         _gridOwner: null
@@ -68,6 +87,10 @@ function gridVertexColor(gridHelper, index) {
         gridHelper.geometry.getAttribute('color'),
         index
     ));
+}
+
+function gridVertexAlpha(gridHelper, index) {
+    return gridHelper.geometry.getAttribute('alpha').getX(index);
 }
 
 function createWalkHarness({ walkMode = false, y = DEFAULT_WALK_EYE_HEIGHT } = {}) {
@@ -176,6 +199,9 @@ test('scene environment defaults preserve the legacy background and lights', () 
         showGrid: true,
         centerLineColor: '#444444',
         gridLineColor: '#222222',
+        size: 100,
+        tileCount: 100,
+        circular: false,
         showBackground: false,
         backgroundColor: '#111111'
     });
@@ -183,11 +209,15 @@ test('scene environment defaults preserve the legacy background and lights', () 
 });
 
 test('grid floor materials use deterministic depth-safe coplanar layering', () => {
-    const gridHelper = new THREE.GridHelper(100, 100);
+    const gridHelper = new THREE.LineSegments(
+        createSceneGridGeometry(DEFAULT_SCENE_GRID),
+        createSceneGridLineMaterial()
+    );
     const { background, texture } = createSceneGridFloorMaterials();
 
     assert.equal(gridHelper.material.depthTest, true);
-    assert.equal(gridHelper.material.depthWrite, true);
+    assert.equal(gridHelper.material.depthWrite, false);
+    assert.equal(gridHelper.material.transparent, true);
     assert.equal(gridHelper.material.polygonOffset, false);
     assert.equal(texture.depthTest, true);
     assert.equal(texture.depthWrite, true);
@@ -209,6 +239,7 @@ test('grid floor materials use deterministic depth-safe coplanar layering', () =
 });
 test('scene lighting normalization accepts safe inputs and contains invalid values', () => {
     assert.equal(normalizeSceneColor('#abc'), '#aabbcc');
+    assert.equal(normalizeSceneColor('#11223380'), '#11223380');
     assert.equal(normalizeSceneColor(0x123456), '#123456');
     assert.equal(normalizeSceneColor('not-a-color', '#fedcba'), '#fedcba');
 
@@ -233,12 +264,18 @@ test('scene lighting normalization accepts safe inputs and contains invalid valu
         showGrid: false,
         centerLineColor: '#abc',
         gridLineColor: 0x123456,
+        size: 48,
+        tileCount: 12,
+        circular: true,
         showBackground: true,
         backgroundColor: '#fedcba'
     }), {
         showGrid: false,
         centerLineColor: '#aabbcc',
         gridLineColor: '#123456',
+        size: 48,
+        tileCount: 12,
+        circular: true,
         showBackground: true,
         backgroundColor: '#fedcba'
     });
@@ -299,25 +336,77 @@ test('background ownership supports fallback then borrowed texture without dispo
     texture.dispose = () => { disposeCalls++; };
 
     assert.equal(SceneModule.api.applyBackground.call(scene, oldOwner, {
-        color: '#123456'
+        color: '#12345680'
     }), true);
-    assert.equal(colorHex(scene.scene.background), '#123456');
+    assert.equal(scene.scene.background, null);
+    assert.equal(colorHex(scene.renderer.getClearColor(new THREE.Color())), '#123456');
+    assert.ok(Math.abs(scene.renderer.getClearAlpha() - 128 / 255) < 1e-9);
 
     assert.equal(SceneModule.api.applyBackground.call(scene, oldOwner, {
-        color: '#123456',
+        color: '#12345680',
         texture
     }), true);
     assert.equal(scene.scene.background, texture);
+    assert.equal(colorHex(scene.renderer.getClearColor(new THREE.Color())), '#123456');
+    assert.ok(Math.abs(scene.renderer.getClearAlpha() - 128 / 255) < 1e-9,
+        'the borrowed texture path retains a deterministic fallback clear alpha');
 
     assert.equal(SceneModule.api.applyBackground.call(scene, newOwner, {
         color: '#654321'
     }), true);
     assert.equal(SceneModule.api.resetBackground.call(scene, oldOwner), false);
     assert.equal(colorHex(scene.scene.background), '#654321');
+    assert.equal(scene.renderer.getClearAlpha(), 1);
 
     assert.equal(SceneModule.api.resetBackground.call(scene, newOwner), true);
     assert.equal(colorHex(scene.scene.background), DEFAULT_SCENE_BACKGROUND_COLOR);
+    assert.equal(colorHex(scene.renderer.getClearColor(new THREE.Color())),
+        DEFAULT_SCENE_BACKGROUND_COLOR);
+    assert.equal(scene.renderer.getClearAlpha(), 1);
     assert.equal(disposeCalls, 0, 'the scene borrows textures and must not dispose them');
+});
+
+test('live equirectangular backgrounds bypass the cached scene background path', () => {
+    const scene = createHarness();
+    const owner = Symbol('animated background runtime');
+    const texture = new THREE.VideoTexture({});
+    let disposeCalls = 0;
+    texture.dispose = () => { disposeCalls++; };
+
+    assert.equal(SceneModule.api.applyBackground.call(scene, owner, {
+        color: '#12345680',
+        texture,
+        live: true
+    }), true);
+    assert.equal(scene.scene.background, null,
+        'the VideoTexture must not enter Three r160\'s cached cubemap converter');
+    assert.equal(scene.liveEquirectangularBackground.visible, true);
+    assert.equal(
+        scene.liveEquirectangularBackground.material.uniforms.tEquirect.value,
+        texture
+    );
+    assert.equal(
+        scene.liveEquirectangularBackground.material.uniforms.decodeVideoTexture.value,
+        true
+    );
+    assert.equal(scene.liveEquirectangularBackground.material.depthTest, true);
+    assert.equal(
+        scene.liveEquirectangularBackground.material.depthFunc,
+        THREE.LessEqualDepth
+    );
+    assert.equal(scene.liveEquirectangularBackground.material.depthWrite, false);
+    assert.equal(scene.liveEquirectangularBackground.material.side, THREE.BackSide);
+    assert.equal(colorHex(scene.renderer.getClearColor(new THREE.Color())), '#123456');
+    assert.ok(Math.abs(scene.renderer.getClearAlpha() - 128 / 255) < 1e-9);
+
+    assert.equal(SceneModule.api.resetBackground.call(scene, owner), true);
+    assert.equal(scene.liveEquirectangularBackground.visible, false);
+    assert.equal(scene.liveEquirectangularBackground.material.uniforms.tEquirect.value, null);
+    assert.equal(
+        scene.liveEquirectangularBackground.material.uniforms.decodeVideoTexture.value,
+        false
+    );
+    assert.equal(disposeCalls, 0, 'the live surface borrows rather than disposes the texture');
 });
 
 test('grid ownership composes lines, underlay, and a borrowed texture and rejects stale cleanup', () => {
@@ -330,19 +419,29 @@ test('grid ownership composes lines, underlay, and a borrowed texture and reject
 
     assert.equal(SceneModule.api.applyGridAppearance.call(scene, oldOwner, {
         showGrid: false,
-        centerLineColor: '#fedcba',
-        gridLineColor: '#abcdef',
+        centerLineColor: '#fedcba40',
+        gridLineColor: '#abcdef80',
+        size: 50,
+        tileCount: 10,
+        circular: true,
         showBackground: true,
-        backgroundColor: '#123456',
+        backgroundColor: '#12345680',
         texture
     }), true);
     assert.equal(scene.gridHelper.visible, false);
     assert.equal(scene.gridFloorBackground.visible, true);
     assert.equal(colorHex(scene.gridFloorBackground.material.color), '#123456');
+    assert.ok(Math.abs(scene.gridFloorBackground.material.opacity - 128 / 255) < 1e-9);
+    assert.equal(scene.gridFloorBackground.material.transparent, true);
+    assert.equal(scene.gridFloorGeometry.type, 'CircleGeometry');
+    assert.equal(scene.gridFloorGeometry.parameters.radius, 25,
+        'circle diameter matches the authored square side length');
     assert.equal(scene.gridFloorTexture.visible, true);
     assert.equal(scene.gridFloorTexture.material.map, texture);
     assert.equal(gridVertexColor(scene.gridHelper, 0), '#abcdef');
-    assert.equal(gridVertexColor(scene.gridHelper, 50 * 4), '#fedcba');
+    assert.equal(gridVertexColor(scene.gridHelper, 5 * 4), '#fedcba');
+    assert.ok(Math.abs(gridVertexAlpha(scene.gridHelper, 0) - 128 / 255) < 1e-6);
+    assert.ok(Math.abs(gridVertexAlpha(scene.gridHelper, 5 * 4) - 64 / 255) < 1e-6);
 
     assert.equal(SceneModule.api.applyGridAppearance.call(scene, newOwner, {
         showGrid: true,
@@ -373,20 +472,86 @@ test('grid ownership composes lines, underlay, and a borrowed texture and reject
     scene.gridFloorTexture.material.dispose();
 });
 
-test('scene teardown disposes owned grid resources but not the borrowed floor texture', () => {
+test('odd tile counts leave off-center middle boundaries in the regular line color', () => {
+    const scene = createHarness();
+    const owner = Symbol('odd grid runtime');
+
+    assert.equal(SceneModule.api.applyGridAppearance.call(scene, owner, {
+        size: 9,
+        tileCount: 3,
+        centerLineColor: '#ff000040',
+        gridLineColor: '#00ff0080'
+    }), true);
+    const geometry = scene.gridHelper.geometry;
+    const positions = geometry.getAttribute('position');
+    for (let group = 0; group <= 3; group++) {
+        assert.notEqual(positions.getZ(group * 4), 0,
+            'an odd tile count has no boundary on the center axis');
+        assert.equal(gridVertexColor(scene.gridHelper, group * 4), '#00ff00');
+        assert.ok(Math.abs(gridVertexAlpha(scene.gridHelper, group * 4) - 128 / 255) < 1e-6);
+    }
+
+    // Recoloring without rebuilding geometry must preserve the same rule.
+    assert.equal(SceneModule.api.applyGridAppearance.call(scene, owner, {
+        size: 9,
+        tileCount: 3,
+        centerLineColor: '#0000ff20',
+        gridLineColor: '#ffff00c0'
+    }), true);
+    assert.equal(scene.gridHelper.geometry, geometry);
+    for (let group = 0; group <= 3; group++) {
+        assert.equal(gridVertexColor(scene.gridHelper, group * 4), '#ffff00');
+        assert.ok(Math.abs(gridVertexAlpha(scene.gridHelper, group * 4) - 192 / 255) < 1e-6);
+    }
+});
+
+test('circular floor geometry rebuilds when tile count changes segment density', () => {
+    const scene = createHarness();
+    const owner = Symbol('circular grid runtime');
+
+    assert.equal(SceneModule.api.applyGridAppearance.call(scene, owner, {
+        size: 50,
+        tileCount: 10,
+        circular: true
+    }), true);
+    const firstCircle = scene.gridFloorGeometry;
+    assert.equal(firstCircle.type, 'CircleGeometry');
+    assert.equal(firstCircle.parameters.segments, 48);
+    let firstDisposals = 0;
+    firstCircle.addEventListener('dispose', () => { firstDisposals++; });
+
+    assert.equal(SceneModule.api.applyGridAppearance.call(scene, owner, {
+        size: 50,
+        tileCount: 40,
+        circular: true
+    }), true);
+    assert.notEqual(scene.gridFloorGeometry, firstCircle);
+    assert.equal(scene.gridFloorGeometry.parameters.segments, 80);
+    assert.equal(scene.gridFloorBackground.geometry, scene.gridFloorGeometry);
+    assert.equal(scene.gridFloorTexture.geometry, scene.gridFloorGeometry);
+    assert.equal(firstDisposals, 1);
+});
+
+test('scene teardown disposes owned environment surfaces but not borrowed textures', () => {
     const scene = createHarness();
     const gridHelper = scene.gridHelper;
     const floorGeometry = scene.gridFloorBackground.geometry;
     const backgroundMaterial = scene.gridFloorBackground.material;
     const textureMaterial = scene.gridFloorTexture.material;
+    const liveGeometry = scene.liveEquirectangularBackground.geometry;
+    const liveMaterial = scene.liveEquirectangularBackground.material;
     const borrowedTexture = new THREE.Texture();
     textureMaterial.map = borrowedTexture;
+    liveMaterial.uniforms.tEquirect.value = borrowedTexture;
+    scene.liveEquirectangularBackground.visible = true;
     const disposed = [];
     gridHelper.geometry.addEventListener('dispose', () => disposed.push('grid-geometry'));
     gridHelper.material.addEventListener('dispose', () => disposed.push('grid-material'));
     floorGeometry.addEventListener('dispose', () => disposed.push('floor-geometry'));
     backgroundMaterial.addEventListener('dispose', () => disposed.push('background-material'));
     textureMaterial.addEventListener('dispose', () => disposed.push('texture-material'));
+    liveGeometry.addEventListener('dispose', () => disposed.push('live-background-geometry'));
+    liveMaterial.addEventListener('dispose', () => disposed.push('live-background-material'));
     let textureDisposals = 0;
     borrowedTexture.dispose = () => { textureDisposals++; };
     let rendererDisposals = 0;
@@ -414,6 +579,8 @@ test('scene teardown disposes owned grid resources but not the borrowed floor te
         'floor-geometry',
         'grid-geometry',
         'grid-material',
+        'live-background-geometry',
+        'live-background-material',
         'texture-material'
     ]);
     assert.equal(textureMaterial.map, null);
@@ -422,6 +589,8 @@ test('scene teardown disposes owned grid resources but not the borrowed floor te
     assert.equal(scene.gridHelper, null);
     assert.equal(scene.gridFloorBackground, null);
     assert.equal(scene.gridFloorTexture, null);
+    assert.equal(liveMaterial.uniforms.tEquirect.value, null);
+    assert.equal(scene.liveEquirectangularBackground, null);
     assert.equal(reloadState.walkMode, true);
     assert.equal(reloadState.walkVerticalVelocity, WALK_JUMP_SPEED);
     assert.equal(reloadState.camera.position.y, DEFAULT_WALK_EYE_HEIGHT);

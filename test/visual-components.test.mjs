@@ -85,7 +85,9 @@ function fakeCanvasDocument(draws) {
                 save() {},
                 restore() {},
                 measureText(value) { return { width: String(value).length * 45 }; },
-                fillText(value, x, y) { draws.push({ value, x, y }); }
+                fillText(value, x, y) {
+                    draws.push({ value, x, y, alpha: this.globalAlpha, fillStyle: this.fillStyle });
+                }
             };
             return {
                 width: 0,
@@ -111,6 +113,9 @@ test('visual component definitions expose authored properties and runtime action
     assert.equal(surface.allowMultiple, false);
     assert.equal(surface.defaultProperties.tint, '#ffffff');
     assert.equal(particles.propertySchema.maxParticles.max, MAX_PARTICLE_COUNT);
+    assert.equal(particles.propertySchema.directionX.editor, 'direction3d');
+    assert.equal(particles.propertySchema.showGizmo.type, 'boolean');
+    assert.equal(particles.propertySchema.showVolume.type, 'boolean');
     assert.deepEqual(Object.keys(particles.actions), ['start', 'stop', 'burst', 'reset']);
     assert.deepEqual(Object.keys(animation.actions), ['play', 'pause', 'stop', 'toggle', 'restart']);
     assert.equal(animation.propertySchema.loop.options.length, 3);
@@ -169,12 +174,16 @@ test('text sign renders, wraps, billboards, updates, raycast-tags, and disposes 
         const next = makeComponent('text-sign', {
             ...component.properties,
             text: 'Updated',
+            color: '#ffffff80',
+            backgroundColor: '#00000080',
             billboard: false,
             width: 3
         });
         harness.setComponent(next);
         runtime.update(next);
         assert.equal(draws.at(-1).value, 'Updated');
+        assert.ok(Math.abs(draws.at(-1).alpha - 128 / 255) < 1e-9);
+        assert.equal(draws.at(-1).fillStyle, '#ffffff');
         assert.equal(runtime.root.scale.x, 3);
         assert.ok(Math.abs(
             runtime.canvas.width / runtime.canvas.height - 3 / 0.75
@@ -300,6 +309,35 @@ test('material surface combines source and authored emissive intensity independe
 
     runtime.destroy();
     assert.equal(mesh.material, original);
+    mesh.geometry.dispose();
+    original.dispose();
+});
+
+test('material surface color alpha multiplies tint opacity and emissive contribution', () => {
+    const original = new THREE.MeshStandardMaterial({
+        color: '#ffffff',
+        opacity: 0.8,
+        emissive: '#000000'
+    });
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), original);
+    const component = makeComponent('material-surface', {
+        ...createMaterialSurfaceComponentDefinition().defaultProperties,
+        tint: '#ffffff80',
+        emissive: '#ff000080',
+        emissiveIntensity: 2
+    });
+    const harness = makeContext(component, { id: 'alpha-surface', mesh });
+    const runtime = new MaterialSurfaceComponentRuntime(harness.context);
+    runtime.start();
+
+    assert.ok(Math.abs(mesh.material.opacity - 0.8 * 128 / 255) < 1e-9);
+    assert.equal(mesh.material.transparent, true);
+    assert.equal(mesh.material.depthWrite, false);
+    assert.ok(Math.abs(mesh.material.emissive.r - 2 * 128 / 255) < 1e-9);
+    assert.equal(mesh.material.emissive.g, 0);
+    assert.equal(mesh.material.emissive.b, 0);
+
+    runtime.destroy();
     mesh.geometry.dispose();
     original.dispose();
 });
@@ -508,13 +546,15 @@ test('particle effects are bounded, action-driven, animated, tagged, and dispose
         directionX: 0,
         directionY: 1,
         directionZ: 0,
-        startColor: '#ffffff',
-        endColor: '#000000',
+        startColor: '#ffffff80',
+        endColor: '#00000000',
         startSize: 0.1,
         endSize: 0.01,
         offsetX: 1,
         offsetY: 2,
-        offsetZ: 3
+        offsetZ: 3,
+        showGizmo: true,
+        showVolume: true
     });
     const harness = makeContext(component, object);
     const runtime = new ParticleEffectsComponentRuntime(harness.context);
@@ -523,9 +563,55 @@ test('particle effects are bounded, action-driven, animated, tagged, and dispose
     assert.equal(runtime.points.userData.entityId, object.id);
     assert.equal(runtime.points.frustumCulled, false);
     assert.deepEqual(runtime.points.position.toArray(), [1, 2, 3]);
+    assert.equal(runtime.directionGizmo.parent, root);
+    assert.equal(runtime.volumeGizmo.parent, root);
+    assert.equal(runtime.directionGizmo.userData.componentGizmo, true);
+
+    let previous = JSON.stringify(component);
+    component.properties.spread = 120;
+    runtime.update(component, previous);
+    assert.equal(runtime.directionGizmo.userData.componentGizmoShape, 'solid-angle');
+    assert.ok(runtime.directionGizmo.userData.componentGizmoAngle > Math.PI / 2);
+    const wideExtent = runtime.directionGizmo.getObjectByName('grid-component-angular-extent');
+    const widePositions = wideExtent.geometry.getAttribute('position');
+    let minimumAxialPosition = Infinity;
+    for (let index = 1; index < widePositions.array.length; index += 3) {
+        minimumAxialPosition = Math.min(minimumAxialPosition, widePositions.array[index]);
+    }
+    assert.ok(minimumAxialPosition < 0,
+        'a spread above 90 degrees visibly reaches behind the emitter');
+
+    previous = JSON.stringify(component);
+    component.properties.spread = 180;
+    runtime.update(component, previous);
+    assert.equal(runtime.directionGizmo.userData.componentGizmoShape, 'sphere');
+    assert.equal(runtime.directionGizmo.children.some((child) => child.type === 'ArrowHelper'), false,
+        'a spherical emitter does not retain a misleading preferred-direction arrow');
+    const sphericalExtent = runtime.directionGizmo
+        .getObjectByName('grid-component-angular-extent');
+    assert.equal(sphericalExtent.userData.componentGizmo, true);
+    assert.equal(sphericalExtent.geometry.boundingBox?.isEmpty(), true);
+    const gizmoHits = [];
+    sphericalExtent.raycast({}, gizmoHits);
+    assert.deepEqual(gizmoHits, [], 'the angular helper remains non-pickable');
+    const sphericalPositions = sphericalExtent.geometry.getAttribute('position');
+    let maximumRadius = 0;
+    for (let index = 0; index < sphericalPositions.count; index++) {
+        maximumRadius = Math.max(maximumRadius, new THREE.Vector3().fromBufferAttribute(
+            sphericalPositions,
+            index
+        ).length());
+    }
+    assert.ok(Math.abs(maximumRadius - 0.5) < 1e-6,
+        'the 180-degree helper is a sphere at the estimated travel radius');
+    let gizmoGeometryDisposals = 0;
+    sphericalExtent.geometry.addEventListener('dispose', () => gizmoGeometryDisposals++);
+
     assert.equal(runtime.burst({ count: 20 }), true);
     assert.equal(runtime.particles.length, 5);
     assert.equal(runtime.geometry.drawRange.count, 5);
+    assert.ok(Math.abs(runtime.geometry.getAttribute('aAlpha').getX(0) - 128 / 255) < 1e-6,
+        'authored start-color alpha reaches the particle shader');
     runtime.startEmission();
     runtime.updateFrame(0.05);
     assert.equal(runtime.particles.length, 5, 'continuous emission respects the authored cap');
@@ -554,6 +640,7 @@ test('particle effects are bounded, action-driven, animated, tagged, and dispose
     runtime.destroy();
     assert.equal(root.children.length, 0);
     assert.deepEqual([geometryDisposals, materialDisposals], [1, 1]);
+    assert.equal(gizmoGeometryDisposals, 1);
 });
 
 function animatedModel(name = 'MoveX', endValue = 2) {

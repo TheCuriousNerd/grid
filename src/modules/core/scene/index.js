@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { splitSerializedColor } from '../../../core/color.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
 
 export const DEFAULT_CAMERA_FOV = 75;
@@ -25,9 +26,103 @@ export const DEFAULT_SCENE_GRID = Object.freeze({
     showGrid: true,
     centerLineColor: '#444444',
     gridLineColor: '#222222',
+    size: 100,
+    tileCount: 100,
+    circular: false,
     showBackground: false,
     backgroundColor: '#111111'
 });
+
+export const MIN_SCENE_GRID_SIZE = 1;
+export const MAX_SCENE_GRID_SIZE = 10000;
+export const MIN_SCENE_GRID_TILES = 1;
+export const MAX_SCENE_GRID_TILES = 500;
+
+/**
+ * Create the scene-owned surface used for live equirectangular media.
+ *
+ * Three r160 converts an EquirectangularReflectionMapping background to a
+ * cubemap once and caches that conversion. That is ideal for still images but
+ * freezes VideoTexture and repeatedly-updated GIF/APNG textures on their first
+ * rendered frame. This box uses Three's own equirectangular sampling shader so
+ * the original borrowed texture is sampled on every render instead.
+ */
+export function createLiveEquirectangularBackground() {
+    const vertexShader = /* glsl */`
+        varying vec3 vWorldDirection;
+
+        #include <common>
+
+        void main() {
+            vWorldDirection = transformDirection(position, modelMatrix);
+            vec4 viewPosition = modelViewMatrix * vec4(position, 1.0);
+            gl_Position = projectionMatrix * viewPosition;
+            // Keep the surface at the far plane. The very low renderOrder
+            // normally draws it first, and far depth also prevents it from
+            // overwriting an opaque object with an unusual group order.
+            gl_Position.z = gl_Position.w;
+        }
+    `;
+    const fragmentShader = /* glsl */`
+        uniform sampler2D tEquirect;
+        uniform bool decodeVideoTexture;
+
+        varying vec3 vWorldDirection;
+
+        #include <common>
+
+        void main() {
+            vec3 direction = normalize(vWorldDirection);
+            vec4 texColor = texture2D(tEquirect, equirectUv(direction));
+
+            // Browsers do not yet provide an sRGB GPU format for video
+            // uploads, so mirror Three's map/background video decode here.
+            if (decodeVideoTexture) {
+                texColor = vec4(mix(
+                    pow(texColor.rgb * 0.9478672986 + vec3(0.0521327014), vec3(2.4)),
+                    texColor.rgb * 0.0773993808,
+                    vec3(lessThanEqual(texColor.rgb, vec3(0.04045)))
+                ), texColor.w);
+            }
+
+            gl_FragColor = texColor;
+            #include <tonemapping_fragment>
+            #include <colorspace_fragment>
+        }
+    `;
+    const geometry = new THREE.BoxGeometry(1, 1, 1);
+    geometry.deleteAttribute('normal');
+    geometry.deleteAttribute('uv');
+    const material = new THREE.ShaderMaterial({
+        name: 'GridLiveEquirectangularBackgroundMaterial',
+        uniforms: {
+            tEquirect: { value: null },
+            decodeVideoTexture: { value: false }
+        },
+        vertexShader,
+        fragmentShader,
+        side: THREE.BackSide,
+        depthTest: true,
+        depthFunc: THREE.LessEqualDepth,
+        depthWrite: false,
+        fog: false,
+        blending: THREE.NoBlending,
+        toneMapped: false
+    });
+    const mesh = new THREE.Mesh(geometry, material);
+    mesh.name = 'grid-live-equirectangular-background';
+    mesh.visible = false;
+    mesh.frustumCulled = false;
+    mesh.renderOrder = -1_000_000;
+    mesh.raycast = () => {};
+    mesh.layers.enableAll();
+    mesh.onBeforeRender = function onBeforeLiveBackgroundRender(renderer, scene, camera) {
+        // Match Three's built-in background behavior: translation follows the
+        // active camera while direction sampling remains rotation-independent.
+        this.matrixWorld.copyPosition(camera.matrixWorld);
+    };
+    return mesh;
+}
 
 const MAX_LIGHT_INTENSITY = 100;
 const MAX_LIGHT_POSITION = 10000;
@@ -300,7 +395,7 @@ function parseSceneColor(value) {
     if (shortHex) {
         return `#${[...shortHex].map((digit) => `${digit}${digit}`).join('')}`;
     }
-    const longHex = input.match(/^(?:#|0x)?([0-9a-f]{6})$/i)?.[1];
+    const longHex = input.match(/^(?:#|0x)?([0-9a-f]{6}(?:[0-9a-f]{2})?)$/i)?.[1];
     return longHex ? `#${longHex}` : null;
 }
 
@@ -327,18 +422,18 @@ export function normalizeSceneLighting(value = {}) {
         : {};
     const defaults = DEFAULT_SCENE_LIGHTING;
     return {
-        hemisphereSkyColor: normalizeSceneColor(
-            lighting.hemisphereSkyColor, defaults.hemisphereSkyColor),
-        hemisphereGroundColor: normalizeSceneColor(
-            lighting.hemisphereGroundColor, defaults.hemisphereGroundColor),
+        hemisphereSkyColor: splitSerializedColor(normalizeSceneColor(
+            lighting.hemisphereSkyColor, defaults.hemisphereSkyColor)).rgb,
+        hemisphereGroundColor: splitSerializedColor(normalizeSceneColor(
+            lighting.hemisphereGroundColor, defaults.hemisphereGroundColor)).rgb,
         hemisphereIntensity: normalizeFiniteNumber(
             lighting.hemisphereIntensity,
             defaults.hemisphereIntensity,
             0,
             MAX_LIGHT_INTENSITY
         ),
-        directionalColor: normalizeSceneColor(
-            lighting.directionalColor, defaults.directionalColor),
+        directionalColor: splitSerializedColor(normalizeSceneColor(
+            lighting.directionalColor, defaults.directionalColor)).rgb,
         directionalIntensity: normalizeFiniteNumber(
             lighting.directionalIntensity,
             defaults.directionalIntensity,
@@ -369,6 +464,19 @@ export function normalizeSceneGrid(value = {}) {
             grid.centerLineColor, DEFAULT_SCENE_GRID.centerLineColor),
         gridLineColor: normalizeSceneColor(
             grid.gridLineColor, DEFAULT_SCENE_GRID.gridLineColor),
+        size: normalizeFiniteNumber(
+            grid.size,
+            DEFAULT_SCENE_GRID.size,
+            MIN_SCENE_GRID_SIZE,
+            MAX_SCENE_GRID_SIZE
+        ),
+        tileCount: Math.round(normalizeFiniteNumber(
+            grid.tileCount,
+            DEFAULT_SCENE_GRID.tileCount,
+            MIN_SCENE_GRID_TILES,
+            MAX_SCENE_GRID_TILES
+        )),
+        circular: grid.circular === true,
         showBackground: typeof grid.showBackground === 'boolean'
             ? grid.showBackground
             : DEFAULT_SCENE_GRID.showBackground,
@@ -402,27 +510,138 @@ export function createSceneGridFloorMaterials() {
     };
 }
 
+export function createSceneGridLineMaterial() {
+    return new THREE.ShaderMaterial({
+        vertexShader: `
+            attribute vec3 color;
+            attribute float alpha;
+            varying vec3 vColor;
+            varying float vAlpha;
+            void main() {
+                vColor = color;
+                vAlpha = alpha;
+                gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+            }
+        `,
+        fragmentShader: `
+            varying vec3 vColor;
+            varying float vAlpha;
+            void main() {
+                gl_FragColor = vec4(vColor, vAlpha);
+                #include <colorspace_fragment>
+            }
+        `,
+        transparent: true,
+        depthTest: true,
+        depthWrite: false,
+        toneMapped: false
+    });
+}
+
+export function createSceneGridGeometry(value = {}) {
+    const appearance = normalizeSceneGrid(value);
+    const positions = [];
+    const colors = [];
+    const alphas = [];
+    const halfSize = appearance.size / 2;
+    const step = appearance.size / appearance.tileCount;
+    // With an odd tile count, zero lies between the two middle boundaries.
+    // Only even tile counts have a line exactly on each center axis.
+    const centerGroup = appearance.tileCount % 2 === 0
+        ? appearance.tileCount / 2
+        : -1;
+    const centerColor = splitSerializedColor(
+        appearance.centerLineColor,
+        DEFAULT_SCENE_GRID.centerLineColor
+    );
+    const lineColor = splitSerializedColor(
+        appearance.gridLineColor,
+        DEFAULT_SCENE_GRID.gridLineColor
+    );
+    const centerThreeColor = new THREE.Color(centerColor.rgb);
+    const lineThreeColor = new THREE.Color(lineColor.rgb);
+
+    for (let group = 0; group <= appearance.tileCount; group++) {
+        const offset = -halfSize + group * step;
+        const extent = appearance.circular
+            ? Math.sqrt(Math.max(0, halfSize * halfSize - offset * offset))
+            : halfSize;
+        positions.push(
+            -extent, 0, offset,
+            extent, 0, offset,
+            offset, 0, -extent,
+            offset, 0, extent
+        );
+        const authored = group === centerGroup ? centerThreeColor : lineThreeColor;
+        const alpha = group === centerGroup ? centerColor.alpha : lineColor.alpha;
+        for (let vertex = 0; vertex < 4; vertex++) {
+            colors.push(authored.r, authored.g, authored.b);
+            alphas.push(alpha);
+        }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geometry.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+    geometry.setAttribute('alpha', new THREE.Float32BufferAttribute(alphas, 1));
+    geometry.computeBoundingSphere();
+    return geometry;
+}
+
 function applyGridHelperColors(helper, centerLineColor, gridLineColor) {
     const colors = helper?.geometry?.getAttribute?.('color');
+    const alphas = helper?.geometry?.getAttribute?.('alpha');
     if (!colors || colors.itemSize !== 3 || colors.count < 4) return false;
     const groupCount = Math.floor(colors.count / 4);
-    const centerGroup = Math.floor((groupCount - 1) / 2);
-    const center = new THREE.Color(centerLineColor);
-    const line = new THREE.Color(gridLineColor);
+    const tileCount = groupCount - 1;
+    const centerGroup = tileCount % 2 === 0 ? tileCount / 2 : -1;
+    const centerValue = splitSerializedColor(centerLineColor, DEFAULT_SCENE_GRID.centerLineColor);
+    const lineValue = splitSerializedColor(gridLineColor, DEFAULT_SCENE_GRID.gridLineColor);
+    const center = new THREE.Color(centerValue.rgb);
+    const line = new THREE.Color(lineValue.rgb);
     for (let group = 0; group < groupCount; group++) {
         const color = group === centerGroup ? center : line;
+        const alpha = group === centerGroup ? centerValue.alpha : lineValue.alpha;
         const offset = group * 4;
         for (let vertex = 0; vertex < 4; vertex++) {
             colors.setXYZ(offset + vertex, color.r, color.g, color.b);
+            alphas?.setX?.(offset + vertex, alpha);
         }
     }
     colors.needsUpdate = true;
+    if (alphas) alphas.needsUpdate = true;
     return true;
+}
+
+function ensureSceneGridGeometry(sceneModule, appearance) {
+    const lineKey = `${appearance.size}:${appearance.tileCount}:${appearance.circular}`;
+    if (sceneModule._gridLineGeometryKey !== lineKey) {
+        const previous = sceneModule.gridHelper.geometry;
+        sceneModule.gridHelper.geometry = createSceneGridGeometry(appearance);
+        sceneModule._gridLineGeometryKey = lineKey;
+        previous?.dispose?.();
+    }
+    // Circle segment count tracks tile density, while square floor geometry
+    // depends only on side length.
+    const floorKey = appearance.circular
+        ? `${appearance.size}:true:${appearance.tileCount}`
+        : `${appearance.size}:false`;
+    if (sceneModule._gridFloorGeometryKey !== floorKey) {
+        const previous = sceneModule.gridFloorGeometry;
+        const geometry = appearance.circular
+            ? new THREE.CircleGeometry(appearance.size / 2, Math.max(48, Math.min(256, appearance.tileCount * 2)))
+            : new THREE.PlaneGeometry(appearance.size, appearance.size);
+        sceneModule.gridFloorGeometry = geometry;
+        sceneModule.gridFloorBackground.geometry = geometry;
+        sceneModule.gridFloorTexture.geometry = geometry;
+        sceneModule._gridFloorGeometryKey = floorKey;
+        previous?.dispose?.();
+    }
 }
 
 function applySceneGridResources(sceneModule, value = {}) {
     const appearance = normalizeSceneGrid(value);
     const texture = value?.texture?.isTexture ? value.texture : null;
+    ensureSceneGridGeometry(sceneModule, appearance);
     sceneModule.gridHelper.visible = appearance.showGrid;
     applyGridHelperColors(
         sceneModule.gridHelper,
@@ -430,7 +649,16 @@ function applySceneGridResources(sceneModule, value = {}) {
         appearance.gridLineColor
     );
     sceneModule.gridFloorBackground.visible = appearance.showBackground;
-    sceneModule.gridFloorBackground.material.color.set(appearance.backgroundColor);
+    const background = splitSerializedColor(
+        appearance.backgroundColor,
+        DEFAULT_SCENE_GRID.backgroundColor
+    );
+    const backgroundMaterial = sceneModule.gridFloorBackground.material;
+    backgroundMaterial.color.set(background.rgb);
+    backgroundMaterial.opacity = background.alpha;
+    backgroundMaterial.transparent = background.alpha < 1;
+    backgroundMaterial.depthWrite = background.alpha >= 1;
+    backgroundMaterial.needsUpdate = true;
     const textureMaterial = sceneModule.gridFloorTexture.material;
     if (textureMaterial.map !== texture) {
         textureMaterial.map = texture;
@@ -467,7 +695,7 @@ export default {
             0.1,
             1000
         );
-        this.renderer = new THREE.WebGLRenderer({ antialias: true });
+        this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
 
         // Setup
         this.renderer.setSize(window.innerWidth, window.innerHeight);
@@ -486,6 +714,9 @@ export default {
             : new Map();
         this._walkColliderRegistryToken = {};
         this.scene.background = new THREE.Color(DEFAULT_SCENE_BACKGROUND_COLOR);
+        this.renderer.setClearColor(DEFAULT_SCENE_BACKGROUND_COLOR, 1);
+        this.liveEquirectangularBackground = createLiveEquirectangularBackground();
+        this.scene.add(this.liveEquirectangularBackground);
 
         // Lighting: hemisphere fill (sky/ground tint) plus a directional key
         // light so lit materials (MeshStandard/Phong on entities and imported
@@ -509,25 +740,29 @@ export default {
         );
         this.scene.add(this.directionalLight);
 
-        // The legacy 100x100 helper remains the no-component default. Floor
+        // The legacy 100x100 grid remains the no-component default. Floor
         // resources are scene-owned and untagged so they never participate in
         // object selection; space components only borrow them through the
         // token-guarded API below.
-        this.gridHelper = new THREE.GridHelper(
-            100,
-            100,
-            DEFAULT_SCENE_GRID.centerLineColor,
-            DEFAULT_SCENE_GRID.gridLineColor
+        this.gridHelper = new THREE.LineSegments(
+            createSceneGridGeometry(DEFAULT_SCENE_GRID),
+            createSceneGridLineMaterial()
         );
         this.gridHelper.name = 'grid-scene-grid';
         this.gridHelper.renderOrder = 0;
+        this.gridHelper.raycast = () => {};
+        this._gridLineGeometryKey = `${DEFAULT_SCENE_GRID.size}:${DEFAULT_SCENE_GRID.tileCount}:${DEFAULT_SCENE_GRID.circular}`;
         this.scene.add(this.gridHelper);
 
         // All three layers are intentionally coplanar: unoffset grid lines are
         // closest, the texture uses polygon offset 1, and the solid underlay
         // uses offset 2. This remains stable when depth precision is low at
         // shallow or distant camera angles.
-        this.gridFloorGeometry = new THREE.PlaneGeometry(100, 100);
+        this.gridFloorGeometry = new THREE.PlaneGeometry(
+            DEFAULT_SCENE_GRID.size,
+            DEFAULT_SCENE_GRID.size
+        );
+        this._gridFloorGeometryKey = `${DEFAULT_SCENE_GRID.size}:false`;
         const gridFloorMaterials = createSceneGridFloorMaterials();
         this.gridFloorBackground = new THREE.Mesh(
             this.gridFloorGeometry,
@@ -735,6 +970,14 @@ export default {
         for (const material of gridMaterials) material?.dispose?.();
         this.gridFloorBackground?.removeFromParent?.();
         this.gridFloorTexture?.removeFromParent?.();
+        this.liveEquirectangularBackground?.removeFromParent?.();
+        if (this.liveEquirectangularBackground?.material?.uniforms?.tEquirect) {
+            // The active space runtime owns this borrowed texture.
+            this.liveEquirectangularBackground.material.uniforms.tEquirect.value = null;
+            this.liveEquirectangularBackground.material.uniforms.decodeVideoTexture.value = false;
+        }
+        this.liveEquirectangularBackground?.geometry?.dispose?.();
+        this.liveEquirectangularBackground?.material?.dispose?.();
         this.gridFloorGeometry?.dispose?.();
         this.gridFloorBackground?.material?.dispose?.();
         if (this.gridFloorTexture?.material) {
@@ -746,6 +989,7 @@ export default {
         this.gridFloorGeometry = null;
         this.gridFloorBackground = null;
         this.gridFloorTexture = null;
+        this.liveEquirectangularBackground = null;
         this.renderer?.dispose();
         // Give the GPU context back — browsers only allow a handful.
         this.renderer?.forceContextLoss?.();
@@ -950,6 +1194,8 @@ export default {
         // The scene borrows textures: the caller retains responsibility for
         // disposal. Passing { color } applies a fallback while a texture is
         // loading; the same owner may later replace it with { color, texture }.
+        // Animated equirectangular sources pass { live: true } to bypass
+        // Three's one-time cubemap conversion and sample the texture directly.
         applyBackground(ownerToken, value = {}) {
             if (ownerToken === null || ownerToken === undefined || !this.scene) return false;
             const directTexture = value?.isTexture ? value : null;
@@ -958,8 +1204,33 @@ export default {
             const color = value && typeof value === 'object' && !value.isColor && !value.isTexture
                 ? value.color
                 : value;
-            this.scene.background = texture || new THREE.Color(
-                normalizeSceneColor(color, DEFAULT_SCENE_BACKGROUND_COLOR));
+            const backgroundColor = splitSerializedColor(
+                normalizeSceneColor(color, DEFAULT_SCENE_BACKGROUND_COLOR),
+                DEFAULT_SCENE_BACKGROUND_COLOR
+            );
+            const liveSurface = this.liveEquirectangularBackground;
+            const liveTexture = !!texture && value?.live === true;
+            if (liveTexture && !liveSurface?.material?.uniforms?.tEquirect) return false;
+            if (liveSurface?.material?.uniforms?.tEquirect) {
+                liveSurface.material.uniforms.tEquirect.value = liveTexture ? texture : null;
+                liveSurface.material.uniforms.decodeVideoTexture.value =
+                    liveTexture && texture.isVideoTexture === true;
+                liveSurface.visible = liveTexture;
+            }
+            // A Three.js Color background is always opaque. Transparent solid
+            // backgrounds therefore use the renderer's alpha-enabled clear
+            // color, while texture and opaque-color paths keep the ordinary
+            // scene background behavior.
+            if (liveTexture) {
+                this.scene.background = null;
+            } else if (texture) {
+                this.scene.background = texture;
+            } else if (backgroundColor.alpha < 1) {
+                this.scene.background = null;
+            } else {
+                this.scene.background = new THREE.Color(backgroundColor.rgb);
+            }
+            this.renderer?.setClearColor?.(backgroundColor.rgb, backgroundColor.alpha);
             this._backgroundOwner = ownerToken;
             return true;
         },
@@ -968,6 +1239,12 @@ export default {
             if (ownerToken === null || ownerToken === undefined
                 || this._backgroundOwner !== ownerToken || !this.scene) return false;
             this.scene.background = new THREE.Color(DEFAULT_SCENE_BACKGROUND_COLOR);
+            this.renderer?.setClearColor?.(DEFAULT_SCENE_BACKGROUND_COLOR, 1);
+            if (this.liveEquirectangularBackground?.material?.uniforms?.tEquirect) {
+                this.liveEquirectangularBackground.material.uniforms.tEquirect.value = null;
+                this.liveEquirectangularBackground.material.uniforms.decodeVideoTexture.value = false;
+                this.liveEquirectangularBackground.visible = false;
+            }
             this._backgroundOwner = null;
             return true;
         },

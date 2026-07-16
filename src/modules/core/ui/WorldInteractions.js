@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { serializeColor, splitSerializedColor } from '../../../core/color.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { FBXLoader } from 'three/examples/jsm/loaders/FBXLoader.js';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
@@ -8,6 +9,11 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { UndoHistory } from './UndoHistory.js';
 import { createFileDataView } from './FileDataView.js';
 import { ComponentEditor } from './ComponentEditor.js';
+import {
+    attachmentPropertiesForWorldMatrix,
+    getParentAttachmentComponent,
+    resolveAttachmentWorldMatrix
+} from '../components/builtins/ParentAttachmentComponent.js';
 import {
     DEFAULT_OBJECT_ROTATION_SPEED,
     normalizeObjectRotationSpeed
@@ -369,9 +375,9 @@ export class WorldInteractions {
         // scene-graph helpers (gizmos, outlines) don't outlive the module.
         const enders = [
             () => this._endFreeTransform(),
-            () => this._endMoveMode(),
-            () => this._endDragMode(),
-            () => this._endRotateMode(),
+            () => this._cancelMove(),
+            () => this._cancelDrag(),
+            () => this._cancelRotate(),
             () => this._endBoxSelect(),
             () => this._clearDropTargetHighlight?.(),
             () => this._clearSelection(),
@@ -459,41 +465,281 @@ export class WorldInteractions {
     }
 
     // --- Undo helpers ---
-    _snapshotTransforms(targets) {
-        return targets.map((entity) => ({
-            id: entity.id,
+    _plainTransform(entity) {
+        return {
             position: { x: entity.position.x, y: entity.position.y, z: entity.position.z },
             rotation: { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z },
             scale: { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z }
-        }));
+        };
     }
 
-    _applyTransformSnapshots(snapshots) {
+    _transformFromMatrix(matrix) {
+        const position = new THREE.Vector3();
+        const quaternion = new THREE.Quaternion();
+        const scale = new THREE.Vector3();
+        matrix.decompose(position, quaternion, scale);
+        const rotation = new THREE.Euler().setFromQuaternion(quaternion, 'XYZ');
+        return {
+            position: { x: position.x, y: position.y, z: position.z },
+            rotation: { x: rotation.x, y: rotation.y, z: rotation.z },
+            scale: { x: scale.x, y: scale.y, z: scale.z }
+        };
+    }
+
+    _matrixFromTransform(transform) {
+        return new THREE.Matrix4().compose(
+            new THREE.Vector3(
+                transform.position.x,
+                transform.position.y,
+                transform.position.z
+            ),
+            new THREE.Quaternion().setFromEuler(new THREE.Euler(
+                transform.rotation.x,
+                transform.rotation.y,
+                transform.rotation.z,
+                'XYZ'
+            )),
+            new THREE.Vector3(
+                transform.scale.x,
+                transform.scale.y,
+                transform.scale.z
+            )
+        );
+    }
+
+    _applyPlainTransform(entity, transform) {
+        entity.position.set(transform.position.x, transform.position.y, transform.position.z);
+        entity.rotation.set(transform.rotation.x, transform.rotation.y, transform.rotation.z);
+        entity.scale.set(transform.scale.x, transform.scale.y, transform.scale.z);
+    }
+
+    _transformsMatch(first, second, epsilon = 1e-9) {
+        return ['position', 'rotation', 'scale'].every((group) =>
+            ['x', 'y', 'z'].every((axis) =>
+                Math.abs(Number(first?.[group]?.[axis]) - Number(second?.[group]?.[axis])) <= epsilon));
+    }
+
+    _visibleTransform(entity) {
+        if (entity?._suspendParentAttachment === true) return this._plainTransform(entity);
+        const attachment = getParentAttachmentComponent(entity);
+        if (!attachment) return this._plainTransform(entity);
+        const entitiesApi = this.grid.modules.get('core.entities')?.api;
+        const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+        const resolved = resolveAttachmentWorldMatrix(entity, entitiesApi, { activeIds });
+        return resolved.error ? this._plainTransform(entity) : this._transformFromMatrix(resolved.matrix);
+    }
+
+    _snapshotTransforms(targets) {
+        return targets.map((entity) => {
+            const visible = this._visibleTransform(entity);
+            let attachment = getParentAttachmentComponent(entity);
+            if (attachment && entity._suspendParentAttachment !== true) {
+                const entitiesApi = this.grid.modules.get('core.entities')?.api;
+                const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+                if (resolveAttachmentWorldMatrix(entity, entitiesApi, { activeIds }).error) {
+                    // A broken attachment already renders its authored
+                    // fallback. Keep that fallback editable so a missing
+                    // parent does not disable every ordinary transform tool.
+                    attachment = null;
+                }
+            }
+            const editState = entity._parentAttachmentTransformEdit;
+            const authored = editState?.authored || this._plainTransform(entity);
+            return {
+                id: entity.id,
+                ...visible,
+                authored: JSON.parse(JSON.stringify(authored)),
+                attachment: attachment ? {
+                    id: attachment.id,
+                    properties: JSON.parse(JSON.stringify(attachment.properties || {}))
+                } : null
+            };
+        });
+    }
+
+    _syncPreviewMesh(entity, transform) {
+        if (!entity?.mesh) return;
+        entity.mesh.position?.set?.(
+            transform.position.x,
+            transform.position.y,
+            transform.position.z
+        );
+        entity.mesh.rotation?.set?.(
+            transform.rotation.x,
+            transform.rotation.y,
+            transform.rotation.z
+        );
+        entity.mesh.scale?.set?.(
+            transform.scale.x,
+            transform.scale.y,
+            transform.scale.z
+        );
+        entity.mesh.updateMatrix?.();
+        entity.mesh.updateMatrixWorld?.(true);
+        entity.nameTag?.update?.(entity);
+    }
+
+    _beginTransformEdit(targets) {
+        const before = this._snapshotTransforms(targets);
+        const entities = this.grid.modules.get('core.entities');
+        for (const snapshot of before) {
+            if (!snapshot.attachment) continue;
+            const entity = entities?.api?.get?.(snapshot.id)
+                || targets.find((candidate) => candidate.id === snapshot.id);
+            if (!entity) continue;
+            if (!entity._parentAttachmentTransformEdit) {
+                entity._parentAttachmentTransformEdit = {
+                    authored: JSON.parse(JSON.stringify(snapshot.authored))
+                };
+            }
+            entity._suspendParentAttachment = true;
+            this._applyPlainTransform(entity, snapshot);
+            this._syncPreviewMesh(entity, snapshot);
+        }
+        return before;
+    }
+
+    _releaseTransformEdit(entity) {
+        const state = entity?._parentAttachmentTransformEdit;
+        if (!state) return;
+        this._applyPlainTransform(entity, state.authored);
+        delete entity._parentAttachmentTransformEdit;
+        delete entity._suspendParentAttachment;
+
+        const visible = this._visibleTransform(entity);
+        this._syncPreviewMesh(entity, visible);
+    }
+
+    _commitTransformSnapshots(snapshots) {
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
-        for (const snap of snapshots) {
-            const entity = entities?.api?.get?.(snap.id);
-            if (!entity) continue;
-            entity.position.set(snap.position.x, snap.position.y, snap.position.z);
-            entity.rotation.set(snap.rotation.x, snap.rotation.y, snap.rotation.z);
-            entity.scale.set(snap.scale.x, snap.scale.y, snap.scale.z);
-            spaces?.api?.commitEntityTransform?.(entity.id);
+        for (const snapshot of snapshots) {
+            if (!entities?.api?.get?.(snapshot.id)) continue;
+            spaces?.api?.commitEntityTransform?.(
+                snapshot.id,
+                snapshot.attachment ? { components: true } : undefined
+            );
         }
     }
 
-    // Push a transform undo entry: `before` from _snapshotTransforms taken
-    // ahead of the edit; `after` is read from the entities now. No-ops
-    // (nothing actually changed) are dropped.
-    _pushTransformUndo(label, before) {
+    _finishTransformEdit(before, { keepSuspended = false, commit = true } = {}) {
         const entities = this.grid.modules.get('core.entities');
-        const after = this._snapshotTransforms(
-            before.map((s) => entities?.api?.get?.(s.id)).filter(Boolean));
-        if (JSON.stringify(before) === JSON.stringify(after)) return;
+        const components = this.grid.modules.get('core.components')?.api;
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const activeIds = spaces?.getActiveEntityIds?.();
+        const live = before.map((snapshot) => ({
+            before: snapshot,
+            entity: entities?.api?.get?.(snapshot.id)
+        })).filter((entry) => entry.entity);
+
+        const desiredById = new Map(live.map(({ entity }) => [
+            String(entity.id),
+            this._matrixFromTransform(this._plainTransform(entity))
+        ]));
+        const changedWorldIds = new Set(live
+            .filter(({ before: snapshot, entity }) =>
+                !this._transformsMatch(this._plainTransform(entity), snapshot))
+            .map(({ entity }) => String(entity.id)));
+
+        for (const { before: snapshot, entity } of live) {
+            const attachment = getParentAttachmentComponent(entity);
+            if (!snapshot.attachment || !attachment || attachment.id !== snapshot.attachment.id) continue;
+            if (!changedWorldIds.has(String(entity.id))) continue;
+            const result = attachmentPropertiesForWorldMatrix(
+                entity,
+                desiredById.get(String(entity.id)),
+                entities?.api,
+                { activeIds, worldMatrixOverrides: desiredById }
+            );
+            if (result.error) {
+                this._cancelTransformEdit(before);
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    result.error,
+                    2400
+                );
+                return before;
+            }
+            attachment.properties = result.properties;
+        }
+
+        const after = live.map(({ before: snapshot, entity }) => {
+            const desired = changedWorldIds.has(String(entity.id))
+                ? this._transformFromMatrix(desiredById.get(String(entity.id)))
+                : {
+                    position: { ...snapshot.position },
+                    rotation: { ...snapshot.rotation },
+                    scale: { ...snapshot.scale }
+                };
+            const attachment = getParentAttachmentComponent(entity);
+            return {
+                id: entity.id,
+                ...desired,
+                authored: snapshot.attachment
+                    ? JSON.parse(JSON.stringify(snapshot.authored))
+                    : JSON.parse(JSON.stringify(desired)),
+                attachment: snapshot.attachment && attachment
+                    ? {
+                        id: attachment.id,
+                        properties: JSON.parse(JSON.stringify(attachment.properties || {}))
+                    }
+                    : null
+            };
+        });
+
+        const changed = after.filter((snapshot, index) =>
+            JSON.stringify(snapshot) !== JSON.stringify(live[index].before));
+
+        for (const { before: snapshot, entity } of live) {
+            if (snapshot.attachment) {
+                components?.reconcileObject?.(entity.id);
+                if (!keepSuspended) this._releaseTransformEdit(entity);
+            }
+        }
+        if (commit) this._commitTransformSnapshots(changed);
+        return after;
+    }
+
+    _applyTransformSnapshots(snapshots, { commit = true } = {}) {
+        const entities = this.grid.modules.get('core.entities');
+        const components = this.grid.modules.get('core.components')?.api;
+        for (const snap of snapshots) {
+            const entity = entities?.api?.get?.(snap.id);
+            if (!entity) continue;
+            const attachment = getParentAttachmentComponent(entity);
+            if (snap.attachment && attachment?.id === snap.attachment.id) {
+                attachment.properties = JSON.parse(JSON.stringify(snap.attachment.properties || {}));
+                this._applyPlainTransform(entity, snap.authored || snap);
+                components?.reconcileObject?.(entity.id);
+            } else {
+                this._applyPlainTransform(entity, snap);
+            }
+            delete entity._parentAttachmentTransformEdit;
+            delete entity._suspendParentAttachment;
+            this._syncPreviewMesh(entity, snap);
+        }
+        if (commit) this._commitTransformSnapshots(snapshots);
+    }
+
+    _cancelTransformEdit(before) {
+        this._applyTransformSnapshots(before, { commit: false });
+    }
+
+    _recordTransformUndo(label, before, after) {
+        if (JSON.stringify(before) === JSON.stringify(after)) return false;
         this.history.push({
             label,
             undo: () => this._applyTransformSnapshots(before),
             redo: () => this._applyTransformSnapshots(after)
         });
+        return true;
+    }
+
+    // Push a transform undo entry: `before` from _snapshotTransforms taken
+    // ahead of the edit; `after` is read from the entities now. No-ops
+    // (nothing actually changed) are dropped.
+    _pushTransformUndo(label, before, options = {}) {
+        const after = this._finishTransformEdit(before, options);
+        return this._recordTransformUndo(label, before, after);
     }
 
     // Serialize an entity so it can be respawned by undo (mirrors the
@@ -1451,11 +1697,10 @@ export class WorldInteractions {
     _alignSelection(anchor, axis) {
         const targets = [...this.selection.values()].map((s) => s.entity)
             .filter((t) => this._canLocally('entity:modify', t.data?.owner));
-        const before = this._snapshotTransforms(targets);
-        const spaces = this.grid.modules.get('core.spaces');
+        const anchorValue = this._visibleTransform(anchor).position[axis];
+        const before = this._beginTransformEdit(targets);
         for (const target of targets) {
-            target.position[axis] = anchor.position[axis];
-            spaces?.api?.commitEntityTransform?.(target.id);
+            target.position[axis] = anchorValue;
         }
         this._pushTransformUndo('align', before);
     }
@@ -1464,17 +1709,16 @@ export class WorldInteractions {
     _distributeSelection(axis) {
         const targets = [...this.selection.values()].map((s) => s.entity)
             .filter((t) => this._canLocally('entity:modify', t.data?.owner))
-            .sort((a, b) => a.position[axis] - b.position[axis]);
+            .sort((a, b) => this._visibleTransform(a).position[axis]
+                - this._visibleTransform(b).position[axis]);
         if (targets.length < 3) return;
 
-        const before = this._snapshotTransforms(targets);
+        const before = this._beginTransformEdit(targets);
         const min = targets[0].position[axis];
         const max = targets[targets.length - 1].position[axis];
         const step = (max - min) / (targets.length - 1);
-        const spaces = this.grid.modules.get('core.spaces');
         targets.forEach((target, i) => {
             target.position[axis] = min + step * i;
-            spaces?.api?.commitEntityTransform?.(target.id);
         });
         this._pushTransformUndo('distribute', before);
     }
@@ -1518,12 +1762,10 @@ export class WorldInteractions {
             .filter((t) => this._canLocally('entity:modify', t.data?.owner));
         if (!targets.length) return;
 
-        const before = this._snapshotTransforms(targets);
-        const spaces = this.grid.modules.get('core.spaces');
+        const before = this._beginTransformEdit(targets);
         for (const target of targets) {
             target.rotation.set(0, 0, 0);
             target.scale.set(1, 1, 1);
-            spaces?.api?.commitEntityTransform?.(target.id);
         }
         this._pushTransformUndo('transform reset', before);
         this.grid.modules.get('core.ui')?.api?.showNotification?.(
@@ -1531,7 +1773,7 @@ export class WorldInteractions {
     }
 
     _copyTransform(entity) {
-        const { position, rotation, scale } = entity;
+        const { position, rotation, scale } = this._visibleTransform(entity);
         this.transformClipboard = {
             position: { x: position.x, y: position.y, z: position.z },
             rotation: { x: rotation.x, y: rotation.y, z: rotation.z },
@@ -1549,9 +1791,8 @@ export class WorldInteractions {
 
         const targets = this._transformTargets(entity)
             .filter((t) => this._canLocally('entity:modify', t.data?.owner));
-        const before = this._snapshotTransforms(targets);
+        const before = this._beginTransformEdit(targets);
 
-        const spaces = this.grid.modules.get('core.spaces');
         let applied = 0;
         for (const target of targets) {
             if (parts.includes('position')) {
@@ -1563,7 +1804,6 @@ export class WorldInteractions {
             if (parts.includes('scale')) {
                 target.scale.set(clip.scale.x, clip.scale.y, clip.scale.z);
             }
-            spaces?.api?.commitEntityTransform?.(target.id);
             applied++;
         }
         this._pushTransformUndo('paste', before);
@@ -1579,6 +1819,12 @@ export class WorldInteractions {
 
         const scene = this.grid.modules.get('core.scene');
         if (!scene?.camera || !scene.renderer || !scene.scene || !entity.mesh) return;
+
+        // Parent attachments store a local transform while every ordinary
+        // editing tool operates in world space. Materialize that visible pose
+        // for the duration of the gizmo session and let each handle release
+        // fold it back into the component-local fields.
+        this._beginTransformEdit([entity]);
 
         const controls = new TransformControls(scene.camera, scene.renderer.domElement);
         controls.setMode('scale');
@@ -1599,9 +1845,10 @@ export class WorldInteractions {
             if (e.value) {
                 this._gizmoUndoBefore = this._snapshotTransforms([entity]);
             } else {
-                this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
                 if (this._gizmoUndoBefore) {
-                    this._pushTransformUndo('transform', this._gizmoUndoBefore);
+                    this._pushTransformUndo('transform', this._gizmoUndoBefore, {
+                        keepSuspended: true
+                    });
                     this._gizmoUndoBefore = null;
                 }
             }
@@ -1719,6 +1966,14 @@ export class WorldInteractions {
         if (!this.freeTransform) return;
         const { entity, controls, hud } = this.freeTransform;
         this.freeTransform = null;
+
+        if (this._gizmoUndoBefore) {
+            this._pushTransformUndo('transform', this._gizmoUndoBefore, {
+                keepSuspended: true
+            });
+            this._gizmoUndoBefore = null;
+        }
+        this._releaseTransformEdit(entity);
 
         entity._suspendBob = false;
         hud?.el?.remove();
@@ -2364,7 +2619,28 @@ export class WorldInteractions {
             parent._commitRoot?.();
         };
 
+        const commitAppearance = () => {
+            const entities = this.grid.modules.get('core.entities');
+            const parent = entity.data.parentDir
+                ? entities?.api?.get?.(entity.data.parentDir)
+                : null;
+            const meta = parent?.children?.find?.((child) => child.cid === entity.data.childId);
+            if (!meta) {
+                commit();
+                return;
+            }
+            if (entity.data.color === undefined) delete meta.color;
+            else meta.color = entity.data.color;
+            if (entity.data.opacity === undefined || entity.data.opacity === null) {
+                delete meta.opacity;
+            } else {
+                meta.opacity = entity.data.opacity;
+            }
+            parent._commitRoot?.();
+        };
+
         const content = document.createElement('div');
+        const displayedTransform = this._visibleTransform(entity);
 
         const addRow = (labelText, ...controls) => {
             const row = document.createElement('div');
@@ -2390,9 +2666,8 @@ export class WorldInteractions {
             input.addEventListener('change', () => {
                 const v = parseFloat(input.value);
                 if (Number.isNaN(v)) return;
-                const before = this._snapshotTransforms([entity]);
+                const before = this._beginTransformEdit([entity]);
                 onChange(v);
-                commit();
                 this._pushTransformUndo('edit', before);
             });
             return input;
@@ -2400,14 +2675,14 @@ export class WorldInteractions {
 
         // Position
         addRow('Position', ...['x', 'y', 'z'].map((axis) =>
-            numberInput(+entity.position[axis].toFixed(2), 0.5, axis.toUpperCase(), (v) => {
+            numberInput(+displayedTransform.position[axis].toFixed(2), 0.5, axis.toUpperCase(), (v) => {
                 entity.position[axis] = v;
             })
         ));
 
         // Rotation (degrees, shown normalized to 0-360)
         addRow('Rotation °', ...['x', 'y', 'z'].map((axis) => {
-            const deg = Math.round(THREE.MathUtils.radToDeg(entity.rotation[axis]));
+            const deg = Math.round(THREE.MathUtils.radToDeg(displayedTransform.rotation[axis]));
             return numberInput(((deg % 360) + 360) % 360, 15, axis.toUpperCase(), (v) => {
                 entity.rotation[axis] = THREE.MathUtils.degToRad(v);
             });
@@ -2415,33 +2690,127 @@ export class WorldInteractions {
 
         // Scale (per-axis; gizmo scaling can make it non-uniform)
         addRow('Scale', ...['x', 'y', 'z'].map((axis) =>
-            numberInput(+entity.scale[axis].toFixed(2), 0.1, axis.toUpperCase(), (v) => {
+            numberInput(+displayedTransform.scale[axis].toFixed(2), 0.1, axis.toUpperCase(), (v) => {
                 if (v > 0) entity.scale[axis] = v;
             })
         ));
 
         // Color (entities with a color in data or on their material)
         let meshColor = null;
+        let meshOpacity = null;
         entity.mesh?.traverse?.((o) => {
-            if (meshColor === null && o.isMesh && o.material?.color) {
-                meshColor = o.material.color.getHex();
+            const materials = Array.isArray(o.material) ? o.material : [o.material];
+            for (const material of materials) {
+                if (meshColor === null && o.isMesh && material?.color) {
+                    meshColor = material.color.getHex();
+                    meshOpacity = Number.isFinite(Number(material.opacity))
+                        ? Number(material.opacity)
+                        : 1;
+                }
             }
         });
         if (entity.data.color !== undefined || meshColor !== null) {
+            const fallbackRgb = `#${((meshColor ?? 0) >>> 0).toString(16).padStart(6, '0')}`;
+            const storedColor = typeof entity.data.color === 'string'
+                ? splitSerializedColor(entity.data.color, fallbackRgb)
+                : splitSerializedColor(
+                    `#${((entity.data.color ?? meshColor) >>> 0).toString(16).padStart(6, '0')}`,
+                    fallbackRgb
+                );
+            const rawOpacity = entity.data.opacity;
+            const storedOpacity = Number(rawOpacity);
+            const initialOpacity = rawOpacity !== null && rawOpacity !== undefined
+                && Number.isFinite(storedOpacity)
+                ? Math.min(1, Math.max(0, storedOpacity))
+                : (typeof entity.data.color === 'string' && storedColor.alphaByte !== 255)
+                    ? storedColor.alpha
+                    : Math.min(1, Math.max(0, meshOpacity ?? 1));
+
             const color = document.createElement('input');
             color.type = 'color';
-            color.value = `#${((entity.data.color ?? meshColor) >>> 0).toString(16).padStart(6, '0')}`;
+            color.value = storedColor.rgb;
             color.disabled = !canModify;
+            color.setAttribute('aria-label', 'Object color');
             color.style.cssText = 'width:48px;height:24px;padding:0;border:1px solid #555;border-radius:3px;background:#222;cursor:pointer;';
-            color.addEventListener('input', () => {
-                const hex = parseInt(color.value.slice(1), 16);
-                entity.data.color = hex;
+
+            const alpha = document.createElement('input');
+            alpha.type = 'range';
+            alpha.min = '0';
+            alpha.max = '100';
+            alpha.step = '1';
+            alpha.disabled = !canModify;
+            alpha.setAttribute('aria-label', 'Object color alpha percent');
+            alpha.title = 'Object color transparency';
+            alpha.style.cssText = 'flex:1;min-width:72px;cursor:pointer;';
+
+            const alphaNumber = document.createElement('input');
+            alphaNumber.type = 'number';
+            alphaNumber.min = '0';
+            alphaNumber.max = '100';
+            alphaNumber.step = '1';
+            alphaNumber.disabled = !canModify;
+            alphaNumber.setAttribute('aria-label', 'Object color alpha percent');
+            alphaNumber.title = 'Object color alpha percentage';
+            alphaNumber.style.cssText =
+                'width:48px;flex-shrink:0;box-sizing:border-box;text-align:right;background:#222;' +
+                'color:#eee;border:1px solid #555;border-radius:3px;padding:2px 4px;';
+
+            const alphaUnit = document.createElement('span');
+            alphaUnit.textContent = '%';
+            alphaUnit.style.color = '#999';
+
+            const syncAlpha = (value) => {
+                const percent = Math.round(value * 100);
+                alpha.value = String(percent);
+                alphaNumber.value = String(percent);
+            };
+            const applyAppearance = (rgb, opacity) => {
+                const resolved = splitSerializedColor(serializeColor(rgb, opacity));
+                const hex = parseInt(resolved.rgb.slice(1), 16);
+                // Existing primitive snapshots use a numeric RGB value. Keep
+                // that shape (and preserve string-shaped custom entities) while
+                // storing alpha separately for backwards-compatible reloads.
+                entity.data.color = typeof entity.data.color === 'string'
+                    ? resolved.rgb
+                    : hex;
+                entity.data.opacity = resolved.alpha;
                 entity.mesh?.traverse?.((o) => {
-                    if (o.isMesh && o.material?.color) o.material.color.set(hex);
+                    if (!o.isMesh) return;
+                    const materials = Array.isArray(o.material) ? o.material : [o.material];
+                    for (const material of materials) {
+                        if (!material) continue;
+                        material.color?.set(hex);
+                        material.opacity = resolved.alpha;
+                        if (resolved.alpha < 1 && material.transparent !== true) {
+                            material.transparent = true;
+                            material.needsUpdate = true;
+                        }
+                    }
                 });
+                syncAlpha(resolved.alpha);
+            };
+
+            syncAlpha(initialOpacity);
+            color.addEventListener('input', () =>
+                applyAppearance(color.value, Number(alpha.value) / 100));
+            color.addEventListener('change', commitAppearance);
+            alpha.addEventListener('input', () =>
+                applyAppearance(color.value, Number(alpha.value) / 100));
+            alpha.addEventListener('change', commitAppearance);
+            alphaNumber.addEventListener('change', () => {
+                const value = Number(alphaNumber.value);
+                if (!Number.isFinite(value)) {
+                    syncAlpha(entity.data.opacity ?? initialOpacity);
+                    return;
+                }
+                applyAppearance(color.value, Math.min(100, Math.max(0, value)) / 100);
+                commitAppearance();
             });
-            color.addEventListener('change', () => commit());
-            addRow('Color', color);
+            alphaNumber.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter') alphaNumber.blur();
+                event.stopPropagation();
+            });
+            addRow('Color', color, alpha, alphaNumber, alphaUnit);
         }
 
         // Volume: base level for media files (distance falloff applies on
@@ -3914,10 +4283,12 @@ export class WorldInteractions {
     _beginMove(entity) {
         this._cancelMove();
 
+        const undoBefore = this._beginTransformEdit([entity]);
+
         this.moveState = {
             entity,
             originalPosition: entity.position.clone(),
-            undoBefore: this._snapshotTransforms([entity]),
+            undoBefore,
             stage: 'horizontal'
         };
 
@@ -3966,7 +4337,6 @@ export class WorldInteractions {
         const { entity, undoBefore } = this.moveState;
         this._endMoveMode();
 
-        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
         this._pushTransformUndo('move', undoBefore);
     }
 
@@ -3978,8 +4348,8 @@ export class WorldInteractions {
 
     _cancelMove() {
         if (!this.moveState) return;
-        const { entity, originalPosition } = this.moveState;
-        entity.position.copy(originalPosition);
+        const { undoBefore } = this.moveState;
+        this._cancelTransformEdit(undoBefore);
         this._endMoveMode();
     }
 
@@ -4057,6 +4427,8 @@ export class WorldInteractions {
             }
         }
 
+        const undoBefore = this._beginTransformEdit(group);
+
         // Anchor the drag to the point actually grabbed (raycast hit), not
         // the object's center, so the object doesn't jump under the cursor.
         // Without a hit point (e.g. a window title-bar drag, where the DOM
@@ -4083,7 +4455,7 @@ export class WorldInteractions {
                 originalRotation: member.rotation.clone()
             })),
             duplicated,
-            undoBefore: this._snapshotTransforms(group),
+            undoBefore,
             rotating: false,
             distance: scene.camera.position.distanceTo(grabPoint),
             camYaw: this._cameraYaw(scene.camera),
@@ -4259,6 +4631,7 @@ export class WorldInteractions {
         this._endDragMode();
 
         if (!active) {
+            this._cancelTransformEdit(undoBefore);
             // Plain click. If Alt+click spawned copies that never got
             // dragged anywhere, take them back.
             if (duplicated) {
@@ -4279,6 +4652,10 @@ export class WorldInteractions {
         window.addEventListener('click', suppress, { capture: true, once: true });
         setTimeout(() => window.removeEventListener('click', suppress, true), 0);
 
+        // Fold attached objects' desired world poses into component-local
+        // fields before any DOM/folder drop serializes or removes them.
+        const after = this._finishTransformEdit(undoBefore, { commit: false });
+
         // Released over a DOM drop target (e.g. an inventory window)?
         // A listener that consumes the event takes the dragged entities.
         if (await this._handleDomDrop(event, members, duplicated)) return;
@@ -4289,17 +4666,17 @@ export class WorldInteractions {
         await this._handleFolderDrop(grabbed, members);
 
         const entities = this.grid.modules.get('core.entities');
-        const spaces = this.grid.modules.get('core.spaces');
         const survivors = members.filter((m) => entities?.api?.get?.(m.entity.id));
-        for (const member of survivors) {
-            spaces?.api?.commitEntityTransform?.(member.entity.id);
-        }
+        const survivorIds = new Set(survivors.map((member) => member.entity.id));
+        const survivorBefore = undoBefore.filter((snapshot) => survivorIds.has(snapshot.id));
+        const survivorAfter = after.filter((snapshot) => survivorIds.has(snapshot.id));
+        this._commitTransformSnapshots(survivorAfter.filter((snapshot, index) =>
+            JSON.stringify(snapshot) !== JSON.stringify(survivorBefore[index])));
 
         if (duplicated) {
             if (survivors.length) this._pushSpawnUndo('duplicate', survivors.map(m => m.entity));
         } else {
-            this._pushTransformUndo('move',
-                undoBefore.filter((s) => entities?.api?.get?.(s.id)));
+            this._recordTransformUndo('move', survivorBefore, survivorAfter);
         }
     }
 
@@ -4313,13 +4690,11 @@ export class WorldInteractions {
     _cancelDrag() {
         if (!this.dragState) return;
         if (this.dragState.duplicated) {
+            this._cancelTransformEdit(this.dragState.undoBefore);
             // Cancelling an Alt+drag removes the copies entirely.
             this._removeByIds(this.dragState.members.map(m => m.entity.id));
         } else {
-            for (const member of this.dragState.members) {
-                member.entity.position.copy(member.original);
-                member.entity.rotation.copy(member.originalRotation);
-            }
+            this._cancelTransformEdit(this.dragState.undoBefore);
         }
         this._exitPointerLock();
         this._endDragMode();
@@ -4371,7 +4746,10 @@ export class WorldInteractions {
         const spaces = this.grid.modules.get('core.spaces');
         const survivors = members.filter((m) => entities?.api?.get?.(m.entity.id));
         for (const member of survivors) {
-            spaces?.api?.commitEntityTransform?.(member.entity.id);
+            spaces?.api?.commitEntityTransform?.(
+                member.entity.id,
+                getParentAttachmentComponent(member.entity) ? { components: true } : undefined
+            );
         }
         if (duplicated && survivors.length) {
             this._pushSpawnUndo('duplicate', survivors.map((m) => m.entity));
@@ -4739,13 +5117,15 @@ export class WorldInteractions {
     _beginRotate(entity) {
         this._cancelRotate();
 
+        const undoBefore = this._beginTransformEdit([entity]);
+
         this.rotateState = {
             entity,
             originalRotation: entity.rotation.clone(),
             // Unsnapped accumulator: Shift quantizes the displayed rotation
             // to 15° steps without freezing the mouse input.
             raw: entity.rotation.clone(),
-            undoBefore: this._snapshotTransforms([entity])
+            undoBefore
         };
 
         window.addEventListener('mousemove', this._onRotateMouseMove);
@@ -4794,7 +5174,6 @@ export class WorldInteractions {
         const { entity, undoBefore } = this.rotateState;
         this._endRotateMode();
 
-        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
         this._pushTransformUndo('rotation', undoBefore);
     }
 
@@ -4806,8 +5185,8 @@ export class WorldInteractions {
 
     _cancelRotate() {
         if (!this.rotateState) return;
-        const { entity, originalRotation } = this.rotateState;
-        entity.rotation.copy(originalRotation);
+        const { undoBefore } = this.rotateState;
+        this._cancelTransformEdit(undoBefore);
         this._endRotateMode();
     }
 

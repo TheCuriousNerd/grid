@@ -182,6 +182,19 @@ export class ComponentRuntimeManager {
         return { state: component.enabled === false ? 'disabled' : 'ready', message: '' };
     }
 
+    getEditorState(target, componentId) {
+        const host = this.getHost(target);
+        const record = host?.records.get(componentId);
+        if (!record || record.destroyed || record.component?.enabled === false
+            || typeof record.runtime?.getEditorState !== 'function') return null;
+        try {
+            return cloneJSON(record.runtime.getEditorState(), null);
+        } catch {
+            // Inspector-only state must never interrupt the component runtime.
+            return null;
+        }
+    }
+
     _reconcileHost(nextHost) {
         const previous = this.hosts.get(nextHost.key);
         const host = previous || { ...nextHost, records: new Map() };

@@ -8,7 +8,7 @@ function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
     return Number.isFinite(numeric) ? THREE.MathUtils.clamp(numeric, min, max) : fallback;
 }
 
-function attachmentComponent(object) {
+export function getParentAttachmentComponent(object) {
     return (object?.data?.components || []).find((component) =>
         component?.type === 'parent-attachment'
         && (component.version === undefined || component.version === 1)
@@ -73,7 +73,15 @@ export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, 
     }
     const nextVisited = new Set(visited);
     nextVisited.add(object.id);
-    const component = attachmentComponent(object);
+    const override = options.worldMatrixOverrides instanceof Map
+        ? options.worldMatrixOverrides.get(String(object.id))
+        : null;
+    if (override?.isMatrix4) return { matrix: override.clone(), error: null };
+    if (object._suspendParentAttachment === true) {
+        return { matrix: objectBaseMatrix(object), error: null };
+    }
+
+    const component = getParentAttachmentComponent(object);
     if (!component) return { matrix: objectBaseMatrix(object), error: null };
 
     const parentId = String(component.properties?.parentObjectId || '').trim();
@@ -93,6 +101,75 @@ export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, 
     }
     return {
         matrix: parentResult.matrix.clone().multiply(attachmentLocalMatrix(component.properties)),
+        error: null
+    };
+}
+
+/**
+ * Convert a desired world transform into the serializable local TRS used by
+ * an active Parent / Attachment component. `worldMatrixOverrides` lets a
+ * multi-object edit resolve a parent (or ancestor) at its new pose before any
+ * of the component records have been committed.
+ */
+export function attachmentPropertiesForWorldMatrix(
+    object,
+    worldMatrix,
+    entitiesApi,
+    options = {}
+) {
+    const component = getParentAttachmentComponent(object);
+    if (!component) return { properties: null, error: 'Parent Attachment is not active' };
+    if (!worldMatrix?.isMatrix4) return { properties: null, error: 'World transform is unavailable' };
+
+    const parentId = String(component.properties?.parentObjectId || '').trim();
+    if (!parentId) return { properties: null, error: 'Choose a parent object ID' };
+    if (options.activeIds instanceof Set && !options.activeIds.has(parentId)) {
+        return { properties: null, error: `Parent '${parentId}' is not in the active layer` };
+    }
+    const parent = entitiesApi?.get?.(parentId);
+    if (!parent) return { properties: null, error: `Parent '${parentId}' is unavailable` };
+
+    const parentResult = resolveAttachmentWorldMatrix(parent, entitiesApi, options);
+    if (parentResult.error) return { properties: null, error: parentResult.error };
+
+    const local = parentResult.matrix.clone().invert().multiply(worldMatrix);
+    const position = new THREE.Vector3();
+    const quaternion = new THREE.Quaternion();
+    const scale = new THREE.Vector3();
+    local.decompose(position, quaternion, scale);
+    if (![position.x, position.y, position.z, scale.x, scale.y, scale.z]
+        .every(Number.isFinite)
+        || Math.abs(position.x) > MAX_OFFSET
+        || Math.abs(position.y) > MAX_OFFSET
+        || Math.abs(position.z) > MAX_OFFSET
+        || scale.x < 0.001 || scale.y < 0.001 || scale.z < 0.001
+        || scale.x > MAX_SCALE || scale.y > MAX_SCALE || scale.z > MAX_SCALE) {
+        return { properties: null, error: 'Attachment transform cannot use mirrored or zero scale' };
+    }
+    const recomposed = new THREE.Matrix4().compose(position, quaternion, scale);
+    const hasUnrepresentableShear = local.elements.some((value, index) =>
+        Math.abs(value - recomposed.elements[index]) > 1e-5);
+    if (hasUnrepresentableShear) {
+        return {
+            properties: null,
+            error: 'Attachment transform cannot preserve this pose under a rotated non-uniform scale'
+        };
+    }
+    const rotation = new THREE.Euler().setFromQuaternion(quaternion, 'XYZ');
+    return {
+        properties: {
+            ...(component.properties || {}),
+            parentObjectId: parentId,
+            localX: position.x,
+            localY: position.y,
+            localZ: position.z,
+            localRotationX: THREE.MathUtils.radToDeg(rotation.x),
+            localRotationY: THREE.MathUtils.radToDeg(rotation.y),
+            localRotationZ: THREE.MathUtils.radToDeg(rotation.z),
+            localScaleX: scale.x,
+            localScaleY: scale.y,
+            localScaleZ: scale.z
+        },
         error: null
     };
 }
@@ -137,6 +214,11 @@ export class ParentAttachmentComponentRuntime {
 
     updateFrame() {
         if (this.destroyed || !this.object?.mesh) return;
+        // WorldInteractions materializes an attached object's visible world
+        // pose into its entity transform while a user gesture is active. The
+        // normal Entity update then provides the preview; do not overwrite it
+        // with the last committed local transform before the gesture ends.
+        if (this.object._suspendParentAttachment === true) return;
         const entitiesApi = this.context.grid.modules.get('core.entities')?.api;
         const activeIds = this.context.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
         const result = resolveAttachmentWorldMatrix(this.object, entitiesApi, { activeIds });
