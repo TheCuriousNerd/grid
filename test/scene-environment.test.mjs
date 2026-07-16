@@ -10,7 +10,6 @@ import SceneModule, {
     DEFAULT_SCENE_BACKGROUND_COLOR,
     DEFAULT_SCENE_GRID,
     DEFAULT_SCENE_LIGHTING,
-    DEFAULT_USER_MOVEMENT_POLICY,
     DEFAULT_WALK_EYE_HEIGHT,
     normalizeSceneColor,
     normalizeSceneGrid,
@@ -150,8 +149,6 @@ function createWalkHarness({ walkMode = false, y = DEFAULT_WALK_EYE_HEIGHT } = {
         cameraMode: 'first',
         thirdPersonDistance: 4,
         walkMode,
-        userMovementPolicy: { ...DEFAULT_USER_MOVEMENT_POLICY },
-        _userMovementPolicyOwner: null,
         _preferredWalkMode: walkMode,
         walkGrounded: walkMode && y === DEFAULT_WALK_EYE_HEIGHT,
         walkVerticalVelocity: 0,
@@ -171,9 +168,6 @@ function createWalkHarness({ walkMode = false, y = DEFAULT_WALK_EYE_HEIGHT } = {
     scene._onWalkUpAction = SceneModule._onWalkUpAction.bind(scene);
     scene.api = {
         getWalkMode: SceneModule.api.getWalkMode.bind(scene),
-        getUserMovementPolicy: SceneModule.api.getUserMovementPolicy.bind(scene),
-        applyUserMovementPolicy: SceneModule.api.applyUserMovementPolicy.bind(scene),
-        resetUserMovementPolicy: SceneModule.api.resetUserMovementPolicy.bind(scene),
         setWalkMode: SceneModule.api.setWalkMode.bind(scene),
         toggleWalkMode: SceneModule.api.toggleWalkMode.bind(scene),
         resetMovement: SceneModule.api.resetMovement.bind(scene),
@@ -717,53 +711,6 @@ test('Walk jump uses capped gravity and only the same rapid Up key toggles fligh
         code: 'Space', timeStamp: 3200,
         target: { tagName: 'BUTTON', closest: () => null }
     }), 'ignored');
-});
-
-test('space user movement policy blocks flight independently and restores user choice', () => {
-    const blocked = createWalkHarness({ y: 5 });
-    const owner = Symbol('space-users');
-    blocked.scene.velocity.y = 4;
-    assert.equal(blocked.scene.api.applyUserMovementPolicy(owner, {
-        blockFlying: true,
-        forceWalking: false
-    }), true);
-    assert.deepEqual(blocked.scene.api.getUserMovementPolicy(), {
-        blockFlying: true,
-        forceWalking: false
-    });
-    assert.equal(blocked.scene.velocity.y, 0, 'enabling the policy stops active vertical drift');
-
-    blocked.keys.up = true;
-    blocked.handleInput(0.1);
-    assert.equal(blocked.scene.camera.position.y, 5,
-        'blocked flying ignores the vertical axis without forcing gravity');
-    assert.equal(blocked.scene.api.resetUserMovementPolicy(Symbol('stale')), false);
-    assert.equal(blocked.scene.api.resetUserMovementPolicy(owner), true);
-    blocked.handleInput(0.1);
-    assert.ok(blocked.scene.camera.position.y > 5,
-        'removing the policy restores ordinary Fly Mode movement');
-
-    const forced = createWalkHarness({ y: 5 });
-    const forcedOwner = Symbol('forced-walk');
-    assert.equal(forced.scene.api.applyUserMovementPolicy(forcedOwner, {
-        forceWalking: true
-    }), true);
-    assert.equal(forced.scene.walkMode, true);
-    assert.equal(forced.scene.api.setWalkMode(false), true,
-        'a rejected Fly Mode request reports the effective Walk Mode state');
-    assert.equal(forced.scene.walkMode, true);
-    assert.deepEqual(forced.storageWrites, [], 'space policy never overwrites the user preference');
-
-    const target = { tagName: 'CANVAS', closest: () => null };
-    forced.scene.walkGrounded = true;
-    forced.scene._onWalkUpAction({ code: 'Space', timeStamp: 100, target });
-    assert.equal(forced.scene._onWalkUpAction({
-        code: 'Space', timeStamp: 200, target
-    }), 'blocked');
-    assert.equal(forced.scene.walkMode, true);
-    assert.equal(forced.scene.api.resetUserMovementPolicy(forcedOwner), true);
-    assert.equal(forced.scene.walkMode, false,
-        'leaving the space restores the preference that existed before enforcement');
 });
 
 test('Walk player pose is a grounded body root while Fly pose keeps legacy pitch offset', () => {
