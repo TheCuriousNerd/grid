@@ -479,6 +479,9 @@ attachments work across stable object IDs in the active layer; missing parents
 and direct or indirect cycles are reported on the component. The child
 object's ordinary serialized transform remains its exact fallback, so disable,
 removal, or parent loss restores it without rewriting persistence each frame.
+When rotated non-uniform scaling makes a deeper world-preserving local transform
+contain shear, Grid stores an internal exact local matrix alongside the editable
+TRS fields. Editing those fields returns the attachment to the ordinary TRS path.
 
 The Objects window presents this relationship as an indented hierarchy. Drag
 one row onto another to parent it, drag onto empty list space to unparent it,
