@@ -1,4 +1,8 @@
 import * as THREE from 'three';
+import {
+    clearEntityPersistenceTransform,
+    setEntityPersistenceTransform
+} from '../../entities/Entity.js';
 
 const EASING = {
     linear: (t) => t,
@@ -17,6 +21,31 @@ function captureTransform(object) {
         position: object.position.clone(),
         rotation: new THREE.Euler(object.rotation.x, object.rotation.y, object.rotation.z, object.rotation.order),
         scale: object.scale.clone()
+    };
+}
+
+function captureAuthoredTransform(object) {
+    const data = object?.data || {};
+    const position = data.position || object.position;
+    const rotation = data.rotation || object.rotation;
+    const scale = data.scale || object.scale;
+    return {
+        position: new THREE.Vector3(
+            finite(position?.x, object.position.x),
+            finite(position?.y, object.position.y),
+            finite(position?.z, object.position.z)
+        ),
+        rotation: new THREE.Euler(
+            finite(rotation?.x, object.rotation.x),
+            finite(rotation?.y, object.rotation.y),
+            finite(rotation?.z, object.rotation.z),
+            object.rotation.order
+        ),
+        scale: new THREE.Vector3(
+            finite(scale?.x, object.scale.x),
+            finite(scale?.y, object.scale.y),
+            finite(scale?.z, object.scale.z)
+        )
     };
 }
 
@@ -64,8 +93,9 @@ export class TransformAnimatorComponentRuntime {
         if (!object?.position || !object?.rotation || !object?.scale) {
             throw new Error('Transform Animator requires an object transform');
         }
-        this.base = captureTransform(object);
+        this.base = captureAuthoredTransform(object);
         this.restoreTransform = cloneTransform(this.base);
+        this._setPersistenceTransform(this.base);
         this._buildTarget(this.context.getComponent().properties || {});
         this.playing = this.context.getComponent().properties.autoplay === true;
         this._setStatus();
@@ -110,6 +140,31 @@ export class TransformAnimatorComponentRuntime {
             object.mesh.scale.copy(object.scale);
         }
         this.lastAppliedTransform = captureTransform(object);
+    }
+
+    _setPersistenceTransform(transform) {
+        setEntityPersistenceTransform(this.context.object, this, transform);
+    }
+
+    _writeAuthoredTransform(transform) {
+        const object = this.context.object;
+        if (!object.data || typeof object.data !== 'object') object.data = {};
+        object.data.position = {
+            x: transform.position.x,
+            y: transform.position.y,
+            z: transform.position.z
+        };
+        object.data.rotation = {
+            x: transform.rotation.x,
+            y: transform.rotation.y,
+            z: transform.rotation.z
+        };
+        object.data.scale = {
+            x: transform.scale.x,
+            y: transform.scale.y,
+            z: transform.scale.z
+        };
+        this._setPersistenceTransform(transform);
     }
 
     _applyProgress(progress) {
@@ -177,6 +232,7 @@ export class TransformAnimatorComponentRuntime {
         this.direction = 1;
         this._applyTransform(this.base);
         this.restoreTransform = cloneTransform(this.base);
+        this._writeAuthoredTransform(this.base);
         this._commit();
         this._setStatus('Reset');
         return true;
@@ -188,6 +244,7 @@ export class TransformAnimatorComponentRuntime {
         this.progress = this.direction < 0 ? 0 : 1;
         this._applyProgress(this.progress);
         this.restoreTransform = captureTransform(this.context.object);
+        this._writeAuthoredTransform(this.restoreTransform);
         this._commit();
         this._setStatus('Finished');
         return true;
@@ -247,6 +304,7 @@ export class TransformAnimatorComponentRuntime {
             : captureTransform(object);
         this.base = nextBase;
         this.restoreTransform = cloneTransform(nextBase);
+        this._setPersistenceTransform(nextBase);
         this._applyTransform(nextBase);
         this.progress = 0;
         this.direction = 1;
@@ -254,6 +312,27 @@ export class TransformAnimatorComponentRuntime {
         this.playing = continuePlaying;
         this._applyProgress(0);
         this._setStatus();
+    }
+
+    reconcilePersistenceTransform() {
+        const object = this.context.object;
+        if (this.destroyed || !object ||
+            transformMatchesObject(this.lastAppliedTransform, object)) return false;
+
+        // A world/editor transform committed after our last frame is the new
+        // authored base. Adopt it immediately so animation can continue as
+        // presentation state without serializing either the old base or a
+        // later transient frame.
+        const nextBase = captureTransform(object);
+        this.base = nextBase;
+        this.restoreTransform = cloneTransform(nextBase);
+        this.progress = 0;
+        this.direction = 1;
+        this._writeAuthoredTransform(nextBase);
+        this._buildTarget(this.context.getComponent().properties || {});
+        this.lastAppliedTransform = captureTransform(object);
+        this._setStatus();
+        return true;
     }
 
     destroy() {
@@ -268,6 +347,7 @@ export class TransformAnimatorComponentRuntime {
             transformMatchesObject(this.lastAppliedTransform, this.context.object)) {
             this._applyTransform(this.restoreTransform);
         }
+        clearEntityPersistenceTransform(this.context.object, this);
     }
 }
 

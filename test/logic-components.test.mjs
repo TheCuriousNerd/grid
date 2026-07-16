@@ -3,6 +3,7 @@ import test from 'node:test';
 import * as THREE from 'three';
 
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
+import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
 import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
 import { createTriggerVolumeComponentDefinition } from '../src/modules/core/components/builtins/TriggerVolumeComponent.js';
@@ -647,6 +648,11 @@ test('Transform Animator updates locally per frame and commits only at deliberat
     harness.runtime.update(1);
     assert.equal(object.position.x, 7);
     assert.equal(harness.commits.length, 0, 'animation frames do not persist or broadcast transforms');
+    const midAnimationSnapshot = new SpaceManager(harness.grid)._serializeEntity(object);
+    assert.deepEqual(midAnimationSnapshot.data.position, { x: 2, y: 3, z: 4 });
+    assert.deepEqual(midAnimationSnapshot.data.rotation, { x: 0, y: 0, z: 0 });
+    assert.deepEqual(midAnimationSnapshot.data.scale, { x: 1, y: 1, z: 1 },
+        'an unrelated space save serializes the authored base, not the presentation frame');
     harness.runtime.update(1);
     assert.equal(object.position.x, 12);
     assert.ok(Math.abs(object.rotation.y - Math.PI / 2) < 1e-9);
@@ -674,6 +680,69 @@ test('Transform Animator updates locally per frame and commits only at deliberat
     harness.runtime.destroy();
 });
 
+test('Transform Animator relative scale, rotation, and position do not compound across restart snapshots', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTransformAnimatorComponentDefinition());
+    const component = registry.create('transform-animator', {
+        autoplay: true,
+        duration: 1,
+        easing: 'linear',
+        positionX: 5,
+        positionY: -2,
+        positionZ: 3,
+        rotationX: 10,
+        rotationY: 20,
+        rotationZ: 30,
+        scaleX: 1.5,
+        scaleY: 2,
+        scaleZ: 0.5
+    }, { id: 'stable-animator', targetKind: 'object' });
+
+    const run = async (savedData) => {
+        const harness = createHarness(registry);
+        const mesh = new THREE.Object3D();
+        mesh.position.set(savedData.position.x, savedData.position.y, savedData.position.z);
+        mesh.rotation.set(savedData.rotation.x, savedData.rotation.y, savedData.rotation.z);
+        mesh.scale.set(savedData.scale.x, savedData.scale.y, savedData.scale.z);
+        const object = {
+            id: 'stable-object',
+            position: mesh.position.clone(),
+            rotation: mesh.rotation.clone(),
+            scale: mesh.scale.clone(),
+            mesh,
+            data: {
+                ...structuredClone(savedData),
+                components: [structuredClone(component)]
+            }
+        };
+        harness.entities.set(object.id, object);
+        harness.runtime.attachObject(object);
+        await waitForAsyncWork();
+        harness.runtime.update(1);
+        const endpoint = {
+            position: object.position.toArray(),
+            rotation: [object.rotation.x, object.rotation.y, object.rotation.z],
+            scale: object.scale.toArray()
+        };
+        const snapshot = new SpaceManager(harness.grid)._serializeEntity(object).data;
+        harness.runtime.destroy();
+        return { endpoint, snapshot };
+    };
+
+    const authored = {
+        position: { x: 10, y: 20, z: 30 },
+        rotation: { x: 0.1, y: 0.2, z: 0.3 },
+        scale: { x: 2, y: 3, z: 4 }
+    };
+    const first = await run(authored);
+    const second = await run(first.snapshot);
+    assert.deepEqual(second.snapshot.position, authored.position);
+    assert.deepEqual(second.snapshot.rotation, authored.rotation);
+    assert.deepEqual(second.snapshot.scale, authored.scale);
+    assert.deepEqual(second.endpoint, first.endpoint,
+        'the same authored transform produces the same endpoint after every restart');
+});
+
 test('Transform Animator ping-pong rebounds at both ends and teardown preserves later edits', async () => {
     const registry = new ComponentRegistry();
     registry.register(createTransformAnimatorComponentDefinition());
@@ -688,6 +757,9 @@ test('Transform Animator ping-pong rebounds at both ends and teardown preserves 
         scale: mesh.scale.clone(),
         mesh,
         data: {
+            position: { x: 0, y: 0, z: 0 },
+            rotation: { x: 0, y: 0, z: 0 },
+            scale: { x: 1, y: 1, z: 1 },
             components: [registry.create('transform-animator', {
                 autoplay: true,
                 duration: 1,
@@ -720,4 +792,53 @@ test('Transform Animator ping-pong rebounds at both ends and teardown preserves 
     harness.runtime.destroy();
     assert.deepEqual(object.position.toArray(), [42, 7, -3],
         'component teardown does not overwrite a later authored transform');
+});
+
+test('Transform Animator adopts a manually committed transform as its persistent base', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTransformAnimatorComponentDefinition());
+    const harness = createHarness(registry);
+    const mesh = new THREE.Object3D();
+    const object = {
+        id: 'manually-moved-animator',
+        position: mesh.position.clone(),
+        rotation: mesh.rotation.clone(),
+        scale: mesh.scale.clone(),
+        mesh,
+        data: {
+            position: { x: 0, y: 0, z: 0 },
+            rotation: { x: 0, y: 0, z: 0 },
+            scale: { x: 1, y: 1, z: 1 },
+            components: [registry.create('transform-animator', {
+                autoplay: true,
+                duration: 1,
+                easing: 'linear',
+                positionX: 10
+            }, { id: 'manual-animator', targetKind: 'object' })]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+    harness.runtime.update(0.5);
+    assert.equal(object.position.x, 5);
+
+    object.position.set(42, 7, -3);
+    object.mesh.position.copy(object.position);
+    const spaces = new SpaceManager(harness.runtime.grid);
+    spaces.activeLayer = 0;
+    spaces.layerEntities.set(0, new Set([object.id]));
+    spaces._schedulePersist = () => {};
+    spaces.commitEntityTransform(object.id);
+
+    assert.deepEqual(object.data.position, { x: 42, y: 7, z: -3 });
+    assert.deepEqual(spaces._serializeEntity(object).data.position, { x: 42, y: 7, z: -3 });
+    harness.runtime.update(0.5);
+    assert.equal(object.position.x, 47, 'animation continues from the new authored base');
+    assert.deepEqual(spaces._serializeEntity(object).data.position, { x: 42, y: 7, z: -3 },
+        'later presentation frames do not replace the manual base');
+
+    harness.runtime.detachObject(object.id);
+    assert.deepEqual(object.position.toArray(), [42, 7, -3]);
+    harness.runtime.destroy();
 });

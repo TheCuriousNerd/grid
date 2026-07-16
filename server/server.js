@@ -338,6 +338,26 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
         }
     });
 
+    app.delete('/api/storage/file/:filename', (req, res) => {
+        const safeName = publicStorageName(req.params.filename);
+        if (!safeName) return res.status(404).json({ error: 'File not found' });
+        const filePath = path.join(DATA_DIR, safeName);
+
+        try {
+            const stat = fs.lstatSync(filePath);
+            if (!stat.isFile()) return res.status(404).json({ error: 'File not found' });
+            fs.unlinkSync(filePath);
+            console.log(`Deleted file: ${safeName}`);
+            return res.json({ success: true, deleted: true });
+        } catch (err) {
+            if (err?.code === 'ENOENT') {
+                return res.status(404).json({ error: 'File not found' });
+            }
+            console.error('Delete error:', err);
+            return res.status(500).json({ error: err.message });
+        }
+    });
+
     app.get('/api/storage/list', (req, res) => {
         try {
             const files = fs.readdirSync(DATA_DIR, { withFileTypes: true })
