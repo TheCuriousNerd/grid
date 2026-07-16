@@ -321,6 +321,47 @@ test('expanded folders preserve shared toggles, model axes, and playback metadat
     assert.equal(spawned[2].data.movementLocked, true);
 });
 
+test('expanded folders stage their platform above and behind the folder below', async () => {
+    const spawned = [];
+    const directory = Object.create(DirectoryEntity.prototype);
+    directory.id = 'folder-1';
+    directory.data = { owner: 'owner' };
+    directory.position = new THREE.Vector3(10, 20, 30);
+    directory.children = [{
+        cid: 'nested',
+        name: 'Nested',
+        isDirectory: true,
+        children: []
+    }];
+    directory.childEntities = [];
+    directory.childContainer = new THREE.Group();
+    directory.platform = null;
+    directory.platformGrid = null;
+    directory._emit = () => {};
+    directory.grid = {
+        modules: {
+            get: () => ({
+                api: {
+                    spawn: async (type, data) => {
+                        spawned.push({ type, data });
+                        return { id: `spawned-${spawned.length}` };
+                    }
+                }
+            })
+        }
+    };
+
+    await directory.expand();
+
+    assert.deepEqual(directory.platform.position.toArray(), [0, 0.35, -0.55]);
+    assert.deepEqual(directory.platformGrid.position.toArray(), [0, 0.38, -0.55]);
+    assert.equal(spawned[0].data.position.x, 10);
+    assert.ok(Math.abs(spawned[0].data.position.y - 20.95) < 1e-9);
+    assert.equal(spawned[0].data.position.z, 29.45);
+
+    directory._disposePlatform();
+});
+
 test('inventory capture converts a pure legacy world correction into portable metadata', () => {
     const inventory = Object.create(InventoryManager.prototype);
     const meta = inventory.metaFromEntity({
