@@ -282,6 +282,41 @@ test('material surface clones shared inputs, styles late meshes, and restores ex
     lateOriginal.dispose();
 });
 
+test('material surface opacity re-syncs opacity-gated shadow casting on the host entity', () => {
+    const original = new THREE.MeshStandardMaterial({ color: '#ffffff' });
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), original);
+    mesh.castShadow = true;
+    // Mirrors PrimitiveEntity/CubeEntity: shadow casting follows the live
+    // material's rendered alpha with a 0.15 threshold.
+    const object = {
+        id: 'shadow-host',
+        mesh,
+        _syncShadowCasting() {
+            const material = mesh.material;
+            const opacity = material.transparent === true ? material.opacity : 1;
+            mesh.castShadow = opacity >= 0.15;
+        }
+    };
+    const component = makeComponent('material-surface', { opacity: 0.05 });
+    const harness = makeContext(component, object);
+    const runtime = new MaterialSurfaceComponentRuntime(harness.context);
+    runtime.start();
+    assert.equal(mesh.castShadow, false, 'near-invisible override stops casting');
+
+    component.properties.opacity = 1;
+    runtime.updateFrame();
+    assert.equal(mesh.castShadow, true, 'restored opacity casts again');
+
+    component.properties.opacity = 0.02;
+    runtime.updateFrame();
+    assert.equal(mesh.castShadow, false);
+    runtime.destroy();
+    assert.equal(mesh.castShadow, true, 'destroy restores the base-material policy');
+
+    mesh.geometry.dispose();
+    original.dispose();
+});
+
 test('material surface combines source and authored emissive intensity independently', () => {
     const original = new THREE.MeshStandardMaterial({
         emissive: '#204060',
