@@ -1599,6 +1599,14 @@ test('shift box selection toggles selected objects while adding unselected objec
     assert.deepEqual([...interactions.selection.keys()], ['left', 'right'],
         'the marquee ignores movement-locked objects inside its bounds');
 
+    const lockedHelper = new THREE.BoxHelper(locked.mesh, 0x44aaff);
+    scene.add(lockedHelper);
+    interactions.selection.set(locked.id, { entity: locked, helper: lockedHelper });
+    interactions._selectInRect(
+        screenX(locked) - 2, 0, screenX(locked) + 2, 100, { toggle: true });
+    assert.deepEqual([...interactions.selection.keys()], ['left', 'right'],
+        'a Shift marquee can deselect an already-selected locked object');
+
     interactions._clearSelection();
     for (const entity of [left, middle, locked, right]) entity.mesh.geometry.dispose();
     await new Promise((resolve) => setTimeout(resolve, 0));

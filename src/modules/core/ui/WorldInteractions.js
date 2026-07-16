@@ -4901,7 +4901,6 @@ export class WorldInteractions {
 
         for (const entity of entities.api.getAll()) {
             if (entity.type === 'core:avatar' || !entity.mesh?.visible) continue;
-            if (entity.data?.movementLocked === true) continue;
             if (!this._canLocally('entity:modify', entity.data?.owner)) continue;
 
             const v = entity.position.clone().project(scene.camera);
@@ -4910,6 +4909,11 @@ export class WorldInteractions {
             const sx = (v.x + 1) / 2 * window.innerWidth;
             const sy = (-v.y + 1) / 2 * window.innerHeight;
             if (sx < minX || sx > maxX || sy < minY || sy > maxY) continue;
+
+            if (entity.data?.movementLocked === true) {
+                if (toggle && this.selection.has(entity.id)) this._deselect(entity.id);
+                continue;
+            }
 
             if (toggle && this.selection.has(entity.id)) {
                 this._deselect(entity.id);
