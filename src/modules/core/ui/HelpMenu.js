@@ -129,6 +129,11 @@ export class HelpMenu {
         };
         search.onkeydown = (e) => {
             if (e.key === 'Escape') {
+                // Blur changes document.activeElement before the key event
+                // reaches the global input controller. Consume Escape here so
+                // clearing Help search does not also open the main menu.
+                e.preventDefault();
+                e.stopPropagation();
                 search.value = '';
                 root._help.query = '';
                 this._renderPage(root);
