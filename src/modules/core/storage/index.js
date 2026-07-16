@@ -5,7 +5,18 @@ export default {
         this.grid = grid;
         console.log('core.storage loading...');
 
-        this.manager = new StorageManager('grid', grid.profileManager?.getSession?.());
+        this.manager = new StorageManager(
+            'grid',
+            grid.profileManager?.getSession?.(),
+            grid.profileManager
+        );
+
+        if (this.manager.legacyFiles) {
+            const migrated = await this.manager.completeLegacyFileMigration();
+            if (!migrated) {
+                console.warn('core.storage: Legacy profile documents remain available for retry');
+            }
+        }
 
         // Bind API
         this.api.set = this.api.set.bind(this);

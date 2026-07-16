@@ -404,7 +404,8 @@ export const HELP_PAGES = [
             <p>Open <strong>Space Map → Components</strong> for capabilities owned by the active space.
             Spaces support Audio Source, Behavior, Timer / Sequence, and State Machine as well as
             <strong>Space Lighting</strong>, <strong>Space Skybox</strong>, <strong>Grid &amp; Floor</strong>,
-            and <strong>Users</strong>. Users selects whether people start in Fly Mode or Walk Mode when they enter.
+            and <strong>Users</strong>. Users selects whether people start in Fly Mode or Walk Mode when they enter,
+            and can optionally enforce Fly or Walk Mode while they remain in the space.
             Grid &amp; Floor can independently show or hide the lines, recolor ordinary and center lines, add a
             solid underlay, resize or retile the footprint, switch it between square and circle, or tile an image
             beneath the lines (or use the image by itself). Space Skybox accepts animated images and videos.

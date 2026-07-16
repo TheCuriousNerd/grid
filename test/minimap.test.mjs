@@ -443,6 +443,55 @@ test('Space Map can jump to the active layer spawn component', async (t) => {
     assert.equal(disabledButton.disabled, true);
 });
 
+test('each Space Map save row can overwrite that save with the current world', async (t) => {
+    const { document } = installFakeDOM(t);
+    const overwrites = [];
+    const notifications = [];
+    const save = {
+        id: 'checkpoint-1',
+        name: 'Checkpoint',
+        createdAt: 1_750_000_000_000,
+        objectCount: 3,
+        source: { layerName: 'Owned Layer' }
+    };
+    const spaces = { api: {
+        canRestoreWorldSave: () => true,
+        listWorldSaves: () => [save],
+        async overwriteWorldSave(saveId) {
+            overwrites.push(saveId);
+            return save;
+        }
+    } };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.ui', { api: {
+            showNotification: (message) => notifications.push(message)
+        } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    const root = document.createElement('div');
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    let refreshes = 0;
+    spaceMap._refreshAll = () => { refreshes++; };
+
+    spaceMap._renderSavesTab(root, spaces);
+    const overwriteButton = findAllByTag(root, 'button').find(
+        (button) => button.dataset.focusKey === `save-${save.id}`
+    );
+    assert.ok(overwriteButton);
+    assert.equal(overwriteButton.textContent, 'Save');
+    assert.equal(
+        overwriteButton.getAttribute('aria-label'),
+        'Overwrite Checkpoint with the current world'
+    );
+
+    await overwriteButton.onclick();
+
+    assert.deepEqual(overwrites, [save.id]);
+    assert.deepEqual(notifications, ['Updated “Checkpoint”']);
+    assert.equal(refreshes, 1);
+});
+
 test('Space Map spawn lookup survives the production browser transform', async () => {
     const source = `globalThis.getLayerSpawnPoint = (${getLayerSpawnPoint.toString()});`;
     const transformed = await transform(source, {

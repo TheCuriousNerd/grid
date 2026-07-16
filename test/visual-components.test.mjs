@@ -14,7 +14,6 @@ import {
 } from '../src/modules/core/components/builtins/MaterialSurfaceComponent.js';
 import {
     MAX_PARTICLE_COUNT,
-    PARTICLE_RENDER_ORDER,
     ParticleEffectsComponentRuntime,
     createParticleEffectsComponentDefinition
 } from '../src/modules/core/components/builtins/ParticleEffectsComponent.js';
@@ -657,7 +656,8 @@ test('particle effects are bounded, action-driven, animated, tagged, and dispose
     runtime.update(component, previous);
     assert.equal(runtime.burst({ count: 20 }), true);
     assert.equal(runtime.particles.length, 5);
-    assert.equal(runtime.points.renderOrder, PARTICLE_RENDER_ORDER);
+    assert.equal(runtime.points.renderOrder, 0,
+        'particles retain normal transparent ordering around signs and overlays');
     assert.equal(runtime.material.depthTest, true);
     assert.equal(runtime.geometry.drawRange.count, 5);
     assert.ok(Math.abs(runtime.geometry.getAttribute('aAlpha').getX(0) - 128 / 255) < 1e-6,
