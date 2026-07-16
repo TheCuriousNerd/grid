@@ -173,7 +173,7 @@ export function normalizeFileViewerTarget(target) {
 /**
  * WorldInteractions - click/right-click behavior for the 3D world.
  *
- * - Right-click on empty ground: spawn menu (cube / sphere / pyramid)
+ * - Right-click on empty ground: spawn menu with a shapes submenu
  * - Right-click on an entity: entity actions (move / clone / delete, open/download for files)
  * - Double-click on an entity: default interaction (e.g. open file)
  * - Move mode: two-stage — object follows the ground-plane cursor, a click
@@ -1026,12 +1026,17 @@ export class WorldInteractions {
         const canSpawn = this._canLocally('entity:spawn');
         const items = [
             { header: 'Spawn Object' },
-            ...SPAWNABLE.map(({ label, icon, type }) => ({
-                label,
-                icon,
+            {
+                label: 'Shapes',
+                icon: '⬛',
                 disabled: !canSpawn,
-                action: () => this._spawn(type, point)
-            })),
+                submenu: SPAWNABLE.map(({ label, icon, type }) => ({
+                    label,
+                    icon,
+                    disabled: !canSpawn,
+                    action: () => this._spawn(type, point)
+                }))
+            },
             { separator: true },
             {
                 label: 'New Folder',
