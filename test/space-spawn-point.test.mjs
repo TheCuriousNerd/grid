@@ -63,6 +63,11 @@ test('space spawn point moves only the local camera on space entry', () => {
     assert.ok(Math.abs(orientation.y + Math.PI / 2) < 1e-9);
     assert.deepEqual(scene.freeLookDelta, { x: 0, y: 0 });
     assert.equal(resets.length, 1);
+
+    camera.position.set(30, 20, 10);
+    assert.equal(definition.actions['go-to-spawn'].execute(runtime), true);
+    assert.deepEqual(camera.position.toArray(), [4, 6, -3]);
+    assert.equal(resets.length, 2);
 });
 
 test('set-current-location writes position and yaw as one component mutation', async () => {

@@ -385,6 +385,58 @@ test('Space Map and Settings controls synchronize the same minimap widget id', (
     assert.equal(findByTag(spaceMap._buildMinimapToggle(), 'input').checked, false);
 });
 
+test('Space Map can jump to the active layer spawn component', async (t) => {
+    const { document } = installFakeDOM(t);
+    const spawnPoint = {
+        id: 'layer-spawn',
+        type: 'space-spawn-point',
+        enabled: true,
+        properties: { x: 4, y: 5, z: 6, yaw: 90 }
+    };
+    const invocations = [];
+    const notifications = [];
+    const spaces = { api: {
+        getActiveLayer: () => 3,
+        getContext: () => ({ type: 'personal' }),
+        getSpaceComponents: () => [spawnPoint],
+        listLayers: () => [],
+        getSpaces: () => []
+    } };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.components', { api: {
+            invokeComponentAction(componentId, action) {
+                invocations.push({ componentId, action });
+                return true;
+            }
+        } }],
+        ['core.ui', { api: {
+            getWidget: () => null,
+            showNotification: (message) => notifications.push(message)
+        } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    const root = document.createElement('div');
+
+    new SpaceMap(grid, { registerKind() {} })._renderMapTab(root, spaces);
+    const button = findAllByTag(root, 'button').find(
+        (candidate) => candidate.textContent.includes('Go to Layer Spawn')
+    );
+    assert.ok(button);
+    assert.equal(button.disabled, false);
+    await button.onclick();
+    assert.deepEqual(invocations, [{ componentId: spawnPoint.id, action: 'go-to-spawn' }]);
+    assert.deepEqual(notifications, ['Moved to layer spawn']);
+
+    spawnPoint.enabled = false;
+    const disabledRoot = document.createElement('div');
+    new SpaceMap(grid, { registerKind() {} })._renderMapTab(disabledRoot, spaces);
+    const disabledButton = findAllByTag(disabledRoot, 'button').find(
+        (candidate) => candidate.textContent.includes('Go to Layer Spawn')
+    );
+    assert.equal(disabledButton.disabled, true);
+});
+
 test('Settings persists the opt-in flat image and PDF placement preference', async (t) => {
     const { document } = installFakeDOM(t);
     const writes = [];
