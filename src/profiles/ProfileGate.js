@@ -90,6 +90,10 @@ export class ProfileGate {
                 ? () => this._run(button, status, null, async () => {
                     const session = await this.manager.unlockGuestProfile(profile.id);
                     this._finish(session);
+                }, (error) => {
+                    if (error?.code !== 'PROFILE_PASSWORD_REQUIRED') return false;
+                    this._renderUnlock(profile);
+                    return true;
                 })
                 : () => this._renderUnlock(profile);
             list.appendChild(button);
@@ -265,7 +269,7 @@ export class ProfileGate {
         }
     }
 
-    async _run(button, status, busyLabel, work) {
+    async _run(button, status, busyLabel, work, onError = null) {
         if (this._busy) return;
         this._busy = true;
         const original = button.textContent;
@@ -276,7 +280,9 @@ export class ProfileGate {
         try {
             await work();
         } catch (error) {
-            status.textContent = error?.message || 'Something went wrong';
+            if (!onError?.(error)) {
+                status.textContent = error?.message || 'Something went wrong';
+            }
         } finally {
             this._busy = false;
             if (button.isConnected) {
