@@ -12,7 +12,7 @@ import {
  *
  * Items use the same child-metadata shape as DirectoryEntity children
  * ({ cid, name, isDirectory, size, mimeType, modelUpAxis, loopAnimation,
- * autoplay, animationSpeed, showBezel, movementLocked, hash, lastModified,
+ * autoplay, animationSpeed, volume, showBezel, movementLocked, hash, lastModified,
  * children, origin }), so
  * world folders and the inventory can exchange contents
  * losslessly: capturing a world entity stores its metadata here and removes
@@ -382,7 +382,10 @@ export class InventoryManager {
                 && normalizeAnimationSpeed(data.animationSpeed) !== 1) {
                 meta.animationSpeed = normalizeAnimationSpeed(data.animationSpeed);
             }
-            if (data.showBezel === false) meta.showBezel = false;
+            if (Number.isFinite(Number(data.volume)) && Number(data.volume) !== 1) {
+                meta.volume = Math.max(0, Number(data.volume));
+            }
+            if (data.showBezel === true) meta.showBezel = true;
             meta.hash = data.hash || null;
             meta.lastModified = data.lastModified;
         }
@@ -616,7 +619,10 @@ export class InventoryManager {
                 ...(prepared.animationSpeed !== undefined
                     ? { animationSpeed: prepared.animationSpeed }
                     : {}),
-                ...(prepared.showBezel === false ? { showBezel: false } : {}),
+                ...(Number.isFinite(Number(prepared.volume))
+                    ? { volume: Math.max(0, Number(prepared.volume)) }
+                    : {}),
+                ...(prepared.showBezel === true ? { showBezel: true } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),
                 hash: prepared.hash || null,
                 lastModified: prepared.lastModified,

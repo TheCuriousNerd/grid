@@ -30,6 +30,12 @@ const FILE_VISUAL_METHODS = [
     'supportsBezel',
     'bezelVisible',
     'applyBezelVisibility',
+    '_buildMediaControls',
+    'refreshMediaControls',
+    'globalPlaybackVolume',
+    'setGlobalPlaybackVolume',
+    'applyVolume',
+    'onHoverEnd',
     '_reloadImagePreview',
     '_loadImagePreview',
     '_createAnimatedWorldTexture',
@@ -68,7 +74,7 @@ export function refreshFileVisualBehavior(entity) {
         entity.data.animationSpeed = normalizeAnimationSpeed(entity.data.animationSpeed);
     }
     if (entity.supportsBezel() && entity.data.showBezel === undefined) {
-        entity.data.showBezel = true;
+        entity.data.showBezel = false;
     }
     return true;
 }
@@ -218,6 +224,7 @@ export default {
                 applyModelOrientationToEntity(entity);
                 refreshFileVisualBehavior(entity);
                 refreshModelPreviewBehavior(entity);
+                entity.refreshMediaControls();
                 if (!entity._previewLoading) entity.applyAnimationLoop();
                 entity.applyBezelVisibility();
             }

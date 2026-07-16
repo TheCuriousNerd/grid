@@ -1335,16 +1335,19 @@ test('video autoplay property patches persist and only reapply on transitions', 
     assert.equal(autoplayUpdates, 2, 'a new false-to-true transition starts a new attempt');
 });
 
-test('GIF speed and bezel property patches share persistence and live sync', async () => {
+test('media volume, GIF speed, and bezel patches share persistence and live sync', async () => {
     const harness = createHarness();
     const gif = makeEntity('styled-gif', 'core:file', {
         name: 'animation.gif',
         mimeType: 'image/gif',
         animationSpeed: 2,
+        volume: 0.4,
         showBezel: false
     });
     let bezelUpdates = 0;
+    let volumeUpdates = 0;
     gif.applyBezelVisibility = () => { bezelUpdates++; };
+    gif.applyVolume = () => { volumeUpdates++; };
     harness.addEntity(gif);
 
     let outgoing = null;
@@ -1356,16 +1359,19 @@ test('GIF speed and bezel property patches share persistence and live sync', asy
     assert.deepEqual(outgoing.payload.properties, {
         modelUpAxis: null,
         animationSpeed: 2,
+        volume: 0.4,
         showBezel: false
     });
 
     await harness.manager._applyDeltaLive({
         action: 'move',
         entityId: gif.id,
-        properties: { animationSpeed: 0.5, showBezel: true }
+        properties: { animationSpeed: 0.5, volume: 0.7, showBezel: true }
     }, PERSONAL_LAYER);
     assert.equal(gif.data.animationSpeed, 0.5);
+    assert.equal(gif.data.volume, 0.7);
     assert.equal(gif.data.showBezel, true);
+    assert.equal(volumeUpdates, 1);
     assert.equal(bezelUpdates, 1);
 });
 

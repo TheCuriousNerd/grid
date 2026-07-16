@@ -68,7 +68,7 @@ export class FileEntity extends Entity {
             this.data.animationSpeed = normalizeAnimationSpeed(this.data.animationSpeed);
         }
         if (this.supportsBezel() && this.data.showBezel === undefined) {
-            this.data.showBezel = true;
+            this.data.showBezel = false;
         }
 
         // 3D model files render the imported model itself once its bytes are
@@ -945,7 +945,7 @@ export class FileEntity extends Entity {
     }
 
     bezelVisible() {
-        return this.data.showBezel !== false;
+        return this.data.showBezel === true;
     }
 
     applyBezelVisibility() {
@@ -985,14 +985,38 @@ export class FileEntity extends Entity {
     }
 
     _buildMediaControls(group, { width, y, z }) {
+        const volumeOptions = this.mediaKind === 'video'
+            ? {
+                initialVolume: this.globalPlaybackVolume(),
+                onVolume: (volume) => this.setGlobalPlaybackVolume(volume),
+                onVolumeCommit: (volume) => this.setGlobalPlaybackVolume(volume, {
+                    commit: true
+                })
+            }
+            : {};
         this.mediaControls = new MediaControls(this.grid, this.id, {
             width,
             onToggle: () => this.togglePlayback(),
-            onSeek: (fraction) => this.seekToFraction(fraction)
+            onSeek: (fraction) => this.seekToFraction(fraction),
+            ...volumeOptions
         });
         this.mediaControls.group.position.set(0, y, z);
         group.add(this.mediaControls.group);
         this.applyMediaControlsVisibility();
+    }
+
+    // Live file entities survive a core.files reload. Rebuild only an older
+    // video bar that predates the sound control; subsequent reloads keep the
+    // already-current controls and their shared volume display.
+    refreshMediaControls() {
+        if (this.mediaKind !== 'video' || !this.mediaControls
+            || this.mediaControls.hasVolumeControl === true) return false;
+        const parent = this.mediaControls.group?.parent;
+        if (!parent) return false;
+        this.mediaControls.dispose();
+        this.mediaControls = null;
+        this._buildMediaControls(parent, { width: 0.94, y: -0.375, z: 0.01 });
+        return true;
     }
 
     // Control-bar visibility (data.showMediaControls, default on). A plain
@@ -1065,12 +1089,44 @@ export class FileEntity extends Entity {
         }
     }
 
+    globalPlaybackVolume() {
+        const volume = Number(this.data.volume ?? 1);
+        return Number.isFinite(volume) ? THREE.MathUtils.clamp(volume, 0, 1) : 1;
+    }
+
+    setGlobalPlaybackVolume(volume, { commit = false } = {}) {
+        const parsed = Number(volume);
+        this.data.volume = Number.isFinite(parsed)
+            ? THREE.MathUtils.clamp(parsed, 0, 1)
+            : 1;
+        this.applyVolume();
+        if (commit) {
+            const entities = this.grid?.modules?.get('core.entities');
+            const parent = this.data.parentDir
+                ? entities?.api?.get?.(this.data.parentDir)
+                : null;
+            const meta = parent?.children?.find?.(
+                (child) => child.cid === this.data.childId
+            );
+            if (meta) {
+                if (this.data.volume === 1) delete meta.volume;
+                else meta.volume = this.data.volume;
+                parent._commitRoot?.();
+                return;
+            }
+            this.grid?.modules?.get('core.spaces')?.api
+                ?.commitEntityTransform?.(this.id);
+        }
+    }
+
     applyVolume() {
+        this.mediaControls?.syncVolume?.(this.globalPlaybackVolume());
         if (!this._media) return;
         // 1 = normal (shown as 100 in Properties); higher boosts. The
         // slider stops at 5 (500) but typed values are unbounded. Boost
         // works through the Web Audio gain node; the bare-element fallback
-        // can't exceed 1 (HTMLMediaElement throws).
+        // can't exceed 1 (HTMLMediaElement throws). The video bar edits the
+        // shared 0..1 portion of this authored level and commits it globally.
         const raw = this.data.volume ?? 1;
         const volume = Number.isFinite(raw) ? Math.max(0, raw) : 1;
         if (this._media.audioNode) {
@@ -1796,6 +1852,11 @@ export class FileEntity extends Entity {
             if (this.playOverlay) this.playOverlay.visible = !playing;
         }
         this._updateVisualizer(deltaTime);
+    }
+
+    onHoverEnd() {
+        super.onHoverEnd();
+        this.mediaControls?.handleLookAway?.();
     }
 
     // What double-click does when the object carries no explicit choice

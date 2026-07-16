@@ -2861,6 +2861,50 @@ test('locked media still routes plain body clicks to its local controls', async 
     assert.equal(interactions.dragState, null);
 });
 
+test('shared video volume controls require object-modify permission', async (t) => {
+    const actions = [];
+    const media = {
+        id: 'foreign-video',
+        type: 'core:file',
+        data: { owner: 'foreign' },
+        mediaControls: {
+            handleMouseDown(object) {
+                actions.push(object.userData.mediaAction);
+                return true;
+            }
+        }
+    };
+    const harness = createHarness(t, {
+        entities: [media],
+        activeIds: [media.id]
+    });
+    harness.modulesById.get('core.entities').api.get = () => media;
+    harness.modulesById.set('core.permissions', {
+        api: { can: (_action, { targetOwnerId } = {}) => targetOwnerId !== 'foreign' }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    await interactions._onEntityMouseDown({
+        entityId: media.id,
+        object: { userData: { mediaAction: 'volume' } },
+        point: new THREE.Vector3(),
+        screenX: 12,
+        screenY: 34,
+        alt: false
+    });
+    assert.deepEqual(actions, []);
+
+    await interactions._onEntityMouseDown({
+        entityId: media.id,
+        object: { userData: { mediaAction: 'toggle' } },
+        point: new THREE.Vector3(),
+        screenX: 12,
+        screenY: 34,
+        alt: false
+    });
+    assert.deepEqual(actions, ['toggle'], 'playback remains local and permission-free');
+});
+
 test('GIF properties expose a persisted loop toggle', (t) => {
     const harness = createHarness(t);
     const previousOption = globalThis.Option;
@@ -3168,7 +3212,7 @@ test('GIF speed and image bezel properties persist standalone and in folders', (
     bezelBox.checked = true;
     bezelBox.dispatch('change');
     assert.equal(Object.prototype.hasOwnProperty.call(childMeta, 'animationSpeed'), false);
-    assert.equal(Object.prototype.hasOwnProperty.call(childMeta, 'showBezel'), false);
+    assert.equal(childMeta.showBezel, true);
     assert.deepEqual(commits.slice(-2), [parent.id, parent.id]);
 });
 

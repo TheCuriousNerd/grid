@@ -1378,6 +1378,10 @@ export class SpaceManager {
             if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'animationSpeed')) {
                 patch.animationSpeed = normalizeAnimationSpeed(entity.data.animationSpeed);
             }
+            if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'volume')
+                && Number.isFinite(Number(entity.data.volume))) {
+                patch.volume = Math.max(0, Number(entity.data.volume));
+            }
             if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'showBezel')) {
                 patch.showBezel = entity.data.showBezel !== false;
             }
@@ -1490,6 +1494,12 @@ export class SpaceManager {
             && Number.isFinite(Number(properties.animationSpeed))) {
             entity.data.animationSpeed = normalizeAnimationSpeed(properties.animationSpeed);
             this.grid.modules.get('core.files')?.api?.applyAnimationSpeed?.(entity.id);
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'volume')
+            && Number.isFinite(Number(properties.volume))) {
+            entity.data.volume = Math.max(0, Number(properties.volume));
+            entity.applyVolume?.();
             applied = true;
         }
         if (Object.prototype.hasOwnProperty.call(properties, 'showBezel')
