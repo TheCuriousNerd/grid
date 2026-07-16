@@ -343,6 +343,7 @@ export class WindowManager {
         // Body: caller content goes here. flex + min-height:0 lets it shrink
         // below its content size, at which point overflow:auto kicks in.
         const body = document.createElement('div');
+        body.className = 'grid-window-body';
         body.style.cssText = 'padding:10px 12px;overflow:auto;flex:1 1 auto;min-height:0;';
         if (content) body.appendChild(content);
         el.appendChild(body);
@@ -460,6 +461,37 @@ export class WindowManager {
         style.textContent = `
             .grid-window { display: flex; flex-direction: column; }
             .grid-window[hidden] { display: none; }
+            .grid-window-body,
+            .grid-window-body * {
+                scrollbar-width: thin;
+                scrollbar-color: #4a4a58 transparent;
+            }
+            .grid-window-body::-webkit-scrollbar,
+            .grid-window-body *::-webkit-scrollbar {
+                width: 8px;
+                height: 8px;
+            }
+            .grid-window-body::-webkit-scrollbar-track,
+            .grid-window-body *::-webkit-scrollbar-track {
+                background: transparent;
+            }
+            .grid-window-body::-webkit-scrollbar-thumb,
+            .grid-window-body *::-webkit-scrollbar-thumb {
+                min-height: 28px;
+                border: 2px solid transparent;
+                border-radius: 999px;
+                background: #4a4a58;
+                background-clip: padding-box;
+            }
+            .grid-window-body::-webkit-scrollbar-thumb:hover,
+            .grid-window-body *::-webkit-scrollbar-thumb:hover {
+                background: #6b7280;
+                background-clip: padding-box;
+            }
+            .grid-window-body::-webkit-scrollbar-corner,
+            .grid-window-body *::-webkit-scrollbar-corner {
+                background: transparent;
+            }
             .grid-window-minimized-dock {
                 position: fixed;
                 left: 12px;
