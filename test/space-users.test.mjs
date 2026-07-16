@@ -6,43 +6,57 @@ import {
     SpaceUsersComponentRuntime
 } from '../src/modules/core/components/builtins/SpaceUsersComponent.js';
 
-test('Users is a single space component with independent movement controls', () => {
+test('Users is a single space component with one movement control', () => {
     const definition = createSpaceUsersComponentDefinition();
     assert.equal(definition.type, 'space-users');
+    assert.equal(definition.version, 2);
     assert.equal(definition.displayName, 'Users');
     assert.deepEqual(definition.targets, ['space']);
     assert.equal(definition.allowMultiple, false);
     assert.deepEqual(definition.defaultProperties, {
-        blockFlying: false,
-        forceWalking: false
+        startingMode: 'fly'
     });
-    assert.equal(definition.propertySchema.blockFlying.type, 'boolean');
-    assert.equal(definition.propertySchema.forceWalking.type, 'boolean');
+    assert.equal(definition.propertySchema.blockFlying, undefined);
+    assert.equal(definition.propertySchema.forceWalking, undefined);
+    assert.deepEqual(definition.propertySchema.startingMode.options, [
+        { value: 'fly', label: 'Fly Mode' },
+        { value: 'walk', label: 'Walk Mode' }
+    ]);
+
+    const migratedFly = definition.migrations[1]({
+        id: 'legacy-users',
+        type: definition.type,
+        version: 1,
+        enabled: true,
+        properties: { blockFlying: true, forceWalking: false }
+    });
+    assert.equal(migratedFly.version, 2);
+    assert.deepEqual(migratedFly.properties, { startingMode: 'fly' });
+
+    const migratedWalk = definition.migrations[1]({
+        id: 'legacy-walk-users',
+        type: definition.type,
+        version: 1,
+        enabled: true,
+        properties: { blockFlying: false, forceWalking: true }
+    });
+    assert.deepEqual(migratedWalk.properties, { startingMode: 'walk' });
 });
 
-test('Users runtime applies live edits and stale cleanup cannot reset its replacement', () => {
+test('Users runtime applies one starting mode on space entry without forcing later changes', () => {
     const definition = createSpaceUsersComponentDefinition();
     const component = {
         id: 'space-users-1',
         type: definition.type,
         version: definition.version,
         enabled: true,
-        properties: { blockFlying: true, forceWalking: false }
+        properties: { startingMode: 'fly' }
     };
-    let activeOwner = null;
-    const applications = [];
-    const resets = [];
+    const changes = [];
     const scene = { api: {
-        applyUserMovementPolicy(owner, value) {
-            activeOwner = owner;
-            applications.push({ owner, value: { ...value } });
-            return true;
-        },
-        resetUserMovementPolicy(owner) {
-            resets.push(owner);
-            if (owner !== activeOwner) return false;
-            activeOwner = null;
-            return true;
+        setWalkMode(enabled, options) {
+            changes.push({ enabled, options: { ...options } });
+            return enabled;
         }
     } };
     const context = {
@@ -51,28 +65,23 @@ test('Users runtime applies live edits and stale cleanup cannot reset its replac
         grid: { modules: { get: (id) => id === 'core.scene' ? scene : null } }
     };
 
-    const original = new SpaceUsersComponentRuntime(context);
-    original.start();
-    assert.deepEqual(applications[0].value, {
-        blockFlying: true,
-        forceWalking: false
-    });
-    component.properties.forceWalking = true;
-    original.update();
-    assert.deepEqual(applications[1].value, {
-        blockFlying: true,
-        forceWalking: true
-    });
+    const runtime = new SpaceUsersComponentRuntime(context);
+    runtime.start();
+    runtime.update();
+    assert.deepEqual(changes, [], 'creation and editing do not change active users');
+    assert.equal(runtime.handleEvent('message'), false);
+    assert.equal(runtime.handleEvent('space-enter'), true);
+    assert.deepEqual(changes, [{ enabled: false, options: { persist: false } }]);
 
-    const replacement = new SpaceUsersComponentRuntime(context);
-    replacement.start();
-    const replacementOwner = activeOwner;
-    assert.notEqual(replacementOwner, applications[0].owner);
-    original.destroy();
-    assert.equal(activeOwner, replacementOwner);
-    replacement.destroy();
-    assert.equal(activeOwner, null);
-    assert.deepEqual(resets, [applications[0].owner, replacementOwner]);
+    component.properties.startingMode = 'walk';
+    runtime.update();
+    assert.equal(changes.length, 1, 'editing waits for the next entry');
+    assert.equal(runtime.handleEvent('space-enter'), true);
+    assert.deepEqual(changes.at(-1), { enabled: true, options: { persist: false } });
+
+    runtime.destroy();
+    assert.equal(runtime.handleEvent('space-enter'), false);
+    assert.equal(changes.length, 2);
 });
 
 test('Users runtime rejects object hosts', () => {
