@@ -404,6 +404,23 @@ test('Cyberdeck profile security section exposes password rotation and encrypted
     assert.equal(section.querySelector('.cyb-password-form').hidden, true);
 });
 
+test('Cyberdeck guest security section offers an in-place profile upgrade', (t) => {
+    const harness = createHarness(t);
+    harness.grid.profileManager = {
+        getSession: () => ({ isGuest: true }),
+        upgradeGuestProfile: async () => true
+    };
+
+    const section = harness.cyberdeck._buildSecuritySection();
+    assert.deepEqual(
+        section.querySelectorAll('button').map((button) => button.textContent),
+        ['Turn Guest into Full Profile', 'Upgrade Profile']
+    );
+    assert.match(section.querySelector('.cyb-security-copy').textContent, /same identity/i);
+    assert.match(section.querySelector('.cyb-security-copy').textContent, /worlds, messages, and inventory/i);
+    assert.equal(section.querySelector('.cyb-password-form').hidden, true);
+});
+
 test('Escape menu exposes switch, create, and lock profile actions', async (t) => {
     const harness = createHarness(t);
     const exits = [];
@@ -421,6 +438,20 @@ test('Escape menu exposes switch, create, and lock profile actions', async (t) =
     );
     await menu._handleProfileAction('create');
     assert.deepEqual(exits, ['create']);
+});
+
+test('Escape menu refreshes its guest protection label after profile upgrade', (t) => {
+    const harness = createHarness(t);
+    let session = { isGuest: true, profile: { name: 'Guest' } };
+    harness.grid.profileManager = { getSession: () => session };
+    const menu = new MainMenu(harness.grid);
+    menu.container = harness.document.createElement('div');
+    menu.container.appendChild(menu._createProfileSessionPanel());
+
+    assert.equal(menu.container.querySelector('.mm-profile-label').textContent, 'Active guest · no password');
+    session = { isGuest: false, profile: { name: 'Guest' } };
+    menu._syncProfileName();
+    assert.equal(menu.container.querySelector('.mm-profile-label').textContent, 'Active profile');
 });
 
 test('AvatarEntity multiplies authored alpha through live, away, speaking, and border states', async (t) => {

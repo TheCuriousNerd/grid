@@ -6,6 +6,10 @@ const INDEX_FILE = 'profiles_index.json';
 const BACKUP_FORMAT = 'grid-profile';
 const INDEX_VERSION = 1;
 const VAULT_VERSION = 1;
+// This is deliberately public key material, not a password. Guest vaults are
+// authenticated against accidental damage while remaining openable by Grid
+// without asking the user for a secret.
+const GUEST_VAULT_UNLOCK = 'grid-guest-profile-v1';
 const DEFAULT_KDF = Object.freeze({
     algorithm: 'argon2id',
     iterations: 3,
@@ -90,14 +94,16 @@ function normalizeDescriptor(raw) {
         bio: typeof raw.bio === 'string' ? raw.bio.slice(0, 200) : '',
         created: Number.isFinite(raw.created) ? raw.created : Date.now(),
         lastUsed: Number.isFinite(raw.lastUsed) ? raw.lastUsed : null,
-        legacyFiles: raw.legacyFiles === true
+        legacyFiles: raw.legacyFiles === true,
+        guest: raw.guest === true
     };
 }
 
 function validateVault(raw) {
     if (!raw || raw.version !== VAULT_VERSION || raw.kdf?.algorithm !== 'argon2id') return false;
     const kdf = raw.kdf;
-    return typeof kdf.salt === 'string' && kdf.salt.length <= 128 &&
+    return (raw.protection === undefined || raw.protection === 'password' || raw.protection === 'guest') &&
+        typeof kdf.salt === 'string' && kdf.salt.length <= 128 &&
         Number.isInteger(kdf.iterations) && kdf.iterations >= 1 && kdf.iterations <= 10 &&
         Number.isInteger(kdf.memorySize) && kdf.memorySize >= 32 && kdf.memorySize <= 256 * 1024 &&
         Number.isInteger(kdf.parallelism) && kdf.parallelism >= 1 && kdf.parallelism <= 8 &&
@@ -205,10 +211,49 @@ export class ProfileManager {
             color: color || colorFromPublicKey(identity.publicKeyHex),
             created: now,
             lastUsed: now,
-            legacyFiles: false
+            legacyFiles: false,
+            guest: false
         });
         const payload = { profile: profileFromDescriptor(descriptor), identity };
         const encrypted = await this._encryptPayload(payload, password);
+
+        await this.transport.save(profileFile(descriptor.id), encrypted.vault);
+        this.index.profiles.push(descriptor);
+        this.index.lastUsedId = descriptor.id;
+        await this._saveIndex();
+        return await this._activate(descriptor, payload, encrypted.key);
+    }
+
+    async enterGuestProfile() {
+        const guest = [...this.index.profiles]
+            .filter((profile) => profile.guest)
+            .sort((a, b) => (b.lastUsed || 0) - (a.lastUsed || 0))[0];
+        return guest ? await this.unlockGuestProfile(guest.id) : await this.createGuestProfile();
+    }
+
+    async createGuestProfile({ name = 'Guest', color = null } = {}) {
+        const existing = this.index.profiles.find((profile) => profile.guest);
+        if (existing) return await this.unlockGuestProfile(existing.id);
+
+        const cleanName = String(name || '').trim().slice(0, 32) || 'Guest';
+        const identity = await this._generateIdentity();
+        const now = Date.now();
+        const descriptor = normalizeDescriptor({
+            id: crypto.randomUUID(),
+            userId: identity.publicKeyHex.slice(0, 32),
+            publicKey: identity.publicKeyHex,
+            name: cleanName,
+            color: color || colorFromPublicKey(identity.publicKeyHex),
+            created: now,
+            lastUsed: now,
+            legacyFiles: false,
+            guest: true
+        });
+        const payload = { profile: profileFromDescriptor(descriptor), identity };
+        // Guest vaults use the normal authenticated vault format, but no secret.
+        // The explicit protection marker prevents this convenience path from
+        // ever being used to unlock a password-protected identity.
+        const encrypted = await this._encryptPayload(payload, GUEST_VAULT_UNLOCK, { protection: 'guest' });
 
         await this.transport.save(profileFile(descriptor.id), encrypted.vault);
         this.index.profiles.push(descriptor);
@@ -234,7 +279,8 @@ export class ProfileManager {
             bio: legacyProfile.bio || '',
             created: legacyProfile.created || now,
             lastUsed: now,
-            legacyFiles: true
+            legacyFiles: true,
+            guest: false
         });
         const payload = { profile: profileFromDescriptor(descriptor), identity };
         const encrypted = await this._encryptPayload(payload, password);
@@ -254,8 +300,10 @@ export class ProfileManager {
     async unlockProfile(id, password) {
         const descriptor = this.index.profiles.find((profile) => profile.id === id);
         if (!descriptor) throw new Error('Profile not found');
+        if (descriptor.guest) return await this.unlockGuestProfile(id);
         const vault = await this.transport.load(profileFile(id));
         if (!validateVault(vault)) throw new Error('Profile vault is missing or damaged');
+        if (vault.protection === 'guest') throw new Error('This guest profile does not require a password');
 
         let decrypted;
         try {
@@ -265,6 +313,46 @@ export class ProfileManager {
         }
         if (decrypted.payload?.identity?.publicKeyHex !== descriptor.publicKey) {
             throw new Error('Profile vault does not match this identity');
+        }
+
+        descriptor.lastUsed = Date.now();
+        this.index.lastUsedId = descriptor.id;
+        await this._saveIndex();
+        return await this._activate(
+            descriptor,
+            decrypted.payload,
+            decrypted.key,
+            decrypted.runtimeIdentity
+        );
+    }
+
+    async unlockGuestProfile(id) {
+        const descriptor = this.index.profiles.find((profile) => profile.id === id);
+        if (!descriptor?.guest) throw new Error('Guest profile not found');
+        const vault = await this.transport.load(profileFile(id));
+        if (!validateVault(vault)) throw new Error('Guest profile vault is missing or damaged');
+        if (vault.protection !== 'guest') {
+            // The vault is authoritative. This can happen when an upgrade
+            // secured the vault but its following index write was interrupted.
+            descriptor.guest = false;
+            try {
+                await this._saveIndex();
+            } catch (error) {
+                console.warn('[Profiles] Could not repair secured profile metadata:', error);
+            }
+            const error = new Error('This profile has been secured and now requires its password');
+            error.code = 'PROFILE_PASSWORD_REQUIRED';
+            throw error;
+        }
+
+        let decrypted;
+        try {
+            decrypted = await this._decryptVault(vault, GUEST_VAULT_UNLOCK);
+        } catch {
+            throw new Error('Guest profile vault is damaged');
+        }
+        if (decrypted.payload?.identity?.publicKeyHex !== descriptor.publicKey) {
+            throw new Error('Guest profile vault does not match this identity');
         }
 
         descriptor.lastUsed = Date.now();
@@ -304,6 +392,7 @@ export class ProfileManager {
 
     async changePassword(currentPassword, newPassword) {
         if (!this.session || !this.#vaultPayload) throw new Error('No profile is unlocked');
+        if (this.session.isGuest) throw new Error('Turn the guest into a full profile before changing its password');
         this._validatePassword(newPassword);
         await this._queueVaultWrite(async () => {
             const currentVault = await this.transport.load(profileFile(this.session.profileId));
@@ -319,8 +408,44 @@ export class ProfileManager {
         return true;
     }
 
+    async upgradeGuestProfile(newPassword) {
+        if (!this.session || !this.#vaultPayload) throw new Error('No profile is unlocked');
+        const descriptor = this.index.profiles.find((profile) => profile.id === this.session.profileId);
+        if (!descriptor?.guest || !this.session.isGuest) throw new Error('The active profile is not a guest');
+        this._validatePassword(newPassword);
+
+        await this._queueVaultWrite(async () => {
+            const currentVault = await this.transport.load(profileFile(this.session.profileId));
+            if (!validateVault(currentVault) || currentVault.protection !== 'guest') {
+                throw new Error('Guest profile vault is unavailable');
+            }
+            try {
+                await this._decryptVault(currentVault, GUEST_VAULT_UNLOCK);
+            } catch {
+                throw new Error('Guest profile vault is damaged');
+            }
+
+            const encrypted = await this._encryptPayload(this.#vaultPayload, newPassword);
+            await this.transport.save(profileFile(this.session.profileId), encrypted.vault);
+            this.#vaultKey = encrypted.key;
+            descriptor.guest = false;
+            this.session.isGuest = false;
+            if (globalThis.window) globalThis.window.gridProfileSession = clone(this.session);
+            // The protected vault is the durable source of truth. If this
+            // secondary metadata write fails, startup reconciliation restores
+            // the password prompt instead of treating the identity as a guest.
+            try {
+                await this._saveIndex();
+            } catch (error) {
+                console.warn('[Profiles] Secured the guest vault; index repair deferred:', error);
+            }
+        });
+        return clone(this.session);
+    }
+
     async exportCurrentProfile() {
         if (!this.session) throw new Error('No profile is unlocked');
+        if (this.session.isGuest) throw new Error('Turn the guest into a full profile before exporting a backup');
         await this.#vaultWriteQueue;
         const descriptor = this.index.profiles.find((profile) => profile.id === this.session.profileId);
         const vault = await this.transport.load(profileFile(this.session.profileId));
@@ -340,11 +465,15 @@ export class ProfileManager {
         }
         const descriptor = normalizeDescriptor(backup.profile);
         if (!descriptor || !validateVault(backup.vault)) throw new Error('Profile backup is damaged');
+        if (descriptor.guest || backup.vault.protection === 'guest') {
+            throw new Error('Guest profiles must be upgraded before they can be imported');
+        }
         if (this.index.profiles.some((profile) => profile.id === descriptor.id || profile.publicKey === descriptor.publicKey)) {
             throw new Error('That identity is already on this machine');
         }
         descriptor.lastUsed = null;
         descriptor.legacyFiles = false;
+        descriptor.guest = false;
         await this.transport.save(profileFile(descriptor.id), backup.vault);
         this.index.profiles.push(descriptor);
         await this._saveIndex();
@@ -383,10 +512,38 @@ export class ProfileManager {
                 : null,
             profiles
         };
+        await this._reconcileProfileProtection();
     }
 
     async _saveIndex() {
         await this.transport.save(INDEX_FILE, this.index);
+    }
+
+    async _reconcileProfileProtection() {
+        const repairs = await Promise.all(this.index.profiles.map(async (descriptor) => {
+            try {
+                const vault = await this.transport.load(profileFile(descriptor.id));
+                if (!validateVault(vault)) return false;
+                const isGuest = vault.protection === 'guest';
+                if (descriptor.guest === isGuest) return false;
+                descriptor.guest = isGuest;
+                return true;
+            } catch (error) {
+                // A temporarily unavailable vault should not block the picker.
+                // unlockGuestProfile has the same mismatch recovery as a
+                // fallback when the user selects the card later.
+                console.warn('[Profiles] Could not verify profile protection metadata:', error);
+                return false;
+            }
+        }));
+        if (!repairs.some(Boolean)) return;
+        try {
+            await this._saveIndex();
+        } catch (error) {
+            // In-memory descriptors already match their vaults, so the current
+            // picker remains usable and a later launch can retry this repair.
+            console.warn('[Profiles] Could not persist repaired profile metadata:', error);
+        }
     }
 
     _readLegacyProfile() {
@@ -440,7 +597,7 @@ export class ProfileManager {
         return await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
     }
 
-    async _encryptPayload(payload, password) {
+    async _encryptPayload(payload, password, { protection = 'password' } = {}) {
         const salt = randomBytes(16);
         const iv = randomBytes(12);
         const kdf = { ...this.kdf, salt: bytesToBase64(salt) };
@@ -451,6 +608,7 @@ export class ProfileManager {
             key,
             vault: {
                 version: VAULT_VERSION,
+                protection,
                 kdf,
                 cipher: 'aes-256-gcm',
                 iv: bytesToBase64(iv),
@@ -526,6 +684,7 @@ export class ProfileManager {
             profileId: descriptor.id,
             profile: clone(payload.profile),
             legacyFiles: descriptor.legacyFiles === true,
+            isGuest: descriptor.guest === true,
             unlockedAt: Date.now()
         };
         if (globalThis.window) globalThis.window.gridProfileSession = clone(this.session);

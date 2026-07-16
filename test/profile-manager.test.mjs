@@ -14,6 +14,11 @@ const TEST_KDF = {
 class MemoryTransport {
     constructor() {
         this.files = new Map();
+        this.saveFailures = new Map();
+    }
+
+    failNextSave(filename, count = 1) {
+        this.saveFailures.set(filename, count);
     }
 
     async load(filename) {
@@ -22,6 +27,12 @@ class MemoryTransport {
     }
 
     async save(filename, content) {
+        const remaining = this.saveFailures.get(filename) || 0;
+        if (remaining > 0) {
+            if (remaining === 1) this.saveFailures.delete(filename);
+            else this.saveFailures.set(filename, remaining - 1);
+            throw new Error(`Injected save failure for ${filename}`);
+        }
         this.files.set(filename, structuredClone(content));
         return { success: true };
     }
@@ -97,6 +108,68 @@ test('profile vault encrypts identity, rejects a wrong password, and rotates pas
     );
     await manager.unlockProfile(descriptor.id, 'a newer secure password');
     assert.equal(manager._getRuntimeIdentity().publicKeyHex, runtimeIdentity.publicKeyHex);
+});
+
+test('guest profile opens without a password and upgrades in place', async () => {
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport);
+    await manager._loadIndex();
+
+    const guest = await manager.enterGuestProfile();
+    const identity = guest.profile.publicKey;
+    const descriptor = manager.getProfiles()[0];
+    const guestVault = await transport.load(ProfileFiles.profileFile(descriptor.id));
+
+    assert.equal(guest.isGuest, true);
+    assert.equal(descriptor.guest, true);
+    assert.equal(guestVault.protection, 'guest');
+    assert.ok(!JSON.stringify(guestVault).includes('privateKeyJwk'));
+    await assert.rejects(manager.exportCurrentProfile(), /full profile/);
+
+    const reopened = await manager.enterGuestProfile();
+    assert.equal(reopened.profile.publicKey, identity);
+    assert.equal(manager.getProfiles().length, 1);
+
+    const upgraded = await manager.upgradeGuestProfile('guest becomes secure');
+    const protectedVault = await transport.load(ProfileFiles.profileFile(descriptor.id));
+    assert.equal(upgraded.isGuest, false);
+    assert.equal(manager.getProfiles()[0].guest, false);
+    assert.equal(protectedVault.protection, 'password');
+    await assert.rejects(
+        manager.unlockProfile(descriptor.id, 'wrong guest password'),
+        /Incorrect password/
+    );
+    const unlocked = await manager.unlockProfile(descriptor.id, 'guest becomes secure');
+    assert.equal(unlocked.profile.publicKey, identity);
+    assert.equal(unlocked.isGuest, false);
+});
+
+test('guest upgrade recovers when the secured vault outlives a failed index write', async (t) => {
+    const warnings = [];
+    t.mock.method(console, 'warn', (...args) => warnings.push(args));
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport);
+    await manager._loadIndex();
+
+    const guest = await manager.enterGuestProfile();
+    const descriptor = manager.getProfiles()[0];
+    transport.failNextSave(ProfileFiles.INDEX_FILE);
+
+    const upgraded = await manager.upgradeGuestProfile('recoverable guest password');
+    const protectedVault = await transport.load(ProfileFiles.profileFile(descriptor.id));
+    const staleIndex = await transport.load(ProfileFiles.INDEX_FILE);
+    assert.equal(upgraded.isGuest, false);
+    assert.equal(protectedVault.protection, 'password');
+    assert.equal(staleIndex.profiles[0].guest, true);
+    assert.match(String(warnings[0]?.[0]), /index repair deferred/);
+
+    const restarted = makeManager(transport);
+    await restarted._loadIndex();
+    assert.equal(restarted.getProfiles()[0].guest, false);
+    assert.equal((await transport.load(ProfileFiles.INDEX_FILE)).profiles[0].guest, false);
+    const unlocked = await restarted.unlockProfile(descriptor.id, 'recoverable guest password');
+    assert.equal(unlocked.profile.publicKey, guest.profile.publicKey);
+    assert.equal(unlocked.isGuest, false);
 });
 
 test('legacy migration preserves identity and removes plaintext secrets only after vault verification', async () => {
