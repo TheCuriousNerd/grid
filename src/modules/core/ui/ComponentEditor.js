@@ -6,6 +6,7 @@ const ACTION_TYPES = [
     ['enable-component', 'Enable component'],
     ['disable-component', 'Disable component'],
     ['set-property', 'Set component property'],
+    ['invoke-component-action', 'Invoke component action'],
     ['emit-message', 'Emit message']
 ];
 
@@ -16,12 +17,17 @@ const COMPONENT_ACTIONS = new Set([
     ...AUDIO_ACTIONS,
     'enable-component',
     'disable-component',
-    'set-property'
+    'set-property',
+    'invoke-component-action'
 ]);
 
 const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx']);
 const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'ogg', 'oga', 'm4a', 'aac', 'flac', 'opus', 'webm']);
 const SCRIPT_EXTENSIONS = new Set(['js', 'mjs', 'cjs', 'ts']);
+const MEDIA_SCREEN_IMAGE_EXTENSIONS = new Set([
+    'apng', 'avif', 'bmp', 'gif', 'jpeg', 'jpg', 'png', 'svg', 'webp'
+]);
+const MEDIA_SCREEN_VIDEO_EXTENSIONS = new Set(['m4v', 'mov', 'mp4', 'ogv', 'webm']);
 
 function humanize(value) {
     return String(value || '')
@@ -79,6 +85,7 @@ function optionEntries(schema = {}) {
 }
 
 function fieldType(schema = {}, value) {
+    if (schema.editor === 'json' || schema.control === 'json') return 'json';
     if (schema.type === 'actions' || schema.editor === 'actions' || schema.control === 'actions') return 'actions';
     if (schema.type === 'asset' || schema.format === 'asset' || schema.editor === 'asset' || schema.control === 'asset') return 'asset';
     if (schema.type === 'enum' || schema.enum || schema.options) return 'enum';
@@ -181,7 +188,6 @@ export class ComponentEditor {
         this.addQuery = '';
         this.inlineError = null;
         this.mutationError = null;
-        this._firstRender = true;
         this._destroyed = false;
         this._timers = new Set();
         this._assetCache = null;
@@ -371,8 +377,6 @@ export class ComponentEditor {
         const allDefinitions = this._definitions(null);
         const definitionByType = new Map(allDefinitions.map((definition) => [definition.type, definition]));
         const components = this._components();
-        if (this._firstRender && components[0]?.id) this.expanded.add(components[0].id);
-        this._firstRender = false;
 
         const fragment = document.createDocumentFragment();
         if (this.intro) {
@@ -627,6 +631,14 @@ export class ComponentEditor {
             if (expanded) this.expanded.delete(component.id);
             else this.expanded.add(component.id);
             this.render();
+            // render() replaces the card DOM. Restore keyboard focus to the
+            // matching disclosure control so expanding a section does not
+            // strand focus on a detached button.
+            for (const control of this.root?.querySelectorAll?.('.ce-expand') || []) {
+                if (control.parentNode?.parentNode?.dataset?.componentId !== component.id) continue;
+                control.focus?.();
+                break;
+            }
         };
         expand.addEventListener('click', toggleExpanded);
         title.addEventListener('click', toggleExpanded);
@@ -775,6 +787,10 @@ export class ComponentEditor {
         } else if (type === 'actions') {
             field.classList.add('ce-actions-field');
             control = this._buildActionsControl(component, key, value, components);
+        } else if (type === 'json') {
+            control = this._buildJSONControl(value, (nextValue) => {
+                this._setProperty(component, key, nextValue);
+            }, schema.placeholder);
         } else if (type === 'boolean') {
             control = document.createElement('input');
             control.type = 'checkbox';
@@ -1047,6 +1063,11 @@ export class ComponentEditor {
                 ['application/javascript', 'text/javascript', 'application/typescript', 'text/typescript']
                     .includes(mime);
         }
+        if (normalized === 'media-screen') {
+            return mime === 'application/pdf' || extension === 'pdf'
+                || mime.startsWith('image/') || MEDIA_SCREEN_IMAGE_EXTENSIONS.has(extension)
+                || mime.startsWith('video/') || MEDIA_SCREEN_VIDEO_EXTENSIONS.has(extension);
+        }
         return mime.startsWith(`${normalized}/`);
     }
 
@@ -1157,7 +1178,10 @@ export class ComponentEditor {
 
         const scope = document.createElement('select');
         scope.className = 'ce-select';
-        scope.append(new Option('This object', 'self'), new Option('Object ID', 'object'));
+        scope.append(
+            new Option(this.targetKind === 'space' ? 'This space' : 'This object', 'self'),
+            new Option('Object ID', 'object')
+        );
         const usesExternalTarget = this._externalActionTargets.has(actionKey) ||
             (!!action.target?.objectId && action.target.objectId !== 'self');
         scope.value = usesExternalTarget ? 'object' : 'self';
@@ -1256,6 +1280,47 @@ export class ComponentEditor {
                 replaceAction({ value: nextValue });
             });
             addRow('Value', valueControl);
+        } else if (action.type === 'invoke-component-action') {
+            const definition = targetComponent
+                ? this._definitions().find((candidate) => candidate.type === targetComponent.type)
+                : null;
+            const availableActions = Object.entries(definition?.actions || {});
+            let actionControl;
+            if (definition && scope.value === 'self') {
+                actionControl = document.createElement('select');
+                actionControl.className = 'ce-select';
+                actionControl.appendChild(new Option(
+                    availableActions.length ? 'Choose an action' : 'No callable actions',
+                    ''
+                ));
+                for (const [name, descriptor] of availableActions) {
+                    actionControl.appendChild(new Option(
+                        descriptor?.displayName || humanize(name),
+                        name
+                    ));
+                }
+                if (action.actionName && !availableActions.some(([name]) => name === action.actionName)) {
+                    actionControl.appendChild(new Option(`${action.actionName} (missing)`, action.actionName));
+                }
+            } else {
+                actionControl = document.createElement('input');
+                actionControl.className = 'ce-input';
+                actionControl.type = 'text';
+                actionControl.placeholder = 'Action name';
+                actionControl.addEventListener('keydown', (event) => event.stopPropagation());
+            }
+            actionControl.value = action.actionName || '';
+            actionControl.disabled = this.readOnly;
+            actionControl.addEventListener('change', () => replaceAction({
+                actionName: actionControl.value.trim()
+            }));
+            addRow('Component action', actionControl);
+
+            const args = this._buildJSONControl(action.args || {}, (nextValue) => {
+                replaceAction({ args: nextValue });
+            }, '{ "state": "open" }');
+            args.disabled = this.readOnly;
+            addRow('Arguments (JSON)', args);
         } else if (action.type === 'emit-message') {
             const message = document.createElement('input');
             message.className = 'ce-input';
@@ -1269,6 +1334,32 @@ export class ComponentEditor {
         }
         card.appendChild(grid);
         return card;
+    }
+
+    _buildJSONControl(value, onChange, placeholder = '') {
+        const control = document.createElement('textarea');
+        control.className = 'ce-textarea';
+        control.rows = 4;
+        control.placeholder = placeholder || '{}';
+        try {
+            control.value = JSON.stringify(value ?? null, null, 2);
+        } catch {
+            control.value = '';
+        }
+        control.disabled = this.readOnly;
+        control.addEventListener('keydown', (event) => event.stopPropagation());
+        control.addEventListener('input', () => control.setCustomValidity?.(''));
+        control.addEventListener('change', () => {
+            try {
+                const parsed = JSON.parse(control.value);
+                control.setCustomValidity?.('');
+                onChange(parsed);
+            } catch {
+                control.setCustomValidity?.('Enter valid JSON.');
+                control.reportValidity?.();
+            }
+        });
+        return control;
     }
 
     _buildActionValueControl(value, schema, onChange) {

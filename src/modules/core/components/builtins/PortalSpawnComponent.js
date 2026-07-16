@@ -1,0 +1,281 @@
+import * as THREE from 'three';
+
+const SPAWN_SETTING_KEY = 'portalSpawnPoint';
+const MAX_COORDINATE = 1000000;
+
+function finiteNumber(value, fallback = 0, min = -MAX_COORDINATE, max = MAX_COORDINATE) {
+    const numeric = Number(value);
+    return Number.isFinite(numeric) ? THREE.MathUtils.clamp(numeric, min, max) : fallback;
+}
+
+function pointFromProperties(properties = {}) {
+    return {
+        x: finiteNumber(properties.x),
+        y: finiteNumber(properties.y),
+        z: finiteNumber(properties.z)
+    };
+}
+
+function offsetPoint(point, properties = {}) {
+    return {
+        x: point.x + finiteNumber(properties.offsetX),
+        y: point.y + finiteNumber(properties.offsetY),
+        z: point.z + finiteNumber(properties.offsetZ)
+    };
+}
+
+function getObjectWorldPosition(object) {
+    if (object?.mesh?.getWorldPosition) {
+        object.mesh.updateMatrixWorld?.(true);
+        const point = object.mesh.getWorldPosition(new THREE.Vector3());
+        return { x: point.x, y: point.y, z: point.z };
+    }
+    if (!object?.position) return null;
+    const point = {
+        x: Number(object.position.x),
+        y: Number(object.position.y),
+        z: Number(object.position.z)
+    };
+    return Object.values(point).every(Number.isFinite) ? point : null;
+}
+
+function currentUserKey(grid) {
+    return grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
+}
+
+export function isOwnedPortalLayer(grid, layerId) {
+    const id = Number(layerId);
+    if (!Number.isSafeInteger(id) || id < 0) return false;
+    const userKey = currentUserKey(grid);
+    const info = grid.modules.get('core.spaces')?.api?.getLayerInfo?.(id);
+    return !!userKey && info?.owner === userKey;
+}
+
+/** Move only the local camera. Portal activation never mutates world entities. */
+export function teleportSceneCamera(scene, destination) {
+    const camera = scene?.camera;
+    const position = destination?.position;
+    if (!camera?.position || ![position?.x, position?.y, position?.z].every(Number.isFinite)) {
+        return false;
+    }
+    camera.position.set(position.x, position.y, position.z);
+
+    const yaw = Number(destination?.yaw);
+    if (Number.isFinite(yaw) && camera.quaternion) {
+        const orientation = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
+        orientation.y = THREE.MathUtils.degToRad(yaw);
+        camera.quaternion.setFromEuler(orientation);
+    }
+    camera.updateMatrixWorld?.(true);
+    scene.api?.resetMovement?.();
+    if (scene.freeLookDelta) {
+        scene.freeLookDelta.x = 0;
+        scene.freeLookDelta.y = 0;
+    }
+    return true;
+}
+
+export class PortalSpawnComponentRuntime {
+    constructor(context) {
+        this.context = context;
+        this.destroyed = false;
+    }
+
+    start() {
+        if (!this.context.object) throw new Error('Portal / Spawn Point requires an object host');
+    }
+
+    async handleEvent(eventName) {
+        const component = this.context.getComponent();
+        if (eventName !== 'interact' || component?.properties?.activateOnInteract === false) {
+            return false;
+        }
+        return await this.activate();
+    }
+
+    _properties() {
+        return this.context.getComponent()?.properties || {};
+    }
+
+    _resolveObjectDestination(properties) {
+        const requestedId = String(properties.targetObjectId || '').trim();
+        const objectId = requestedId === 'self' ? this.context.object?.id : requestedId;
+        if (!objectId) return null;
+        const spaces = this.context.grid.modules.get('core.spaces');
+        const activeIds = spaces?.api?.getActiveEntityIds?.();
+        if (activeIds instanceof Set && !activeIds.has(objectId)) return null;
+        const object = this.context.grid.modules.get('core.entities')?.api?.get?.(objectId);
+        const point = getObjectWorldPosition(object);
+        return point ? offsetPoint(point, properties) : null;
+    }
+
+    _resolveConfiguredDestination({ requireOwnedLayer = false } = {}) {
+        const properties = this._properties();
+        const spaces = this.context.grid.modules.get('core.spaces');
+        const mode = ['object', 'layer'].includes(properties.targetMode)
+            ? properties.targetMode
+            : 'coordinates';
+        let layerId = Number(spaces?.api?.getActiveLayer?.());
+        let position;
+
+        if (mode === 'object') {
+            position = this._resolveObjectDestination(properties);
+        } else {
+            position = offsetPoint(pointFromProperties(properties), properties);
+            if (mode === 'layer') layerId = Number(properties.targetLayer);
+        }
+        if (!position || !Object.values(position).every(Number.isFinite)) return null;
+        if (!Number.isSafeInteger(layerId)) return null;
+        if ((mode === 'layer' || requireOwnedLayer)
+            && !isOwnedPortalLayer(this.context.grid, layerId)) return null;
+        return {
+            layerId,
+            position,
+            yaw: finiteNumber(properties.yaw, 0, -36000, 36000)
+        };
+    }
+
+    async _activateDestination(destination) {
+        if (!destination || this.destroyed) return false;
+        const spaces = this.context.grid.modules.get('core.spaces');
+        const activeLayer = Number(spaces?.api?.getActiveLayer?.());
+        if (destination.layerId !== activeLayer) {
+            if (!isOwnedPortalLayer(this.context.grid, destination.layerId)) return false;
+            const switched = await spaces?.api?.switchLayer?.(destination.layerId);
+            if (!switched) return false;
+            // The successful switch intentionally destroys runtimes from the
+            // previous layer, including this portal. Finish the user-started
+            // navigation against the live scene rather than treating that
+            // expected teardown as cancellation.
+        }
+        const scene = this.context.grid.modules.get('core.scene');
+        return teleportSceneCamera(scene, destination);
+    }
+
+    async activate() {
+        const destination = this._resolveConfiguredDestination();
+        if (!destination) return false;
+        if (this._properties().targetMode === 'layer'
+            && !isOwnedPortalLayer(this.context.grid, destination.layerId)) return false;
+        return await this._activateDestination(destination);
+    }
+
+    async setSpawn() {
+        // A spawn is a durable local preference. Only a layer owned by the
+        // current user may be persisted, even if a visitor can activate a
+        // coordinate-only portal in the space they are viewing.
+        const destination = this._resolveConfiguredDestination({ requireOwnedLayer: true });
+        if (!destination || this.destroyed) return false;
+        const storage = this.context.grid.modules.get('core.storage')?.api;
+        if (!storage?.setUserSetting) return false;
+        return await storage.setUserSetting(SPAWN_SETTING_KEY, destination) === true;
+    }
+
+    async returnToSpawn() {
+        const storage = this.context.grid.modules.get('core.storage')?.api;
+        if (!storage?.getUserSettings || this.destroyed) return false;
+        const settings = await storage.getUserSettings();
+        const raw = settings?.[SPAWN_SETTING_KEY];
+        const destination = {
+            layerId: Number(raw?.layerId),
+            position: {
+                x: Number(raw?.position?.x),
+                y: Number(raw?.position?.y),
+                z: Number(raw?.position?.z)
+            },
+            yaw: Number(raw?.yaw)
+        };
+        if (!Number.isSafeInteger(destination.layerId)
+            || !Object.values(destination.position).every(Number.isFinite)
+            || !Number.isFinite(destination.yaw)
+            || !isOwnedPortalLayer(this.context.grid, destination.layerId)) return false;
+        return await this._activateDestination(destination);
+    }
+
+    destroy() {
+        this.destroyed = true;
+    }
+}
+
+export function createPortalSpawnComponentDefinition() {
+    return {
+        type: 'portal-spawn',
+        version: 1,
+        displayName: 'Portal / Spawn Point',
+        description: 'Teleports the local user to coordinates, an object, or one of their owned layers.',
+        category: 'Navigation',
+        targets: ['object'],
+        allowMultiple: true,
+        defaultProperties: {
+            targetMode: 'coordinates',
+            targetObjectId: '',
+            targetLayer: 0,
+            x: 0,
+            y: 0,
+            z: 0,
+            offsetX: 0,
+            offsetY: 0,
+            offsetZ: 0,
+            yaw: 0,
+            activateOnInteract: true,
+            prompt: 'Enter portal'
+        },
+        propertySchema: {
+            targetMode: {
+                type: 'enum', label: 'Destination',
+                options: [
+                    { value: 'coordinates', label: 'Local coordinates' },
+                    { value: 'object', label: 'Object' },
+                    { value: 'layer', label: 'Owned layer' }
+                ]
+            },
+            targetObjectId: {
+                type: 'string', label: 'Target object ID', placeholder: 'Object UUID or self',
+                visibleWhen: { property: 'targetMode', equals: 'object' }
+            },
+            targetLayer: {
+                type: 'integer', label: 'Owned layer ID', min: 0, max: 1000000, step: 1,
+                visibleWhen: { property: 'targetMode', equals: 'layer' }
+            },
+            x: {
+                type: 'number', label: 'Arrival X', min: -MAX_COORDINATE, max: MAX_COORDINATE, step: 0.1,
+                visibleWhen: { property: 'targetMode', oneOf: ['coordinates', 'layer'] }
+            },
+            y: {
+                type: 'number', label: 'Arrival Y', min: -MAX_COORDINATE, max: MAX_COORDINATE, step: 0.1,
+                visibleWhen: { property: 'targetMode', oneOf: ['coordinates', 'layer'] }
+            },
+            z: {
+                type: 'number', label: 'Arrival Z', min: -MAX_COORDINATE, max: MAX_COORDINATE, step: 0.1,
+                visibleWhen: { property: 'targetMode', oneOf: ['coordinates', 'layer'] }
+            },
+            offsetX: { type: 'number', label: 'Arrival offset X', min: -MAX_COORDINATE, max: MAX_COORDINATE, step: 0.1 },
+            offsetY: { type: 'number', label: 'Arrival offset Y', min: -MAX_COORDINATE, max: MAX_COORDINATE, step: 0.1 },
+            offsetZ: { type: 'number', label: 'Arrival offset Z', min: -MAX_COORDINATE, max: MAX_COORDINATE, step: 0.1 },
+            yaw: { type: 'number', label: 'Arrival yaw degrees', min: -36000, max: 36000, step: 1 },
+            activateOnInteract: {
+                type: 'boolean', label: 'Activate on interaction',
+                description: 'Makes this component itself provide the object interaction.'
+            },
+            prompt: {
+                type: 'string', label: 'Interaction label', placeholder: 'Enter portal',
+                visibleWhen: { property: 'activateOnInteract', equals: true }
+            }
+        },
+        actions: {
+            activate: {
+                displayName: 'Activate portal',
+                execute: (runtime) => runtime.activate()
+            },
+            'set-spawn': {
+                displayName: 'Set as spawn point',
+                execute: (runtime) => runtime.setSpawn()
+            },
+            'return-to-spawn': {
+                displayName: 'Return to saved spawn',
+                execute: (runtime) => runtime.returnToSpawn()
+            }
+        },
+        createRuntime: (context) => new PortalSpawnComponentRuntime(context)
+    };
+}

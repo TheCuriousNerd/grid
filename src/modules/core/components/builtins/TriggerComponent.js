@@ -1,4 +1,4 @@
-const SUPPORTED_ACTIONS = new Set([
+export const SUPPORTED_TRIGGER_ACTIONS = new Set([
     'play-audio',
     'pause-audio',
     'stop-audio',
@@ -6,42 +6,35 @@ const SUPPORTED_ACTIONS = new Set([
     'enable-component',
     'disable-component',
     'set-property',
+    'invoke-component-action',
     'emit-message'
 ]);
 
-export class TriggerComponentRuntime {
-    constructor(context) {
-        this.context = context;
-    }
-
-    async handleEvent(eventName, event) {
-        const component = this.context.getComponent();
-        if ((component.properties.event || 'interact') !== eventName) return false;
-        for (const action of component.properties.actions || []) {
-            // Preserve authored order. An asynchronous play or property action
-            // completes before the next operation observes its result.
-            await this.context.manager.executeTriggerAction(
-                this.context.host,
-                action,
-                { ...event, componentId: component.id }
-            );
-        }
-        return true;
-    }
+function isRecord(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function validateTrigger(component) {
+/**
+ * Validate one of the serializable action lists shared by Trigger, Timer /
+ * Sequence, and State Machine. Keeping the operation contract in one place
+ * prevents a newly added no-code source from accepting actions that the
+ * runtime will later reject.
+ */
+export function validateComponentActions(actions, pathPrefix = 'properties.actions') {
     const errors = [];
-    for (const [index, action] of (component.properties?.actions || []).entries()) {
-        const path = `properties.actions.${index}`;
-        if (!action || typeof action !== 'object' || Array.isArray(action)) {
+    if (!Array.isArray(actions)) {
+        return [{ path: pathPrefix, message: 'Actions must be a list' }];
+    }
+    for (const [index, action] of actions.entries()) {
+        const path = `${pathPrefix}.${index}`;
+        if (!isRecord(action)) {
             errors.push({ path, message: `Action ${index + 1} must be an object` });
             continue;
         }
-        if (!SUPPORTED_ACTIONS.has(action.type)) {
+        if (!SUPPORTED_TRIGGER_ACTIONS.has(action.type)) {
             errors.push({ path: `${path}.type`, message: `Action ${index + 1} has an unsupported operation` });
         }
-        if (!action.target || typeof action.target !== 'object' || Array.isArray(action.target)) {
+        if (!isRecord(action.target)) {
             errors.push({ path: `${path}.target`, message: `Action ${index + 1} requires a target` });
             continue;
         }
@@ -55,12 +48,69 @@ function validateTrigger(component) {
             (typeof action.property !== 'string' || !action.property.trim())) {
             errors.push({ path: `${path}.property`, message: `Action ${index + 1} requires a property name` });
         }
+        if (action.type === 'invoke-component-action') {
+            if (typeof action.actionName !== 'string' || !action.actionName.trim()) {
+                errors.push({
+                    path: `${path}.actionName`,
+                    message: `Action ${index + 1} requires a component action name`
+                });
+            }
+            if (action.args !== undefined && !isRecord(action.args)) {
+                errors.push({
+                    path: `${path}.args`,
+                    message: `Action ${index + 1} arguments must be a JSON object`
+                });
+            }
+        }
         if (action.type === 'emit-message' &&
             (typeof action.message !== 'string' || !action.message.trim())) {
             errors.push({ path: `${path}.message`, message: `Action ${index + 1} requires a message name` });
         }
     }
     return errors;
+}
+
+export class TriggerComponentRuntime {
+    constructor(context) {
+        this.context = context;
+        this.destroyed = false;
+        this.sequenceGeneration = 0;
+    }
+
+    async handleEvent(eventName, event) {
+        if (this.destroyed) return false;
+        const component = this.context.getComponent();
+        if ((component.properties.event || 'interact') !== eventName) return false;
+        const generation = this.sequenceGeneration;
+        for (const action of component.properties.actions || []) {
+            if (this.destroyed || generation !== this.sequenceGeneration) return false;
+            // Preserve authored order. An asynchronous play or property action
+            // completes before the next operation observes its result.
+            await this.context.manager.executeTriggerAction(
+                this.context.host,
+                action,
+                { ...event, componentId: component.id }
+            );
+            if (this.destroyed || generation !== this.sequenceGeneration) return false;
+        }
+        return true;
+    }
+
+    update() {
+        // A configuration edit supersedes every in-flight sequence. The action
+        // already being awaited may finish, but no stale authored action runs
+        // against the replacement configuration afterward.
+        this.sequenceGeneration++;
+    }
+
+    destroy() {
+        this.destroyed = true;
+        this.sequenceGeneration++;
+    }
+}
+
+function validateTrigger(component) {
+    return validateComponentActions(component.properties?.actions || []);
 }
 
 export function createTriggerComponentDefinition() {
@@ -82,7 +132,9 @@ export function createTriggerComponentDefinition() {
                 label: 'When',
                 options: [
                     { value: 'interact', label: 'Object is interacted with' },
-                    { value: 'message', label: 'Message received' }
+                    { value: 'message', label: 'Message received' },
+                    { value: 'enter', label: 'Local player enters a Trigger Volume' },
+                    { value: 'exit', label: 'Local player exits a Trigger Volume' }
                 ]
             },
             prompt: {
@@ -95,7 +147,7 @@ export function createTriggerComponentDefinition() {
             actions: {
                 type: 'actions',
                 label: 'Actions',
-                supportedActions: [...SUPPORTED_ACTIONS]
+                supportedActions: [...SUPPORTED_TRIGGER_ACTIONS]
             }
         },
         validate: validateTrigger,

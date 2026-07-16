@@ -145,6 +145,7 @@ class FakeDocument {
 function createHarness(t) {
     const previousDocument = globalThis.document;
     const previousWindow = globalThis.window;
+    const previousElement = globalThis.Element;
     const document = new FakeDocument();
     const window = {
         innerWidth: 1280,
@@ -154,6 +155,7 @@ function createHarness(t) {
     };
     globalThis.document = document;
     globalThis.window = window;
+    globalThis.Element = FakeElement;
 
     const listeners = new Map();
     const grid = {
@@ -178,6 +180,8 @@ function createHarness(t) {
         else globalThis.document = previousDocument;
         if (previousWindow === undefined) delete globalThis.window;
         else globalThis.window = previousWindow;
+        if (previousElement === undefined) delete globalThis.Element;
+        else globalThis.Element = previousElement;
     });
 
     return { document, grid, manager };
@@ -203,6 +207,124 @@ test('placed-window wheel controls receive their own wheel gesture', (t) => {
 
     assert.equal(prevented, 1);
     assert.equal(stopped, 0);
+});
+
+test('interactive world surfaces consume Chromium-misdirected wheel input without a placed window', (t) => {
+    const { document, manager } = createHarness(t);
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= new THREE.Scene();
+        manager.cssRenderer ||= { render() {}, domElement: { remove() {} } };
+    };
+    const frame = document.createElement('div');
+    const iframe = document.createElement('iframe');
+    frame.appendChild(iframe);
+    const surface = manager.createWorldSurface({
+        element: frame,
+        anchor: new THREE.Object3D(),
+        interactive: true
+    });
+    document.elementFromPoint = () => iframe;
+    let prevented = 0;
+    let stopped = 0;
+    const wheel = () => manager._onGlobalWheel({
+        clientX: 20,
+        clientY: 20,
+        deltaY: 100,
+        preventDefault: () => { prevented += 1; },
+        stopPropagation: () => { stopped += 1; }
+    });
+
+    wheel();
+
+    assert.equal(prevented, 1);
+    assert.equal(stopped, 1);
+
+    surface.setInteractive(false);
+    wheel();
+
+    assert.equal(prevented, 1, 'non-interactive surfaces remain transparent to wheel input');
+    assert.equal(stopped, 1, 'non-interactive surfaces do not block world input');
+});
+
+test('a locked placed-window title bar reaches the entity drag funnel without starting a drag', (t) => {
+    const { document, grid, manager } = createHarness(t);
+    const entity = {
+        id: 'locked-window-anchor',
+        type: 'core:window',
+        data: { movementLocked: true }
+    };
+    grid.modules.get = (id) => id === 'core.entities'
+        ? { api: { get: (entityId) => entityId === entity.id ? entity : null } }
+        : null;
+
+    const interactions = new WorldInteractions(grid, manager);
+    interactions.init();
+    let funnelCalls = 0;
+    const onEntityMouseDown = interactions._onEntityMouseDown.bind(interactions);
+    interactions._onEntityMouseDown = (payload) => {
+        funnelCalls++;
+        return onEntityMouseDown(payload);
+    };
+
+    const win = manager.create({
+        title: 'Locked placed window',
+        content: document.createElement('div')
+    });
+    win.entityId = entity.id;
+    const header = win.header;
+    let prevented = 0;
+    header.dispatch('mousedown', {
+        button: 0,
+        clientX: 80,
+        clientY: 90,
+        preventDefault: () => { prevented++; },
+        target: header
+    });
+
+    assert.equal(prevented, 1);
+    assert.equal(funnelCalls, 1);
+    assert.equal(interactions.dragState, null);
+    interactions.destroy();
+});
+
+test('managed world surfaces follow Three.js anchors and clean up idempotently', (t) => {
+    const { document, manager } = createHarness(t);
+    // CSS3DRenderer itself needs a full browser DOM. The surface contract is
+    // exercised here with the same Three.js scene object it manages at run
+    // time, while leaving renderer construction to the browser/build checks.
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= new THREE.Scene();
+        manager.cssRenderer ||= { render() {}, domElement: { remove() {} } };
+    };
+    const parent = new THREE.Group();
+    parent.position.set(4, 5, 6);
+    parent.rotation.set(0.3, 0.6, -0.2);
+    parent.scale.set(2, 3, 4);
+    const anchor = new THREE.Object3D();
+    anchor.position.set(1, 2, 3);
+    anchor.rotation.set(-0.4, 0.2, 0.5);
+    anchor.scale.set(0.01, 0.02, 0.01);
+    parent.add(anchor);
+    parent.updateMatrixWorld(true);
+    const element = document.createElement('iframe');
+
+    const surface = manager.createWorldSurface({ element, anchor, interactive: false });
+    assert.equal(manager.worldSurfaces.has(surface), true);
+    assert.equal(surface.interactive, false);
+    assert.deepEqual(surface.cssObj.matrix.elements, anchor.matrixWorld.elements,
+        'the CSS surface preserves the full world matrix, including parent shear');
+    assert.equal(surface.cssObj.matrixAutoUpdate, false);
+    assert.equal(element.style.pointerEvents, 'none');
+    assert.equal(element.style.backfaceVisibility, 'hidden');
+
+    assert.equal(surface.setInteractive(true), true);
+    assert.equal(surface.interactive, true);
+    assert.equal(element.style.pointerEvents, 'auto');
+    assert.equal(surface.setDoubleSided(true), true);
+    assert.equal(element.style.backfaceVisibility, 'visible');
+    assert.equal(surface.destroy(), true);
+    assert.equal(surface.destroy(), false);
+    assert.equal(manager.worldSurfaces.size, 0);
 });
 
 test('minimize creates a standalone bottom box and restore reopens the window', (t) => {
@@ -652,6 +774,44 @@ test('placing a window hides minimize until it returns to the desktop', (t) => {
 
     manager._restoreTo2D(win);
     assert.equal(win.minimizeBtn.hidden, false);
+    assert.equal(win.entityId, null);
+});
+
+test('closing a window during async placement removes the late anchor', async (t) => {
+    const { grid, manager } = createHarness(t);
+    const win = manager.create({
+        title: 'Preview',
+        kind: 'file-viewer',
+        params: { entityId: 'file-1' }
+    });
+    win.el.getBoundingClientRect = () => ({ width: 480, height: 520 });
+
+    let finishSpawn;
+    const removed = [];
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(0, 2, 5);
+    camera.lookAt(0, 1, 0);
+    camera.updateMatrixWorld(true);
+    const entities = {
+        api: {
+            spawn: async () => await new Promise((resolve) => { finishSpawn = resolve; }),
+            remove: (id) => { removed.push(id); return true; }
+        }
+    };
+    grid.modules.get = (id) => {
+        if (id === 'core.scene') return { camera };
+        if (id === 'core.entities') return entities;
+        if (id === 'core.ui') return { api: { showNotification() {} } };
+        return null;
+    };
+
+    const placement = manager._toggle3D(win);
+    win.close();
+    finishSpawn({ id: 'late-window-anchor' });
+    await placement;
+
+    assert.deepEqual(removed, ['late-window-anchor']);
+    assert.equal(manager.windows.has(win), false);
     assert.equal(win.entityId, null);
 });
 

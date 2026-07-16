@@ -32,6 +32,8 @@ export default {
         this.api.resetBindings = this.api.resetBindings.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
+        this.api.onSuppressedKeyDown = this.api.onSuppressedKeyDown.bind(this);
+        this.api.offSuppressedKeyDown = this.api.offSuppressedKeyDown.bind(this);
         this.api.getBindings = this.api.getBindings.bind(this);
         this.api.onRightClick = this.api.onRightClick.bind(this);
         this.api.offRightClick = this.api.offRightClick.bind(this);
@@ -113,6 +115,14 @@ export default {
 
         off(action, callback) {
             this.controller.off(action, callback);
+        },
+
+        onSuppressedKeyDown(callback) {
+            this.controller.onSuppressedKeyDown(callback);
+        },
+
+        offSuppressedKeyDown(callback) {
+            this.controller.offSuppressedKeyDown(callback);
         },
 
         getBindings() {

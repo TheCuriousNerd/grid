@@ -1,4 +1,5 @@
 import { normalizeAnimationSpeed } from '../files/FileTypeSupport.js';
+import { normalizeObjectRotationSpeed } from '../entities/Entity.js';
 
 // Special layer IDs.
 const PLAZA_LAYER = -1;
@@ -750,6 +751,18 @@ export class SpaceManager {
         if (!info || layerId < 0 || !trimmed) return false;
 
         info.name = trimmed.slice(0, 40);
+        // Inactive layers are restored from persistedState before the
+        // debounced disk write runs. Keep that in-memory snapshot in sync so
+        // switching layers immediately after a rename cannot restore the old
+        // name over the live metadata.
+        const persisted = this._getPersistedLayerSnapshot(layerId);
+        if (persisted) {
+            persisted.layerInfo = {
+                ...(persisted.layerInfo || {}),
+                ...info,
+                id: layerId
+            };
+        }
         this.grid.modules.emit('layer:renamed', { layerId, name: info.name });
         this._schedulePersist();
         return true;
@@ -1327,6 +1340,18 @@ export class SpaceManager {
         if (includeComponents && Array.isArray(entity?.data?.components)) {
             patch.components = this._cloneComponentRecords(entity.data.components, []);
         }
+        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'animate')) {
+            patch.animate = entity.data.animate === true;
+        }
+        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'rotate')) {
+            patch.rotate = entity.data.rotate === true;
+        }
+        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'rotationSpeed')) {
+            patch.rotationSpeed = normalizeObjectRotationSpeed(entity.data.rotationSpeed);
+        }
+        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'movementLocked')) {
+            patch.movementLocked = entity.data.movementLocked === true;
+        }
 
         if (entity?.type === 'core:directory') {
             patch.directoryChildren = JSON.parse(JSON.stringify(
@@ -1366,6 +1391,26 @@ export class SpaceManager {
             if (live === entity) {
                 this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity.id);
             }
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'animate')
+            && typeof properties.animate === 'boolean') {
+            entity.data.animate = properties.animate;
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'rotate')
+            && typeof properties.rotate === 'boolean') {
+            entity.data.rotate = properties.rotate;
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'rotationSpeed')
+            && Number.isFinite(Number(properties.rotationSpeed))) {
+            entity.data.rotationSpeed = normalizeObjectRotationSpeed(properties.rotationSpeed);
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'movementLocked')
+            && typeof properties.movementLocked === 'boolean') {
+            entity.data.movementLocked = properties.movementLocked;
             applied = true;
         }
 
@@ -2161,7 +2206,12 @@ export class SpaceManager {
             if (persisted) {
                 return {
                     spaceId: persisted.spaceId || null,
-                    layerInfo: persisted.layerInfo || null,
+                    // Metadata can change while a layer is unloaded (for
+                    // example, Space Map allows renaming inactive layers).
+                    // Keep the persisted world content, but prefer the live
+                    // metadata map so the next write does not resurrect the
+                    // stale persisted name.
+                    layerInfo: this.layerInfo.get(layerId) || persisted.layerInfo || null,
                     components: this._cloneComponentRecords(persisted.components, []),
                     entities: Array.isArray(persisted.entities) ? persisted.entities : []
                 };
@@ -2809,11 +2859,18 @@ export class SpaceManager {
                 this._applyEntityPropertyPatch(target, delta.properties);
             } else {
                 // Baseline entity from the space definition — keep a transform override.
+                const previous = state.overrides[delta.entityId] || {};
+                const properties = delta.properties === undefined
+                    ? previous.properties
+                    : {
+                        ...(previous.properties || {}),
+                        ...delta.properties
+                    };
                 state.overrides[delta.entityId] = {
-                    position: delta.position || state.overrides[delta.entityId]?.position,
-                    rotation: delta.rotation || state.overrides[delta.entityId]?.rotation,
-                    scale: delta.scale || state.overrides[delta.entityId]?.scale,
-                    properties: delta.properties || state.overrides[delta.entityId]?.properties
+                    position: delta.position || previous.position,
+                    rotation: delta.rotation || previous.rotation,
+                    scale: delta.scale || previous.scale,
+                    properties
                 };
             }
         } else {

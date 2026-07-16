@@ -3,10 +3,18 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 
 import SceneModule, {
+    createSceneGridFloorMaterials,
     DEFAULT_SCENE_BACKGROUND_COLOR,
+    DEFAULT_SCENE_GRID,
     DEFAULT_SCENE_LIGHTING,
+    DEFAULT_WALK_EYE_HEIGHT,
     normalizeSceneColor,
-    normalizeSceneLighting
+    normalizeSceneGrid,
+    normalizeSceneLighting,
+    resolveWalkRuntimeState,
+    WALK_GRAVITY,
+    WALK_JUMP_SPEED,
+    WALK_MAX_PHYSICS_DELTA
 } from '../src/modules/core/scene/index.js';
 
 function createHarness() {
@@ -25,17 +33,132 @@ function createHarness() {
         lighting.directionalPosition.y,
         lighting.directionalPosition.z
     );
+    const gridHelper = new THREE.GridHelper(
+        100,
+        100,
+        DEFAULT_SCENE_GRID.centerLineColor,
+        DEFAULT_SCENE_GRID.gridLineColor
+    );
+    const floorGeometry = new THREE.PlaneGeometry(100, 100);
+    const floorMaterials = createSceneGridFloorMaterials();
+    const gridFloorBackground = new THREE.Mesh(floorGeometry, floorMaterials.background);
+    const gridFloorTexture = new THREE.Mesh(floorGeometry, floorMaterials.texture);
+    gridFloorBackground.visible = false;
+    gridFloorTexture.visible = false;
     return {
         scene: new THREE.Scene(),
         hemisphereLight,
         directionalLight,
+        gridHelper,
+        gridFloorGeometry: floorGeometry,
+        gridFloorBackground,
+        gridFloorTexture,
         _lightingOwner: null,
-        _backgroundOwner: null
+        _backgroundOwner: null,
+        _gridOwner: null
     };
 }
 
 function colorHex(color) {
     return `#${color.getHexString()}`;
+}
+
+function gridVertexColor(gridHelper, index) {
+    return colorHex(new THREE.Color().fromBufferAttribute(
+        gridHelper.geometry.getAttribute('color'),
+        index
+    ));
+}
+
+function createWalkHarness({ walkMode = false, y = DEFAULT_WALK_EYE_HEIGHT } = {}) {
+    const keys = {
+        forward: false,
+        backward: false,
+        left: false,
+        right: false,
+        up: false,
+        down: false,
+        sprint: false,
+        rotateLeft: false,
+        rotateRight: false
+    };
+    const actionListeners = new Map();
+    const suppressedKeyDownListeners = new Set();
+    const inputApi = {
+        on(action, handler) {
+            if (!actionListeners.has(action)) actionListeners.set(action, new Set());
+            actionListeners.get(action).add(handler);
+        },
+        off(action, handler) {
+            actionListeners.get(action)?.delete(handler);
+        },
+        onSuppressedKeyDown(handler) {
+            suppressedKeyDownListeners.add(handler);
+        },
+        offSuppressedKeyDown(handler) {
+            suppressedKeyDownListeners.delete(handler);
+        }
+    };
+    const input = {
+        api: inputApi,
+        getKeys: () => keys,
+        getMouseDelta: () => ({ x: 0, y: 0 })
+    };
+    const storageWrites = [];
+    const emitted = [];
+    const modules = new Map([
+        ['core.input', input],
+        ['core.storage', { api: {
+            setUserSetting: (key, value) => storageWrites.push({ key, value })
+        } }]
+    ]);
+    const grid = { modules: {
+        has: (id) => modules.has(id),
+        get: (id) => modules.get(id) || null,
+        emit: (event, payload) => emitted.push({ event, payload })
+    } };
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(0, y, 0);
+    camera.updateMatrixWorld(true);
+    const scene = {
+        grid,
+        camera,
+        cameraMode: 'first',
+        thirdPersonDistance: 4,
+        walkMode,
+        walkGrounded: walkMode && y === DEFAULT_WALK_EYE_HEIGHT,
+        walkVerticalVelocity: 0,
+        velocity: new THREE.Vector3(),
+        moveSpeed: 6,
+        sprintMultiplier: 2.5,
+        rotateSpeed: 1.5,
+        lookSpeed: 0.005,
+        freeLookDelta: { x: 0, y: 0 },
+        _lastWalkUpTapAt: null,
+        _lastWalkUpTapCode: null,
+        _walkSettingTouched: false,
+        _restoringWalkPreference: false
+    };
+    scene._resetWalkTapGesture = SceneModule._resetWalkTapGesture.bind(scene);
+    scene._updateWalkVertical = SceneModule._updateWalkVertical.bind(scene);
+    scene._onWalkUpAction = SceneModule._onWalkUpAction.bind(scene);
+    scene.api = {
+        getWalkMode: SceneModule.api.getWalkMode.bind(scene),
+        setWalkMode: SceneModule.api.setWalkMode.bind(scene),
+        toggleWalkMode: SceneModule.api.toggleWalkMode.bind(scene),
+        resetMovement: SceneModule.api.resetMovement.bind(scene),
+        getPlayerPose: SceneModule.api.getPlayerPose.bind(scene)
+    };
+    return {
+        scene,
+        keys,
+        inputApi,
+        actionListeners,
+        suppressedKeyDownListeners,
+        storageWrites,
+        emitted,
+        handleInput: (deltaTime) => SceneModule.handleInput.call(scene, deltaTime)
+    };
 }
 
 test('scene environment defaults preserve the legacy background and lights', () => {
@@ -49,6 +172,40 @@ test('scene environment defaults preserve the legacy background and lights', () 
         directionalPosition: { x: 8, y: 14, z: 6 }
     });
     assert.deepEqual(normalizeSceneLighting(), DEFAULT_SCENE_LIGHTING);
+    assert.deepEqual(DEFAULT_SCENE_GRID, {
+        showGrid: true,
+        centerLineColor: '#444444',
+        gridLineColor: '#222222',
+        showBackground: false,
+        backgroundColor: '#111111'
+    });
+    assert.deepEqual(normalizeSceneGrid(), DEFAULT_SCENE_GRID);
+});
+
+test('grid floor materials use deterministic depth-safe coplanar layering', () => {
+    const gridHelper = new THREE.GridHelper(100, 100);
+    const { background, texture } = createSceneGridFloorMaterials();
+
+    assert.equal(gridHelper.material.depthTest, true);
+    assert.equal(gridHelper.material.depthWrite, true);
+    assert.equal(gridHelper.material.polygonOffset, false);
+    assert.equal(texture.depthTest, true);
+    assert.equal(texture.depthWrite, true);
+    assert.equal(texture.polygonOffset, true);
+    assert.equal(texture.polygonOffsetFactor, 1);
+    assert.equal(texture.polygonOffsetUnits, 1);
+    assert.equal(background.depthTest, true);
+    assert.equal(background.depthWrite, true);
+    assert.equal(background.polygonOffset, true);
+    assert.equal(background.polygonOffsetFactor, 2);
+    assert.equal(background.polygonOffsetUnits, 2);
+    assert.ok(background.polygonOffsetFactor > texture.polygonOffsetFactor,
+        'the opaque underlay is pushed behind the texture and unoffset grid lines');
+
+    gridHelper.geometry.dispose();
+    gridHelper.material.dispose();
+    background.dispose();
+    texture.dispose();
 });
 test('scene lighting normalization accepts safe inputs and contains invalid values', () => {
     assert.equal(normalizeSceneColor('#abc'), '#aabbcc');
@@ -71,6 +228,26 @@ test('scene lighting normalization accepts safe inputs and contains invalid valu
         directionalIntensity: DEFAULT_SCENE_LIGHTING.directionalIntensity,
         directionalPosition: { x: 3.5, y: 14, z: 10000 }
     });
+
+    assert.deepEqual(normalizeSceneGrid({
+        showGrid: false,
+        centerLineColor: '#abc',
+        gridLineColor: 0x123456,
+        showBackground: true,
+        backgroundColor: '#fedcba'
+    }), {
+        showGrid: false,
+        centerLineColor: '#aabbcc',
+        gridLineColor: '#123456',
+        showBackground: true,
+        backgroundColor: '#fedcba'
+    });
+    assert.deepEqual(normalizeSceneGrid({
+        showGrid: null,
+        centerLineColor: 'invalid',
+        showBackground: 'yes',
+        backgroundColor: Infinity
+    }), DEFAULT_SCENE_GRID, 'invalid values fall back to the legacy appearance');
 });
 
 test('lighting ownership prevents stale cleanup from resetting a newer runtime', () => {
@@ -141,4 +318,332 @@ test('background ownership supports fallback then borrowed texture without dispo
     assert.equal(SceneModule.api.resetBackground.call(scene, newOwner), true);
     assert.equal(colorHex(scene.scene.background), DEFAULT_SCENE_BACKGROUND_COLOR);
     assert.equal(disposeCalls, 0, 'the scene borrows textures and must not dispose them');
+});
+
+test('grid ownership composes lines, underlay, and a borrowed texture and rejects stale cleanup', () => {
+    const scene = createHarness();
+    const oldOwner = Symbol('old grid runtime');
+    const newOwner = Symbol('new grid runtime');
+    const texture = new THREE.Texture();
+    let disposeCalls = 0;
+    texture.dispose = () => { disposeCalls++; };
+
+    assert.equal(SceneModule.api.applyGridAppearance.call(scene, oldOwner, {
+        showGrid: false,
+        centerLineColor: '#fedcba',
+        gridLineColor: '#abcdef',
+        showBackground: true,
+        backgroundColor: '#123456',
+        texture
+    }), true);
+    assert.equal(scene.gridHelper.visible, false);
+    assert.equal(scene.gridFloorBackground.visible, true);
+    assert.equal(colorHex(scene.gridFloorBackground.material.color), '#123456');
+    assert.equal(scene.gridFloorTexture.visible, true);
+    assert.equal(scene.gridFloorTexture.material.map, texture);
+    assert.equal(gridVertexColor(scene.gridHelper, 0), '#abcdef');
+    assert.equal(gridVertexColor(scene.gridHelper, 50 * 4), '#fedcba');
+
+    assert.equal(SceneModule.api.applyGridAppearance.call(scene, newOwner, {
+        showGrid: true,
+        centerLineColor: '#112233',
+        gridLineColor: '#334455',
+        showBackground: false
+    }), true);
+    assert.equal(scene.gridHelper.visible, true);
+    assert.equal(scene.gridFloorBackground.visible, false);
+    assert.equal(scene.gridFloorTexture.visible, false);
+    assert.equal(scene.gridFloorTexture.material.map, null);
+    assert.equal(SceneModule.api.resetGridAppearance.call(scene, oldOwner), false);
+    assert.equal(gridVertexColor(scene.gridHelper, 0), '#334455');
+
+    assert.equal(SceneModule.api.resetGridAppearance.call(scene, newOwner), true);
+    assert.equal(scene.gridHelper.visible, true);
+    assert.equal(scene.gridFloorBackground.visible, false);
+    assert.equal(scene.gridFloorTexture.visible, false);
+    assert.equal(scene.gridFloorTexture.material.map, null);
+    assert.equal(gridVertexColor(scene.gridHelper, 0), DEFAULT_SCENE_GRID.gridLineColor);
+    assert.equal(gridVertexColor(scene.gridHelper, 50 * 4), DEFAULT_SCENE_GRID.centerLineColor);
+    assert.equal(disposeCalls, 0, 'core.scene borrows the component-owned texture');
+
+    scene.gridHelper.geometry.dispose();
+    scene.gridHelper.material.dispose();
+    scene.gridFloorBackground.geometry.dispose();
+    scene.gridFloorBackground.material.dispose();
+    scene.gridFloorTexture.material.dispose();
+});
+
+test('scene teardown disposes owned grid resources but not the borrowed floor texture', () => {
+    const scene = createHarness();
+    const gridHelper = scene.gridHelper;
+    const floorGeometry = scene.gridFloorBackground.geometry;
+    const backgroundMaterial = scene.gridFloorBackground.material;
+    const textureMaterial = scene.gridFloorTexture.material;
+    const borrowedTexture = new THREE.Texture();
+    textureMaterial.map = borrowedTexture;
+    const disposed = [];
+    gridHelper.geometry.addEventListener('dispose', () => disposed.push('grid-geometry'));
+    gridHelper.material.addEventListener('dispose', () => disposed.push('grid-material'));
+    floorGeometry.addEventListener('dispose', () => disposed.push('floor-geometry'));
+    backgroundMaterial.addEventListener('dispose', () => disposed.push('background-material'));
+    textureMaterial.addEventListener('dispose', () => disposed.push('texture-material'));
+    let textureDisposals = 0;
+    borrowedTexture.dispose = () => { textureDisposals++; };
+    let rendererDisposals = 0;
+    scene.renderer = {
+        domElement: { remove() {} },
+        dispose() { rendererDisposals++; },
+        forceContextLoss() {}
+    };
+    scene.crosshair = { remove() {} };
+    scene.hoveredEntityId = null;
+    scene.camera = new THREE.PerspectiveCamera();
+    scene.camera.position.y = DEFAULT_WALK_EYE_HEIGHT;
+    scene.cameraMode = 'first';
+    scene.walkMode = true;
+    scene.walkVerticalVelocity = WALK_JUMP_SPEED;
+
+    const reloadState = SceneModule.onUnload.call(
+        scene,
+        { modules: { emit() {} } },
+        { reloading: true }
+    );
+
+    assert.deepEqual(disposed.sort(), [
+        'background-material',
+        'floor-geometry',
+        'grid-geometry',
+        'grid-material',
+        'texture-material'
+    ]);
+    assert.equal(textureMaterial.map, null);
+    assert.equal(textureDisposals, 0);
+    assert.equal(rendererDisposals, 1);
+    assert.equal(scene.gridHelper, null);
+    assert.equal(scene.gridFloorBackground, null);
+    assert.equal(scene.gridFloorTexture, null);
+    assert.equal(reloadState.walkMode, true);
+    assert.equal(reloadState.walkVerticalVelocity, WALK_JUMP_SPEED);
+    assert.equal(reloadState.camera.position.y, DEFAULT_WALK_EYE_HEIGHT);
+});
+
+test('Walk Mode persists, falls naturally, ignores flight axes, and clamps below ground', () => {
+    const harness = createWalkHarness({ y: 6 });
+    const { scene, keys, storageWrites, emitted } = harness;
+    scene.velocity.set(1, 4, 1);
+
+    assert.equal(scene.api.setWalkMode(true), true);
+    assert.equal(scene.api.getWalkMode(), true);
+    assert.equal(scene.camera.position.y, 6, 'enabling above ground begins a fall in place');
+    assert.equal(scene.walkGrounded, false);
+    assert.equal(scene.walkVerticalVelocity, 0);
+    assert.equal(scene.velocity.y, 0);
+    assert.deepEqual(storageWrites, [{ key: 'walkMode', value: true }]);
+    assert.deepEqual(emitted, [{
+        event: 'camera:walk-mode-changed',
+        payload: { enabled: true }
+    }]);
+
+    keys.forward = true;
+    keys.up = true;
+    const beforeZ = scene.camera.position.z;
+    harness.handleInput(0.1);
+    assert.ok(scene.camera.position.z < beforeZ, 'horizontal movement remains active');
+    assert.ok(scene.camera.position.y < 6, 'gravity, not the up flight axis, controls height');
+    assert.equal(scene.velocity.y, 0);
+
+    for (let index = 0; index < 100 && !scene.walkGrounded; index++) {
+        harness.handleInput(0.05);
+    }
+    assert.equal(scene.walkGrounded, true);
+    assert.equal(scene.camera.position.y, DEFAULT_WALK_EYE_HEIGHT);
+
+    scene.walkVerticalVelocity = WALK_JUMP_SPEED;
+    scene.velocity.y = 3;
+    assert.equal(scene.api.setWalkMode(false), false);
+    assert.equal(scene.walkVerticalVelocity, 0);
+    assert.equal(scene.velocity.y, 0);
+    assert.equal(scene.walkGrounded, false);
+    assert.deepEqual(storageWrites.at(-1), { key: 'walkMode', value: false });
+
+    const belowGround = createWalkHarness({ y: -4 });
+    belowGround.scene.api.setWalkMode(true, { persist: false });
+    assert.equal(belowGround.scene.camera.position.y, DEFAULT_WALK_EYE_HEIGHT);
+    assert.equal(belowGround.scene.walkGrounded, true);
+    assert.deepEqual(belowGround.storageWrites, []);
+});
+
+test('Walk jump uses capped gravity and only the same rapid Up key toggles flight', () => {
+    const target = { tagName: 'CANVAS', closest: () => null };
+    const jump = createWalkHarness({ walkMode: true });
+    assert.equal(jump.scene._onWalkUpAction({
+        code: 'Space', timeStamp: 100, repeat: false, target
+    }), 'jump');
+    assert.equal(jump.scene.walkVerticalVelocity, WALK_JUMP_SPEED);
+    assert.equal(jump.scene.walkGrounded, false);
+
+    jump.scene._updateWalkVertical(10);
+    assert.ok(jump.scene.camera.position.y > DEFAULT_WALK_EYE_HEIGHT,
+        'a stalled frame is capped instead of consuming the complete jump');
+    assert.ok(Math.abs(
+        jump.scene.camera.position.y
+        - (DEFAULT_WALK_EYE_HEIGHT
+            + (WALK_JUMP_SPEED + (WALK_GRAVITY * WALK_MAX_PHYSICS_DELTA))
+                * WALK_MAX_PHYSICS_DELTA)
+    ) < 1e-9);
+    for (let index = 0; index < 100 && !jump.scene.walkGrounded; index++) {
+        jump.scene._updateWalkVertical(0.05);
+    }
+    assert.equal(jump.scene.walkGrounded, true);
+    assert.equal(jump.scene.camera.position.y, DEFAULT_WALK_EYE_HEIGHT);
+
+    const toggle = createWalkHarness({ walkMode: true });
+    assert.equal(toggle.scene._onWalkUpAction({
+        code: 'Space', timeStamp: 1000, repeat: false, target
+    }), 'jump');
+    assert.equal(toggle.scene._onWalkUpAction({
+        code: 'Space', timeStamp: 1200, repeat: false, target
+    }), 'toggle');
+    assert.equal(toggle.scene.walkMode, false);
+    assert.equal(toggle.scene.walkVerticalVelocity, 0,
+        'leaving Walk Mode discards jump physics');
+
+    const alternating = createWalkHarness();
+    assert.equal(alternating.scene._onWalkUpAction({
+        code: 'Space', timeStamp: 2000, repeat: false, target
+    }), 'tap');
+    assert.equal(alternating.scene._onWalkUpAction({
+        code: 'KeyR', timeStamp: 2100, repeat: false, target
+    }), 'tap');
+    assert.equal(alternating.scene.walkMode, false,
+        'alternating two keys bound to Up is not a double tap');
+    assert.equal(alternating.scene._onWalkUpAction({
+        code: 'KeyR', timeStamp: 2200, repeat: false, target
+    }), 'toggle');
+    assert.equal(alternating.scene.walkMode, true);
+
+    const ignored = createWalkHarness({ walkMode: true });
+    ignored.scene._onWalkUpAction({ code: 'Space', timeStamp: 3000, target });
+    assert.equal(ignored.scene._onWalkUpAction({
+        code: 'Space', timeStamp: 3050, target, repeat: true
+    }), 'ignored');
+    assert.equal(ignored.scene._onWalkUpAction({
+        code: 'Space', timeStamp: 3100, target
+    }), 'tap', 'an ignored repeat resets the gesture');
+    assert.equal(ignored.scene.walkMode, true);
+    assert.equal(ignored.scene._onWalkUpAction({
+        code: 'Space', timeStamp: 3150, target, defaultPrevented: true
+    }), 'ignored');
+    assert.equal(ignored.scene._onWalkUpAction({
+        code: 'Space', timeStamp: 3175, target, metaKey: true
+    }), 'ignored', 'modified Up presses do not jump or count toward a toggle');
+    assert.equal(ignored.scene._onWalkUpAction({
+        code: 'Space', timeStamp: 3200,
+        target: { tagName: 'BUTTON', closest: () => null }
+    }), 'ignored');
+});
+
+test('Walk player pose is a grounded body root while Fly pose keeps legacy pitch offset', () => {
+    const walk = createWalkHarness({ walkMode: true });
+    walk.scene.camera.position.set(2, DEFAULT_WALK_EYE_HEIGHT, 3);
+    assert.deepEqual(walk.scene.api.getPlayerPose().position, { x: 2, y: 0, z: 3 });
+
+    walk.scene.camera.position.y += 1;
+    walk.scene.cameraMode = 'third';
+    walk.scene.camera.rotation.x = Math.PI / 4;
+    walk.scene.camera.updateMatrixWorld(true);
+    const walkPose = walk.scene.api.getPlayerPose().position;
+    assert.ok(Math.abs(walkPose.y - 1) < 1e-9);
+    assert.ok(Math.abs(Math.hypot(walkPose.x - 2, walkPose.z - 3) - 4) < 1e-9,
+        'third-person Walk offset is normalized on the XZ plane');
+
+    const fly = createWalkHarness({ walkMode: false, y: 5 });
+    fly.scene.cameraMode = 'third';
+    fly.scene.camera.rotation.x = Math.PI / 4;
+    fly.scene.camera.updateMatrixWorld(true);
+    const fullDirection = new THREE.Vector3();
+    fly.scene.camera.getWorldDirection(fullDirection);
+    const expected = fly.scene.camera.position.clone().addScaledVector(fullDirection, 4);
+    const flyPose = fly.scene.api.getPlayerPose().position;
+    assert.ok(new THREE.Vector3(flyPose.x, flyPose.y, flyPose.z).distanceTo(expected) < 1e-9,
+        'Fly Mode preserves the existing pitch-sensitive presence pose');
+});
+
+test('Walk reload state preserves a jump launched at exact eye height', () => {
+    const restored = resolveWalkRuntimeState({
+        walkMode: true,
+        walkVerticalVelocity: WALK_JUMP_SPEED
+    }, DEFAULT_WALK_EYE_HEIGHT);
+    assert.deepEqual(restored, {
+        hasPreviousWalkMode: true,
+        walkMode: true,
+        walkVerticalVelocity: WALK_JUMP_SPEED,
+        walkGrounded: false,
+        cameraY: DEFAULT_WALK_EYE_HEIGHT
+    });
+
+    const falling = resolveWalkRuntimeState({
+        walkMode: true,
+        walkVerticalVelocity: -2
+    }, DEFAULT_WALK_EYE_HEIGHT);
+    assert.equal(falling.walkGrounded, true);
+    assert.equal(falling.walkVerticalVelocity, 0);
+
+    const belowFloor = resolveWalkRuntimeState({
+        walkMode: true,
+        walkVerticalVelocity: -3
+    }, -4);
+    assert.equal(belowFloor.cameraY, DEFAULT_WALK_EYE_HEIGHT);
+    assert.equal(belowFloor.walkGrounded, true);
+    assert.equal(belowFloor.walkVerticalVelocity, 0);
+});
+
+test('resetMovement clears walk physics, tap state, and recomputes the ground constraint', () => {
+    const harness = createWalkHarness({ walkMode: true, y: 4 });
+    const { scene } = harness;
+    scene.velocity.set(1, 2, 3);
+    scene.walkVerticalVelocity = WALK_JUMP_SPEED;
+    scene._lastWalkUpTapAt = 100;
+    scene._lastWalkUpTapCode = 'Space';
+    assert.equal(scene.api.resetMovement(), true);
+    assert.deepEqual(scene.velocity.toArray(), [0, 0, 0]);
+    assert.equal(scene.walkVerticalVelocity, 0);
+    assert.equal(scene.walkGrounded, false);
+    assert.equal(scene._lastWalkUpTapAt, null);
+    assert.equal(scene._lastWalkUpTapCode, null);
+
+    scene.camera.position.y = -2;
+    scene.api.resetMovement();
+    assert.equal(scene.camera.position.y, DEFAULT_WALK_EYE_HEIGHT);
+    assert.equal(scene.walkGrounded, true);
+});
+
+test('Walk Up action binding is single-owner and cleans up across input reloads', () => {
+    const harness = createWalkHarness();
+    const { scene, actionListeners, suppressedKeyDownListeners } = harness;
+    scene._walkUpHandler = (event) => scene._onWalkUpAction(event);
+    scene._walkSuppressedHandler = ({ action }) => {
+        if (action === 'up') scene._resetWalkTapGesture();
+    };
+    scene._walkInputApi = null;
+    scene._bindWalkInput = SceneModule._bindWalkInput.bind(scene);
+    scene._unbindWalkInput = SceneModule._unbindWalkInput.bind(scene);
+
+    assert.equal(scene._bindWalkInput(), true);
+    assert.equal(actionListeners.get('up')?.size, 1);
+    assert.equal(suppressedKeyDownListeners.size, 1);
+    assert.equal(scene._bindWalkInput(), false);
+    assert.equal(actionListeners.get('up')?.size, 1, 'repeat binding does not duplicate callbacks');
+    scene._lastWalkUpTapAt = 10;
+    scene._lastWalkUpTapCode = 'Space';
+    for (const handler of suppressedKeyDownListeners) handler({ action: 'up' });
+    assert.equal(scene._lastWalkUpTapAt, null,
+        'a UI-suppressed Up press invalidates the pending double tap');
+    scene._lastWalkUpTapAt = 20;
+    scene._lastWalkUpTapCode = 'Space';
+    assert.equal(scene._unbindWalkInput(), true);
+    assert.equal(actionListeners.get('up')?.size, 0);
+    assert.equal(suppressedKeyDownListeners.size, 0);
+    assert.equal(scene._lastWalkUpTapAt, null);
+    assert.equal(scene._lastWalkUpTapCode, null);
 });

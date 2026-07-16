@@ -9,17 +9,17 @@ GRID spaces are assembled from a small set of public concepts:
   an interaction.
 - An **Asset** is external content, such as a model, sound, image, animation, or
   script, referenced by content hash instead of embedded in an object.
-- A **Child object** is a separately positioned object attached hierarchically
-  to another object. A general child-object graph is a future extension; visual
-  nodes owned by a component are not independently addressable child objects.
+- A **Child object** is a separately persisted object whose Parent / Attachment
+  component visually follows another object through a serializable local
+  transform. Component-owned visual nodes are not independently addressable
+  child objects.
 - A **Behavior** is attachable logic that responds to events and coordinates
   components.
 - A **Script asset** is reusable code referenced by a behavior. Script assets
   are data only in the current release and are not executed.
 - A **Trigger/action** connects an event to one or more operations without code.
 - An **Object template** is a reusable configured object and component
-  collection. The data model is designed to support templates, but a template
-  library is not part of this release.
+  collection stored in the personal Inventory template library.
 
 This model is deliberately direct and event-driven. It extends GRID's existing
 object lifecycle, renderer, asset store, editor, persistence, and multiplayer
@@ -103,8 +103,8 @@ provide:
 - optional `createRuntime(context)` lifecycle factory
 
 The current schema supports text, numbers with ranges, booleans, choices,
-assets, objects, arrays, behavior selectors, and trigger action lists. Asset
-fields are content-addressed manifests, not media bytes.
+assets, objects, arrays, behavior selectors, JSON textareas, and trigger action
+lists. Asset fields are content-addressed manifests, not media bytes.
 
 On attachment or load, the registry clones JSON, applies defaults, migrates
 older known versions one step at a time, and validates the result for its
@@ -129,6 +129,12 @@ object with these hooks:
 - `handleEvent(name, event)` for event-driven work
 - `destroy()` for deterministic cleanup
 - `updateFrame(deltaTime)` only when the runtime explicitly opts into updates
+
+Frame runtimes may expose a numeric `updatePriority`. Lower priorities run
+first and equal priorities retain attachment order; this does not change the
+authored order used for events or action lists. Core phases currently place
+transform animation before parent composition, billboarding, and final
+collider/trigger-volume sampling.
 
 Disabling or removing a component calls `destroy()`. Removing an object tears
 down all of its component runtimes before the object's existing visual cleanup.
@@ -158,12 +164,15 @@ is preferred; OBJ, STL, PLY, and FBX use the formats already supported by GRID.
 Models load lazily, are cloned from a reference-counted cache, retain skeleton
 support, and are tagged for the existing selection/raycast path. The component
 can show or hide the imported model, choose Auto/Y-up/Z-up source orientation,
-fit and center it, and hide the object's base visual. Source-axis correction is
-applied inside the component and never rewrites the object's world rotation.
-The same configured byte and vertex safety limits used by ordinary model files
-also apply to component models. Replacement, disable, removal, and object
-deletion restore the base visual, release the cache lease, and dispose
-component-owned resources.
+fit and center it, hide the object's base visual, and apply component-local XYZ
+offsets and rotations. Presentation controls multiply authored material opacity
+and can enable wireframe or double-sided rendering. These operations update the
+leased model in place and do not reparse the asset. Source-axis correction and
+local transforms stay inside the component and never rewrite the object's world
+transform. The same configured byte and vertex safety limits used by ordinary
+model files also apply to component models. Replacement, disable, removal, and
+object deletion restore the base visual and material state, release the cache
+lease, and dispose component-owned resources.
 
 The ordinary object remains the main editing surface: identity, transform,
 color, and file-specific controls stay on the first **Properties** tab. A Model
@@ -171,6 +180,60 @@ component adds a model capability to that object rather than turning it into a
 second kind of object. Existing version 1 Model records migrate without an
 orientation correction so saved spaces retain their previous appearance; new
 attachments default to Auto.
+
+### Object Light
+
+The `light` component adds a Three.js point, spot, or directional light under
+an object's visual root. Color, intensity, and local XYZ offset apply to every
+mode. Point and spot lights also expose range and distance decay; spot lights
+add cone angle and penumbra; spot and directional lights share a local XYZ
+direction vector. A zero direction safely falls back to downward. The
+component allows multiple instances so one object can compose several lights.
+
+Changing the light type replaces only that component's light and target nodes;
+other property edits apply in place. Disable, removal, object deletion, module
+reload, and type replacement detach both nodes and release any shadow maps that
+Three.js may have allocated. Light nodes are not meshes and do not interfere
+with object selection.
+
+### Billboard
+
+The single-instance `billboard` component visually keeps an object upright and
+yaw-facing the active local camera. Auto orientation recognizes ordinary image
+file objects, whose preview plane is authored flat, and rotates that surface
+upright before facing it toward the user. Authors can override the source as
+flat or already upright and add a yaw offset for assets whose front direction
+differs.
+
+Billboarding runs after the ordinary object transform update and never mutates
+the serialized object rotation. Disabling, removing, or reloading the component
+restores the latest authored rotation. This makes the setting local-view
+correct for every client while normal object persistence and synchronization
+remain unchanged.
+
+### General Object Rotation
+
+Every object's ordinary **Properties** tab keeps the original **Spinner**
+toggle, which tumbles around X and Y at its legacy fixed speed. A separate
+**Rotate Y** toggle adds a simple upright spin with a degrees-per-second speed
+control containing both a slider and editable number input. These remain
+first-class object properties rather than components so ambient motion is
+available without attaching behavior. Both settings persist and duplicate;
+Rotate Y and its speed follow the normal multiplayer property-patch path.
+
+### Object Movement Lock
+
+Every object's ordinary **Properties** tab also includes **Lock movement**.
+The same state is available from **Edit → Lock Drag Movement** (or **Unlock
+Drag Movement**) in the object's right-click menu. It prevents accidental
+pickup/carry dragging, including the title-bar drag of a window placed in the
+space, while deliberate Move and Transform tools remain available as a recovery
+path. In a mixed selection, locked objects stay anchored while unlocked objects
+the user may modify continue to move.
+
+The lock is serialized with the object, duplicated and captured by object
+templates, synchronized through the multiplayer property patch, and preserved
+when files or folders move through expanded-folder metadata or the inventory.
 
 ### Audio Source
 
@@ -194,7 +257,8 @@ key position that legacy spaces receive without a component, so attaching it
 does not unexpectedly change the world's appearance. The schema exposes sky,
 ground, and key colors; fill and key intensities; and the key light's XYZ
 position. It is space-only and single-instance. Shadows and object-owned
-point/spot lights remain outside this component.
+lights remain outside this component; attach `light` components to objects for
+those local sources.
 
 `core.scene` owns the actual lights and publishes token-guarded apply/reset
 operations. Each component runtime uses an opaque owner identity, so cleanup
@@ -202,6 +266,30 @@ from a replaced runtime cannot reset a newer space's lighting. The component
 suspends before a scene reload, resets the old scene, and reapplies after the
 replacement scene loads. Disabling the component or leaving the space restores
 the legacy defaults.
+
+### Grid & Floor
+
+The `space-grid` component controls the active space's ground presentation. It
+can hide or show the legacy grid, customize ordinary and center-line colors,
+show a solid-color underlay, and tile an optional content-addressed image using
+one to 100 whole-number tiles per side. Because grid lines and the underlay are
+independent, authors can make a texture-only floor, draw lines over a texture,
+draw lines over a solid color, or hide the ground presentation entirely. When
+all three are enabled, the underlay remains visible through transparent parts
+of the image and the grid stays above both layers.
+
+The grid, texture, and underlay are coplanar scene resources with explicit
+depth offsets, keeping their ordering stable at shallow and distant views
+without relying on tiny height differences.
+
+New attachments exactly match GRID's legacy 100-by-100 helper: visible lines,
+`#444444` center lines, `#222222` ordinary lines, and no solid underlay. The
+component is space-only and single-instance. `core.scene` owns the unselectable
+helper and floor meshes behind a token-guarded apply/reset API, while the
+component runtime owns any decoded texture, temporary object URL, and asset
+reference. Stale async image loads are discarded, and disable, removal, space
+changes, scene reloads, and file reloads restore the legacy floor without
+letting old cleanup overwrite the active space.
 
 ### Space Skybox
 
@@ -250,6 +338,8 @@ Supported operations are:
 - play, pause, stop, or toggle an Audio Source
 - enable or disable a component
 - set a property declared by the target component's schema
+- invoke any named action exposed by a target component, with optional JSON
+  arguments
 - emit a named message/event
 
 A typical radio trigger is:
@@ -287,7 +377,134 @@ backward compatibility, while the editor consistently presents it as
 also require the stable component ID and verify that the component belongs to
 the addressed object. The target object form leaves room for additional target
 kinds without changing existing records. Action values are JSON; a
-`set-property` action cannot bypass the registered schema.
+`set-property` action cannot bypass the registered schema. Generic component
+actions are checked against the target definition. Their invocation trace is
+bounded to 32 entries and rejects cycles, so a Timer cannot recursively fire
+itself forever.
+
+Triggers can listen for `enter` and `exit` in addition to interaction and
+messages. Those events are produced by Trigger Volume for the local player.
+
+## Creator component pack
+
+### Trigger Volume
+
+`trigger-volume` adds invisible box or sphere bounds around an object. It
+dispatches local-player `enter` and `exit` events to components on that object,
+supports local offsets, can filter for Walk Mode or Fly Mode, and has a
+re-entry cooldown. It creates no raycastable helper geometry. Occupancy and
+cooldown clocks are transient per client; only the authored bounds persist.
+
+### Timer / Sequence
+
+`timer-sequence` runs an ordered action list after an initial delay. It may
+repeat at an authored interval, stop after a maximum run count, and autostart.
+Its `start`, `stop`, `reset`, and `fire` actions let another Trigger, State
+Machine, or Timer coordinate it. Teardown clears scheduled and in-flight work,
+and action execution preserves authored order.
+
+### State Machine
+
+`state-machine` provides JSON-authored named states, initial variables,
+conditional transitions, and state-enter/state-exit/transition action lists.
+It can react directly to interaction, enter/exit, and named message events.
+Callable actions set or toggle state, reset, set a variable, or fire a named
+transition. Current state and variables are deliberately transient local
+runtime state; the authored machine definition persists and synchronizes.
+
+### Transform Animator
+
+`transform-animator` interpolates an object's position, Euler rotation, and
+scale from its authored base to a relative or absolute target. It supports
+linear/ease-in/ease-out/ease-in-out timing, looping, ping-pong, autoplay, and
+`play`, `pause`, `reverse`, `reset`, and `finish` actions. Per-frame animation
+does not create persistence or network churn. Deliberate reset and finish
+actions commit once through the existing transform path; automatic endpoints
+stay local so a relative autoplay animation cannot accumulate its offset after
+every reload.
+
+### Collider / Walkable Surface
+
+`collider-walkable` lends an invisible box or sphere boundary to Walk Mode.
+Bounds can block horizontal movement and upward passage, provide a walkable
+top, or do both.
+Walking slides along blocked axes, steps onto low surfaces, lands on authored
+platforms, and retains the legacy y=0 floor when no collider is underneath.
+Collider records are numeric transient scene data, follow live object
+transforms, and never enter raycasting or serialized snapshots.
+
+### Portal / Spawn Point
+
+`portal-spawn` can provide its own interaction affordance or be invoked by a
+generic component action. It teleports the local user to coordinates, another
+object plus an offset, or coordinates in one of the current user's owned
+layers, with an optional arrival yaw. `set-spawn` stores a durable personal
+spawn only for an owned layer; `return-to-spawn` validates that ownership again
+before switching and teleporting. Portal activation moves no world objects and
+clears pre-teleport camera momentum.
+
+### Parent / Attachment
+
+`parent-attachment` visually composes one object's mesh from another object's
+world transform and an authored local position, rotation, and scale. Nested
+attachments work across stable object IDs in the active layer; missing parents
+and direct or indirect cycles are reported on the component. The child
+object's ordinary serialized transform remains its exact fallback, so disable,
+removal, or parent loss restores it without rewriting persistence each frame.
+
+### Model Animation
+
+`model-animation` discovers clips on an attached Model component or ordinary
+model file object. A blank clip name uses the first clip; status text lists
+available names after loading. It supports speed, repeat/once/ping-pong loop
+modes, cross-fades, autoplay, and `play`, `pause`, `stop`, `toggle`, and
+`restart` actions. The shared model loader preserves glTF animation clips on
+cached templates and their skeleton-safe lease clones.
+
+### Text / Sign
+
+`text-sign` creates a canvas-backed, raycast-tagged sign with wrapped multiline
+text, alignment, font size, foreground/background colors, background opacity,
+world size, and local offset. Each object may host multiple signs. An optional
+yaw billboard makes a sign face the local camera without mutating the object's
+authored rotation.
+
+### Material / Surface
+
+`material-surface` non-destructively clones and restyles the object's base and
+late-loaded model materials. It supports multiplicative tint and opacity,
+added emissive color, optional roughness and metalness overrides, wireframe,
+and double-sided rendering. Component-owned signs and particles opt out. On
+disable, replacement, model disposal, or teardown, temporary clones are
+unwrapped and disposed while exact original material pointers are restored.
+
+### Media Screen
+
+`media-screen` places an image, video, selected PDF page, or web address on an
+object surface. File sources use content-addressed component asset references;
+images and PDFs become owned textures, while video adds autoplay, loop, mute,
+volume, speed, and generic playback actions. Contain, cover, and stretch fit
+modes share authored size, local position/rotation, opacity, background color,
+and double-sided controls.
+
+Web sources use the UI module's managed CSS3D surface layer and may be made
+non-interactive while the object is being selected or transformed. They run in
+a credentialless, no-referrer sandboxed iframe. Serialized space data never
+loads a web origin automatically: every client must choose **Load website** on
+the surface first. Scripts default off and remain separately author-controlled;
+same-origin privileges are never granted, and a site's own frame policy may
+still refuse the embed. UI reload tears down and rebuilds these surfaces. PDF
+rendering uses the same lazy legacy PDF.js build, packaged HTTP runtime assets,
+and bounded startup policy as the managed file viewer.
+
+### Particle / Effects
+
+`particle-effects` supplies a bounded local point-particle emitter with rate,
+maximum live count, burst count, lifetime, velocity, cone spread, gravity,
+direction, start/end colors and sizes, and local offset. `start`, `stop`,
+`burst`, and `reset` actions make effects composable with the no-code logic
+components. Runtime buffers cap at 2,000 particles and are fully disposed on
+teardown.
 
 ## Behaviors and script assets
 
@@ -306,8 +523,8 @@ implementations with:
 - `onUpdate`, only when `needsUpdate: true` is explicitly declared
 
 Create/start, interaction, message, destroy, and opted-in update routing are in
-place. Enter/exit hooks establish the interface for future volume or presence
-event producers; attaching a behavior alone does not synthesize those events.
+place. Trigger Volume now produces local-player enter/exit events; attaching a
+behavior alone does not synthesize occupancy events.
 
 Behavior implementations receive a constrained API instead of the raw engine:
 
@@ -369,6 +586,25 @@ are currently read-only: Plaza object edits use an intentionally unsigned
 community replication model, which is not a safe authority model for ambient,
 policy, or behavior configuration. Trusted components shipped in the static
 Plaza definition may run, but peers cannot replace that list.
+
+## Object templates
+
+Right-clicking a supported object and choosing **Save as Template** captures its
+type, authored appearance, rotation, scale, components, and content-addressed
+asset manifests without copying world identity or position. Templates live in
+the personal **Inventory → Templates** tab, where they can be searched,
+renamed, deleted, and placed repeatedly. Each placement receives fresh object,
+component, and action IDs, with `self` component references remapped through the
+same cloning path as ordinary duplication. Placement participates in normal
+spawn permissions and undo/redo.
+
+Template assets must be available locally before capture. Stored hashes join
+the inventory's blob-GC keep set, and placement rebinds locally held assets to
+the destination space rather than reusing stale share capabilities. A
+single-object template preserves explicit external object targets and labels
+them in the library; placement warns when those targets do not exist in the
+active space. Multi-object capture and automatic external-target remapping can
+extend this record later.
 
 ## Persistence, assets, and multiplayer
 
@@ -486,27 +722,44 @@ Trusted behavior types use `components.api.registerBehavior(definition,
 ## Current limitations and next steps
 
 - Space Lighting intentionally controls only the hemisphere fill and
-  directional key. Shadows and per-object point/spot lights belong in a future
-  object-level Light component.
+  directional key. Object Light does not yet expose shadow-map controls or
+  editor helpers; those need a renderer-wide shadow performance policy.
 - Space Skybox currently supports ordinary equirectangular image assets and a
   color fallback. HDR/EXR, six-face cubemaps, reflections, and image-based
   lighting need a shared texture/PMREM lease.
+- Grid & Floor currently uses the fixed legacy 100-by-100 footprint and repeats
+  one ordinary image evenly on both axes. Independent U/V scale, UV offset,
+  texture rotation, and an infinite camera-following grid can extend its schema
+  later.
 - Script assets remain inert until GRID has a capability-based sandbox.
-- A persistent, general child-object hierarchy and transform propagation are
-  not implemented by this slice.
-- Object template capture, browsing, and instantiation are not yet implemented.
+- Parent / Attachment is visual transform propagation, not an ownership graph:
+  it does not reparent persistence records, cross layers, or yet provide a
+  parent-picking gizmo. Rotated box colliders use a conservative world AABB;
+  Walk Mode does not attempt mesh collision, slopes, or rigid-body physics.
+- Templates currently capture one object at a time. Multi-object templates,
+  hierarchy capture, preview thumbnails, and external-target remapping remain
+  future extensions.
 - Interaction, trigger execution, audio transport state, and named behavior
   messages are local runtime events; only persistent configuration is currently
   synchronized.
 - Plaza-wide component editing and replication need a future signed authority
   and revision model; the current editor deliberately exposes Plaza components
   as read-only.
-- Enter/exit behavior hooks need a future volume, navigation, or presence event
-  producer.
-- Model components now share the ordinary model formats, source orientation,
-  visibility, and preview safety policy. Other file-specific capabilities and
-  model animation/viewer actions remain future component types or actions;
-  they should extend the same registry rather than special-case object kinds.
+- Trigger Volume currently represents only the local player. Multiplayer
+  enter/exit, object/object overlap, and visible authoring handles remain future
+  event producers and editor tools.
+- State Machine variables/current state, Timer clocks, animation progress,
+  particle state, media playback position, and web activation consent are
+  transient per client. Persisting selected runtime state needs explicit
+  authority and replication semantics rather than per-frame property writes.
+- Model Animation selects a clip by typed name with discovered names in status;
+  an asset-aware clip dropdown can follow when the editor has asynchronous
+  runtime choices. Particles are untextured point sprites without collision,
+  and Text / Sign uses available system fonts.
+- Media Screen web surfaces follow the same CSS3D overlay constraints as
+  placed windows: remote sites may block framing, and WebGL geometry cannot
+  depth-occlude the DOM iframe. Noninteractive snapshots or a compositor-level
+  depth bridge would be needed for exact mixed-renderer occlusion.
 - Cross-object targets use stable IDs but the editor currently emphasizes
   components on `self`; richer object and space target pickers can be added
   without changing the action record shape.
