@@ -14,28 +14,40 @@ import {
  * front aimed toward the user. Persisted, replicated, and deliberately
  * authored rotations are passed to spawn explicitly and bypass this default.
  */
-export function getSpawnFacingRotation(camera, position) {
+export function getSpawnFacingRotation(camera, position, { flat = false } = {}) {
     const objectX = Number(position?.x ?? 0);
     const objectZ = Number(position?.z ?? 0);
     const cameraX = Number(camera?.position?.x);
     const cameraZ = Number(camera?.position?.z);
-    if (![objectX, objectZ, cameraX, cameraZ].every(Number.isFinite)) {
-        return { x: 0, y: 0, z: 0 };
-    }
+    let y = 0;
 
-    let towardUserX = cameraX - objectX;
-    let towardUserZ = cameraZ - objectZ;
-    if (Math.hypot(towardUserX, towardUserZ) < 1e-8) {
-        const forward = camera.getWorldDirection?.(new THREE.Vector3());
-        if (forward && Number.isFinite(forward.x) && Number.isFinite(forward.z)) {
-            towardUserX = -forward.x;
-            towardUserZ = -forward.z;
+    if ([objectX, objectZ, cameraX, cameraZ].every(Number.isFinite)) {
+        let towardUserX = cameraX - objectX;
+        let towardUserZ = cameraZ - objectZ;
+        if (Math.hypot(towardUserX, towardUserZ) < 1e-8) {
+            const forward = camera.getWorldDirection?.(new THREE.Vector3());
+            if (forward && Number.isFinite(forward.x) && Number.isFinite(forward.z)) {
+                towardUserX = -forward.x;
+                towardUserZ = -forward.z;
+            }
+        }
+        if (Math.hypot(towardUserX, towardUserZ) >= 1e-8) {
+            y = Math.atan2(towardUserX, towardUserZ);
         }
     }
 
-    const y = Math.hypot(towardUserX, towardUserZ) >= 1e-8
-        ? Math.atan2(towardUserX, towardUserZ)
-        : 0;
+    if (flat) {
+        // Face the user first, then tip the object's local +Z front upward.
+        // Convert back to the default XYZ Euler representation because entity
+        // snapshots persist the three angles rather than an Euler order.
+        const orientation = new THREE.Quaternion()
+            .setFromAxisAngle(new THREE.Vector3(0, 1, 0), y)
+            .multiply(new THREE.Quaternion().setFromAxisAngle(
+                new THREE.Vector3(1, 0, 0), -Math.PI / 2));
+        const euler = new THREE.Euler().setFromQuaternion(orientation, 'XYZ');
+        return { x: euler.x, y: euler.y, z: euler.z };
+    }
+
     return { x: 0, y, z: 0 };
 }
 
@@ -288,6 +300,13 @@ export default {
         // Base class for externally loaded modules, which can't import it.
         getEntityBaseClass() {
             return Entity;
+        },
+
+        // Shared by type-owning modules that need to adapt the default pose
+        // (for example, the local preference that lays image/PDF panels flat).
+        getSpawnFacingRotation(position, options = {}) {
+            const camera = this.grid.modules.get('core.scene')?.camera;
+            return getSpawnFacingRotation(camera, position, options);
         },
 
         async spawn(type, data = {}) {

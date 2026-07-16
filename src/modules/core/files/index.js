@@ -5,7 +5,8 @@ import {
     applyModelOrientationToEntity,
     isGifType,
     isLoopableAnimationType,
-    normalizeAnimationSpeed
+    normalizeAnimationSpeed,
+    resolveMimeType
 } from './FileTypeSupport.js';
 
 const FILE_VISUAL_METHODS = [
@@ -84,6 +85,20 @@ export function refreshModelPreviewBehavior(entity) {
 // hot-reload implementation.
 export const refreshAnimationLoopBehavior = refreshFileVisualBehavior;
 
+export function applyMediaSpawnOrientation(data, type, {
+    spawnFlat = false,
+    getRotation = null
+} = {}) {
+    if (!spawnFlat || type !== 'core:file' || data?.rotation !== undefined
+        || typeof getRotation !== 'function') return data;
+    const mimeType = resolveMimeType(data?.mimeType, data?.name);
+    if (!mimeType.startsWith('image/') && mimeType !== 'application/pdf') return data;
+    return {
+        ...data,
+        rotation: getRotation(data.position, { flat: true })
+    };
+}
+
 export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
@@ -94,6 +109,22 @@ export default {
         const entities = grid.modules.get('core.entities');
         entities?.api?.registerType?.('core:file', FileEntity, { owner: grid.moduleId, replace: true });
         entities?.api?.registerType?.('core:directory', DirectoryEntity, { owner: grid.moduleId, replace: true });
+
+        const userSettings = await grid.modules.get('core.storage')?.api?.getUserSettings?.() || {};
+        this.spawnImagesAndPdfsFlat = userSettings.spawnImagesAndPdfsFlat === true;
+        grid.modules.on('settings:changed', ({ key, value }) => {
+            if (key === 'spawnImagesAndPdfsFlat') {
+                this.spawnImagesAndPdfsFlat = value === true;
+            }
+        });
+        grid.hooks?.register?.('entity:spawn', (data, type) =>
+            applyMediaSpawnOrientation(data, type, {
+                spawnFlat: this.spawnImagesAndPdfsFlat,
+                // Resolve core.entities live so its hot reload cannot leave
+                // this hook calling a stale module instance.
+                getRotation: (position, options) => this.grid.modules
+                    .get('core.entities')?.api?.getSpawnFacingRotation?.(position, options)
+            }));
 
         this.manager = new FileManager(grid);
         // Hot reload: memory-only bytes (session files, module-chip docs)
@@ -266,6 +297,7 @@ export default {
         this.manager?.destroy?.({ reloading });
         this.manager = null;
         this._orientationChanged = null;
+        this.spawnImagesAndPdfsFlat = false;
         if (state) return state;
     },
 

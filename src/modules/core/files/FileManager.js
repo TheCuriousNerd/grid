@@ -613,35 +613,16 @@ export class FileManager {
         this._emit('files-dropped', { fileCount: files.length, directoryCount: directories.length });
     }
 
-    async _getDropPosition(clientX, clientY) {
+    async _getDropPosition(_clientX, _clientY) {
         const scene = this.grid.modules.get('core.scene');
-        if (!scene?.camera || !scene?.renderer) {
+        if (!scene?.camera) {
             return { x: 0, y: 1, z: -3 };
         }
 
-        // Raycast from mouse position to find ground plane
-        const rect = scene.renderer.domElement.getBoundingClientRect();
-        const x = ((clientX - rect.left) / rect.width) * 2 - 1;
-        const y = -((clientY - rect.top) / rect.height) * 2 + 1;
-
-        const THREE = window.THREE || (await import('three'));
-        const raycaster = new THREE.Raycaster();
-        raycaster.setFromCamera({ x, y }, scene.camera);
-
-        // Intersect with ground plane (y = 0)
-        const groundPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
-        const intersection = new THREE.Vector3();
-        raycaster.ray.intersectPlane(groundPlane, intersection);
-
-        if (intersection) {
-            return { x: intersection.x, y: 1, z: intersection.z };
-        }
-
-        // Fallback: position in front of camera
-        const forward = new THREE.Vector3(0, 0, -3);
-        forward.applyQuaternion(scene.camera.quaternion);
-        forward.add(scene.camera.position);
-        return { x: forward.x, y: 1, z: forward.z };
+        const direction = scene.camera.getWorldDirection(
+            scene.camera.position.clone().set(0, 0, 0));
+        const position = scene.camera.position.clone().addScaledVector(direction, 3);
+        return { x: position.x, y: Math.max(position.y, 0.5), z: position.z };
     }
 
     _offsetPosition(basePosition, index) {

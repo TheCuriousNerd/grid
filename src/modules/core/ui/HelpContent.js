@@ -413,9 +413,9 @@ export const HELP_PAGES = [
             'glb', 'gltf', 'obj', 'stl', 'ply', 'fbx', 'double click', 'viewer'],
         html: `
             <h3>Bringing files in</h3>
-            <p>Drag files or folders from your computer and drop them anywhere in the 3D space. Each file
-            becomes an object with visuals matching its type; folders become expandable containers you can
-            open to reveal their contents.</p>
+            <p>Drag files or folders from your computer and drop them anywhere in the 3D space. They appear
+            in front of you; each file becomes an object with visuals matching its type, and folders become
+            expandable containers you can open to reveal their contents.</p>
             <h3>Opening &amp; viewing</h3>
             <ul>
                 <li>Right-click supported text, JSON, PDF, image, or 3D model files and choose
@@ -433,6 +433,8 @@ export const HELP_PAGES = [
             Animated GIFs also play directly on their world surface. Open <strong>Properties</strong> to adjust
             media volume, GIF speed, video/GIF looping, video autoplay, image/video bezel visibility, or the
             file's double-click behavior.</p>
+            <p>New images and PDFs stand upright and face you. To place them face-up instead, enable
+            <strong>Spawn images and PDFs flat</strong> under <strong>Settings → Placement</strong>.</p>
             <p>Video autoplay makes one playback attempt when the object appears. Browser policy may block
             unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, OBJ, STL, PLY, and FBX,
             with source up-axis and show-model controls in Properties. The model viewer also has an Auto-spin toggle.</p>
@@ -482,7 +484,7 @@ export const HELP_PAGES = [
             <h3>Taking things out</h3>
             <ul>
                 <li><strong>Drag a tile out</strong> of the window and drop it anywhere in the 3D space —
-                    the item lands at the spot under your cursor and leaves the inventory.</li>
+                    the item appears in front of you and leaves the inventory.</li>
                 <li>Hold <kbd>ALT</kbd> while dropping to place a <strong>copy</strong> and keep the item
                     stored — handy for reusable templates.</li>
                 <li>Prefer copying as the default? Turn on <strong>“Copy items on drag out”</strong> in

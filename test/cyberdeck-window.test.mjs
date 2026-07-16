@@ -1,7 +1,30 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as THREE from 'three';
 
 import { CyberdeckWindow } from '../src/modules/core/ui/CyberdeckWindow.js';
+
+test('module chip drag-outs spawn three metres in front of the camera', () => {
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(3, 2, 7);
+    camera.lookAt(-2, 1, -1);
+    camera.updateMatrixWorld(true);
+    const cyberdeck = Object.create(CyberdeckWindow.prototype);
+    cyberdeck.grid = {
+        modules: { get: (id) => id === 'core.scene' ? { camera } : null }
+    };
+    const expected = camera.position.clone().addScaledVector(
+        camera.getWorldDirection(new THREE.Vector3()),
+        3
+    );
+
+    assert.deepEqual(cyberdeck._dropPosition(0, 0), {
+        x: expected.x,
+        y: Math.max(expected.y, 0.6),
+        z: expected.z
+    });
+    assert.deepEqual(cyberdeck._dropPosition(9999, -9999), cyberdeck._dropPosition(0, 0));
+});
 
 class FakeElement {
     constructor(tagName, document) {

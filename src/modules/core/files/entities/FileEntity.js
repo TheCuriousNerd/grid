@@ -171,7 +171,7 @@ export class FileEntity extends Entity {
             return this.createAudioMesh();
         }
         if (mimeType === 'application/pdf') {
-            return this.createDocumentMesh(0xff4444); // Red for PDF
+            return this.createDocumentMesh(0xff4444, { upright: true }); // Red for PDF
         }
         if (this.is3DModelFile()) {
             return this.create3DModelMesh();
@@ -195,11 +195,15 @@ export class FileEntity extends Entity {
         return this.createGenericMesh();
     }
 
-    createDocumentMesh(color = 0xffffff) {
+    createDocumentMesh(color = 0xffffff, { upright = false } = {}) {
         const group = new THREE.Group();
 
         // Document slab
-        const geometry = new THREE.BoxGeometry(0.5, 0.02, 0.7);
+        const geometry = new THREE.BoxGeometry(
+            0.5,
+            upright ? 0.7 : 0.02,
+            upright ? 0.02 : 0.7
+        );
         const material = new THREE.MeshStandardMaterial({
             color: 0xf0f0f0,
             roughness: 0.3,
@@ -209,18 +213,28 @@ export class FileEntity extends Entity {
         group.add(slab);
 
         // Colored header bar
-        const headerGeometry = new THREE.BoxGeometry(0.48, 0.025, 0.1);
+        const headerGeometry = new THREE.BoxGeometry(
+            0.48,
+            upright ? 0.1 : 0.025,
+            upright ? 0.025 : 0.1
+        );
         const headerMaterial = new THREE.MeshStandardMaterial({ color });
         const header = new THREE.Mesh(headerGeometry, headerMaterial);
-        header.position.set(0, 0.015, -0.28);
+        if (upright) header.position.set(0, 0.28, 0.015);
+        else header.position.set(0, 0.015, -0.28);
         group.add(header);
 
         // Text lines (decorative)
         for (let i = 0; i < 4; i++) {
-            const lineGeometry = new THREE.BoxGeometry(0.4 - i * 0.05, 0.005, 0.02);
+            const lineGeometry = new THREE.BoxGeometry(
+                0.4 - i * 0.05,
+                upright ? 0.02 : 0.005,
+                upright ? 0.005 : 0.02
+            );
             const lineMaterial = new THREE.MeshStandardMaterial({ color: 0xcccccc });
             const line = new THREE.Mesh(lineGeometry, lineMaterial);
-            line.position.set(-0.02 + i * 0.01, 0.015, -0.1 + i * 0.08);
+            if (upright) line.position.set(-0.02 + i * 0.01, 0.1 - i * 0.08, 0.015);
+            else line.position.set(-0.02 + i * 0.01, 0.015, -0.1 + i * 0.08);
             group.add(line);
         }
 

@@ -198,6 +198,14 @@ export class MainMenu {
             'Double-click empty space to lock the mouse and steer the camera; Esc or double-click again to release.'
         );
 
+        const placement = makeSection('Placement');
+        toggleRow(
+            placement,
+            'spawnImagesAndPdfsFlat',
+            'Spawn images and PDFs flat',
+            'Lay newly placed images and PDFs face-up instead of standing them upright toward you.'
+        );
+
         const inventory = makeSection('Inventory');
         toggleRow(
             inventory,
