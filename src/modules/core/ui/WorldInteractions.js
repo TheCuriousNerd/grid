@@ -8,6 +8,7 @@ import { STLLoader } from 'three/examples/jsm/loaders/STLLoader.js';
 import { UndoHistory } from './UndoHistory.js';
 import { createFileDataView } from './FileDataView.js';
 import { ComponentEditor } from './ComponentEditor.js';
+import { SelectionBoxHelper } from './SelectionBoxHelper.js';
 import { createModelGLTFLoader } from '../assets/ModelAssetLoader.js';
 import {
     attachmentPropertiesForWorldMatrix,
@@ -1007,7 +1008,7 @@ export class WorldInteractions {
         const scene = this.grid.modules.get('core.scene');
         for (const copy of spawned) {
             if (!copy.mesh || !scene?.scene) continue;
-            const helper = new THREE.BoxHelper(copy.mesh, 0x44aaff);
+            const helper = new SelectionBoxHelper(copy.mesh, 0x44aaff);
             scene.scene.add(helper);
             this.selection.set(copy.id, { entity: copy, helper });
         }
@@ -5276,7 +5277,7 @@ export class WorldInteractions {
 
         const scene = this.grid.modules.get('core.scene');
         if (!scene?.scene) return;
-        const helper = new THREE.BoxHelper(target.mesh, 0x00e676);
+        const helper = new SelectionBoxHelper(target.mesh, 0x00e676);
         scene.scene.add(helper);
         this._dropTarget = { id: target.id, helper };
     }
@@ -5510,7 +5511,7 @@ export class WorldInteractions {
                 continue;
             }
 
-            const helper = new THREE.BoxHelper(entity.mesh, 0x44aaff);
+            const helper = new SelectionBoxHelper(entity.mesh, 0x44aaff);
             scene.scene.add(helper);
             this.selection.set(entity.id, { entity, helper });
         }
