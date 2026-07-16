@@ -42,8 +42,8 @@ function buildControlsPage(grid) {
         backward: 'Move backward',
         left: 'Strafe left',
         right: 'Strafe right',
-        up: 'Fly up',
-        down: 'Fly down',
+        up: 'Fly up / jump in Walk Mode',
+        down: 'Fly down (Fly Mode)',
         sprint: 'Sprint (hold)',
         rotateLeft: 'Rotate camera left',
         rotateRight: 'Rotate camera right',
@@ -135,7 +135,8 @@ export const HELP_PAGES = [
             <ul>
                 <li><strong>Move around</strong> — <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> to move,
                     <kbd>SPACE</kbd> to fly up, <kbd>L-CTRL</kbd> or <kbd>Z</kbd> to fly down,
-                    hold <kbd>L-SHIFT</kbd> to sprint. Hold the right mouse button and drag to look around.</li>
+                    and hold <kbd>L-SHIFT</kbd> to sprint. Double-tap <kbd>SPACE</kbd> to switch to
+                    Walk Mode, where a single press jumps. Hold the right mouse button and drag to look around.</li>
                 <li><strong>Open the main menu</strong> — press <kbd>ESC</kbd> for your profile, settings, and keybinds.</li>
                 <li><strong>Explore spaces</strong> — press <kbd>M</kbd> to open the Space Map and hop between
                     your layers or visit the public Plaza.</li>
@@ -153,25 +154,30 @@ export const HELP_PAGES = [
         title: 'Controls & Shortcuts',
         blurb: 'Every key and mouse control, live from your current layout.',
         keywords: ['keys', 'keyboard', 'mouse', 'shortcuts', 'hotkeys', 'bindings', 'wasd'],
-        searchText: 'Keyboard and mouse controls. Move forward backward strafe left right fly up down '
+        searchText: 'Keyboard and mouse controls. Move forward backward strafe left right walk jump gravity fly up down '
             + 'sprint rotate camera. Main menu space map objects menu friends list network panel console '
             + 'help window. Left click select interact, right drag look around, right click context menu, '
-            + 'double click free look pointer lock.',
+            + 'double space toggles walk fly, double click free look pointer lock.',
         build: buildControlsPage
     },
     {
         id: 'movement',
         icon: '🕹️',
         title: 'Movement & Camera',
-        blurb: 'Flying around the world and controlling your view.',
-        keywords: ['move', 'walk', 'fly', 'camera', 'look', 'sprint', 'rotate', 'pointer lock', 'navigation'],
+        blurb: 'Walking, jumping, flying, and controlling your view.',
+        keywords: ['move', 'walk', 'jump', 'gravity', 'fly', 'camera', 'look', 'sprint', 'rotate', 'pointer lock', 'navigation'],
         html: `
             <h3>Moving</h3>
-            <p>You fly freely through Grid — there is no gravity holding you down.</p>
+            <p><strong>Fly Mode</strong> lets you move freely in every direction. Double-tap your
+            Jump/Fly Up key (<kbd>SPACE</kbd> by default) to switch to <strong>Walk Mode</strong>,
+            which keeps you on the floor, adds gravity, and lets you jump. You can also switch modes
+            from the Camera &amp; movement controls in the Cyberdeck's Avatar tab.</p>
             <ul>
                 <li><kbd>W</kbd> / <kbd>S</kbd> — forward / backward</li>
                 <li><kbd>A</kbd> / <kbd>D</kbd> — strafe left / right</li>
-                <li><kbd>SPACE</kbd> — up &nbsp;·&nbsp; <kbd>L-CTRL</kbd> or <kbd>Z</kbd> — down</li>
+                <li><kbd>SPACE</kbd> (default) — fly up in Fly Mode; jump in Walk Mode</li>
+                <li><kbd>L-CTRL</kbd> or <kbd>Z</kbd> — fly down in Fly Mode</li>
+                <li>Double-tap the same Jump/Fly Up key — switch between Walk and Fly modes</li>
                 <li><kbd>L-SHIFT</kbd> (hold) — sprint</li>
             </ul>
             <h3>Looking around</h3>
@@ -248,7 +254,7 @@ export const HELP_PAGES = [
         icon: '📦',
         title: 'Objects & Entities',
         blurb: 'Spawning, moving, and managing objects in the world.',
-        keywords: ['object', 'entity', 'spawn', 'cube', 'create', 'delete', 'context menu', 'select', 'hierarchy', 'player', 'tag', 'search', 'sort'],
+        keywords: ['object', 'entity', 'spawn', 'cube', 'create', 'delete', 'context menu', 'select', 'hierarchy', 'player', 'tag', 'search', 'sort', 'lock', 'movement', 'drag'],
         html: `
             <p>Everything placed in a space — cubes, files, folders, avatars, placed windows — is an
             <strong>entity</strong> with a position, rotation, and scale.</p>
@@ -263,6 +269,9 @@ export const HELP_PAGES = [
             <ul>
                 <li><strong>Select / interact</strong> — left-click an object.</li>
                 <li><strong>Move</strong> — drag objects to reposition them.</li>
+                <li><strong>Lock drag movement</strong> — use <strong>Edit → Lock Drag Movement</strong>
+                    or the <strong>Lock movement</strong> Properties toggle to prevent accidental dragging.
+                    Deliberate Move and Transform tools still work.</li>
                 <li><strong>Copy</strong> — hold <kbd>ALT</kbd> and drag an object to pull off a duplicate
                     while the original stays put.</li>
                 <li><strong>Context menu</strong> — right-click an object for actions like delete or
@@ -286,6 +295,12 @@ export const HELP_PAGES = [
             <h3>Media playback</h3>
             <p>Video and audio files can be played right where they sit in the world. Walk up to a media
             file and use its playback controls — sound is tied to the object, so proximity matters.</p>
+            <h3>Opening previews</h3>
+            <p>Right-click a supported image, text, JSON, PDF, or model file and choose
+            <strong>Open</strong> to create a managed 2D preview window. Use the window's cube control if
+            you then want to place that preview into the 3D space. Formats without a Grid preview offer
+            only <strong>Open Externally</strong>; previewable files keep that clearly labeled OS fallback
+            as a separate action.</p>
             <h3>Where files live</h3>
             <p>Files are stored by the local Grid storage server on your machine. Nothing leaves your
             computer unless you place it in a shared space.</p>
@@ -346,6 +361,12 @@ export const HELP_PAGES = [
             <p>The <strong>Local Files</strong> tab lists bytes already stored or referenced on this
             device. Drag an available file from that tab into the 3D space to place a
             <strong>copy</strong>. The local file always stays in the list, so you can place it again.</p>
+            <h3>Object templates</h3>
+            <p>Right-click a supported world object and choose <strong>Save as Template</strong>. The
+            <strong>Templates</strong> tab keeps its appearance, scale, rotation, components, and locally
+            available assets without tying it to the original space. Double-click a template or press
+            <strong>Place</strong> to create a fresh, undoable object in front of you. Template cards warn
+            when actions still target another object's stable ID.</p>
             <h3>Alt means “copy” everywhere</h3>
             <ul>
                 <li>Hold <kbd>ALT</kbd> and drag any <strong>world object</strong> to pull off a duplicate

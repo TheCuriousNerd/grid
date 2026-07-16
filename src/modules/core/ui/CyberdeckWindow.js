@@ -17,7 +17,8 @@ export const MODULE_MIME = 'application/x-grid-module';
  * Four tabs for yourself:
  * - Profile: editable display name, bio, identity key.
  * - Avatar: avatar color (presets, picker, identity reset), display name,
- *   first/third-person camera switching, and field-of-view controls.
+ *   first/third-person camera switching, Walk/Fly movement, and field-of-view
+ *   controls.
  * - Modules: the runtime module manager — every loaded module with its
  *   live state, core modules marked ⬢, enable/disable/reload controls,
  *   uninstall for external modules, and install-from-URL. Rows drag out
@@ -108,6 +109,11 @@ export class CyberdeckWindow {
         for (const event of ['camera:mode-changed', 'camera:fov-changed']) {
             this.grid.modules.on(event, () => this._refreshAll());
         }
+        // Walk Mode has a focused in-place sync so every desktop/placed copy
+        // updates even when another control in that window currently has focus
+        // (the general refresh deliberately skips roots with active inputs).
+        this.grid.modules.on('camera:walk-mode-changed', ({ enabled } = {}) =>
+            this._syncWalkModeControls(enabled));
 
         // Modules tab live refresh + error capture (bus, auto-cleaned).
         for (const event of ['module:loaded', 'module:unloaded', 'module:reloaded',
@@ -662,9 +668,10 @@ export class CyberdeckWindow {
         colorRow.appendChild(pickerLine);
         form.appendChild(colorRow);
 
-        // Camera: first vs third person view of your avatar, plus a live FOV
-        // preview that only writes settings when the slider gesture commits.
-        const camRow = this._fieldRow('Camera');
+        // Camera: first vs third person view of your avatar, Walk/Fly movement,
+        // plus a live FOV preview that only writes settings when the slider
+        // gesture commits.
+        const camRow = this._fieldRow('Camera & movement');
         const sceneApi = this.grid.modules.get('core.scene')?.api;
         const mode = sceneApi?.getCameraMode?.() || 'first';
 
@@ -681,6 +688,36 @@ export class CyberdeckWindow {
             camButtons.appendChild(btn);
         }
         camRow.appendChild(camButtons);
+
+        const walkButtons = document.createElement('div');
+        walkButtons.className = 'cyb-cam-buttons';
+        const walkButton = document.createElement('button');
+        walkButton.type = 'button';
+        walkButton.className = 'cyb-btn cyb-cam-btn cyb-walk-mode-btn';
+        walkButton.setAttribute('aria-label', 'Walk Mode');
+        walkButton.title =
+            'Walk Mode adds gravity and jumping. Double-press your Jump/Fly Up key ' +
+            '(Space by default) to switch between Walk and Fly.';
+        this._setWalkModeButtonState(walkButton, sceneApi);
+        const stopWorldSpace = (event) => {
+            if (event.code === 'Space' || event.key === ' ' || event.key === 'Spacebar') {
+                // Keep native keyboard button activation, but do not let that
+                // Space press become a world jump or half of a Walk/Fly toggle.
+                event.stopPropagation();
+            }
+        };
+        walkButton.addEventListener('keydown', stopWorldSpace);
+        walkButton.onclick = () => {
+            // Live lookup: core.scene may hot-swap while this window remains.
+            const liveApi = this.grid.modules.get('core.scene')?.api;
+            if (typeof liveApi?.toggleWalkMode === 'function') {
+                liveApi.toggleWalkMode();
+            } else if (typeof liveApi?.setWalkMode === 'function') {
+                liveApi.setWalkMode(liveApi.getWalkMode?.() !== true);
+            }
+        };
+        walkButtons.appendChild(walkButton);
+        camRow.appendChild(walkButtons);
 
         const fov = sceneApi?.getCameraFov?.() ?? DEFAULT_CAMERA_FOV;
         const fovControls = document.createElement('div');
@@ -743,11 +780,39 @@ export class CyberdeckWindow {
 
         const camHint = document.createElement('div');
         camHint.className = 'cyb-hint';
-        camHint.textContent = 'Third person shows your own avatar disc ahead of the camera. FOV changes how wide the world appears.';
+        camHint.textContent = 'Third person shows your own avatar disc ahead of the camera. ' +
+            'Walk Mode adds gravity: press your Jump/Fly Up key once to jump, or double-press ' +
+            'it to switch between Walk and Fly (Space by default). FOV changes how wide the ' +
+            'world appears.';
         camRow.appendChild(camHint);
         form.appendChild(camRow);
 
         pane.appendChild(form);
+    }
+
+    _setWalkModeButtonState(
+        button,
+        sceneApi = this.grid.modules.get('core.scene')?.api,
+        enabled = sceneApi?.getWalkMode?.() === true
+    ) {
+        if (!button) return;
+        const available = typeof sceneApi?.toggleWalkMode === 'function'
+            || typeof sceneApi?.setWalkMode === 'function';
+        button.className = 'cyb-btn cyb-cam-btn cyb-walk-mode-btn' +
+            (enabled ? ' active' : '');
+        button.textContent = enabled ? '🚶 Walk Mode: On' : '🚶 Walk Mode: Off';
+        button.disabled = !available;
+        button.setAttribute('aria-pressed', String(enabled));
+    }
+
+    _syncWalkModeControls(enabled = undefined) {
+        const sceneApi = this.grid.modules.get('core.scene')?.api;
+        const active = typeof enabled === 'boolean'
+            ? enabled
+            : sceneApi?.getWalkMode?.() === true;
+        for (const button of document.querySelectorAll?.('.cyb-walk-mode-btn') || []) {
+            this._setWalkModeButtonState(button, sceneApi, active);
+        }
     }
 
     // --- Modules tab ---

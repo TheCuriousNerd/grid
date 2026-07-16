@@ -6,13 +6,43 @@ import {
 } from '../../assets/ModelAssetLoader.js';
 import { getModelOrientationCorrection } from '../../files/FileTypeSupport.js';
 
-function materialsOf(object) {
+const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
+
+function underlyingMaterial(material) {
+    let current = material;
+    while (current?.[MATERIAL_SURFACE_ORIGINAL]) {
+        current = current[MATERIAL_SURFACE_ORIGINAL];
+    }
+    return current;
+}
+
+function belongsToComponentVisual(object, boundary) {
+    let current = object;
+    while (current && current !== boundary) {
+        if (current.userData?.materialSurfaceIgnore || current.userData?.componentId) return true;
+        current = current.parent;
+    }
+    return false;
+}
+
+function materialsOf(object, { excludeComponentVisuals = false } = {}) {
     const materials = [];
     object?.traverse?.((child) => {
         if (!child.isMesh || !child.material) return;
-        materials.push(...(Array.isArray(child.material) ? child.material : [child.material]));
+        if (excludeComponentVisuals && belongsToComponentVisual(child, object)) return;
+        materials.push(...(Array.isArray(child.material) ? child.material : [child.material])
+            .map(underlyingMaterial));
     });
     return [...new Set(materials.filter(Boolean))];
+}
+
+function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
+    const numeric = value === null || (typeof value === 'string' && value.trim() === '')
+        ? NaN
+        : Number(value);
+    return Number.isFinite(numeric)
+        ? THREE.MathUtils.clamp(numeric, min, max)
+        : fallback;
 }
 
 export class ModelComponentRuntime {
@@ -25,6 +55,7 @@ export class ModelComponentRuntime {
         this.lease = null;
         this.referenceId = null;
         this.hiddenMaterials = [];
+        this.modelMaterialStates = [];
         this.destroyed = false;
     }
 
@@ -83,6 +114,15 @@ export class ModelComponentRuntime {
                 `the in-space limit is ${INLINE_MODEL_PREVIEW_MAX_VERTICES.toLocaleString()}`
             );
         }
+
+        this.modelMaterialStates = materialsOf(model).map((material) => ({
+            material,
+            opacity: material.opacity,
+            transparent: material.transparent,
+            depthWrite: material.depthWrite,
+            side: material.side,
+            wireframe: material.wireframe
+        }));
 
         const root = new THREE.Group();
         root.name = `grid-model-component:${component.id}`;
@@ -147,13 +187,51 @@ export class ModelComponentRuntime {
         // A primitive object's root is itself a mesh. Hiding the root would
         // also hide the imported child, so remember the materials that existed
         // before this component attached and only toggle those materials.
-        for (const material of materialsOf(this.object.mesh)) {
+        for (const material of materialsOf(this.object.mesh, { excludeComponentVisuals: true })) {
             this.hiddenMaterials.push({ material, visible: material.visible });
         }
         this.object.mesh.add(root);
         this.root = root;
         this.modelGroup = modelGroup;
+        this._applyLocalTransform(component);
+        this._applyMaterialSettings(component);
         this._applyVisibility(component);
+        this.object.nameTag?.refreshBounds?.(this.object.mesh);
+    }
+
+    _applyLocalTransform(component = this.context.getComponent()) {
+        if (!this.root) return;
+        const properties = component?.properties || {};
+        this.root.position.set(
+            finiteNumber(properties.offsetX, 0, -10000, 10000),
+            finiteNumber(properties.offsetY, 0, -10000, 10000),
+            finiteNumber(properties.offsetZ, 0, -10000, 10000)
+        );
+        this.root.rotation.set(
+            THREE.MathUtils.degToRad(finiteNumber(properties.rotationX, 0, -360, 360)),
+            THREE.MathUtils.degToRad(finiteNumber(properties.rotationY, 0, -360, 360)),
+            THREE.MathUtils.degToRad(finiteNumber(properties.rotationZ, 0, -360, 360))
+        );
+        this.root.updateMatrixWorld?.(true);
+    }
+
+    _applyMaterialSettings(component = this.context.getComponent()) {
+        const properties = component?.properties || {};
+        const opacity = finiteNumber(properties.opacity, 1, 0, 1);
+        const wireframe = properties.wireframe === true;
+        const doubleSided = properties.doubleSided === true;
+        for (const state of this.modelMaterialStates) {
+            const { material } = state;
+            const nextOpacity = state.opacity * opacity;
+            material.opacity = nextOpacity;
+            material.transparent = state.transparent || nextOpacity < 1;
+            material.depthWrite = opacity < 1 ? false : state.depthWrite;
+            material.side = doubleSided ? THREE.DoubleSide : state.side;
+            if (state.wireframe !== undefined) {
+                material.wireframe = wireframe ? true : state.wireframe;
+            }
+            material.needsUpdate = true;
+        }
     }
 
     _applyVisibility(component = this.context.getComponent()) {
@@ -181,7 +259,10 @@ export class ModelComponentRuntime {
         // Visibility and base-visual changes do not invalidate parsed model
         // data. Keep the lease warm so a hide/show cycle is instant.
         if (this.root && this.lease && sameAsset && sameGeometrySettings) {
+            this._applyLocalTransform(nextComponent);
+            this._applyMaterialSettings(nextComponent);
             this._applyVisibility(nextComponent);
+            this.object.nameTag?.refreshBounds?.(this.object.mesh);
             return;
         }
         await this._reset();
@@ -208,12 +289,22 @@ export class ModelComponentRuntime {
         for (const { material, visible } of this.hiddenMaterials.splice(0)) {
             material.visible = visible;
         }
+        for (const state of this.modelMaterialStates.splice(0)) {
+            const { material } = state;
+            material.opacity = state.opacity;
+            material.transparent = state.transparent;
+            material.depthWrite = state.depthWrite;
+            material.side = state.side;
+            if (state.wireframe !== undefined) material.wireframe = state.wireframe;
+            material.needsUpdate = true;
+        }
         this.lease?.release?.();
         this.lease = null;
         if (this.referenceId) {
             this.context.releaseAsset(this.referenceId);
             this.referenceId = null;
         }
+        this.object?.nameTag?.refreshBounds?.(this.object.mesh);
     }
 
     async destroy() {
@@ -225,7 +316,7 @@ export class ModelComponentRuntime {
 export function createModelComponentDefinition() {
     return {
         type: 'model',
-        version: 2,
+        version: 3,
         displayName: 'Model',
         description: 'Displays a content-addressed 3D model on this object.',
         category: 'Appearance',
@@ -237,7 +328,16 @@ export function createModelComponentDefinition() {
             modelUpAxis: 'auto',
             fitSize: 1,
             center: true,
-            replaceBaseVisual: true
+            replaceBaseVisual: true,
+            offsetX: 0,
+            offsetY: 0,
+            offsetZ: 0,
+            rotationX: 0,
+            rotationY: 0,
+            rotationZ: 0,
+            opacity: 1,
+            wireframe: false,
+            doubleSided: false
         },
         propertySchema: {
             asset: {
@@ -275,6 +375,27 @@ export function createModelComponentDefinition() {
                 type: 'boolean',
                 label: 'Replace base visual',
                 description: 'Hide the object’s original visual while the model is attached.'
+            },
+            offsetX: { type: 'number', label: 'Local offset X', min: -10000, max: 10000, step: 0.1 },
+            offsetY: { type: 'number', label: 'Local offset Y', min: -10000, max: 10000, step: 0.1 },
+            offsetZ: { type: 'number', label: 'Local offset Z', min: -10000, max: 10000, step: 0.1 },
+            rotationX: {
+                type: 'number', label: 'Local rotation X degrees', min: -360, max: 360, step: 1
+            },
+            rotationY: {
+                type: 'number', label: 'Local rotation Y degrees', min: -360, max: 360, step: 1
+            },
+            rotationZ: {
+                type: 'number', label: 'Local rotation Z degrees', min: -360, max: 360, step: 1
+            },
+            opacity: {
+                type: 'number', label: 'Opacity', min: 0, max: 1, step: 0.05,
+                description: 'Multiplies the opacity authored by each model material.'
+            },
+            wireframe: { type: 'boolean', label: 'Wireframe' },
+            doubleSided: {
+                type: 'boolean', label: 'Double-sided materials',
+                description: 'Render back faces when the source model has missing or reversed surfaces.'
             }
         },
         migrations: {
@@ -289,6 +410,13 @@ export function createModelComponentDefinition() {
                         // exact appearance; newly attached models use Auto.
                         modelUpAxis: 'legacy'
                     }
+                };
+            },
+            2(component) {
+                return {
+                    ...component,
+                    version: 3,
+                    properties: { ...component.properties }
                 };
             }
         },

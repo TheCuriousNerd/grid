@@ -1,3 +1,46 @@
+const INTERACTIVE_KEYBOARD_SELECTOR = [
+    'input',
+    'textarea',
+    'select',
+    'button',
+    'a[href]',
+    '[contenteditable="true"]',
+    '[role="button"]',
+    '[role="checkbox"]',
+    '[role="switch"]',
+    '[role="slider"]',
+    '[role="tab"]',
+    '[role="menuitem"]',
+    '[role="option"]'
+].join(',');
+
+export function isInteractiveKeyboardTarget(element) {
+    if (!element || typeof element !== 'object') return false;
+    if (element.isContentEditable) return true;
+    const tagName = String(element.tagName || '').toLowerCase();
+    if (['input', 'textarea', 'select', 'button'].includes(tagName)) return true;
+    if (tagName === 'a' && (element.href || element.getAttribute?.('href'))) return true;
+    return !!element.closest?.(INTERACTIVE_KEYBOARD_SELECTOR);
+}
+
+export function isEditableKeyboardTarget(element) {
+    if (!element || typeof element !== 'object') return false;
+    if (element.isContentEditable) return true;
+    const tagName = String(element.tagName || '').toLowerCase();
+    if (['input', 'textarea', 'select'].includes(tagName)) return true;
+    return !!element.closest?.('input,textarea,select,[contenteditable="true"]');
+}
+
+export function keyboardEventTargetsInteractiveUI(event, documentRef = globalThis.document) {
+    return isInteractiveKeyboardTarget(event?.target)
+        || isInteractiveKeyboardTarget(documentRef?.activeElement);
+}
+
+export function keyboardEventTargetsEditableUI(event, documentRef = globalThis.document) {
+    return isEditableKeyboardTarget(event?.target)
+        || isEditableKeyboardTarget(documentRef?.activeElement);
+}
+
 export class InputController {
     constructor() {
         this.keys = {
@@ -24,6 +67,10 @@ export class InputController {
 
         // Listeners: action -> Set of callbacks
         this.listeners = new Map();
+        // Observers for keydowns deliberately withheld from world actions.
+        // This lets gesture owners invalidate partial gestures without
+        // accidentally activating their normal action while UI has focus.
+        this.suppressedKeyDownListeners = new Set();
 
         this.isRightMouseDown = false;
         this.mouseDelta = { x: 0, y: 0 };
@@ -48,6 +95,7 @@ export class InputController {
             mousedown: (e) => this.onMouseDown(e),
             mouseup: (e) => this.onMouseUp(e),
             mousemove: (e) => this.onMouseMove(e),
+            blur: () => this._releaseAllInputState(),
             contextmenu: (e) => {
                 e.preventDefault();
                 // Emit right-click event with position
@@ -61,6 +109,7 @@ export class InputController {
     }
 
     dispose() {
+        this._releaseAllInputState();
         if (this._windowHandlers) {
             for (const [event, handler] of Object.entries(this._windowHandlers)) {
                 window.removeEventListener(event, handler);
@@ -68,6 +117,7 @@ export class InputController {
             this._windowHandlers = null;
         }
         this.listeners.clear();
+        this.suppressedKeyDownListeners.clear();
         this.rightClickListeners?.clear();
     }
 
@@ -79,6 +129,7 @@ export class InputController {
             defaultBindings: new Map(this.defaultBindings),
             customized: this.customized,
             listeners: new Map([...this.listeners].map(([action, set]) => [action, new Set(set)])),
+            suppressedKeyDownListeners: new Set(this.suppressedKeyDownListeners),
             rightClickListeners: this.rightClickListeners ? new Set(this.rightClickListeners) : null,
         };
     }
@@ -89,6 +140,9 @@ export class InputController {
         if (state.defaultBindings) this.defaultBindings = new Map(state.defaultBindings);
         if (typeof state.customized === 'boolean') this.customized = state.customized;
         if (state.listeners) this.listeners = new Map([...state.listeners].map(([action, set]) => [action, new Set(set)]));
+        if (state.suppressedKeyDownListeners) {
+            this.suppressedKeyDownListeners = new Set(state.suppressedKeyDownListeners);
+        }
         if (state.rightClickListeners) this.rightClickListeners = new Set(state.rightClickListeners);
     }
 
@@ -190,6 +244,14 @@ export class InputController {
         }
     }
 
+    onSuppressedKeyDown(callback) {
+        if (typeof callback === 'function') this.suppressedKeyDownListeners.add(callback);
+    }
+
+    offSuppressedKeyDown(callback) {
+        this.suppressedKeyDownListeners.delete(callback);
+    }
+
     // Right-click event handlers
     onRightClick(callback) {
         if (!this.rightClickListeners) {
@@ -241,14 +303,37 @@ export class InputController {
         return delta;
     }
 
+    _releaseAllInputState() {
+        for (const key of Object.keys(this.keys)) this.keys[key] = false;
+        this.isRightMouseDown = false;
+        this.mouseDelta.x = 0;
+        this.mouseDelta.y = 0;
+    }
+
     onKeyDown(event) {
-        // Ignore keyboard input when user is typing in text fields
-        if (this._isTypingInTextField()) {
+        const action = this.bindings.get(event?.code);
+        const targetsInteractiveUI = keyboardEventTargetsInteractiveUI(event);
+        const targetsEditableUI = keyboardEventTargetsEditableUI(event);
+        const isHeldWorldAction = !!action && action in this.keys;
+        const isNativeActivationKey = ['Space', 'Enter', 'NumpadEnter'].includes(event?.code);
+        // Editable controls keep every shortcut. Buttons, links, and ARIA
+        // widgets only keep held world movement and their native activation
+        // keys; window shortcuts such as Escape continue to work after a
+        // button was clicked.
+        if (event?.defaultPrevented || event?.isComposing
+            || targetsEditableUI
+            || (targetsInteractiveUI && (isHeldWorldAction || isNativeActivationKey))) {
+            for (const callback of this.suppressedKeyDownListeners) {
+                try {
+                    callback({ action: action || null, event });
+                } catch (error) {
+                    console.error('[Input] Error in suppressed-key listener:', error);
+                }
+            }
             return;
         }
 
         // console.log('InputController: KeyDown', event.code);
-        const action = this.bindings.get(event.code);
         if (action) {
             console.log(`InputController: Triggering action '${action}' for key '${event.code}'`);
             // Update state if it's a known movement key
@@ -270,11 +355,9 @@ export class InputController {
     }
 
     onKeyUp(event) {
-        // Ignore keyboard input when user is typing in text fields
-        if (this._isTypingInTextField()) {
-            return;
-        }
-
+        // Releases always clear held movement state. Focus may move into a UI
+        // control while a world key is held; ignoring that keyup would leave
+        // the player drifting until the key was pressed again.
         const action = this.bindings.get(event.code);
         if (action) {
             // Update state if it's a known movement key
@@ -284,19 +367,7 @@ export class InputController {
         }
     }
 
-    _isTypingInTextField() {
-        const activeElement = document.activeElement;
-        if (!activeElement) return false;
-
-        const tagName = activeElement.tagName.toLowerCase();
-        const isContentEditable = activeElement.isContentEditable;
-
-        // Check if user is typing in input, textarea, or contenteditable elements
-        return (
-            tagName === 'input' ||
-            tagName === 'textarea' ||
-            tagName === 'select' ||
-            isContentEditable
-        );
+    _isTypingInTextField(event = null) {
+        return keyboardEventTargetsInteractiveUI(event);
     }
 }
