@@ -1702,10 +1702,15 @@ test('hierarchy ordering nests active attachments and breaks malformed cycles sa
     }];
     const parent = makeEntity('parent', 'core:cube', { name: 'Parent' });
     const child = makeEntity('child', 'core:cube', { name: 'Child' });
+    const grandchild = makeEntity('grandchild', 'core:cube', { name: 'Grandchild' });
+    const greatGrandchild = makeEntity('great-grandchild', 'core:cube', { name: 'Great Grandchild' });
     child.data.components = attachment(parent.id);
+    grandchild.data.components = attachment(child.id);
+    greatGrandchild.data.components = attachment(grandchild.id);
     assert.deepEqual(
-        arrangeObjectMenuHierarchy([child, parent]).map(({ entity, depth }) => [entity.id, depth]),
-        [['parent', 0], ['child', 1]]
+        arrangeObjectMenuHierarchy([greatGrandchild, child, parent, grandchild])
+            .map(({ entity, depth }) => [entity.id, depth]),
+        [['parent', 0], ['child', 1], ['grandchild', 2], ['great-grandchild', 3]]
     );
 
     const a = makeEntity('cycle-a', 'core:cube');
@@ -1764,6 +1769,69 @@ test('deriving a reparent snapshot leaves the undo attachment immutable', (t) =>
     assert.equal(before.attachment.properties.localX, 2);
     assert.equal(after.attachment.properties.parentObjectId, nextParent.id);
     assert.notEqual(after.attachment, before.attachment);
+});
+
+test('reparent snapshots preserve world pose under a sheared nested parent', (t) => {
+    const makeObject = (id, position = [0, 0, 0]) => {
+        const entity = makeEntity(id, 'core:cube', { name: id });
+        entity.position = new THREE.Vector3(...position);
+        entity.rotation = new THREE.Euler();
+        entity.scale = new THREE.Vector3(1, 1, 1);
+        entity.mesh = new THREE.Group();
+        entity.data.components = [];
+        return entity;
+    };
+    const root = makeObject('scaled-root');
+    root.scale.set(2, 1, 0.5);
+    const branch = makeObject('rotated-branch');
+    branch.data.components.push({
+        id: 'attachment-branch',
+        type: 'parent-attachment',
+        version: 1,
+        enabled: true,
+        properties: {
+            parentObjectId: root.id,
+            localX: 2,
+            localY: 0,
+            localZ: 0,
+            localRotationX: 0,
+            localRotationY: 45,
+            localRotationZ: 0,
+            localScaleX: 1,
+            localScaleY: 1,
+            localScaleZ: 1
+        }
+    });
+    const child = makeObject('new-leaf', [8, 0.5, -4]);
+    child.rotation.y = 0.35;
+    const entities = [root, branch, child];
+    const byId = new Map(entities.map((entity) => [entity.id, entity]));
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    harness.modulesById.get('core.entities').api.get = (id) => byId.get(String(id)) || null;
+
+    const childWorldBefore = resolveAttachmentWorldMatrix(
+        child,
+        harness.modulesById.get('core.entities').api
+    ).matrix;
+    const snapshot = harness.menu._snapshotWithParent(
+        child,
+        branch,
+        harness.menu._captureParentingSnapshot(child)
+    );
+    assert.ok(snapshot.attachment.properties.localMatrix,
+        'the hierarchy stores an exact local matrix instead of rejecting a deeper drop');
+
+    child.data.components = [structuredClone(snapshot.attachment)];
+    const childWorldAfter = resolveAttachmentWorldMatrix(
+        child,
+        harness.modulesById.get('core.entities').api
+    ).matrix;
+    assert.ok(childWorldAfter.elements.every(
+        (value, index) => Math.abs(value - childWorldBefore.elements[index]) < 1e-9
+    ));
 });
 
 test('batch hierarchy drops preserve world transforms and are undoable', async (t) => {

@@ -1,5 +1,8 @@
 import * as THREE from 'three';
-import { resolveAttachmentWorldMatrix } from '../components/builtins/ParentAttachmentComponent.js';
+import {
+    attachmentPropertiesForLocalMatrix,
+    resolveAttachmentWorldMatrix
+} from '../components/builtins/ParentAttachmentComponent.js';
 
 /**
  * ObjectsMenu - a hierarchy-style window (O key) for the current space.
@@ -24,7 +27,8 @@ const PARENT_ATTACHMENT_DEFAULTS = Object.freeze({
     localRotationZ: 0,
     localScaleX: 1,
     localScaleY: 1,
-    localScaleZ: 1
+    localScaleZ: 1,
+    localMatrix: null
 });
 
 const CORE_OBJECT_TYPES = new Set([
@@ -150,12 +154,19 @@ export function arrangeObjectMenuHierarchy(entities) {
 
     const result = [];
     const rendered = new Set();
-    const append = (entity, depth) => {
-        const id = String(entity.id);
-        if (rendered.has(id)) return;
-        rendered.add(id);
-        result.push({ entity, depth, parentId: parentById.get(id) || null });
-        for (const child of children.get(id) || []) append(child, depth + 1);
+    const append = (root, rootDepth) => {
+        const stack = [{ entity: root, depth: rootDepth }];
+        while (stack.length) {
+            const { entity, depth } = stack.pop();
+            const id = String(entity.id);
+            if (rendered.has(id)) continue;
+            rendered.add(id);
+            result.push({ entity, depth, parentId: parentById.get(id) || null });
+            const nested = children.get(id) || [];
+            for (let index = nested.length - 1; index >= 0; index--) {
+                stack.push({ entity: nested[index], depth: depth + 1 });
+            }
+        }
     };
     for (const entity of ordered) {
         if (!parentById.has(String(entity.id))) append(entity, 0);
@@ -1736,21 +1747,6 @@ export class ObjectsMenu {
         if (parentWorld.error) throw new Error(parentWorld.error);
 
         const local = parentWorld.matrix.clone().invert().multiply(childWorld.matrix);
-        const position = new THREE.Vector3();
-        const quaternion = new THREE.Quaternion();
-        const scale = new THREE.Vector3();
-        local.decompose(position, quaternion, scale);
-        if (![scale.x, scale.y, scale.z].every((value) =>
-            Number.isFinite(value) && value >= 0.001)) {
-            throw new Error('Parenting cannot preserve mirrored or zero-scale objects');
-        }
-        const recomposed = new THREE.Matrix4().compose(position, quaternion, scale);
-        const hasUnrepresentableShear = local.elements.some((value, index) =>
-            Math.abs(value - recomposed.elements[index]) > 1e-5);
-        if (hasUnrepresentableShear) {
-            throw new Error('Parenting cannot preserve this transform under a rotated non-uniform scale');
-        }
-        const rotation = new THREE.Euler().setFromQuaternion(quaternion, 'XYZ');
         // Parenting snapshots are used verbatim by undo. Never mutate the
         // captured component record when deriving the after state for an
         // already-parented object.
@@ -1760,20 +1756,16 @@ export class ObjectsMenu {
             enabled: true,
             properties: {}
         };
+        const derived = attachmentPropertiesForLocalMatrix(
+            parent.id,
+            local,
+            attachment.properties
+        );
+        if (derived.error) throw new Error(derived.error);
         attachment.enabled = true;
         attachment.properties = {
             ...PARENT_ATTACHMENT_DEFAULTS,
-            ...(attachment.properties || {}),
-            parentObjectId: String(parent.id),
-            localX: position.x,
-            localY: position.y,
-            localZ: position.z,
-            localRotationX: THREE.MathUtils.radToDeg(rotation.x),
-            localRotationY: THREE.MathUtils.radToDeg(rotation.y),
-            localRotationZ: THREE.MathUtils.radToDeg(rotation.z),
-            localScaleX: scale.x,
-            localScaleY: scale.y,
-            localScaleZ: scale.z
+            ...derived.properties
         };
         return {
             entityId: before.entityId,

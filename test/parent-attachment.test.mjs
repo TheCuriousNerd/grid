@@ -96,7 +96,7 @@ test('parent attachment reports missing parents and rejects direct or indirect c
     assert.match(inactive.error, /active layer/);
 });
 
-test('attachment edits reject local shear that component TRS fields cannot preserve', () => {
+test('attachment edits preserve exact local shear that component TRS fields cannot represent', () => {
     const parent = makeObject('parent', {
         rotation: [0, Math.PI / 4, 0],
         scale: [2, 1, 0.5]
@@ -107,7 +107,7 @@ test('attachment edits reject local shear that component TRS fields cannot prese
     const entities = new Map([[parent.id, parent], [child.id, child]]);
     const desiredWorld = new THREE.Matrix4().compose(
         new THREE.Vector3(3, 2, 1),
-        new THREE.Quaternion(),
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(0, 0.35, 0)),
         new THREE.Vector3(1, 1, 1)
     );
 
@@ -118,8 +118,49 @@ test('attachment edits reject local shear that component TRS fields cannot prese
         { activeIds: new Set(entities.keys()) }
     );
 
-    assert.equal(result.properties, null);
-    assert.match(result.error, /rotated non-uniform scale/);
+    assert.equal(result.error, null);
+    assert.ok(result.properties.localMatrix);
+    child.data.components[0].properties = result.properties;
+    const resolved = resolveAttachmentWorldMatrix(
+        child,
+        { get: (id) => entities.get(id) || null },
+        { activeIds: new Set(entities.keys()) }
+    );
+    assert.equal(resolved.error, null);
+    assert.ok(resolved.matrix.elements.every(
+        (value, index) => Math.abs(value - desiredWorld.elements[index]) < 1e-9
+    ));
+
+    child.data.components[0].properties.localX += 1;
+    const edited = resolveAttachmentWorldMatrix(child, { get: (id) => entities.get(id) || null });
+    assert.ok(edited.matrix.elements.some(
+        (value, index) => Math.abs(value - desiredWorld.elements[index]) > 1e-5
+    ), 'editing a TRS field invalidates the internal exact-matrix fallback');
+});
+
+test('parent attachment resolution supports trees deeper than the JavaScript call stack', () => {
+    const depth = 12000;
+    const entities = new Map();
+    for (let index = 0; index < depth; index++) {
+        const id = `node-${index}`;
+        entities.set(id, makeObject(id, {
+            attachment: index === 0 ? null : {
+                parentObjectId: `node-${index - 1}`,
+                localX: 1,
+                localScaleX: 1,
+                localScaleY: 1,
+                localScaleZ: 1
+            }
+        }));
+    }
+
+    const result = resolveAttachmentWorldMatrix(
+        entities.get(`node-${depth - 1}`),
+        { get: (id) => entities.get(id) || null }
+    );
+    assert.equal(result.error, null);
+    const position = new THREE.Vector3().setFromMatrixPosition(result.matrix);
+    assert.ok(Math.abs(position.x - (depth - 1)) < 1e-9);
 });
 
 test('parent attachment runtime applies only mesh transforms and restores the serialized fallback', () => {
