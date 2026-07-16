@@ -1229,6 +1229,46 @@ test('animation loop property patches share the transform persistence boundary',
     assert.equal(loopUpdates, 1);
 });
 
+test('shared visual toggles travel with transform property patches', async () => {
+    const harness = createHarness();
+    const model = makeEntity('shared-toggle-model', 'core:file', {
+        name: 'scene.glb',
+        mimeType: 'model/gltf-binary',
+        bob: true,
+        showNameTag: false,
+        showModel: true
+    });
+    let nameTagUpdates = 0;
+    let modelUpdates = 0;
+    model.nameTag = { update() { nameTagUpdates++; } };
+    model.applyModelVisibility = () => { modelUpdates++; };
+    harness.addEntity(model);
+
+    let outgoing = null;
+    harness.manager._broadcastEntityDelta = (action, payload) => {
+        outgoing = { action, payload: clone(payload) };
+    };
+    harness.manager.commitEntityTransform(model.id);
+    assert.equal(outgoing.action, 'move');
+    assert.deepEqual(outgoing.payload.properties, {
+        bob: true,
+        showNameTag: false,
+        modelUpAxis: null,
+        showModel: true
+    });
+
+    await harness.manager._applyDeltaLive({
+        action: 'move',
+        entityId: model.id,
+        properties: { bob: false, showNameTag: true, showModel: false }
+    }, PERSONAL_LAYER);
+    assert.equal(model.data.bob, false);
+    assert.equal(model.data.showNameTag, true);
+    assert.equal(model.data.showModel, false);
+    assert.equal(nameTagUpdates, 1);
+    assert.equal(modelUpdates, 1);
+});
+
 test('video autoplay property patches persist and only reapply on transitions', async () => {
     const harness = createHarness();
     const video = makeEntity('autoplay-video', 'core:file', {

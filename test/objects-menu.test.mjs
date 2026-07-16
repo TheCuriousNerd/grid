@@ -582,6 +582,83 @@ test('an owned placed Properties window persists its selected tab on the anchor'
     object.mesh.material.dispose();
 });
 
+test('multi-selection context menu opens an undoable shared-toggle inspector', async (t) => {
+    const first = makeEntity('first-object', 'core:cube', { name: 'First' });
+    const second = makeEntity('second-object', 'core:sphere', { name: 'Second' });
+    for (const entity of [first, second]) {
+        entity.position = new THREE.Vector3();
+        entity.rotation = new THREE.Euler();
+        entity.scale = new THREE.Vector3(1, 1, 1);
+        entity.mesh = new THREE.Group();
+        Object.assign(entity.data, { animate: false, rotate: false, bob: false });
+    }
+    first.data.movementLocked = true;
+    second.data.movementLocked = false;
+    first.nameTag = { update() {} };
+
+    const harness = createHarness(t, {
+        entities: [first, second],
+        activeIds: [first.id, second.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id) || null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => commits.push(id);
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.selection.set(first.id, { entity: first, helper: { update() {} } });
+    interactions.selection.set(second.id, { entity: second, helper: { update() {} } });
+    interactions._onEntityRightClick({
+        entityId: first.id,
+        screenX: 44,
+        screenY: 55,
+        source: 'world'
+    });
+
+    const menu = harness.contextMenus.at(-1).items;
+    const multiProperties = menu.find((item) => item.label === 'Multi-Properties');
+    assert.ok(multiProperties);
+    multiProperties.action();
+
+    const win = harness.windowManager.created;
+    assert.equal(win.kind, 'multi-entity-properties');
+    assert.equal(win.title, 'Multi-Properties — 2 Objects');
+    const row = (label) => win.content.children.find((candidate) =>
+        candidate.children[1]?.children[0]?.textContent === label);
+    assert.deepEqual(
+        win.content.children
+            .map((candidate) => candidate.children[1]?.children[0]?.textContent)
+            .filter(Boolean),
+        ['Lock movement', 'Spinner', 'Rotate Y', 'Bobbing'],
+        'only toggles exposed by every selected object are shown'
+    );
+
+    let lock = row('Lock movement').children[0];
+    assert.equal(lock.indeterminate, true);
+    lock.checked = true;
+    lock.dispatch('change');
+
+    assert.equal(first.data.movementLocked, true);
+    assert.equal(second.data.movementLocked, true);
+    assert.deepEqual(commits, [first.id, second.id]);
+    lock = row('Lock movement').children[0];
+    assert.equal(lock.indeterminate, false);
+    assert.equal(lock.checked, true);
+    assert.equal(interactions.history.undoStack.length, 1);
+
+    await interactions.history.undo();
+    assert.equal(first.data.movementLocked, true);
+    assert.equal(second.data.movementLocked, false);
+    assert.equal(row('Lock movement').children[0].indeterminate, true);
+
+    assert.equal(
+        interactions._showMultiProperties([second, first], 80, 90),
+        win,
+        'the same selection reuses its pinned inspector'
+    );
+    assert.equal(win.activateCount, 1);
+});
+
 test('trigger-only interactions supply the context label and own double-click', (t) => {
     const object = makeEntity('trigger-object', 'core:cube', { name: 'Radio' });
     const harness = createHarness(t, {
@@ -1333,6 +1410,32 @@ test('tag chips filter their own hierarchy and row actions reuse the entity cont
         target: row.querySelector('.objects-menu-row-action')
     });
     assert.equal(harness.emitted.length, beforeNestedKey);
+});
+
+test('Objects menu XYZ readouts update in place every frame', (t) => {
+    const entity = makeEntity('moving-object', 'core:cube', {
+        name: 'Moving Object',
+        position: { x: 1, y: 2, z: 3 }
+    });
+    const harness = createHarness(t, {
+        entities: [entity],
+        activeIds: [entity.id]
+    });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const row = root.querySelector('.objects-menu-row');
+    const position = row.querySelector('.objects-menu-position');
+    assert.equal(position.textContent, '1.0  2.0  3.0');
+
+    entity.position.x = -4.25;
+    entity.position.y = 8.75;
+    entity.position.z = 0.04;
+    harness.menu.update();
+
+    assert.equal(root.querySelector('.objects-menu-row'), row,
+        'live values do not rebuild the focused hierarchy row');
+    assert.equal(position.textContent, '-4.3  8.8  0.0');
+    assert.equal(position.title, 'Position: -4.3, 8.8, 0.0');
 });
 
 test('object and player hierarchy menus expose Go To', () => {

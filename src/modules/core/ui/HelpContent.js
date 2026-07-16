@@ -317,7 +317,8 @@ export const HELP_PAGES = [
             <p>Opens a hierarchy of entities in the current space. Search by name, type, id, owner, or tag;
             use <code>tag:favorite</code>, <code>type:file</code>, or <code>#interactive</code> for a focused
             query. The <strong>View</strong> button includes or hides users, core objects, other extension
-            entities, and tag chips, and can sort the list by name or type.</p>
+            entities, and tag chips, and can sort the list by name, type, or file size. XYZ values update live
+            while objects move.</p>
             <p>Right-click an object or another user's hierarchy row, press <kbd>ENTER</kbd> on it, or use its
             ⋮ button to open the same actions available in the world. <strong>Go To</strong> moves the camera
             to a useful view of the chosen object or person.</p>
@@ -340,7 +341,9 @@ export const HELP_PAGES = [
                     or <strong>Free Transform</strong>. In Free Transform, use <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd>
                     for move/rotate/scale, switch World/Local axes in the toolbar, and hold <kbd>SHIFT</kbd> to snap.</li>
                 <li><strong>Edit → Transform</strong> copies, pastes, or resets position, rotation, and scale.</li>
-                <li>Right-click a multi-selection to align objects on X/Y/Z or distribute three or more evenly.</li>
+                <li>Right-click a multi-selection to align objects on X/Y/Z, distribute three or more evenly,
+                    or open <strong>Multi-Properties</strong> to change their shared toggles together. A mixed
+                    checkbox means the selected objects currently use different values.</li>
                 <li><strong>Properties</strong> edits appearance, file behavior, and attached components;
                     <strong>Get Info</strong> shows identity and ownership details.</li>
                 <li>Properties keeps the original fixed-speed X/Y <strong>Spinner</strong> and adds a separate,
