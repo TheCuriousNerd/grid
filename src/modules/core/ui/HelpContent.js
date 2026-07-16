@@ -136,13 +136,14 @@ export const HELP_PAGES = [
                 <li><strong>Move around</strong> — <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> to move,
                     <kbd>SPACE</kbd> to fly up, <kbd>L-CTRL</kbd> or <kbd>Z</kbd> to fly down,
                     hold <kbd>L-SHIFT</kbd> to sprint. Hold the right mouse button and drag to look around.</li>
-                <li><strong>Open the main menu</strong> — press <kbd>ESC</kbd> for your profile, settings, and keybinds.</li>
+                <li><strong>Open the main menu</strong> — press <kbd>ESC</kbd> for spaces, settings, and keybinds.
+                    Press <kbd>C</kbd> for your profile, avatar, camera, modules, and local data.</li>
                 <li><strong>Explore spaces</strong> — press <kbd>M</kbd> to open the Space Map and hop between
                     your layers or visit the public Plaza.</li>
-                <li><strong>Spawn something</strong> — press <kbd>O</kbd> to open the Objects menu and place
-                    an object in the world.</li>
+                <li><strong>Spawn something</strong> — right-click empty ground for cubes, spheres, pyramids,
+                    folders, and clipboard paste. Press <kbd>O</kbd> to inspect everything already in the space.</li>
                 <li><strong>Bring in files</strong> — drag files or folders from your computer straight into
-                    the 3D space.</li>
+                    the 3D space, or press <kbd>I</kbd> to reuse a file from Inventory → Local Files.</li>
             </ul>
             <p class="help-note">Everything runs locally on your machine first — your data stays with you.</p>
         `
@@ -154,7 +155,7 @@ export const HELP_PAGES = [
         blurb: 'Every key and mouse control, live from your current layout.',
         keywords: ['keys', 'keyboard', 'mouse', 'shortcuts', 'hotkeys', 'bindings', 'wasd'],
         searchText: 'Keyboard and mouse controls. Move forward backward strafe left right fly up down '
-            + 'sprint rotate camera. Main menu space map objects menu friends list network panel console '
+            + 'sprint rotate camera. Main menu space map objects menu inventory cyberdeck friends list network panel console '
             + 'help window. Left click select interact, right drag look around, right click context menu, '
             + 'double click free look pointer lock.',
         build: buildControlsPage
@@ -181,6 +182,9 @@ export const HELP_PAGES = [
                 <li><strong>Double-click empty space</strong> — enter free-look (pointer lock): the mouse
                     steers the camera directly. Press <kbd>ESC</kbd> to release the pointer.</li>
             </ul>
+            <h3>Camera view</h3>
+            <p>Press <kbd>C</kbd> and open <strong>Avatar</strong> to switch between first- and third-person
+            view, adjust the camera's field of view from 30° to 120°, or reset it to 75°.</p>
             <p class="help-note">All of these keys can be changed — see the “Custom Keybindings” page.</p>
         `
     },
@@ -188,28 +192,35 @@ export const HELP_PAGES = [
         id: 'windows',
         icon: '🪟',
         title: 'Windows & Menus',
-        blurb: 'Floating windows, placing them into the 3D world, and the main menu.',
-        keywords: ['window', 'panel', 'drag', 'resize', 'close', 'place', 'world', 'menu', '3d window'],
+        blurb: 'Move, resize, minimize, and place managed windows into the world.',
+        keywords: ['window', 'panel', 'drag', 'resize', 'scroll', 'close', 'minimize', 'dock',
+            'place', 'world', 'menu', '3d window'],
         html: `
             <p>Panels like the Space Map, Objects menu, and this Help window are floating windows.
             They all share the same controls:</p>
             <ul>
                 <li><strong>Move</strong> — drag the title bar.</li>
                 <li><strong>Resize</strong> — drag the bottom-right corner.</li>
+                <li><strong>Minimize</strong> — click <strong>−</strong> to put a desktop window in the dock
+                    along the bottom of the screen. Click its title in the dock to restore it.</li>
                 <li><strong>Close</strong> — click <strong>✕</strong> in the title bar.</li>
                 <li><strong>Place into the world</strong> — click the <strong>cube icon</strong> in the title
                     bar. The window becomes an object in 3D space that other users in the space can see.
                     Drag its title bar to move it around the world; click the cube again (or ✕) to bring
                     it back to your desktop.</li>
             </ul>
+            <p>Placed windows keep their scrolling and resize handle. They cannot be minimized until they
+            are brought back to the desktop.</p>
             <h3>Main menu</h3>
-            <p>Press <kbd>ESC</kbd> to open the main menu — profile, settings, keybinds, and more.</p>
+            <p>Press <kbd>ESC</kbd> to open the main menu for spaces, keybinds, and settings. Personal details,
+            camera controls, modules, and data management live in the Cyberdeck (<kbd>C</kbd>).</p>
             <h3>Default window shortcuts</h3>
             <table class="help-table">
                 <tr><td class="help-keys-cell"><kbd>H</kbd></td><td>Help (this window)</td></tr>
                 <tr><td class="help-keys-cell"><kbd>M</kbd></td><td>Space Map</td></tr>
                 <tr><td class="help-keys-cell"><kbd>O</kbd></td><td>Objects menu</td></tr>
                 <tr><td class="help-keys-cell"><kbd>I</kbd></td><td>Inventory</td></tr>
+                <tr><td class="help-keys-cell"><kbd>C</kbd></td><td>Cyberdeck</td></tr>
                 <tr><td class="help-keys-cell"><kbd>F</kbd></td><td>Friends list</td></tr>
                 <tr><td class="help-keys-cell"><kbd>N</kbd></td><td>Network panel</td></tr>
                 <tr><td class="help-keys-cell"><kbd>\`</kbd></td><td>Console</td></tr>
@@ -217,11 +228,36 @@ export const HELP_PAGES = [
         `
     },
     {
+        id: 'cyberdeck',
+        icon: '🖥️',
+        title: 'Cyberdeck',
+        blurb: 'Your profile, avatar, camera, live modules, and local data controls.',
+        keywords: ['cyberdeck', 'profile', 'avatar', 'camera', 'fov', 'field of view', 'first person',
+            'third person', 'module manager', 'install', 'reload', 'data', 'storage', 'transfer'],
+        html: `
+            <p>Press <kbd>C</kbd> to open your <strong>Cyberdeck</strong>. It collects the controls and
+            information tied to your identity and this device.</p>
+            <ul>
+                <li><strong>Profile</strong> — edit your display name and bio, and inspect your public identity.</li>
+                <li><strong>Avatar</strong> — choose your avatar color, switch first- or third-person camera,
+                    and adjust the camera field of view.</li>
+                <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
+                    uninstall external modules. Drag a module row into the world to make a module chip, and drag the
+                    chip back onto this tab to reclaim it.</li>
+                <li><strong>Data</strong> — review transfer/storage usage and current-space files, inspect
+                    previews, set automatic download/cache rules, and configure large-file storage.</li>
+            </ul>
+            <p class="help-note">Your private Cyberdeck tabs are local-only. If you place the window in the
+            world, other people can see your read-only profile, never your module controls or local data.</p>
+        `
+    },
+    {
         id: 'spaces',
         icon: '🌐',
         title: 'Spaces & Layers',
-        blurb: 'Layers, the public Plaza, visiting other users, and the Space Map.',
-        keywords: ['space', 'layer', 'plaza', 'visit', 'map', 'world', 'switch', 'home', 'load'],
+        blurb: 'Navigate layers, save worlds, and configure space-wide components.',
+        keywords: ['space', 'layer', 'plaza', 'visit', 'map', 'world', 'switch', 'home', 'save',
+            'snapshot', 'load', 'restore', 'lighting', 'skybox', 'ambient audio', 'space component'],
         html: `
             <p>Your world is organized into <strong>layers</strong> — independent spaces you own and can
             arrange however you like. Beyond your own layers there is the shared public
@@ -233,7 +269,18 @@ export const HELP_PAGES = [
                     Plaza or back home, switch between your layers, and load saved space definitions into a layer.</li>
                 <li><strong>Layers tab</strong> — create new layers, rename them, clear their contents, or
                     delete ones you no longer need.</li>
+                <li><strong>Components tab</strong> — configure space-wide capabilities such as ambient audio,
+                    lighting, and a skybox. Visitors can inspect them; changing them requires space-admin access.</li>
+                <li><strong>Saves tab</strong> — capture every current world object in an optionally named snapshot.
+                    People and avatars are never included.</li>
             </ul>
+            <h3>World saves</h3>
+            <p>Anyone can create and delete their own saves, including while visiting another user's space.
+            Only the owner of the active personal layer can load one: loading replaces every object in that
+            layer for everyone currently there, while people stay connected. The Load button asks for a second
+            confirmation because this replacement is destructive.</p>
+            <p>Your saves are kept with your local identity, so an owner can use a snapshot from another layer
+            as the starting point for the active layer.</p>
             <h3>Visiting</h3>
             <p>When visiting another user, the Space Map shows their layers with your access level for
             each — from <em>Viewer</em> (look but don't touch) through <em>Editor</em> and <em>Admin</em>
@@ -246,53 +293,126 @@ export const HELP_PAGES = [
     {
         id: 'objects',
         icon: '📦',
-        title: 'Objects & Entities',
-        blurb: 'Spawning, moving, and managing objects in the world.',
-        keywords: ['object', 'entity', 'spawn', 'cube', 'create', 'delete', 'context menu', 'select', 'hierarchy', 'player', 'tag', 'search', 'sort'],
+        title: 'Objects & Editing',
+        blurb: 'Select, transform, duplicate, arrange, inspect, and undo world edits.',
+        keywords: ['object', 'entity', 'spawn', 'cube', 'create', 'delete', 'context menu', 'select',
+            'box select', 'marquee', 'multi-select', 'hierarchy', 'go to', 'transform', 'gizmo', 'snap',
+            'undo', 'redo', 'duplicate', 'align', 'distribute', 'properties', 'tag', 'search', 'sort'],
         html: `
             <p>Everything placed in a space — cubes, files, folders, avatars, placed windows — is an
             <strong>entity</strong> with a position, rotation, and scale.</p>
+            <h3>Spawning</h3>
+            <p>Right-click empty ground to spawn a cube, sphere, pyramid, or folder. You can also paste text
+            or an image from the system clipboard directly into the world from that menu.</p>
             <h3>Objects menu (<kbd>O</kbd>)</h3>
             <p>Opens a hierarchy of entities in the current space. Search by name, type, id, owner, or tag;
             use <code>tag:favorite</code>, <code>type:file</code>, or <code>#interactive</code> for a focused
             query. The <strong>View</strong> button includes or hides users, core objects, other extension
             entities, and tag chips, and can sort the list by name or type.</p>
             <p>Right-click an object or another user's hierarchy row, press <kbd>ENTER</kbd> on it, or use its
-            ⋮ button to open the same actions available in the world.</p>
-            <h3>Working with objects</h3>
+            ⋮ button to open the same actions available in the world. <strong>Go To</strong> moves the camera
+            to a useful view of the chosen object or person.</p>
+            <h3>Selecting &amp; duplicating</h3>
             <ul>
-                <li><strong>Select / interact</strong> — left-click an object.</li>
-                <li><strong>Move</strong> — drag objects to reposition them.</li>
-                <li><strong>Copy</strong> — hold <kbd>ALT</kbd> and drag an object to pull off a duplicate
-                    while the original stays put.</li>
-                <li><strong>Context menu</strong> — right-click an object for actions like delete or
-                    properties.</li>
+                <li><strong>Move directly</strong> — left-drag an object. Use the mouse wheel while carrying it
+                    to change its distance from you; hold <kbd>SHIFT</kbd> to snap.</li>
+                <li><strong>Box-select</strong> — left-drag on empty space. Hold <kbd>SHIFT</kbd> to add or remove
+                    objects from the current selection. Drag any selected object to move the whole group.</li>
+                <li><strong>Duplicate</strong> — press <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>D</kbd>, choose Clone,
+                    or hold <kbd>ALT</kbd> while dragging to pull off a copy.</li>
             </ul>
+            <h3>Precise editing</h3>
+            <ul>
+                <li>Right-click and choose <strong>Move</strong>, <strong>Rotate</strong>, or
+                    <strong>Free Transform</strong>. In Free Transform, use <kbd>1</kbd>/<kbd>2</kbd>/<kbd>3</kbd>
+                    for move/rotate/scale, switch World/Local axes in the toolbar, and hold <kbd>SHIFT</kbd> to snap.</li>
+                <li>The <strong>Transform</strong> submenu copies, pastes, or resets position, rotation, and scale.</li>
+                <li>Right-click a multi-selection to align objects on X/Y/Z or distribute three or more evenly.</li>
+                <li><strong>Properties</strong> edits appearance, file behavior, and attached components;
+                    <strong>Get Info</strong> shows identity and ownership details.</li>
+            </ul>
+            <h3>Undo &amp; redo</h3>
+            <p><kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Z</kbd> undoes recent world edits.
+            <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> or <kbd>Ctrl</kbd>+<kbd>Y</kbd> redoes
+            them. The history keeps up to 100 edits, including transforms, renames, duplication, deletion,
+            and inventory moves.</p>
             <p class="help-note">In shared spaces, what you can spawn, move, or delete depends on your
             permission level for that layer — see “Spaces &amp; Layers”.</p>
+        `
+    },
+    {
+        id: 'components',
+        icon: '🧩',
+        title: 'Components & Behaviors',
+        blurb: 'Add models, audio, interactions, triggers, lighting, and skyboxes.',
+        keywords: ['component', 'behavior', 'model component', 'audio source', 'interaction', 'trigger',
+            'action', 'no code', 'asset', 'lighting', 'skybox', 'ambient audio', 'autoplay'],
+        html: `
+            <p><strong>Components</strong> add capabilities to an object without changing what kind of object
+            it is. Their settings persist with the space, synchronize to other users, survive world saves,
+            and are copied when the object is duplicated.</p>
+            <h3>Object components</h3>
+            <p>Right-click an object, choose <strong>Properties</strong>, and open <strong>Components</strong>.
+            Add, enable, reorder, configure, or remove components from the editor:</p>
+            <ul>
+                <li><strong>Model</strong> — attach a GLB/GLTF, OBJ, STL, PLY, or FBX asset; control source
+                    orientation, fitting, visibility, and whether it hides the object's base shape.</li>
+                <li><strong>Audio Source</strong> — attach audio with volume, looping, autoplay, and optional
+                    spatial distance settings.</li>
+                <li><strong>Interaction Settings</strong> — give an object a named action shown on its context menu
+                    and fired on double-click.</li>
+                <li><strong>Trigger / Actions</strong> — connect an interaction or message to no-code actions:
+                    control audio, enable/disable a component, set a component property, or emit a message.</li>
+                <li><strong>Behavior</strong> — run a trusted behavior registered by an installed module.
+                    Script assets can be selected and preserved, but arbitrary scripts are not executed yet.</li>
+            </ul>
+            <h3>Space components</h3>
+            <p>Open <strong>Space Map → Components</strong> for capabilities owned by the active space.
+            Built-ins include ambient Audio Source, <strong>Space Lighting</strong>, and
+            <strong>Space Skybox</strong>. Space visitors can inspect these settings; an administrator or owner
+            is required to change them, and Plaza-wide components are currently read-only.</p>
+            <p class="help-note">Asset pickers use compatible files from the current space or local storage.
+            If a required file is remote, the component remains configured and can activate after the bytes arrive.</p>
         `
     },
     {
         id: 'files',
         icon: '📁',
         title: 'Files & Media',
-        blurb: 'Dragging files into the world, folders, and media playback.',
-        keywords: ['file', 'folder', 'directory', 'drag', 'drop', 'upload', 'video', 'audio', 'media', 'play'],
+        blurb: 'Import, open, view, transfer, and customize files, media, and models.',
+        keywords: ['file', 'folder', 'directory', 'drag', 'drop', 'upload', 'download', 'pdf', 'text',
+            'image', 'gif', 'video', 'audio', 'media', 'play', 'loop', 'autoplay', 'bezel', 'model',
+            'glb', 'gltf', 'obj', 'stl', 'ply', 'fbx', 'double click', 'viewer'],
         html: `
             <h3>Bringing files in</h3>
             <p>Drag files or folders from your computer and drop them anywhere in the 3D space. Each file
             becomes an object with visuals matching its type; folders become expandable containers you can
             open to reveal their contents.</p>
-            <h3>Media playback</h3>
-            <p>Video and audio files can be played right where they sit in the world. Walk up to a media
-            file and use its playback controls — sound is tied to the object, so proximity matters.</p>
+            <h3>Opening &amp; viewing</h3>
+            <ul>
+                <li>Text, JSON, PDFs, images, and supported 3D models can open in managed in-space viewers.
+                    Viewers can scroll, resize, and be placed into the world like other windows.</li>
+                <li>Right-click a file for an explicit <strong>Open</strong> or <strong>Download</strong> action.
+                    In Properties, <strong>Dbl-click</strong> chooses what that individual file does.</li>
+                <li>Images default to toggling between their full preview and a low-resolution hidden state;
+                    text, JSON, and PDF default to opening in a viewer. Media, models, and other files do nothing
+                    on double-click until you choose a behavior.</li>
+            </ul>
+            <h3>Media &amp; models</h3>
+            <p>Video and audio play where they sit in the world, with controls on the object and spatial sound.
+            Animated GIFs also play directly on their world surface. Open <strong>Properties</strong> to adjust
+            media volume, GIF speed, video/GIF looping, video autoplay, image/video bezel visibility, or the
+            file's double-click behavior.</p>
+            <p>Video autoplay makes one playback attempt when the object appears. Browser policy may block
+            unmuted autoplay; if that happens, press Play. Models support GLB/GLTF, OBJ, STL, PLY, and FBX,
+            with source up-axis and show-model controls in Properties. The model viewer also has an Auto-spin toggle.</p>
             <h3>Where files live</h3>
             <p>Files are stored by the local Grid storage server on your machine. Nothing leaves your
             computer unless you place it in a shared space.</p>
             <h3>Downloads &amp; storage</h3>
-            <p>Remote files can remain lightweight placeholders until you download them. Double-click a
-            placeholder to start its download, or open <strong>Properties → Data</strong> to inspect progress,
-            available chunks, speed, and transfer controls.</p>
+            <p>Remote files can remain lightweight placeholders until you download them. Right-click and choose
+            <strong>Download</strong>, or open <strong>Properties → Data</strong> to inspect progress, available
+            chunks, speed, and transfer controls.</p>
             <p>Your Cyberdeck has a private <strong>Data</strong> tab for upload/download usage, current-space
             files, automatic download rules, the remote-cache cap, and clearing old remote data. Other users
             viewing your Cyberdeck never see these local metrics or settings.</p>
@@ -346,6 +466,10 @@ export const HELP_PAGES = [
             <p>The <strong>Local Files</strong> tab lists bytes already stored or referenced on this
             device. Drag an available file from that tab into the 3D space to place a
             <strong>copy</strong>. The local file always stays in the list, so you can place it again.</p>
+            <p>Double-click or press <kbd>ENTER</kbd> to open a compatible text, image, PDF, or model in a
+            Grid viewer; other types open externally. The right-click menu lets you choose
+            <strong>Open in Space</strong>, <strong>Open External</strong>, or <strong>Save to Disk</strong>.
+            Missing or changed referenced originals remain listed but cannot be opened or dragged.</p>
             <h3>Alt means “copy” everywhere</h3>
             <ul>
                 <li>Hold <kbd>ALT</kbd> and drag any <strong>world object</strong> to pull off a duplicate
@@ -470,8 +594,9 @@ export const HELP_PAGES = [
         id: 'extensions',
         icon: '🧩',
         title: 'Modules & Extensions',
-        blurb: 'How Grid is built and how to extend it with your own modules.',
-        keywords: ['module', 'extension', 'plugin', 'develop', 'api', 'entity', 'custom', 'build', 'code'],
+        blurb: 'Live modules, hot reload, extension APIs, and custom components.',
+        keywords: ['module', 'extension', 'plugin', 'develop', 'api', 'entity', 'component', 'behavior',
+            'custom', 'build', 'code', 'hot reload', 'reload', 'cyberdeck'],
         html: `
             <p>All of Grid's functionality — rendering, input, chat, voice, even this help window — is
             implemented as <strong>modules</strong> that can be replaced or extended.</p>
@@ -482,15 +607,27 @@ export const HELP_PAGES = [
                 <li>Modules talk to each other over an <strong>event bus</strong>
                     (<code>emit</code> / <code>on</code> / <code>off</code>).</li>
                 <li>Custom <strong>entities</strong> let extensions add new kinds of objects to the world.</li>
+                <li>Extensions can register custom object/space <strong>components</strong> and trusted behavior
+                    types that appear in the built-in component editor.</li>
                 <li>Extensions declare capability-based <strong>permissions</strong> in a manifest, so users
                     always know what an extension can do.</li>
             </ul>
+            <h3>Managing live modules</h3>
+            <p>Open <strong>Cyberdeck → Modules</strong> to inspect state, enable/disable, reload, install, or
+            uninstall external modules. Developers can also use <code>mod list</code>, <code>mod install</code>,
+            <code>mod reload</code>, <code>mod disable</code>, <code>mod enable</code>, and
+            <code>mod unload</code> in the console.</p>
+            <p>Module reload preserves supported live state and cleans up owned listeners, hooks, timers,
+            registrations, and UI before the replacement activates. A failing reload rolls back to the
+            previous module when possible.</p>
             <h3>Documentation</h3>
             <p>Full guides live in the <code>docs/</code> folder of the Grid repository:</p>
             <ul>
                 <li><code>MODULE_SYSTEM.md</code> — the complete module specification</li>
+                <li><code>HOT_RELOAD.md</code> — the implemented reload lifecycle and cleanup rules</li>
                 <li><code>EXTENSION_API.md</code> — building and sharing extensions</li>
                 <li><code>PERMISSIONS.md</code> — the full permission reference</li>
+                <li><code>OBJECT_COMPONENTS.md</code> — components, assets, behaviors, and triggers</li>
             </ul>
         `
     },
