@@ -591,6 +591,7 @@ test('core components registers space environment types and rebuilds dependency-
     assert.equal(module.registry.get('space-skybox')?.allowMultiple, false);
     assert.equal(module.registry.get('space-grid')?.allowMultiple, false);
     assert.equal(module.registry.get('space-spawn-point')?.allowMultiple, false);
+    assert.equal(module.registry.get('space-users')?.allowMultiple, false);
     assert.equal(module.registry.get('light')?.allowMultiple, true);
     assert.equal(module.registry.get('billboard')?.allowMultiple, false);
     for (const type of [
@@ -642,7 +643,8 @@ test('core components registers space environment types and rebuilds dependency-
 
     assert.deepEqual(lifecycle, [
         ['suspend', [
-            'space-lighting', 'space-skybox', 'space-grid', 'collider-walkable'
+            'space-lighting', 'space-skybox', 'space-grid',
+            'space-users', 'collider-walkable'
         ], 'Scene environment is reloading'],
         ['suspend', [
             'model', 'model-animation', 'audio-source',
@@ -651,7 +653,10 @@ test('core components registers space environment types and rebuilds dependency-
         ], 'File storage is reloading'],
         ['suspend', ['model', 'model-animation'], 'Asset loader is reloading'],
         ['suspend', 'media-screen', 'UI surface manager is reloading'],
-        ['refresh', ['space-lighting', 'space-skybox', 'space-grid', 'collider-walkable']],
+        ['refresh', [
+            'space-lighting', 'space-skybox', 'space-grid',
+            'space-users', 'collider-walkable'
+        ]],
         ['refresh', [
             'model', 'model-animation', 'audio-source',
             'media-screen', 'space-skybox', 'space-grid',
