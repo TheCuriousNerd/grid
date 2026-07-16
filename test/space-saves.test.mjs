@@ -381,6 +381,39 @@ test('a visitor can save the current world while avatars and transient views are
     assert.deepEqual(await harness.manager.listWorldSaves(), []);
 });
 
+test('a visitor can overwrite a named save with the current world without changing its identity', async () => {
+    const harness = createHarness({
+        currentUserKey: VISITOR_KEY,
+        context: { type: 'visiting', owner: OWNER_KEY, targetLayer: 7 },
+        activeLayer: VISITING_LAYER,
+        layerOwner: OWNER_KEY
+    });
+    const previous = makeSave('visitor-overwrite', [
+        makeSavedEntity('old-cube', 'core:cube', { label: 'Old' })
+    ], { name: 'Visitor checkpoint', createdAt: 1_750_000_000_000 });
+    harness.manager.worldSaves.push(previous);
+    harness.addEntity(makeEntity('current-sphere', 'core:sphere', {
+        label: 'Current',
+        position: { x: 7, y: 8, z: 9 }
+    }));
+
+    const overwritten = await harness.manager.overwriteWorldSave(previous.id);
+
+    assert.ok(overwritten);
+    assert.equal(overwritten.id, previous.id);
+    assert.equal(overwritten.name, previous.name);
+    assert.equal(overwritten.objectCount, 1);
+    assert.ok(overwritten.createdAt > previous.createdAt);
+    assert.equal(harness.manager.worldSaves.length, 1);
+    const stored = storedSave(harness.manager, previous.id);
+    assert.equal(stored.source.context, 'visiting');
+    assert.deepEqual(stored.snapshot.entities.map((entity) => entity.id), ['current-sphere']);
+    assert.deepEqual(stored.snapshot.entities[0].data.position, { x: 7, y: 8, z: 9 });
+    assert.ok(harness.events.some(({ event, payload }) =>
+        event === 'world-save:overwritten' && payload.id === previous.id));
+    assert.equal(await harness.manager.overwriteWorldSave('missing-save'), null);
+});
+
 test('a preparing local file keeps its original layer until its hash is ready', () => {
     const harness = createHarness();
     const pending = harness.addEntity(makeEntity('large-local-file', 'core:file', {

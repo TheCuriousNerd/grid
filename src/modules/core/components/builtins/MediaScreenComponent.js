@@ -4,6 +4,7 @@ import {
     captureBaseVisualMaterials,
     setBaseVisualReplacement
 } from './baseVisualReplacement.js';
+import { imageNeedsFrameUpdates } from '../../files/FileTypeSupport.js';
 import { mediaPlaybackState, seekMediaElement } from './mediaPlayback.js';
 
 const IMAGE_EXTENSIONS = new Set([
@@ -99,6 +100,11 @@ export class MediaScreenComponentRuntime {
         this.contentPlane = null;
         this.contentMaterial = null;
         this.texture = null;
+        this.animatedImage = false;
+        this.animatedImageSource = null;
+        this.animatedImageCanvasContext = null;
+        this.mountedAnimatedImage = null;
+        this.animatedImageElapsed = 0;
         this.video = null;
         this.sourceUrl = null;
         this.referenceId = null;
@@ -199,7 +205,14 @@ export class MediaScreenComponentRuntime {
         this.referenceId = referenceId;
         this.sourceUrl = URL.createObjectURL(blob);
         this.contentMessage = '';
-        if (kind === 'image') await this._loadImage(this.sourceUrl, generation);
+        if (kind === 'image') {
+            const animated = await imageNeedsFrameUpdates(blob, {
+                mimeType: asset.mimeType,
+                name: asset.name
+            }).catch(() => false);
+            if (!this._isCurrent(generation)) return;
+            await this._loadImage(this.sourceUrl, generation, { animated });
+        }
         else if (kind === 'video') await this._loadVideo(this.sourceUrl, generation);
         else await this._loadPdf(blob, generation);
         if (this._isCurrent(generation)) this.context.setStatus('ready', this.contentMessage);
@@ -209,7 +222,7 @@ export class MediaScreenComponentRuntime {
         return !this.destroyed && generation === this.generation && !!this.root;
     }
 
-    async _loadImage(url, generation) {
+    async _loadImage(url, generation, { animated = false } = {}) {
         const sourceTexture = await new THREE.TextureLoader().loadAsync(url);
         if (!this._isCurrent(generation)) {
             sourceTexture.dispose();
@@ -220,6 +233,7 @@ export class MediaScreenComponentRuntime {
         const sourceHeight = finiteNumber(image.naturalHeight || image.height, 1, 1);
         const fitted = fitMediaScreenTextureSize(sourceWidth, sourceHeight);
         let texture = sourceTexture;
+        let canvasContext = null;
         if (fitted.width !== Math.round(sourceWidth) || fitted.height !== Math.round(sourceHeight)) {
             const canvas = document.createElement('canvas');
             canvas.width = fitted.width;
@@ -231,10 +245,44 @@ export class MediaScreenComponentRuntime {
                 context.drawImage(image, 0, 0, fitted.width, fitted.height);
                 texture = new THREE.CanvasTexture(canvas);
                 sourceTexture.dispose();
+                if (animated) canvasContext = context;
             }
         }
         texture.colorSpace = THREE.SRGBColorSpace;
         this._installTexture(texture, sourceWidth, sourceHeight);
+        if (animated) {
+            // HTMLImageElement advances GIF/APNG frames independently of
+            // Three. Keep Chromium's decoder alive and re-upload the current
+            // frame from updateFrame(); oversized images redraw into their
+            // bounded canvas texture before each upload.
+            this.animatedImage = true;
+            this.animatedImageSource = image;
+            this.animatedImageCanvasContext = canvasContext;
+            this.mountedAnimatedImage = this._mountAnimatedImageSource(image);
+            this.animatedImageElapsed = 0;
+            this.needsUpdate = true;
+        }
+    }
+
+    _mountAnimatedImageSource(image) {
+        const body = globalThis.document?.body;
+        if (!image || !body?.appendChild || image.isConnected) return null;
+        try {
+            image.setAttribute?.('aria-hidden', 'true');
+            image.setAttribute?.(
+                'data-grid-animated-media-screen',
+                this.context.getComponent()?.id || ''
+            );
+            if (image.style) {
+                image.style.cssText =
+                    'position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0.001;' +
+                    'pointer-events:none;z-index:-1;';
+            }
+            body.appendChild(image);
+            return image;
+        } catch {
+            return null;
+        }
     }
 
     async _loadVideo(url, generation) {
@@ -474,7 +522,22 @@ export class MediaScreenComponentRuntime {
     }
 
     updateFrame(deltaTime = 0) {
-        if (!this.webSurface || !this.webFrame || this.destroyed) return;
+        if (this.destroyed) return;
+        if (this.animatedImage && this.texture) {
+            const elapsed = Math.max(0, Number(deltaTime) || 0);
+            this.animatedImageElapsed += elapsed;
+            if (elapsed <= 0 || this.animatedImageElapsed >= 1 / 30) {
+                this.animatedImageElapsed %= 1 / 30;
+                if (this.animatedImageCanvasContext && this.animatedImageSource) {
+                    const canvas = this.animatedImageCanvasContext.canvas;
+                    this.animatedImageCanvasContext.drawImage(
+                        this.animatedImageSource, 0, 0, canvas.width, canvas.height
+                    );
+                }
+                this.texture.needsUpdate = true;
+            }
+        }
+        if (!this.webSurface || !this.webFrame) return;
         this.occlusionElapsed += Math.max(0, Number(deltaTime) || 0);
         if (this.occlusionElapsed < WEB_OCCLUSION_INTERVAL_SECONDS) return;
         this.occlusionElapsed = 0;
@@ -503,6 +566,10 @@ export class MediaScreenComponentRuntime {
         this.raycaster.set(this.cameraWorldPosition, this.screenDirection.multiplyScalar(1 / distance));
         this.raycaster.near = camera.near || 0;
         this.raycaster.far = Math.max(0, distance - WEB_OCCLUSION_EPSILON);
+        // Sprite.raycast reads raycaster.camera.matrixWorld. Raycaster.set()
+        // does not populate camera (setFromCamera does), so name tags and
+        // other sprites otherwise crash webpage screens during occlusion.
+        this.raycaster.camera = camera;
         if (camera.layers) this.raycaster.layers.mask = camera.layers.mask;
 
         const entities = this.context.grid.modules.get('core.entities');
@@ -703,6 +770,12 @@ export class MediaScreenComponentRuntime {
         this.iframe = null;
         this.webAnchor?.removeFromParent?.();
         this.webAnchor = null;
+        this.mountedAnimatedImage?.remove?.();
+        this.mountedAnimatedImage = null;
+        this.animatedImage = false;
+        this.animatedImageSource = null;
+        this.animatedImageCanvasContext = null;
+        this.animatedImageElapsed = 0;
         if (this.video) {
             try { this.video.pause(); } catch { /* already stopped */ }
             this.video.removeAttribute('src');
@@ -755,7 +828,7 @@ export function createMediaScreenComponentDefinition() {
         type: 'media-screen',
         version: 1,
         displayName: 'Media Screen',
-        description: 'Places an image, video, PDF page, or managed web surface on an object.',
+        description: 'Places an image, animated GIF, video, PDF page, or managed web surface on an object.',
         category: 'Media',
         targets: ['object'],
         allowMultiple: true,
@@ -795,7 +868,7 @@ export function createMediaScreenComponentDefinition() {
                 ]
             },
             asset: {
-                type: 'asset', assetKind: 'media-screen', label: 'Image, video, or PDF',
+                type: 'asset', assetKind: 'media-screen', label: 'Image, animated GIF, video, or PDF',
                 visibleWhen: { property: 'sourceMode', equals: 'asset' }
             },
             url: {

@@ -1,66 +1,160 @@
 export class SpaceUsersComponentRuntime {
     constructor(context) {
         this.context = context;
-        this.ownerToken = Symbol('space-users-runtime');
         this.destroyed = false;
+        this.needsUpdate = false;
+        this.displacedWalkMode = null;
+        this.activeEnforcedMode = null;
     }
 
-    _apply() {
+    _getEnforcedMode() {
+        const mode = this.context.getComponent()?.properties?.enforceMode;
+        return mode === 'fly' || mode === 'walk' ? mode : 'none';
+    }
+
+    _applyMode(mode, { enforced = false } = {}) {
         if (this.destroyed) return false;
         const scene = this.context.grid.modules.get('core.scene');
-        if (!scene?.api?.applyUserMovementPolicy) {
+        if (!scene?.api?.setWalkMode) {
             throw new Error('User movement controls are unavailable');
         }
-        const applied = scene.api.applyUserMovementPolicy(
-            this.ownerToken,
-            this.context.getComponent()?.properties || {}
-        );
-        if (!applied) throw new Error('User movement controls could not be applied');
+        const walk = mode === 'walk';
+        if (scene.api.getWalkMode?.() === walk) return true;
+        scene.api.setWalkMode(walk, enforced
+            ? { persist: false, updatePreference: false }
+            : { persist: false });
         return true;
+    }
+
+    _applyEntryMode() {
+        const properties = this.context.getComponent()?.properties || {};
+        const enforcedMode = this._getEnforcedMode();
+        return this._applyMode(
+            enforcedMode === 'none' ? properties.startingMode : enforcedMode,
+            { enforced: enforcedMode !== 'none' }
+        );
+    }
+
+    _restoreDisplacedMode() {
+        if (typeof this.displacedWalkMode !== 'boolean') return false;
+        const restoreWalkMode = this.displacedWalkMode;
+        this.displacedWalkMode = null;
+        this.activeEnforcedMode = null;
+        return this._applyMode(restoreWalkMode ? 'walk' : 'fly', { enforced: true });
+    }
+
+    _syncEnforcement() {
+        const enforcedMode = this._getEnforcedMode();
+        this.needsUpdate = enforcedMode !== 'none';
+        if (!this.needsUpdate) return this._restoreDisplacedMode();
+
+        const scene = this.context.grid.modules.get('core.scene');
+        if (!scene?.api?.getWalkMode) {
+            throw new Error('User movement controls are unavailable');
+        }
+        const currentWalkMode = scene.api.getWalkMode() === true;
+        const desiredWalkMode = enforcedMode === 'walk';
+        if (typeof this.displacedWalkMode !== 'boolean') {
+            this.displacedWalkMode = currentWalkMode;
+        } else if (this.activeEnforcedMode === enforcedMode
+            && currentWalkMode !== desiredWalkMode) {
+            // A user may choose a new personal mode while this component is
+            // forcing the runtime back. Restore that latest choice when the
+            // enforcement ends instead of the value from initial entry.
+            this.displacedWalkMode = currentWalkMode;
+        }
+        this.activeEnforcedMode = enforcedMode;
+        return this._applyMode(enforcedMode, { enforced: true });
     }
 
     start() {
         if (this.context.target?.kind !== 'space') {
             throw new Error('Users requires a space host');
         }
-        this._apply();
+        this._syncEnforcement();
     }
 
     update() {
-        this._apply();
+        // Starting mode changes wait for the next entry. Enforce mode changes
+        // take effect immediately and opt this runtime into per-frame checks.
+        this._syncEnforcement();
+    }
+
+    updateFrame() {
+        if (!this.needsUpdate || this.destroyed) return;
+        this._syncEnforcement();
+    }
+
+    handleEvent(eventName) {
+        if (eventName !== 'space-enter' || this.destroyed) return false;
+        return this._applyEntryMode();
     }
 
     destroy() {
         if (this.destroyed) return;
+        this.needsUpdate = false;
+        this._restoreDisplacedMode();
         this.destroyed = true;
-        this.context.grid.modules.get('core.scene')?.api
-            ?.resetUserMovementPolicy?.(this.ownerToken);
     }
 }
 
 export function createSpaceUsersComponentDefinition() {
     return {
         type: 'space-users',
-        version: 1,
+        version: 3,
         displayName: 'Users',
-        description: 'Controls how users may move while they are in this space.',
+        description: 'Selects how users begin moving and can enforce a movement mode in this space.',
         category: 'Space',
         targets: ['space'],
         allowMultiple: false,
         defaultProperties: {
-            blockFlying: false,
-            forceWalking: false
+            startingMode: 'fly',
+            enforceMode: 'none'
         },
         propertySchema: {
-            blockFlying: {
-                type: 'boolean',
-                label: 'Block flying',
-                description: 'Disables vertical movement in Fly Mode. Walk Mode jumping still works.'
+            startingMode: {
+                type: 'enum',
+                label: 'Starting mode',
+                description: 'Sets the movement mode on entry. Users can switch modes afterward.',
+                options: [
+                    { value: 'fly', label: 'Fly Mode' },
+                    { value: 'walk', label: 'Walk Mode' }
+                ]
             },
-            forceWalking: {
-                type: 'boolean',
-                label: 'Force Walk Mode',
-                description: 'Turns on gravity and jumping and prevents users from switching to Fly Mode.'
+            enforceMode: {
+                type: 'enum',
+                label: 'Enforce mode',
+                description: 'Forces every user to remain in the selected movement mode while in this space.',
+                options: [
+                    { value: 'none', label: 'None' },
+                    { value: 'fly', label: 'Fly Mode' },
+                    { value: 'walk', label: 'Walk Mode' }
+                ]
+            }
+        },
+        migrations: {
+            1(component) {
+                const properties = { ...(component.properties || {}) };
+                properties.startingMode = properties.forceWalking === true ? 'walk' : 'fly';
+                delete properties.blockFlying;
+                delete properties.forceWalking;
+                return {
+                    ...component,
+                    version: 2,
+                    enabled: component.enabled !== false,
+                    properties
+                };
+            },
+            2(component) {
+                return {
+                    ...component,
+                    version: 3,
+                    enabled: component.enabled !== false,
+                    properties: {
+                        ...(component.properties || {}),
+                        enforceMode: 'none'
+                    }
+                };
             }
         },
         createRuntime: (context) => new SpaceUsersComponentRuntime(context)

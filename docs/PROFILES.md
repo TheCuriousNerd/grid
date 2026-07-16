@@ -2,7 +2,9 @@
 
 Grid profiles are local machine identities, not hosted accounts. The profile
 picker opens before the engine, world, networking, or installed modules. A
-profile password must unlock the signing identity before Grid connects.
+profile password must unlock the signing identity before Grid connects. A guest
+profile is the explicit exception: it reopens without a password for fast local
+access and can later be upgraded in place without changing its identity or data.
 
 ## Where profile data lives
 
@@ -27,6 +29,12 @@ The important entries are:
 | `blobs/` | Content-addressed file bytes shared for machine-wide deduplication | No |
 | `plaza_state.json` | Machine-wide public Plaza state | No |
 
+Guest profiles use the same profile-scoped files and signed identity as full
+profiles, but their vault has no secret. Anyone who can access the local Grid
+data can open that guest. Use **Cyberdeck → Profile → Security & recovery → Turn
+Guest into Full Profile** to add a password while preserving the profile ID,
+public identity, worlds, messages, inventory, and preferences.
+
 Browser-only preferences and small caches use localStorage keys under
 `grid-profile-<id>:`. They are isolated by profile but are not encrypted.
 
@@ -49,6 +57,8 @@ platform equivalent) when the whole data directory needs protection.
   bytes.
 - Grid cannot reset a forgotten local password. Keep the encrypted backup and
   its password separately.
+- Guest profiles cannot be exported as encrypted identity backups until they
+  are upgraded with a password.
 
 ## Switching, locking, and migration
 

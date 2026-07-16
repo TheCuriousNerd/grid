@@ -6,43 +6,78 @@ import {
     SpaceUsersComponentRuntime
 } from '../src/modules/core/components/builtins/SpaceUsersComponent.js';
 
-test('Users is a single space component with independent movement controls', () => {
+test('Users is a single space component with starting and enforced movement controls', () => {
     const definition = createSpaceUsersComponentDefinition();
     assert.equal(definition.type, 'space-users');
+    assert.equal(definition.version, 3);
     assert.equal(definition.displayName, 'Users');
     assert.deepEqual(definition.targets, ['space']);
     assert.equal(definition.allowMultiple, false);
     assert.deepEqual(definition.defaultProperties, {
-        blockFlying: false,
-        forceWalking: false
+        startingMode: 'fly',
+        enforceMode: 'none'
     });
-    assert.equal(definition.propertySchema.blockFlying.type, 'boolean');
-    assert.equal(definition.propertySchema.forceWalking.type, 'boolean');
+    assert.equal(definition.propertySchema.blockFlying, undefined);
+    assert.equal(definition.propertySchema.forceWalking, undefined);
+    assert.deepEqual(definition.propertySchema.startingMode.options, [
+        { value: 'fly', label: 'Fly Mode' },
+        { value: 'walk', label: 'Walk Mode' }
+    ]);
+    assert.deepEqual(definition.propertySchema.enforceMode.options, [
+        { value: 'none', label: 'None' },
+        { value: 'fly', label: 'Fly Mode' },
+        { value: 'walk', label: 'Walk Mode' }
+    ]);
+
+    const migratedFly = definition.migrations[1]({
+        id: 'legacy-users',
+        type: definition.type,
+        version: 1,
+        enabled: true,
+        properties: { blockFlying: true, forceWalking: false }
+    });
+    assert.equal(migratedFly.version, 2);
+    assert.deepEqual(migratedFly.properties, { startingMode: 'fly' });
+    const migratedFlyV3 = definition.migrations[2](migratedFly);
+    assert.equal(migratedFlyV3.version, 3);
+    assert.deepEqual(migratedFlyV3.properties, {
+        startingMode: 'fly',
+        enforceMode: 'none'
+    });
+
+    const migratedWalk = definition.migrations[1]({
+        id: 'legacy-walk-users',
+        type: definition.type,
+        version: 1,
+        enabled: true,
+        properties: { blockFlying: false, forceWalking: true }
+    });
+    assert.deepEqual(migratedWalk.properties, { startingMode: 'walk' });
+    assert.deepEqual(definition.migrations[2](migratedWalk).properties, {
+        startingMode: 'walk',
+        enforceMode: 'none'
+    });
 });
 
-test('Users runtime applies live edits and stale cleanup cannot reset its replacement', () => {
+test('Users runtime applies one starting mode on space entry without forcing later changes', () => {
     const definition = createSpaceUsersComponentDefinition();
     const component = {
         id: 'space-users-1',
         type: definition.type,
         version: definition.version,
         enabled: true,
-        properties: { blockFlying: true, forceWalking: false }
+        properties: { startingMode: 'fly', enforceMode: 'none' }
     };
-    let activeOwner = null;
-    const applications = [];
-    const resets = [];
+    const changes = [];
+    let walkMode = true;
     const scene = { api: {
-        applyUserMovementPolicy(owner, value) {
-            activeOwner = owner;
-            applications.push({ owner, value: { ...value } });
-            return true;
+        getWalkMode() {
+            return walkMode;
         },
-        resetUserMovementPolicy(owner) {
-            resets.push(owner);
-            if (owner !== activeOwner) return false;
-            activeOwner = null;
-            return true;
+        setWalkMode(enabled, options) {
+            walkMode = enabled;
+            changes.push({ enabled, options: { ...options } });
+            return enabled;
         }
     } };
     const context = {
@@ -51,28 +86,183 @@ test('Users runtime applies live edits and stale cleanup cannot reset its replac
         grid: { modules: { get: (id) => id === 'core.scene' ? scene : null } }
     };
 
-    const original = new SpaceUsersComponentRuntime(context);
-    original.start();
-    assert.deepEqual(applications[0].value, {
-        blockFlying: true,
-        forceWalking: false
-    });
-    component.properties.forceWalking = true;
-    original.update();
-    assert.deepEqual(applications[1].value, {
-        blockFlying: true,
-        forceWalking: true
+    const runtime = new SpaceUsersComponentRuntime(context);
+    runtime.start();
+    runtime.update();
+    runtime.updateFrame();
+    assert.deepEqual(changes, [], 'creation and editing do not change active users');
+    assert.equal(runtime.needsUpdate, false);
+    assert.equal(runtime.handleEvent('message'), false);
+    assert.equal(runtime.handleEvent('space-enter'), true);
+    assert.deepEqual(changes, [{ enabled: false, options: { persist: false } }]);
+
+    component.properties.startingMode = 'walk';
+    runtime.update();
+    assert.equal(changes.length, 1, 'editing waits for the next entry');
+    assert.equal(runtime.handleEvent('space-enter'), true);
+    assert.deepEqual(changes.at(-1), { enabled: true, options: { persist: false } });
+
+    runtime.destroy();
+    assert.equal(runtime.handleEvent('space-enter'), false);
+    assert.equal(changes.length, 2);
+});
+
+test('Users runtime immediately enforces fly or walk without changing the personal preference', () => {
+    const component = {
+        id: 'space-users-enforced',
+        type: 'space-users',
+        version: 3,
+        enabled: true,
+        properties: { startingMode: 'fly', enforceMode: 'none' }
+    };
+    const changes = [];
+    let walkMode = false;
+    const scene = { api: {
+        getWalkMode: () => walkMode,
+        setWalkMode(enabled, options) {
+            walkMode = enabled;
+            changes.push({ enabled, options: { ...options } });
+            return enabled;
+        }
+    } };
+    const runtime = new SpaceUsersComponentRuntime({
+        target: { kind: 'space', id: '3' },
+        getComponent: () => component,
+        grid: { modules: { get: (id) => id === 'core.scene' ? scene : null } }
     });
 
-    const replacement = new SpaceUsersComponentRuntime(context);
-    replacement.start();
-    const replacementOwner = activeOwner;
-    assert.notEqual(replacementOwner, applications[0].owner);
-    original.destroy();
-    assert.equal(activeOwner, replacementOwner);
-    replacement.destroy();
-    assert.equal(activeOwner, null);
-    assert.deepEqual(resets, [applications[0].owner, replacementOwner]);
+    runtime.start();
+    assert.equal(runtime.needsUpdate, false);
+    component.properties.enforceMode = 'walk';
+    runtime.update();
+    assert.equal(runtime.needsUpdate, true);
+    assert.deepEqual(changes, [{
+        enabled: true,
+        options: { persist: false, updatePreference: false }
+    }]);
+
+    // A user toggle is corrected on the next component frame.
+    walkMode = false;
+    runtime.updateFrame();
+    assert.deepEqual(changes.at(-1), {
+        enabled: true,
+        options: { persist: false, updatePreference: false }
+    });
+
+    // Matching frames are no-ops, preserving the scene's jump gesture state.
+    const enforcedChangeCount = changes.length;
+    runtime.updateFrame();
+    assert.equal(changes.length, enforcedChangeCount);
+
+    component.properties.enforceMode = 'fly';
+    runtime.update();
+    assert.deepEqual(changes.at(-1), {
+        enabled: false,
+        options: { persist: false, updatePreference: false }
+    });
+
+    component.properties.enforceMode = 'none';
+    runtime.update();
+    assert.equal(runtime.needsUpdate, false);
+    assert.equal(walkMode, false, 'stopping enforcement restores the displaced mode');
+    assert.deepEqual(changes.at(-1), {
+        enabled: false,
+        options: { persist: false, updatePreference: false }
+    });
+    walkMode = true;
+    runtime.updateFrame();
+    assert.equal(changes.at(-1).enabled, false, 'none stops correcting user changes');
+});
+
+test('Users runtime restores the latest mode selected while enforcement is active', () => {
+    const component = {
+        properties: { startingMode: 'walk', enforceMode: 'walk' }
+    };
+    const changes = [];
+    let walkMode = true;
+    const runtime = new SpaceUsersComponentRuntime({
+        target: { kind: 'space', id: '3' },
+        getComponent: () => component,
+        grid: { modules: { get: () => ({ api: {
+            getWalkMode: () => walkMode,
+            setWalkMode(enabled, options) {
+                walkMode = enabled;
+                changes.push({ enabled, options: { ...options } });
+            }
+        } }) } }
+    });
+
+    runtime.start();
+    assert.deepEqual(changes, [], 'matching enforcement does not rewrite the mode');
+
+    walkMode = false;
+    runtime.updateFrame();
+    assert.equal(walkMode, true, 'the attempted toggle is corrected while enforced');
+
+    component.properties.enforceMode = 'none';
+    runtime.update();
+    assert.equal(walkMode, false, 'ending enforcement restores the latest user choice');
+    assert.deepEqual(changes.at(-1), {
+        enabled: false,
+        options: { persist: false, updatePreference: false }
+    });
+});
+
+test('Users runtime restores the displaced movement mode when disabled or detached', () => {
+    const component = {
+        properties: { startingMode: 'fly', enforceMode: 'fly' }
+    };
+    const changes = [];
+    let walkMode = true;
+    const runtime = new SpaceUsersComponentRuntime({
+        target: { kind: 'space', id: '3' },
+        getComponent: () => component,
+        grid: { modules: { get: () => ({ api: {
+            getWalkMode: () => walkMode,
+            setWalkMode(enabled, options) {
+                walkMode = enabled;
+                changes.push({ enabled, options: { ...options } });
+            }
+        } }) } }
+    });
+
+    runtime.start();
+    assert.equal(walkMode, false);
+    runtime.destroy();
+    assert.equal(walkMode, true);
+    assert.deepEqual(changes.at(-1), {
+        enabled: true,
+        options: { persist: false, updatePreference: false }
+    });
+
+    runtime.destroy();
+    assert.equal(changes.length, 2, 'repeated cleanup does not restore twice');
+});
+
+test('Users runtime gives an enforced mode precedence on space entry', () => {
+    const component = {
+        properties: { startingMode: 'fly', enforceMode: 'walk' }
+    };
+    const changes = [];
+    let walkMode = false;
+    const runtime = new SpaceUsersComponentRuntime({
+        target: { kind: 'space', id: '3' },
+        getComponent: () => component,
+        grid: { modules: { get: () => ({ api: {
+            getWalkMode: () => walkMode,
+            setWalkMode(enabled, options) {
+                walkMode = enabled;
+                changes.push({ enabled, options: { ...options } });
+            }
+        } }) } }
+    });
+
+    runtime.start();
+    assert.equal(runtime.handleEvent('space-enter'), true);
+    assert.deepEqual(changes, [{
+        enabled: true,
+        options: { persist: false, updatePreference: false }
+    }]);
 });
 
 test('Users runtime rejects object hosts', () => {

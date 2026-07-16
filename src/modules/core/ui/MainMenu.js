@@ -107,11 +107,12 @@ export class MainMenu {
     _createProfileSessionPanel() {
         const section = document.createElement('section');
         section.className = 'mm-profile-session';
-        const profile = this.grid.profileManager?.getSession?.()?.profile;
+        const session = this.grid.profileManager?.getSession?.();
+        const profile = session?.profile;
 
         const label = document.createElement('div');
         label.className = 'mm-profile-label';
-        label.textContent = 'Active profile';
+        label.textContent = session?.isGuest ? 'Active guest · no password' : 'Active profile';
         const name = document.createElement('strong');
         name.className = 'mm-profile-name';
         name.textContent = profile?.name || 'Local profile';
@@ -135,10 +136,13 @@ export class MainMenu {
     }
 
     _syncProfileName() {
+        const session = this.grid.profileManager?.getSession?.();
         const name = this.container?.querySelector?.('.mm-profile-name');
         if (name) {
-            name.textContent = this.grid.profileManager?.getSession?.()?.profile?.name || 'Local profile';
+            name.textContent = session?.profile?.name || 'Local profile';
         }
+        const label = this.container?.querySelector?.('.mm-profile-label');
+        if (label) label.textContent = session?.isGuest ? 'Active guest · no password' : 'Active profile';
     }
 
     async _handleProfileAction(action) {

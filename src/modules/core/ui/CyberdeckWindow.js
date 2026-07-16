@@ -115,8 +115,6 @@ export class CyberdeckWindow {
         // (the general refresh deliberately skips roots with active inputs).
         this.grid.modules.on('camera:walk-mode-changed', ({ enabled } = {}) =>
             this._syncWalkModeControls(enabled));
-        this.grid.modules.on('camera:movement-policy-changed', () =>
-            this._syncWalkModeControls());
 
         // Modules tab live refresh + error capture (bus, auto-cleaned).
         for (const event of ['module:loaded', 'module:unloaded', 'module:reloaded',
@@ -606,13 +604,17 @@ export class CyberdeckWindow {
         const section = document.createElement('section');
         section.className = 'cyb-security';
 
+        const isGuest = this.grid.profileManager?.getSession?.()?.isGuest === true;
+
         const heading = document.createElement('div');
         heading.className = 'cyb-security-heading';
         heading.textContent = 'Security & recovery';
 
         const copy = document.createElement('div');
         copy.className = 'cyb-security-copy';
-        copy.textContent = 'Your private identity key is encrypted with your profile password. Keep an encrypted backup off this machine; it restores the identity, not worlds, messages, or files.';
+        copy.textContent = isGuest
+            ? 'This guest has no password, so anyone with access to this machine can open it. Turn it into a full profile to protect the same identity, worlds, messages, and inventory with a password.'
+            : 'Your private identity key is encrypted with your profile password. Keep an encrypted backup off this machine; it restores the identity, not worlds, messages, or files.';
 
         const actions = document.createElement('div');
         actions.className = 'cyb-security-actions';
@@ -620,7 +622,7 @@ export class CyberdeckWindow {
         const changeButton = document.createElement('button');
         changeButton.type = 'button';
         changeButton.className = 'cyb-btn';
-        changeButton.textContent = 'Change password';
+        changeButton.textContent = isGuest ? 'Turn Guest into Full Profile' : 'Change password';
 
         const exportButton = document.createElement('button');
         exportButton.type = 'button';
@@ -631,19 +633,70 @@ export class CyberdeckWindow {
         status.className = 'cyb-security-status';
         status.setAttribute('role', 'status');
 
-        const changeForm = this._buildPasswordChangeForm(status, changeButton);
+        const changeForm = isGuest
+            ? this._buildGuestUpgradeForm(status, changeButton)
+            : this._buildPasswordChangeForm(status, changeButton);
         changeButton.onclick = () => {
             const opening = changeForm.hidden;
             changeForm.hidden = !opening;
-            changeButton.textContent = opening ? 'Cancel password change' : 'Change password';
+            changeButton.textContent = opening
+                ? (isGuest ? 'Cancel profile upgrade' : 'Cancel password change')
+                : (isGuest ? 'Turn Guest into Full Profile' : 'Change password');
             status.textContent = '';
             if (opening) changeForm.querySelector('input')?.focus();
         };
         exportButton.onclick = () => this._exportProfileBackup(status, exportButton);
 
-        actions.append(changeButton, exportButton);
+        actions.append(changeButton);
+        if (!isGuest) actions.append(exportButton);
         section.append(heading, copy, actions, changeForm, status);
         return section;
+    }
+
+    _buildGuestUpgradeForm(status, toggleButton) {
+        const form = document.createElement('form');
+        form.className = 'cyb-password-form';
+        form.hidden = true;
+
+        const next = this._passwordInput('New password', 'new-password');
+        const confirm = this._passwordInput('Confirm new password', 'new-password');
+
+        const submit = document.createElement('button');
+        submit.type = 'submit';
+        submit.className = 'cyb-btn cyb-btn-primary';
+        submit.textContent = 'Upgrade Profile';
+
+        form.append(next.row, confirm.row, submit);
+        form.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (next.input.value !== confirm.input.value) {
+                status.textContent = 'Passwords do not match.';
+                status.dataset.tone = 'error';
+                confirm.input.focus();
+                return;
+            }
+
+            submit.disabled = true;
+            status.textContent = 'Protecting the guest identity…';
+            status.dataset.tone = '';
+            try {
+                await this.grid.profileManager?.upgradeGuestProfile?.(next.input.value);
+                form.reset();
+                form.hidden = true;
+                toggleButton.textContent = 'Change password';
+                status.textContent = 'Profile upgraded. Your identity and local data were kept.';
+                status.dataset.tone = 'success';
+                this._refreshAll();
+            } catch (error) {
+                status.textContent = error?.message || 'Could not upgrade the guest profile.';
+                status.dataset.tone = 'error';
+            } finally {
+                submit.disabled = false;
+            }
+        });
+        form.addEventListener('keydown', (event) => event.stopPropagation());
+        return form;
     }
 
     _buildPasswordChangeForm(status, toggleButton) {
@@ -1004,23 +1057,13 @@ export class CyberdeckWindow {
         if (!button) return;
         const available = typeof sceneApi?.toggleWalkMode === 'function'
             || typeof sceneApi?.setWalkMode === 'function';
-        const movementPolicy = sceneApi?.getUserMovementPolicy?.() || {};
-        const forced = movementPolicy.forceWalking === true;
         button.className = 'cyb-btn cyb-cam-btn cyb-walk-mode-btn' +
             (enabled ? ' active' : '');
-        button.textContent = forced
-            ? '🚶 Walk Mode: Required'
-            : (enabled ? '🚶 Walk Mode: On' : '🚶 Walk Mode: Off');
-        button.disabled = !available || forced;
-        if (forced) {
-            button.title = 'Walk Mode is required by this space.';
-        } else if (movementPolicy.blockFlying === true) {
-            button.title = 'This space blocks vertical flying. Walk Mode remains optional.';
-        } else {
-            button.title =
-                'Walk Mode adds gravity and jumping. Double-press your Jump/Fly Up key ' +
-                '(Space by default) to switch between Walk and Fly.';
-        }
+        button.textContent = enabled ? '🚶 Walk Mode: On' : '🚶 Walk Mode: Off';
+        button.disabled = !available;
+        button.title =
+            'Walk Mode adds gravity and jumping. Double-press your Jump/Fly Up key ' +
+            '(Space by default) to switch between Walk and Fly.';
         button.setAttribute('aria-pressed', String(enabled));
     }
 

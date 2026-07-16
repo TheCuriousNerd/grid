@@ -138,6 +138,49 @@ test('generic Trigger actions invoke registered component actions with JSON argu
     harness.runtime.destroy();
 });
 
+test('Trigger actions toggle a target component enabled state', async () => {
+    const registry = new ComponentRegistry();
+    const operations = [];
+    registerReceiver(registry, operations);
+    registry.register(createTriggerComponentDefinition());
+    const harness = createHarness(registry);
+    const receiverObject = {
+        id: 'toggle-receiver-object',
+        data: { components: [registry.create('logic-receiver', {}, {
+            id: 'toggle-receiver', targetKind: 'object'
+        })] }
+    };
+    const triggerObject = {
+        id: 'toggle-trigger-object',
+        data: { components: [registry.create('trigger', {
+            event: 'interact',
+            actions: [{
+                id: 'toggle-component-action',
+                type: 'toggle-component',
+                target: {
+                    kind: 'component',
+                    objectId: receiverObject.id,
+                    componentId: 'toggle-receiver'
+                }
+            }]
+        }, { id: 'toggle-trigger', targetKind: 'object' })] }
+    };
+    harness.entities.set(receiverObject.id, receiverObject);
+    harness.entities.set(triggerObject.id, triggerObject);
+    harness.runtime.attachObject(receiverObject);
+    harness.runtime.attachObject(triggerObject);
+    await waitForAsyncWork();
+
+    assert.equal(harness.runtime.dispatchObjectEvent(triggerObject.id, 'interact'), true);
+    await waitForAsyncWork();
+    assert.equal(receiverObject.data.components[0].enabled, false);
+
+    assert.equal(harness.runtime.dispatchObjectEvent(triggerObject.id, 'interact'), true);
+    await waitForAsyncWork();
+    assert.equal(receiverObject.data.components[0].enabled, true);
+    harness.runtime.destroy();
+});
+
 test('Trigger stops an awaited action sequence when its runtime is removed or updated', async () => {
     const registry = new ComponentRegistry();
     const operations = [];

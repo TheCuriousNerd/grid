@@ -619,50 +619,82 @@ export class SpaceManager {
     createWorldSave(name = '') {
         if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
         return this._queueWorldSaveMutation(async () => {
-            // A layer entry can discover a dropped revision while it drains
-            // buffered messages and immediately require another signed
-            // snapshot. Do not capture the intermediate, known-stale view.
-            while (this._pendingLayerEntry?.completion || this._resyncPromise) {
-                const entry = this._pendingLayerEntry;
-                if (entry?.completion) {
-                    await entry.completion;
-                    continue;
-                }
-                await this._resyncPromise.catch(() => {});
+            const save = await this._captureWorldSave(name);
+            if (!save) return null;
+
+            this.worldSaves.push(save);
+            try {
+                await this._persistWorldSaves();
+            } catch (e) {
+                this.worldSaves = this.worldSaves.filter((saved) => saved.id !== save.id);
+                throw e;
             }
 
-            return await this._queueRemoteLayerWork(async () => {
-                if (!this._acceptingWorldSaveOperations) return null;
-                await this._worldRestoreQueue.catch(() => {});
+            this.grid.modules.emit('world-save:created', { id: save.id });
+            return this.listWorldSaves().find((saved) => saved.id === save.id) || null;
+        });
+    }
 
-                const createdAt = Date.now();
-                const current = this._snapshotLayer(this.activeLayer);
-                const snapshot = {
-                    version: WORLD_SNAPSHOT_VERSION,
-                    components: this._cloneComponentRecords(current.components, []),
-                    entities: this._cloneJSON(current.entities || [])
-                };
-                const source = this._describeCurrentWorld(current.spaceId || null);
-                const trimmed = String(name || '').trim().slice(0, 80);
-                const save = {
-                    id: crypto.randomUUID(),
-                    name: trimmed || `${source.layerName} ${new Date(createdAt).toLocaleString()}`,
-                    createdAt,
-                    source,
-                    snapshot
-                };
+    // Replace one named save with a fresh capture while preserving its stable
+    // ID and name. Saves are per identity, so this remains available to
+    // visitors just like createWorldSave; only destructive world restore is
+    // owner-restricted.
+    overwriteWorldSave(saveId) {
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
+        return this._queueWorldSaveMutation(async () => {
+            const index = this.worldSaves.findIndex((save) => save.id === saveId);
+            if (index < 0) return null;
 
-                this.worldSaves.push(save);
-                try {
-                    await this._persistWorldSaves();
-                } catch (e) {
-                    this.worldSaves = this.worldSaves.filter((saved) => saved.id !== save.id);
-                    throw e;
-                }
+            const previous = this.worldSaves[index];
+            const replacement = await this._captureWorldSave(previous.name, previous.id);
+            if (!replacement) return null;
+            this.worldSaves[index] = replacement;
+            try {
+                await this._persistWorldSaves();
+            } catch (e) {
+                this.worldSaves[index] = previous;
+                throw e;
+            }
 
-                this.grid.modules.emit('world-save:created', { id: save.id });
-                return this.listWorldSaves().find((saved) => saved.id === save.id) || null;
-            });
+            this.grid.modules.emit('world-save:overwritten', { id: replacement.id });
+            return this.listWorldSaves().find((save) => save.id === replacement.id) || null;
+        });
+    }
+
+    async _captureWorldSave(name = '', id = crypto.randomUUID()) {
+        // A layer entry can discover a dropped revision while it drains
+        // buffered messages and immediately require another signed snapshot.
+        // Do not capture the intermediate, known-stale view.
+        while (this._pendingLayerEntry?.completion || this._resyncPromise) {
+            const entry = this._pendingLayerEntry;
+            if (entry?.completion) {
+                await entry.completion;
+                continue;
+            }
+            await this._resyncPromise.catch(() => {});
+        }
+
+        return await this._queueRemoteLayerWork(async () => {
+            if (!this._acceptingWorldSaveOperations) return null;
+            await this._worldRestoreQueue.catch(() => {});
+            if (!this._acceptingWorldSaveOperations) return null;
+
+            const createdAt = Date.now();
+            const current = this._snapshotLayer(this.activeLayer);
+            const snapshot = {
+                version: WORLD_SNAPSHOT_VERSION,
+                components: this._cloneComponentRecords(current.components, []),
+                entities: this._cloneJSON(current.entities || [])
+            };
+            const source = this._describeCurrentWorld(current.spaceId || null);
+            const trimmed = String(name || '').trim().slice(0, 80);
+            return {
+                id,
+                name: trimmed || `${source.layerName} ${new Date(createdAt).toLocaleString()}`,
+                createdAt,
+                source,
+                snapshot
+            };
         });
     }
 
