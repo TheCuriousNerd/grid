@@ -492,7 +492,7 @@ event is `interact`; the event representation can also carry named messages.
 Supported operations are:
 
 - play, pause, stop, or toggle an Audio Source
-- enable or disable a component
+- enable, disable, or toggle a component
 - set a property declared by the target component's schema
 - invoke any named action exposed by a target component, with optional JSON
   arguments
@@ -616,6 +616,9 @@ for every user when they enter the space. **Starting mode** is a mutually
 exclusive Fly Mode or Walk Mode choice. It selects the mode on entry without
 preventing the user from switching afterward. Editing the choice affects the
 next entry rather than changing the mode of users already in the space.
+**Enforce mode** can be None, Fly Mode, or Walk Mode. Fly Mode and Walk Mode
+take effect immediately and keep every local user in that mode while they
+remain in the space; None leaves movement switching unrestricted.
 
 ### Parent / Attachment
 
