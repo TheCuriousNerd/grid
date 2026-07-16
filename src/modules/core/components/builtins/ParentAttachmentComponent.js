@@ -41,24 +41,105 @@ function objectBaseMatrix(object) {
     );
 }
 
-function attachmentLocalMatrix(properties = {}) {
+function attachmentTrsValues(properties = {}) {
+    return [
+        finiteNumber(properties.localX, 0, -MAX_OFFSET, MAX_OFFSET),
+        finiteNumber(properties.localY, 0, -MAX_OFFSET, MAX_OFFSET),
+        finiteNumber(properties.localZ, 0, -MAX_OFFSET, MAX_OFFSET),
+        finiteNumber(properties.localRotationX, 0, -36000, 36000),
+        finiteNumber(properties.localRotationY, 0, -36000, 36000),
+        finiteNumber(properties.localRotationZ, 0, -36000, 36000),
+        finiteNumber(properties.localScaleX, 1, 0.001, MAX_SCALE),
+        finiteNumber(properties.localScaleY, 1, 0.001, MAX_SCALE),
+        finiteNumber(properties.localScaleZ, 1, 0.001, MAX_SCALE)
+    ];
+}
+
+function composedAttachmentLocalMatrix(properties = {}) {
+    const [x, y, z, rotationX, rotationY, rotationZ, scaleX, scaleY, scaleZ] =
+        attachmentTrsValues(properties);
     return new THREE.Matrix4().compose(
-        new THREE.Vector3(
-            finiteNumber(properties.localX, 0, -MAX_OFFSET, MAX_OFFSET),
-            finiteNumber(properties.localY, 0, -MAX_OFFSET, MAX_OFFSET),
-            finiteNumber(properties.localZ, 0, -MAX_OFFSET, MAX_OFFSET)
-        ),
+        new THREE.Vector3(x, y, z),
         new THREE.Quaternion().setFromEuler(new THREE.Euler(
-            THREE.MathUtils.degToRad(finiteNumber(properties.localRotationX, 0, -36000, 36000)),
-            THREE.MathUtils.degToRad(finiteNumber(properties.localRotationY, 0, -36000, 36000)),
-            THREE.MathUtils.degToRad(finiteNumber(properties.localRotationZ, 0, -36000, 36000))
+            THREE.MathUtils.degToRad(rotationX),
+            THREE.MathUtils.degToRad(rotationY),
+            THREE.MathUtils.degToRad(rotationZ)
         )),
-        new THREE.Vector3(
-            finiteNumber(properties.localScaleX, 1, 0.001, MAX_SCALE),
-            finiteNumber(properties.localScaleY, 1, 0.001, MAX_SCALE),
-            finiteNumber(properties.localScaleZ, 1, 0.001, MAX_SCALE)
-        )
+        new THREE.Vector3(scaleX, scaleY, scaleZ)
     );
+}
+
+function exactAttachmentLocalMatrix(properties = {}) {
+    const record = properties.localMatrix;
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+    const elements = record.elements;
+    const trs = record.trs;
+    if (!Array.isArray(elements) || elements.length !== 16
+        || !elements.every(Number.isFinite)
+        || !Array.isArray(trs) || trs.length !== 9
+        || !trs.every(Number.isFinite)) return null;
+    const authoredTrs = attachmentTrsValues(properties);
+    if (authoredTrs.some((value, index) => Math.abs(value - trs[index]) > 1e-9)) return null;
+    return new THREE.Matrix4().fromArray(elements);
+}
+
+function attachmentLocalMatrix(properties = {}) {
+    // A rotated non-uniform ancestor can make a world-preserving local
+    // transform contain shear. Keep that exact matrix as an internal
+    // fallback, while the ordinary TRS fields remain the editable contract.
+    // Changing any TRS field invalidates the saved signature and naturally
+    // returns the component to the authored TRS path.
+    return exactAttachmentLocalMatrix(properties)
+        || composedAttachmentLocalMatrix(properties);
+}
+
+export function attachmentPropertiesForLocalMatrix(
+    parentObjectId,
+    localMatrix,
+    existingProperties = {}
+) {
+    if (!localMatrix?.isMatrix4) {
+        return { properties: null, error: 'Attachment transform is unavailable' };
+    }
+    const position = new THREE.Vector3();
+    const quaternion = new THREE.Quaternion();
+    const scale = new THREE.Vector3();
+    localMatrix.decompose(position, quaternion, scale);
+    if (![position.x, position.y, position.z, scale.x, scale.y, scale.z]
+        .every(Number.isFinite)
+        || Math.abs(position.x) > MAX_OFFSET
+        || Math.abs(position.y) > MAX_OFFSET
+        || Math.abs(position.z) > MAX_OFFSET
+        || scale.x < 0.001 || scale.y < 0.001 || scale.z < 0.001
+        || scale.x > MAX_SCALE || scale.y > MAX_SCALE || scale.z > MAX_SCALE) {
+        return { properties: null, error: 'Attachment transform cannot use mirrored or zero scale' };
+    }
+
+    const rotation = new THREE.Euler().setFromQuaternion(quaternion, 'XYZ');
+    const properties = {
+        ...(existingProperties || {}),
+        parentObjectId: String(parentObjectId),
+        localX: position.x,
+        localY: position.y,
+        localZ: position.z,
+        localRotationX: THREE.MathUtils.radToDeg(rotation.x),
+        localRotationY: THREE.MathUtils.radToDeg(rotation.y),
+        localRotationZ: THREE.MathUtils.radToDeg(rotation.z),
+        localScaleX: scale.x,
+        localScaleY: scale.y,
+        localScaleZ: scale.z,
+        localMatrix: null
+    };
+    const recomposed = composedAttachmentLocalMatrix(properties);
+    const hasUnrepresentableShear = localMatrix.elements.some((value, index) =>
+        Math.abs(value - recomposed.elements[index]) > 1e-5);
+    if (hasUnrepresentableShear) {
+        properties.localMatrix = {
+            elements: [...localMatrix.elements],
+            trs: attachmentTrsValues(properties)
+        };
+    }
+    return { properties, error: null };
 }
 
 /**
@@ -68,41 +149,55 @@ function attachmentLocalMatrix(properties = {}) {
  */
 export function resolveAttachmentWorldMatrix(object, entitiesApi, options = {}, visited = new Set()) {
     if (!object?.id) return { matrix: objectBaseMatrix(object), error: 'Attachment host is missing' };
-    if (visited.has(object.id)) {
-        return { matrix: objectBaseMatrix(object), error: `Attachment cycle includes '${object.id}'` };
-    }
-    const nextVisited = new Set(visited);
-    nextVisited.add(object.id);
-    const override = options.worldMatrixOverrides instanceof Map
-        ? options.worldMatrixOverrides.get(String(object.id))
-        : null;
-    if (override?.isMatrix4) return { matrix: override.clone(), error: null };
-    if (object._suspendParentAttachment === true) {
-        return { matrix: objectBaseMatrix(object), error: null };
+    const fallback = objectBaseMatrix(object);
+    const seen = new Set([...visited].map(String));
+    const localMatrices = [];
+    let cursor = object;
+    let worldMatrix = null;
+
+    // Walk upward iteratively so valid attachment trees are limited by the
+    // user's data, not JavaScript's call stack. Multiply the collected local
+    // matrices back down once a root or live transform override is found.
+    while (cursor) {
+        if (!cursor?.id) return { matrix: fallback, error: 'Attachment host is missing' };
+        const cursorId = String(cursor.id);
+        if (seen.has(cursorId)) {
+            return { matrix: fallback, error: `Attachment cycle includes '${cursorId}'` };
+        }
+        seen.add(cursorId);
+
+        const override = options.worldMatrixOverrides instanceof Map
+            ? options.worldMatrixOverrides.get(cursorId)
+            : null;
+        if (override?.isMatrix4) {
+            worldMatrix = override.clone();
+            break;
+        }
+        if (cursor._suspendParentAttachment === true) {
+            worldMatrix = objectBaseMatrix(cursor);
+            break;
+        }
+
+        const component = getParentAttachmentComponent(cursor);
+        if (!component) {
+            worldMatrix = objectBaseMatrix(cursor);
+            break;
+        }
+        const parentId = String(component.properties?.parentObjectId || '').trim();
+        if (!parentId) return { matrix: fallback, error: 'Choose a parent object ID' };
+        if (options.activeIds instanceof Set && !options.activeIds.has(parentId)) {
+            return { matrix: fallback, error: `Parent '${parentId}' is not in the active layer` };
+        }
+        const parent = entitiesApi?.get?.(parentId);
+        if (!parent) return { matrix: fallback, error: `Parent '${parentId}' is unavailable` };
+        localMatrices.push(attachmentLocalMatrix(component.properties));
+        cursor = parent;
     }
 
-    const component = getParentAttachmentComponent(object);
-    if (!component) return { matrix: objectBaseMatrix(object), error: null };
-
-    const parentId = String(component.properties?.parentObjectId || '').trim();
-    if (!parentId) {
-        return { matrix: objectBaseMatrix(object), error: 'Choose a parent object ID' };
+    for (let index = localMatrices.length - 1; index >= 0; index--) {
+        worldMatrix.multiply(localMatrices[index]);
     }
-    if (options.activeIds instanceof Set && !options.activeIds.has(parentId)) {
-        return { matrix: objectBaseMatrix(object), error: `Parent '${parentId}' is not in the active layer` };
-    }
-    const parent = entitiesApi?.get?.(parentId);
-    if (!parent) {
-        return { matrix: objectBaseMatrix(object), error: `Parent '${parentId}' is unavailable` };
-    }
-    const parentResult = resolveAttachmentWorldMatrix(parent, entitiesApi, options, nextVisited);
-    if (parentResult.error) {
-        return { matrix: objectBaseMatrix(object), error: parentResult.error };
-    }
-    return {
-        matrix: parentResult.matrix.clone().multiply(attachmentLocalMatrix(component.properties)),
-        error: null
-    };
+    return { matrix: worldMatrix, error: null };
 }
 
 /**
@@ -133,45 +228,7 @@ export function attachmentPropertiesForWorldMatrix(
     if (parentResult.error) return { properties: null, error: parentResult.error };
 
     const local = parentResult.matrix.clone().invert().multiply(worldMatrix);
-    const position = new THREE.Vector3();
-    const quaternion = new THREE.Quaternion();
-    const scale = new THREE.Vector3();
-    local.decompose(position, quaternion, scale);
-    if (![position.x, position.y, position.z, scale.x, scale.y, scale.z]
-        .every(Number.isFinite)
-        || Math.abs(position.x) > MAX_OFFSET
-        || Math.abs(position.y) > MAX_OFFSET
-        || Math.abs(position.z) > MAX_OFFSET
-        || scale.x < 0.001 || scale.y < 0.001 || scale.z < 0.001
-        || scale.x > MAX_SCALE || scale.y > MAX_SCALE || scale.z > MAX_SCALE) {
-        return { properties: null, error: 'Attachment transform cannot use mirrored or zero scale' };
-    }
-    const recomposed = new THREE.Matrix4().compose(position, quaternion, scale);
-    const hasUnrepresentableShear = local.elements.some((value, index) =>
-        Math.abs(value - recomposed.elements[index]) > 1e-5);
-    if (hasUnrepresentableShear) {
-        return {
-            properties: null,
-            error: 'Attachment transform cannot preserve this pose under a rotated non-uniform scale'
-        };
-    }
-    const rotation = new THREE.Euler().setFromQuaternion(quaternion, 'XYZ');
-    return {
-        properties: {
-            ...(component.properties || {}),
-            parentObjectId: parentId,
-            localX: position.x,
-            localY: position.y,
-            localZ: position.z,
-            localRotationX: THREE.MathUtils.radToDeg(rotation.x),
-            localRotationY: THREE.MathUtils.radToDeg(rotation.y),
-            localRotationZ: THREE.MathUtils.radToDeg(rotation.z),
-            localScaleX: scale.x,
-            localScaleY: scale.y,
-            localScaleZ: scale.z
-        },
-        error: null
-    };
+    return attachmentPropertiesForLocalMatrix(parentId, local, component.properties);
 }
 
 function applyWorldMatrixToMesh(mesh, worldMatrix) {
@@ -275,7 +332,12 @@ export function createParentAttachmentComponentDefinition() {
             localRotationZ: { type: 'number', label: 'Local rotation Z degrees', min: -36000, max: 36000, step: 1 },
             localScaleX: { type: 'number', label: 'Local scale X', min: 0.001, max: MAX_SCALE, step: 0.1 },
             localScaleY: { type: 'number', label: 'Local scale Y', min: 0.001, max: MAX_SCALE, step: 0.1 },
-            localScaleZ: { type: 'number', label: 'Local scale Z', min: 0.001, max: MAX_SCALE, step: 0.1 }
+            localScaleZ: { type: 'number', label: 'Local scale Z', min: 0.001, max: MAX_SCALE, step: 0.1 },
+            localMatrix: {
+                type: 'object',
+                editor: 'hidden',
+                description: 'Exact local transform used when nested rotation and non-uniform scale require shear.'
+            }
         },
         createRuntime: (context) => new ParentAttachmentComponentRuntime(context)
     };
