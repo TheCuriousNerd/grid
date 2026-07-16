@@ -301,7 +301,7 @@ export class TransformAnimatorComponentRuntime {
         // deliberate/persisted base (including an explicit Finish endpoint).
         const nextBase = stillOwnsTransform && this.restoreTransform
             ? cloneTransform(this.restoreTransform)
-            : captureAuthoredTransform(object);
+            : captureTransform(object);
         this.base = nextBase;
         this.restoreTransform = cloneTransform(nextBase);
         this._setPersistenceTransform(nextBase);
@@ -312,6 +312,27 @@ export class TransformAnimatorComponentRuntime {
         this.playing = continuePlaying;
         this._applyProgress(0);
         this._setStatus();
+    }
+
+    reconcilePersistenceTransform() {
+        const object = this.context.object;
+        if (this.destroyed || !object ||
+            transformMatchesObject(this.lastAppliedTransform, object)) return false;
+
+        // A world/editor transform committed after our last frame is the new
+        // authored base. Adopt it immediately so animation can continue as
+        // presentation state without serializing either the old base or a
+        // later transient frame.
+        const nextBase = captureTransform(object);
+        this.base = nextBase;
+        this.restoreTransform = cloneTransform(nextBase);
+        this.progress = 0;
+        this.direction = 1;
+        this._writeAuthoredTransform(nextBase);
+        this._buildTarget(this.context.getComponent().properties || {});
+        this.lastAppliedTransform = captureTransform(object);
+        this._setStatus();
+        return true;
     }
 
     destroy() {

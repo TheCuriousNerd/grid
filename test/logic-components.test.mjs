@@ -714,6 +714,9 @@ test('Transform Animator ping-pong rebounds at both ends and teardown preserves 
         scale: mesh.scale.clone(),
         mesh,
         data: {
+            position: { x: 0, y: 0, z: 0 },
+            rotation: { x: 0, y: 0, z: 0 },
+            scale: { x: 1, y: 1, z: 1 },
             components: [registry.create('transform-animator', {
                 autoplay: true,
                 duration: 1,
@@ -746,4 +749,53 @@ test('Transform Animator ping-pong rebounds at both ends and teardown preserves 
     harness.runtime.destroy();
     assert.deepEqual(object.position.toArray(), [42, 7, -3],
         'component teardown does not overwrite a later authored transform');
+});
+
+test('Transform Animator adopts a manually committed transform as its persistent base', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTransformAnimatorComponentDefinition());
+    const harness = createHarness(registry);
+    const mesh = new THREE.Object3D();
+    const object = {
+        id: 'manually-moved-animator',
+        position: mesh.position.clone(),
+        rotation: mesh.rotation.clone(),
+        scale: mesh.scale.clone(),
+        mesh,
+        data: {
+            position: { x: 0, y: 0, z: 0 },
+            rotation: { x: 0, y: 0, z: 0 },
+            scale: { x: 1, y: 1, z: 1 },
+            components: [registry.create('transform-animator', {
+                autoplay: true,
+                duration: 1,
+                easing: 'linear',
+                positionX: 10
+            }, { id: 'manual-animator', targetKind: 'object' })]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+    harness.runtime.update(0.5);
+    assert.equal(object.position.x, 5);
+
+    object.position.set(42, 7, -3);
+    object.mesh.position.copy(object.position);
+    const spaces = new SpaceManager(harness.runtime.grid);
+    spaces.activeLayer = 0;
+    spaces.layerEntities.set(0, new Set([object.id]));
+    spaces._schedulePersist = () => {};
+    spaces.commitEntityTransform(object.id);
+
+    assert.deepEqual(object.data.position, { x: 42, y: 7, z: -3 });
+    assert.deepEqual(spaces._serializeEntity(object).data.position, { x: 42, y: 7, z: -3 });
+    harness.runtime.update(0.5);
+    assert.equal(object.position.x, 47, 'animation continues from the new authored base');
+    assert.deepEqual(spaces._serializeEntity(object).data.position, { x: 42, y: 7, z: -3 },
+        'later presentation frames do not replace the manual base');
+
+    harness.runtime.detachObject(object.id);
+    assert.deepEqual(object.position.toArray(), [42, 7, -3]);
+    harness.runtime.destroy();
 });

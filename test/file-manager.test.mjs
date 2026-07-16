@@ -12,9 +12,20 @@ import {
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import { Entity } from '../src/modules/core/entities/Entity.js';
 import CoreFiles, { refreshFileVisualBehavior } from '../src/modules/core/files/index.js';
+import { normalizeSpaceFile } from '../src/modules/core/ui/FileDataView.js';
 
 const CHUNK_BYTES = 4 * 1024 * 1024;
 const MIB = 1024 * 1024;
+
+test('space file rows preserve a separate live Details target', () => {
+    const normalized = normalizeSpaceFile({
+        id: 'remote-directory/song.mp3',
+        detailsId: 'remote-directory-copy',
+        name: 'song.mp3'
+    });
+    assert.equal(normalized.id, 'remote-directory/song.mp3');
+    assert.equal(normalized.detailsId, 'remote-directory-copy');
+});
 
 test('OS file drop handling ignores every GRID-internal drag type', () => {
     const event = (types) => ({ dataTransfer: { types } });
@@ -1371,11 +1382,14 @@ test('current-space file rows preserve remote grants for component asset picking
     const componentGrant = capability(componentHash, 'component-provider');
     const storage = makeStorage();
     storage.api.getBlobStats = async ({ details } = {}) => {
-        assert.equal(details, true);
+        if (details !== undefined) assert.equal(details, true);
         return { entries: [] };
     };
+    const networkHub = new NetworkHub();
+    const localNetwork = networkHub.add('local-peer', 'local-key');
+    networkHub.add('directory-peer', 'directory-provider');
     const manager = new FileManager(makeGrid({
-        network: new NetworkHub().add('local-peer', 'local-key'),
+        network: localNetwork,
         storage,
         userKey: 'local-key',
         entities: [{
@@ -1401,8 +1415,7 @@ test('current-space file rows preserve remote grants for component asset picking
                 hash: directoryHash,
                 size: 123,
                 mimeType: 'audio/mpeg',
-                owner: 'directory-provider',
-                shareCapability: directoryGrant
+                owner: 'unavailable-copy-provider'
             }
         }],
         componentReferences: [{
@@ -1434,14 +1447,32 @@ test('current-space file rows preserve remote grants for component asset picking
         'remote-directory-copy',
         'remote-directory/song.mp3'
     ]);
-    assert.deepEqual(byHash.get(directoryHash)?.aliases, ['song.mp3']);
-    assert.equal(byHash.get(directoryHash)?.id, 'remote-directory-copy',
-        'a live entity represents the grouped row when possible');
+    assert.deepEqual(byHash.get(directoryHash)?.aliases, ['song-copy.mp3']);
+    assert.equal(byHash.get(directoryHash)?.id, 'remote-directory/song.mp3',
+        'the transfer row retains the provider that supplied the usable grant');
+    assert.equal(byHash.get(directoryHash)?.owner, 'directory-provider');
+    assert.equal(byHash.get(directoryHash)?.detailsId, 'remote-directory-copy',
+        'Details can still target a live entity independently of the transfer source');
 
     const preparedDirectory = await manager.prepareManifestForCurrentSpace(byHash.get(directoryHash));
     const preparedComponent = await manager.prepareManifestForCurrentSpace(byHash.get(componentHash));
     assert.deepEqual(preparedDirectory.shareCapability, directoryGrant);
     assert.deepEqual(preparedComponent.shareCapability, componentGrant);
+
+    const transferResult = await manager.requestTransfer(
+        byHash.get(directoryHash).id,
+        byHash.get(directoryHash).owner,
+        { manifest: byHash.get(directoryHash) }
+    );
+    assert.equal(transferResult.ok, true);
+    assert.equal(manager.transfersByHash.get(directoryHash)?.providerPeerId, 'directory-peer');
+    assert.equal(
+        manager.getTransferSnapshot(
+            byHash.get(directoryHash).id,
+            byHash.get(directoryHash)
+        )?.provider,
+        'directory-provider'
+    );
 });
 
 test('component assets require a signed destination-bound capability', async (t) => {
