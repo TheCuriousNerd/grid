@@ -1622,6 +1622,72 @@ test('signed deltas received during layer entry apply after the signed snapshot'
     assert.equal(harness.manager._getWorldRevision(OWNER_KEY, 7), 11);
 });
 
+test('a personal ingest completed during remote entry is flushed before release', async () => {
+    const harness = createHarness();
+    harness.addEntity(makeEntity('personal-base', 'core:cube'));
+    const pending = harness.addEntity(makeEntity('personal-pending-file', 'core:file', {
+        name: 'large.bin',
+        size: 1024 ** 4,
+        hash: null,
+        transient: true,
+        preparing: true,
+        owner: OWNER_KEY
+    }), { tracked: false });
+    harness.manager.registerPendingEntity(pending.id);
+
+    let remoteSpawnStarted;
+    const started = new Promise((resolve) => { remoteSpawnStarted = resolve; });
+    let releaseRemoteSpawn;
+    const gate = new Promise((resolve) => { releaseRemoteSpawn = resolve; });
+    const spawn = harness.entityModule.api.spawn.bind(harness.entityModule.api);
+    harness.entityModule.api.spawn = async (type, data) => {
+        if (data.id === 'remote-base') {
+            remoteSpawnStarted();
+            await gate;
+        }
+        return await spawn(type, data);
+    };
+
+    harness.networkApi.sendToPublicKey = (_publicKey, request) => {
+        queueMicrotask(() => harness.manager._onLayerResponse({
+            type: 'space-layer-response',
+            payload: {
+                requestId: request.requestId,
+                ownerPublicKey: OWNER_KEY,
+                layerId: 7,
+                denied: false,
+                worldRevision: 10,
+                snapshot: {
+                    spaceId: 'remote-space',
+                    entities: [makeSavedEntity('remote-base', 'core:cube')]
+                }
+            },
+            timestamp: Date.now(),
+            fromPeerId: 'owner-peer',
+            signer: OWNER_KEY,
+            verified: true
+        }));
+        return true;
+    };
+
+    const entering = harness.manager.enterUserLayer(OWNER_KEY, 7);
+    await started;
+    pending.data.hash = 'a'.repeat(64);
+    pending.data.transient = false;
+    pending.data.preparing = false;
+    assert.equal(harness.manager.commitPendingEntity(pending.id), true);
+    assert.equal(harness.manager.layerEntities.get(PERSONAL_LAYER).has(pending.id), true);
+    releaseRemoteSpawn();
+
+    assert.equal(await entering, true);
+    assert.equal(harness.manager.layerEntities.has(PERSONAL_LAYER), false);
+    assert.deepEqual(
+        harness.manager._getPersistedLayerSnapshot(PERSONAL_LAYER).entities
+            .map((entity) => entity.id).sort(),
+        ['personal-base', 'personal-pending-file']
+    );
+});
+
 test('save waits for a mandatory follow-up resync after layer entry', async () => {
     const harness = createHarness({
         currentUserKey: VISITOR_KEY,
