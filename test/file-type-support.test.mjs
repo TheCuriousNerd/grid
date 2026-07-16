@@ -287,7 +287,8 @@ test('expanded folders preserve shared toggles, model axes, and playback metadat
             mimeType: 'video/mp4',
             autoplay: true,
             loopAnimation: true,
-            showBezel: false,
+            volume: 0.6,
+            showBezel: true,
             movementLocked: true
         }
     ];
@@ -317,7 +318,8 @@ test('expanded folders preserve shared toggles, model axes, and playback metadat
     assert.equal(directory.children[1].modelUpAxis, 'auto');
     assert.equal(spawned[2].data.autoplay, true);
     assert.equal(spawned[2].data.loopAnimation, true);
-    assert.equal(spawned[2].data.showBezel, false);
+    assert.equal(spawned[2].data.volume, 0.6);
+    assert.equal(spawned[2].data.showBezel, true);
     assert.equal(spawned[2].data.movementLocked, true);
 });
 
@@ -347,13 +349,13 @@ test('inventory capture preserves non-default GIF speed and bezel settings', () 
             mimeType: 'image/gif',
             size: 10,
             animationSpeed: 2,
-            showBezel: false,
+            showBezel: true,
             hash: 'b'.repeat(64)
         },
         rotation: new THREE.Euler()
     });
     assert.equal(meta.animationSpeed, 2);
-    assert.equal(meta.showBezel, false);
+    assert.equal(meta.showBezel, true);
 });
 
 test('inventory capture and placement round-trip video autoplay', async () => {
@@ -370,7 +372,8 @@ test('inventory capture and placement round-trip video autoplay', async () => {
             hash: 'c'.repeat(64),
             autoplay: true,
             loopAnimation: true,
-            showBezel: false,
+            volume: 0.4,
+            showBezel: true,
             movementLocked: true,
             owner: 'owner'
         },
@@ -429,7 +432,8 @@ test('inventory capture and placement round-trip video autoplay', async () => {
     assert.equal(placed.length, 1);
     assert.equal(spawned[0].data.autoplay, true);
     assert.equal(spawned[0].data.loopAnimation, true);
-    assert.equal(spawned[0].data.showBezel, false);
+    assert.equal(spawned[0].data.volume, 0.4);
+    assert.equal(spawned[0].data.showBezel, true);
     assert.equal(spawned[0].data.movementLocked, true);
     assert.deepEqual(spawned[0].data.position, { x: 4, y: 5, z: 6 });
     assert.deepEqual(commits, [spawned[0].id]);
@@ -640,6 +644,15 @@ test('bezel-free image and video surfaces remain double-sided', () => {
     assert.equal(oldFrame.visible, false);
 });
 
+test('image and video bezels default off unless explicitly enabled', () => {
+    const entity = Object.create(FileEntity.prototype);
+    entity.data = { name: 'photo.png', mimeType: 'image/png' };
+
+    assert.equal(entity.bezelVisible(), false);
+    entity.data.showBezel = true;
+    assert.equal(entity.bezelVisible(), true);
+});
+
 test('new image meshes stand upright at zero entity rotation', () => {
     const entity = Object.create(FileEntity.prototype);
     entity.data = { name: 'photo.png', mimeType: 'image/png', showBezel: true };
@@ -719,7 +732,29 @@ test('hot reload refreshes the complete GIF preview lifecycle surface', () => {
     assert.equal(entity.applyBezelVisibility, FileEntity.prototype.applyBezelVisibility);
     assert.equal(entity.data.loopAnimation, false);
     assert.equal(entity.data.animationSpeed, 1);
-    assert.equal(entity.data.showBezel, true);
+    assert.equal(entity.data.showBezel, false);
+});
+
+test('video playback volume updates and commits the shared spatial level', () => {
+    const applied = [];
+    const commits = [];
+    const entity = Object.create(FileEntity.prototype);
+    entity.id = 'video-volume';
+    entity.data = { volume: 1 };
+    entity._media = { audioNode: { setVolume: (volume) => applied.push(volume) } };
+    entity.grid = {
+        modules: {
+            get: (id) => id === 'core.spaces'
+                ? { api: { commitEntityTransform: (entityId) => commits.push(entityId) } }
+                : null
+        }
+    };
+
+    entity.setGlobalPlaybackVolume(0.25, { commit: true });
+    assert.equal(entity.globalPlaybackVolume(), 0.25);
+    assert.deepEqual(applied, [0.25]);
+    assert.equal(entity.data.volume, 0.25);
+    assert.deepEqual(commits, [entity.id]);
 });
 
 test('video loop preference applies to existing and future media elements', () => {
