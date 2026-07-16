@@ -255,6 +255,7 @@ See [MVP_TASK_LIST.md](./docs/MVP_TASK_LIST.md) for the detailed MVP checklist â
 
 | Document | Description |
 |----------|-------------|
+| [PROFILES.md](./docs/PROFILES.md) | Local profile vaults, passwords, data locations, backups, and signed chat |
 | [OBJECT_COMPONENTS.md](./docs/OBJECT_COMPONENTS.md) | Extensible object and space components, triggers, behaviors, and script security |
 | [MODULE_SYSTEM.md](./docs/MODULE_SYSTEM.md) | Module architecture, dependencies, core replacement |
 | [PERMISSIONS.md](./docs/PERMISSIONS.md) | Complete permission reference (100+ permissions) |

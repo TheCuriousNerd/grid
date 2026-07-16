@@ -300,12 +300,16 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
         const safeName = publicStorageName(filename);
         if (!safeName) return res.status(403).json({ error: 'Filename is reserved' });
         const filePath = path.join(DATA_DIR, safeName);
+        const tempPath = path.join(DATA_DIR, `.${safeName}.${crypto.randomUUID()}.tmp`);
 
         try {
-            fs.writeFileSync(filePath, typeof content === 'object' ? JSON.stringify(content, null, 2) : content);
+            const serialized = typeof content === 'object' ? JSON.stringify(content, null, 2) : content;
+            fs.writeFileSync(tempPath, serialized, { mode: 0o600 });
+            fs.renameSync(tempPath, filePath);
             console.log(`Saved file: ${safeName}`);
             res.json({ success: true, path: safeName });
         } catch (err) {
+            try { fs.unlinkSync(tempPath); } catch { /* best effort after failed atomic save */ }
             console.error('Save error:', err);
             res.status(500).json({ error: err.message });
         }

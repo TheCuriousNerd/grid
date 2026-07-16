@@ -81,9 +81,11 @@ if (import.meta.hot) {
 }
 
 export class Engine {
-    constructor() {
+    constructor(profileManager = null) {
+        this.profileManager = profileManager;
         this.modules = new ModuleManager(this);
-        this.init();
+        this._shuttingDown = false;
+        this.ready = this.init();
     }
 
     async init() {
@@ -251,12 +253,37 @@ export class Engine {
             }
         };
 
-        document.addEventListener('visibilitychange', applyLoopMode);
+        this._visibilityHandler = applyLoopMode;
+        document.addEventListener('visibilitychange', this._visibilityHandler);
 
         if (document.visibilityState === 'hidden') {
             applyLoopMode();
         } else {
             rafLoop();
+        }
+    }
+
+    async shutdown() {
+        if (this._shuttingDown) return;
+        this._shuttingDown = true;
+
+        if (this._rafId !== null) cancelAnimationFrame(this._rafId);
+        if (this._hiddenInterval !== null) clearInterval(this._hiddenInterval);
+        if (this._tickWorker) {
+            this._tickWorker.postMessage('stop');
+            this._tickWorker.terminate();
+            this._tickWorker = null;
+        }
+        if (this._visibilityHandler) {
+            document.removeEventListener('visibilitychange', this._visibilityHandler);
+            this._visibilityHandler = null;
+        }
+
+        // Reverse load order preserves dependency teardown and gives spaces and
+        // networking a chance to quiesce before the unlocked identity is dropped.
+        for (const id of [...this.modules.loadOrder].reverse()) {
+            if (!this.modules.has(id)) continue;
+            await this.modules.unloadModule(id, { force: true });
         }
     }
 }

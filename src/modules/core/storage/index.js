@@ -5,7 +5,7 @@ export default {
         this.grid = grid;
         console.log('core.storage loading...');
 
-        this.manager = new StorageManager('grid');
+        this.manager = new StorageManager('grid', grid.profileManager?.getSession?.());
 
         // Bind API
         this.api.set = this.api.set.bind(this);
