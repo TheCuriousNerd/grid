@@ -187,7 +187,7 @@ test('scene walk collider registry is owner-token scoped and exposes only an opa
     assert.equal(scene.walkColliders.size, 0);
 });
 
-test('collider runtime follows object transforms without adding pickable scene geometry', () => {
+test('collider runtime follows transforms and keeps optional visualization non-pickable', () => {
     const object = {
         id: 'platform',
         position: new THREE.Vector3(4, 2, -1),
@@ -231,10 +231,68 @@ test('collider runtime follows object transforms without adding pickable scene g
     runtime.start();
     assert.equal(colliders.size, 1);
     assert.equal(object.mesh.children.length, 0, 'colliders do not create raycastable helper meshes');
-    runtime.destroy();
-    assert.equal(colliders.size, 0);
 
     const definition = createColliderWalkableComponentDefinition();
     assert.deepEqual(definition.targets, ['object']);
     assert.equal(definition.allowMultiple, true);
+    assert.equal(definition.defaultProperties.showGizmo, false);
+    assert.equal(definition.propertySchema.showGizmo.type, 'boolean');
+
+    component.properties.showGizmo = true;
+    runtime.update();
+    const gizmo = runtime.colliderGizmo;
+    assert.equal(gizmo.parent, object.mesh);
+    assert.equal(gizmo.userData.componentGizmo, true);
+    assert.equal(gizmo.userData.walkColliderShape, 'box');
+    assert.ok(gizmo.getWorldPosition(new THREE.Vector3()).distanceTo(
+        new THREE.Vector3(computed.center.x, computed.center.y, computed.center.z)
+    ) < 1e-9, 'the helper follows the actual conservative world-space collider');
+    assert.ok(gizmo.getWorldScale(new THREE.Vector3()).distanceTo(
+        new THREE.Vector3(1, 1, 1)
+    ) < 1e-9, 'the helper dimensions stay in world units under host scaling');
+    assert.deepEqual(
+        gizmo.children.map((child) => child.userData.walkColliderGizmoRole),
+        ['solid-bounds', 'walkable-surface']
+    );
+    const solidPositions = gizmo.children[0].geometry.attributes.position.array;
+    const maxSolidX = Math.max(...solidPositions.map((value, index) =>
+        index % 3 === 0 ? Math.abs(value) : 0));
+    assert.ok(Math.abs(maxSolidX - computed.halfSize.x) < 1e-6,
+        'the solid helper shows the bounds used by Walk Mode');
+    const gizmoHits = [];
+    gizmo.traverse((node) => node.raycast?.({}, gizmoHits));
+    assert.deepEqual(gizmoHits, [], 'the visualization never becomes a selection hit');
+
+    const solidGeometry = gizmo.children[0].geometry;
+    let geometryDisposals = 0;
+    solidGeometry.addEventListener('dispose', () => geometryDisposals++);
+    component.properties.shape = 'sphere';
+    runtime.update();
+    const sphereGizmo = runtime.colliderGizmo;
+    assert.notEqual(sphereGizmo, gizmo);
+    assert.equal(gizmo.parent, null);
+    assert.equal(geometryDisposals, 1, 'shape edits dispose the previous helper');
+    assert.equal(sphereGizmo.userData.walkColliderShape, 'sphere');
+    assert.deepEqual(
+        sphereGizmo.children.map((child) => child.userData.walkColliderGizmoRole),
+        ['solid-bounds', 'walkable-surface']
+    );
+    const walkablePositions = sphereGizmo.children[1].geometry.attributes.position.array;
+    const walkableY = [];
+    for (let index = 1; index < walkablePositions.length; index += 3) {
+        walkableY.push(walkablePositions[index]);
+    }
+    assert.ok(Math.min(...walkableY) >= -1e-6,
+        'sphere visualization highlights only the curved upper walkable surface');
+
+    const sphereGeometry = sphereGizmo.children[0].geometry;
+    let sphereGeometryDisposals = 0;
+    sphereGeometry.addEventListener('dispose', () => sphereGeometryDisposals++);
+    component.properties.showGizmo = false;
+    runtime.update();
+    assert.equal(runtime.colliderGizmo, null);
+    assert.equal(sphereGizmo.parent, null);
+    assert.equal(sphereGeometryDisposals, 1);
+    runtime.destroy();
+    assert.equal(colliders.size, 0);
 });

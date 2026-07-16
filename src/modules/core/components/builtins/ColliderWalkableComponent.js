@@ -1,6 +1,16 @@
 import * as THREE from 'three';
+import {
+    createWireBoxGizmo,
+    createWireSphereGizmo,
+    disposeComponentGizmo,
+    syncComponentGizmoWorldTransform,
+    tagComponentGizmo
+} from '../ComponentGizmos.js';
 
 const MAX_DIMENSION = 10000;
+const SOLID_GIZMO_COLOR = 0xfb7185;
+const WALKABLE_GIZMO_COLOR = 0x4ade80;
+const INACTIVE_GIZMO_COLOR = 0x94a3b8;
 
 function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
     const numeric = Number(value);
@@ -52,10 +62,103 @@ function fallbackObjectMatrix(object) {
     );
 }
 
+function helperMaterial(color, opacity = 0.84) {
+    return new THREE.LineBasicMaterial({
+        color,
+        transparent: opacity < 1,
+        opacity,
+        depthTest: false,
+        depthWrite: false,
+        toneMapped: false
+    });
+}
+
+function createBoxWalkableSurfaceGizmo(collider, componentId) {
+    const halfX = collider.halfSize.x;
+    const halfY = collider.halfSize.y;
+    const halfZ = collider.halfSize.z;
+    // Perimeter plus diagonals makes the walkable face legible even when the
+    // collision shell is also visible in the same place.
+    const positions = [
+        -halfX, halfY, -halfZ, halfX, halfY, -halfZ,
+        halfX, halfY, -halfZ, halfX, halfY, halfZ,
+        halfX, halfY, halfZ, -halfX, halfY, halfZ,
+        -halfX, halfY, halfZ, -halfX, halfY, -halfZ,
+        -halfX, halfY, -halfZ, halfX, halfY, halfZ,
+        halfX, halfY, -halfZ, -halfX, halfY, halfZ
+    ];
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    const surface = new THREE.LineSegments(
+        geometry,
+        helperMaterial(WALKABLE_GIZMO_COLOR, 0.92)
+    );
+    surface.userData.walkColliderGizmoRole = 'walkable-surface';
+    return tagComponentGizmo(surface, componentId);
+}
+
+function createSphereWalkableSurfaceGizmo(collider, componentId) {
+    // Walk mode resolves a sphere against its curved upper hemisphere, so show
+    // that surface rather than an inaccurate flat cap.
+    const source = new THREE.SphereGeometry(
+        Math.max(0.001, collider.radius),
+        24,
+        8,
+        0,
+        Math.PI * 2,
+        0,
+        Math.PI / 2
+    );
+    const geometry = new THREE.WireframeGeometry(source);
+    source.dispose();
+    const surface = new THREE.LineSegments(
+        geometry,
+        helperMaterial(WALKABLE_GIZMO_COLOR, 0.92)
+    );
+    surface.userData.walkColliderGizmoRole = 'walkable-surface';
+    return tagComponentGizmo(surface, componentId);
+}
+
+export function createWalkColliderGizmo(collider, componentId = null) {
+    const root = new THREE.Group();
+    root.name = `grid-walk-collider-gizmo:${componentId || 'unknown'}`;
+
+    if (collider.solid || !collider.walkable) {
+        const bounds = collider.shape === 'sphere'
+            ? createWireSphereGizmo({
+                radius: collider.radius,
+                color: collider.solid ? SOLID_GIZMO_COLOR : INACTIVE_GIZMO_COLOR,
+                opacity: collider.solid ? 0.82 : 0.5,
+                componentId
+            })
+            : createWireBoxGizmo({
+                width: collider.halfSize.x * 2,
+                height: collider.halfSize.y * 2,
+                depth: collider.halfSize.z * 2,
+                color: collider.solid ? SOLID_GIZMO_COLOR : INACTIVE_GIZMO_COLOR,
+                opacity: collider.solid ? 0.82 : 0.5,
+                componentId
+            });
+        bounds.userData.walkColliderGizmoRole = collider.solid ? 'solid-bounds' : 'inactive-bounds';
+        root.add(bounds);
+    }
+
+    if (collider.walkable) {
+        root.add(collider.shape === 'sphere'
+            ? createSphereWalkableSurfaceGizmo(collider, componentId)
+            : createBoxWalkableSurfaceGizmo(collider, componentId));
+    }
+
+    root.userData.walkColliderGizmo = true;
+    root.userData.walkColliderShape = collider.shape;
+    return tagComponentGizmo(root, componentId);
+}
+
 /**
  * Build a conservative world-space AABB (or scaled sphere) from the object's
  * current visual root. Rotated boxes remain deterministic by enclosing the
- * rotated local box; no debug mesh is created, so picking is unaffected.
+ * rotated local box. Optional editor visualization is built separately from
+ * this renderer-free record and remains non-pickable.
  */
 export function computeObjectWalkCollider(object, component = {}) {
     const properties = localProperties(component);
@@ -119,6 +222,9 @@ export class ColliderWalkableComponentRuntime {
         this.lastSnapshot = null;
         this.registeredSceneApi = null;
         this.registeredSceneToken = null;
+        this.colliderGizmo = null;
+        this.lastGizmoSnapshot = null;
+        this.gizmoPosition = new THREE.Vector3();
     }
 
     start() {
@@ -141,7 +247,10 @@ export class ColliderWalkableComponentRuntime {
 
     _sync(force) {
         if (this.destroyed) return false;
-        const collider = computeObjectWalkCollider(this.object, this.context.getComponent());
+        const component = this.context.getComponent();
+        const collider = computeObjectWalkCollider(this.object, component);
+        this._updateGizmo(collider, component);
+        this._syncGizmoWorldTransform(collider);
         const snapshot = JSON.stringify(collider);
         const sceneApi = this._sceneApi();
         if (!sceneApi?.updateWalkCollider) {
@@ -169,6 +278,33 @@ export class ColliderWalkableComponentRuntime {
         return true;
     }
 
+    _updateGizmo(collider, component = this.context.getComponent()) {
+        const showGizmo = component?.properties?.showGizmo === true;
+        const geometrySnapshot = JSON.stringify({
+            showGizmo,
+            shape: collider.shape,
+            solid: collider.solid,
+            walkable: collider.walkable,
+            radius: collider.radius,
+            halfSize: collider.halfSize
+        });
+        if (geometrySnapshot === this.lastGizmoSnapshot) return;
+        this.lastGizmoSnapshot = geometrySnapshot;
+        disposeComponentGizmo(this.colliderGizmo);
+        this.colliderGizmo = null;
+        if (!showGizmo || this.destroyed || !this.object?.mesh?.add) return;
+        this.colliderGizmo = createWalkColliderGizmo(collider, component?.id);
+        this.object.mesh.add(this.colliderGizmo);
+    }
+
+    _syncGizmoWorldTransform(collider) {
+        if (!this.colliderGizmo || !this.object?.mesh) return;
+        this.gizmoPosition.set(collider.center.x, collider.center.y, collider.center.z);
+        syncComponentGizmoWorldTransform(this.colliderGizmo, this.object.mesh, {
+            position: this.gizmoPosition
+        });
+    }
+
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
@@ -180,6 +316,9 @@ export class ColliderWalkableComponentRuntime {
         this.registeredSceneApi = null;
         this.registeredSceneToken = null;
         this.lastSnapshot = null;
+        disposeComponentGizmo(this.colliderGizmo);
+        this.colliderGizmo = null;
+        this.lastGizmoSnapshot = null;
     }
 }
 
@@ -196,6 +335,7 @@ export function createColliderWalkableComponentDefinition() {
             shape: 'box',
             solid: true,
             walkable: true,
+            showGizmo: false,
             sizeX: 1,
             sizeY: 1,
             sizeZ: 1,
@@ -220,6 +360,10 @@ export function createColliderWalkableComponentDefinition() {
             walkable: {
                 type: 'boolean', label: 'Walkable top',
                 description: 'Allows Walk Mode to land on and stand on the upper surface.'
+            },
+            showGizmo: {
+                type: 'boolean', label: 'Show collision visualization',
+                description: 'Shows solid bounds in pink and walkable surfaces in green. The helper is visual only and cannot be selected.'
             },
             sizeX: {
                 type: 'number', label: 'Width', min: 0.01, max: MAX_DIMENSION, step: 0.1,
