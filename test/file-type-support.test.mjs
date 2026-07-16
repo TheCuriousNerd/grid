@@ -211,14 +211,24 @@ test('new direct model imports use Auto while world rotation remains zero', asyn
     assert.equal(Object.prototype.hasOwnProperty.call(spawnedData, 'rotation'), false);
 });
 
-test('expanded folders preserve model axes, playback metadata, and movement locks', async () => {
+test('expanded folders preserve shared toggles, model axes, and playback metadata', async () => {
     const spawned = [];
     const directory = Object.create(DirectoryEntity.prototype);
     directory.id = 'folder-1';
     directory.data = { owner: 'owner' };
     directory.position = new THREE.Vector3();
     directory.children = [
-        { cid: 'new', name: 'new.obj', mimeType: 'model/obj', modelUpAxis: 'auto' },
+        {
+            cid: 'new',
+            name: 'new.obj',
+            mimeType: 'model/obj',
+            modelUpAxis: 'auto',
+            animate: true,
+            rotate: true,
+            bob: false,
+            showNameTag: false,
+            showModel: false
+        },
         { cid: 'legacy', name: 'old.obj', mimeType: 'model/obj' },
         {
             cid: 'video',
@@ -246,6 +256,11 @@ test('expanded folders preserve model axes, playback metadata, and movement lock
 
     await directory.spawnChildren();
     assert.equal(spawned[0].data.modelUpAxis, 'auto');
+    assert.equal(spawned[0].data.animate, true);
+    assert.equal(spawned[0].data.rotate, true);
+    assert.equal(spawned[0].data.bob, false);
+    assert.equal(spawned[0].data.showNameTag, false);
+    assert.equal(spawned[0].data.showModel, false);
     assert.equal(Object.prototype.hasOwnProperty.call(spawned[0].data, 'rotation'), false);
     assert.equal(spawned[1].data.modelUpAxis, 'auto');
     assert.equal(directory.children[1].modelUpAxis, 'auto');

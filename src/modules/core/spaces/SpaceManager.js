@@ -1335,7 +1335,7 @@ export class SpaceManager {
 
     // Called after an entity's transform was changed locally (e.g. move tool)
     // so the change is persisted and synced.
-    _entityPropertyPatch(entity, { includeComponents = true } = {}) {
+    _entityPropertyPatch(entity, { includeComponents = true, propertyOverrides = null } = {}) {
         const patch = {};
         if (includeComponents && Array.isArray(entity?.data?.components)) {
             patch.components = this._cloneComponentRecords(entity.data.components, []);
@@ -1383,6 +1383,12 @@ export class SpaceManager {
             }
             if (Object.prototype.hasOwnProperty.call(entity.data || {}, 'showModel')) {
                 patch.showModel = entity.data.showModel !== false;
+            }
+        }
+
+        if (propertyOverrides && typeof propertyOverrides === 'object') {
+            for (const [key, value] of Object.entries(propertyOverrides)) {
+                if (value !== undefined) patch[key] = value;
             }
         }
 
@@ -1527,7 +1533,8 @@ export class SpaceManager {
             rotation: { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z },
             scale: { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z },
             properties: this._entityPropertyPatch(entity, {
-                includeComponents: options.components === true
+                includeComponents: options.components === true,
+                propertyOverrides: options.propertyOverrides
             })
         };
 

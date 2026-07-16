@@ -1269,6 +1269,27 @@ test('shared visual toggles travel with transform property patches', async () =>
     assert.equal(modelUpdates, 1);
 });
 
+test('property overrides sync implicit defaults without changing local entity data', () => {
+    const harness = createHarness();
+    const cube = makeEntity('implicit-toggle-cube', 'core:cube');
+    harness.addEntity(cube);
+
+    let outgoing = null;
+    harness.manager._broadcastEntityDelta = (action, payload) => {
+        outgoing = { action, payload: clone(payload) };
+    };
+    harness.manager.commitEntityTransform(cube.id, {
+        propertyOverrides: { animate: false, movementLocked: false }
+    });
+
+    assert.equal(Object.prototype.hasOwnProperty.call(cube.data, 'animate'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(cube.data, 'movementLocked'), false);
+    assert.deepEqual(outgoing.payload.properties, {
+        animate: false,
+        movementLocked: false
+    });
+});
+
 test('video autoplay property patches persist and only reapply on transitions', async () => {
     const harness = createHarness();
     const video = makeEntity('autoplay-video', 'core:file', {

@@ -1995,11 +1995,8 @@ export class WorldInteractions {
             : null;
         const meta = parent?.children?.find?.((child) => child.cid === entity.data.childId);
         if (meta) {
-            if (!snapshot.hasValue || Object.is(snapshot.value === true, definition.defaultValue)) {
-                delete meta[definition.key];
-            } else {
-                meta[definition.key] = snapshot.value === true;
-            }
+            if (snapshot.hasValue) meta[definition.key] = snapshot.value === true;
+            else delete meta[definition.key];
             parent._commitRoot?.();
             this.grid.modules.emit?.('entity:changed', {
                 id: entity.id,
@@ -2009,7 +2006,12 @@ export class WorldInteractions {
             return;
         }
 
-        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        const propertyOverrides = snapshot.hasValue
+            ? undefined
+            : { [definition.key]: definition.defaultValue };
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id, {
+            propertyOverrides
+        });
     }
 
     _applySharedToggleRuntime(entity, key) {
