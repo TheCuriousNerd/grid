@@ -515,6 +515,104 @@ test('open Properties windows refresh movement lock changes from menus and peers
     interactions.destroy();
 });
 
+test('Properties visibility buttons stay available across tabs and synchronize every copy', async (t) => {
+    const object = makeEntity('visibility-object', 'core:cube', {
+        name: 'Visibility Object',
+        owner: 'local-user'
+    });
+    object.position = new THREE.Vector3();
+    object.rotation = new THREE.Euler();
+    object.scale = new THREE.Vector3(1, 1, 1);
+    object.mesh = new THREE.Group();
+    object.applyVisibility = function applyVisibility(layerVisible = true) {
+        this.mesh.visible = layerVisible === true && this.data.visible !== false;
+        return true;
+    };
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const commits = [];
+    const spacesApi = harness.modulesById.get('core.spaces').api;
+    spacesApi.refreshEntityVisibility = (id) => {
+        if (id !== object.id) return false;
+        return object.applyVisibility(true);
+    };
+    spacesApi.commitEntityTransform = (id, options) => commits.push({ id, options });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.init();
+    const createInspector = (tab) => {
+        const params = { entityId: object.id, tab };
+        return harness.windowManager.create({
+            ...interactions._buildPropertiesOptions(object.id, tab, params),
+            kind: 'entity-properties',
+            params
+        });
+    };
+    const primary = createInspector('Properties');
+    const duplicate = createInspector('Info');
+    const button = (win) => win.content.querySelector('.entity-properties-visibility-toggle');
+
+    assert.equal(button(primary).textContent, '👁 Hide object');
+    assert.equal(button(primary).dataset.visible, 'true');
+    assert.equal(button(duplicate).textContent, '👁 Hide object',
+        'Info entry points retain the visibility control');
+    duplicate.setTab('Components');
+    assert.equal(button(duplicate).textContent, '👁 Hide object',
+        'the visibility control stays outside the active tab pane');
+    duplicate.setTab('Info');
+
+    button(primary).dispatch('click');
+    assert.equal(object.data.visible, false);
+    assert.equal(object.mesh.visible, false);
+    assert.equal(button(primary).textContent, '👁 Show object');
+    assert.equal(button(duplicate).textContent, '👁 Show object');
+    assert.deepEqual(commits, [{
+        id: object.id,
+        options: { propertyOverrides: undefined }
+    }]);
+    assert.equal(interactions.history.undoStack.at(-1).label, 'mass edit visible');
+
+    await interactions.history.undo();
+    assert.equal(Object.prototype.hasOwnProperty.call(object.data, 'visible'), false,
+        'undo restores the implicit visible default');
+    assert.equal(object.mesh.visible, true);
+    assert.equal(button(primary).textContent, '👁 Hide object');
+    assert.equal(button(duplicate).textContent, '👁 Hide object');
+    assert.deepEqual(commits.at(-1), {
+        id: object.id,
+        options: { propertyOverrides: { visible: true } }
+    });
+
+    object.data.visible = false;
+    object.applyVisibility(true);
+    harness.grid.modules.emit('entity:changed', {
+        id: object.id,
+        entity: object,
+        reason: 'remote-visibility'
+    });
+    assert.equal(button(primary).textContent, '👁 Show object');
+    assert.equal(button(duplicate).textContent, '👁 Show object',
+        'peer visibility updates refresh non-Properties tabs too');
+
+    harness.modulesById.set('core.permissions', { api: { can: () => false } });
+    const readOnly = createInspector('Info');
+    assert.equal(button(readOnly).textContent, '👁 Show object');
+    assert.equal(button(readOnly).disabled, true);
+    assert.match(button(readOnly).title, /do not have permission/);
+    button(readOnly).dispatch('click');
+    assert.equal(object.data.visible, false,
+        'the mutation path still defends against direct disabled-button invocation');
+
+    primary.close();
+    duplicate.close();
+    readOnly.close();
+    interactions.destroy();
+});
+
 test('a pinned Properties window shows unavailable state and reconnects on same-ID respawn', (t) => {
     const object = makeEntity('returning-object', 'core:cube', { name: 'Returning Object' });
     object.position = new THREE.Vector3();
@@ -543,7 +641,8 @@ test('a pinned Properties window shows unavailable state and reconnects on same-
     harness.state.entities = [object];
     harness.grid.modules.emit('entity:spawned', { entity: object });
     assert.equal(win.title, 'Properties — Returning Object');
-    assert.equal(win.content.querySelectorAll('button')[0]?.textContent, 'Properties');
+    assert.equal(win.content.querySelectorAll('button')
+        .find((button) => button.textContent === 'Properties')?.textContent, 'Properties');
 
     object.data.name = 'Renamed Object';
     harness.grid.modules.emit('entity:changed', { id: object.id, entity: object });
@@ -636,7 +735,7 @@ test('multi-selection context menu opens an undoable shared-toggle inspector', a
         win.content.children
             .map((candidate) => candidate.children[1]?.children[0]?.textContent)
             .filter(Boolean),
-        ['Lock movement', 'Spinner', 'Rotate Y', 'Bobbing'],
+        ['Visible', 'Lock movement', 'Spinner', 'Rotate Y', 'Bobbing'],
         'only toggles exposed by every selected object are shown'
     );
 
@@ -840,6 +939,106 @@ test('object editing actions live in a keyboard-navigable Edit submenu', (t) => 
         ['Clone', object.id],
         ['Rename', object.id, 44, 55]
     ]);
+});
+
+test('an enabled Resizable component adds a permission-gated Resize action', (t) => {
+    const object = makeEntity('resizable-screen', 'core:cube', {
+        name: 'Resizable Screen'
+    });
+    object.data.components = [{
+        id: 'resize-component',
+        type: 'resizable',
+        version: 1,
+        enabled: true,
+        properties: { resizeMode: 'proportional', minScale: 0.05, maxScale: 1000 }
+    }];
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    const policy = {
+        componentId: 'resize-component',
+        resizeMode: 'proportional',
+        minScale: 0.05,
+        maxScale: 1000
+    };
+    harness.modulesById.set('core.components', { api: {
+        getResizePolicy: () => policy
+    } });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const invoked = [];
+    interactions._beginResize = (entity, componentId) => {
+        invoked.push([entity.id, componentId]);
+        return true;
+    };
+
+    interactions._onEntityRightClick({
+        entityId: object.id,
+        screenX: 10,
+        screenY: 20,
+        source: 'world'
+    });
+    const edit = harness.contextMenus.at(-1).items.find((item) => item.label === 'Edit');
+    assert.deepEqual(edit.submenu.slice(0, 4).map((item) => item.label), [
+        'Move', 'Rotate', 'Resize', 'Free Transform'
+    ]);
+    const resize = edit.submenu.find((item) => item.label === 'Resize');
+    assert.equal(resize.disabled, false);
+    resize.action();
+    assert.deepEqual(invoked, [[object.id, 'resize-component']]);
+
+    harness.modulesById.set('core.permissions', { api: { can: () => false } });
+    interactions._onEntityRightClick({
+        entityId: object.id,
+        screenX: 10,
+        screenY: 20,
+        source: 'world'
+    });
+    const deniedEdit = harness.contextMenus.at(-1).items.find((item) => item.label === 'Edit');
+    assert.equal(deniedEdit.submenu.find((item) => item.label === 'Resize').disabled, true);
+});
+
+test('Resize rechecks capability and permission and cancels an active drag when it changes', (t) => {
+    const object = makeEntity('resize-guard', 'core:cube', { name: 'Resize Guard' });
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    const policy = {
+        componentId: 'resize-guard-component',
+        resizeMode: 'proportional',
+        minScale: 0.05,
+        maxScale: 1000
+    };
+    let livePolicy = policy;
+    harness.modulesById.set('core.components', { api: {
+        getResizePolicy: () => livePolicy
+    } });
+    harness.modulesById.set('core.permissions', { api: { can: () => false } });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    assert.equal(interactions._beginResize(object, policy.componentId), false,
+        'direct invocation cannot bypass object-modify permission');
+    harness.modulesById.set('core.permissions', { api: { can: () => true } });
+    livePolicy = null;
+    assert.equal(interactions._beginResize(object, policy.componentId), false,
+        'a stale menu cannot use a disabled or removed component');
+
+    const ended = [];
+    interactions.freeTransform = {
+        entity: object,
+        resizeOnly: true,
+        resizePolicy: policy
+    };
+    interactions._endFreeTransform = (options) => ended.push(options);
+    livePolicy = { ...policy };
+    interactions._endResizeIfCapabilityChanged(object.id);
+    assert.deepEqual(ended, []);
+    livePolicy = { ...policy, resizeMode: 'free' };
+    interactions._endResizeIfCapabilityChanged(object.id);
+    assert.deepEqual(ended, [{ cancelActive: true }]);
 });
 
 test('Edit submenu preserves per-action permission disabled states', (t) => {
@@ -2265,6 +2464,96 @@ test('file rows display their known size and expose file-size sorting in View', 
     assert.equal(harness.storageWrites.at(-1).value.sortBy, 'size');
     assert.equal(root.querySelector('.objects-menu-summary-scope').textContent,
         'objects + other · file size ↑');
+});
+
+test('object rows expose a leading movement padlock that uses the shared commit path', async (t) => {
+    const object = makeEntity('lock-from-list', 'core:cube', {
+        name: 'Lock from list',
+        owner: 'local-user'
+    });
+    object.data.movementLocked = false;
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => {
+        commits.push(id);
+    };
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    harness.modulesById.get('core.ui').worldInteractions = interactions;
+
+    const first = harness.menu._buildOptions().content;
+    const second = harness.menu._buildOptions().content;
+    harness.document.body.append(first, second);
+    const firstRow = first.querySelector('.objects-menu-row');
+    const firstLock = firstRow.querySelector('.objects-menu-row-lock');
+    const secondLock = second.querySelector('.objects-menu-row-lock');
+
+    assert.equal(firstRow.children[0], firstLock,
+        'the padlock is the first row control');
+    assert.equal(firstRow.children[1].className, 'objects-menu-row-icon',
+        'the type icon follows the padlock');
+    assert.equal(firstLock.dataset.locked, 'false');
+    assert.equal(firstLock.getAttribute('aria-pressed'), 'false');
+    assert.equal(firstLock.getAttribute('aria-label'),
+        'Lock drag movement for Lock from list');
+
+    firstLock.dispatch('click');
+    assert.equal(object.data.movementLocked, true);
+    assert.deepEqual(commits, [object.id]);
+    assert.equal(firstLock.dataset.locked, 'true');
+    assert.equal(secondLock.dataset.locked, 'true',
+        'desktop and placed copies update together');
+    assert.equal(firstLock.getAttribute('aria-label'),
+        'Unlock drag movement for Lock from list');
+
+    firstLock.focus();
+    object.data.movementLocked = false;
+    harness.grid.modules.emit('entity:changed', {
+        id: object.id,
+        entity: object,
+        reason: 'remote-transform'
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    const refreshedLock = first.querySelector('.objects-menu-row-lock');
+    assert.notEqual(refreshedLock, firstLock);
+    assert.equal(refreshedLock.dataset.locked, 'false');
+    assert.equal(harness.document.activeElement, refreshedLock,
+        'a peer-driven refresh preserves focus on the padlock');
+});
+
+test('movement padlocks expose state without bypassing modify permissions', (t) => {
+    const object = makeEntity('read-only-lock', 'core:cube', {
+        name: 'Read-only lock',
+        owner: 'remote-user'
+    });
+    object.data.movementLocked = true;
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    let commits = 0;
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = () => { commits++; };
+    harness.modulesById.set('core.permissions', {
+        api: { can: () => false }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    harness.modulesById.get('core.ui').worldInteractions = interactions;
+
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+    const lock = root.querySelector('.objects-menu-row-lock');
+    assert.equal(lock.dataset.locked, 'true');
+    assert.equal(lock.disabled, true);
+    assert.match(lock.title, /do not have permission/);
+
+    lock.dispatch('click');
+    assert.equal(object.data.movementLocked, true);
+    assert.equal(commits, 0);
 });
 
 test('tag chips filter their own hierarchy and row actions reuse the entity context event', (t) => {

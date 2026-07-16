@@ -22,6 +22,56 @@ import {
 } from '../FileTypeSupport.js';
 
 const INLINE_IMAGE_PREVIEW_MAX_BYTES = 64 * 1024 * 1024;
+export const WORLD_IMAGE_PREVIEW_MAX_DIMENSION = 2048;
+export const WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION = 1024;
+
+const FRAME_UPDATED_IMAGE_MIME_TYPES = new Set([
+    'image/apng',
+    'image/avif',
+    'image/avif-sequence',
+    'image/gif',
+    'image/png',
+    'image/webp'
+]);
+
+export function constrainImagePreviewDimensions(width, height, maxDimension = WORLD_IMAGE_PREVIEW_MAX_DIMENSION) {
+    const sourceWidth = Math.max(1, Math.round(Number(width) || 1));
+    const sourceHeight = Math.max(1, Math.round(Number(height) || 1));
+    const limit = Math.max(1, Math.round(Number(maxDimension) || WORLD_IMAGE_PREVIEW_MAX_DIMENSION));
+    const scale = Math.min(1, limit / Math.max(sourceWidth, sourceHeight));
+    return {
+        width: Math.max(1, Math.round(sourceWidth * scale)),
+        height: Math.max(1, Math.round(sourceHeight * scale))
+    };
+}
+
+function imageMayNeedFrameUpdates(mimeType, name) {
+    const resolved = resolveMimeType(mimeType, name);
+    const extension = String(name || '').toLowerCase().match(/\.([a-z0-9]+)(?:[?#].*)?$/)?.[1] || '';
+    return FRAME_UPDATED_IMAGE_MIME_TYPES.has(resolved)
+        || ['apng', 'avif', 'avifs', 'gif', 'png', 'webp'].includes(extension);
+}
+
+function createBoundedImageTexture(texture, maxDimension, documentRef = globalThis.document) {
+    const image = texture?.image;
+    const sourceWidth = image?.naturalWidth || image?.videoWidth || image?.width || 0;
+    const sourceHeight = image?.naturalHeight || image?.videoHeight || image?.height || 0;
+    const size = constrainImagePreviewDimensions(sourceWidth, sourceHeight, maxDimension);
+    if (!image || !sourceWidth || !sourceHeight
+        || (size.width === sourceWidth && size.height === sourceHeight)
+        || !documentRef?.createElement) return texture;
+
+    const canvas = documentRef.createElement('canvas');
+    canvas.width = size.width;
+    canvas.height = size.height;
+    const context = canvas.getContext?.('2d');
+    if (!context) return texture;
+    context.drawImage(image, 0, 0, size.width, size.height);
+    const bounded = new THREE.CanvasTexture(canvas);
+    bounded.colorSpace = THREE.SRGBColorSpace;
+    texture.dispose();
+    return bounded;
+}
 function modelPreviewLimit(files, override = undefined) {
     return resolveModelPreviewLimit(override ?? files?.api?.getModelPreviewLimitBytes?.());
 }
@@ -406,6 +456,10 @@ export class FileEntity extends Entity {
             side: THREE.DoubleSide,
             transparent: true
         });
+        // Three renders transparent double-sided materials in two passes by
+        // default. A flat image plane needs only one, so this halves its draw
+        // submissions without changing the visible front/back behavior.
+        imageMaterial.forceSinglePass = true;
         this.imagePlane = new THREE.Mesh(imageGeometry, imageMaterial);
         this.imagePlane.position.z = 0.03;
         group.add(this.imagePlane);
@@ -439,7 +493,12 @@ export class FileEntity extends Entity {
             if (!url || this._destroyed || !this.imagePlane) return;
 
             let previewBlob = blob;
-            if (!previewBlob && isGifType(this.data.mimeType, this.data.name)) {
+            // A restored image can have an HTTP blob URL without a memory
+            // Blob. Inspect formats that may animate before deciding whether
+            // they need frame uploads; treating every persisted WebP as
+            // animated would otherwise re-upload a large static texture on
+            // every renderer frame.
+            if (!previewBlob && imageMayNeedFrameUpdates(this.data.mimeType, this.data.name)) {
                 previewBlob = await files.api.ensureBlob?.(this.id, {
                     hash: this.data.hash,
                     mimeType: this.data.mimeType
@@ -452,12 +511,12 @@ export class FileEntity extends Entity {
                 url = URL.createObjectURL(previewBlob);
                 this._previewObjectUrl = url;
             }
-            const animationCheck = blob
-                ? imageNeedsFrameUpdates(blob, {
+            const animationCheck = previewBlob
+                ? imageNeedsFrameUpdates(previewBlob, {
                     mimeType: this.data.mimeType,
                     name: this.data.name
                 }).catch(() => false)
-                : Promise.resolve(/(?:gif|webp)/i.test(this.data.mimeType || this.data.name || ''));
+                : Promise.resolve(isGifType(this.data.mimeType, this.data.name));
 
             texture = await new Promise((resolve, reject) => {
                 this._pendingPreviewTexture = new THREE.TextureLoader().load(
@@ -480,16 +539,24 @@ export class FileEntity extends Entity {
 
                 // A detached HTMLImageElement is allowed to stop advancing in
                 // Chromium even though a viewer <img> continues to animate.
-                // Decode GIF frames explicitly into a canvas-backed texture
-                // for the world mesh. ImageDecoder is available in Grid's
-                // supported Chromium runtimes; the DOM source is a fallback.
-                if (isGifType(this.data.mimeType, this.data.name)) {
-                    const worldTexture = await this._createAnimatedWorldTexture(texture.image, previewBlob);
-                    if (worldTexture) {
-                        texture.dispose();
-                        texture = worldTexture;
-                    }
+                // Decode frames into a size-bounded canvas texture for the
+                // world mesh. This also prevents animated image uploads from
+                // scaling with an arbitrarily large source resolution.
+                const worldTexture = await this._createAnimatedWorldTexture(texture.image, previewBlob);
+                if (worldTexture) {
+                    texture.dispose();
+                    texture = worldTexture;
+                    if (this._animatedImageDecoder) keepObjectUrl = false;
                 }
+            } else {
+                const rendererLimit = Number(this.grid?.modules?.get('core.scene')
+                    ?.renderer?.capabilities?.maxTextureSize);
+                texture = createBoundedImageTexture(
+                    texture,
+                    Number.isFinite(rendererLimit)
+                        ? Math.min(WORLD_IMAGE_PREVIEW_MAX_DIMENSION, rendererLimit)
+                        : WORLD_IMAGE_PREVIEW_MAX_DIMENSION
+                );
             }
 
             this._previewTexture = texture;
@@ -572,15 +639,27 @@ export class FileEntity extends Entity {
         const documentRef = globalThis.document;
         if (!width || !height || !documentRef?.createElement) return null;
 
+        const rendererLimit = Number(this.grid?.modules?.get('core.scene')
+            ?.renderer?.capabilities?.maxTextureSize);
+        const size = constrainImagePreviewDimensions(
+            width,
+            height,
+            Number.isFinite(rendererLimit)
+                ? Math.min(WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION, rendererLimit)
+                : WORLD_ANIMATED_IMAGE_PREVIEW_MAX_DIMENSION
+        );
         const canvas = documentRef.createElement('canvas');
-        canvas.width = width;
-        canvas.height = height;
+        canvas.width = size.width;
+        canvas.height = size.height;
         const context = canvas.getContext('2d');
         if (!context) return null;
-        context.drawImage(image, 0, 0, width, height);
+        context.drawImage(image, 0, 0, size.width, size.height);
 
         const Decoder = globalThis.ImageDecoder;
-        if (Decoder && blob?.arrayBuffer) {
+        // GIF loop behavior is an authored Grid property, so decode those
+        // frames explicitly. Other animated browser formats keep their native
+        // repetition semantics through the mounted HTML image fallback below.
+        if (Decoder && blob?.arrayBuffer && isGifType(this.data.mimeType, this.data.name)) {
             let decoder = null;
             try {
                 decoder = new Decoder({
@@ -596,7 +675,7 @@ export class FileEntity extends Entity {
                         decoder.close();
                         return null;
                     }
-                    context.drawImage(result.image, 0, 0, width, height);
+                    context.drawImage(result.image, 0, 0, size.width, size.height);
                     this._animatedImageDecoder = decoder;
                     this._animatedImageFrameCount = track.frameCount;
                     this._animatedImageFrameIndex = 0;
@@ -621,11 +700,13 @@ export class FileEntity extends Entity {
         texture.magFilter = THREE.LinearFilter;
         texture.colorSpace = THREE.SRGBColorSpace;
 
-        this._animatedImageSource = image;
         this._animatedImageCanvas = canvas;
         this._animatedImageContext = context;
         this._animatedImageElapsed = 0;
-        if (!this._animatedImageDecoder) this._mountAnimatedImageSource(image);
+        if (!this._animatedImageDecoder) {
+            this._animatedImageSource = image;
+            this._mountAnimatedImageSource(image);
+        }
         return texture;
     }
 
@@ -1105,7 +1186,12 @@ export class FileEntity extends Entity {
             ) || null;
         }
         if (this.bezelMesh) this.bezelMesh.visible = this.bezelVisible();
-        if (surface?.material) surface.material.side = THREE.DoubleSide;
+        if (surface?.material) {
+            surface.material.side = THREE.DoubleSide;
+            // Adopt the single-pass optimization for live image entities that
+            // survived a core.files hot reload.
+            surface.material.forceSinglePass = true;
+        }
         this.nameTag?.refreshBounds?.(this.mesh);
     }
 

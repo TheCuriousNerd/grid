@@ -13,6 +13,11 @@ import {
     sanitizeCurve,
     sanitizeGradient
 } from '../components/PropertyValues.js';
+import {
+    parseComponentClipboardPayload,
+    readComponentClipboard,
+    storeComponentClipboard
+} from '../components/ComponentClipboard.js';
 import { getEntityDisplayName } from '../console/CommandUtils.js';
 
 const ACTION_TYPES = [
@@ -279,6 +284,7 @@ export class ComponentEditor {
             .component-editor { display:flex;flex-direction:column;gap:10px;color:#e5e7eb;font:12px/1.4 Inter,system-ui,sans-serif; }
             .ce-intro { color:#94a3b8;background:rgba(99,102,241,.08);border:1px solid rgba(99,102,241,.2);border-radius:8px;padding:8px 10px; }
             .ce-toolbar { display:flex;align-items:center;justify-content:space-between;gap:8px; }
+            .ce-toolbar-actions { display:flex;align-items:center;gap:6px; }
             .ce-summary { color:#94a3b8;font-size:11px; }
             .ce-btn { border:1px solid rgba(255,255,255,.16);border-radius:6px;background:rgba(255,255,255,.08);color:#e5e7eb;padding:5px 9px;font:inherit;cursor:pointer; }
             .ce-btn:hover:not(:disabled) { background:rgba(99,102,241,.24);border-color:rgba(129,140,248,.5); }
@@ -521,7 +527,25 @@ export class ComponentEditor {
             this.addOpen = !this.addOpen;
             this.render();
         });
-        toolbar.append(summary, add);
+        const paste = document.createElement('button');
+        paste.className = 'ce-btn';
+        paste.type = 'button';
+        paste.textContent = 'Paste';
+        paste.disabled = this.readOnly;
+        paste.title = 'Paste the last copied Grid component';
+        paste.setAttribute('aria-label', 'Paste component');
+        paste.addEventListener('click', () => {
+            void this._mutate(async () => {
+                const payload = await this._readClipboardPayload();
+                const created = await this._api().pasteComponent(this.target, payload);
+                if (created?.id) this.expanded.add(created.id);
+                return created;
+            }, 'Component pasted');
+        });
+        const actions = document.createElement('div');
+        actions.className = 'ce-toolbar-actions';
+        actions.append(paste, add);
+        toolbar.append(summary, actions);
         fragment.appendChild(toolbar);
 
         const editorError = this.inlineError || this.mutationError;
@@ -778,6 +802,17 @@ export class ComponentEditor {
         enabledText.textContent = 'On';
         enabled.append(enabledBox, enabledText);
 
+        const copy = document.createElement('button');
+        copy.className = 'ce-btn';
+        copy.type = 'button';
+        copy.textContent = 'Copy';
+        copy.disabled = !stableId;
+        copy.title = stableId
+            ? `Copy ${name.textContent}`
+            : 'Only components with a unique stable ID can be copied.';
+        copy.setAttribute('aria-label', `Copy ${name.textContent}`);
+        copy.addEventListener('click', () => this._copyComponent(component, name.textContent));
+
         const remove = document.createElement('button');
         remove.className = 'ce-btn danger';
         remove.type = 'button';
@@ -804,7 +839,7 @@ export class ComponentEditor {
                 () => this._api().removeComponent(this.target, component.id),
                 `Removed ${name.textContent}`);
         });
-        head.append(drag, expand, title, enabled, remove);
+        head.append(drag, expand, title, enabled, copy, remove);
         card.appendChild(head);
 
         if (!expanded) return card;
@@ -2610,5 +2645,44 @@ export class ComponentEditor {
                 break;
             }
         }
+    }
+
+    _copyComponent(component, displayName) {
+        try {
+            const payload = storeComponentClipboard(component);
+            const text = JSON.stringify(payload, null, 2);
+            try {
+                const write = globalThis.navigator?.clipboard?.writeText?.(text);
+                if (write && typeof write.catch === 'function') write.catch(() => {});
+            } catch {
+                // The in-app clipboard remains available when browser or
+                // Electron system-clipboard permission is denied.
+            }
+            this.mutationError = null;
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `${displayName || 'Component'} copied`,
+                1800
+            );
+        } catch (error) {
+            this.mutationError = error?.message || 'The component could not be copied.';
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(this.mutationError, 3000);
+            this.render();
+        }
+    }
+
+    async _readClipboardPayload() {
+        const inApp = readComponentClipboard();
+        if (inApp) return inApp;
+        const readText = globalThis.navigator?.clipboard?.readText;
+        if (typeof readText !== 'function') {
+            throw new Error('Copy a component in Grid before pasting it.');
+        }
+        let text;
+        try {
+            text = await readText.call(globalThis.navigator.clipboard);
+        } catch {
+            throw new Error('Clipboard access was denied. Copy a component in Grid first.');
+        }
+        return parseComponentClipboardPayload(text);
     }
 }

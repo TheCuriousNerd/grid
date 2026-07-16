@@ -121,6 +121,17 @@ export class Entity {
         return changed;
     }
 
+    /**
+     * Combine the space/layer visibility owned by SpaceManager with the
+     * object's authored visibility. Keeping both inputs at the entity root
+     * means late-added component visuals inherit the same hidden state.
+     */
+    applyVisibility(layerVisible = true) {
+        if (!this.mesh) return false;
+        this.mesh.visible = layerVisible === true && this.data?.visible !== false;
+        return true;
+    }
+
     // Scene hover (mouse over the entity or its name tag): reveal the full
     // name on truncated tags. Subclasses can override for extra behavior.
     onHoverStart() {

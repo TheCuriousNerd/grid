@@ -1,5 +1,9 @@
 import * as THREE from 'three';
 import { splitSerializedColor } from '../../../../core/color.js';
+import {
+    captureBaseVisualMaterials,
+    setBaseVisualReplacement
+} from './baseVisualReplacement.js';
 import { mediaPlaybackState, seekMediaElement } from './mediaPlayback.js';
 
 const IMAGE_EXTENSIONS = new Set([
@@ -8,6 +12,9 @@ const IMAGE_EXTENSIONS = new Set([
 const VIDEO_EXTENSIONS = new Set([
     'm4v', 'mov', 'mp4', 'ogv', 'webm'
 ]);
+export const MEDIA_SCREEN_MAX_TEXTURE_DIMENSION = 2048;
+const WEB_OCCLUSION_INTERVAL_SECONDS = 0.1;
+const WEB_OCCLUSION_EPSILON = 0.001;
 
 function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
     const numeric = value === null || (typeof value === 'string' && value.trim() === '')
@@ -27,6 +34,23 @@ export function classifyMediaScreenAsset(asset = {}) {
     if (mime.startsWith('video/') || VIDEO_EXTENSIONS.has(ext)) return 'video';
     if (mime.startsWith('image/') || IMAGE_EXTENSIONS.has(ext)) return 'image';
     return null;
+}
+
+export function fitMediaScreenTextureSize(
+    sourceWidth,
+    sourceHeight,
+    maxDimension = MEDIA_SCREEN_MAX_TEXTURE_DIMENSION
+) {
+    const width = Math.max(1, Math.round(finiteNumber(sourceWidth, 1, 1)));
+    const height = Math.max(1, Math.round(finiteNumber(sourceHeight, 1, 1)));
+    const limit = Math.max(1, Math.round(finiteNumber(
+        maxDimension, MEDIA_SCREEN_MAX_TEXTURE_DIMENSION, 1
+    )));
+    const scale = Math.min(1, limit / Math.max(width, height));
+    return {
+        width: Math.max(1, Math.round(width * scale)),
+        height: Math.max(1, Math.round(height * scale))
+    };
 }
 
 export function normalizeMediaScreenWebUrl(rawUrl) {
@@ -89,6 +113,16 @@ export class MediaScreenComponentRuntime {
         this.webUrl = null;
         this.iframe = null;
         this.contentMessage = '';
+        this.hiddenMaterials = [];
+        this.needsUpdate = false;
+        // Attachment/billboard transforms settle in later runtime phases; the
+        // CSS visibility ray must consume their final world matrix.
+        this.updatePriority = 120;
+        this.occlusionElapsed = WEB_OCCLUSION_INTERVAL_SECONDS;
+        this.raycaster = new THREE.Raycaster();
+        this.cameraWorldPosition = new THREE.Vector3();
+        this.screenWorldPosition = new THREE.Vector3();
+        this.screenDirection = new THREE.Vector3();
         this.generation = 0;
         this.destroyed = false;
     }
@@ -120,6 +154,7 @@ export class MediaScreenComponentRuntime {
                 side: properties.doubleSided === true ? THREE.DoubleSide : THREE.FrontSide,
                 transparent: backingOpacity < 1,
                 opacity: backingOpacity,
+                depthTest: true,
                 depthWrite: backingOpacity >= 1
             })
         );
@@ -127,6 +162,7 @@ export class MediaScreenComponentRuntime {
         backing.userData.componentId = component.id;
         root.add(backing);
 
+        this.hiddenMaterials = captureBaseVisualMaterials(this.object.mesh);
         this.object.mesh.add(root);
         this.root = root;
         this.backing = backing;
@@ -174,15 +210,31 @@ export class MediaScreenComponentRuntime {
     }
 
     async _loadImage(url, generation) {
-        const texture = await new THREE.TextureLoader().loadAsync(url);
+        const sourceTexture = await new THREE.TextureLoader().loadAsync(url);
         if (!this._isCurrent(generation)) {
-            texture.dispose();
+            sourceTexture.dispose();
             return;
         }
+        const image = sourceTexture.image || {};
+        const sourceWidth = finiteNumber(image.naturalWidth || image.width, 1, 1);
+        const sourceHeight = finiteNumber(image.naturalHeight || image.height, 1, 1);
+        const fitted = fitMediaScreenTextureSize(sourceWidth, sourceHeight);
+        let texture = sourceTexture;
+        if (fitted.width !== Math.round(sourceWidth) || fitted.height !== Math.round(sourceHeight)) {
+            const canvas = document.createElement('canvas');
+            canvas.width = fitted.width;
+            canvas.height = fitted.height;
+            const context = canvas.getContext?.('2d');
+            if (context) {
+                context.imageSmoothingEnabled = true;
+                context.imageSmoothingQuality = 'high';
+                context.drawImage(image, 0, 0, fitted.width, fitted.height);
+                texture = new THREE.CanvasTexture(canvas);
+                sourceTexture.dispose();
+            }
+        }
         texture.colorSpace = THREE.SRGBColorSpace;
-        const image = texture.image || {};
-        this._installTexture(texture, finiteNumber(image.naturalWidth || image.width, 1, 1),
-            finiteNumber(image.naturalHeight || image.height, 1, 1));
+        this._installTexture(texture, sourceWidth, sourceHeight);
     }
 
     async _loadVideo(url, generation) {
@@ -299,6 +351,12 @@ export class MediaScreenComponentRuntime {
         this.contentPlane?.geometry?.dispose?.();
         this.contentMaterial?.dispose?.();
         this.contentPlane?.removeFromParent?.();
+        // Media screens do not need a full mip chain: screen-space filtering
+        // remains smooth while GPU upload time and texture memory stay bounded.
+        texture.minFilter = THREE.LinearFilter;
+        texture.magFilter = THREE.LinearFilter;
+        texture.generateMipmaps = false;
+        texture.needsUpdate = true;
         const properties = this.context.getComponent().properties || {};
         const material = new THREE.MeshBasicMaterial({
             map: texture,
@@ -306,6 +364,7 @@ export class MediaScreenComponentRuntime {
             side: properties.doubleSided === true ? THREE.DoubleSide : THREE.FrontSide,
             transparent: finiteNumber(properties.opacity, 1, 0, 1) < 1,
             opacity: finiteNumber(properties.opacity, 1, 0, 1),
+            depthTest: true,
             depthWrite: finiteNumber(properties.opacity, 1, 0, 1) >= 1
         });
         const plane = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
@@ -409,6 +468,68 @@ export class MediaScreenComponentRuntime {
             interactive: true,
             doubleSided: properties.doubleSided === true
         });
+        this.needsUpdate = true;
+        this.occlusionElapsed = WEB_OCCLUSION_INTERVAL_SECONDS;
+        this._syncWebOcclusion();
+    }
+
+    updateFrame(deltaTime = 0) {
+        if (!this.webSurface || !this.webFrame || this.destroyed) return;
+        this.occlusionElapsed += Math.max(0, Number(deltaTime) || 0);
+        if (this.occlusionElapsed < WEB_OCCLUSION_INTERVAL_SECONDS) return;
+        this.occlusionElapsed = 0;
+        this._syncWebOcclusion();
+    }
+
+    _syncWebOcclusion() {
+        const sceneModule = this.context.grid.modules.get('core.scene');
+        const camera = sceneModule?.camera;
+        const sceneRoot = sceneModule?.scene;
+        if (!this.webAnchor || !this.webFrame || !camera || !sceneRoot) {
+            if (this.webFrame?.style) this.webFrame.style.visibility = '';
+            return false;
+        }
+
+        this.webAnchor.getWorldPosition(this.screenWorldPosition);
+        camera.getWorldPosition?.(this.cameraWorldPosition);
+        if (!camera.getWorldPosition) this.cameraWorldPosition.copy(camera.position);
+        this.screenDirection.subVectors(this.screenWorldPosition, this.cameraWorldPosition);
+        const distance = this.screenDirection.length();
+        if (!Number.isFinite(distance) || distance <= WEB_OCCLUSION_EPSILON) {
+            this.webFrame.style.visibility = '';
+            return false;
+        }
+
+        this.raycaster.set(this.cameraWorldPosition, this.screenDirection.multiplyScalar(1 / distance));
+        this.raycaster.near = camera.near || 0;
+        this.raycaster.far = Math.max(0, distance - WEB_OCCLUSION_EPSILON);
+        if (camera.layers) this.raycaster.layers.mask = camera.layers.mask;
+
+        const entities = this.context.grid.modules.get('core.entities');
+        const roots = (entities?.api?.getAll?.() || [])
+            .map((entity) => entity?.mesh)
+            .filter(Boolean);
+        const candidates = roots.length ? roots : sceneRoot.children;
+        const occluded = this.raycaster.intersectObjects(candidates, true)
+            .some((hit) => this._isOccludingObject(hit.object));
+        this.webFrame.style.visibility = occluded ? 'hidden' : '';
+        return occluded;
+    }
+
+    _isOccludingObject(object) {
+        let current = object;
+        while (current) {
+            if (current === this.root) return false;
+            if (current.visible === false) return false;
+            current = current.parent;
+        }
+        const materials = Array.isArray(object?.material) ? object.material : [object?.material];
+        return materials.some((material) => material
+            && material.visible !== false
+            && material.depthTest !== false
+            && material.depthWrite !== false
+            && material.colorWrite !== false
+            && (!material.transparent || Number(material.opacity) > 0.01));
     }
 
     _activateWebSurface(url = this.webUrl) {
@@ -478,7 +599,12 @@ export class MediaScreenComponentRuntime {
         if (this.iframe) this.iframe.title = properties.title || 'Media Screen';
         const consentHeading = this.webConsent?.firstElementChild;
         if (consentHeading) consentHeading.textContent = properties.title || 'Media Screen';
+        setBaseVisualReplacement(this.hiddenMaterials, properties.replaceBaseVisual === true);
         this.root.updateMatrixWorld?.(true);
+        if (this.webSurface) {
+            this.occlusionElapsed = WEB_OCCLUSION_INTERVAL_SECONDS;
+            this._syncWebOcclusion();
+        }
     }
 
     _applyPlaybackSettings(component = this.context.getComponent()) {
@@ -570,6 +696,7 @@ export class MediaScreenComponentRuntime {
         this.generation++;
         this.webSurface?.destroy?.();
         this.webSurface = null;
+        this.needsUpdate = false;
         this.webFrame = null;
         this.webConsent = null;
         this.webUrl = null;
@@ -606,6 +733,8 @@ export class MediaScreenComponentRuntime {
         this.backing?.geometry?.dispose?.();
         this.backing?.material?.dispose?.();
         this.backing = null;
+        setBaseVisualReplacement(this.hiddenMaterials, false);
+        this.hiddenMaterials.length = 0;
         this.root?.removeFromParent?.();
         this.root = null;
         this.object?.nameTag?.refreshBounds?.(this.object.mesh);
@@ -641,6 +770,7 @@ export function createMediaScreenComponentDefinition() {
             backgroundColor: '#05070a',
             opacity: 1,
             doubleSided: false,
+            replaceBaseVisual: false,
             offsetX: 0,
             offsetY: 0,
             offsetZ: 0.51,
@@ -691,6 +821,11 @@ export function createMediaScreenComponentDefinition() {
             backgroundColor: { type: 'color', label: 'Background color' },
             opacity: { type: 'number', label: 'Opacity', min: 0, max: 1, step: 0.05 },
             doubleSided: { type: 'boolean', label: 'Double-sided' },
+            replaceBaseVisual: {
+                type: 'boolean',
+                label: 'Replace base visual',
+                description: 'Hide the object’s original visual while the media screen is attached.'
+            },
             offsetX: { type: 'number', label: 'Local offset X', min: -10000, max: 10000, step: 0.05 },
             offsetY: { type: 'number', label: 'Local offset Y', min: -10000, max: 10000, step: 0.05 },
             offsetZ: { type: 'number', label: 'Local offset Z', min: -10000, max: 10000, step: 0.05 },

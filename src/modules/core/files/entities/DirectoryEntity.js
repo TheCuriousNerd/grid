@@ -24,7 +24,7 @@ const EXPANDED_CHILD_CLEARANCE = 0.6;
  * Contents live in data.children (persisted with the entity): an array of
  * { cid, name, isDirectory, size, mimeType, modelUpAxis, animate, rotate, bob,
  *   showNameTag, showModel, loopAnimation, autoplay, animationSpeed, volume, showBezel,
- *   movementLocked, color, opacity, hash, lastModified, children }.
+ *   movementLocked, visible, color, opacity, hash, lastModified, children }.
  * Expanding spawns transient child entities from that metadata; they are
  * never tracked as layer content themselves.
  *
@@ -333,6 +333,7 @@ export class DirectoryEntity extends Entity {
                 ...(child.color !== undefined ? { color: child.color } : {}),
                 ...(child.opacity !== undefined ? { opacity: child.opacity } : {}),
                 ...this._childBooleanProperties(child, [
+                    'visible',
                     'movementLocked',
                     'animate',
                     'rotate',
