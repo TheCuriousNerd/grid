@@ -59,6 +59,11 @@ const TYPE_ICONS = {
     'core:module': '🧩'
 };
 
+const MOVEMENT_LOCK_ICONS = Object.freeze({
+    unlocked: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 7.6-1.7"/></svg>',
+    locked: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg>'
+});
+
 export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
     includeObjects: true,
     // Retain this persisted key so existing view preferences keep working.
@@ -554,9 +559,9 @@ export class ObjectsMenu {
             }
             .objects-menu-row {
                 display: grid;
-                grid-template-columns: 22px minmax(0, 1fr) auto 22px;
+                grid-template-columns: 20px 22px minmax(0, 1fr) auto 22px;
                 align-items: center;
-                gap: 7px;
+                gap: 6px;
                 min-height: 43px;
                 box-sizing: border-box;
                 margin-bottom: 2px;
@@ -609,6 +614,46 @@ export class ObjectsMenu {
                 border: 1px solid rgba(68,170,255,0.9);
                 background: rgba(68,170,255,0.16);
                 pointer-events: none;
+            }
+            .objects-menu-row-lock,
+            .objects-menu-row-lock-spacer {
+                width: 20px;
+                height: 22px;
+                box-sizing: border-box;
+            }
+            .objects-menu-row-lock {
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                padding: 0;
+                border: 1px solid transparent;
+                border-radius: 4px;
+                background: transparent;
+                color: #737381;
+                cursor: pointer;
+                opacity: 0.48;
+                transition: opacity 100ms ease, color 100ms ease,
+                    background 100ms ease, border-color 100ms ease;
+            }
+            .objects-menu-row-lock svg { width: 13px; height: 13px; pointer-events: none; }
+            .objects-menu-row:hover .objects-menu-row-lock,
+            .objects-menu-row-lock:focus-visible { opacity: 0.92; }
+            .objects-menu-row-lock:hover,
+            .objects-menu-row-lock:focus-visible {
+                border-color: rgba(255,255,255,0.14);
+                background: rgba(255,255,255,0.08);
+                color: #f2f2f7;
+                outline: 0;
+            }
+            .objects-menu-row-lock[aria-pressed="true"] {
+                border-color: rgba(251,191,36,0.25);
+                background: rgba(251,191,36,0.1);
+                color: #f8cf6a;
+                opacity: 1;
+            }
+            .objects-menu-row-lock:disabled {
+                cursor: not-allowed;
+                opacity: 0.28;
             }
             .objects-menu-row-icon {
                 display: inline-flex;
@@ -1076,7 +1121,11 @@ export class ObjectsMenu {
             // Expanded-folder children are transient views of a tracked
             // directory. They may still be useful in the hierarchy while
             // visible, even though they are deliberately not persisted alone.
-            if (entity.data?.transient) return entity.mesh?.visible !== false;
+            if (entity.data?.transient) {
+                // Authored-hidden folder children still need a recovery path
+                // so their Properties window can make them visible again.
+                return entity.data.visible === false || entity.mesh?.visible !== false;
+            }
 
             if (hasActiveSet) return activeIds.has(entity.id);
             return entity.mesh?.visible !== false;
@@ -1185,6 +1234,9 @@ export class ObjectsMenu {
         if (element.classList?.contains('objects-menu-row-action')) {
             return { entityId: row.dataset.entityId, control: 'action' };
         }
+        if (element.classList?.contains('objects-menu-row-lock')) {
+            return { entityId: row.dataset.entityId, control: 'movement-lock' };
+        }
         if (element.classList?.contains('objects-menu-tag')) {
             return { entityId: row.dataset.entityId, control: 'tag', tag: element.textContent };
         }
@@ -1200,6 +1252,8 @@ export class ObjectsMenu {
         let target = row;
         if (descriptor.control === 'action') {
             target = row.querySelector('.objects-menu-row-action');
+        } else if (descriptor.control === 'movement-lock') {
+            target = row.querySelector('.objects-menu-row-lock');
         } else if (descriptor.control === 'tag') {
             target = [...row.querySelectorAll('.objects-menu-tag')]
                 .find((chip) => chip.textContent === descriptor.tag);
@@ -1319,6 +1373,31 @@ export class ObjectsMenu {
         pos.className = 'objects-menu-position';
         this._updatePositionReadout(pos, entity);
 
+        const movementLockable = this._isMovementLockableEntity(entity);
+        const movementLock = movementLockable
+            ? document.createElement('button')
+            : document.createElement('span');
+        movementLock.className = movementLockable
+            ? 'objects-menu-row-lock'
+            : 'objects-menu-row-lock-spacer';
+        if (movementLockable) {
+            movementLock.type = 'button';
+            this._updateMovementLockButton(movementLock, entity);
+            movementLock.addEventListener('click', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                const interactions = this._worldInteractions();
+                const next = entity.data?.movementLocked !== true;
+                if (!interactions?._setEntityMovementLocked?.(entity, next)) return;
+                this._syncMovementLockButtons(entity);
+            });
+            movementLock.addEventListener('pointerdown', (event) => event.stopPropagation());
+            movementLock.addEventListener('dragstart', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+            });
+        }
+
         const syntheticLocalUser = !!entity.data?.listOnly && !!entity.data?.localUser;
         const actionable = !entity.data?.listOnly || syntheticLocalUser;
         const selectable = this._isSelectableEntity(entity);
@@ -1427,12 +1506,60 @@ export class ObjectsMenu {
             });
         }
 
-        row.append(icon, main, pos, action);
+        row.append(movementLock, icon, main, pos, action);
         return row;
     }
 
     _worldInteractions() {
         return this.grid.modules.get('core.ui')?.worldInteractions || null;
+    }
+
+    _isMovementLockableEntity(entity) {
+        return !!entity?.id
+            && !!entity.data
+            && entity.type !== 'core:avatar'
+            && entity.data.listOnly !== true;
+    }
+
+    _canToggleMovementLock(entity) {
+        if (!this._isMovementLockableEntity(entity)) return false;
+        const interactions = this._worldInteractions();
+        if (!interactions?._setEntityMovementLocked) return false;
+        return interactions._canLocally
+            ? interactions._canLocally('entity:modify', entity.data?.owner)
+            : true;
+    }
+
+    _updateMovementLockButton(button, entity) {
+        const locked = entity.data?.movementLocked === true;
+        const canToggle = this._canToggleMovementLock(entity);
+        const name = getEntityLabel(entity);
+        const action = locked ? 'Unlock' : 'Lock';
+        const lockedValue = String(locked);
+        const ariaLabel = `${action} drag movement for ${name}`;
+        const title = canToggle
+            ? `${action} drag movement for ${name}`
+            : `${name} is ${locked ? 'locked' : 'unlocked'}; you do not have permission to change it`;
+        if (button.dataset.locked !== lockedValue) {
+            button.dataset.locked = lockedValue;
+            button.setAttribute('aria-pressed', lockedValue);
+            button.innerHTML = locked
+                ? MOVEMENT_LOCK_ICONS.locked
+                : MOVEMENT_LOCK_ICONS.unlocked;
+        }
+        if (button.getAttribute('aria-label') !== ariaLabel) {
+            button.setAttribute('aria-label', ariaLabel);
+        }
+        if (button.title !== title) button.title = title;
+        button.disabled = !canToggle;
+    }
+
+    _syncMovementLockButtons(entity) {
+        for (const row of document.querySelectorAll('.objects-menu-row')) {
+            if (String(row.dataset.entityId) !== String(entity.id)) continue;
+            const button = row.querySelector('.objects-menu-row-lock');
+            if (button) this._updateMovementLockButton(button, entity);
+        }
     }
 
     _selectionMap() {

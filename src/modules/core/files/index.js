@@ -77,6 +77,8 @@ export function refreshFileVisualBehavior(entity) {
     for (const method of FILE_VISUAL_METHODS) {
         entity[method] = FileEntity.prototype[method];
     }
+    const surface = entity.imagePlane || entity.screenMesh;
+    if (surface?.material) surface.material.forceSinglePass = true;
     if (isLoopableAnimationType(entity.data?.mimeType, entity.data?.name)
         && entity.data.loopAnimation === undefined) {
         entity.data.loopAnimation = false;

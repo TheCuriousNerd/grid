@@ -7,6 +7,13 @@ import {
     cloneComponentInstances
 } from '../src/modules/core/components/ComponentRegistry.js';
 import {
+    clearComponentClipboard,
+    createComponentClipboardPayload,
+    parseComponentClipboardPayload,
+    readComponentClipboard,
+    storeComponentClipboard
+} from '../src/modules/core/components/ComponentClipboard.js';
+import {
     ComponentRuntimeManager,
     resolveObjectInteraction
 } from '../src/modules/core/components/ComponentRuntimeManager.js';
@@ -57,6 +64,11 @@ import {
     BillboardComponentRuntime,
     createBillboardComponentDefinition
 } from '../src/modules/core/components/builtins/BillboardComponent.js';
+import {
+    constrainPlanarResizeScale,
+    createResizableComponentDefinition,
+    resolveObjectResizePolicy
+} from '../src/modules/core/components/builtins/ResizableComponent.js';
 import { AssetManager } from '../src/modules/core/assets/AssetManager.js';
 import { INLINE_MODEL_PREVIEW_MAX_VERTICES } from '../src/modules/core/assets/ModelAssetLoader.js';
 import {
@@ -181,6 +193,51 @@ test('component registry applies defaults and validates schema metadata', () => 
 
     const wrongTarget = registry.prepare(component, 'space');
     assert.match(wrongTarget.errors[0].message, /cannot be attached to a space/);
+});
+
+test('Resizable is an enabled, bounded planar resize capability', () => {
+    const registry = new ComponentRegistry();
+    const definition = createResizableComponentDefinition();
+    registry.register(definition, { owner: 'core.components' });
+
+    const component = registry.create('resizable', {}, {
+        id: 'resize-capability',
+        targetKind: 'object'
+    });
+    assert.deepEqual(component.properties, {
+        resizeMode: 'proportional',
+        minScale: 0.05,
+        maxScale: 1000
+    });
+    assert.deepEqual(resolveObjectResizePolicy([component], registry), {
+        componentId: 'resize-capability',
+        resizeMode: 'proportional',
+        minScale: 0.05,
+        maxScale: 1000
+    });
+    assert.equal(resolveObjectResizePolicy([{ ...component, enabled: false }], registry), null);
+    assert.equal(resolveObjectResizePolicy([{ ...component, version: 2 }], registry), null,
+        'future records remain preserved but do not grant the capability');
+
+    const invalid = registry.prepare({
+        ...component,
+        properties: { resizeMode: 'free', minScale: 4, maxScale: 2 }
+    }, 'object');
+    assert.match(invalid.errors.map((error) => error.message).join(' '), /Maximum scale/);
+    assert.equal(resolveObjectResizePolicy([invalid.component], registry), null);
+
+    assert.deepEqual(constrainPlanarResizeScale(
+        { x: 3, y: 1, z: 9 },
+        { x: 2, y: 1, z: 0.4 },
+        { resizeMode: 'proportional', minScale: 0.05, maxScale: 10 },
+        'X'
+    ), { x: 3, y: 1.5, z: 0.4 });
+    assert.deepEqual(constrainPlanarResizeScale(
+        { x: 8, y: 0.01, z: 9 },
+        { x: 2, y: 1, z: 0.4 },
+        { resizeMode: 'free', minScale: 0.25, maxScale: 3 },
+        'XY'
+    ), { x: 3, y: 0.25, z: 0.4 });
 });
 
 test('component color fields accept serializable RGB and RGBA hex values', () => {
@@ -597,7 +654,7 @@ test('core components registers space environment types and rebuilds dependency-
         'trigger-volume', 'timer-sequence', 'state-machine', 'transform-animator',
         'collider-walkable', 'portal-spawn', 'parent-attachment',
         'model-animation', 'text-sign', 'material-surface',
-        'particle-effects', 'media-screen'
+        'particle-effects', 'media-screen', 'resizable'
     ]) {
         assert.ok(module.registry.get(type), `${type} is registered as a core component`);
     }
@@ -745,6 +802,234 @@ test('duplicating state machines regenerates nested action IDs and remaps self c
     assert.equal(clone[0].properties.transitions[0].actions[0].id, 'nested-copy-3');
     assert.equal(clone[0].properties.states[0].onEnter[0].target.componentId, 'nested-copy-1');
     assert.equal(clone[0].properties.transitions[0].actions[0].target.componentId, 'nested-copy-1');
+});
+
+test('component clipboard keeps an isolated in-app copy and uses a versioned JSON envelope', () => {
+    clearComponentClipboard();
+    const source = {
+        id: 'source-component',
+        type: 'clipboard-probe',
+        version: 1,
+        enabled: false,
+        properties: { label: 'Original' }
+    };
+    const stored = storeComponentClipboard(source);
+    source.properties.label = 'Changed after copy';
+
+    assert.equal(stored.kind, 'grid/component');
+    assert.equal(readComponentClipboard().component.properties.label, 'Original');
+    assert.deepEqual(
+        parseComponentClipboardPayload(JSON.stringify(stored)),
+        createComponentClipboardPayload(stored.component)
+    );
+    assert.throws(
+        () => parseComponentClipboardPayload(JSON.stringify({ component: source })),
+        /supported Grid component/
+    );
+    clearComponentClipboard();
+    assert.equal(readComponentClipboard(), null);
+});
+
+test('pasting a component prepares assets, regenerates identities, and commits once', async () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'clipboard-probe',
+        version: 1,
+        displayName: 'Clipboard Probe',
+        targets: ['object'],
+        allowMultiple: true,
+        defaultProperties: { asset: null, actions: [] },
+        propertySchema: {
+            asset: { type: 'asset' },
+            actions: { type: 'actions' }
+        }
+    });
+    const source = registry.create('clipboard-probe', {
+        asset: { hash: 'a'.repeat(64), name: 'source.bin' },
+        actions: [{
+            id: 'self-action',
+            type: 'disable-component',
+            target: {
+                kind: 'component',
+                objectId: 'self',
+                componentId: 'source-component'
+            }
+        }, {
+            id: 'external-action',
+            type: 'disable-component',
+            target: {
+                kind: 'component',
+                objectId: 'other-object',
+                componentId: 'source-component'
+            }
+        }]
+    }, {
+        id: 'source-component',
+        enabled: false,
+        targetKind: 'object'
+    });
+    const object = { id: 'paste-target', data: { owner: 'local-user', components: [] } };
+    let assetPreparations = 0;
+    let reconciles = 0;
+    let commits = 0;
+    const spaces = {
+        api: {
+            getActiveLayer: () => 2,
+            getContext: () => ({ type: 'personal' }),
+            getActiveEntityIds: () => new Set([object.id])
+        }
+    };
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.entities') return { api: { get: () => object } };
+                if (id === 'core.spaces') return spaces;
+                if (id === 'core.permissions') return { api: { can: () => true } };
+                if (id === 'core.files') {
+                    return { api: { async prepareManifestForCurrentSpace(asset) {
+                        assetPreparations++;
+                        return { ...asset, preparedForSpace: true };
+                    } } };
+                }
+                return null;
+            },
+            emit() {}
+        }
+    };
+    const module = {
+        grid,
+        registry,
+        runtime: { reconcileTarget() { reconciles++; } },
+        _canModifyTarget: CoreComponents._canModifyTarget,
+        _resolveMutableTarget: CoreComponents._resolveMutableTarget,
+        _commitTarget() { commits++; }
+    };
+
+    const pasted = await CoreComponents.api.pasteComponent.call(
+        module,
+        { kind: 'object', id: object.id },
+        createComponentClipboardPayload(source)
+    );
+
+    assert.equal(assetPreparations, 1);
+    assert.equal(reconciles, 1);
+    assert.equal(commits, 1);
+    assert.equal(object.data.components.length, 1);
+    assert.equal(pasted.enabled, false);
+    assert.notEqual(pasted.id, source.id);
+    assert.notEqual(pasted.properties.actions[0].id, source.properties.actions[0].id);
+    assert.notEqual(pasted.properties.actions[1].id, source.properties.actions[1].id);
+    assert.equal(pasted.properties.actions[0].target.componentId, pasted.id);
+    assert.equal(pasted.properties.actions[1].target.componentId, source.id);
+    assert.equal(pasted.properties.asset.preparedForSpace, true);
+    assert.equal(source.properties.asset.preparedForSpace, undefined);
+    pasted.properties.asset.name = 'mutated return value';
+    assert.equal(object.data.components[0].properties.asset.name, 'source.bin');
+
+    await assert.rejects(
+        CoreComponents.api.pasteComponent.call({
+            registry,
+            _resolveMutableTarget: () => ({
+                target: { kind: 'space', id: '2' },
+                components: []
+            })
+        }, { kind: 'space', id: '2' }, createComponentClipboardPayload(source)),
+        /cannot be attached to a space/
+    );
+});
+
+test('component paste rechecks permission and allowMultiple after asset preparation', async () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'single-clipboard-probe',
+        version: 1,
+        displayName: 'Single Clipboard Probe',
+        targets: ['object'],
+        allowMultiple: false,
+        defaultProperties: { asset: null },
+        propertySchema: { asset: { type: 'asset' } }
+    });
+    const source = registry.create('single-clipboard-probe', {
+        asset: { hash: 'b'.repeat(64), name: 'source.bin' }
+    }, { id: 'source-single', targetKind: 'object' });
+    const object = { id: 'single-target', data: { owner: 'local-user', components: [] } };
+    let allowed = false;
+    let preparationMode = 'revoke';
+    let assetPreparations = 0;
+    let reconciles = 0;
+    let commits = 0;
+    const spaces = {
+        api: {
+            getActiveLayer: () => 3,
+            getContext: () => ({ type: 'personal' }),
+            getActiveEntityIds: () => new Set([object.id])
+        }
+    };
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.entities') return { api: { get: () => object } };
+                if (id === 'core.spaces') return spaces;
+                if (id === 'core.permissions') return { api: { can: () => allowed } };
+                if (id === 'core.files') {
+                    return { api: { async prepareManifestForCurrentSpace(asset) {
+                        assetPreparations++;
+                        if (preparationMode === 'revoke') allowed = false;
+                        if (preparationMode === 'concurrent') {
+                            object.data.components.push(registry.create(
+                                'single-clipboard-probe',
+                                { asset },
+                                { id: 'concurrent-single', targetKind: 'object' }
+                            ));
+                        }
+                        return asset;
+                    } } };
+                }
+                return null;
+            },
+            emit() {}
+        }
+    };
+    const module = {
+        grid,
+        registry,
+        runtime: { reconcileTarget() { reconciles++; } },
+        _canModifyTarget: CoreComponents._canModifyTarget,
+        _resolveMutableTarget: CoreComponents._resolveMutableTarget,
+        _commitTarget() { commits++; }
+    };
+    const payload = createComponentClipboardPayload(source);
+
+    assert.equal(await CoreComponents.api.pasteComponent.call(
+        module,
+        { kind: 'object', id: object.id },
+        payload
+    ), null, 'a denied target is not exposed or mutated');
+    assert.equal(assetPreparations, 0);
+
+    allowed = true;
+    assert.equal(await CoreComponents.api.pasteComponent.call(
+        module,
+        { kind: 'object', id: object.id },
+        payload
+    ), null, 'permission is rechecked after asynchronous asset preparation');
+    assert.deepEqual(object.data.components, []);
+    assert.equal(assetPreparations, 1);
+
+    allowed = true;
+    preparationMode = 'concurrent';
+    await assert.rejects(
+        CoreComponents.api.pasteComponent.call(
+            module,
+            { kind: 'object', id: object.id },
+            payload
+        ),
+        /can only be attached once/
+    );
+    assert.deepEqual(object.data.components.map((component) => component.id), ['concurrent-single']);
+    assert.equal(assetPreparations, 2);
+    assert.equal(reconciles, 0);
+    assert.equal(commits, 0);
 });
 
 test('component asset reference IDs encode plugin property names unambiguously', () => {

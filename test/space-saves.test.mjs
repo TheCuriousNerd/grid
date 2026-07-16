@@ -414,6 +414,45 @@ test('a preparing local file keeps its original layer until its hash is ready', 
     assert.equal(pending.mesh.visible, false);
 });
 
+test('authored object visibility remains hidden across layer visibility changes', () => {
+    const harness = createHarness();
+    const hidden = harness.addEntity(makeEntity('authored-hidden', 'core:cube', {
+        visible: false
+    }));
+    const shown = harness.addEntity(makeEntity('authored-visible'));
+
+    harness.manager._setLayerVisibility(PERSONAL_LAYER, false);
+    assert.equal(hidden.mesh.visible, false);
+    assert.equal(shown.mesh.visible, false);
+
+    harness.manager._setLayerVisibility(PERSONAL_LAYER, true);
+    assert.equal(hidden.mesh.visible, false,
+        'activating the layer does not override authored hidden state');
+    assert.equal(shown.mesh.visible, true);
+
+    hidden.data.visible = true;
+    assert.equal(harness.manager.refreshEntityVisibility(hidden.id), true);
+    assert.equal(hidden.mesh.visible, true);
+});
+
+test('persisted hidden objects remain hidden when spawned into the active layer', async () => {
+    const harness = createHarness();
+    await harness.manager._loadSnapshotIntoLayer({
+        spaceId: 'home',
+        layerInfo: harness.manager.getLayerInfo(PERSONAL_LAYER),
+        entities: [makeSavedEntity('spawn-hidden', 'core:cube', {
+            visible: false,
+            position: { x: 1, y: 2, z: 3 }
+        })]
+    }, PERSONAL_LAYER);
+
+    const hidden = harness.entities.get('spawn-hidden');
+    assert.ok(hidden);
+    assert.equal(hidden.data.visible, false);
+    assert.equal(hidden.mesh.visible, false,
+        'active-layer spawn combines layer visibility with the authored flag');
+});
+
 test('a deleted layer retires its pending ingest generation and cannot be recreated by stale completion', async () => {
     const harness = createHarness();
     const pending = harness.addEntity(makeEntity('pending-delete', 'core:file', {
@@ -1234,6 +1273,7 @@ test('shared visual toggles travel with transform property patches', async () =>
     const model = makeEntity('shared-toggle-model', 'core:file', {
         name: 'scene.glb',
         mimeType: 'model/gltf-binary',
+        visible: true,
         bob: true,
         showNameTag: false,
         showModel: true
@@ -1251,6 +1291,7 @@ test('shared visual toggles travel with transform property patches', async () =>
     harness.manager.commitEntityTransform(model.id);
     assert.equal(outgoing.action, 'move');
     assert.deepEqual(outgoing.payload.properties, {
+        visible: true,
         bob: true,
         showNameTag: false,
         modelUpAxis: null,
@@ -1260,8 +1301,10 @@ test('shared visual toggles travel with transform property patches', async () =>
     await harness.manager._applyDeltaLive({
         action: 'move',
         entityId: model.id,
-        properties: { bob: false, showNameTag: true, showModel: false }
+        properties: { visible: false, bob: false, showNameTag: true, showModel: false }
     }, PERSONAL_LAYER);
+    assert.equal(model.data.visible, false);
+    assert.equal(model.mesh.visible, false);
     assert.equal(model.data.bob, false);
     assert.equal(model.data.showNameTag, true);
     assert.equal(model.data.showModel, false);
@@ -1279,14 +1322,16 @@ test('property overrides sync implicit defaults without changing local entity da
         outgoing = { action, payload: clone(payload) };
     };
     harness.manager.commitEntityTransform(cube.id, {
-        propertyOverrides: { animate: false, movementLocked: false }
+        propertyOverrides: { animate: false, movementLocked: false, visible: true }
     });
 
     assert.equal(Object.prototype.hasOwnProperty.call(cube.data, 'animate'), false);
     assert.equal(Object.prototype.hasOwnProperty.call(cube.data, 'movementLocked'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(cube.data, 'visible'), false);
     assert.deepEqual(outgoing.payload.properties, {
         animate: false,
-        movementLocked: false
+        movementLocked: false,
+        visible: true
     });
 });
 

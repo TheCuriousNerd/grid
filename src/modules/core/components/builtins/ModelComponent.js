@@ -5,33 +5,18 @@ import {
     resolveModelPreviewLimit
 } from '../../assets/ModelAssetLoader.js';
 import { getModelOrientationCorrection } from '../../files/FileTypeSupport.js';
+import {
+    captureBaseVisualMaterials,
+    setBaseVisualReplacement,
+    unwrapMaterialSurfaceOriginal
+} from './baseVisualReplacement.js';
 
-const MATERIAL_SURFACE_ORIGINAL = Symbol.for('grid.materialSurface.original');
-
-function underlyingMaterial(material) {
-    let current = material;
-    while (current?.[MATERIAL_SURFACE_ORIGINAL]) {
-        current = current[MATERIAL_SURFACE_ORIGINAL];
-    }
-    return current;
-}
-
-function belongsToComponentVisual(object, boundary) {
-    let current = object;
-    while (current && current !== boundary) {
-        if (current.userData?.materialSurfaceIgnore || current.userData?.componentId) return true;
-        current = current.parent;
-    }
-    return false;
-}
-
-function materialsOf(object, { excludeComponentVisuals = false } = {}) {
+function materialsOf(object) {
     const materials = [];
     object?.traverse?.((child) => {
         if (!child.isMesh || !child.material) return;
-        if (excludeComponentVisuals && belongsToComponentVisual(child, object)) return;
         materials.push(...(Array.isArray(child.material) ? child.material : [child.material])
-            .map(underlyingMaterial));
+            .map(unwrapMaterialSurfaceOriginal));
     });
     return [...new Set(materials.filter(Boolean))];
 }
@@ -195,9 +180,7 @@ export class ModelComponentRuntime {
         // A primitive object's root is itself a mesh. Hiding the root would
         // also hide the imported child, so remember the materials that existed
         // before this component attached and only toggle those materials.
-        for (const material of materialsOf(this.object.mesh, { excludeComponentVisuals: true })) {
-            this.hiddenMaterials.push({ material, visible: material.visible });
-        }
+        this.hiddenMaterials = captureBaseVisualMaterials(this.object.mesh);
         this.object.mesh.add(root);
         this.root = root;
         this.modelGroup = modelGroup;
@@ -261,9 +244,7 @@ export class ModelComponentRuntime {
         const showModel = component?.properties?.showModel !== false;
         if (this.root) this.root.visible = showModel;
         const hideBase = !!this.root && showModel && component?.properties?.replaceBaseVisual !== false;
-        for (const { material, visible } of this.hiddenMaterials) {
-            material.visible = hideBase ? false : visible;
-        }
+        setBaseVisualReplacement(this.hiddenMaterials, hideBase);
         this.context.setStatus(
             'ready',
             showModel ? '' : 'Model is hidden'
@@ -312,9 +293,8 @@ export class ModelComponentRuntime {
         this.hitProxy?.geometry?.dispose?.();
         this.hitProxy?.material?.dispose?.();
         this.hitProxy = null;
-        for (const { material, visible } of this.hiddenMaterials.splice(0)) {
-            material.visible = visible;
-        }
+        setBaseVisualReplacement(this.hiddenMaterials, false);
+        this.hiddenMaterials.length = 0;
         for (const state of this.modelMaterialStates.splice(0)) {
             const { material } = state;
             material.opacity = state.opacity;
