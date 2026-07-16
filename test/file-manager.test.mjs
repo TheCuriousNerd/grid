@@ -1151,17 +1151,73 @@ test('double-click starts a remote placeholder download and opens preparing-file
     ]]);
 });
 
+test('remote and unavailable files show one universal missing placeholder until bytes are local', () => {
+    const entity = new FileEntity('missing-visual', 'core:file', {
+        state: 'remote',
+        hash: 'f'.repeat(64),
+        name: 'shared.bin',
+        mimeType: 'application/octet-stream'
+    }, { modules: { get: () => null } });
+    entity.mesh = entity.createGenericMesh();
+
+    assert.equal(entity._ensureMissingFileGroups(), true);
+    const missing = entity.missingFileGroup;
+    assert.ok(missing, 'every file type receives the same missing-bytes visual');
+    assert.equal(entity._ensureMissingFileGroups(), true);
+    assert.equal(entity.missingFileGroup, missing, 'reapplying the visual is idempotent');
+    assert.equal(entity.mesh.children.filter(
+        (child) => child.userData?.fileAvailabilityRole === 'missing').length, 1);
+    assert.ok(missing.children.length > 0);
+    assert.ok(missing.children.every((child) => child.userData.entityId === entity.id),
+        'placeholder meshes remain selectable as the file entity');
+
+    entity.updateVisualState('remote');
+    assert.equal(entity.fileContentGroup.visible, false);
+    assert.equal(missing.visible, true);
+    assert.ok(missing.children.every((child) => child.material.opacity === 0.6));
+
+    entity.updateVisualState('local');
+    assert.equal(entity.fileContentGroup.visible, true);
+    assert.equal(missing.visible, false);
+
+    entity.updateVisualState('unavailable');
+    assert.equal(entity.fileContentGroup.visible, false);
+    assert.equal(missing.visible, true);
+
+    entity.data.preparing = true;
+    entity.updateVisualState('transferring');
+    assert.equal(entity.fileContentGroup.visible, true,
+        'a local ingest keeps its type-specific visual while bytes are prepared');
+    assert.equal(missing.visible, false);
+
+    entity._removeProgressRing();
+    entity._disposeMissingFileGroup();
+    entity._destroyed = true;
+    assert.equal(entity.updateVisualState('remote'), false);
+    assert.equal(entity.missingFileGroup, null,
+        'a late availability result cannot recreate resources after destruction');
+    entity.fileContentGroup.traverse((object) => {
+        object.geometry?.dispose?.();
+        const materials = Array.isArray(object.material)
+            ? object.material
+            : object.material ? [object.material] : [];
+        for (const material of materials) material.dispose?.();
+    });
+});
+
 test('an unavailable file restores its original material color when local bytes return', () => {
     const entity = new FileEntity('color-file', 'core:file', { state: 'local' });
     entity.mesh = new THREE.Group();
+    const geometry = new THREE.BoxGeometry(1, 1, 1);
     const material = new THREE.MeshBasicMaterial({ color: 0x3366cc });
-    entity.mesh.add(new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), material));
+    entity.mesh.add(new THREE.Mesh(geometry, material));
     entity.updateVisualState('unavailable');
     assert.notEqual(material.color.getHex(), 0x3366cc);
     entity.updateVisualState('local');
     assert.equal(material.color.getHex(), 0x3366cc);
+    entity._disposeMissingFileGroup();
     material.dispose();
-    entity.mesh.children[0].geometry.dispose();
+    geometry.dispose();
 });
 
 test('serialized object alpha restores generically and composes with file availability', () => {

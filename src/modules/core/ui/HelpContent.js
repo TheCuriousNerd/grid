@@ -508,8 +508,11 @@ export const HELP_PAGES = [
             stored.</p>
             <h3>Reusing local files</h3>
             <p>The <strong>Local Files</strong> tab lists bytes already stored or referenced on this
-            device. Drag an available file from that tab into the 3D space to place a
+            device. Drag an available file from that tab into the 3D space to place a shareable
             <strong>copy</strong>. The local file always stays in the list, so you can place it again.</p>
+            <p>File objects share their metadata first. Other people still see the object when their device
+            does not have its bytes yet, represented by a missing-file placeholder until the bytes become
+            available locally.</p>
             <p>Double-click or press <kbd>ENTER</kbd> to open a compatible text, image, PDF, or model in a
             managed 2D Grid viewer first; other types open externally. The right-click menu calls that preview
             action <strong>Open in Space</strong>, and also offers <strong>Open External</strong> or
