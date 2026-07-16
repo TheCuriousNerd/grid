@@ -293,7 +293,10 @@ export function createTextSignComponentDefinition() {
             offsetZ: 0
         },
         propertySchema: {
-            text: { type: 'string', label: 'Text', multiline: true, placeholder: 'Welcome' },
+            text: {
+                type: 'string', label: 'Text', multiline: true, rows: 4,
+                placeholder: 'Welcome\nAdd another line'
+            },
             fontSize: { type: 'number', label: 'Font size', min: 8, max: 256, step: 1 },
             color: { type: 'color', label: 'Text color' },
             backgroundColor: { type: 'color', label: 'Background color' },

@@ -746,7 +746,9 @@ pseudo-curl turbulence. **`simulationSpace: 'world'`** parents the points to
 the scene root and spawns at the emitter's world transform, so smoke trails
 detach and stay put while the object moves (`local` remains the default).
 
-**Rendering**: `blending` picks normal or additive; an optional image
+**Rendering**: `blending` picks normal or additive; particle batches render
+after ordinary transparent image planes so per-fragment depth, rather than
+emitter-origin sorting, decides which surface is in front. An optional image
 **`texture`** replaces the procedural soft disc (sRGB, loaded through the
 component asset pipeline so P2P transfer and blob GC keep working);
 `tilesX`/`tilesY` (1–16) turn it into a flipbook whose frame is computed
@@ -1031,10 +1033,11 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   support textures, flipbooks, and emitter shapes but still have no collision,
   and Text / Sign uses available system fonts.
 - Media Screen web surfaces follow the same CSS3D overlay constraints as
-  placed windows: remote sites may block framing. A throttled center-depth ray
-  hides a surface that is behind world geometry, but exact partial clipping of
-  a DOM iframe against WebGL geometry would still require a compositor-level
-  depth bridge or a noninteractive snapshot.
+  placed windows: remote sites may block framing. A throttled grid of depth
+  rays applies a coarse alpha mask when world geometry covers only part of a
+  surface, including transparent/depth-write-free visuals such as particles.
+  Exact per-pixel clipping of a DOM iframe against WebGL geometry would still
+  require a compositor-level depth bridge or a noninteractive snapshot.
 - Cross-object targets use stable IDs but the editor currently emphasizes
   components on `self`; richer object and space target pickers can be added
   without changing the action record shape.

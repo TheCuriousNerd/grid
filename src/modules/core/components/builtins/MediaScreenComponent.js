@@ -15,6 +15,8 @@ const VIDEO_EXTENSIONS = new Set([
 export const MEDIA_SCREEN_MAX_TEXTURE_DIMENSION = 2048;
 const WEB_OCCLUSION_INTERVAL_SECONDS = 0.1;
 const WEB_OCCLUSION_EPSILON = 0.001;
+const WEB_OCCLUSION_COLUMNS = 9;
+const WEB_OCCLUSION_ROWS = 5;
 
 function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
     const numeric = value === null || (typeof value === 'string' && value.trim() === '')
@@ -121,8 +123,9 @@ export class MediaScreenComponentRuntime {
         this.occlusionElapsed = WEB_OCCLUSION_INTERVAL_SECONDS;
         this.raycaster = new THREE.Raycaster();
         this.cameraWorldPosition = new THREE.Vector3();
-        this.screenWorldPosition = new THREE.Vector3();
+        this.screenSamplePosition = new THREE.Vector3();
         this.screenDirection = new THREE.Vector3();
+        this.webOcclusionSignature = null;
         this.generation = 0;
         this.destroyed = false;
     }
@@ -468,6 +471,7 @@ export class MediaScreenComponentRuntime {
             interactive: true,
             doubleSided: properties.doubleSided === true
         });
+        this.webOcclusionSignature = null;
         this.needsUpdate = true;
         this.occlusionElapsed = WEB_OCCLUSION_INTERVAL_SECONDS;
         this._syncWebOcclusion();
@@ -486,34 +490,95 @@ export class MediaScreenComponentRuntime {
         const camera = sceneModule?.camera;
         const sceneRoot = sceneModule?.scene;
         if (!this.webAnchor || !this.webFrame || !camera || !sceneRoot) {
-            if (this.webFrame?.style) this.webFrame.style.visibility = '';
+            this._applyWebOcclusionMask(null);
             return false;
         }
-
-        this.webAnchor.getWorldPosition(this.screenWorldPosition);
         camera.getWorldPosition?.(this.cameraWorldPosition);
         if (!camera.getWorldPosition) this.cameraWorldPosition.copy(camera.position);
-        this.screenDirection.subVectors(this.screenWorldPosition, this.cameraWorldPosition);
-        const distance = this.screenDirection.length();
-        if (!Number.isFinite(distance) || distance <= WEB_OCCLUSION_EPSILON) {
-            this.webFrame.style.visibility = '';
-            return false;
+        const properties = this.context.getComponent()?.properties || {};
+        const width = finiteNumber(properties.width, 1.6, 0.05, 1000);
+        const height = finiteNumber(properties.height, 0.9, 0.05, 1000);
+        this.root.updateWorldMatrix?.(true, false);
+        const samples = [];
+        let occludedCount = 0;
+
+        for (let row = 0; row < WEB_OCCLUSION_ROWS; row++) {
+            const localY = height * (0.5 - (row + 0.5) / WEB_OCCLUSION_ROWS);
+            for (let column = 0; column < WEB_OCCLUSION_COLUMNS; column++) {
+                const localX = width * ((column + 0.5) / WEB_OCCLUSION_COLUMNS - 0.5);
+                this.screenSamplePosition.set(localX, localY, this.webAnchor.position.z)
+                    .applyMatrix4(this.root.matrixWorld);
+                this.screenDirection.subVectors(
+                    this.screenSamplePosition,
+                    this.cameraWorldPosition
+                );
+                const distance = this.screenDirection.length();
+                let occluded = false;
+                if (Number.isFinite(distance) && distance > WEB_OCCLUSION_EPSILON) {
+                    this.raycaster.set(
+                        this.cameraWorldPosition,
+                        this.screenDirection.multiplyScalar(1 / distance)
+                    );
+                    this.raycaster.near = camera.near || 0;
+                    this.raycaster.far = Math.max(0, distance - WEB_OCCLUSION_EPSILON);
+                    if (camera.layers) this.raycaster.layers.mask = camera.layers.mask;
+                    occluded = this.raycaster.intersectObjects(sceneRoot.children, true)
+                        .some((hit) => this._isOccludingObject(hit.object));
+                }
+                samples.push(occluded);
+                if (occluded) occludedCount++;
+            }
         }
 
-        this.raycaster.set(this.cameraWorldPosition, this.screenDirection.multiplyScalar(1 / distance));
-        this.raycaster.near = camera.near || 0;
-        this.raycaster.far = Math.max(0, distance - WEB_OCCLUSION_EPSILON);
-        if (camera.layers) this.raycaster.layers.mask = camera.layers.mask;
+        this._applyWebOcclusionMask(samples);
+        return occludedCount > 0;
+    }
 
-        const entities = this.context.grid.modules.get('core.entities');
-        const roots = (entities?.api?.getAll?.() || [])
-            .map((entity) => entity?.mesh)
-            .filter(Boolean);
-        const candidates = roots.length ? roots : sceneRoot.children;
-        const occluded = this.raycaster.intersectObjects(candidates, true)
-            .some((hit) => this._isOccludingObject(hit.object));
-        this.webFrame.style.visibility = occluded ? 'hidden' : '';
-        return occluded;
+    _applyWebOcclusionMask(samples) {
+        if (!this.webFrame?.style) return;
+        const signature = Array.isArray(samples)
+            ? samples.map((occluded) => occluded ? '1' : '0').join('')
+            : '';
+        if (signature === this.webOcclusionSignature) return;
+        this.webOcclusionSignature = signature;
+        const style = this.webFrame.style;
+        const clearMask = () => {
+            style.maskImage = '';
+            style.webkitMaskImage = '';
+            style.maskSize = '';
+            style.webkitMaskSize = '';
+            style.maskRepeat = '';
+            style.webkitMaskRepeat = '';
+        };
+        if (!samples?.some(Boolean)) {
+            style.visibility = '';
+            clearMask();
+            return;
+        }
+        if (samples.every(Boolean)) {
+            style.visibility = 'hidden';
+            clearMask();
+            return;
+        }
+
+        const visibleCells = [];
+        samples.forEach((occluded, index) => {
+            if (occluded) return;
+            const x = index % WEB_OCCLUSION_COLUMNS;
+            const y = Math.floor(index / WEB_OCCLUSION_COLUMNS);
+            visibleCells.push(`<rect x="${x - 0.01}" y="${y - 0.01}" width="1.02" height="1.02" fill="white"/>`);
+        });
+        const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 '
+            + `${WEB_OCCLUSION_COLUMNS} ${WEB_OCCLUSION_ROWS}">`
+            + `${visibleCells.join('')}</svg>`;
+        const mask = `url("data:image/svg+xml,${encodeURIComponent(svg)}")`;
+        style.visibility = '';
+        style.maskImage = mask;
+        style.webkitMaskImage = mask;
+        style.maskSize = '100% 100%';
+        style.webkitMaskSize = '100% 100%';
+        style.maskRepeat = 'no-repeat';
+        style.webkitMaskRepeat = 'no-repeat';
     }
 
     _isOccludingObject(object) {
@@ -526,8 +591,6 @@ export class MediaScreenComponentRuntime {
         const materials = Array.isArray(object?.material) ? object.material : [object?.material];
         return materials.some((material) => material
             && material.visible !== false
-            && material.depthTest !== false
-            && material.depthWrite !== false
             && material.colorWrite !== false
             && (!material.transparent || Number(material.opacity) > 0.01));
     }
@@ -696,6 +759,7 @@ export class MediaScreenComponentRuntime {
         this.generation++;
         this.webSurface?.destroy?.();
         this.webSurface = null;
+        this.webOcclusionSignature = null;
         this.needsUpdate = false;
         this.webFrame = null;
         this.webConsent = null;
