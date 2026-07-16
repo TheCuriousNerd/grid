@@ -3,6 +3,13 @@ import { Entity } from '../../entities/Entity.js';
 import { NameTag } from '../../entities/NameTag.js';
 import { getDefaultModelUpAxis, resolveMimeType } from '../FileTypeSupport.js';
 
+// Keep the open-folder shelf clear of the folder that owns it. Nested
+// folders repeat this rise/backstep, producing a shallow leaning stack
+// instead of laying every expanded platform over the folder below it.
+const EXPANDED_PLATFORM_Y = 0.35;
+const EXPANDED_PLATFORM_Z = -0.55;
+const EXPANDED_CHILD_CLEARANCE = 0.6;
+
 /**
  * DirectoryEntity - Visual representation of a folder in 3D space
  *
@@ -246,12 +253,12 @@ export class DirectoryEntity extends Entity {
                 opacity: 0.8
             });
             this.platform = new THREE.Mesh(platformGeometry, platformMaterial);
-            this.platform.position.y = -0.3;
+            this.platform.position.set(0, EXPANDED_PLATFORM_Y, EXPANDED_PLATFORM_Z);
             this.childContainer.add(this.platform);
 
             // Grid lines on platform
             this.platformGrid = new THREE.GridHelper(platformSize - 0.2, Math.ceil(platformSize), 0x3a3a4e, 0x3a3a4e);
-            this.platformGrid.position.y = -0.27;
+            this.platformGrid.position.set(0, EXPANDED_PLATFORM_Y + 0.03, EXPANDED_PLATFORM_Z);
             this.childContainer.add(this.platformGrid);
         }
 
@@ -309,8 +316,9 @@ export class DirectoryEntity extends Entity {
 
             const position = {
                 x: this.position.x + (col - (cols - 1) / 2) * 1.0,
-                y: this.position.y + 0.3,
-                z: this.position.z + (row - (Math.ceil(this.children.length / cols) - 1) / 2) * 1.0
+                y: this.position.y + EXPANDED_PLATFORM_Y + EXPANDED_CHILD_CLEARANCE,
+                z: this.position.z + EXPANDED_PLATFORM_Z
+                    + (row - (Math.ceil(this.children.length / cols) - 1) / 2) * 1.0
             };
 
             // Children are transient views of this folder's metadata: not
