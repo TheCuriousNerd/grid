@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import * as THREE from 'three';
 
 import {
+    attachmentPropertiesForWorldMatrix,
     ParentAttachmentComponentRuntime,
     createParentAttachmentComponentDefinition,
     resolveAttachmentWorldMatrix
@@ -93,6 +94,32 @@ test('parent attachment reports missing parents and rejects direct or indirect c
         activeIds: new Set(['first'])
     });
     assert.match(inactive.error, /active layer/);
+});
+
+test('attachment edits reject local shear that component TRS fields cannot preserve', () => {
+    const parent = makeObject('parent', {
+        rotation: [0, Math.PI / 4, 0],
+        scale: [2, 1, 0.5]
+    });
+    const child = makeObject('child', {
+        attachment: { parentObjectId: parent.id }
+    });
+    const entities = new Map([[parent.id, parent], [child.id, child]]);
+    const desiredWorld = new THREE.Matrix4().compose(
+        new THREE.Vector3(3, 2, 1),
+        new THREE.Quaternion(),
+        new THREE.Vector3(1, 1, 1)
+    );
+
+    const result = attachmentPropertiesForWorldMatrix(
+        child,
+        desiredWorld,
+        { get: (id) => entities.get(id) || null },
+        { activeIds: new Set(entities.keys()) }
+    );
+
+    assert.equal(result.properties, null);
+    assert.match(result.error, /rotated non-uniform scale/);
 });
 
 test('parent attachment runtime applies only mesh transforms and restores the serialized fallback', () => {

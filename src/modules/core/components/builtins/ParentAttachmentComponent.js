@@ -146,6 +146,15 @@ export function attachmentPropertiesForWorldMatrix(
         || scale.x > MAX_SCALE || scale.y > MAX_SCALE || scale.z > MAX_SCALE) {
         return { properties: null, error: 'Attachment transform cannot use mirrored or zero scale' };
     }
+    const recomposed = new THREE.Matrix4().compose(position, quaternion, scale);
+    const hasUnrepresentableShear = local.elements.some((value, index) =>
+        Math.abs(value - recomposed.elements[index]) > 1e-5);
+    if (hasUnrepresentableShear) {
+        return {
+            properties: null,
+            error: 'Attachment transform cannot preserve this pose under a rotated non-uniform scale'
+        };
+    }
     const rotation = new THREE.Euler().setFromQuaternion(quaternion, 'XYZ');
     return {
         properties: {
