@@ -231,8 +231,12 @@ export class FileEntity extends Entity {
     createImageMesh() {
         const group = new THREE.Group();
 
-        // Frame
-        const frameGeometry = new THREE.BoxGeometry(0.65, 0.05, 0.5);
+        // Upright frame. Images used to be built as horizontal slabs and
+        // callers had to rotate the whole entity 90 degrees to stand them up.
+        // That authored tilt also made camera-follow yaw look like roll while
+        // carrying the image. Keep the entity's zero rotation upright, like
+        // the video screen and other world objects.
+        const frameGeometry = new THREE.BoxGeometry(0.65, 0.5, 0.05);
         const frameMaterial = new THREE.MeshStandardMaterial({
             color: 0x222222,
             roughness: 0.5
@@ -250,8 +254,7 @@ export class FileEntity extends Entity {
             transparent: true
         });
         this.imagePlane = new THREE.Mesh(imageGeometry, imageMaterial);
-        this.imagePlane.position.y = 0.03;
-        this.imagePlane.rotation.x = -Math.PI / 2;
+        this.imagePlane.position.z = 0.03;
         group.add(this.imagePlane);
         this.applyBezelVisibility();
 
