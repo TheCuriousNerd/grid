@@ -47,6 +47,7 @@ class FakeElement {
 
 test('media screen classifies supported asset manifests', () => {
     assert.equal(classifyMediaScreenAsset({ mimeType: 'image/png', name: 'asset.bin' }), 'image');
+    assert.equal(classifyMediaScreenAsset({ mimeType: 'image/gif', name: 'animation.gif' }), 'image');
     assert.equal(classifyMediaScreenAsset({ mimeType: '', name: 'clip.MP4' }), 'video');
     assert.equal(classifyMediaScreenAsset({ mimeType: 'application/pdf', name: 'asset' }), 'pdf');
     assert.equal(classifyMediaScreenAsset({ mimeType: 'text/plain', name: 'notes.txt' }), null);
@@ -100,6 +101,57 @@ test('media screen downsamples oversized still images before texture installatio
         assert.ok(runtime.texture instanceof THREE.CanvasTexture);
         assert.equal(runtime.texture.generateMipmaps, false);
         assert.equal(runtime.texture.minFilter, THREE.LinearFilter);
+    } finally {
+        await runtime.destroy();
+        THREE.TextureLoader.prototype.loadAsync = previousLoadAsync;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    }
+});
+
+test('media screen keeps animated image decoders mounted and uploads later GIF frames', async () => {
+    const previousDocument = globalThis.document;
+    const previousLoadAsync = THREE.TextureLoader.prototype.loadAsync;
+    const body = new FakeElement('body');
+    const image = new FakeElement('img');
+    image.naturalWidth = 320;
+    image.naturalHeight = 180;
+    globalThis.document = {
+        body,
+        createElement: (tagName) => new FakeElement(tagName)
+    };
+    const sourceTexture = new THREE.Texture(image);
+    THREE.TextureLoader.prototype.loadAsync = async () => sourceTexture;
+    const component = {
+        id: 'animated-gif-screen',
+        properties: { ...createMediaScreenComponentDefinition().defaultProperties }
+    };
+    const object = { id: 'animated-gif-host', mesh: new THREE.Group() };
+    const runtime = new MediaScreenComponentRuntime({
+        object,
+        getComponent: () => component,
+        setStatus() {},
+        grid: { modules: { get: () => null } },
+        releaseAsset() {}
+    });
+    runtime.root = new THREE.Group();
+    object.mesh.add(runtime.root);
+    runtime.generation = 1;
+    try {
+        await runtime._loadImage('blob:animated-gif', 1, { animated: true });
+        assert.equal(runtime.animatedImage, true);
+        assert.equal(runtime.needsUpdate, true);
+        assert.equal(image.parentNode, body,
+            'the browser decoder source stays mounted while the screen is active');
+        assert.equal(image.attributes.get('data-grid-animated-media-screen'), component.id);
+
+        const version = runtime.texture.version;
+        runtime.updateFrame(1 / 30);
+        assert.ok(runtime.texture.version > version,
+            'the current decoded GIF frame is marked for a fresh GPU upload');
+
+        await runtime.destroy();
+        assert.equal(image.parentNode, null);
     } finally {
         await runtime.destroy();
         THREE.TextureLoader.prototype.loadAsync = previousLoadAsync;
@@ -382,8 +434,12 @@ test('web media screens hide when world geometry is closer to the camera', async
     const occluder = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 0.5), occluderMaterial);
     occluder.position.z = 2;
     scene.add(occluder);
+    const spriteMaterial = new THREE.SpriteMaterial();
+    const sprite = new THREE.Sprite(spriteMaterial);
+    sprite.position.x = 10;
+    scene.add(sprite);
     scene.updateMatrixWorld(true);
-    const entities = [{ mesh: hostMesh }, { mesh: occluder }];
+    const entities = [{ mesh: hostMesh }, { mesh: occluder }, { mesh: sprite }];
     const definition = createMediaScreenComponentDefinition();
     const component = {
         id: 'occluded-web-screen',
@@ -416,6 +472,8 @@ test('web media screens hide when world geometry is closer to the camera', async
     try {
         await runtime.start();
         assert.equal(runtime.needsUpdate, true);
+        assert.equal(runtime.raycaster.camera, camera,
+            'sprite raycasts receive the active camera instead of reading null.matrixWorld');
         assert.equal(runtime.webFrame.style.visibility, 'hidden');
 
         entities.splice(1, 1);
@@ -430,6 +488,7 @@ test('web media screens hide when world geometry is closer to the camera', async
         hostMaterial.dispose();
         occluder.geometry.dispose();
         occluderMaterial.dispose();
+        spriteMaterial.dispose();
         if (previousDocument === undefined) delete globalThis.document;
         else globalThis.document = previousDocument;
     }

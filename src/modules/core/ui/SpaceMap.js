@@ -76,6 +76,7 @@ export class SpaceMap {
         this.grid.modules.on('space:loaded', refresh);
         this.grid.modules.on('space:components-changed', refresh);
         this.grid.modules.on('world-save:created', refresh);
+        this.grid.modules.on('world-save:overwritten', refresh);
         this.grid.modules.on('world-save:deleted', refresh);
         this.grid.modules.on('world-save:restored', refresh);
         this.grid.modules.on('widget:visibility-changed', ({ id }) => {
@@ -657,6 +658,34 @@ export class SpaceMap {
             const actions = document.createElement('div');
             actions.className = 'sm-layer-actions';
 
+            const overwriteBtn = document.createElement('button');
+            overwriteBtn.className = 'sm-btn sm-overwrite-save-btn';
+            overwriteBtn.textContent = 'Save';
+            overwriteBtn.dataset.focusKey = `save-${save.id}`;
+            overwriteBtn.setAttribute('aria-label', `Overwrite ${save.name} with the current world`);
+            overwriteBtn.title = 'Overwrite this save with the world as it looks now';
+            overwriteBtn.onclick = async () => {
+                if (overwriteBtn.disabled) return;
+                overwriteBtn.disabled = true;
+                overwriteBtn.textContent = 'Saving…';
+                try {
+                    const liveSpaces = this.grid.modules.get('core.spaces');
+                    const overwritten = await liveSpaces?.api?.overwriteWorldSave?.(save.id);
+                    if (!overwritten) throw new Error('Overwrite was rejected');
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                        `Updated “${save.name}”`, 2200
+                    );
+                    this._refreshAll();
+                } catch (e) {
+                    console.error('[SpaceMap] Could not overwrite world save:', e);
+                    overwriteBtn.disabled = false;
+                    overwriteBtn.textContent = 'Save';
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                        'Could not update this save', 2500
+                    );
+                }
+            };
+
             const loadBtn = document.createElement('button');
             loadBtn.className = 'sm-btn sm-load-save-btn';
             loadBtn.textContent = 'Load';
@@ -737,7 +766,7 @@ export class SpaceMap {
                 this._refreshAll();
             };
 
-            actions.append(loadBtn, deleteBtn);
+            actions.append(overwriteBtn, loadBtn, deleteBtn);
             row.append(info, actions);
             list.appendChild(row);
         }
