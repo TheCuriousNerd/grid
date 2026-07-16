@@ -5,6 +5,7 @@ export const SUPPORTED_TRIGGER_ACTIONS = new Set([
     'toggle-audio',
     'enable-component',
     'disable-component',
+    'toggle-component',
     'set-property',
     'invoke-component-action',
     'emit-message'
