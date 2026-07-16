@@ -3,6 +3,7 @@ import {
     attachmentPropertiesForLocalMatrix,
     resolveAttachmentWorldMatrix
 } from '../components/builtins/ParentAttachmentComponent.js';
+import { SelectionBoxHelper } from './SelectionBoxHelper.js';
 
 /**
  * ObjectsMenu - a hierarchy-style window (O key) for the current space.
@@ -1604,13 +1605,13 @@ export class ObjectsMenu {
     _createSelectionHelper(entity, color = 0x44aaff) {
         const scene = this.grid.modules.get('core.scene')?.scene;
         if (entity?.mesh?.isObject3D && scene?.add) {
-            const helper = new THREE.BoxHelper(entity.mesh, color);
+            const helper = new SelectionBoxHelper(entity.mesh, color);
             scene.add(helper);
             return helper;
         }
         // A scene may be between hot-reload instances. Keep the shared
         // selection coherent; the next deliberate selection after scene load
-        // will create the ordinary BoxHelper.
+        // will create the ordinary visible outline.
         return {
             update() {},
             removeFromParent() {},
