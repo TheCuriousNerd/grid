@@ -659,6 +659,37 @@ test('multi-selection context menu opens an undoable shared-toggle inspector', a
     assert.equal(win.activateCount, 1);
 });
 
+test('multi-selection undo syncs defaults for originally implicit toggles', async (t) => {
+    const first = makeEntity('implicit-first', 'core:cube');
+    const second = makeEntity('implicit-second', 'core:sphere');
+    const harness = createHarness(t, {
+        entities: [first, second],
+        activeIds: [first.id, second.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id) || null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id, options) => {
+        commits.push({ id, options });
+    };
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    assert.equal(
+        interactions._setSharedToggleForEntities([first.id, second.id], 'animate', true),
+        true
+    );
+    assert.equal(first.data.animate, true);
+    assert.equal(second.data.animate, true);
+
+    await interactions.history.undo();
+    assert.equal(Object.prototype.hasOwnProperty.call(first.data, 'animate'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(second.data, 'animate'), false);
+    assert.deepEqual(commits.slice(-2), [
+        { id: first.id, options: { propertyOverrides: { animate: false } } },
+        { id: second.id, options: { propertyOverrides: { animate: false } } }
+    ]);
+});
+
 test('trigger-only interactions supply the context label and own double-click', (t) => {
     const object = makeEntity('trigger-object', 'core:cube', { name: 'Radio' });
     const harness = createHarness(t, {
@@ -1781,6 +1812,39 @@ test('movement lock persists through transient folder metadata', (t) => {
         harness.emitted.filter(({ event }) => event === 'entity:changed').length,
         2
     );
+});
+
+test('multi-properties retains explicit folder-child toggle values', (t) => {
+    const childMeta = { cid: 'child-file', name: 'notes.txt', bob: true };
+    let rootCommits = 0;
+    const parent = {
+        id: 'parent-folder',
+        children: [childMeta],
+        _commitRoot() { rootCommits++; }
+    };
+    const child = {
+        id: 'child-view',
+        type: 'core:file',
+        data: {
+            parentDir: parent.id,
+            childId: childMeta.cid,
+            owner: 'owner',
+            bob: true
+        }
+    };
+    const harness = createHarness(t, {
+        entities: [parent, child],
+        activeIds: [parent.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === parent.id ? parent : id === child.id ? child : null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    assert.equal(interactions._setSharedToggleForEntities([child.id], 'bob', false), true);
+    assert.equal(child.data.bob, false);
+    assert.equal(childMeta.bob, false,
+        'the authored false survives file entities whose implicit bob default is true');
+    assert.equal(rootCommits, 1);
 });
 
 test('movement lock and permissions keep ineligible selection members out of direct drags', async (t) => {
