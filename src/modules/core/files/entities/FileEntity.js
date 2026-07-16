@@ -98,6 +98,7 @@ export class FileEntity extends Entity {
 
         // Create mesh based on file type
         this.mesh = await this.createMeshForType(mimeType);
+        this._ensureMissingFileGroups();
 
         // Apply position
         this.mesh.position.copy(this.position);
@@ -122,7 +123,7 @@ export class FileEntity extends Entity {
         // upgrade path can load the image preview.
         if (!hasBlob && this.data.hash && files?.api?.hasBlobFor) {
             files.api.hasBlobFor(this.data.hash).then(async (stored) => {
-                if (stored && this.mesh) {
+                if (stored && this.mesh && !this._destroyed) {
                     this.updateVisualState('local');
                 } else if (!stored && !this._destroyed) {
                     const localStatus = await files.api.getLocalStorageStatus?.(this.data.hash);
@@ -193,6 +194,144 @@ export class FileEntity extends Entity {
         }
 
         return this.createGenericMesh();
+    }
+
+    /**
+     * Keep the file's authored/type-specific visual separate from the
+     * receiver-local missing-bytes visual. Availability is deliberately not
+     * serialized: two people can see the same core:file manifest while only
+     * one of them has its content-addressed blob.
+     *
+     * This upgrader is idempotent because live FileEntity instances survive a
+     * core.files hot reload. Component-owned roots, name tags, and transfer
+     * indicators stay outside the content group so a missing file remains
+     * selectable and can still communicate its owner/progress state.
+     */
+    _ensureMissingFileGroups() {
+        if (this._destroyed || !this.mesh?.children) return false;
+
+        let content = this.fileContentGroup;
+        if (!content || content.parent !== this.mesh) {
+            content = this.mesh.children.find(
+                (child) => child.userData?.fileAvailabilityRole === 'content'
+            ) || null;
+        }
+
+        let missing = this.missingFileGroup;
+        if (!missing || missing.parent !== this.mesh) {
+            missing = this.mesh.children.find(
+                (child) => child.userData?.fileAvailabilityRole === 'missing'
+            ) || null;
+        }
+
+        if (!content) {
+            content = new THREE.Group();
+            content.name = 'grid-file-content';
+            content.userData.fileAvailabilityRole = 'content';
+
+            const excluded = new Set([
+                missing,
+                this.nameTag?.sprite,
+                this.ownerIndicator,
+                this.progressRing
+            ].filter(Boolean));
+            for (const child of [...this.mesh.children]) {
+                if (excluded.has(child) || child.userData?.fileAvailabilityRole
+                    || child.userData?.componentId) continue;
+                content.add(child);
+            }
+            this.mesh.add(content);
+        }
+
+        if (!missing) {
+            missing = this.createMissingFileGroup();
+            this.mesh.add(missing);
+        }
+
+        this.fileContentGroup = content;
+        this.missingFileGroup = missing;
+        return true;
+    }
+
+    // A small, unmistakable 3D "broken file" object built entirely from
+    // geometry so it works before any file bytes, textures, or fonts exist.
+    createMissingFileGroup() {
+        const group = new THREE.Group();
+        group.name = 'grid-missing-file';
+        group.userData.fileAvailabilityRole = 'missing';
+
+        const shell = new THREE.Mesh(
+            new THREE.BoxGeometry(0.5, 0.5, 0.5),
+            new THREE.MeshStandardMaterial({
+                color: 0x7f1d4e,
+                emissive: 0x3f0a28,
+                roughness: 0.35,
+                metalness: 0.25,
+                wireframe: true
+            })
+        );
+        shell.userData.missingFilePlaceholder = true;
+        shell.userData.entityId = this.id;
+        group.add(shell);
+
+        const core = new THREE.Mesh(
+            new THREE.OctahedronGeometry(0.15, 0),
+            new THREE.MeshStandardMaterial({
+                color: 0x1f1020,
+                emissive: 0x220817,
+                roughness: 0.8
+            })
+        );
+        core.userData.missingFilePlaceholder = true;
+        core.userData.entityId = this.id;
+        group.add(core);
+
+        const crossGeometry = new THREE.BoxGeometry(0.065, 0.58, 0.04);
+        const crossMaterial = new THREE.MeshBasicMaterial({ color: 0xfb7185 });
+        for (const z of [-0.27, 0.27]) {
+            for (const angle of [-Math.PI / 4, Math.PI / 4]) {
+                const bar = new THREE.Mesh(crossGeometry, crossMaterial);
+                bar.position.z = z;
+                bar.rotation.z = angle;
+                bar.userData.missingFilePlaceholder = true;
+                bar.userData.entityId = this.id;
+                group.add(bar);
+            }
+        }
+
+        group.visible = false;
+        return group;
+    }
+
+    applyMissingFileState(state = this.data?.state) {
+        if (!this._ensureMissingFileGroups()) return false;
+        // A local OS drop already owns its File while hashing/storing it. Keep
+        // that type-specific ingest visual; only metadata-only receivers (and
+        // broken local references) need the missing-bytes model.
+        const missing = state !== 'local' && this.data?.preparing !== true;
+        this.fileContentGroup.visible = !missing;
+        this.missingFileGroup.visible = missing;
+        this.nameTag?.refreshBounds?.(this.mesh);
+        return missing;
+    }
+
+    _disposeMissingFileGroup() {
+        const group = this.missingFileGroup;
+        if (!group) return;
+        const geometries = new Set();
+        const materials = new Set();
+        group.traverse((object) => {
+            if (object.geometry) geometries.add(object.geometry);
+            for (const material of Array.isArray(object.material)
+                ? object.material
+                : object.material ? [object.material] : []) {
+                materials.add(material);
+            }
+        });
+        group.removeFromParent?.();
+        for (const geometry of geometries) geometry.dispose?.();
+        for (const material of materials) material.dispose?.();
+        this.missingFileGroup = null;
     }
 
     createDocumentMesh(color = 0xffffff, { upright = false } = {}) {
@@ -1695,10 +1834,11 @@ export class FileEntity extends Entity {
     }
 
     updateVisualState(state) {
+        if (this._destroyed || !this.mesh) return false;
         this.data.state = state;
 
         const mainMesh = this.mesh.children[0];
-        if (!mainMesh) return;
+        if (!mainMesh) return false;
         if (state !== 'unavailable') this._setMeshGrayscale(false);
 
         switch (state) {
@@ -1739,6 +1879,8 @@ export class FileEntity extends Entity {
                 this._setMeshGrayscale(true);
                 break;
         }
+        this.applyMissingFileState(state);
+        return true;
     }
 
     applyStoredAppearance(options = null) {
@@ -1972,6 +2114,7 @@ export class FileEntity extends Entity {
         this._previewReloadPending = false;
         this._disposeImagePreview();
         this._dispose3DModelPreview();
+        this._disposeMissingFileGroup();
         this._disposeMedia();
         this.mediaControls?.dispose();
         this.mediaControls = null;
