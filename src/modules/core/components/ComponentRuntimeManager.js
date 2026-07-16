@@ -18,12 +18,18 @@ export function resolveObjectInteraction(components, registry) {
     let interaction = null;
     let firstTrigger = null;
     let labelledTrigger = null;
+    let portal = null;
 
     for (const raw of Array.isArray(components) ? components : []) {
-        if (!raw || raw.enabled === false || !['interaction', 'trigger'].includes(raw.type)) continue;
+        if (!raw || raw.enabled === false
+            || !['interaction', 'trigger', 'portal-spawn'].includes(raw.type)) continue;
         const prepared = registry.prepare(raw, 'object');
         if (!prepared.known || prepared.unsupportedVersion || prepared.errors.length) continue;
         const component = prepared.component;
+        if (component.type === 'portal-spawn') {
+            if (component.properties?.activateOnInteract !== false) portal ||= component;
+            continue;
+        }
         if (component.type === 'interaction') {
             interaction ||= component;
             continue;
@@ -35,10 +41,13 @@ export function resolveObjectInteraction(components, registry) {
         }
     }
 
-    if (!interaction && !firstTrigger) return null;
-    const source = labelledTrigger || interaction || firstTrigger;
+    if (!interaction && !firstTrigger && !portal) return null;
+    const source = labelledTrigger || interaction || portal || firstTrigger;
     const label = String(
-        labelledTrigger?.properties?.prompt || interaction?.properties?.prompt || 'Interact'
+        labelledTrigger?.properties?.prompt
+        || interaction?.properties?.prompt
+        || portal?.properties?.prompt
+        || 'Interact'
     ).trim() || 'Interact';
     return {
         componentId: source.id,
@@ -508,7 +517,48 @@ export class ComponentRuntimeManager {
     }
 
     update(deltaTime) {
-        for (const record of [...this.updating]) {
+        // A runtime may opt into a later numeric phase when it must consume the
+        // final transform produced by another component (attachments,
+        // billboards, colliders, volumes). Within a phase, preserve host order
+        // and each host's serialized component order. Runtime Set insertion can
+        // change after disable/enable or dependency refresh and must not change
+        // which of two authored transform writers runs last.
+        const hostRanks = new Map();
+        let nextHostRank = 0;
+        for (const host of this.hosts?.values?.() || []) {
+            if (!hostRanks.has(host)) hostRanks.set(host, nextHostRank++);
+        }
+        const componentOrders = new Map();
+        const authoredIndex = (record) => {
+            const host = record.host;
+            if (!hostRanks.has(host)) hostRanks.set(host, nextHostRank++);
+            if (!componentOrders.has(host)) {
+                const byId = new Map();
+                for (let index = 0; index < (host?.components?.length || 0); index++) {
+                    const id = host.components[index]?.id;
+                    if (typeof id === 'string' && !byId.has(id)) byId.set(id, index);
+                }
+                componentOrders.set(host, byId);
+            }
+            return componentOrders.get(host).get(record.component?.id) ?? Number.MAX_SAFE_INTEGER;
+        };
+        const scheduled = [...this.updating]
+            .map((record, index) => {
+                const numeric = Number(record.runtime?.updatePriority);
+                const componentIndex = authoredIndex(record);
+                return {
+                    record,
+                    index,
+                    priority: Number.isFinite(numeric) ? numeric : 0,
+                    hostRank: hostRanks.get(record.host),
+                    authoredIndex: componentIndex
+                };
+            })
+            .sort((a, b) => a.priority - b.priority
+                || a.hostRank - b.hostRank
+                || a.authoredIndex - b.authoredIndex
+                || a.index - b.index);
+        for (const { record } of scheduled) {
             if (record.destroyed || !record.runtime || record.component.enabled === false) {
                 this.updating.delete(record);
                 continue;
@@ -538,8 +588,44 @@ export class ComponentRuntimeManager {
         const runtime = record.runtime;
         const isCurrent = () => !record.destroyed && record.generation === generation &&
             record.runtime === runtime;
+        // Component actions may themselves run authored action lists. Carry a
+        // bounded invocation trace through those calls so a Timer that fires
+        // itself (or a longer State Machine/Timer cycle) cannot recurse
+        // forever. Independent user invocations intentionally begin with a
+        // fresh trace and remain concurrent.
+        const inheritedTrace = Array.isArray(source?._componentActionTrace)
+            ? source._componentActionTrace
+            : Array.isArray(source?.event?._componentActionTrace)
+                ? source.event._componentActionTrace
+                : [];
+        const trace = inheritedTrace
+            .filter((entry) => typeof entry === 'string')
+            .slice(-32);
+        const invocationKey = `${componentId}\n${actionName}`;
+        // State Machine transition actions carry the currently draining
+        // transition token. A same-machine trigger with that token is not
+        // recursive execution: the runtime's reentrant queue defers it until
+        // the active transition finishes. Let that one narrow case reach the
+        // queue while retaining the global depth bound and cycle protection
+        // for every other component action.
+        const reentrantStateMachineTrigger = actionName === 'trigger'
+            && record.component.type === 'state-machine'
+            && typeof runtime.activeTransitionToken === 'string'
+            && trace.includes(runtime.activeTransitionToken);
+        if (trace.length >= 32 || (trace.includes(invocationKey) && !reentrantStateMachineTrigger)) {
+            this.grid.modules.emit('component:action-blocked', {
+                componentId,
+                actionName,
+                reason: trace.length >= 32 ? 'depth' : 'cycle'
+            });
+            return false;
+        }
+        const tracedSource = {
+            ...(isObject(source) ? source : {}),
+            _componentActionTrace: [...trace, invocationKey]
+        };
         try {
-            const result = execute(runtime, args, this._createContext(record), source);
+            const result = execute(runtime, args, this._createContext(record), tracedSource);
             Promise.resolve(result).catch((error) => {
                 if (isCurrent()) {
                     record.status = { state: 'error', message: error?.message || String(error) };
@@ -620,7 +706,8 @@ export class ComponentRuntimeManager {
     executeTriggerAction(sourceHost, action, event = {}) {
         if (!isObject(action) || typeof action.type !== 'string') return false;
         const target = isObject(action.target) ? action.target : {};
-        const objectId = target.objectId === 'self' || !target.objectId
+        const selfTarget = target.objectId === 'self' || !target.objectId;
+        const objectId = selfTarget
             ? sourceHost.target.id
             : target.objectId;
 
@@ -640,9 +727,28 @@ export class ComponentRuntimeManager {
                 : false;
         }
 
-        const mutationTarget = sourceHost.target.kind === 'space' && objectId === sourceHost.target.id
+        const mutationTarget = selfTarget && sourceHost.target.kind === 'space'
             ? sourceHost.target
             : { kind: 'object', id: objectId };
+        if (action.type === 'invoke-component-action') {
+            const actionName = typeof action.actionName === 'string'
+                ? action.actionName.trim()
+                : '';
+            if (!target.componentId || !actionName) return false;
+            const targetRecord = this.componentIndex.get(target.componentId);
+            if (!targetRecord || targetRecord.host.target.kind !== mutationTarget.kind
+                || String(targetRecord.host.target.id) !== String(mutationTarget.id)) return false;
+            return this.invokeComponentAction(
+                target.componentId,
+                actionName,
+                cloneJSON(action.args, {}),
+                {
+                    sourceHost,
+                    event,
+                    _componentActionTrace: event?._componentActionTrace
+                }
+            );
+        }
         if (action.type === 'enable-component' || action.type === 'disable-component') {
             if (!target.componentId) return false;
             return this.module.api.setComponentEnabled(
@@ -665,7 +771,7 @@ export class ComponentRuntimeManager {
         if (action.type === 'emit-message') {
             const name = typeof action.message === 'string' ? action.message.trim() : '';
             if (!name) return false;
-            this.emitMessage(objectId, name, cloneJSON(action.value, null), {
+            this.emitMessage(mutationTarget, name, cloneJSON(action.value, null), {
                 objectId: sourceHost.target.id,
                 componentId: event.componentId || null
             }, event._messageTrace);

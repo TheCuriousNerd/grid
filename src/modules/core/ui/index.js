@@ -85,7 +85,9 @@ export default {
         this.api.goToEntity = this.api.goToEntity.bind(this);
         this.api.teleportTo = this.api.teleportTo.bind(this);
         this.api.spawnEntity = this.api.spawnEntity.bind(this);
+        this.api.spawnEntityFromData = this.api.spawnEntityFromData.bind(this);
         this.api.createWindow = this.api.createWindow.bind(this);
+        this.api.createWorldSurface = this.api.createWorldSurface.bind(this);
         this.api.registerWindowKind = this.api.registerWindowKind.bind(this);
         this.api.registerWidgetKind = this.api.registerWidgetKind.bind(this);
         this.api.unregisterWidgetKind = this.api.unregisterWidgetKind.bind(this);
@@ -321,9 +323,23 @@ export default {
             return this.worldInteractions.spawnEntity(type, position);
         },
 
+        // Permission-aware, undoable spawn with authored serializable data.
+        // Used by local object templates so components and appearance travel
+        // through the same history path as ordinary world creation.
+        spawnEntityFromData(type, data, historyLabel = 'spawn') {
+            return this.worldInteractions.spawnEntityFromData(type, data, historyLabel);
+        },
+
         // Create a managed floating window; see WindowManager.create.
         createWindow(options) {
             return this.windowManager.create(options);
+        },
+
+        // Attach a DOM surface to a Three.js anchor in the shared CSS3D
+        // overlay. The returned handle owns teardown and remains deliberately
+        // smaller than the managed-window lifecycle.
+        createWorldSurface(options) {
+            return this.windowManager.createWorldSurface(options);
         },
 
         // Register a window-kind builder so placed/persisted windows of

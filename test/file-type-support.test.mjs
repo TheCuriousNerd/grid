@@ -211,7 +211,7 @@ test('new direct model imports use Auto while world rotation remains zero', asyn
     assert.equal(Object.prototype.hasOwnProperty.call(spawnedData, 'rotation'), false);
 });
 
-test('expanded folders preserve model axes and video playback metadata', async () => {
+test('expanded folders preserve model axes, playback metadata, and movement locks', async () => {
     const spawned = [];
     const directory = Object.create(DirectoryEntity.prototype);
     directory.id = 'folder-1';
@@ -226,7 +226,8 @@ test('expanded folders preserve model axes and video playback metadata', async (
             mimeType: 'video/mp4',
             autoplay: true,
             loopAnimation: true,
-            showBezel: false
+            showBezel: false,
+            movementLocked: true
         }
     ];
     directory.childEntities = [];
@@ -251,6 +252,7 @@ test('expanded folders preserve model axes and video playback metadata', async (
     assert.equal(spawned[2].data.autoplay, true);
     assert.equal(spawned[2].data.loopAnimation, true);
     assert.equal(spawned[2].data.showBezel, false);
+    assert.equal(spawned[2].data.movementLocked, true);
 });
 
 test('inventory capture converts a pure legacy world correction into portable metadata', () => {
@@ -303,6 +305,7 @@ test('inventory capture and placement round-trip video autoplay', async () => {
             autoplay: true,
             loopAnimation: true,
             showBezel: false,
+            movementLocked: true,
             owner: 'owner'
         },
         position: new THREE.Vector3(1, 2, 3),
@@ -353,6 +356,7 @@ test('inventory capture and placement round-trip video autoplay', async () => {
     assert.equal(capture.captured, 1);
     assert.equal(entities.has(source.id), false);
     assert.equal(inventory.items[0].autoplay, true);
+    assert.equal(inventory.items[0].movementLocked, true);
 
     const placed = await inventory.placeInWorld(
         [inventory.items[0].cid], [], { x: 4, y: 5, z: 6 });
@@ -360,6 +364,7 @@ test('inventory capture and placement round-trip video autoplay', async () => {
     assert.equal(spawned[0].data.autoplay, true);
     assert.equal(spawned[0].data.loopAnimation, true);
     assert.equal(spawned[0].data.showBezel, false);
+    assert.equal(spawned[0].data.movementLocked, true);
     assert.deepEqual(spawned[0].data.position, { x: 4, y: 5, z: 6 });
     assert.deepEqual(commits, [spawned[0].id]);
     assert.equal(inventory.items.length, 0);

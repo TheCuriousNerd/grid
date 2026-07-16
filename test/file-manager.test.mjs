@@ -1447,6 +1447,49 @@ test('blob GC preserves hashes referenced only by persisted Plaza components', a
     assert.equal(kept.includes(hash), true);
 });
 
+test('blob GC preserves hashes referenced only by persisted object templates', async (t) => {
+    const hash = '3'.repeat(64);
+    const storage = makeStorage();
+    storage.api.readFile = async (name) => {
+        if (name === 'space_state.json') return { layers: {} };
+        if (name === 'plaza_state.json') return { entities: [] };
+        if (name === 'object_templates_localkey123456.json') {
+            return {
+                version: 1,
+                templates: [{
+                    id: 'template-only-asset',
+                    type: 'core:cube',
+                    data: {
+                        components: [{
+                            id: 'model-1',
+                            type: 'model',
+                            properties: { asset: { hash } }
+                        }]
+                    }
+                }]
+            };
+        }
+        return null;
+    };
+    storage.api.listFiles = async () => ['object_templates_localkey123456.json'];
+    let kept = null;
+    storage.api.gcBlobs = async (hashes) => {
+        kept = [...hashes];
+        return { deleted: 0, freedBytes: 0 };
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+
+    await manager._runBlobGC();
+
+    assert.equal(kept.includes(hash), true,
+        'durable template stores protect assets without core.inventory loaded');
+});
+
 test('large local imports stay queued behind two bounded streaming ingests', async (t) => {
     const storage = makeStorage();
     const pendingStores = [];

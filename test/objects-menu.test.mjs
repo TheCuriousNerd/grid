@@ -355,7 +355,9 @@ function createHarness(t, { entities = [], activeIds = [], currentUser = null, l
                 ...options,
                 entityId: null,
                 activateCount: 0,
+                toggle3DCount: 0,
                 activate() { this.activateCount++; },
+                toggle3D() { this.toggle3DCount++; },
                 setTitle(title) { this.title = title; },
                 refresh: null,
                 setTab: null,
@@ -465,6 +467,47 @@ test('Properties windows stay pinned per object and reuse only the same object',
     assert.equal(harness.windowManager.windows.has(secondWindow), true);
 });
 
+test('open Properties windows refresh movement lock changes from menus and peers', (t) => {
+    const object = makeEntity('lockable-object', 'core:cube', { name: 'Lockable' });
+    object.position = new THREE.Vector3();
+    object.rotation = new THREE.Euler();
+    object.scale = new THREE.Vector3(1, 1, 1);
+    object.mesh = new THREE.Group();
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = () => object;
+    let commits = 0;
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = () => { commits++; };
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions.init();
+    const win = interactions._showProperties(object, 20, 30);
+    const lockInput = () => win.content.querySelectorAll('input').find((input) =>
+        input.title.startsWith('Prevent direct click-and-drag movement'));
+    assert.equal(lockInput()?.checked, false);
+
+    interactions._onEntityRightClick({
+        entityId: object.id,
+        screenX: 44,
+        screenY: 55,
+        source: 'world'
+    });
+    const edit = harness.contextMenus.at(-1).items.find((item) => item.label === 'Edit');
+    edit.submenu.find((item) => item.label === 'Lock Drag Movement').action();
+    assert.equal(lockInput()?.checked, true);
+    assert.equal(commits, 1);
+
+    object.data.movementLocked = false;
+    harness.grid.modules.emit('entity:changed', {
+        id: object.id,
+        entity: object,
+        reason: 'remote-transform'
+    });
+    assert.equal(lockInput()?.checked, false);
+    interactions.destroy();
+});
+
 test('a pinned Properties window shows unavailable state and reconnects on same-ID respawn', (t) => {
     const object = makeEntity('returning-object', 'core:cube', { name: 'Returning Object' });
     object.position = new THREE.Vector3();
@@ -566,6 +609,304 @@ test('trigger-only interactions supply the context label and own double-click', 
         [object.id, 'interact', { source: 'context-menu' }],
         [object.id, 'interact', { source: 'double-click' }]
     ]);
+});
+
+test('object editing actions live in a keyboard-navigable Edit submenu', (t) => {
+    const object = makeEntity('editable-cube', 'core:cube', { name: 'Editable Cube' });
+    object.nameTag = {};
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const invoked = [];
+    interactions._beginMove = (entity) => invoked.push(['Move', entity.id]);
+    interactions._beginRotate = (entity) => invoked.push(['Rotate', entity.id]);
+    interactions._beginFreeTransform = (entity) => invoked.push(['Free Transform', entity.id]);
+    interactions._clone = (entity) => invoked.push(['Clone', entity.id]);
+    interactions._beginRename = (entity, x, y) => invoked.push(['Rename', entity.id, x, y]);
+
+    interactions._onEntityRightClick({
+        entityId: object.id,
+        screenX: 44,
+        screenY: 55,
+        source: 'world'
+    });
+
+    const items = harness.contextMenus.at(-1).items;
+    const edit = items.find((item) => item.label === 'Edit');
+    assert.ok(edit);
+    assert.deepEqual(
+        edit.submenu.map((item) => item.label),
+        [
+            'Move',
+            'Rotate',
+            'Free Transform',
+            'Transform',
+            'Lock Drag Movement',
+            'Clone',
+            'Rename'
+        ]
+    );
+    assert.deepEqual(
+        items.filter((item) => item.label).map((item) => item.label),
+        ['Edit', 'Properties', 'Get Info', 'Delete'],
+        'editing actions no longer lengthen the top-level object menu'
+    );
+    const transform = edit.submenu.find((item) => item.label === 'Transform');
+    assert.deepEqual(
+        transform.submenu.filter((item) => item.label).map((item) => item.label),
+        ['Copy Transform', 'Paste All', 'Paste Position', 'Paste Rotation', 'Paste Scale', 'Reset Transform']
+    );
+
+    // Exercise the same nested data through the shared menu renderer: Right
+    // opens each level, Left returns to its parent, and Enter activates a leaf.
+    const trigger = harness.document.createElement('button');
+    harness.document.body.appendChild(trigger);
+    trigger.focus();
+    const contextMenu = new ContextMenu(harness.grid);
+    contextMenu.init();
+    contextMenu.show(44, 55, items);
+    const labelOf = (element) => element?.querySelector('.context-menu-item-label')?.textContent;
+    const topEdit = contextMenu.container.querySelectorAll('.context-menu-item')
+        .find((element) => labelOf(element) === 'Edit');
+    assert.equal(harness.document.activeElement, topEdit);
+
+    topEdit.dispatch('keydown', { key: 'ArrowRight' });
+    assert.equal(contextMenu.activeSubmenus.length, 1);
+    const editMenu = contextMenu.activeSubmenus[0];
+    assert.equal(labelOf(harness.document.activeElement), 'Move');
+    const transformItem = editMenu.querySelectorAll('.context-menu-item')
+        .find((element) => labelOf(element) === 'Transform');
+    transformItem.focus();
+    transformItem.dispatch('keydown', { key: 'ArrowRight' });
+    assert.equal(contextMenu.activeSubmenus.length, 2);
+    assert.equal(labelOf(harness.document.activeElement), 'Copy Transform');
+
+    contextMenu._onDocKeyDown({
+        key: 'ArrowLeft',
+        target: harness.document.activeElement,
+        preventDefault() {},
+        stopPropagation() {}
+    });
+    assert.equal(contextMenu.activeSubmenus.length, 1);
+    assert.equal(harness.document.activeElement, transformItem);
+
+    const moveItem = editMenu.querySelectorAll('.context-menu-item')
+        .find((element) => labelOf(element) === 'Move');
+    moveItem.dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(invoked, [['Move', object.id]]);
+    assert.equal(contextMenu.visible, false);
+    assert.equal(harness.document.activeElement, trigger);
+    contextMenu.destroy();
+
+    const lockItem = edit.submenu.find((item) => item.label === 'Lock Drag Movement');
+    lockItem.action();
+    assert.equal(object.data.movementLocked, true);
+    interactions._onEntityRightClick({
+        entityId: object.id,
+        screenX: 44,
+        screenY: 55,
+        source: 'world'
+    });
+    const lockedEdit = harness.contextMenus.at(-1).items.find((item) => item.label === 'Edit');
+    const unlockItem = lockedEdit.submenu.find((item) => item.label === 'Unlock Drag Movement');
+    assert.ok(unlockItem);
+    unlockItem.action();
+    assert.equal(object.data.movementLocked, false);
+
+    for (const label of ['Rotate', 'Free Transform', 'Clone', 'Rename']) {
+        edit.submenu.find((item) => item.label === label).action();
+    }
+    assert.deepEqual(invoked.slice(1), [
+        ['Rotate', object.id],
+        ['Free Transform', object.id],
+        ['Clone', object.id],
+        ['Rename', object.id, 44, 55]
+    ]);
+});
+
+test('Edit submenu preserves per-action permission disabled states', (t) => {
+    const object = makeEntity('read-only-cube', 'core:cube', { name: 'Read-only Cube' });
+    object.nameTag = {};
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    harness.modulesById.set('core.permissions', {
+        api: { can: (action) => action === 'entity:spawn' }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    interactions._onEntityRightClick({
+        entityId: object.id,
+        screenX: 10,
+        screenY: 20,
+        source: 'world'
+    });
+
+    const edit = harness.contextMenus.at(-1).items.find((item) => item.label === 'Edit');
+    const byLabel = (label) => edit.submenu.find((item) => item.label === label);
+    assert.equal(edit.disabled, undefined);
+    assert.equal(byLabel('Move').disabled, true);
+    assert.equal(byLabel('Rotate').disabled, true);
+    assert.equal(byLabel('Free Transform').disabled, true);
+    assert.equal(byLabel('Lock Drag Movement').disabled, true);
+    byLabel('Lock Drag Movement').action();
+    assert.equal(object.data.movementLocked, undefined,
+        'the action still defends against direct invocation without permission');
+    assert.equal(byLabel('Clone').disabled, false);
+    assert.equal(byLabel('Rename').disabled, true);
+    assert.equal(byLabel('Transform').disabled, undefined);
+    assert.equal(byLabel('Transform').submenu.find((item) => item.label === 'Copy Transform').disabled, undefined);
+    assert.equal(byLabel('Transform').submenu.find((item) => item.label === 'Paste All').disabled, true);
+    assert.equal(byLabel('Transform').submenu.find((item) => item.label === 'Reset Transform').disabled, true);
+});
+
+test('right-click Open starts previewable files in a managed desktop window', (t) => {
+    const file = makeEntity('preview-image', 'core:file', { name: 'Preview image' });
+    Object.assign(file.data, {
+        name: 'preview.png',
+        mimeType: 'image/png',
+        hash: 'a'.repeat(64),
+        state: 'local'
+    });
+    let externalOpens = 0;
+    file.open = () => { externalOpens++; };
+
+    const harness = createHarness(t, {
+        entities: [file],
+        activeIds: [file.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) => id === file.id ? file : null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    interactions._buildFileViewerOptions = () => ({
+        title: 'preview.png',
+        content: harness.document.createElement('div'),
+        width: 480,
+        height: 520
+    });
+    harness.grid.modules.on('file:open-viewer', (target) => interactions._openFileViewer(target));
+
+    interactions._onEntityRightClick({
+        entityId: file.id,
+        screenX: 10,
+        screenY: 20,
+        source: 'world'
+    });
+    const items = harness.contextMenus.at(-1).items;
+    const open = items.find((item) => item.label === 'Open');
+    assert.ok(open);
+    const external = items.find((item) => item.label === 'Open Externally');
+    assert.ok(external, 'previewable files retain an explicitly external fallback');
+
+    open.action();
+    open.action();
+
+    assert.deepEqual(harness.emitted.at(-1), {
+        event: 'file:open-viewer',
+        payload: { entityId: file.id }
+    });
+    assert.equal(harness.windowManager.created.kind, 'file-viewer');
+    assert.deepEqual(harness.windowManager.created.params, { entityId: file.id });
+    assert.equal(harness.windowManager.created.toggle3DCount, 0);
+    assert.equal(harness.windowManager.windows.size, 1,
+        'repeated Open reuses one desktop viewer');
+    assert.equal(harness.windowManager.created.activateCount, 1,
+        'repeated Open focuses the existing desktop preview');
+    assert.equal(externalOpens, 0);
+    external.action();
+    assert.equal(externalOpens, 1);
+});
+
+test('right-click keeps an explicit external fallback for files without previews', (t) => {
+    const file = makeEntity('archive', 'core:file', { name: 'Archive' });
+    Object.assign(file.data, {
+        name: 'archive.zip',
+        mimeType: 'application/zip',
+        hash: 'b'.repeat(64),
+        state: 'local'
+    });
+    let externalOpens = 0;
+    file.open = () => { externalOpens++; };
+
+    const harness = createHarness(t, {
+        entities: [file],
+        activeIds: [file.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) => id === file.id ? file : null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    interactions._onEntityRightClick({
+        entityId: file.id,
+        screenX: 10,
+        screenY: 20,
+        source: 'world'
+    });
+    const items = harness.contextMenus.at(-1).items;
+    assert.equal(items.some((item) => item.label === 'Open'), false);
+    const external = items.find((item) => item.label === 'Open Externally');
+    assert.ok(external);
+
+    external.action();
+
+    assert.equal(externalOpens, 1);
+    assert.equal(harness.emitted.some((entry) => entry.event === 'file:open-viewer'), false);
+});
+
+test('component editors start every window appearance with all sections collapsed', (t) => {
+    const harness = createHarness(t);
+    harness.document.createDocumentFragment = () => harness.document.createElement('fragment');
+    const definition = createTriggerComponentDefinition();
+    const components = [
+        {
+            id: 'first-trigger', type: 'trigger', version: 1, enabled: true,
+            properties: { event: 'interact', actions: [] }
+        },
+        {
+            id: 'second-trigger', type: 'trigger', version: 1, enabled: true,
+            properties: { event: 'message', actions: [] }
+        }
+    ];
+    harness.modulesById.set('core.components', { api: {
+        listDefinitions: () => [definition],
+        getComponents: () => components,
+        validateComponent: () => ({ valid: true, errors: [] }),
+        getComponentStatus: () => ({ state: 'ready', message: '' })
+    } });
+
+    const openEditor = () => {
+        const editor = new ComponentEditor(harness.grid, {
+            target: { kind: 'object', id: 'component-host' },
+            targetKind: 'object'
+        });
+        harness.document.body.appendChild(editor.build());
+        return editor;
+    };
+
+    const firstAppearance = openEditor();
+    assert.deepEqual([...firstAppearance.expanded], []);
+    assert.equal(firstAppearance.root.querySelectorAll('.ce-card-body').length, 0);
+    const expandButtons = firstAppearance.root.querySelectorAll('.ce-expand');
+    assert.deepEqual(expandButtons.map((button) => button.getAttribute('aria-label')), [
+        'Expand component', 'Expand component'
+    ]);
+
+    expandButtons[0].focus();
+    expandButtons[0].dispatch('click');
+    assert.deepEqual([...firstAppearance.expanded], ['first-trigger']);
+    assert.equal(firstAppearance.root.querySelectorAll('.ce-card-body').length, 1);
+    const expandedButton = firstAppearance.root.querySelectorAll('.ce-expand')[0];
+    assert.equal(harness.document.activeElement, expandedButton);
+    assert.equal(expandedButton.getAttribute('aria-label'), 'Collapse component');
+    firstAppearance.destroy();
+
+    const nextAppearance = openEditor();
+    assert.deepEqual([...nextAppearance.expanded], []);
+    assert.equal(nextAppearance.root.querySelectorAll('.ce-card-body').length, 0);
+    nextAppearance.destroy();
 });
 
 test('component reorder controls require stable IDs and retain keyboard focus', async (t) => {
@@ -1249,6 +1590,183 @@ test('model up-axis property absorbs a legacy correction and undo restores both 
     assert.equal(model.modelGroup.rotation.x, -Math.PI / 2);
 });
 
+test('Properties keeps legacy Spinner separate from authored Y-axis rotation', (t) => {
+    const harness = createHarness(t);
+    const entity = {
+        id: 'rotating-cube',
+        type: 'core:cube',
+        data: { animate: true, rotate: false, rotationSpeed: 45 },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group()
+    };
+    let commits = 0;
+    harness.modulesById.set('core.spaces', {
+        api: { commitEntityTransform() { commits++; } }
+    });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(entity);
+    const row = (label) => pane.children.find(
+        (candidate) => candidate.children[0]?.textContent === label);
+    const spinnerRow = row('Spinner');
+    const movementLockRow = row('Lock movement');
+    const rotateRow = row('Rotate Y');
+    const speedRow = row('Y speed');
+    assert.ok(spinnerRow);
+    assert.ok(movementLockRow);
+    assert.ok(rotateRow);
+    assert.ok(speedRow);
+    assert.equal(spinnerRow.children[1].checked, true);
+    assert.equal(movementLockRow.children[1].checked, false);
+    assert.equal(rotateRow.children[1].checked, false);
+    assert.equal(speedRow.children[1].value, '45');
+    assert.equal(speedRow.children[2].value, '45');
+
+    spinnerRow.children[1].checked = false;
+    spinnerRow.children[1].dispatch('change');
+    movementLockRow.children[1].checked = true;
+    movementLockRow.children[1].dispatch('change');
+    rotateRow.children[1].checked = true;
+    rotateRow.children[1].dispatch('change');
+    speedRow.children[2].value = '120';
+    speedRow.children[2].dispatch('change');
+
+    assert.equal(entity.data.animate, false);
+    assert.equal(entity.data.movementLocked, true);
+    assert.equal(entity.data.rotate, true);
+    assert.equal(entity.data.rotationSpeed, 120);
+    assert.equal(commits, 4);
+});
+
+test('movement lock persists through transient folder metadata', (t) => {
+    const childMeta = { cid: 'child-file', name: 'notes.txt' };
+    let rootCommits = 0;
+    const parent = {
+        id: 'parent-folder',
+        children: [childMeta],
+        _commitRoot() { rootCommits++; }
+    };
+    const child = {
+        id: 'child-view',
+        type: 'core:file',
+        data: {
+            parentDir: parent.id,
+            childId: childMeta.cid,
+            owner: 'owner'
+        }
+    };
+    const harness = createHarness(t, {
+        entities: [parent, child],
+        activeIds: [parent.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === parent.id ? parent : id === child.id ? child : null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    assert.equal(interactions._setEntityMovementLocked(child, true), true);
+    assert.equal(child.data.movementLocked, true);
+    assert.equal(childMeta.movementLocked, true);
+    assert.equal(rootCommits, 1);
+
+    assert.equal(interactions._setEntityMovementLocked(child, false), true);
+    assert.equal(child.data.movementLocked, false);
+    assert.equal(Object.prototype.hasOwnProperty.call(childMeta, 'movementLocked'), false);
+    assert.equal(rootCommits, 2);
+    assert.equal(
+        harness.emitted.filter(({ event }) => event === 'entity:changed').length,
+        2
+    );
+});
+
+test('movement lock and permissions keep ineligible selection members out of direct drags', async (t) => {
+    const harness = createHarness(t);
+    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 1000);
+    camera.position.set(0, 2, 8);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+
+    const makeDraggable = (id, x, movementLocked, owner = 'local') => ({
+        id,
+        type: 'core:cube',
+        data: { movementLocked, owner },
+        position: new THREE.Vector3(x, 0, 0),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group()
+    });
+    const locked = makeDraggable('locked', -1, true);
+    const unlocked = makeDraggable('unlocked', 1, false);
+    const readOnly = makeDraggable('read-only', 2, false, 'foreign');
+    harness.state.entities.push(locked, unlocked, readOnly);
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        harness.state.entities.find((entity) => entity.id === id) || null;
+    harness.modulesById.set('core.permissions', {
+        api: {
+            can: (action, { targetOwnerId } = {}) =>
+                action !== 'entity:modify' || targetOwnerId !== 'foreign'
+        }
+    });
+    harness.modulesById.set('core.scene', { camera, scene: new THREE.Scene() });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    // Placed-window title-bar grabs also arrive without a raycast object or
+    // hit point, so this exercises that shared funnel as well.
+    await interactions._onEntityMouseDown({
+        entityId: locked.id,
+        screenX: 50,
+        screenY: 50,
+        alt: false
+    });
+    assert.equal(interactions.dragState, null);
+
+    const helper = () => ({ removeFromParent() {}, dispose() {} });
+    interactions.selection.set(locked.id, { entity: locked, helper: helper() });
+    interactions.selection.set(unlocked.id, { entity: unlocked, helper: helper() });
+    interactions.selection.set(readOnly.id, { entity: readOnly, helper: helper() });
+    await interactions._onEntityMouseDown({
+        entityId: unlocked.id,
+        point: new THREE.Vector3(1, 0, 0),
+        screenX: 50,
+        screenY: 50,
+        alt: false
+    });
+    assert.ok(interactions.dragState);
+    assert.deepEqual(
+        interactions.dragState.members.map(({ entity }) => entity.id),
+        [unlocked.id]
+    );
+    interactions._cancelDrag();
+    interactions._clearSelection();
+});
+
+test('locked media still routes plain body clicks to its local controls', async (t) => {
+    const media = {
+        id: 'locked-video',
+        type: 'core:file',
+        data: { movementLocked: true },
+        isMediaFile: () => true
+    };
+    const harness = createHarness(t, {
+        entities: [media],
+        activeIds: [media.id]
+    });
+    harness.modulesById.get('core.entities').api.get = () => media;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const watched = [];
+    interactions._watchMediaToggleClick = (...args) => watched.push(args);
+
+    await interactions._onEntityMouseDown({
+        entityId: media.id,
+        screenX: 12,
+        screenY: 34,
+        alt: false
+    });
+    assert.deepEqual(watched, [[media, 12, 34]]);
+    assert.equal(interactions.dragState, null);
+});
+
 test('GIF properties expose a persisted loop toggle', (t) => {
     const harness = createHarness(t);
     const previousOption = globalThis.Option;
@@ -1393,6 +1911,85 @@ test('Video properties expose autoplay state and duplication preserves the setti
 
     const folderMeta = interactions._folderMetaFromEntity(video);
     assert.equal(folderMeta.autoplay, true);
+});
+
+test('batch duplication remaps copied attachments to the copied parent', async (t) => {
+    const harness = createHarness(t);
+    const makeObject = (id, name, components = []) => ({
+        id,
+        type: 'core:cube',
+        data: { name, components },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group()
+    });
+    const parent = makeObject('parent-original', 'Parent');
+    const child = makeObject('child-original', 'Child', [{
+        id: 'attachment-original',
+        type: 'parent-attachment',
+        version: 1,
+        enabled: true,
+        properties: { parentObjectId: parent.id }
+    }, {
+        id: 'portal-original',
+        type: 'portal-spawn',
+        version: 1,
+        enabled: true,
+        properties: { targetMode: 'object', targetObjectId: parent.id }
+    }]);
+    const live = new Map([[parent.id, parent], [child.id, child]]);
+    const spawnInputs = [];
+    const commits = [];
+    const reconciled = [];
+    harness.modulesById.set('core.entities', {
+        api: {
+            getAll: () => [...live.values()],
+            get: (id) => live.get(id) || null,
+            async spawn(type, data) {
+                spawnInputs.push(structuredClone(data));
+                // Simulate an entity:spawn hook replacing both planned IDs.
+                const id = data.name === 'Parent' ? 'parent-copy' : 'child-copy';
+                data.id = id;
+                const copy = makeObject(id, data.name, data.components || []);
+                copy.type = type;
+                copy.data = data;
+                copy.position.set(data.position.x, data.position.y, data.position.z);
+                live.set(id, copy);
+                return copy;
+            }
+        }
+    });
+    harness.modulesById.set('core.spaces', {
+        api: {
+            getActiveEntityIds: () => new Set(live.keys()),
+            commitEntityTransform: (id) => commits.push(id)
+        }
+    });
+    harness.modulesById.set('core.components', {
+        api: {
+            cloneComponents: (components) => structuredClone(components),
+            reconcileObject: (object) => reconciled.push(object.id)
+        }
+    });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const copies = await interactions._duplicateEntities(
+        [child, parent],
+        { x: 1, y: 0, z: 1 }
+    );
+
+    assert.deepEqual(copies.map((copy) => copy.id), ['child-copy', 'parent-copy']);
+    const copiedAttachment = copies[0].data.components[0];
+    assert.equal(copiedAttachment.properties.parentObjectId, 'parent-copy');
+    assert.equal(copies[0].data.components[1].properties.targetObjectId, 'parent-copy',
+        'direct Portal object destinations follow the duplicated target too');
+    assert.equal(child.data.components[0].properties.parentObjectId, 'parent-original',
+        'the source hierarchy remains untouched');
+    assert.notEqual(spawnInputs[0].components[0].properties.parentObjectId, 'parent-copy',
+        'the post-spawn repair handles hooks that rewrite planned IDs');
+    assert.deepEqual(reconciled, ['child-copy']);
+    assert.deepEqual(commits, ['child-copy', 'parent-copy']);
 });
 
 test('GIF speed and image bezel properties persist standalone and in folders', (t) => {
@@ -1758,6 +2355,45 @@ test('shared context-menu actions are keyboard focusable and return focus', (t) 
     items[0].dispatch('keydown', { key: 'Enter' });
     assert.equal(activated, 1);
     assert.equal(contextMenu.visible, false);
+    assert.equal(harness.document.activeElement, trigger);
+    contextMenu.destroy();
+});
+
+test('showing a new context menu removes the previous nested submenu chain', (t) => {
+    const harness = createHarness(t);
+    const trigger = harness.document.createElement('button');
+    harness.document.body.appendChild(trigger);
+    trigger.focus();
+
+    const contextMenu = new ContextMenu(harness.grid);
+    contextMenu.init();
+    contextMenu.show(20, 30, [{
+        label: 'Edit',
+        submenu: [{
+            label: 'Transform',
+            submenu: [{ label: 'Old action', action() {} }]
+        }]
+    }]);
+
+    const edit = contextMenu.container.querySelector('.context-menu-item');
+    edit.dispatch('keydown', { key: 'ArrowRight' });
+    const transform = contextMenu.activeSubmenus[0].querySelector('.context-menu-item');
+    transform.dispatch('keydown', { key: 'ArrowRight' });
+    const previousSubmenus = [...contextMenu.activeSubmenus];
+    assert.equal(previousSubmenus.length, 2);
+    assert.equal(harness.document.body.querySelectorAll('.context-submenu').length, 2);
+
+    contextMenu.show(40, 50, [{ label: 'Fresh action', action() {} }]);
+
+    assert.equal(contextMenu.activeSubmenus.length, 0);
+    assert.equal(harness.document.body.querySelectorAll('.context-submenu').length, 0);
+    assert.equal(previousSubmenus.every((submenu) => !submenu.isConnected), true);
+    assert.equal(
+        contextMenu.container.querySelector('.context-menu-item-label').textContent,
+        'Fresh action'
+    );
+
+    contextMenu.hide();
     assert.equal(harness.document.activeElement, trigger);
     contextMenu.destroy();
 });

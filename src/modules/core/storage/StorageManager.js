@@ -12,6 +12,11 @@ export class StorageManager {
 
         // Default to localhost:312 for dev, or relative /api if strictly served
         this.apiBase = `http://localhost:${port}/api/storage`;
+
+        // User settings are stored as one JSON document. Serialize every
+        // read/merge/write transaction so independent callers cannot read the
+        // same stale snapshot and overwrite one another's changes.
+        this._userSettingsQueue = Promise.resolve();
     }
 
     _getKey(key) {
@@ -604,6 +609,7 @@ export class StorageManager {
             startupLocation: 'layer0',
             doubleClickMouseLook: true,
             cameraFov: 75,
+            walkMode: false,
             inventoryCopyOnDragOut: false,
             friends: [],
             friendRequests: {
@@ -614,40 +620,68 @@ export class StorageManager {
         };
     }
 
+    _queueUserSettingsTask(task) {
+        const result = this._userSettingsQueue.then(task);
+
+        // A failed transaction must not poison the queue for later callers.
+        // Keep the caller-facing promise intact while the internal tail always
+        // settles successfully.
+        this._userSettingsQueue = result.then(
+            () => undefined,
+            () => undefined
+        );
+        return result;
+    }
+
+    async _readMergedUserSettings() {
+        const saved = await this.readFile('user_settings.json');
+        const settings = saved && typeof saved === 'object' && !Array.isArray(saved)
+            ? saved
+            : {};
+        const defaults = StorageManager.USER_SETTINGS_DEFAULTS;
+
+        return {
+            settings: { ...defaults, ...settings },
+            needsSave: Object.keys(defaults).some(
+                (key) => !Object.prototype.hasOwnProperty.call(settings, key)
+            )
+        };
+    }
+
     // Get user settings, merging with defaults for any missing keys
     async getUserSettings() {
-        try {
-            const settings = await this.readFile('user_settings.json') || {};
-            const defaults = StorageManager.USER_SETTINGS_DEFAULTS;
+        return await this._queueUserSettingsTask(async () => {
+            try {
+                const { settings, needsSave } = await this._readMergedUserSettings();
 
-            // Merge defaults with saved settings (saved values take precedence)
-            const merged = { ...defaults, ...settings };
+                // If any keys were missing, save the complete settings while
+                // still holding the queue position used for the read.
+                if (needsSave) {
+                    await this.saveFile('user_settings.json', settings);
+                    console.log('[Storage] User settings initialized with defaults:', settings);
+                }
 
-            // If any keys were missing, save the complete settings
-            const needsSave = Object.keys(defaults).some(key => !(key in settings));
-            if (needsSave) {
-                await this.saveFile('user_settings.json', merged);
-                console.log('[Storage] User settings initialized with defaults:', merged);
+                return settings;
+            } catch (e) {
+                console.error('getUserSettings error:', e);
+                return StorageManager.USER_SETTINGS_DEFAULTS;
             }
-
-            return merged;
-        } catch (e) {
-            console.error('getUserSettings error:', e);
-            return StorageManager.USER_SETTINGS_DEFAULTS;
-        }
+        });
     }
 
     // Set a single user setting, preserving others
     async setUserSetting(key, value) {
-        try {
-            const settings = await this.getUserSettings();
-            settings[key] = value;
-            await this.saveFile('user_settings.json', settings);
-            console.log(`[Storage] User setting saved: ${key} = ${value}`);
-            return true;
-        } catch (e) {
-            console.error('setUserSetting error:', e);
-            return false;
-        }
+        return await this._queueUserSettingsTask(async () => {
+            try {
+                const { settings } = await this._readMergedUserSettings();
+                settings[key] = value;
+                await this.saveFile('user_settings.json', settings);
+                console.log(`[Storage] User setting saved: ${key} = ${value}`);
+                return true;
+            } catch (e) {
+                console.error('setUserSetting error:', e);
+                return false;
+            }
+        });
     }
 }

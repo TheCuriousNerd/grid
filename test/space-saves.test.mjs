@@ -687,6 +687,65 @@ test('a remote replacement preserves an already scheduled personal-layer persist
     }
 });
 
+test('renaming an unloaded layer survives persistence and manager re-instantiation', async () => {
+    const harness = createHarness();
+    const layerId = 1;
+    const originalInfo = {
+        id: layerId,
+        name: 'Layer 1',
+        owner: OWNER_KEY,
+        spaceId: 'studio',
+        created: 12344
+    };
+    const savedEntity = makeSavedEntity('inactive-cube', 'core:cube', {
+        label: 'Keep inactive content'
+    });
+    harness.manager.layerInfo.set(layerId, clone(originalInfo));
+    harness.manager.persistedState = {
+        version: 1,
+        savedAt: 1,
+        activeLayer: PERSONAL_LAYER,
+        layers: {
+            [layerId]: {
+                spaceId: 'studio',
+                layerInfo: clone(originalInfo),
+                components: [],
+                entities: [savedEntity]
+            }
+        }
+    };
+    assert.equal(harness.manager.layerEntities.has(layerId), false,
+        'the regression requires a persisted layer that is not loaded');
+
+    assert.equal(harness.manager.renameLayer(layerId, 'Renamed Studio'), true);
+    assert.equal(
+        harness.manager._getPersistedLayerSnapshot(layerId)?.layerInfo?.name,
+        'Renamed Studio',
+        'an immediate layer switch must not restore stale metadata before the debounce fires'
+    );
+    await harness.manager.switchLayer(layerId);
+    assert.equal(harness.manager.getLayerInfo(layerId)?.name, 'Renamed Studio');
+    await harness.manager._persistState();
+
+    const persisted = harness.storageWrites.find(
+        (write) => write.filename === 'space_state.json'
+    )?.content;
+    assert.ok(persisted);
+    assert.equal(persisted.layers[layerId].layerInfo.name, 'Renamed Studio');
+    assert.deepEqual(persisted.layers[layerId].entities, [savedEntity],
+        'renaming metadata must preserve the unloaded world snapshot');
+
+    const reloadHarness = createHarness();
+    reloadHarness.grid.modules.get('core.storage').api.readFile = async (filename) => (
+        filename === 'space_state.json' ? clone(persisted) : null
+    );
+    const reloaded = new SpaceManager(reloadHarness.grid);
+    await reloaded._loadPersistedState();
+
+    assert.equal(reloaded.getLayerInfo(layerId)?.name, 'Renamed Studio');
+    assert.deepEqual(reloaded._getPersistedLayerSnapshot(layerId)?.entities, [savedEntity]);
+});
+
 test('a save from another layer remaps global entity ids and nested references', async () => {
     const harness = createHarness();
     harness.addEntity(makeEntity('target-old', 'core:cube'));

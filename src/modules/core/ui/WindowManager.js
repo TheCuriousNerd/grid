@@ -34,6 +34,10 @@ export class WindowManager {
         // CSS3D overlay (created lazily on first place-in-world)
         this.cssRenderer = null;
         this.cssScene = null;
+        // Lightweight DOM surfaces (for example a Media Screen iframe) share
+        // the managed CSS3D renderer without pretending to be windows.  Each
+        // surface follows a Three.js anchor owned by its component runtime.
+        this.worldSurfaces = new Set();
 
         // Invisible flex layout for minimized-window boxes. It is created
         // lazily and removed again when the final box is restored or closed,
@@ -100,6 +104,8 @@ export class WindowManager {
 
     destroy() {
         this._destroyed = true;
+
+        for (const surface of [...this.worldSurfaces]) surface.destroy();
 
         // Placed-in-world windows keep their anchor entities (they persist
         // and are re-adopted on the next load); only the live views and
@@ -211,7 +217,70 @@ export class WindowManager {
             win.cssObj.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
         }
 
+        for (const surface of this.worldSurfaces) this._syncWorldSurface(surface);
+
         this.cssRenderer.render(this.cssScene, scene.camera);
+    }
+
+    /**
+     * Add a DOM element to the shared CSS3D layer and make it follow a
+     * Three.js Object3D.  The caller owns the anchor and must dispose the
+     * returned handle with its runtime.  Keeping this in WindowManager gives
+     * UI hot reload one authoritative place to tear down every DOM surface.
+     */
+    createWorldSurface({ element, anchor, interactive = true, doubleSided = false } = {}) {
+        if (!element || !anchor?.matrixWorld) {
+            throw new Error('World surfaces require a DOM element and a Three.js anchor');
+        }
+        this._ensureCss3d();
+        const cssObj = new CSS3DObject(element);
+        cssObj.matrixAutoUpdate = false;
+        const initiallyInteractive = Boolean(interactive);
+        // CSS3DObject initializes pointer events to auto, so apply the
+        // authored interaction mode after construction.
+        element.style.pointerEvents = initiallyInteractive ? 'auto' : 'none';
+        element.style.backfaceVisibility = doubleSided ? 'visible' : 'hidden';
+        const surface = {
+            element,
+            anchor,
+            cssObj,
+            interactive: initiallyInteractive,
+            destroyed: false,
+            setInteractive: (enabled) => {
+                if (surface.destroyed) return false;
+                surface.interactive = Boolean(enabled);
+                element.style.pointerEvents = surface.interactive ? 'auto' : 'none';
+                return true;
+            },
+            setDoubleSided: (enabled) => {
+                if (surface.destroyed) return false;
+                element.style.backfaceVisibility = enabled ? 'visible' : 'hidden';
+                return true;
+            },
+            destroy: () => {
+                if (surface.destroyed) return false;
+                surface.destroyed = true;
+                this.worldSurfaces.delete(surface);
+                cssObj.removeFromParent?.();
+                element.remove?.();
+                return true;
+            }
+        };
+        this.worldSurfaces.add(surface);
+        this.cssScene.add(cssObj);
+        this._syncWorldSurface(surface);
+        return surface;
+    }
+
+    _syncWorldSurface(surface) {
+        if (surface.destroyed || !surface.anchor) return;
+        surface.anchor.updateWorldMatrix?.(true, false);
+        // Preserve the complete transform, including shear introduced by a
+        // rotated child under non-uniform parent scale. TRS decomposition
+        // loses that information and makes a DOM screen drift from its
+        // matching WebGL plane.
+        surface.cssObj.matrix.copy(surface.anchor.matrixWorld);
+        surface.cssObj.matrixWorldNeedsUpdate = true;
     }
 
     create({
@@ -648,6 +717,15 @@ export class WindowManager {
             return;
         }
 
+        // The desktop window can be closed (or this manager can be destroyed
+        // by a UI reload) while the anchor spawn is awaiting permission or a
+        // frame boundary. Cancel that late result instead of attaching an
+        // untracked element and persisting an orphan anchor.
+        if (this._destroyed || !this.windows.has(win)) {
+            this.grid.modules.get('core.entities')?.api?.remove?.(entity.id);
+            return;
+        }
+
         win.ownsEntity = true;
         win.el.style.width = `${Math.round(rect.width)}px`;
         this._attachTo3D(win, entity);
@@ -683,18 +761,28 @@ export class WindowManager {
         this.cssScene.add(win.cssObj);
     }
 
-    // Wheel-scrolling for placed windows. Chromium's wheel hit-testing
+    // Wheel-scrolling for placed windows and interactive world surfaces.
+    // Chromium's wheel hit-testing
     // doesn't reach into 3D-transformed DOM (the event targets the WebGL
     // canvas underneath — regular mouse events are fine), so wheel events
     // are intercepted document-wide, re-hit-tested with elementFromPoint
-    // (which does understand the transforms), and applied to the nearest
-    // scrollable node inside the placed window.
+    // (which does understand the transforms), and either applied to the
+    // nearest scrollable node inside a placed window or consumed by an
+    // interactive surface before it can zoom/drag the world underneath.
     _onGlobalWheel(e) {
-        let anyPlaced = false;
+        let anyCssWheelTarget = false;
         for (const win of this.windows) {
-            if (win.entityId) { anyPlaced = true; break; }
+            if (win.entityId) { anyCssWheelTarget = true; break; }
         }
-        if (!anyPlaced) return;
+        if (!anyCssWheelTarget) {
+            for (const surface of this.worldSurfaces) {
+                if (!surface.destroyed && surface.interactive) {
+                    anyCssWheelTarget = true;
+                    break;
+                }
+            }
+        }
+        if (!anyCssWheelTarget) return;
 
         const hit = document.elementFromPoint(e.clientX, e.clientY);
         if (!hit) return;
@@ -719,6 +807,16 @@ export class WindowManager {
             }
             // Consumed by the window either way — never zoom/drag the world
             // through a window you're pointing at.
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+        }
+
+        for (const surface of this.worldSurfaces) {
+            if (surface.destroyed || !surface.interactive || !surface.element?.contains?.(hit)) continue;
+            // A world surface owns input only while explicitly interactive.
+            // Consume the Chromium-misdirected wheel event so it cannot reach
+            // the WebGL camera or an in-progress entity drag underneath.
             e.preventDefault();
             e.stopPropagation();
             return;

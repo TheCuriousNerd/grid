@@ -1,0 +1,658 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import * as THREE from 'three';
+
+import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
+import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
+import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
+import { createTriggerVolumeComponentDefinition } from '../src/modules/core/components/builtins/TriggerVolumeComponent.js';
+import { createTimerSequenceComponentDefinition } from '../src/modules/core/components/builtins/TimerSequenceComponent.js';
+import { createStateMachineComponentDefinition } from '../src/modules/core/components/builtins/StateMachineComponent.js';
+import { createTransformAnimatorComponentDefinition } from '../src/modules/core/components/builtins/TransformAnimatorComponent.js';
+
+function waitForAsyncWork(turns = 8) {
+    let promise = Promise.resolve();
+    for (let index = 0; index < turns; index++) {
+        promise = promise.then(() => new Promise((resolve) => setImmediate(resolve)));
+    }
+    return promise;
+}
+
+function action(componentId, actionName, args = {}) {
+    return {
+        id: `${componentId}:${actionName}:${Math.random()}`,
+        type: 'invoke-component-action',
+        target: { kind: 'component', objectId: 'self', componentId },
+        actionName,
+        args
+    };
+}
+
+function createHarness(registry) {
+    const entities = new Map();
+    const emitted = [];
+    const commits = [];
+    const pose = { position: { x: 20, y: 0, z: 0 }, rotation: { y: 0 } };
+    let walkMode = true;
+    let runtime;
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.entities') return { api: { get: (key) => entities.get(key) || null } };
+                if (id === 'core.scene') {
+                    return {
+                        api: {
+                            getPlayerPose: () => structuredClone(pose),
+                            getWalkMode: () => walkMode
+                        }
+                    };
+                }
+                if (id === 'core.spaces') {
+                    return { api: { commitEntityTransform: (id) => commits.push(id) } };
+                }
+                return null;
+            },
+            emit(name, payload) {
+                emitted.push({ name, payload });
+            }
+        }
+    };
+    const module = {
+        api: {
+            setComponentEnabled(target, componentId, enabled) {
+                const component = entities.get(target.id)?.data.components
+                    .find((candidate) => candidate.id === componentId);
+                if (!component) return false;
+                component.enabled = enabled;
+                runtime.reconcileTarget(target);
+                return true;
+            },
+            setComponentProperty(target, componentId, property, value) {
+                const component = entities.get(target.id)?.data.components
+                    .find((candidate) => candidate.id === componentId);
+                if (!component) return false;
+                component.properties[property] = structuredClone(value);
+                runtime.reconcileTarget(target);
+                return true;
+            }
+        }
+    };
+    runtime = new ComponentRuntimeManager(grid, registry, { get: () => null }, module);
+    return {
+        runtime, entities, emitted, commits, pose,
+        setWalkMode(value) { walkMode = value; }
+    };
+}
+
+function registerReceiver(registry, operations) {
+    registry.register({
+        type: 'logic-receiver',
+        version: 1,
+        displayName: 'Logic Receiver',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {},
+        actions: {
+            record: {
+                displayName: 'Record',
+                execute(_runtime, args) {
+                    operations.push(structuredClone(args));
+                    return true;
+                }
+            }
+        },
+        createRuntime: () => ({})
+    });
+}
+
+test('generic Trigger actions invoke registered component actions with JSON arguments', async () => {
+    const registry = new ComponentRegistry();
+    const operations = [];
+    registerReceiver(registry, operations);
+    registry.register(createTriggerComponentDefinition());
+    const invalid = registry.create('trigger', {
+        actions: [action('receiver', 'record', { value: 7 })]
+    }, { id: 'trigger', targetKind: 'object' });
+    const harness = createHarness(registry);
+    const object = {
+        id: 'object',
+        data: {
+            components: [
+                registry.create('logic-receiver', {}, { id: 'receiver', targetKind: 'object' }),
+                invalid
+            ]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    assert.equal(harness.runtime.dispatchObjectEvent(object.id, 'interact'), true);
+    await waitForAsyncWork();
+    assert.deepEqual(operations, [{ value: 7 }]);
+
+    const bad = structuredClone(invalid);
+    bad.properties.actions[0].args = ['not', 'an', 'object'];
+    assert.match(registry.validate(bad, 'object')[0].message, /arguments must be a JSON object/);
+    harness.runtime.destroy();
+});
+
+test('Trigger stops an awaited action sequence when its runtime is removed or updated', async () => {
+    const registry = new ComponentRegistry();
+    const operations = [];
+    const waitReleases = [];
+    registry.register({
+        type: 'awaited-receiver',
+        version: 1,
+        displayName: 'Awaited Receiver',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {},
+        actions: {
+            wait: {
+                displayName: 'Wait',
+                async execute() {
+                    operations.push('wait-start');
+                    await new Promise((resolve) => waitReleases.push(resolve));
+                    operations.push('wait-end');
+                    return true;
+                }
+            },
+            record: {
+                displayName: 'Record',
+                execute() {
+                    operations.push('record');
+                    return true;
+                }
+            }
+        },
+        createRuntime: () => ({})
+    });
+    registry.register(createTriggerComponentDefinition());
+    const harness = createHarness(registry);
+    const receiverObject = {
+        id: 'receiver-object',
+        data: { components: [registry.create('awaited-receiver', {}, {
+            id: 'awaited-receiver', targetKind: 'object'
+        })] }
+    };
+    const externalAction = (actionName) => ({
+        id: `external-${actionName}`,
+        type: 'invoke-component-action',
+        target: {
+            kind: 'component',
+            objectId: receiverObject.id,
+            componentId: 'awaited-receiver'
+        },
+        actionName,
+        args: {}
+    });
+    const triggerObject = {
+        id: 'awaited-trigger-object',
+        data: { components: [registry.create('trigger', {
+            event: 'interact',
+            actions: [externalAction('wait'), externalAction('record')]
+        }, { id: 'awaited-trigger', targetKind: 'object' })] }
+    };
+    harness.entities.set(receiverObject.id, receiverObject);
+    harness.entities.set(triggerObject.id, triggerObject);
+    harness.runtime.attachObject(receiverObject);
+    harness.runtime.attachObject(triggerObject);
+    await waitForAsyncWork();
+
+    assert.equal(harness.runtime.dispatchObjectEvent(triggerObject.id, 'interact'), true);
+    await waitForAsyncWork(1);
+    assert.deepEqual(operations, ['wait-start']);
+    harness.runtime.detachObject(triggerObject.id);
+    waitReleases.shift()();
+    await waitForAsyncWork();
+    assert.deepEqual(operations, ['wait-start', 'wait-end'],
+        'the already-awaited action may finish, but the stale next action is cancelled');
+
+    harness.runtime.attachObject(triggerObject);
+    await waitForAsyncWork();
+    assert.equal(harness.runtime.dispatchObjectEvent(triggerObject.id, 'interact'), true);
+    await waitForAsyncWork(1);
+    triggerObject.data.components[0].properties.prompt = 'Updated while waiting';
+    harness.runtime.reconcileObject(triggerObject);
+    await waitForAsyncWork(1);
+    waitReleases.shift()();
+    await waitForAsyncWork();
+    assert.deepEqual(operations, [
+        'wait-start', 'wait-end',
+        'wait-start', 'wait-end'
+    ], 'a configuration generation change also cancels the stale next action');
+    harness.runtime.destroy();
+});
+
+test('self-targeted messages preserve a space host instead of becoming numeric object targets', () => {
+    const registry = new ComponentRegistry();
+    const harness = createHarness(registry);
+    const calls = [];
+    harness.runtime.emitMessage = (...args) => {
+        calls.push(args);
+        return true;
+    };
+    const sourceHost = { target: { kind: 'space', id: '7' } };
+    assert.equal(harness.runtime.executeTriggerAction(sourceHost, {
+        type: 'emit-message',
+        target: { kind: 'object', objectId: 'self' },
+        message: 'sequence-finished'
+    }), true);
+    assert.deepEqual(calls[0][0], { kind: 'space', id: '7' });
+
+    assert.equal(harness.runtime.executeTriggerAction(sourceHost, {
+        type: 'emit-message',
+        target: { kind: 'object', objectId: 'external-object' },
+        message: 'notify-object'
+    }), true);
+    assert.deepEqual(calls[1][0], { kind: 'object', id: 'external-object' });
+
+    assert.equal(harness.runtime.executeTriggerAction(sourceHost, {
+        type: 'emit-message',
+        target: { kind: 'object', objectId: '7' },
+        message: 'same-id-object'
+    }), true);
+    assert.deepEqual(calls[2][0], { kind: 'object', id: '7' },
+        'an explicit object ID is not reinterpreted as the source space');
+    harness.runtime.destroy();
+});
+
+test('Trigger Volume emits invisible local-player enter and exit events with cooldown', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTriggerVolumeComponentDefinition());
+    registry.register(createTriggerComponentDefinition());
+    const harness = createHarness(registry);
+    const mesh = new THREE.Object3D();
+    const object = {
+        id: 'volume-object',
+        position: mesh.position,
+        rotation: mesh.rotation,
+        scale: mesh.scale,
+        mesh,
+        data: {
+            components: [
+                registry.create('trigger-volume', { cooldown: 1 }, {
+                    id: 'volume', targetKind: 'object'
+                }),
+                registry.create('trigger', {
+                    event: 'enter',
+                    actions: [{
+                        id: 'enter-message', type: 'emit-message',
+                        target: { kind: 'object', objectId: 'self' }, message: 'entered'
+                    }]
+                }, { id: 'enter-trigger', targetKind: 'object' }),
+                registry.create('trigger', {
+                    event: 'exit',
+                    actions: [{
+                        id: 'exit-message', type: 'emit-message',
+                        target: { kind: 'object', objectId: 'self' }, message: 'exited'
+                    }]
+                }, { id: 'exit-trigger', targetKind: 'object' })
+            ]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    harness.runtime.update(0.1);
+    harness.pose.position.x = 0;
+    harness.pose.position.y = 1;
+    harness.runtime.update(0.1);
+    await waitForAsyncWork();
+    harness.pose.position.x = 20;
+    harness.runtime.update(0.1);
+    await waitForAsyncWork();
+    harness.pose.position.x = 0;
+    harness.runtime.update(0.1);
+    await waitForAsyncWork();
+
+    const messages = harness.emitted
+        .filter((entry) => entry.name === 'component:message')
+        .map((entry) => entry.payload.name);
+    assert.deepEqual(messages, ['entered', 'exited']);
+    assert.equal(mesh.children.length, 0, 'the volume creates no visible or raycastable helper');
+
+    harness.pose.position.x = 20;
+    harness.runtime.update(1);
+    harness.pose.position.x = 0;
+    harness.runtime.update(0.1);
+    await waitForAsyncWork();
+    assert.equal(harness.emitted.filter((entry) =>
+        entry.name === 'component:message' && entry.payload.name === 'entered').length, 2);
+    harness.runtime.destroy();
+});
+
+test('Timer / Sequence preserves action order, blocks action cycles, and clears delayed work', async () => {
+    const registry = new ComponentRegistry();
+    const operations = [];
+    registerReceiver(registry, operations);
+    registry.register(createTimerSequenceComponentDefinition());
+    const harness = createHarness(registry);
+    const object = {
+        id: 'timer-object',
+        data: {
+            components: [
+                registry.create('logic-receiver', {}, { id: 'receiver', targetKind: 'object' }),
+                registry.create('timer-sequence', {
+                    actions: [
+                        action('receiver', 'record', { step: 1 }),
+                        action('receiver', 'record', { step: 2 })
+                    ]
+                }, { id: 'timer', targetKind: 'object' }),
+                registry.create('timer-sequence', {
+                    actions: [action('cycle-timer', 'fire')]
+                }, { id: 'cycle-timer', targetKind: 'object' }),
+                registry.create('timer-sequence', {
+                    delay: 0.1,
+                    autostart: true,
+                    actions: [action('receiver', 'record', { delayed: true })]
+                }, { id: 'delayed-timer', targetKind: 'object' }),
+                registry.create('timer-sequence', {
+                    delay: 0.005,
+                    actions: [action('receiver', 'record', { freshTrace: true })]
+                }, { id: 'fresh-trace-timer', targetKind: 'object' })
+            ]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    assert.deepEqual(await Promise.all([
+        harness.runtime.invokeComponentAction('timer', 'fire'),
+        harness.runtime.invokeComponentAction('timer', 'fire')
+    ]), [true, true]);
+    await harness.runtime.invokeComponentAction('cycle-timer', 'fire');
+    assert.deepEqual(operations, [
+        { step: 1 }, { step: 2 },
+        { step: 1 }, { step: 2 }
+    ], 'concurrent fire requests run as two ordered sequences');
+    assert.equal(harness.emitted.some((entry) =>
+        entry.name === 'component:action-blocked' && entry.payload.reason === 'cycle'), true);
+
+    assert.equal(harness.runtime.invokeComponentAction(
+        'fresh-trace-timer',
+        'start',
+        {},
+        { _componentActionTrace: ['receiver\nrecord'] }
+    ), true);
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.equal(operations.some((entry) => entry.freshTrace), true,
+        'a scheduled run starts a fresh trace after its wall-clock boundary');
+
+    harness.runtime.detachObject(object.id);
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    assert.equal(operations.some((entry) => entry.delayed), false);
+    harness.runtime.destroy();
+});
+
+test('State Machine keeps state transient and runs conditional transitions and state actions', async () => {
+    const registry = new ComponentRegistry();
+    const operations = [];
+    registerReceiver(registry, operations);
+    registry.register(createStateMachineComponentDefinition());
+    const harness = createHarness(registry);
+    const object = {
+        id: 'state-object',
+        data: {
+            components: [
+                registry.create('logic-receiver', {}, { id: 'receiver', targetKind: 'object' }),
+                registry.create('state-machine', {
+                    initialState: 'closed',
+                    states: [
+                        { name: 'closed', onEnter: [], onExit: [] },
+                        { name: 'open', onEnter: [action('receiver', 'record', { state: 'open' })], onExit: [] }
+                    ],
+                    variables: { unlocked: false },
+                    transitions: [{
+                        event: 'open', from: 'closed', to: 'open',
+                        conditions: [{ variable: 'unlocked', operator: 'equals', value: true }],
+                        actions: []
+                    }]
+                }, { id: 'machine', targetKind: 'object' })
+            ]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    assert.equal(await harness.runtime.invokeComponentAction('machine', 'trigger', { event: 'open' }), false);
+    assert.equal(harness.runtime.invokeComponentAction(
+        'machine', 'set-variable', { name: 'unlocked', value: true }), true);
+    assert.equal(await harness.runtime.invokeComponentAction('machine', 'trigger', { event: 'open' }), true);
+    assert.deepEqual(operations, [{ state: 'open' }]);
+    assert.equal(object.data.components[1].properties.currentState, undefined,
+        'runtime state is not written into serialized component properties');
+    assert.equal(harness.emitted.find((entry) => entry.name === 'component:state-changed')?.payload.state, 'open');
+    harness.runtime.destroy();
+});
+
+test('State Machine queues a chained trigger authored by the entered state', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createStateMachineComponentDefinition());
+    const harness = createHarness(registry);
+    const object = {
+        id: 'chained-state-object',
+        data: {
+            components: [registry.create('state-machine', {
+                initialState: 'a',
+                states: [
+                    { name: 'a', onEnter: [], onExit: [] },
+                    {
+                        name: 'b',
+                        onEnter: [action('chained-machine', 'trigger', { event: 'to-c' })],
+                        onExit: []
+                    },
+                    { name: 'c', onEnter: [], onExit: [] }
+                ],
+                transitions: [
+                    { event: 'to-b', from: 'a', to: 'b', conditions: [], actions: [] },
+                    { event: 'to-c', from: 'b', to: 'c', conditions: [], actions: [] }
+                ]
+            }, { id: 'chained-machine', targetKind: 'object' })]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    assert.equal(await harness.runtime.invokeComponentAction(
+        'chained-machine', 'trigger', { event: 'to-b' }), true);
+    await waitForAsyncWork();
+
+    assert.equal(harness.runtime.getRecord('chained-machine').runtime.currentState, 'c');
+    assert.deepEqual(harness.emitted.filter((entry) =>
+        entry.name === 'component:state-changed').map((entry) => entry.payload.state), ['b', 'c']);
+    assert.equal(harness.emitted.some((entry) =>
+        entry.name === 'component:action-blocked'), false);
+    harness.runtime.destroy();
+});
+
+test('State Machine serializes overlapping transitions and normalizes authored names at runtime', async () => {
+    const registry = new ComponentRegistry();
+    const operations = [];
+    registry.register({
+        type: 'async-logic-receiver',
+        version: 1,
+        displayName: 'Async Logic Receiver',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {},
+        actions: {
+            record: {
+                displayName: 'Record',
+                async execute(_runtime, args) {
+                    operations.push(`${args.name}:start`);
+                    await new Promise((resolve) => setTimeout(resolve, args.delay || 0));
+                    operations.push(`${args.name}:end`);
+                    return true;
+                }
+            }
+        },
+        createRuntime: () => ({})
+    });
+    registry.register(createStateMachineComponentDefinition());
+    const record = (name, delay = 0) => action('async-receiver', 'record', { name, delay });
+    const harness = createHarness(registry);
+    const object = {
+        id: 'serialized-state-object',
+        data: {
+            components: [
+                registry.create('async-logic-receiver', {}, {
+                    id: 'async-receiver', targetKind: 'object'
+                }),
+                registry.create('state-machine', {
+                    initialState: 'idle',
+                    states: [
+                        { name: 'idle', onEnter: [], onExit: [record('exit-idle', 5)] },
+                        {
+                            name: 'first',
+                            onEnter: [record('enter-first', 10)],
+                            onExit: [record('exit-first')]
+                        },
+                        { name: 'second', onEnter: [record('enter-second')], onExit: [] }
+                    ],
+                    variables: { unlocked: true },
+                    transitions: [{
+                        event: 'rewind',
+                        from: ' second ',
+                        to: 'first',
+                        conditions: [{
+                            variable: ' unlocked ', operator: 'equals', value: true
+                        }],
+                        actions: []
+                    }]
+                }, { id: 'serialized-machine', targetKind: 'object' })
+            ]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    const first = harness.runtime.invokeComponentAction(
+        'serialized-machine', 'set-state', { state: 'first' });
+    const second = harness.runtime.invokeComponentAction(
+        'serialized-machine', 'set-state', { state: 'second' });
+    assert.deepEqual(await Promise.all([first, second]), [true, true]);
+    assert.deepEqual(operations, [
+        'exit-idle:start', 'exit-idle:end',
+        'enter-first:start', 'enter-first:end',
+        'exit-first:start', 'exit-first:end',
+        'enter-second:start', 'enter-second:end'
+    ]);
+    assert.equal(harness.runtime.getRecord('serialized-machine').runtime.currentState, 'second');
+
+    assert.equal(await harness.runtime.invokeComponentAction(
+        'serialized-machine', 'trigger', { event: 'rewind' }), true);
+    assert.equal(harness.runtime.getRecord('serialized-machine').runtime.currentState, 'first');
+    harness.runtime.destroy();
+});
+
+test('Transform Animator updates locally per frame and commits only at deliberate endpoints', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTransformAnimatorComponentDefinition());
+    const harness = createHarness(registry);
+    const mesh = new THREE.Object3D();
+    mesh.position.set(2, 3, 4);
+    const object = {
+        id: 'animated-object',
+        position: mesh.position.clone(),
+        rotation: mesh.rotation.clone(),
+        scale: mesh.scale.clone(),
+        mesh,
+        data: {
+            components: [registry.create('transform-animator', {
+                autoplay: true,
+                duration: 2,
+                easing: 'linear',
+                positionX: 10,
+                rotationY: 90,
+                scaleX: 2
+            }, { id: 'animator', targetKind: 'object' })]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    harness.runtime.update(1);
+    assert.equal(object.position.x, 7);
+    assert.equal(harness.commits.length, 0, 'animation frames do not persist or broadcast transforms');
+    harness.runtime.update(1);
+    assert.equal(object.position.x, 12);
+    assert.ok(Math.abs(object.rotation.y - Math.PI / 2) < 1e-9);
+    assert.equal(object.scale.x, 2);
+    assert.deepEqual(harness.commits, [],
+        'an automatic relative endpoint stays local so reload cannot accumulate its offset');
+
+    harness.runtime.detachObject(object.id);
+    assert.deepEqual(object.position.toArray(), [2, 3, 4],
+        'runtime teardown restores the persisted base after an automatic endpoint');
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+    harness.runtime.update(2);
+    assert.deepEqual(object.position.toArray(), [12, 3, 4],
+        'autoplay begins from the same base when the runtime is recreated');
+    assert.deepEqual(harness.commits, []);
+
+    assert.equal(harness.runtime.invokeComponentAction('animator', 'reset'), true);
+    assert.deepEqual(object.position.toArray(), [2, 3, 4]);
+    assert.deepEqual(harness.commits, ['animated-object']);
+    assert.equal(harness.runtime.invokeComponentAction('animator', 'finish'), true);
+    assert.deepEqual(object.position.toArray(), [12, 3, 4]);
+    assert.deepEqual(harness.commits, ['animated-object', 'animated-object'],
+        'explicit finish is a deliberate persistence boundary');
+    harness.runtime.destroy();
+});
+
+test('Transform Animator ping-pong rebounds at both ends and teardown preserves later edits', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTransformAnimatorComponentDefinition());
+    assert.equal(registry.get('transform-animator').allowMultiple, false,
+        'full-transform writers are single-instance until blending is defined');
+    const harness = createHarness(registry);
+    const mesh = new THREE.Object3D();
+    const object = {
+        id: 'ping-pong-object',
+        position: mesh.position.clone(),
+        rotation: mesh.rotation.clone(),
+        scale: mesh.scale.clone(),
+        mesh,
+        data: {
+            components: [registry.create('transform-animator', {
+                autoplay: true,
+                duration: 1,
+                easing: 'linear',
+                positionX: 10,
+                loop: true,
+                pingPong: true
+            }, { id: 'ping-pong-animator', targetKind: 'object' })]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    harness.runtime.update(1.25);
+    assert.equal(object.position.x, 7.5, 'upper endpoint reflects into the return leg');
+    harness.runtime.update(1);
+    assert.equal(object.position.x, 2.5, 'lower endpoint reflects back into the forward leg');
+    harness.runtime.update(0.1);
+    assert.ok(Math.abs(object.position.x - 3.5) < 1e-9,
+        'the animation keeps moving after its lower bounce');
+
+    object.position.set(42, 7, -3);
+    object.mesh.position.copy(object.position);
+    object.data.components[0].properties.duration = 2;
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    assert.deepEqual(object.position.toArray(), [42, 7, -3],
+        'editing animator properties rebases instead of restoring a stale transform');
+    harness.runtime.destroy();
+    assert.deepEqual(object.position.toArray(), [42, 7, -3],
+        'component teardown does not overwrite a later authored transform');
+});

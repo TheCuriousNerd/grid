@@ -1,5 +1,6 @@
 import { InventoryManager } from './InventoryManager.js';
 import { InventoryWindow } from './InventoryWindow.js';
+import { ObjectTemplateManager } from './ObjectTemplateManager.js';
 
 /**
  * core.inventory - a per-user stash of files and folders, browsed in a
@@ -13,8 +14,10 @@ export default {
 
         this.manager = new InventoryManager(grid);
         await this.manager.init(ctx?.previousState);
+        this.templateManager = new ObjectTemplateManager(grid);
+        await this.templateManager.init(ctx?.previousState);
 
-        this.window = new InventoryWindow(grid, this.manager);
+        this.window = new InventoryWindow(grid, this.manager, this.templateManager);
         this.window.init();
 
         // Blob GC protection: add every hash the inventory references to
@@ -23,6 +26,8 @@ export default {
         grid.hooks?.register?.('files:gc-keep', (keep) => {
             if (!this.manager?.loaded) return null;
             this.manager.collectHashes(keep);
+            if (!this.templateManager?.loaded) return null;
+            this.templateManager.collectHashes(keep);
         });
 
         // Live-react to the Settings → Inventory toggle (auto-removed on unload).
@@ -39,16 +44,29 @@ export default {
         this.api.getItems = this.api.getItems.bind(this);
         this.api.search = this.api.search.bind(this);
         this.api.canCaptureEntity = this.api.canCaptureEntity.bind(this);
+        this.api.openTemplates = this.api.openTemplates.bind(this);
+        this.api.createObjectTemplate = this.api.createObjectTemplate.bind(this);
+        this.api.instantiateObjectTemplate = this.api.instantiateObjectTemplate.bind(this);
+        this.api.listObjectTemplates = this.api.listObjectTemplates.bind(this);
+        this.api.renameObjectTemplate = this.api.renameObjectTemplate.bind(this);
+        this.api.removeObjectTemplate = this.api.removeObjectTemplate.bind(this);
+        this.api.canCreateObjectTemplate = this.api.canCreateObjectTemplate.bind(this);
     },
 
     onUnload(grid, { reloading } = {}) {
         this.window?.destroy?.();
         this.manager?.destroy?.();
+        this.templateManager?.destroy?.();
         const state = reloading && this.manager
-            ? { items: this.manager.items, prefs: this.manager.prefs }
+            ? {
+                items: this.manager.items,
+                prefs: this.manager.prefs,
+                templates: this.templateManager?.templates || []
+            }
             : null;
         this.window = null;
         this.manager = null;
+        this.templateManager = null;
         if (state) return state;
     },
 
@@ -60,6 +78,10 @@ export default {
 
         open() {
             this.window?.open();
+        },
+
+        openTemplates() {
+            this.window?.open('templates');
         },
 
         // Move world file/folder entities into the inventory. Returns
@@ -90,6 +112,32 @@ export default {
         // entities while visiting another user's layer).
         canCaptureEntity(entity) {
             return this.manager?.canCaptureEntity(entity) ?? false;
+        },
+
+        async createObjectTemplate(entityId, name = null) {
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+            if (!entity) throw new Error('That object is no longer available');
+            return await this.templateManager?.createFromEntity(entity, name);
+        },
+
+        async instantiateObjectTemplate(templateId, position = null) {
+            return await this.templateManager?.instantiate(templateId, position);
+        },
+
+        listObjectTemplates() {
+            return this.templateManager?.list() || [];
+        },
+
+        async renameObjectTemplate(templateId, name) {
+            return await this.templateManager?.rename(templateId, name);
+        },
+
+        async removeObjectTemplate(templateId) {
+            return await this.templateManager?.remove(templateId);
+        },
+
+        canCreateObjectTemplate(entity) {
+            return this.templateManager?.canCapture(entity) ?? false;
         }
     }
 };

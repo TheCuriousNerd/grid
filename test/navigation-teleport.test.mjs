@@ -38,14 +38,41 @@ test('coordinate teleport preserves facing and resets smoothed movement', () => 
     const scene = {
         camera,
         velocity: new THREE.Vector3(4, 5, 6),
+        walkVerticalVelocity: 5.5,
+        walkGrounded: false,
         freeLookDelta: { x: 7, y: 8 }
     };
+    let resetCalls = 0;
+    scene.api = { resetMovement() {
+        resetCalls++;
+        scene.velocity.set(0, 0, 0);
+        scene.walkVerticalVelocity = 0;
+        scene.walkGrounded = true;
+    } };
     const grid = { modules: { get: (id) => id === 'core.scene' ? scene : null } };
     const interactions = new WorldInteractions(grid);
 
     assert.equal(interactions.teleportTo({ x: -10, y: 2.5, z: 9 }), true);
     assert.deepEqual(camera.position.toArray(), [-10, 2.5, 9]);
     assert.ok(camera.quaternion.angleTo(facing) < 1e-12);
+    assert.deepEqual(scene.velocity.toArray(), [0, 0, 0]);
+    assert.equal(scene.walkVerticalVelocity, 0);
+    assert.equal(scene.walkGrounded, true);
+    assert.equal(resetCalls, 1);
+    assert.deepEqual(scene.freeLookDelta, { x: 0, y: 0 });
+});
+
+test('coordinate teleport retains the legacy velocity fallback for older scene modules', () => {
+    const camera = new THREE.PerspectiveCamera();
+    const scene = {
+        camera,
+        velocity: new THREE.Vector3(2, 3, 4),
+        freeLookDelta: { x: 1, y: 2 }
+    };
+    const grid = { modules: { get: (id) => id === 'core.scene' ? scene : null } };
+    const interactions = new WorldInteractions(grid);
+
+    assert.equal(interactions.teleportTo({ x: 1, y: 2, z: 3 }), true);
     assert.deepEqual(scene.velocity.toArray(), [0, 0, 0]);
     assert.deepEqual(scene.freeLookDelta, { x: 0, y: 0 });
 });

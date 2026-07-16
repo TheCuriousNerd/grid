@@ -1,0 +1,145 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+    InputController,
+    isEditableKeyboardTarget,
+    isInteractiveKeyboardTarget,
+    keyboardEventTargetsEditableUI,
+    keyboardEventTargetsInteractiveUI
+} from '../src/modules/core/input/InputController.js';
+
+class FakeWindow {
+    constructor() {
+        this.listeners = new Map();
+    }
+
+    addEventListener(type, handler) {
+        if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+        this.listeners.get(type).add(handler);
+    }
+
+    removeEventListener(type, handler) {
+        this.listeners.get(type)?.delete(handler);
+    }
+
+    dispatch(type, event = {}) {
+        for (const handler of this.listeners.get(type) || []) handler(event);
+    }
+
+    listenerCount() {
+        return [...this.listeners.values()].reduce((total, handlers) => total + handlers.size, 0);
+    }
+}
+
+function target(tagName, options = {}) {
+    return {
+        tagName,
+        isContentEditable: options.isContentEditable === true,
+        href: options.href,
+        getAttribute: (name) => name === 'href' ? options.href || null : null,
+        closest: () => options.closest || null
+    };
+}
+
+test('input interaction guard recognizes native, contenteditable, and nested ARIA controls', () => {
+    const body = target('BODY');
+    const button = target('BUTTON');
+    const input = target('INPUT');
+    const editable = target('DIV', { isContentEditable: true });
+    const link = target('A', { href: '/profile' });
+    const nestedAriaControl = target('SPAN', { closest: { role: 'slider' } });
+
+    assert.equal(isInteractiveKeyboardTarget(body), false);
+    assert.equal(isInteractiveKeyboardTarget(button), true);
+    assert.equal(isInteractiveKeyboardTarget(input), true);
+    assert.equal(isInteractiveKeyboardTarget(editable), true);
+    assert.equal(isInteractiveKeyboardTarget(link), true);
+    assert.equal(isInteractiveKeyboardTarget(nestedAriaControl), true);
+    assert.equal(isEditableKeyboardTarget(input), true);
+    assert.equal(isEditableKeyboardTarget(button), false);
+    assert.equal(keyboardEventTargetsInteractiveUI({ target: body }, { activeElement: input }), true);
+    assert.equal(keyboardEventTargetsInteractiveUI({ target: body }, { activeElement: body }), false);
+    assert.equal(keyboardEventTargetsEditableUI({ target: body }, { activeElement: input }), true);
+    assert.equal(keyboardEventTargetsEditableUI({ target: body }, { activeElement: button }), false);
+});
+
+test('InputController suppresses world actions in interactive UI and always releases held state', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow();
+    const body = target('BODY');
+    const button = target('BUTTON');
+    const input = target('INPUT');
+    const documentStub = { activeElement: body };
+    globalThis.window = fakeWindow;
+    globalThis.document = documentStub;
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const controller = new InputController();
+    let upPresses = 0;
+    let menuPresses = 0;
+    const suppressed = [];
+    const observeSuppressed = (detail) => suppressed.push(detail);
+    controller.on('up', () => { upPresses++; });
+    controller.bind('Escape', 'toggleMainMenu');
+    controller.on('toggleMainMenu', () => { menuPresses++; });
+    controller.onSuppressedKeyDown(observeSuppressed);
+
+    controller.onKeyDown({ code: 'Space', target: button, repeat: false });
+    assert.equal(controller.keys.up, false);
+    assert.equal(upPresses, 0);
+
+    controller.onKeyDown({ code: 'Escape', target: button, repeat: false });
+    assert.equal(menuPresses, 1, 'window shortcuts remain available after clicking a button');
+
+    documentStub.activeElement = input;
+    controller.onKeyDown({ code: 'Space', target: body, repeat: false });
+    assert.equal(controller.keys.up, false);
+    assert.equal(upPresses, 0);
+
+    documentStub.activeElement = body;
+    controller.onKeyDown({
+        code: 'Space', target: body, repeat: false, defaultPrevented: true
+    });
+    controller.onKeyDown({
+        code: 'Space', target: body, repeat: false, isComposing: true
+    });
+    assert.equal(upPresses, 0);
+    assert.equal(suppressed.length, 4);
+    assert.ok(suppressed.every(({ action }) => action === 'up'));
+
+    const captured = controller.captureState();
+    controller.offSuppressedKeyDown(observeSuppressed);
+    assert.equal(controller.suppressedKeyDownListeners.size, 0);
+    controller.restoreState(captured);
+    assert.equal(controller.suppressedKeyDownListeners.size, 1,
+        'suppressed observers survive core.input hot reload snapshots');
+
+    controller.onKeyDown({ code: 'Space', target: body, repeat: false });
+    assert.equal(controller.keys.up, true);
+    assert.equal(upPresses, 1);
+
+    // Releasing after focus moves into a control must still stop movement.
+    documentStub.activeElement = button;
+    controller.onKeyUp({ code: 'Space', target: button });
+    assert.equal(controller.keys.up, false);
+
+    documentStub.activeElement = body;
+    controller.onKeyDown({ code: 'Space', target: body, repeat: false });
+    controller.isRightMouseDown = true;
+    controller.mouseDelta = { x: 12, y: -4 };
+    fakeWindow.dispatch('blur');
+    assert.equal(controller.keys.up, false);
+    assert.equal(controller.isRightMouseDown, false);
+    assert.deepEqual(controller.mouseDelta, { x: 0, y: 0 });
+
+    assert.ok(fakeWindow.listenerCount() > 0);
+    controller.dispose();
+    assert.equal(fakeWindow.listenerCount(), 0);
+});
