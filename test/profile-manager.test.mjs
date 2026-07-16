@@ -1,0 +1,216 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { ProfileManager, ProfileFiles } from '../src/profiles/ProfileManager.js';
+import { StorageManager } from '../src/modules/core/storage/StorageManager.js';
+
+const TEST_KDF = {
+    iterations: 1,
+    memorySize: 64,
+    parallelism: 1,
+    hashLength: 32
+};
+
+class MemoryTransport {
+    constructor() {
+        this.files = new Map();
+    }
+
+    async load(filename) {
+        const value = this.files.get(filename);
+        return value === undefined ? null : structuredClone(value);
+    }
+
+    async save(filename, content) {
+        this.files.set(filename, structuredClone(content));
+        return { success: true };
+    }
+}
+
+class MemoryStorage {
+    constructor(entries = {}) {
+        this.data = new Map(Object.entries(entries));
+    }
+
+    get length() { return this.data.size; }
+    getItem(key) { return this.data.has(key) ? this.data.get(key) : null; }
+    setItem(key, value) { this.data.set(key, String(value)); }
+    removeItem(key) { this.data.delete(key); }
+    key(index) { return [...this.data.keys()][index] ?? null; }
+}
+
+function makeManager(transport, storage = new MemoryStorage()) {
+    return new ProfileManager({
+        transport,
+        storage,
+        kdf: TEST_KDF,
+        documentRef: null,
+        locationRef: { search: '', href: 'http://localhost:312/' },
+        historyRef: null
+    });
+}
+
+async function generateLegacyIdentity() {
+    const keyPair = await crypto.subtle.generateKey(
+        { name: 'ECDSA', namedCurve: 'P-256' },
+        true,
+        ['sign', 'verify']
+    );
+    const raw = new Uint8Array(await crypto.subtle.exportKey('raw', keyPair.publicKey));
+    return {
+        publicKeyHex: Array.from(raw, (byte) => byte.toString(16).padStart(2, '0')).join(''),
+        publicKeyJwk: await crypto.subtle.exportKey('jwk', keyPair.publicKey),
+        privateKeyJwk: await crypto.subtle.exportKey('jwk', keyPair.privateKey)
+    };
+}
+
+test('profile vault encrypts identity, rejects a wrong password, and rotates passwords', async () => {
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport);
+    await manager._loadIndex();
+
+    const session = await manager.createProfile({
+        name: 'Alex',
+        password: 'correct horse battery'
+    });
+    const runtimeIdentity = manager._getRuntimeIdentity();
+    const descriptor = manager.getProfiles()[0];
+    const vault = await transport.load(ProfileFiles.profileFile(descriptor.id));
+    const serializedVault = JSON.stringify(vault);
+
+    assert.equal(session.profile.name, 'Alex');
+    assert.equal(session.profile.publicKey, runtimeIdentity.publicKeyHex);
+    assert.equal(runtimeIdentity.keyPair.privateKey.extractable, false);
+    assert.equal(vault.kdf.algorithm, 'argon2id');
+    assert.equal(vault.cipher, 'aes-256-gcm');
+    assert.ok(!serializedVault.includes('privateKeyJwk'));
+
+    await assert.rejects(
+        manager.unlockProfile(descriptor.id, 'completely wrong password'),
+        /Incorrect password/
+    );
+
+    await manager.changePassword('correct horse battery', 'a newer secure password');
+    await assert.rejects(
+        manager.unlockProfile(descriptor.id, 'correct horse battery'),
+        /Incorrect password/
+    );
+    await manager.unlockProfile(descriptor.id, 'a newer secure password');
+    assert.equal(manager._getRuntimeIdentity().publicKeyHex, runtimeIdentity.publicKeyHex);
+});
+
+test('legacy migration preserves identity and removes plaintext secrets only after vault verification', async () => {
+    const originalIdentity = await generateLegacyIdentity();
+    const originalProfile = {
+        id: originalIdentity.publicKeyHex.slice(0, 32),
+        publicKey: originalIdentity.publicKeyHex,
+        name: 'Existing User',
+        color: '#6366f1',
+        created: Date.now()
+    };
+
+    const storage = new MemoryStorage({
+        'grid:identity': JSON.stringify(originalIdentity),
+        'grid:userProfile': JSON.stringify(originalProfile)
+    });
+    const transport = new MemoryTransport();
+    const manager = makeManager(transport, storage);
+    await manager._loadIndex();
+    manager._legacy = manager._readLegacyProfile();
+
+    const migrated = await manager.secureLegacyProfile('legacy secure password');
+    assert.equal(manager._getRuntimeIdentity().publicKeyHex, originalIdentity.publicKeyHex);
+    assert.equal(migrated.legacyFiles, true);
+    assert.equal(storage.getItem('grid:identity'), null);
+    assert.equal(storage.getItem('grid:userProfile'), null);
+    assert.equal(
+        (await manager.unlockProfile(manager.getProfiles()[0].id, 'legacy secure password'))
+            .profile.publicKey,
+        originalIdentity.publicKeyHex
+    );
+});
+
+test('encrypted profile backups import without exposing or changing the identity', async () => {
+    const sourceTransport = new MemoryTransport();
+    const source = makeManager(sourceTransport);
+    await source._loadIndex();
+    const original = await source.createProfile({
+        name: 'Portable User',
+        password: 'portable profile password'
+    });
+    const backup = await source.exportCurrentProfile();
+
+    const destinationTransport = new MemoryTransport();
+    const destination = makeManager(destinationTransport);
+    await destination._loadIndex();
+    const descriptor = await destination.importProfile(backup);
+    const restored = await destination.unlockProfile(descriptor.id, 'portable profile password');
+
+    assert.equal(backup.format, 'grid-profile');
+    assert.equal(restored.profile.publicKey, original.profile.publicKey);
+    assert.equal(destination._getRuntimeIdentity().publicKeyHex, original.profile.publicKey);
+    assert.ok(!JSON.stringify(backup).includes('privateKeyJwk'));
+});
+
+test('leaving a profile shuts Grid down and routes create back to the picker', async (t) => {
+    const priorWindow = globalThis.window;
+    let shutdowns = 0;
+    let assigned = null;
+    const location = {
+        search: '',
+        href: 'http://localhost:312/?serverPort=312',
+        assign(value) { assigned = value; }
+    };
+    globalThis.window = { grid: { shutdown: async () => { shutdowns++; } } };
+    t.after(() => {
+        if (priorWindow === undefined) delete globalThis.window;
+        else globalThis.window = priorWindow;
+    });
+
+    const manager = new ProfileManager({
+        transport: new MemoryTransport(),
+        storage: new MemoryStorage(),
+        kdf: TEST_KDF,
+        documentRef: null,
+        locationRef: location,
+        historyRef: null
+    });
+    await manager._loadIndex();
+    await manager.createProfile({ name: 'Session User', password: 'session user password' });
+    await manager.exitSession('create');
+
+    assert.equal(shutdowns, 1);
+    assert.equal(manager.getSession(), null);
+    assert.equal(new URL(assigned).searchParams.get('profileAction'), 'create');
+});
+
+test('profile storage namespaces preferences and document filenames', async (t) => {
+    const priorWindow = globalThis.window;
+    const priorStorage = globalThis.localStorage;
+    const storage = new MemoryStorage({ 'grid:theme': JSON.stringify('legacy') });
+    globalThis.window = {
+        location: { search: '' },
+        gridProfileSession: { profileId: 'profile-one', legacyFiles: true }
+    };
+    globalThis.localStorage = storage;
+    t.after(() => {
+        globalThis.window = priorWindow;
+        globalThis.localStorage = priorStorage;
+    });
+
+    const manager = new StorageManager('grid', globalThis.window.gridProfileSession);
+    const writes = [];
+    manager._savePhysicalFile = async (filename, content) => {
+        writes.push([filename, content]);
+        return { success: true };
+    };
+
+    assert.equal(manager.get('theme'), 'legacy');
+    assert.equal(storage.getItem('grid-profile-profileone:theme'), JSON.stringify('legacy'));
+    await manager.saveFile('space_state.json', { id: 1 });
+    await manager.saveFile('plaza_state.json', { id: 2 });
+    assert.deepEqual(writes.map(([filename]) => filename), [
+        'profile_profileone_space_state.json',
+        'plaza_state.json'
+    ]);
+});

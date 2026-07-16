@@ -3,6 +3,7 @@ import test from 'node:test';
 import * as THREE from 'three';
 
 import { CyberdeckWindow } from '../src/modules/core/ui/CyberdeckWindow.js';
+import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
 
 test('module chip drag-outs spawn three metres in front of the camera', () => {
@@ -36,6 +37,7 @@ class FakeElement {
         this.listeners = new Map();
         this.attributes = new Map();
         this.style = {};
+        this.dataset = {};
         this.className = '';
         this.id = '';
         this.textContent = '';
@@ -43,6 +45,7 @@ class FakeElement {
         this.type = '';
         this.title = '';
         this.disabled = false;
+        this.hidden = false;
         this._innerHTML = '';
     }
 
@@ -140,6 +143,12 @@ class FakeElement {
             textAlign: '',
             textBaseline: ''
         };
+    }
+
+    focus() {}
+
+    reset() {
+        for (const child of this.querySelectorAll('input')) child.value = '';
     }
 }
 
@@ -371,6 +380,47 @@ test('Cyberdeck avatar picker previews alpha live and persists only at gesture b
     alphaNumber.dispatch('change');
     assert.equal(alphaNumber.value, '100');
     assert.deepEqual(commits.at(-1), { color: '#ff0000' });
+});
+
+test('Cyberdeck profile security section exposes password rotation and encrypted backup', (t) => {
+    const harness = createHarness(t);
+    harness.grid.profileManager = {
+        changePassword: async () => true,
+        exportCurrentProfile: async () => ({
+            profile: { name: 'Local User' },
+            vault: { ciphertext: 'encrypted' }
+        })
+    };
+
+    const section = harness.cyberdeck._buildSecuritySection();
+    const buttons = section.querySelectorAll('button').map((button) => button.textContent);
+    assert.deepEqual(buttons, [
+        'Change password',
+        'Export encrypted backup',
+        'Update password'
+    ]);
+    assert.match(section.querySelector('.cyb-security-copy').textContent, /private identity key/i);
+    assert.match(section.querySelector('.cyb-security-copy').textContent, /not worlds, messages, or files/i);
+    assert.equal(section.querySelector('.cyb-password-form').hidden, true);
+});
+
+test('Escape menu exposes switch, create, and lock profile actions', async (t) => {
+    const harness = createHarness(t);
+    const exits = [];
+    harness.grid.profileManager = {
+        getSession: () => ({ profile: { name: 'Local User' } }),
+        exitSession: async (action) => exits.push(action)
+    };
+    const menu = new MainMenu(harness.grid);
+    const section = menu._createProfileSessionPanel();
+
+    assert.equal(section.querySelector('.mm-profile-name').textContent, 'Local User');
+    assert.deepEqual(
+        section.querySelectorAll('button').map((button) => button.textContent),
+        ['Switch Profile', 'Make New Profile', 'Lock Profile']
+    );
+    await menu._handleProfileAction('create');
+    assert.deepEqual(exits, ['create']);
 });
 
 test('AvatarEntity multiplies authored alpha through live, away, speaking, and border states', async (t) => {

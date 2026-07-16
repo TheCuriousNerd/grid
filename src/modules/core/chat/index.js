@@ -18,9 +18,9 @@ export default {
         this.api.off = this.api.off.bind(this);
     },
 
-    onUnload() {
+    async onUnload() {
         if (this.manager) {
-            this.manager.destroy();
+            await this.manager.destroy();
         }
     },
 
