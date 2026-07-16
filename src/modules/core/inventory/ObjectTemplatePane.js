@@ -3,6 +3,10 @@ function templateIcon(type) {
         'core:cube': '⬛',
         'core:sphere': '⚪',
         'core:pyramid': '🔺',
+        'core:cylinder': '🛢️',
+        'core:plane': '⬜',
+        'core:capsule': '💊',
+        'core:torus': '🍩',
         'core:file': '📄',
         'core:directory': '📁'
     }[type] || '🔷';

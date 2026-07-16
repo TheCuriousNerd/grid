@@ -1358,6 +1358,9 @@ export class SpaceManager {
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'showNameTag')) {
             patch.showNameTag = entity.data.showNameTag !== false;
         }
+        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'wireframe')) {
+            patch.wireframe = entity.data.wireframe === true;
+        }
 
         if (entity?.type === 'core:directory') {
             patch.directoryChildren = JSON.parse(JSON.stringify(
@@ -1442,6 +1445,12 @@ export class SpaceManager {
             && typeof properties.showNameTag === 'boolean') {
             entity.data.showNameTag = properties.showNameTag;
             entity.nameTag?.update?.(entity);
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'wireframe')
+            && typeof properties.wireframe === 'boolean') {
+            entity.data.wireframe = properties.wireframe;
+            entity.applyWireframe?.();
             applied = true;
         }
 
