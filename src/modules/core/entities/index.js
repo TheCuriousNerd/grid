@@ -303,6 +303,7 @@ export default {
             const entity = new EntityClass(id, type, data, this.grid);
 
             await entity.onCreate();
+            entity.applyStoredAppearance?.();
 
             // Tag meshes so the scene raycaster can resolve clicks back to the entity
             if (entity.mesh) {

@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { splitSerializedColor } from '../../../../core/color.js';
+import { mediaPlaybackState, seekMediaElement } from './mediaPlayback.js';
 
 const IMAGE_EXTENSIONS = new Set([
     'apng', 'avif', 'bmp', 'gif', 'jpeg', 'jpg', 'png', 'svg', 'webp'
@@ -103,6 +105,9 @@ export class MediaScreenComponentRuntime {
         const properties = component.properties || {};
         const width = finiteNumber(properties.width, 1.6, 0.05, 1000);
         const height = finiteNumber(properties.height, 0.9, 0.05, 1000);
+        const opacity = finiteNumber(properties.opacity, 1, 0, 1);
+        const background = splitSerializedColor(properties.backgroundColor, '#05070a');
+        const backingOpacity = opacity * background.alpha;
         const root = new THREE.Group();
         root.name = `grid-media-screen:${component.id}`;
         root.userData.componentId = component.id;
@@ -111,10 +116,11 @@ export class MediaScreenComponentRuntime {
         const backing = new THREE.Mesh(
             new THREE.PlaneGeometry(width, height),
             new THREE.MeshBasicMaterial({
-                color: properties.backgroundColor || '#05070a',
+                color: background.rgb,
                 side: properties.doubleSided === true ? THREE.DoubleSide : THREE.FrontSide,
-                transparent: finiteNumber(properties.opacity, 1, 0, 1) < 1,
-                opacity: finiteNumber(properties.opacity, 1, 0, 1)
+                transparent: backingOpacity < 1,
+                opacity: backingOpacity,
+                depthWrite: backingOpacity >= 1
             })
         );
         backing.userData.entityId = this.object.id;
@@ -346,13 +352,14 @@ export class MediaScreenComponentRuntime {
         const properties = this.context.getComponent().properties || {};
         const width = finiteNumber(properties.width, 1.6, 0.05, 1000);
         const height = finiteNumber(properties.height, 0.9, 0.05, 1000);
+        const background = splitSerializedColor(properties.backgroundColor, '#05070a');
         const pixelWidth = 960;
         const pixelHeight = Math.max(120, Math.round(pixelWidth * height / width));
         const frame = document.createElement('div');
         frame.className = 'grid-media-screen-web';
         frame.style.cssText =
             `width:${pixelWidth}px;height:${pixelHeight}px;overflow:hidden;` +
-            `background:${properties.backgroundColor || '#05070a'};` +
+            `background:${background.serialized};` +
             `opacity:${finiteNumber(properties.opacity, 1, 0, 1)};` +
             'backface-visibility:hidden;display:flex;align-items:center;justify-content:center;';
 
@@ -441,12 +448,15 @@ export class MediaScreenComponentRuntime {
             THREE.MathUtils.degToRad(finiteNumber(properties.rotationZ, 0, -360, 360))
         );
         const opacity = finiteNumber(properties.opacity, 1, 0, 1);
+        const background = splitSerializedColor(properties.backgroundColor, '#05070a');
+        const backingOpacity = opacity * background.alpha;
         if (this.backing?.material) {
-            this.backing.material.color.set(properties.backgroundColor || '#05070a');
+            this.backing.material.color.set(background.rgb);
             this.backing.material.side = properties.doubleSided === true
                 ? THREE.DoubleSide : THREE.FrontSide;
-            this.backing.material.opacity = opacity;
-            this.backing.material.transparent = opacity < 1;
+            this.backing.material.opacity = backingOpacity;
+            this.backing.material.transparent = backingOpacity < 1;
+            this.backing.material.depthWrite = backingOpacity >= 1;
             this.backing.material.needsUpdate = true;
         }
         if (this.contentMaterial) {
@@ -457,7 +467,10 @@ export class MediaScreenComponentRuntime {
                 ? THREE.DoubleSide : THREE.FrontSide;
             this.contentMaterial.needsUpdate = true;
         }
-        if (this.webSurface?.element) this.webSurface.element.style.opacity = String(opacity);
+        if (this.webSurface?.element) {
+            this.webSurface.element.style.background = background.serialized;
+            this.webSurface.element.style.opacity = String(opacity);
+        }
         this.webSurface?.setDoubleSided?.(properties.doubleSided === true);
         // The local activation gate must stay clickable. Once loaded, the
         // authored interactive toggle controls whether the website takes input.
@@ -484,6 +497,14 @@ export class MediaScreenComponentRuntime {
         this._applyPlaybackSettings();
         await this.video.play();
         return true;
+    }
+
+    seek(value) {
+        return seekMediaElement(this.video, value);
+    }
+
+    getEditorState() {
+        return { playback: mediaPlaybackState(this.video) };
     }
 
     pause() {
@@ -599,7 +620,7 @@ export class MediaScreenComponentRuntime {
 export function createMediaScreenComponentDefinition() {
     const invoke = (method, label) => ({
         displayName: label,
-        execute(runtime) { return runtime[method](); }
+        execute(runtime, args) { return runtime[method](args); }
     });
     return {
         type: 'media-screen',
@@ -716,8 +737,19 @@ export function createMediaScreenComponentDefinition() {
             pause: invoke('pause', 'Pause media'),
             stop: invoke('stop', 'Stop media'),
             toggle: invoke('toggle', 'Toggle media'),
+            seek: invoke('seek', 'Seek media'),
             reload: invoke('reload', 'Reload content')
         },
+        runtimeControls: [{
+            type: 'time-progress',
+            stateKey: 'playback',
+            action: 'seek',
+            label: 'Playback',
+            visibleWhen(properties = {}) {
+                return properties.sourceMode === 'asset'
+                    && classifyMediaScreenAsset(properties.asset) === 'video';
+            }
+        }],
         createRuntime: (context) => new MediaScreenComponentRuntime(context)
     };
 }

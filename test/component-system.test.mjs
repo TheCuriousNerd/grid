@@ -15,7 +15,10 @@ import { BehaviorRegistry } from '../src/modules/core/components/BehaviorRegistr
 import { createInteractionComponentDefinition } from '../src/modules/core/components/builtins/InteractionComponent.js';
 import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
 import { createBehaviorComponentDefinition } from '../src/modules/core/components/builtins/BehaviorComponent.js';
-import { AudioSourceComponentRuntime } from '../src/modules/core/components/builtins/AudioSourceComponent.js';
+import {
+    AudioSourceComponentRuntime,
+    createAudioSourceComponentDefinition
+} from '../src/modules/core/components/builtins/AudioSourceComponent.js';
 import {
     createModelComponentDefinition,
     ModelComponentRuntime
@@ -26,6 +29,7 @@ import {
     SpaceLightingComponentRuntime
 } from '../src/modules/core/components/builtins/SpaceLightingComponent.js';
 import {
+    classifySpaceSkyboxAsset,
     createSpaceSkyboxComponentDefinition,
     SpaceSkyboxComponentRuntime
 } from '../src/modules/core/components/builtins/SpaceSkyboxComponent.js';
@@ -167,7 +171,7 @@ test('component registry applies defaults and validates schema metadata', () => 
     assert.match(wrongTarget.errors[0].message, /cannot be attached to a space/);
 });
 
-test('component color fields require serializable six-digit hex values', () => {
+test('component color fields accept serializable RGB and RGBA hex values', () => {
     const registry = new ComponentRegistry();
     registry.register({
         type: 'color-probe',
@@ -183,13 +187,14 @@ test('component color fields require serializable six-digit hex values', () => {
         targetKind: 'space'
     }).properties, { tint: '#123abc' });
     assert.deepEqual(registry.validateProperty('color-probe', 'tint', '#AABBCC'), []);
+    assert.deepEqual(registry.validateProperty('color-probe', 'tint', '#AABBCC80'), []);
     assert.match(
         registry.validateProperty('color-probe', 'tint', 'blue')[0].message,
-        /six-digit hex color/
+        /six- or eight-digit hex color/
     );
     assert.match(
         registry.validateProperty('color-probe', 'tint', 0x123456)[0].message,
-        /six-digit hex color/
+        /six- or eight-digit hex color/
     );
 });
 
@@ -1149,6 +1154,49 @@ test('runtime updates reconcile opt-in frame work in both directions', async () 
     harness.runtime.destroy();
 });
 
+test('component runtimes expose cloned editor-only state through the public API', async () => {
+    const registry = new ComponentRegistry();
+    const playback = { currentTime: 4.5, duration: 20 };
+    registry.register({
+        type: 'runtime-state-probe',
+        version: 1,
+        displayName: 'Runtime State Probe',
+        targets: ['object'],
+        defaultProperties: {},
+        propertySchema: {},
+        createRuntime() {
+            return { getEditorState: () => ({ playback }) };
+        }
+    });
+    const harness = createRuntimeHarness(registry);
+    const object = {
+        id: 'runtime-state-object',
+        data: { components: [registry.create('runtime-state-probe', {}, {
+            id: 'runtime-state-component', targetKind: 'object'
+        })] }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    const target = { kind: 'object', id: object.id };
+    const state = harness.runtime.getEditorState(target, 'runtime-state-component');
+    assert.deepEqual(state, { playback: { currentTime: 4.5, duration: 20 } });
+    state.playback.currentTime = 99;
+    assert.equal(playback.currentTime, 4.5, 'the editor cannot mutate runtime-owned state');
+    assert.deepEqual(CoreComponents.api.getComponentRuntimeState.call({
+        grid: harness.grid,
+        runtime: harness.runtime
+    }, target, 'runtime-state-component'), {
+        playback: { currentTime: 4.5, duration: 20 }
+    });
+
+    object.data.components[0].enabled = false;
+    harness.runtime.reconcileObject(object);
+    assert.equal(harness.runtime.getEditorState(target, 'runtime-state-component'), null);
+    harness.runtime.destroy();
+});
+
 test('replacing a component definition rebuilds existing runtimes', async () => {
     const registry = new ComponentRegistry();
     const lifecycle = [];
@@ -2054,6 +2102,11 @@ test('Space Skybox keeps a fallback, owns its equirectangular texture, and clean
     assert.deepEqual(definition.targets, ['space']);
     assert.equal(definition.allowMultiple, false);
     assert.equal(definition.defaultProperties.fallbackColor, DEFAULT_SCENE_BACKGROUND_COLOR);
+    assert.equal(definition.propertySchema.asset.assetKind, 'skybox-media');
+    assert.equal(classifySpaceSkyboxAsset({ name: 'still.jpg' }), 'image');
+    assert.equal(classifySpaceSkyboxAsset({ name: 'animated.GIF' }), 'animated-image');
+    assert.equal(classifySpaceSkyboxAsset({ mimeType: 'video/webm' }), 'video');
+    assert.equal(classifySpaceSkyboxAsset({ name: 'document.pdf' }), null);
 
     const asset = {
         hash: 'a'.repeat(64),
@@ -2106,6 +2159,8 @@ test('Space Skybox keeps a fallback, owns its equirectangular texture, and clean
         assert.deepEqual(applications[0].value, { color: '#102030' });
         assert.equal(applications[1].value.texture, texture);
         assert.equal(applications[1].value.color, '#102030');
+        assert.equal(applications[1].value.live, false,
+            'still images retain Three\'s ordinary static background path');
         assert.equal(texture.mapping, THREE.EquirectangularReflectionMapping);
         assert.equal(texture.colorSpace, THREE.SRGBColorSpace);
         assert.deepEqual(releases, [], 'the live texture retains its asset reference');
@@ -2119,6 +2174,345 @@ test('Space Skybox keeps a fallback, owns its equirectangular texture, and clean
     } finally {
         URL.createObjectURL = originalCreate;
         URL.revokeObjectURL = originalRevoke;
+    }
+});
+
+test('Space Skybox refreshes animated image frames and stops frame work on teardown', async () => {
+    const definition = createSpaceSkyboxComponentDefinition();
+    const component = {
+        id: 'space-skybox-gif',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            asset: {
+                hash: 'e'.repeat(64),
+                name: 'animated-panorama.gif',
+                mimeType: 'image/gif'
+            }
+        }
+    };
+    const releases = [];
+    const texture = new THREE.Texture();
+    const mounted = [];
+    const image = {
+        isConnected: false,
+        style: {},
+        setAttribute() {},
+        remove() {
+            this.isConnected = false;
+            mounted.splice(mounted.indexOf(this), 1);
+        }
+    };
+    texture.image = image;
+    const applications = [];
+    const context = {
+        grid: { modules: { get: () => ({ api: {
+            applyBackground(owner, value) {
+                applications.push(value);
+                return true;
+            },
+            resetBackground: () => true
+        } }) } },
+        getComponent: () => component,
+        resolveAsset: async () => ({ blob: new Blob(['gif']), referenceId: 'gif-ref' }),
+        releaseAsset: (referenceId) => releases.push(referenceId),
+        setStatus() {}
+    };
+    const previousDocument = globalThis.document;
+    globalThis.document = { body: { appendChild(element) {
+        element.isConnected = true;
+        mounted.push(element);
+    } } };
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => 'blob:animated-skybox';
+    URL.revokeObjectURL = () => {};
+    try {
+        const runtime = new SpaceSkyboxComponentRuntime(context);
+        runtime._loadTexture = async () => texture;
+        assert.equal(await runtime.start(), true);
+        assert.equal(runtime.needsUpdate, true);
+        assert.equal(applications.at(-1).live, true,
+            'animated image frames are sampled by the live equirectangular surface');
+        assert.deepEqual(mounted, [image]);
+        const version = texture.version;
+        runtime.updateFrame();
+        assert.equal(texture.version, version + 1);
+
+        runtime.destroy();
+        assert.equal(runtime.needsUpdate, false);
+        assert.deepEqual(mounted, []);
+        assert.deepEqual(releases, ['gif-ref']);
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    }
+});
+
+test('Space Skybox uses a VideoTexture and releases its live media URL on teardown', async () => {
+    const definition = createSpaceSkyboxComponentDefinition();
+    const component = {
+        id: 'space-skybox-video',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            asset: {
+                hash: 'f'.repeat(64),
+                name: 'animated-panorama.webm',
+                mimeType: 'video/webm'
+            },
+            playbackRate: 1.5,
+            volume: 0.4
+        }
+    };
+    const calls = [];
+    const video = {
+        readyState: 1,
+        pause: () => calls.push('pause'),
+        play: () => { calls.push('play'); return Promise.resolve(); },
+        load: () => calls.push('load'),
+        removeAttribute: (name) => calls.push(`remove:${name}`)
+    };
+    const previousDocument = globalThis.document;
+    globalThis.document = { createElement: (tagName) => {
+        assert.equal(tagName, 'video');
+        return video;
+    } };
+    const released = [];
+    const revoked = [];
+    const applications = [];
+    const context = {
+        grid: { modules: { get: () => ({ api: {
+            applyBackground(owner, value) {
+                applications.push(value);
+                return true;
+            },
+            resetBackground: () => true
+        } }) } },
+        getComponent: () => component,
+        resolveAsset: async () => ({ blob: new Blob(['video']), referenceId: 'video-ref' }),
+        releaseAsset: (referenceId) => released.push(referenceId),
+        setStatus() {}
+    };
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => 'blob:video-skybox';
+    URL.revokeObjectURL = (url) => revoked.push(url);
+    try {
+        const runtime = new SpaceSkyboxComponentRuntime(context);
+        assert.equal(await runtime.start(), true);
+        assert.equal(runtime.texture.isVideoTexture, true);
+        assert.equal(runtime.texture.mapping, THREE.EquirectangularReflectionMapping);
+        assert.equal(applications.at(-1).live, true,
+            'video frames are sampled by the live equirectangular surface');
+        assert.equal(runtime.video, video);
+        assert.equal(video.loop, true);
+        assert.equal(video.muted, true);
+        assert.equal(video.volume, 0.4);
+        assert.equal(video.playbackRate, 1.5);
+        assert.equal(calls.includes('play'), true);
+        assert.deepEqual(revoked, [], 'the live video retains its object URL');
+
+        runtime.destroy();
+        assert.deepEqual(revoked, ['blob:video-skybox']);
+        assert.deepEqual(released, ['video-ref']);
+        assert.equal(calls.includes('pause'), true);
+        assert.equal(calls.includes('remove:src'), true);
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    }
+});
+
+test('Space Skybox preserves live video for settings edits and rebuilds only for a new source', async () => {
+    const definition = createSpaceSkyboxComponentDefinition();
+    const firstAsset = {
+        hash: '6'.repeat(64),
+        name: 'first-panorama.webm',
+        mimeType: 'video/webm'
+    };
+    const secondAsset = {
+        hash: '7'.repeat(64),
+        name: 'second-panorama.webm',
+        mimeType: 'video/webm'
+    };
+    const component = {
+        id: 'space-skybox-video-settings',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            asset: firstAsset,
+            autoplay: false,
+            fallbackColor: '#101820'
+        }
+    };
+    const makeVideo = () => ({
+        readyState: 1,
+        currentTime: 0,
+        paused: true,
+        ended: false,
+        pause() { this.paused = true; },
+        play() { this.paused = false; return Promise.resolve(); },
+        load() {},
+        removeAttribute(name) { if (name === 'src') this.src = ''; }
+    });
+    const videos = [makeVideo(), makeVideo()];
+    const previousDocument = globalThis.document;
+    globalThis.document = { createElement: () => videos.shift() };
+    const applications = [];
+    const resolved = [];
+    const released = [];
+    const revoked = [];
+    const context = {
+        grid: { modules: { get: () => ({ api: {
+            applyBackground(owner, value) {
+                applications.push({ owner, value });
+                return true;
+            },
+            resetBackground: () => true
+        } }) } },
+        getComponent: () => component,
+        resolveAsset: async (asset) => {
+            resolved.push(asset.hash);
+            return {
+                blob: new Blob([asset.hash[0]]),
+                referenceId: `video-ref-${asset.hash[0]}`
+            };
+        },
+        releaseAsset: (referenceId) => released.push(referenceId),
+        setStatus() {}
+    };
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    let objectUrlSequence = 0;
+    URL.createObjectURL = () => `blob:video-settings-${++objectUrlSequence}`;
+    URL.revokeObjectURL = (url) => revoked.push(url);
+    let runtime = null;
+    try {
+        runtime = new SpaceSkyboxComponentRuntime(context);
+        assert.equal(await runtime.start(), true);
+        const firstVideo = runtime.video;
+        const firstTexture = runtime.texture;
+        firstVideo.currentTime = 18.25;
+        const previous = JSON.stringify(component);
+        Object.assign(component.properties, {
+            fallbackColor: '#283848',
+            loop: false,
+            muted: false,
+            volume: 0.35,
+            playbackRate: 1.75
+        });
+
+        assert.equal(await runtime.update(component, previous), true);
+        assert.equal(runtime.video, firstVideo);
+        assert.equal(runtime.texture, firstTexture);
+        assert.equal(firstVideo.currentTime, 18.25);
+        assert.equal(firstVideo.loop, false);
+        assert.equal(firstVideo.muted, false);
+        assert.equal(firstVideo.volume, 0.35);
+        assert.equal(firstVideo.playbackRate, 1.75);
+        assert.deepEqual(resolved, [firstAsset.hash]);
+        assert.deepEqual(released, []);
+        assert.deepEqual(revoked, []);
+        assert.equal(applications.at(-1).value.texture, firstTexture);
+        assert.equal(applications.at(-1).value.color, '#283848');
+        assert.equal(applications.at(-1).value.live, true);
+
+        const settingsSnapshot = JSON.stringify(component);
+        component.properties.asset = secondAsset;
+        assert.equal(await runtime.update(component, settingsSnapshot), true);
+        assert.notEqual(runtime.video, firstVideo);
+        assert.notEqual(runtime.texture, firstTexture);
+        assert.deepEqual(resolved, [firstAsset.hash, secondAsset.hash]);
+        assert.deepEqual(released, ['video-ref-6']);
+        assert.deepEqual(revoked, ['blob:video-settings-1']);
+
+        runtime.destroy();
+        assert.deepEqual(released, ['video-ref-6', 'video-ref-7']);
+        assert.deepEqual(revoked, ['blob:video-settings-1', 'blob:video-settings-2']);
+    } finally {
+        runtime?.destroy();
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    }
+});
+
+test('Space Skybox cancels a pending video decode during hot-reload teardown', async () => {
+    const definition = createSpaceSkyboxComponentDefinition();
+    const component = {
+        id: 'space-skybox-pending-video',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            asset: {
+                hash: '9'.repeat(64),
+                name: 'pending.webm',
+                mimeType: 'video/webm'
+            }
+        }
+    };
+    const listeners = new Map();
+    const calls = [];
+    const video = {
+        readyState: 0,
+        addEventListener: (name, handler) => listeners.set(name, handler),
+        removeEventListener: (name, handler) => {
+            if (listeners.get(name) === handler) listeners.delete(name);
+        },
+        pause: () => calls.push('pause'),
+        load: () => calls.push('load'),
+        removeAttribute: (name) => calls.push(`remove:${name}`)
+    };
+    const previousDocument = globalThis.document;
+    globalThis.document = { createElement: () => video };
+    const released = [];
+    const revoked = [];
+    const context = {
+        grid: { modules: { get: () => ({ api: {
+            applyBackground: () => true,
+            resetBackground: () => true
+        } }) } },
+        getComponent: () => component,
+        resolveAsset: async () => ({ blob: new Blob(['video']), referenceId: 'pending-video-ref' }),
+        releaseAsset: (referenceId) => released.push(referenceId),
+        setStatus() {}
+    };
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => 'blob:pending-video-skybox';
+    URL.revokeObjectURL = (url) => revoked.push(url);
+    try {
+        const runtime = new SpaceSkyboxComponentRuntime(context);
+        const pending = runtime.start();
+        await waitForAsyncWork(2);
+        assert.equal(listeners.has('loadedmetadata'), true);
+
+        runtime.destroy();
+        assert.equal(await pending, false);
+        assert.deepEqual([...listeners.keys()], []);
+        assert.deepEqual(released, ['pending-video-ref']);
+        assert.deepEqual(revoked, ['blob:pending-video-skybox']);
+        assert.equal(calls.includes('pause'), true);
+        assert.equal(calls.includes('remove:src'), true);
+    } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
     }
 });
 
@@ -2165,6 +2559,72 @@ test('Space Skybox retains its fallback and reports an asset-loading error', asy
         assert.match(statuses.at(-1).message, /fallback color remains active.*decode failed/i);
         runtime.destroy();
     } finally {
+        URL.createObjectURL = originalCreate;
+        URL.revokeObjectURL = originalRevoke;
+    }
+});
+
+test('Space Skybox keeps an in-flight source when only its fallback changes', async () => {
+    const definition = createSpaceSkyboxComponentDefinition();
+    const component = {
+        id: 'space-skybox-pending-fallback',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: {
+            ...definition.defaultProperties,
+            asset: { hash: '8'.repeat(64), name: 'pending.jpg', mimeType: 'image/jpeg' },
+            fallbackColor: '#111111'
+        }
+    };
+    const applications = [];
+    const releases = [];
+    let resolveCount = 0;
+    const context = {
+        grid: { modules: { get: () => ({ api: {
+            applyBackground(owner, value) {
+                applications.push({ owner, value });
+                return true;
+            },
+            resetBackground: () => true
+        } }) } },
+        getComponent: () => component,
+        resolveAsset: async () => {
+            resolveCount++;
+            return { blob: new Blob(['image']), referenceId: 'pending-fallback-ref' };
+        },
+        releaseAsset: (referenceId) => releases.push(referenceId),
+        setStatus() {}
+    };
+    const originalCreate = URL.createObjectURL;
+    const originalRevoke = URL.revokeObjectURL;
+    URL.createObjectURL = () => 'blob:pending-fallback';
+    URL.revokeObjectURL = () => {};
+    let runtime = null;
+    try {
+        runtime = new SpaceSkyboxComponentRuntime(context);
+        let finishTextureLoad;
+        runtime._loadTexture = () => new Promise((resolve) => { finishTextureLoad = resolve; });
+        const previous = JSON.stringify(component);
+        const pending = runtime.start();
+        await waitForAsyncWork(2);
+        component.properties.fallbackColor = '#223344';
+        const texture = new THREE.Texture();
+        finishTextureLoad(texture);
+
+        assert.equal(await pending, true);
+        assert.equal(runtime.texture, texture);
+        assert.equal(await runtime.update(component, previous), true);
+        assert.equal(runtime.texture, texture);
+        assert.equal(resolveCount, 1);
+        assert.deepEqual(releases, []);
+        assert.equal(applications.at(-1).value.texture, texture);
+        assert.equal(applications.at(-1).value.color, '#223344');
+
+        runtime.destroy();
+        assert.deepEqual(releases, ['pending-fallback-ref']);
+    } finally {
+        runtime?.destroy();
         URL.createObjectURL = originalCreate;
         URL.revokeObjectURL = originalRevoke;
     }
@@ -2264,6 +2724,12 @@ test('Space Grid preserves legacy defaults, owns its floor texture, and updates 
     assert.equal(definition.propertySchema.textureRepeat.type, 'integer');
     assert.equal(definition.propertySchema.textureRepeat.min, 1);
     assert.equal(definition.propertySchema.textureRepeat.max, 100);
+    assert.equal(definition.propertySchema.size.editor, 'range-number');
+    assert.equal(definition.propertySchema.tileCount.editor, 'range-number');
+    assert.equal(definition.propertySchema.circular.type, 'boolean');
+    assert.equal(definition.defaultProperties.size, 100);
+    assert.equal(definition.defaultProperties.tileCount, 100);
+    assert.equal(definition.defaultProperties.circular, false);
     assert.equal(normalizeTextureRepeat(undefined), 1);
     assert.equal(normalizeTextureRepeat(4.6), 5);
     assert.equal(normalizeTextureRepeat(-20), 1);
@@ -2586,6 +3052,85 @@ test('Audio Source teardown stops media and releases every browser/audio resourc
     }
 });
 
+test('Audio Source exposes time-based playback state and clamps seek actions', () => {
+    const definition = createAudioSourceComponentDefinition();
+    assert.ok(definition.actions.seek);
+    assert.deepEqual(definition.runtimeControls, [{
+        type: 'time-progress',
+        stateKey: 'playback',
+        action: 'seek',
+        label: 'Playback'
+    }]);
+    const runtime = new AudioSourceComponentRuntime({});
+    runtime.media = { element: {
+        currentTime: 9.75,
+        duration: 60,
+        paused: true,
+        ended: false
+    } };
+
+    assert.deepEqual(runtime.getEditorState(), { playback: {
+        available: true,
+        currentTime: 9.75,
+        duration: 60,
+        paused: true,
+        ended: false
+    } });
+    assert.equal(runtime.seek({ currentTime: 90 }), true);
+    assert.equal(runtime.media.element.currentTime, 60);
+    assert.equal(runtime.seek({ time: 12.5 }), true);
+    assert.equal(runtime.media.element.currentTime, 12.5);
+});
+
+test('Audio Source can show and clean up spatial distance volume helpers', async () => {
+    const definition = createAudioSourceComponentDefinition();
+    assert.equal(definition.propertySchema.showVolume.type, 'boolean');
+    const root = new THREE.Group();
+    root.position.set(4, -2, 7);
+    root.rotation.set(0.2, -0.4, 0.1);
+    root.scale.set(2, 3, 4);
+    root.updateMatrixWorld(true);
+    const component = {
+        id: 'audio-volume',
+        properties: {
+            ...definition.defaultProperties,
+            spatial: true,
+            showVolume: true,
+            referenceDistance: 2,
+            maxDistance: 10
+        }
+    };
+    const context = {
+        target: { kind: 'object', id: 'audio-host' },
+        object: { id: 'audio-host', mesh: root },
+        getComponent: () => component,
+        setStatus() {}
+    };
+    const runtime = new AudioSourceComponentRuntime(context);
+    await runtime.start();
+    const gizmo = runtime.volumeGizmo;
+    assert.equal(gizmo.parent, root);
+    assert.equal(gizmo.children.length, 2, 'full-volume and maximum-distance shells are both shown');
+    assert.equal(gizmo.children.every((child) => child.userData.componentGizmo === true), true);
+    assert.ok(gizmo.getWorldScale(new THREE.Vector3()).distanceTo(new THREE.Vector3(1, 1, 1)) < 1e-9,
+        'authored audio distances remain world-space units under non-uniform host scale');
+    assert.ok(gizmo.getWorldPosition(new THREE.Vector3())
+        .distanceTo(root.getWorldPosition(new THREE.Vector3())) < 1e-9);
+
+    root.scale.set(0.5, 4, 1.25);
+    runtime.updateFrame();
+    assert.ok(gizmo.getWorldScale(new THREE.Vector3()).distanceTo(new THREE.Vector3(1, 1, 1)) < 1e-9,
+        'the world-space volume follows later scale changes');
+
+    const previous = JSON.stringify(component);
+    component.properties.showVolume = false;
+    await runtime.update(component, previous);
+    assert.equal(runtime.volumeGizmo, null);
+    assert.equal(gizmo.parent, null);
+    await runtime.destroy();
+    assert.equal(root.children.length, 0);
+});
+
 test('Audio Source setup failure unregisters a resolved asset reference', async () => {
     const calls = [];
     const originalCreate = URL.createObjectURL;
@@ -2633,15 +3178,21 @@ test('Object Light supports point, spot, and directional modes with deterministi
     assert.equal(definition.type, 'light');
     assert.deepEqual(definition.targets, ['object']);
     assert.equal(definition.allowMultiple, true);
+    assert.equal(definition.propertySchema.directionX.editor, 'direction3d');
+    assert.equal(definition.propertySchema.showGizmo.type, 'boolean');
 
     const component = {
         id: 'object-light-1',
         type: definition.type,
         version: definition.version,
         enabled: true,
-        properties: { ...definition.defaultProperties }
+        properties: { ...definition.defaultProperties, showGizmo: true }
     };
     const root = new THREE.Group();
+    root.position.set(-3, 4, 2);
+    root.rotation.set(0.3, -0.25, 0.15);
+    root.scale.set(2, 3, 4);
+    root.updateMatrixWorld(true);
     const statuses = [];
     const context = {
         object: { id: 'lit-object', mesh: root },
@@ -2656,6 +3207,17 @@ test('Object Light supports point, spot, and directional modes with deterministi
     assert.equal(runtime.target, null);
     assert.equal(point.intensity, 5);
     assert.equal(point.distance, 12);
+    assert.ok(runtime.gizmo);
+    assert.equal(runtime.gizmo.userData.componentGizmo, true);
+    assert.equal(runtime.gizmo.parent, root);
+    assert.ok(runtime.gizmo.getWorldScale(new THREE.Vector3())
+        .distanceTo(new THREE.Vector3(1, 1, 1)) < 1e-9,
+        'point-light range is measured in world units under non-uniform host scale');
+    assert.ok(runtime.gizmo.getWorldPosition(new THREE.Vector3())
+        .distanceTo(point.getWorldPosition(new THREE.Vector3())) < 1e-9);
+    runtime.gizmo.traverse((node) => {
+        if (node.geometry) assert.equal(node.geometry.boundingBox?.isEmpty(), true);
+    });
 
     let previous = JSON.stringify(component);
     component.properties.intensity = 7.5;
@@ -2666,7 +3228,14 @@ test('Object Light supports point, spot, and directional modes with deterministi
     assert.equal(point.position.y, 2);
 
     previous = JSON.stringify(component);
+    component.properties.distance = 0;
+    runtime.update(component, previous);
+    assert.equal(runtime.gizmo, null,
+        'an unlimited point light does not claim to have a finite range shell');
+
+    previous = JSON.stringify(component);
     component.properties.lightType = 'spot';
+    component.properties.distance = 12;
     component.properties.angle = 30;
     component.properties.penumbra = 0.6;
     component.properties.directionX = 1;
@@ -2675,6 +3244,7 @@ test('Object Light supports point, spot, and directional modes with deterministi
     runtime.update(component, previous);
     const spot = runtime.light;
     const spotTarget = runtime.target;
+    const spotGizmo = runtime.gizmo;
     assert.equal(point.parent, null);
     assert.equal(spot.isSpotLight, true);
     assert.equal(spot.parent, root);
@@ -2682,6 +3252,26 @@ test('Object Light supports point, spot, and directional modes with deterministi
     assert.ok(Math.abs(spot.angle - THREE.MathUtils.degToRad(30)) < 1e-9);
     assert.equal(spot.penumbra, 0.6);
     assert.deepEqual(spotTarget.position.toArray(), [1, 0, 3]);
+    assert.ok(spotGizmo.children.length >= 2, 'spot helper includes direction and cone bounds');
+    assert.ok(spotGizmo.getWorldScale(new THREE.Vector3())
+        .distanceTo(new THREE.Vector3(1, 1, 1)) < 1e-9,
+        'spot-light cutoff remains spherical world distance under non-uniform host scale');
+    const helperDirection = new THREE.Vector3(0, 1, 0)
+        .applyQuaternion(spotGizmo.getWorldQuaternion(new THREE.Quaternion()));
+    const actualDirection = spotTarget.getWorldPosition(new THREE.Vector3())
+        .sub(spot.getWorldPosition(new THREE.Vector3()))
+        .normalize();
+    assert.ok(helperDirection.distanceTo(actualDirection) < 1e-9,
+        'the helper follows the scaled light-to-target direction');
+
+    previous = JSON.stringify(component);
+    component.properties.distance = 0;
+    runtime.update(component, previous);
+    const unlimitedSpotGizmo = runtime.gizmo;
+    assert.equal(unlimitedSpotGizmo.userData.componentGizmoUnbounded, true);
+    assert.equal(unlimitedSpotGizmo.userData.componentGizmoShape, 'open-angle');
+    assert.equal(unlimitedSpotGizmo.getObjectByName('grid-component-angular-extent')
+        ?.userData?.componentGizmoShape, 'open-angle');
 
     previous = JSON.stringify(component);
     component.properties.lightType = 'directional';
@@ -2701,6 +3291,9 @@ test('Object Light supports point, spot, and directional modes with deterministi
     assert.equal(directionalTarget.parent, null);
     assert.equal(runtime.light, null);
     assert.equal(runtime.target, null);
+    assert.equal(runtime.gizmo, null);
+    assert.equal(spotGizmo.parent, null);
+    assert.equal(unlimitedSpotGizmo.parent, null);
 });
 
 test('Billboard keeps flat image objects upright and camera-facing without mutating their transform', () => {

@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { splitSerializedColor } from '../../../../core/color.js';
 
 const CANVAS_WIDTH = 1024;
 const CANVAS_HEIGHT = 512;
@@ -186,17 +187,24 @@ export class TextSignComponentRuntime {
             ? properties.alignment
             : 'center';
 
+        const backgroundColor = splitSerializedColor(properties.backgroundColor, '#111827');
+        const textColor = splitSerializedColor(properties.color, '#ffffff');
+        const backgroundAlpha = finiteNumber(
+            properties.backgroundOpacity, 0.82, 0, 1
+        ) * backgroundColor.alpha;
+
         context.clearRect(0, 0, width, height);
         context.save();
-        context.globalAlpha = finiteNumber(properties.backgroundOpacity, 0.82, 0, 1);
-        context.fillStyle = properties.backgroundColor || '#111827';
+        context.globalAlpha = backgroundAlpha;
+        context.fillStyle = backgroundColor.rgb;
         context.fillRect(0, 0, width, height);
         context.restore();
 
         context.font = `600 ${fontSize}px Inter, system-ui, sans-serif`;
         context.textAlign = alignment;
         context.textBaseline = 'middle';
-        context.fillStyle = properties.color || '#ffffff';
+        context.fillStyle = textColor.rgb;
+        context.globalAlpha = textColor.alpha;
         const lines = wrapTextLines(context, properties.text || 'Text', width - padding * 2, fontSize);
         const maxLines = Math.max(1, Math.floor((height - padding * 2) / lineHeight));
         const visible = lines.slice(0, maxLines);
@@ -213,7 +221,8 @@ export class TextSignComponentRuntime {
         const x = alignment === 'left' ? padding : alignment === 'right' ? width - padding : width / 2;
         visible.forEach((line, index) => context.fillText(line, x, startY + index * lineHeight));
         this.texture.needsUpdate = true;
-        this.material.depthWrite = finiteNumber(properties.backgroundOpacity, 0.82, 0, 1) >= 1;
+        context.globalAlpha = 1;
+        this.material.depthWrite = backgroundAlpha >= 1;
         this.material.needsUpdate = true;
     }
 

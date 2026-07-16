@@ -314,6 +314,28 @@ test('Trigger Volume emits invisible local-player enter and exit events with coo
     assert.deepEqual(messages, ['entered', 'exited']);
     assert.equal(mesh.children.length, 0, 'the volume creates no visible or raycastable helper');
 
+    let volume = object.data.components.find((component) => component.id === 'volume');
+    volume.properties.showVolume = true;
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    const boxGizmo = mesh.children.find((child) => child.userData.componentGizmo === true);
+    assert.ok(boxGizmo);
+    assert.equal(boxGizmo.userData.entityId, undefined, 'the helper never becomes a selection hit');
+    assert.deepEqual(boxGizmo.position.toArray(), [0, 1, 0]);
+    volume = object.data.components.find((component) => component.id === 'volume');
+    volume.properties.shape = 'sphere';
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    const sphereGizmo = mesh.children.find((child) => child.userData.componentGizmo === true);
+    assert.ok(sphereGizmo);
+    assert.notEqual(sphereGizmo, boxGizmo);
+    assert.equal(boxGizmo.parent, null, 'shape edits dispose the prior helper');
+    volume = object.data.components.find((component) => component.id === 'volume');
+    volume.properties.showVolume = false;
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    assert.equal(mesh.children.length, 0);
+
     harness.pose.position.x = 20;
     harness.runtime.update(1);
     harness.pose.position.x = 0;

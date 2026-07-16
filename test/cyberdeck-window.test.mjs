@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import * as THREE from 'three';
 
 import { CyberdeckWindow } from '../src/modules/core/ui/CyberdeckWindow.js';
+import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
 
 class FakeElement {
     constructor(tagName, document) {
@@ -105,6 +107,17 @@ class FakeElement {
 
     get innerHTML() {
         return this._innerHTML;
+    }
+
+    getContext() {
+        return {
+            clearRect() {},
+            fillText() {},
+            font: '',
+            fillStyle: '',
+            textAlign: '',
+            textBaseline: ''
+        };
     }
 }
 
@@ -289,4 +302,99 @@ test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open co
         assert.match(button.textContent, /Walk Mode: Off/);
         assert.doesNotMatch(button.className, /\bactive\b/);
     }
+});
+
+test('Cyberdeck avatar picker previews alpha live and persists only at gesture boundaries', (t) => {
+    const harness = createHarness(t);
+    const commits = [];
+    harness.cyberdeck._commit = (fields) => commits.push(fields);
+    const info = {
+        isSelf: true,
+        key: 'local-user',
+        name: 'Local User',
+        profile: {
+            publicKey: 'local-user',
+            name: 'Local User',
+            color: '#33669980'
+        }
+    };
+    const pane = harness.document.createElement('div');
+    harness.document.body.appendChild(pane);
+    harness.cyberdeck._renderAvatarPane(pane, info);
+
+    const picker = pane.querySelector('.cyb-color-picker');
+    const alpha = pane.querySelector('.cyb-color-alpha');
+    const alphaNumber = pane.querySelector('.cyb-color-alpha-number');
+    assert.equal(picker.value, '#336699');
+    assert.equal(picker.getAttribute('aria-label'), 'Avatar color');
+    assert.equal(alpha.value, '50');
+    assert.equal(alphaNumber.value, '50');
+    assert.equal(alpha.getAttribute('aria-label'), 'Avatar color alpha percent');
+    assert.match(pane.querySelector('.cyb-avatar').innerHTML, /#33669980/);
+
+    alpha.value = '25';
+    alpha.dispatch('input');
+    assert.equal(alphaNumber.value, '25');
+    assert.deepEqual(commits, [], 'slider previews do not persist on every input tick');
+    alpha.dispatch('change');
+    assert.deepEqual(commits, [{ color: '#33669940' }]);
+
+    picker.value = '#ff0000';
+    picker.dispatch('input');
+    assert.equal(commits.length, 1, 'native picker previews without persistence churn');
+    picker.dispatch('change');
+    assert.deepEqual(commits.at(-1), { color: '#ff000040' });
+
+    alphaNumber.value = '200';
+    alphaNumber.dispatch('change');
+    assert.equal(alphaNumber.value, '100');
+    assert.deepEqual(commits.at(-1), { color: '#ff0000' });
+});
+
+test('AvatarEntity multiplies authored alpha through live, away, speaking, and border states', async (t) => {
+    const previousDocument = globalThis.document;
+    const document = new FakeDocument();
+    globalThis.document = document;
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const avatar = new AvatarEntity('avatar-alpha', 'core:avatar', {
+        name: 'Alpha',
+        color: '#33669980'
+    }, { modules: { get: () => null } });
+    await avatar.onCreate();
+
+    const initialAlpha = 128 / 255;
+    assert.equal(avatar.data.color, '#33669980');
+    assert.equal(avatar.ring.material.color.getHex(), 0x336699);
+    assert.ok(Math.abs(avatar.ring.material.opacity - 0.9 * initialAlpha) < 1e-9);
+    assert.ok(Math.abs(avatar.notch.material.opacity - initialAlpha) < 1e-9);
+    assert.ok(Math.abs(avatar.gazeRay.material.opacity - 0.6 * initialAlpha) < 1e-9);
+
+    avatar.setAwayState(true);
+    assert.ok(Math.abs(avatar.ring.material.opacity - 0.4 * initialAlpha) < 1e-9);
+
+    avatar.videoBorder = new THREE.Mesh(
+        new THREE.RingGeometry(0.12, 0.14, 8),
+        new THREE.MeshBasicMaterial({ color: '#ffffff' })
+    );
+    avatar.setColor('#ff000040');
+    const nextAlpha = 64 / 255;
+    assert.equal(avatar.data.color, '#ff000040');
+    assert.equal(avatar.ring.material.color.getHex(), 0xff0000);
+    assert.ok(Math.abs(avatar.ring.material.opacity - 0.4 * nextAlpha) < 1e-9);
+    assert.ok(Math.abs(avatar.notch.material.opacity - nextAlpha) < 1e-9);
+    assert.ok(Math.abs(avatar.videoBorder.material.opacity - nextAlpha) < 1e-9);
+    assert.equal(avatar.videoBorder.material.transparent, true);
+
+    avatar.speakingAnimTime = 0;
+    avatar.animateSpeakingRings();
+    assert.ok(Math.abs(
+        avatar.speakingRings.children[0].material.opacity - 0.6 * nextAlpha
+    ) < 1e-9);
+
+    avatar.setAwayState(false);
+    assert.ok(Math.abs(avatar.ring.material.opacity - 0.9 * nextAlpha) < 1e-9);
 });

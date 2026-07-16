@@ -317,8 +317,12 @@ export const HELP_PAGES = [
             <p>Opens a hierarchy of entities in the current space. Search by name, type, id, owner, or tag;
             use <code>tag:favorite</code>, <code>type:file</code>, or <code>#interactive</code> for a focused
             query. The <strong>View</strong> button includes or hides users, core objects, other extension
-            entities, and tag chips, and can sort the list by name, type, or file size. XYZ values update live
-            while objects move.</p>
+            entities, tag chips, and hover highlighting, and can sort the list by name, type, or file size. XYZ
+            values update live while objects move.</p>
+            <p>Click a row to select it, use <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>-click to toggle rows, use
+            <kbd>Shift</kbd>-click for a range, or drag over rows to marquee-select. Drag a selected row onto
+            another object to parent the entire selection, or onto empty list space to unparent it. The hierarchy
+            updates its Parent / Attachment components automatically and preserves each object's world position.</p>
             <p>Right-click an object or another user's hierarchy row, press <kbd>ENTER</kbd> on it, or use its
             ⋮ button to open the same actions available in the world. <strong>Go To</strong> moves the camera
             to a useful view of the chosen object or person.</p>
@@ -381,7 +385,8 @@ export const HELP_PAGES = [
                 <li><strong>Appearance, models &amp; media</strong> — Model, Model Animation, Light, Billboard,
                     Material / Surface, Text / Sign, Particle / Effects, Audio Source, and Media Screen. Billboard
                     keeps an object upright and facing you. Media Screen can show an image, video, PDF page, or
-                    managed website; website interaction is optional and scripts stay off unless explicitly allowed.</li>
+                    managed website; video and audio cards show elapsed/total playback time. Website interaction
+                    is optional and scripts stay off unless explicitly allowed.</li>
                 <li><strong>Motion, structure &amp; navigation</strong> — Transform Animator, Parent / Attachment,
                     Collider / Walkable Surface, and Portal / Spawn Point. These can animate transforms, make one
                     object follow another, add Walk Mode floors or walls, and teleport the local user.</li>
@@ -396,9 +401,11 @@ export const HELP_PAGES = [
             Spaces support Audio Source, Behavior, Timer / Sequence, and State Machine as well as
             <strong>Space Lighting</strong>, <strong>Space Skybox</strong>, and <strong>Grid &amp; Floor</strong>.
             Grid &amp; Floor can independently show or hide the lines, recolor ordinary and center lines, add a
-            solid underlay, or tile an image beneath the lines (or use the image by itself). Visitors can inspect
-            these settings; an administrator or owner is required to change them, and Plaza-wide components are
-            currently read-only.</p>
+            solid underlay, resize or retile the footprint, switch it between square and circle, or tile an image
+            beneath the lines (or use the image by itself). Space Skybox accepts animated images and videos.
+            Directional, emitting, and volume components can show non-selectable authoring gizmos, and component
+            color controls include alpha, as do ordinary object and avatar color pickers. Visitors can inspect these settings; an administrator or owner is
+            required to change them, and Plaza-wide components are currently read-only.</p>
             <p class="help-note">Asset pickers use compatible files from the current space or local storage.
             If a required file is remote, the component remains configured and can activate after the bytes arrive.</p>
         `

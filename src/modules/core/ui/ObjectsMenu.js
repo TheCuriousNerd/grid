@@ -1,3 +1,6 @@
+import * as THREE from 'three';
+import { resolveAttachmentWorldMatrix } from '../components/builtins/ParentAttachmentComponent.js';
+
 /**
  * ObjectsMenu - a hierarchy-style window (O key) for the current space.
  *
@@ -8,6 +11,21 @@
  * different investigations at the same time.
  */
 const OBJECTS_MENU_VIEW_KEY = 'objectsMenuView:v1';
+export const OBJECTS_MENU_ENTITY_DRAG_MIME = 'application/x-grid-object-hierarchy';
+
+const PARENT_ATTACHMENT_TYPE = 'parent-attachment';
+const PARENT_ATTACHMENT_DEFAULTS = Object.freeze({
+    parentObjectId: '',
+    localX: 0,
+    localY: 0,
+    localZ: 0,
+    localRotationX: 0,
+    localRotationY: 0,
+    localRotationZ: 0,
+    localScaleX: 1,
+    localScaleY: 1,
+    localScaleZ: 1
+});
 
 const CORE_OBJECT_TYPES = new Set([
     'core:cube',
@@ -35,6 +53,7 @@ export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
     includePlayers: false,
     includeOtherEntities: true,
     showTags: true,
+    highlightOnHover: true,
     sortBy: 'name',
     sortDirection: 'asc'
 });
@@ -56,6 +75,9 @@ function normalizeViewPreferences(value = {}) {
         showTags: typeof value.showTags === 'boolean'
             ? value.showTags
             : DEFAULT_OBJECTS_MENU_VIEW.showTags,
+        highlightOnHover: typeof value.highlightOnHover === 'boolean'
+            ? value.highlightOnHover
+            : DEFAULT_OBJECTS_MENU_VIEW.highlightOnHover,
         sortBy: VALID_SORTS.has(value.sortBy)
             ? value.sortBy
             : DEFAULT_OBJECTS_MENU_VIEW.sortBy,
@@ -63,6 +85,127 @@ function normalizeViewPreferences(value = {}) {
             ? value.sortDirection
             : DEFAULT_OBJECTS_MENU_VIEW.sortDirection
     };
+}
+
+function cloneSerializable(value, fallback = null) {
+    try {
+        return JSON.parse(JSON.stringify(value));
+    } catch (error) {
+        return fallback;
+    }
+}
+
+function findParentAttachment(entity, { activeOnly = false } = {}) {
+    return (entity?.data?.components || []).find((component) =>
+        component?.type === PARENT_ATTACHMENT_TYPE
+        && (component.version === undefined || component.version === 1)
+        && (!activeOnly || component.enabled !== false)
+    ) || null;
+}
+
+export function getEntityHierarchyParentId(entity) {
+    const component = findParentAttachment(entity, { activeOnly: true });
+    return String(component?.properties?.parentObjectId || '').trim() || null;
+}
+
+/**
+ * Return a deterministic depth-first hierarchy without trusting malformed
+ * attachment cycles. Search/filtering can remove a parent; its visible child
+ * then becomes a root until that parent is visible again.
+ */
+export function arrangeObjectMenuHierarchy(entities) {
+    const ordered = [...entities];
+    const byId = new Map(ordered.map((entity) => [String(entity.id), entity]));
+    const parentById = new Map();
+
+    for (const entity of ordered) {
+        const id = String(entity.id);
+        const parentId = getEntityHierarchyParentId(entity);
+        if (!parentId || parentId === id || !byId.has(parentId)) continue;
+
+        // Suppress this edge if following the authored parent chain reaches
+        // the child again. Both halves of a malformed cycle therefore render
+        // safely as roots and remain available for repair.
+        const visited = new Set([id]);
+        let cursor = parentId;
+        let cyclic = false;
+        while (cursor && byId.has(cursor)) {
+            if (visited.has(cursor)) {
+                cyclic = true;
+                break;
+            }
+            visited.add(cursor);
+            cursor = getEntityHierarchyParentId(byId.get(cursor));
+        }
+        if (!cyclic) parentById.set(id, parentId);
+    }
+
+    const children = new Map();
+    for (const entity of ordered) {
+        const parentId = parentById.get(String(entity.id));
+        if (!parentId) continue;
+        if (!children.has(parentId)) children.set(parentId, []);
+        children.get(parentId).push(entity);
+    }
+
+    const result = [];
+    const rendered = new Set();
+    const append = (entity, depth) => {
+        const id = String(entity.id);
+        if (rendered.has(id)) return;
+        rendered.add(id);
+        result.push({ entity, depth, parentId: parentById.get(id) || null });
+        for (const child of children.get(id) || []) append(child, depth + 1);
+    };
+    for (const entity of ordered) {
+        if (!parentById.has(String(entity.id))) append(entity, 0);
+    }
+    for (const entity of ordered) append(entity, 0);
+    return result;
+}
+
+function snapshotTransform(entity) {
+    const read = (source, key, fallback) => {
+        const value = Number(source?.[key]);
+        return Number.isFinite(value) ? value : fallback;
+    };
+    return {
+        position: {
+            x: read(entity?.position, 'x', 0),
+            y: read(entity?.position, 'y', 0),
+            z: read(entity?.position, 'z', 0)
+        },
+        rotation: {
+            x: read(entity?.rotation, 'x', 0),
+            y: read(entity?.rotation, 'y', 0),
+            z: read(entity?.rotation, 'z', 0),
+            order: entity?.rotation?.order || 'XYZ'
+        },
+        scale: {
+            x: read(entity?.scale, 'x', 1),
+            y: read(entity?.scale, 'y', 1),
+            z: read(entity?.scale, 'z', 1)
+        }
+    };
+}
+
+function setVector(target, value, defaults) {
+    if (!target || !value) return;
+    const x = Number.isFinite(Number(value.x)) ? Number(value.x) : defaults.x;
+    const y = Number.isFinite(Number(value.y)) ? Number(value.y) : defaults.y;
+    const z = Number.isFinite(Number(value.z)) ? Number(value.z) : defaults.z;
+    if (typeof target.set === 'function') target.set(x, y, z);
+    else Object.assign(target, { x, y, z });
+}
+
+function setRotation(target, value) {
+    if (!target || !value) return;
+    const x = Number.isFinite(Number(value.x)) ? Number(value.x) : 0;
+    const y = Number.isFinite(Number(value.y)) ? Number(value.y) : 0;
+    const z = Number.isFinite(Number(value.z)) ? Number(value.z) : 0;
+    const order = value.order || target.order || 'XYZ';
+    if (typeof target.set === 'function') target.set(x, y, z, order);
+    else Object.assign(target, { x, y, z, order });
 }
 
 function compareText(a, b) {
@@ -226,6 +369,10 @@ export class ObjectsMenu {
         this.preferences = { ...DEFAULT_OBJECTS_MENU_VIEW };
         this._refreshTimer = null;
         this._presenceApi = null;
+        this._localSelection = new Map();
+        this._hoverHighlight = null;
+        this._draggedEntityIds = [];
+        this._marqueeState = null;
     }
 
     init() {
@@ -252,6 +399,7 @@ export class ObjectsMenu {
         this.grid.modules.on('entity:spawned', this._refreshHandler);
         this.grid.modules.on('entity:removed', this._refreshHandler);
         this.grid.modules.on('entity:changed', this._refreshHandler);
+        this.grid.modules.on('component:changed', this._refreshHandler);
         this.grid.modules.on('space:loaded', this._refreshHandler);
         this.grid.modules.on('layer:changed', this._refreshHandler);
         this.grid.modules.on('context:changed', this._refreshHandler);
@@ -367,6 +515,7 @@ export class ObjectsMenu {
                 flex: 1 1 auto;
                 min-height: 100px;
                 overflow-y: auto;
+                position: relative;
                 margin: 0 -4px;
                 padding: 1px 4px 4px;
                 scrollbar-width: thin;
@@ -404,6 +553,43 @@ export class ObjectsMenu {
             }
             .objects-menu-row:focus-visible {
                 box-shadow: inset 2px 0 0 #44aaff;
+            }
+            .objects-menu-row.selected {
+                border-color: rgba(68,170,255,0.58);
+                background: rgba(68,170,255,0.18);
+                box-shadow: inset 2px 0 0 #44aaff;
+            }
+            .objects-menu-row[data-depth]:not([data-depth="0"])::before {
+                content: '';
+                position: absolute;
+                width: 8px;
+                height: 14px;
+                margin-left: -13px;
+                margin-top: -9px;
+                border-left: 1px solid rgba(148,163,184,0.3);
+                border-bottom: 1px solid rgba(148,163,184,0.3);
+                border-radius: 0 0 0 3px;
+                pointer-events: none;
+            }
+            .objects-menu-row { position: relative; }
+            .objects-menu-row.drag-source { opacity: 0.55; }
+            .objects-menu-row.drag-target {
+                border-color: #00e676;
+                background: rgba(0,230,118,0.14);
+                box-shadow: inset 0 0 0 1px rgba(0,230,118,0.3);
+            }
+            .objects-menu-list.drag-root-target {
+                outline: 1px dashed rgba(0,230,118,0.75);
+                outline-offset: -3px;
+                background: rgba(0,230,118,0.045);
+            }
+            .objects-menu-marquee {
+                position: fixed;
+                z-index: 2147483000;
+                box-sizing: border-box;
+                border: 1px solid rgba(68,170,255,0.9);
+                background: rgba(68,170,255,0.16);
+                pointer-events: none;
             }
             .objects-menu-row-icon {
                 display: inline-flex;
@@ -520,6 +706,10 @@ export class ObjectsMenu {
             clearTimeout(this._refreshTimer);
             this._refreshTimer = null;
         }
+        this._clearHoverHighlight();
+        this._finishMarquee(null, { cancel: true });
+        this._clearDragClasses();
+        this._localSelection.clear();
         this._unbindPresence();
         this._disposeKind?.();
         this._disposeKind = null;
@@ -551,7 +741,7 @@ export class ObjectsMenu {
     _buildOptions() {
         const root = document.createElement('div');
         root.className = 'objects-menu-root';
-        root._objectsMenuState = { query: '' };
+        root._objectsMenuState = { query: '', selectionAnchorId: null };
 
         const toolbar = document.createElement('div');
         toolbar.className = 'objects-menu-toolbar';
@@ -613,6 +803,33 @@ export class ObjectsMenu {
         list.className = 'objects-menu-list';
         list.setAttribute('role', 'tree');
         list.setAttribute('aria-label', 'Objects and users in the current space');
+        list.title = 'Drag on empty list space to select rows. Drop selected objects here to unparent them.';
+        list.addEventListener('dragover', (event) => {
+            if (event.target?.closest?.('.objects-menu-row')) return;
+            const entityIds = this._readDraggedEntityIds(event.dataTransfer);
+            if (!entityIds.length) return;
+            event.preventDefault();
+            event.stopPropagation();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+            list.classList.add('drag-root-target');
+        });
+        list.addEventListener('dragleave', (event) => {
+            if (event.relatedTarget && list.contains(event.relatedTarget)) return;
+            list.classList.remove('drag-root-target');
+        });
+        list.addEventListener('drop', (event) => {
+            if (event.target?.closest?.('.objects-menu-row')) return;
+            const entityIds = this._readDraggedEntityIds(event.dataTransfer);
+            if (!entityIds.length) return;
+            event.preventDefault();
+            event.stopPropagation();
+            list.classList.remove('drag-root-target');
+            this._queueHierarchyDrop(entityIds, null);
+        });
+        list.addEventListener('pointerdown', (event) => {
+            if (event.button !== 0 || event.target?.closest?.('.objects-menu-row')) return;
+            this._startMarquee(event, list);
+        });
 
         root.append(toolbar, summary, list);
         // Form controls, rows, and tag/action buttons own their keystrokes.
@@ -649,11 +866,16 @@ export class ObjectsMenu {
         const currentById = new Map(
             this._getCurrentEntities().map((entity) => [String(entity.id), entity])
         );
+        this._hoverHighlight?.helper?.update?.();
+        const selection = this._selectionMap();
         for (const root of roots) {
             for (const row of root.querySelectorAll('.objects-menu-row')) {
                 const entity = currentById.get(String(row.dataset.entityId));
                 const position = row.querySelector('.objects-menu-position');
                 if (entity && position) this._updatePositionReadout(position, entity);
+                const selected = selection.has(String(row.dataset.entityId));
+                row.classList.toggle('selected', selected);
+                row.setAttribute('aria-selected', String(selected));
             }
         }
     }
@@ -707,6 +929,7 @@ export class ObjectsMenu {
 
     _updatePreferences(patch) {
         this.preferences = normalizeViewPreferences({ ...this.preferences, ...patch });
+        if (!this.preferences.highlightOnHover) this._clearHoverHighlight();
         this._savePreferences();
         this._refreshAll();
     }
@@ -758,6 +981,13 @@ export class ObjectsMenu {
                 role: 'menuitemcheckbox',
                 checked: this.preferences.showTags,
                 action: toggle('showTags')
+            },
+            {
+                label: 'Highlight hovered objects',
+                icon: checked(this.preferences.highlightOnHover),
+                role: 'menuitemcheckbox',
+                checked: this.preferences.highlightOnHover,
+                action: toggle('highlightOnHover')
             },
             { separator: true },
             { header: 'Sort by' },
@@ -893,6 +1123,7 @@ export class ObjectsMenu {
         const activeFocus = this._captureListFocus(list, document.activeElement);
         const contextMenu = this.grid.modules.get('core.ui')?.contextMenu;
         const returnFocus = this._captureListFocus(list, contextMenu?.returnFocus);
+        this._clearHoverHighlight();
         list.innerHTML = '';
         const query = root._objectsMenuState?.query || '';
         const current = this._getCurrentEntities();
@@ -919,8 +1150,8 @@ export class ObjectsMenu {
             return;
         }
 
-        for (const entity of filtered) {
-            list.appendChild(this._buildEntityRow(entity, root));
+        for (const { entity, depth, parentId } of arrangeObjectMenuHierarchy(filtered)) {
+            list.appendChild(this._buildEntityRow(entity, root, depth, parentId));
         }
         this._restoreListFocus(list, activeFocus, true);
         if (contextMenu && returnFocus) {
@@ -982,12 +1213,19 @@ export class ObjectsMenu {
         list.appendChild(empty);
     }
 
-    _buildEntityRow(entity, root) {
+    _buildEntityRow(entity, root, depth = 0, parentId = null) {
         const row = document.createElement('div');
         row.className = 'objects-menu-row';
-        row.dataset.entityId = entity.id;
+        row.dataset.entityId = String(entity.id);
+        row.dataset.depth = String(depth);
+        if (parentId) row.dataset.parentId = String(parentId);
+        row.style.paddingLeft = `${7 + Math.max(0, depth) * 18}px`;
         row.tabIndex = 0;
         row.setAttribute('role', 'treeitem');
+        row.setAttribute('aria-level', String(depth + 1));
+        const selected = this._selectionMap().has(String(entity.id));
+        row.classList.toggle('selected', selected);
+        row.setAttribute('aria-selected', String(selected));
         row.setAttribute('aria-label', `${getEntityLabel(entity)}, ${entity.type}`);
         row.title = 'Right-click or use the menu button for actions';
 
@@ -1064,6 +1302,10 @@ export class ObjectsMenu {
 
         const syntheticLocalUser = !!entity.data?.listOnly && !!entity.data?.localUser;
         const actionable = !entity.data?.listOnly || syntheticLocalUser;
+        const selectable = this._isSelectableEntity(entity);
+        const hoverable = this._isHoverableEntity(entity);
+        const parentable = this._isParentableEntity(entity);
+        const canHostChildren = this._canHostHierarchyChildren(entity);
         const action = actionable
             ? document.createElement('button')
             : document.createElement('span');
@@ -1083,6 +1325,10 @@ export class ObjectsMenu {
             row.addEventListener('contextmenu', (event) => {
                 event.preventDefault();
                 event.stopPropagation();
+                if (selectable && !this._selectionMap().has(String(entity.id))) {
+                    this._setSelectedEntityIds([entity.id]);
+                    root._objectsMenuState.selectionAnchorId = String(entity.id);
+                }
                 this._openEntityMenu(entity, event.clientX, event.clientY);
             });
             row.addEventListener('keydown', (event) => {
@@ -1097,8 +1343,694 @@ export class ObjectsMenu {
             row.title = 'This is you';
         }
 
+        if (selectable) {
+            row.addEventListener('click', (event) => {
+                if (event.target?.closest?.('button')) return;
+                this._handleRowSelection(entity, row, root, event);
+            });
+        }
+        if (hoverable) {
+            row.addEventListener('pointerenter', () => this._showHoverHighlight(entity));
+            row.addEventListener('pointerleave', () => {
+                if (this._hoverHighlight?.entityId === String(entity.id)) {
+                    this._clearHoverHighlight();
+                }
+            });
+        }
+
+        if (parentable) {
+            row.draggable = true;
+            row.title = 'Click to select. Drag onto another object to parent; drop on empty list space to unparent.';
+            row.addEventListener('dragstart', (event) => {
+                const entityIds = this._dragIdsForEntity(entity, root);
+                if (!entityIds.length) {
+                    event.preventDefault();
+                    return;
+                }
+                this._draggedEntityIds = entityIds;
+                row.classList.add('drag-source');
+                if (event.dataTransfer) {
+                    event.dataTransfer.effectAllowed = 'move';
+                    event.dataTransfer.setData(
+                        OBJECTS_MENU_ENTITY_DRAG_MIME,
+                        JSON.stringify(entityIds)
+                    );
+                    event.dataTransfer.setData('text/plain', entityIds.join(','));
+                }
+            });
+            row.addEventListener('dragend', () => {
+                this._draggedEntityIds = [];
+                this._clearDragClasses();
+            });
+        }
+
+        if (canHostChildren) {
+            row.addEventListener('dragover', (event) => {
+                const entityIds = this._readDraggedEntityIds(event.dataTransfer);
+                if (!entityIds.length || entityIds.includes(String(entity.id))) return;
+                event.preventDefault();
+                event.stopPropagation();
+                if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+                row.closest?.('.objects-menu-list')?.classList.remove('drag-root-target');
+                row.classList.add('drag-target');
+            });
+            row.addEventListener('dragleave', (event) => {
+                if (event.relatedTarget && row.contains(event.relatedTarget)) return;
+                row.classList.remove('drag-target');
+            });
+            row.addEventListener('drop', (event) => {
+                const entityIds = this._readDraggedEntityIds(event.dataTransfer);
+                if (!entityIds.length) return;
+                event.preventDefault();
+                event.stopPropagation();
+                row.classList.remove('drag-target');
+                this._queueHierarchyDrop(entityIds, entity.id);
+            });
+        }
+
         row.append(icon, main, pos, action);
         return row;
+    }
+
+    _worldInteractions() {
+        return this.grid.modules.get('core.ui')?.worldInteractions || null;
+    }
+
+    _selectionMap() {
+        return this._worldInteractions()?.selection || this._localSelection;
+    }
+
+    _getEntity(entityId) {
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const direct = entities?.get?.(entityId);
+        if (direct) return direct;
+        return (entities?.getAll?.() || []).find(
+            (entity) => String(entity.id) === String(entityId)
+        ) || null;
+    }
+
+    _isSelectableEntity(entity) {
+        if (!entity?.id || entity.type === 'core:avatar' || entity.data?.listOnly) return false;
+        const interactions = this._worldInteractions();
+        return interactions?._canLocally
+            ? interactions._canLocally('entity:modify', entity.data?.owner)
+            : true;
+    }
+
+    _isHoverableEntity(entity) {
+        return !!entity?.id
+            && entity.type !== 'core:avatar'
+            && entity.data?.listOnly !== true
+            && !!entity.mesh;
+    }
+
+    _isParentableEntity(entity) {
+        return this._isSelectableEntity(entity) && entity.data?.transient !== true;
+    }
+
+    _canHostHierarchyChildren(entity) {
+        return !!entity?.id
+            && entity.type !== 'core:avatar'
+            && entity.data?.listOnly !== true
+            && entity.data?.transient !== true;
+    }
+
+    _createSelectionHelper(entity, color = 0x44aaff) {
+        const scene = this.grid.modules.get('core.scene')?.scene;
+        if (entity?.mesh?.isObject3D && scene?.add) {
+            const helper = new THREE.BoxHelper(entity.mesh, color);
+            scene.add(helper);
+            return helper;
+        }
+        // A scene may be between hot-reload instances. Keep the shared
+        // selection coherent; the next deliberate selection after scene load
+        // will create the ordinary BoxHelper.
+        return {
+            update() {},
+            removeFromParent() {},
+            dispose() {}
+        };
+    }
+
+    _deselectEntityId(entityId) {
+        const id = String(entityId);
+        const interactions = this._worldInteractions();
+        if (interactions?._deselect) {
+            interactions._deselect(id);
+            return;
+        }
+        const entry = this._localSelection.get(id);
+        entry?.helper?.removeFromParent?.();
+        entry?.helper?.dispose?.();
+        this._localSelection.delete(id);
+    }
+
+    _setSelectedEntityIds(entityIds) {
+        const wanted = new Set();
+        for (const rawId of entityIds || []) {
+            const entity = this._getEntity(rawId);
+            if (this._isSelectableEntity(entity)) wanted.add(String(entity.id));
+        }
+
+        const selection = this._selectionMap();
+        for (const id of [...selection.keys()].map(String)) {
+            if (!wanted.has(id)) this._deselectEntityId(id);
+        }
+        for (const id of wanted) {
+            if (selection.has(id)) continue;
+            const entity = this._getEntity(id);
+            if (!entity) continue;
+            selection.set(id, {
+                entity,
+                helper: this._createSelectionHelper(entity)
+            });
+        }
+        if (this._hoverHighlight && wanted.has(this._hoverHighlight.entityId)) {
+            this._clearHoverHighlight();
+        }
+        this._syncSelectionRows();
+    }
+
+    _syncSelectionRows() {
+        const selection = this._selectionMap();
+        for (const root of document.querySelectorAll('.objects-menu-root')) {
+            for (const row of root.querySelectorAll('.objects-menu-row')) {
+                const selected = selection.has(String(row.dataset.entityId));
+                row.classList.toggle('selected', selected);
+                row.setAttribute('aria-selected', String(selected));
+            }
+        }
+    }
+
+    _handleRowSelection(entity, row, root, event = {}) {
+        const id = String(entity.id);
+        const selection = this._selectionMap();
+        const toggle = event.metaKey || event.ctrlKey;
+        if (event.shiftKey && root?._objectsMenuState?.selectionAnchorId) {
+            const rows = [...root.querySelectorAll('.objects-menu-row')]
+                .filter((candidate) => this._isSelectableEntity(
+                    this._getEntity(candidate.dataset.entityId)
+                ));
+            const anchor = rows.findIndex((candidate) =>
+                candidate.dataset.entityId === root._objectsMenuState.selectionAnchorId);
+            const target = rows.indexOf(row);
+            if (anchor >= 0 && target >= 0) {
+                const [start, end] = anchor < target ? [anchor, target] : [target, anchor];
+                const rangeIds = rows.slice(start, end + 1).map(
+                    (candidate) => candidate.dataset.entityId);
+                this._setSelectedEntityIds(toggle
+                    ? [...selection.keys(), ...rangeIds]
+                    : rangeIds);
+                return;
+            }
+        }
+
+        if (toggle) {
+            const next = new Set([...selection.keys()].map(String));
+            if (next.has(id)) next.delete(id);
+            else next.add(id);
+            this._setSelectedEntityIds(next);
+        } else {
+            this._setSelectedEntityIds([id]);
+        }
+        if (root?._objectsMenuState) root._objectsMenuState.selectionAnchorId = id;
+    }
+
+    _showHoverHighlight(entity) {
+        if (!this.preferences.highlightOnHover || !this._isHoverableEntity(entity)) return;
+        const id = String(entity.id);
+        if (this._selectionMap().has(id)) {
+            this._clearHoverHighlight();
+            return;
+        }
+        if (this._hoverHighlight?.entityId === id) {
+            this._hoverHighlight.helper.update?.();
+            return;
+        }
+        this._clearHoverHighlight();
+        const helper = this._createSelectionHelper(entity);
+        this._hoverHighlight = { entityId: id, helper };
+    }
+
+    _clearHoverHighlight() {
+        if (!this._hoverHighlight) return;
+        this._hoverHighlight.helper?.removeFromParent?.();
+        this._hoverHighlight.helper?.dispose?.();
+        this._hoverHighlight = null;
+    }
+
+    _dragIdsForEntity(entity, root) {
+        const id = String(entity.id);
+        const selection = this._selectionMap();
+        if (!selection.has(id)) {
+            this._setSelectedEntityIds([id]);
+            if (root?._objectsMenuState) root._objectsMenuState.selectionAnchorId = id;
+        }
+        return [...this._selectionMap().keys()]
+            .map(String)
+            .filter((selectedId) => this._isParentableEntity(this._getEntity(selectedId)));
+    }
+
+    _readDraggedEntityIds(dataTransfer) {
+        if (this._draggedEntityIds.length) return [...this._draggedEntityIds];
+        const raw = dataTransfer?.getData?.(OBJECTS_MENU_ENTITY_DRAG_MIME);
+        if (!raw) return [];
+        try {
+            const parsed = JSON.parse(raw);
+            return Array.isArray(parsed) ? parsed.map(String) : [];
+        } catch (error) {
+            return [];
+        }
+    }
+
+    _clearDragClasses() {
+        for (const row of document.querySelectorAll('.objects-menu-row')) {
+            row.classList.remove('drag-source', 'drag-target');
+        }
+        for (const list of document.querySelectorAll('.objects-menu-list')) {
+            list.classList.remove('drag-root-target');
+        }
+    }
+
+    _startMarquee(event, list) {
+        this._finishMarquee(null, { cancel: true });
+        const rect = list.getBoundingClientRect();
+        this._marqueeState = {
+            list,
+            startY: event.clientY,
+            currentY: event.clientY,
+            moved: false,
+            additive: !!(event.metaKey || event.ctrlKey),
+            baseIds: [...this._selectionMap().keys()].map(String),
+            left: rect.left,
+            right: rect.right
+        };
+        this._marqueeMoveHandler = (moveEvent) => this._updateMarquee(moveEvent);
+        this._marqueeUpHandler = (upEvent) => this._finishMarquee(upEvent);
+        window.addEventListener('pointermove', this._marqueeMoveHandler, true);
+        window.addEventListener('pointerup', this._marqueeUpHandler, true);
+        event.preventDefault();
+    }
+
+    _updateMarquee(event) {
+        const state = this._marqueeState;
+        if (!state) return;
+        state.currentY = event.clientY;
+        if (!state.moved && Math.abs(state.currentY - state.startY) < 4) return;
+        state.moved = true;
+        if (!state.overlay) {
+            state.overlay = document.createElement('div');
+            state.overlay.className = 'objects-menu-marquee';
+            document.body.appendChild(state.overlay);
+        }
+        const top = Math.min(state.startY, state.currentY);
+        const bottom = Math.max(state.startY, state.currentY);
+        state.overlay.style.left = `${state.left}px`;
+        state.overlay.style.top = `${top}px`;
+        state.overlay.style.width = `${Math.max(1, state.right - state.left)}px`;
+        state.overlay.style.height = `${Math.max(1, bottom - top)}px`;
+
+        const hitIds = [...state.list.querySelectorAll('.objects-menu-row')]
+            .filter((row) => {
+                const rect = row.getBoundingClientRect();
+                return rect.bottom >= top && rect.top <= bottom;
+            })
+            .map((row) => row.dataset.entityId);
+        this._setSelectedEntityIds(state.additive
+            ? [...state.baseIds, ...hitIds]
+            : hitIds);
+        event.preventDefault();
+    }
+
+    _finishMarquee(event, { cancel = false } = {}) {
+        const state = this._marqueeState;
+        if (!state) return;
+        window.removeEventListener('pointermove', this._marqueeMoveHandler, true);
+        window.removeEventListener('pointerup', this._marqueeUpHandler, true);
+        state.overlay?.remove?.();
+        if (!cancel && !state.moved && !state.additive) this._setSelectedEntityIds([]);
+        this._marqueeState = null;
+        this._marqueeMoveHandler = null;
+        this._marqueeUpHandler = null;
+        event?.preventDefault?.();
+    }
+
+    _selectedHierarchyRoots(entityIds) {
+        const selected = new Set(entityIds.map(String));
+        return entityIds.map(String).filter((id) => {
+            const visited = new Set([id]);
+            let hasSelectedAncestor = false;
+            let parentId = getEntityHierarchyParentId(this._getEntity(id));
+            while (parentId) {
+                // A malformed cycle has no true root. Keep every selected
+                // cycle member so dropping at root can remove all bad edges
+                // (or dropping on a valid target can flatten and repair it).
+                if (visited.has(parentId)) return true;
+                if (selected.has(parentId)) hasSelectedAncestor = true;
+                visited.add(parentId);
+                parentId = getEntityHierarchyParentId(this._getEntity(parentId));
+            }
+            return !hasSelectedAncestor;
+        });
+    }
+
+    _queueHierarchyDrop(entityIds, parentId) {
+        void this._handleHierarchyDrop(entityIds, parentId).catch((error) => {
+            console.warn('[ObjectsMenu] Hierarchy drop failed:', error);
+            this._notify(error?.message || 'Unable to change object parenting');
+            this._clearDragClasses();
+            this._draggedEntityIds = [];
+        });
+    }
+
+    _wouldCreateParentCycle(childId, parentId) {
+        const child = String(childId);
+        let cursor = String(parentId || '');
+        const visited = new Set();
+        while (cursor) {
+            if (cursor === child) return true;
+            if (visited.has(cursor)) return true;
+            visited.add(cursor);
+            cursor = getEntityHierarchyParentId(this._getEntity(cursor)) || '';
+        }
+        return false;
+    }
+
+    _captureParentingSnapshot(entity) {
+        const components = Array.isArray(entity?.data?.components) ? entity.data.components : [];
+        const attachment = findParentAttachment(entity);
+        return {
+            entityId: String(entity.id),
+            transform: snapshotTransform(entity),
+            attachment: cloneSerializable(attachment, null),
+            attachmentIndex: attachment ? components.indexOf(attachment) : -1
+        };
+    }
+
+    _snapshotWithParent(entity, parent, before) {
+        const entitiesApi = this.grid.modules.get('core.entities')?.api;
+        const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+        const childWorld = resolveAttachmentWorldMatrix(entity, entitiesApi, { activeIds });
+        if (childWorld.error) throw new Error(childWorld.error);
+        const parentWorld = resolveAttachmentWorldMatrix(parent, entitiesApi, { activeIds });
+        if (parentWorld.error) throw new Error(parentWorld.error);
+
+        const local = parentWorld.matrix.clone().invert().multiply(childWorld.matrix);
+        const position = new THREE.Vector3();
+        const quaternion = new THREE.Quaternion();
+        const scale = new THREE.Vector3();
+        local.decompose(position, quaternion, scale);
+        if (![scale.x, scale.y, scale.z].every((value) =>
+            Number.isFinite(value) && value >= 0.001)) {
+            throw new Error('Parenting cannot preserve mirrored or zero-scale objects');
+        }
+        const recomposed = new THREE.Matrix4().compose(position, quaternion, scale);
+        const hasUnrepresentableShear = local.elements.some((value, index) =>
+            Math.abs(value - recomposed.elements[index]) > 1e-5);
+        if (hasUnrepresentableShear) {
+            throw new Error('Parenting cannot preserve this transform under a rotated non-uniform scale');
+        }
+        const rotation = new THREE.Euler().setFromQuaternion(quaternion, 'XYZ');
+        // Parenting snapshots are used verbatim by undo. Never mutate the
+        // captured component record when deriving the after state for an
+        // already-parented object.
+        const attachment = cloneSerializable(before.attachment, null) || {
+            type: PARENT_ATTACHMENT_TYPE,
+            version: 1,
+            enabled: true,
+            properties: {}
+        };
+        attachment.enabled = true;
+        attachment.properties = {
+            ...PARENT_ATTACHMENT_DEFAULTS,
+            ...(attachment.properties || {}),
+            parentObjectId: String(parent.id),
+            localX: position.x,
+            localY: position.y,
+            localZ: position.z,
+            localRotationX: THREE.MathUtils.radToDeg(rotation.x),
+            localRotationY: THREE.MathUtils.radToDeg(rotation.y),
+            localRotationZ: THREE.MathUtils.radToDeg(rotation.z),
+            localScaleX: scale.x,
+            localScaleY: scale.y,
+            localScaleZ: scale.z
+        };
+        return {
+            entityId: before.entityId,
+            transform: cloneSerializable(before.transform),
+            attachment,
+            attachmentIndex: before.attachmentIndex
+        };
+    }
+
+    _snapshotWithoutParent(entity, before) {
+        const entitiesApi = this.grid.modules.get('core.entities')?.api;
+        const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+        // Even an invalid/cyclic attachment returns the authored fallback
+        // matrix. That lets dropping it at root repair the broken hierarchy.
+        const world = resolveAttachmentWorldMatrix(entity, entitiesApi, { activeIds }).matrix;
+        const position = new THREE.Vector3();
+        const quaternion = new THREE.Quaternion();
+        const scale = new THREE.Vector3();
+        world.decompose(position, quaternion, scale);
+        const rotation = new THREE.Euler().setFromQuaternion(quaternion, 'XYZ');
+        return {
+            entityId: before.entityId,
+            transform: {
+                position: { x: position.x, y: position.y, z: position.z },
+                rotation: {
+                    x: rotation.x,
+                    y: rotation.y,
+                    z: rotation.z,
+                    order: 'XYZ'
+                },
+                scale: { x: scale.x, y: scale.y, z: scale.z }
+            },
+            attachment: null,
+            attachmentIndex: -1
+        };
+    }
+
+    _applyAuthoredTransform(entity, transform) {
+        setVector(entity.position, transform?.position, { x: 0, y: 0, z: 0 });
+        setRotation(entity.rotation, transform?.rotation);
+        setVector(entity.scale, transform?.scale, { x: 1, y: 1, z: 1 });
+    }
+
+    _restoreMeshToAuthoredTransform(entity) {
+        if (!entity?.mesh) return;
+        if (entity.mesh.position?.copy && entity.position) entity.mesh.position.copy(entity.position);
+        if (entity.mesh.rotation?.copy && entity.rotation) entity.mesh.rotation.copy(entity.rotation);
+        if (entity.mesh.scale?.copy && entity.scale) entity.mesh.scale.copy(entity.scale);
+        entity.mesh.updateMatrix?.();
+        entity.mesh.updateMatrixWorld?.(true);
+        entity.nameTag?.update?.(entity);
+    }
+
+    async _applyParentingSnapshot(snapshot) {
+        const entity = this._getEntity(snapshot.entityId);
+        const components = this.grid.modules.get('core.components')?.api;
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        if (!entity || !components) return false;
+
+        const beforeTransform = snapshotTransform(entity);
+        this._applyAuthoredTransform(entity, snapshot.transform);
+        let current = findParentAttachment(entity);
+        const desired = snapshot.attachment;
+        let committedByComponent = false;
+
+        if (!desired) {
+            if (current) {
+                if (!components.removeComponent(
+                    { kind: 'object', id: entity.id }, current.id
+                )) return false;
+                committedByComponent = true;
+                current = null;
+            }
+            this._restoreMeshToAuthoredTransform(entity);
+        } else if (!current) {
+            const created = await components.addComponent(
+                { kind: 'object', id: entity.id },
+                PARENT_ATTACHMENT_TYPE,
+                { ...PARENT_ATTACHMENT_DEFAULTS, ...(desired.properties || {}) }
+            );
+            if (!created) return false;
+            committedByComponent = true;
+            current = findParentAttachment(entity);
+            if (desired.enabled === false && current) {
+                if (!components.setComponentEnabled(
+                    { kind: 'object', id: entity.id }, current.id, false
+                )) return false;
+            }
+        } else {
+            const desiredProperties = {
+                ...PARENT_ATTACHMENT_DEFAULTS,
+                ...(desired.properties || {})
+            };
+            for (const [key, value] of Object.entries(desiredProperties)) {
+                if (Object.is(current.properties?.[key], value)) continue;
+                const changed = await components.setComponentProperty(
+                    { kind: 'object', id: entity.id }, current.id, key, value
+                );
+                if (!changed) return false;
+                committedByComponent = true;
+            }
+            const enabled = desired.enabled !== false;
+            if ((current.enabled !== false) !== enabled) {
+                if (!components.setComponentEnabled(
+                    { kind: 'object', id: entity.id }, current.id, enabled
+                )) return false;
+                committedByComponent = true;
+            }
+        }
+
+        if (!committedByComponent
+            && JSON.stringify(beforeTransform) !== JSON.stringify(snapshot.transform)) {
+            spaces?.commitEntityTransform?.(entity.id, { components: true });
+            components.reconcileObject?.(entity.id);
+        }
+        return true;
+    }
+
+    _restoreParentingSnapshot(snapshot) {
+        const entity = this._getEntity(snapshot.entityId);
+        const componentsApi = this.grid.modules.get('core.components')?.api;
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        if (!entity?.data || !componentsApi) return false;
+        if (!Array.isArray(entity.data.components)) entity.data.components = [];
+
+        this._applyAuthoredTransform(entity, snapshot.transform);
+        const current = findParentAttachment(entity);
+        if (current) {
+            const index = entity.data.components.indexOf(current);
+            if (snapshot.attachment) {
+                entity.data.components[index] = cloneSerializable(snapshot.attachment, current);
+            } else {
+                entity.data.components.splice(index, 1);
+            }
+        } else if (snapshot.attachment) {
+            const index = Number.isInteger(snapshot.attachmentIndex)
+                ? THREE.MathUtils.clamp(snapshot.attachmentIndex, 0, entity.data.components.length)
+                : entity.data.components.length;
+            entity.data.components.splice(
+                index,
+                0,
+                cloneSerializable(snapshot.attachment, snapshot.attachment)
+            );
+        }
+
+        componentsApi.reconcileObject?.(entity.id);
+        if (!snapshot.attachment) this._restoreMeshToAuthoredTransform(entity);
+        spaces?.commitEntityTransform?.(entity.id, { components: true });
+        this.grid.modules.emit?.('component:changed', {
+            target: { kind: 'object', id: entity.id }
+        });
+        return true;
+    }
+
+    async _applyParentingSnapshots(snapshots) {
+        for (const snapshot of snapshots) {
+            if (!this._restoreParentingSnapshot(snapshot)) return false;
+        }
+        this._refreshAll();
+        return true;
+    }
+
+    async _handleHierarchyDrop(rawEntityIds, rawParentId) {
+        this._clearDragClasses();
+        this._draggedEntityIds = [];
+        const currentIds = new Set(this._getCurrentEntities().map((entity) => String(entity.id)));
+        const requestedIds = [...new Set((rawEntityIds || []).map(String))]
+            .filter((id) => currentIds.has(id) && this._isParentableEntity(this._getEntity(id)));
+        if (!requestedIds.length) return false;
+
+        const parentId = rawParentId === null || rawParentId === undefined
+            ? null
+            : String(rawParentId);
+        const parent = parentId ? this._getEntity(parentId) : null;
+        if (parentId && (!currentIds.has(parentId) || !this._canHostHierarchyChildren(parent))) {
+            this._notify('That parent object is unavailable');
+            return false;
+        }
+        if (parentId && requestedIds.includes(parentId)) {
+            this._notify('An object cannot be parented to itself or its selected group');
+            return false;
+        }
+
+        // Moving a hierarchy selection behaves like an outliner in a 3D
+        // editor: selected descendants travel with their selected ancestor
+        // instead of being flattened into siblings.
+        let entityIds = this._selectedHierarchyRoots(requestedIds);
+        entityIds = entityIds.filter((id) => {
+            const entity = this._getEntity(id);
+            const currentParentId = getEntityHierarchyParentId(entity);
+            if (parentId) return currentParentId !== parentId;
+            return !!findParentAttachment(entity);
+        });
+        if (!entityIds.length) return false;
+
+        if (parentId) {
+            for (const childId of entityIds) {
+                if (this._wouldCreateParentCycle(childId, parentId)) {
+                    this._notify('That drop would create a parenting cycle');
+                    return false;
+                }
+            }
+        }
+
+        const before = entityIds.map((id) => this._captureParentingSnapshot(this._getEntity(id)));
+        let after;
+        try {
+            after = before.map((snapshot) => {
+                const entity = this._getEntity(snapshot.entityId);
+                return parent
+                    ? this._snapshotWithParent(entity, parent, snapshot)
+                    : this._snapshotWithoutParent(entity, snapshot);
+            });
+        } catch (error) {
+            this._notify(error?.message || 'Unable to change object parenting');
+            return false;
+        }
+
+        const applied = [];
+        try {
+            for (let index = 0; index < after.length; index++) {
+                applied.push(index);
+                if (!await this._applyParentingSnapshot(after[index])) {
+                    throw new Error('The object cannot be modified in this space');
+                }
+            }
+        } catch (error) {
+            for (const index of applied.reverse()) {
+                try { this._restoreParentingSnapshot(before[index]); } catch (rollbackError) {}
+            }
+            this._notify(error?.message || 'Unable to change object parenting');
+            return false;
+        }
+
+        // Capture the API-created component IDs. Undo/redo restores these
+        // exact IDs so trigger actions that reference a ParentAttachment do
+        // not silently break after an unparent/redo round trip.
+        const committedAfter = entityIds.map(
+            (id) => this._captureParentingSnapshot(this._getEntity(id))
+        );
+        const interactions = this._worldInteractions();
+        interactions?.history?.push?.({
+            label: parentId
+                ? `parent ${entityIds.length === 1 ? 'object' : 'objects'}`
+                : `unparent ${entityIds.length === 1 ? 'object' : 'objects'}`,
+            undo: () => this._applyParentingSnapshots(before),
+            redo: () => this._applyParentingSnapshots(committedAfter)
+        });
+        this._refreshAll();
+        this._notify(parentId
+            ? `Parented ${entityIds.length} object${entityIds.length === 1 ? '' : 's'} to ${getEntityLabel(parent)}`
+            : `Moved ${entityIds.length} object${entityIds.length === 1 ? '' : 's'} to the hierarchy root`);
+        return true;
+    }
+
+    _notify(message) {
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(message, 2200);
     }
 
     _updatePositionReadout(element, entity) {

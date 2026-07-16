@@ -65,8 +65,50 @@ test('media screen exposes playback and reload actions for generic triggers', ()
     const definition = createMediaScreenComponentDefinition();
     assert.equal(definition.type, 'media-screen');
     assert.equal(definition.allowMultiple, true);
-    assert.deepEqual(Object.keys(definition.actions), ['play', 'pause', 'stop', 'toggle', 'reload']);
+    assert.deepEqual(
+        Object.keys(definition.actions),
+        ['play', 'pause', 'stop', 'toggle', 'seek', 'reload']
+    );
     assert.equal(definition.propertySchema.asset.assetKind, 'media-screen');
+    assert.deepEqual(definition.runtimeControls.map(({ visibleWhen, ...control }) => control), [{
+        type: 'time-progress',
+        stateKey: 'playback',
+        action: 'seek',
+        label: 'Playback'
+    }]);
+    const visibleWhen = definition.runtimeControls[0].visibleWhen;
+    assert.equal(visibleWhen({
+        sourceMode: 'asset',
+        asset: { name: 'movie.webm', mimeType: 'video/webm' }
+    }), true);
+    assert.equal(visibleWhen({
+        sourceMode: 'asset',
+        asset: { name: 'photo.png', mimeType: 'image/png' }
+    }), false);
+    assert.equal(visibleWhen({ sourceMode: 'url', url: 'https://example.com' }), false);
+});
+
+test('media screen exposes elapsed and duration seconds and clamps seek actions', () => {
+    const runtime = new MediaScreenComponentRuntime({});
+    runtime.video = {
+        currentTime: 31.25,
+        duration: 125.5,
+        paused: false,
+        ended: false
+    };
+
+    assert.deepEqual(runtime.getEditorState(), { playback: {
+        available: true,
+        currentTime: 31.25,
+        duration: 125.5,
+        paused: false,
+        ended: false
+    } });
+    assert.equal(runtime.seek({ seconds: 200 }), true);
+    assert.equal(runtime.video.currentTime, 125.5);
+    assert.equal(runtime.seek({ time: -12 }), true);
+    assert.equal(runtime.video.currentTime, 0);
+    assert.equal(runtime.seek({ value: 'not-a-time' }), false);
 });
 
 test('media screen web URLs reject blank and relative app-recursive sources', () => {
@@ -178,7 +220,11 @@ test('media screen builds and disposes an empty authored surface without leaking
         type: 'media-screen',
         enabled: true,
         version: 1,
-        properties: createMediaScreenComponentDefinition().defaultProperties
+        properties: {
+            ...createMediaScreenComponentDefinition().defaultProperties,
+            backgroundColor: '#11223380',
+            opacity: 0.5
+        }
     };
     const context = {
         object: { id: 'object-1', mesh },
@@ -192,6 +238,10 @@ test('media screen builds and disposes an empty authored surface without leaking
         await runtime.start();
         assert.equal(mesh.children.length, 1);
         assert.equal(runtime.backing.userData.entityId, 'object-1');
+        assert.equal(runtime.backing.material.color.getHexString(), '112233');
+        assert.ok(Math.abs(runtime.backing.material.opacity - (0.5 * 128 / 255)) < 1e-9);
+        assert.equal(runtime.backing.material.transparent, true);
+        assert.equal(runtime.backing.material.depthWrite, false);
         assert.match(statuses.at(-1).message, /Choose an image, video, or PDF/);
         const geometry = runtime.backing.geometry;
         await runtime.destroy();

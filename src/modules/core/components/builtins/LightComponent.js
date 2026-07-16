@@ -1,6 +1,14 @@
 import * as THREE from 'three';
+import { splitSerializedColor } from '../../../../core/color.js';
+import {
+    createDirectionGizmo,
+    createWireSphereGizmo,
+    disposeComponentGizmo,
+    syncComponentGizmoWorldTransform
+} from '../ComponentGizmos.js';
 
 const LIGHT_TYPES = new Set(['point', 'spot', 'directional']);
+const GIZMO_UP = new THREE.Vector3(0, 1, 0);
 
 function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
     const numeric = value === null || (typeof value === 'string' && value.trim() === '')
@@ -21,7 +29,13 @@ export class LightComponentRuntime {
         this.object = context.object;
         this.light = null;
         this.target = null;
+        this.gizmo = null;
         this.destroyed = false;
+        this.updatePriority = 110;
+        this._gizmoPosition = new THREE.Vector3();
+        this._gizmoTarget = new THREE.Vector3();
+        this._gizmoDirection = new THREE.Vector3();
+        this._gizmoQuaternion = new THREE.Quaternion();
     }
 
     start() {
@@ -76,7 +90,7 @@ export class LightComponentRuntime {
         const offsetX = finiteNumber(properties.offsetX, 0, -10000, 10000);
         const offsetY = finiteNumber(properties.offsetY, 0, -10000, 10000);
         const offsetZ = finiteNumber(properties.offsetZ, 0, -10000, 10000);
-        this.light.color.set(properties.color || '#ffffff');
+        this.light.color.set(splitSerializedColor(properties.color, '#ffffff').rgb);
         this.light.intensity = finiteNumber(properties.intensity, 5, 0, 100);
         this.light.position.set(offsetX, offsetY, offsetZ);
 
@@ -105,7 +119,74 @@ export class LightComponentRuntime {
                 offsetZ + directionZ
             );
         }
+        this._updateGizmo(component);
         this.context.setStatus('ready', '');
+    }
+
+    _updateGizmo(component = this.context.getComponent()) {
+        disposeComponentGizmo(this.gizmo);
+        this.gizmo = null;
+        if (this.destroyed || component?.properties?.showGizmo !== true || !this.object?.mesh?.add) {
+            return;
+        }
+        const properties = component.properties || {};
+        const type = lightTypeOf(properties);
+        const authoredRange = finiteNumber(properties.distance, 12, 0, 10000);
+        if (type === 'point') {
+            // distance=0 is Three.js' unlimited range. A finite shell would
+            // communicate a cutoff that does not exist, so there is no range
+            // volume to draw for that configuration.
+            if (authoredRange <= 0) return;
+            this.gizmo = createWireSphereGizmo({
+                radius: Math.max(0.05, authoredRange),
+                color: 0xfacc15,
+                componentId: component.id
+            });
+        } else {
+            const length = type === 'spot' && authoredRange > 0
+                ? authoredRange
+                : 3;
+            this.gizmo = createDirectionGizmo({
+                // The helper is oriented from the light's actual world-space
+                // target below, so its authored geometry uses one stable axis.
+                direction: GIZMO_UP,
+                length,
+                angle: type === 'spot'
+                    ? THREE.MathUtils.degToRad(finiteNumber(properties.angle, 45, 1, 90))
+                    : null,
+                unbounded: type === 'spot' && authoredRange <= 0,
+                color: 0xfacc15,
+                componentId: component.id
+            });
+        }
+        this.object.mesh.add(this.gizmo);
+        this._syncGizmoWorldTransform();
+    }
+
+    _syncGizmoWorldTransform() {
+        if (!this.gizmo || !this.light || this.destroyed || !this.object?.mesh) return;
+        this.light.updateWorldMatrix?.(true, false);
+        this.light.getWorldPosition(this._gizmoPosition);
+        this._gizmoQuaternion.identity();
+        if (this.target) {
+            this.target.updateWorldMatrix?.(true, false);
+            this.target.getWorldPosition(this._gizmoTarget);
+            this._gizmoDirection.subVectors(this._gizmoTarget, this._gizmoPosition);
+            if (this._gizmoDirection.lengthSq() < 1e-12) {
+                this._gizmoDirection.set(0, -1, 0);
+            } else {
+                this._gizmoDirection.normalize();
+            }
+            this._gizmoQuaternion.setFromUnitVectors(GIZMO_UP, this._gizmoDirection);
+        }
+        syncComponentGizmoWorldTransform(this.gizmo, this.object.mesh, {
+            position: this._gizmoPosition,
+            quaternion: this._gizmoQuaternion
+        });
+    }
+
+    updateFrame() {
+        this._syncGizmoWorldTransform();
     }
 
     _removeLight() {
@@ -122,6 +203,8 @@ export class LightComponentRuntime {
     destroy() {
         if (this.destroyed) return;
         this.destroyed = true;
+        disposeComponentGizmo(this.gizmo);
+        this.gizmo = null;
         this._removeLight();
     }
 }
@@ -148,7 +231,8 @@ export function createLightComponentDefinition() {
             offsetZ: 0,
             directionX: 0,
             directionY: -1,
-            directionZ: 0
+            directionZ: 0,
+            showGizmo: false
         },
         propertySchema: {
             lightType: {
@@ -161,6 +245,10 @@ export function createLightComponentDefinition() {
                 ]
             },
             color: { type: 'color', label: 'Color' },
+            showGizmo: {
+                type: 'boolean', label: 'Show light gizmo',
+                description: 'Shows finite range for point lights and direction/cone bounds for aimed lights.'
+            },
             intensity: {
                 type: 'number', label: 'Intensity', min: 0, max: 100, step: 0.1
             },
@@ -185,15 +273,20 @@ export function createLightComponentDefinition() {
             offsetY: { type: 'number', label: 'Local offset Y', min: -10000, max: 10000, step: 0.1 },
             offsetZ: { type: 'number', label: 'Local offset Z', min: -10000, max: 10000, step: 0.1 },
             directionX: {
-                type: 'number', label: 'Direction X', min: -10000, max: 10000, step: 0.1,
+                type: 'number', label: 'Direction', min: -10000, max: 10000, step: 0.1,
+                editor: 'direction3d',
+                keys: ['directionX', 'directionY', 'directionZ'],
+                defaultDirection: { x: 0, y: -1, z: 0 },
                 visibleWhen: { property: 'lightType', oneOf: ['spot', 'directional'] }
             },
             directionY: {
                 type: 'number', label: 'Direction Y', min: -10000, max: 10000, step: 0.1,
+                editor: 'hidden',
                 visibleWhen: { property: 'lightType', oneOf: ['spot', 'directional'] }
             },
             directionZ: {
                 type: 'number', label: 'Direction Z', min: -10000, max: 10000, step: 0.1,
+                editor: 'hidden',
                 visibleWhen: { property: 'lightType', oneOf: ['spot', 'directional'] }
             }
         },

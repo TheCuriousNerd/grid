@@ -1462,6 +1462,11 @@ export class FileEntity extends Entity {
 
             this._modelLoaded = true;
             this.applyModelVisibility();
+            this._setMeshOpacity({
+                remote: 0.6,
+                transferring: 0.7,
+                unavailable: 0.3
+            }[this.data.state] ?? 1);
         } catch (e) {
             console.warn('[FileEntity] Failed to load 3D model preview:', e);
         } finally {
@@ -1663,18 +1668,23 @@ export class FileEntity extends Entity {
         }
     }
 
+    applyStoredAppearance(options = null) {
+        if (options) return super.applyStoredAppearance(options);
+        const stateOpacity = {
+            remote: 0.6,
+            transferring: 0.7,
+            unavailable: 0.3
+        }[this.data?.state] ?? 1;
+        return super.applyStoredAppearance({
+            opacityMultiplier: stateOpacity,
+            forceOpacity: true
+        });
+    }
+
     _setMeshOpacity(opacity) {
-        this.mesh.traverse((child) => {
-            if (child.material) {
-                // Remember the material's own transparency so full opacity
-                // restores it (imported model materials may rely on it).
-                if (child.material.userData._origTransparent === undefined) {
-                    child.material.userData._origTransparent = child.material.transparent;
-                }
-                child.material.transparent =
-                    opacity < 1 || child.material.userData._origTransparent;
-                child.material.opacity = opacity;
-            }
+        this.applyStoredAppearance({
+            opacityMultiplier: opacity,
+            forceOpacity: true
         });
     }
 

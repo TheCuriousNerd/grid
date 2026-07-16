@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { splitSerializedColor } from '../../../core/color.js';
 
 export const DEFAULT_OBJECT_ROTATION_SPEED = 60;
 export const MAX_OBJECT_ROTATION_SPEED = 1440;
@@ -12,6 +13,17 @@ export function normalizeObjectRotationSpeed(value) {
 function finiteTransformNumber(value, fallback) {
     const numeric = Number(value);
     return Number.isFinite(numeric) ? numeric : fallback;
+}
+
+function parentAttachmentOwnsMeshTransform(entity) {
+    if (entity?._suspendParentAttachment === true) return false;
+    const components = entity?.data?.components;
+    if (!Array.isArray(components)) return false;
+    return components.some((component) =>
+        component?.type === 'parent-attachment'
+        && component.enabled !== false
+        && component.properties
+    );
 }
 
 export class Entity {
@@ -43,6 +55,72 @@ export class Entity {
         // Override in subclasses
     }
 
+    /**
+     * Reapply the serializable appearance written by the generic Properties
+     * editor after a subclass has built its meshes. This keeps alpha working
+     * for built-ins and extension entities without requiring every entity
+     * class to reimplement the same material traversal.
+     */
+    applyStoredAppearance({ opacityMultiplier = 1, forceOpacity = false } = {}) {
+        if (!this.mesh?.traverse) return false;
+        const rawColor = this.data?.color;
+        let serializedColor = null;
+        if (typeof rawColor === 'string') {
+            serializedColor = splitSerializedColor(rawColor, '#ffffff');
+        } else if (rawColor !== null && rawColor !== undefined
+            && Number.isFinite(Number(rawColor))) {
+            serializedColor = splitSerializedColor(
+                `#${(Number(rawColor) >>> 0).toString(16).padStart(6, '0').slice(-6)}`,
+                '#ffffff'
+            );
+        }
+        const rawOpacity = this.data?.opacity;
+        const storedOpacity = Number(rawOpacity);
+        const authoredOpacity = rawOpacity !== null && rawOpacity !== undefined
+            && Number.isFinite(storedOpacity)
+            ? Math.min(1, Math.max(0, storedOpacity))
+            : serializedColor && serializedColor.alphaByte !== 255
+                ? serializedColor.alpha
+                : null;
+        const multiplier = Number.isFinite(Number(opacityMultiplier))
+            ? Math.min(1, Math.max(0, Number(opacityMultiplier)))
+            : 1;
+        const applyOpacity = forceOpacity || authoredOpacity !== null;
+        const resolvedOpacity = Math.min(1, Math.max(
+            0,
+            (authoredOpacity ?? 1) * multiplier
+        ));
+        const hex = serializedColor ? parseInt(serializedColor.rgb.slice(1), 16) : null;
+        let changed = false;
+        this.mesh.traverse((object) => {
+            if (!object.isMesh || !object.material) return;
+            const materials = Array.isArray(object.material)
+                ? object.material
+                : [object.material];
+            for (const material of materials) {
+                if (!material) continue;
+                if (hex !== null && material.color?.set) {
+                    material.color.set(hex);
+                    changed = true;
+                }
+                if (!applyOpacity) continue;
+                if (!material.userData || typeof material.userData !== 'object') {
+                    material.userData = {};
+                }
+                if (material.userData._entityAppearanceTransparent === undefined) {
+                    material.userData._entityAppearanceTransparent = material.transparent === true;
+                }
+                const transparent = resolvedOpacity < 1
+                    || material.userData._entityAppearanceTransparent === true;
+                if (material.transparent !== transparent) material.needsUpdate = true;
+                material.transparent = transparent;
+                material.opacity = resolvedOpacity;
+                changed = true;
+            }
+        });
+        return changed;
+    }
+
     // Scene hover (mouse over the entity or its name tag): reveal the full
     // name on truncated tags. Subclasses can override for extra behavior.
     onHoverStart() {
@@ -70,18 +148,25 @@ export class Entity {
             ) * deltaTime;
         }
 
-        // Sync mesh transform
+        // Sync the serialized fallback transform unless Parent / Attachment
+        // owns the visual pose. Module reloads can change update order, so the
+        // base entity must not overwrite an attachment runtime that happened
+        // to run earlier in the same frame. During an editor gesture the
+        // attachment is suspended and the materialized world pose belongs here.
         if (this.mesh) {
-            this.mesh.position.copy(this.position);
-            this.mesh.rotation.copy(this.rotation);
-            this.mesh.scale.copy(this.scale);
+            const attachmentOwnsTransform = parentAttachmentOwnsMeshTransform(this);
+            if (!attachmentOwnsTransform) {
+                this.mesh.position.copy(this.position);
+                this.mesh.rotation.copy(this.rotation);
+                this.mesh.scale.copy(this.scale);
+            }
 
             // Bobbing: subtle vertical hover, toggleable per object in the
             // Properties panel (data.bob). Visual-only — the entity's real
             // position is untouched. Suspended while a transform gizmo is
             // attached, so the gizmo's mesh write-back can't absorb the
             // bob offset into the real position.
-            if (this.data.bob && !this._suspendBob) {
+            if (!attachmentOwnsTransform && this.data.bob && !this._suspendBob) {
                 this._bobPhase = (this._bobPhase || 0) + deltaTime * 1.5;
                 this.mesh.position.y += Math.sin(this._bobPhase) * 0.02;
             }

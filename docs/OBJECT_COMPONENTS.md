@@ -100,11 +100,15 @@ provide:
 - optional `validate(component)` checks
 - optional version `migrations`
 - optional named `actions`
+- optional `runtimeControls` that render transient inspector controls backed by
+  named actions
 - optional `createRuntime(context)` lifecycle factory
 
-The current schema supports text, numbers with ranges, booleans, choices,
-assets, objects, arrays, behavior selectors, JSON textareas, and trigger action
-lists. Asset fields are content-addressed manifests, not media bytes.
+The current schema supports text, numbers with ranges, linked slider/number
+controls, booleans, alpha-aware colors, choices, assets, three-dimensional
+direction controls, objects, arrays, behavior selectors, JSON textareas, and
+trigger action lists. Asset fields are content-addressed manifests, not media
+bytes.
 
 On attachment or load, the registry clones JSON, applies defaults, migrates
 older known versions one step at a time, and validates the result for its
@@ -129,6 +133,8 @@ object with these hooks:
 - `handleEvent(name, event)` for event-driven work
 - `destroy()` for deterministic cleanup
 - `updateFrame(deltaTime)` only when the runtime explicitly opts into updates
+- `getEditorState()` for a small JSON-cloneable inspector snapshot such as
+  elapsed and duration values; this state is read-only and never persisted
 
 Frame runtimes may expose a numeric `updatePriority`. Lower priorities run
 first and equal priorities retain attachment order; this does not change the
@@ -189,6 +195,10 @@ mode. Point and spot lights also expose range and distance decay; spot lights
 add cone angle and penumbra; spot and directional lights share a local XYZ
 direction vector. A zero direction safely falls back to downward. The
 component allows multiple instances so one object can compose several lights.
+Point lights can show their range, while spot and directional lights can show
+their direction and cone. Directional modes also provide a compact 3D direction
+control in the component card, backed by the same normalized XYZ values stored
+in the component.
 
 Changing the light type replaces only that component's light and target nodes;
 other property edits apply in place. Disable, removal, object deletion, module
@@ -245,9 +255,12 @@ ambient and therefore non-spatial.
 
 Media elements and spatial nodes are lazy: they are created for autoplay or a
 play/toggle action, not merely because the component exists. `play`, `pause`,
-`stop`, and `toggle` are registered component actions. Cleanup pauses media,
-clears its source, disconnects and removes the audio node, revokes temporary
-URLs, and releases the file reference.
+`stop`, `toggle`, and `seek` are registered component actions. Once playable
+media is loaded, the expanded component card shows elapsed and total time with
+a seekable progress control; playback position remains transient. Spatial
+object audio can optionally show its full-volume and maximum-distance spheres.
+Cleanup pauses media, clears its source, disconnects and removes the audio node,
+revokes temporary URLs, and releases the file reference.
 
 ### Space Lighting
 
@@ -270,13 +283,15 @@ the legacy defaults.
 ### Grid & Floor
 
 The `space-grid` component controls the active space's ground presentation. It
-can hide or show the legacy grid, customize ordinary and center-line colors,
-show a solid-color underlay, and tile an optional content-addressed image using
-one to 100 whole-number tiles per side. Because grid lines and the underlay are
-independent, authors can make a texture-only floor, draw lines over a texture,
-draw lines over a solid color, or hide the ground presentation entirely. When
-all three are enabled, the underlay remains visible through transparent parts
-of the image and the grid stays above both layers.
+can hide or show the grid, customize ordinary and center-line colors, choose
+the footprint size and tile count with linked sliders and number inputs, show a
+solid-color underlay, and tile an optional content-addressed image. A circular
+footprint clips the lines and uses the square footprint's side length as its
+diameter. Because grid lines and the underlay are independent, authors can make
+a texture-only floor, draw lines over a texture, draw lines over a solid color,
+or hide the ground presentation entirely. When all three are enabled, the
+underlay remains visible through transparent parts of the image and the grid
+stays above both layers.
 
 The grid, texture, and underlay are coplanar scene resources with explicit
 depth offsets, keeping their ordering stable at shallow and distant views
@@ -293,17 +308,20 @@ letting old cleanup overwrite the active space.
 
 ### Space Skybox
 
-The `space-skybox` component applies a content-addressed equirectangular image
-as a space background and keeps a configurable fallback color visible while
-the image resolves or when it is unavailable. It is space-only and
+The `space-skybox` component applies a content-addressed equirectangular image,
+animated image, or video as a space background and keeps a configurable
+fallback color visible while media resolves or when it is unavailable. GIF and
+APNG textures are refreshed while their browser decoder advances; videos expose
+autoplay, loop, mute, volume, and playback-rate settings. It is space-only and
 single-instance. The runtime uses the ordinary component asset-reference path,
-loads lazily, rejects stale async generations, and owns its texture, object URL,
-and reference cleanup. The scene only borrows the resulting texture.
+loads lazily, rejects stale async generations, and owns its texture, media
+element, object URL, and reference cleanup. The scene only borrows the resulting
+texture.
 
 Disabling or removing the component, leaving the space, or reloading its scene
-or file dependencies deterministically restores the default background. This
-first version supports ordinary image assets; HDR/EXR, six-face cubemaps,
-reflections, and image-based lighting wait for a shared texture/PMREM lease.
+or file dependencies deterministically restores the default background.
+HDR/EXR, six-face cubemaps, reflections, and image-based lighting wait for a
+shared texture/PMREM lease.
 
 ### Ordinary Video Autoplay
 
@@ -392,8 +410,9 @@ messages. Those events are produced by Trigger Volume for the local player.
 `trigger-volume` adds invisible box or sphere bounds around an object. It
 dispatches local-player `enter` and `exit` events to components on that object,
 supports local offsets, can filter for Walk Mode or Fly Mode, and has a
-re-entry cooldown. It creates no raycastable helper geometry. Occupancy and
-cooldown clocks are transient per client; only the authored bounds persist.
+re-entry cooldown. Authors can temporarily show a non-pickable wireframe volume
+while positioning it. Occupancy and cooldown clocks are transient per client;
+only the authored bounds and visibility preference persist.
 
 ### Timer / Sequence
 
@@ -452,6 +471,13 @@ and direct or indirect cycles are reported on the component. The child
 object's ordinary serialized transform remains its exact fallback, so disable,
 removal, or parent loss restores it without rewriting persistence each frame.
 
+The Objects window presents this relationship as an indented hierarchy. Drag
+one row onto another to parent it, drag onto empty list space to unparent it,
+or select several rows and drag them as a batch. Grid creates or updates the
+Parent / Attachment components and computes new local transforms so the moved
+objects do not jump in world space. These hierarchy edits participate in the
+normal permission, persistence, synchronization, undo, and redo paths.
+
 ### Model Animation
 
 `model-animation` discovers clips on an attached Model component or ordinary
@@ -467,7 +493,7 @@ cached templates and their skeleton-safe lease clones.
 text, alignment, font size, foreground/background colors, background opacity,
 world size, and local offset. Each object may host multiple signs. An optional
 yaw billboard makes a sign face the local camera without mutating the object's
-authored rotation.
+authored rotation. Color alpha is combined with the sign's authored opacity.
 
 ### Material / Surface
 
@@ -487,6 +513,10 @@ volume, speed, and generic playback actions. Contain, cover, and stretch fit
 modes share authored size, local position/rotation, opacity, background color,
 and double-sided controls.
 
+Video screens expose a live elapsed/total-time progress control in their
+expanded component card and can seek without persisting playback position.
+Background color alpha is combined with the screen's authored opacity.
+
 Web sources use the UI module's managed CSS3D surface layer and may be made
 non-interactive while the object is being selected or transformed. They run in
 a credentialless, no-referrer sandboxed iframe. Serialized space data never
@@ -504,7 +534,8 @@ maximum live count, burst count, lifetime, velocity, cone spread, gravity,
 direction, start/end colors and sizes, and local offset. `start`, `stop`,
 `burst`, and `reset` actions make effects composable with the no-code logic
 components. Runtime buffers cap at 2,000 particles and are fully disposed on
-teardown.
+teardown. Optional non-pickable helpers show the emission direction/cone and
+the bounded particle volume while authoring.
 
 ## Behaviors and script assets
 
@@ -572,6 +603,14 @@ event handlers are invoked, so reordering remains deterministic after save and
 reload. Actions inside one Trigger are awaited sequentially; separate component
 handlers begin in order but may finish independently when they perform
 asynchronous work.
+
+All component color controls pair the native color well with alpha controls.
+Opaque values retain the compact `#RRGGBB` form and translucent values serialize
+as `#RRGGBBAA`. Components without a meaningful alpha channel, such as emitted
+light color, preserve the setting while using its RGB portion in Three.js.
+The ordinary object Properties picker and avatar color picker use the same
+alpha model; authored opacity is restored after persistence for built-in and
+extension entity materials and composes with temporary file availability fades.
 
 Properties windows are pinned to the object they inspect. Opening Properties
 for another object creates another independently draggable/placeable managed
@@ -722,19 +761,18 @@ Trusted behavior types use `components.api.registerBehavior(definition,
 ## Current limitations and next steps
 
 - Space Lighting intentionally controls only the hemisphere fill and
-  directional key. Object Light does not yet expose shadow-map controls or
-  editor helpers; those need a renderer-wide shadow performance policy.
-- Space Skybox currently supports ordinary equirectangular image assets and a
-  color fallback. HDR/EXR, six-face cubemaps, reflections, and image-based
+  directional key. Object Light does not yet expose shadow-map controls; those
+  need a renderer-wide shadow performance policy.
+- Space Skybox supports browser-decodable equirectangular images, animated
+  images, and videos. HDR/EXR, six-face cubemaps, reflections, and image-based
   lighting need a shared texture/PMREM lease.
-- Grid & Floor currently uses the fixed legacy 100-by-100 footprint and repeats
-  one ordinary image evenly on both axes. Independent U/V scale, UV offset,
-  texture rotation, and an infinite camera-following grid can extend its schema
-  later.
+- Grid & Floor repeats one ordinary image evenly on both axes. Independent U/V
+  scale, UV offset, texture rotation, and an infinite camera-following grid can
+  extend its schema later.
 - Script assets remain inert until GRID has a capability-based sandbox.
 - Parent / Attachment is visual transform propagation, not an ownership graph:
-  it does not reparent persistence records, cross layers, or yet provide a
-  parent-picking gizmo. Rotated box colliders use a conservative world AABB;
+  the Objects hierarchy manages its components but does not move persistence
+  records across layers. Rotated box colliders use a conservative world AABB;
   Walk Mode does not attempt mesh collision, slopes, or rigid-body physics.
 - Templates currently capture one object at a time. Multi-object templates,
   hierarchy capture, preview thumbnails, and external-target remapping remain
@@ -746,8 +784,7 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   and revision model; the current editor deliberately exposes Plaza components
   as read-only.
 - Trigger Volume currently represents only the local player. Multiplayer
-  enter/exit, object/object overlap, and visible authoring handles remain future
-  event producers and editor tools.
+  enter/exit and object/object overlap remain future event producers.
 - State Machine variables/current state, Timer clocks, animation progress,
   particle state, media playback position, and web activation consent are
   transient per client. Persisting selected runtime state needs explicit
