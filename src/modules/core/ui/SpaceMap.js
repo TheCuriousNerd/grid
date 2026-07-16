@@ -15,8 +15,12 @@
 import { MINIMAP_WIDGET_ID } from './Minimap.js';
 import { ComponentEditor } from './ComponentEditor.js';
 
-function getLayerSpawnPoint(spacesModule, layerId = spacesModule?.api?.getActiveLayer?.()) {
-    return (spacesModule?.api?.getSpaceComponents?.(layerId) || []).find(
+export function getLayerSpawnPoint(spacesModule, layerId = undefined) {
+    // Keep the optional call out of the default-parameter expression. The
+    // browser production target transforms optional calls, and esbuild 0.21
+    // can otherwise emit an undeclared temporary here in a minified bundle.
+    const targetLayerId = layerId ?? spacesModule?.api?.getActiveLayer?.();
+    return (spacesModule?.api?.getSpaceComponents?.(targetLayerId) || []).find(
         (component) => component?.type === 'space-spawn-point' && component.enabled !== false
     ) || null;
 }
