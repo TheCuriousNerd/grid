@@ -22,6 +22,7 @@
         "test:spaces": "node --test test/space-saves.test.mjs",
         "test:components": "node --test test/component-system.test.mjs test/component-update-order.test.mjs test/logic-components.test.mjs test/collider-walkable.test.mjs test/portal-spawn.test.mjs test/space-spawn-point.test.mjs test/space-users.test.mjs test/parent-attachment.test.mjs test/visual-components.test.mjs test/media-screen-component.test.mjs test/particle-effects.test.mjs test/material-surface-maps.test.mjs test/model-pipeline.test.mjs",
         "test:input": "node --test test/input-controller.test.mjs",
+        "test:profiles": "node --test test/profile-manager.test.mjs test/signed-chat.test.mjs",
         "test:templates": "node --test test/object-templates.test.mjs",
         "build": "vite build",
         "preview": "vite preview",
@@ -43,6 +44,7 @@
         "body-parser": "^2.2.1",
         "cors": "^2.8.5",
         "express": "^5.2.1",
+        "hash-wasm": "^4.12.0",
         "pdfjs-dist": "^6.1.200",
         "three": "^0.160.0",
         "ws": "^8.18.3"

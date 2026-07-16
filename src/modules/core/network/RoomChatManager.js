@@ -4,6 +4,7 @@ export class RoomChatManager {
     get storage() { return this.grid.modules.get('core.storage'); }
     get users() { return this.grid.modules.get('core.users'); }
     get presence() { return this.grid.modules.get('core.presence'); }
+    get crypto() { return this.grid.modules.get('core.crypto'); }
 
     constructor(grid) {
         this.grid = grid;
@@ -25,7 +26,7 @@ export class RoomChatManager {
         console.log('[RoomChat] Network module:', this.network ? 'found' : 'NOT FOUND');
         console.log('[RoomChat] Network API:', this.network?.api ? 'found' : 'NOT FOUND');
 
-        this._loadCache();
+        await this._loadCache();
         this._hydrateBlockedFromNetwork();
         this._attachNetworkHandlers();
 
@@ -71,10 +72,28 @@ export class RoomChatManager {
         // module reload only FOREIGN listeners are carried over, and these
         // must not be among them (the new chat manager re-registers).
         this._networkHandlers = {
-            'broadcast': (msg) => {
-                if (msg?.data?.type !== 'chat') return;
-                const delta = msg.data.delta || msg.data.payload || msg.data;
-                this._applyDelta(delta, msg.from);
+            'room-chat': (event) => {
+                const delta = event?.payload?.delta;
+                if (!event?.verified || !event.signer || !delta) {
+                    console.warn('[RoomChat] Ignoring unsigned or invalid room update');
+                    return;
+                }
+                const authorKey = delta.message?.author?.publicKey;
+                if (authorKey && authorKey !== event.signer) {
+                    console.warn('[RoomChat] Ignoring room message with signer mismatch');
+                    return;
+                }
+                this._applyDelta(delta, event.fromPeerId, {
+                    signer: event.signer,
+                    signature: event.signature,
+                    signedAt: event.timestamp,
+                    verified: true,
+                    envelope: structuredClone({
+                        type: 'room-chat',
+                        payload: event.payload,
+                        timestamp: event.timestamp
+                    })
+                });
             },
             'connected': () => {
                 this._flushOfflineQueue();
@@ -104,7 +123,7 @@ export class RoomChatManager {
         }
     }
 
-    _loadCache() {
+    async _loadCache() {
         const cached = this.storage?.api?.get?.(this.cacheKey);
         if (!cached) return;
 
@@ -133,6 +152,34 @@ export class RoomChatManager {
         if (Array.isArray(cached.blockedUsers)) {
             this.blockedUsers = new Set(cached.blockedUsers);
         }
+
+        for (const room of this.rooms.values()) {
+            for (const message of room.messages) {
+                await this._reverifyCachedMessage(message);
+            }
+        }
+    }
+
+    async _reverifyCachedMessage(message) {
+        const authentication = message?.authentication;
+        if (!authentication) return;
+        const signedMessage = authentication.envelope?.payload?.delta?.message;
+        const stableFieldsMatch = authentication.envelope?.type === 'room-chat' &&
+            signedMessage?.id === message.id && signedMessage?.roomId === message.roomId &&
+            signedMessage?.text === message.text && signedMessage?.createdAt === message.createdAt &&
+            signedMessage?.author?.publicKey === message.author?.publicKey &&
+            authentication.signer === message.author?.publicKey;
+        if (!stableFieldsMatch) {
+            delete message.authentication;
+            return;
+        }
+        const verified = await this.crypto?.api?.verify?.({
+            data: authentication.envelope,
+            signature: authentication.signature,
+            signer: authentication.signer
+        });
+        if (verified === true) authentication.verified = true;
+        else delete message.authentication;
     }
 
     _persistCache() {
@@ -396,7 +443,7 @@ export class RoomChatManager {
     }
 
     // --- Delta handling ---
-    _applyDelta(delta, fromPeerId) {
+    _applyDelta(delta, fromPeerId, authentication = null) {
         if (!delta) return;
 
         console.log('[RoomChat] Received delta from peer:', fromPeerId, delta);
@@ -413,6 +460,9 @@ export class RoomChatManager {
 
         switch (delta.kind) {
             case 'message':
+                if (authentication) {
+                    delta.message.authentication = authentication;
+                }
                 this._ingestMessage(delta.message, { remote: true });
                 break;
             case 'delete':
@@ -464,7 +514,18 @@ export class RoomChatManager {
     _broadcastDelta(delta) {
         if (this._isConnected()) {
             console.log('[RoomChat] Broadcasting delta:', delta);
-            this.network.api.broadcast({ type: 'chat', delta });
+            this.network.api.broadcastSigned('room-chat', { delta })
+                .then((signed) => {
+                    if (!signed?.signature) throw new Error('Signing identity is unavailable');
+                    if (!this._markDeltaSigned(delta, signed)) {
+                        throw new Error('Signing identity does not match the message author');
+                    }
+                })
+                .catch((error) => {
+                    console.warn('[RoomChat] Signed broadcast failed; queueing delta', error);
+                    this.offlineQueue.push(delta);
+                    this._persistCache();
+                });
         } else {
             console.log('[RoomChat] Not connected, queueing delta:', delta);
             this.offlineQueue.push(delta);
@@ -472,14 +533,50 @@ export class RoomChatManager {
         }
     }
 
-    _flushOfflineQueue() {
+    async _flushOfflineQueue() {
         if (!this.offlineQueue.length || !this._isConnected()) return;
 
         while (this.offlineQueue.length) {
-            const delta = this.offlineQueue.shift();
-            this.network.api.broadcast({ type: 'chat', delta });
+            const delta = this.offlineQueue[0];
+            try {
+                const signed = await this.network.api.broadcastSigned('room-chat', { delta });
+                if (!signed?.signature) throw new Error('Signing identity is unavailable');
+                if (!this._markDeltaSigned(delta, signed)) {
+                    throw new Error('Signing identity does not match the message author');
+                }
+                this.offlineQueue.shift();
+            } catch (error) {
+                console.warn('[RoomChat] Could not flush signed chat queue', error);
+                break;
+            }
         }
         this._persistCache();
+    }
+
+    _markDeltaSigned(delta, signed) {
+        if (!delta || !signed?.signature || !signed?.signer) return false;
+
+        // Only message deltas have an author and local authentication state to
+        // update. Other room mutations are still complete once their signed
+        // broadcast succeeds, so they must be allowed to leave the queue.
+        if (!delta.message) return true;
+        if (delta.message.author?.publicKey !== signed.signer) return false;
+        const envelope = structuredClone(signed.data);
+        delta.message.authentication = {
+            signer: signed.signer,
+            signature: signed.signature,
+            signedAt: signed.data?.timestamp || delta.message.createdAt,
+            verified: true,
+            envelope
+        };
+        delta.message.status = 'sent';
+        this._persistCache();
+        this._emit('room-update', {
+            roomId: delta.message.roomId,
+            message: delta.message,
+            authenticated: true
+        });
+        return true;
     }
 
     // --- Persistence helpers ---

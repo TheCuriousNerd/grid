@@ -49,6 +49,7 @@ export class MainMenu {
         if (this.container) {
             if (this.visible) {
                 this.container.classList.add('visible');
+                this._syncProfileName();
                 this.renderContent();
             } else {
                 this.container.classList.remove('visible');
@@ -91,6 +92,7 @@ export class MainMenu {
         });
 
         sidebar.appendChild(nav);
+        sidebar.appendChild(this._createProfileSessionPanel());
 
         // Content Area
         this.contentArea = document.createElement('div');
@@ -100,6 +102,72 @@ export class MainMenu {
         this.container.appendChild(this.contentArea);
 
         document.body.appendChild(this.container);
+    }
+
+    _createProfileSessionPanel() {
+        const section = document.createElement('section');
+        section.className = 'mm-profile-session';
+        const profile = this.grid.profileManager?.getSession?.()?.profile;
+
+        const label = document.createElement('div');
+        label.className = 'mm-profile-label';
+        label.textContent = 'Active profile';
+        const name = document.createElement('strong');
+        name.className = 'mm-profile-name';
+        name.textContent = profile?.name || 'Local profile';
+        section.append(label, name);
+
+        const actions = [
+            ['Switch Profile', 'switch'],
+            ['Make New Profile', 'create'],
+            ['Lock Profile', 'lock']
+        ];
+        for (const [text, action] of actions) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'mm-profile-action' + (action === 'lock' ? ' danger' : '');
+            button.textContent = text;
+            button.dataset.profileAction = action;
+            button.onclick = () => this._handleProfileAction(action);
+            section.appendChild(button);
+        }
+        return section;
+    }
+
+    _syncProfileName() {
+        const name = this.container?.querySelector?.('.mm-profile-name');
+        if (name) {
+            name.textContent = this.grid.profileManager?.getSession?.()?.profile?.name || 'Local profile';
+        }
+    }
+
+    async _handleProfileAction(action) {
+        const manager = this.grid.profileManager;
+        if (!manager?.exitSession) return;
+
+        const files = this.grid.modules.get('core.files')?.manager;
+        const activeTransfers = [...(files?.transfers?.values?.() || [])]
+            .filter((transfer) => [
+                'starting', 'preparing', 'queued', 'downloading', 'transferring', 'verifying'
+            ].includes(transfer.state));
+        if (activeTransfers.length && !globalThis.confirm?.(
+            `${activeTransfers.length} file transfer${activeTransfers.length === 1 ? ' is' : 's are'} still active. Leave this profile anyway?`
+        )) return;
+
+        for (const button of this.container?.querySelectorAll?.('[data-profile-action]') || []) {
+            button.disabled = true;
+        }
+        const current = this.container?.querySelector?.(`[data-profile-action="${action}"]`);
+        if (current) current.textContent = action === 'create' ? 'Opening creator…' : 'Closing session…';
+        try {
+            await manager.exitSession(action);
+        } catch (error) {
+            console.error('[Profiles] Could not leave the active profile:', error);
+            for (const button of this.container?.querySelectorAll?.('[data-profile-action]') || []) {
+                button.disabled = false;
+            }
+            this.ui?.api?.showNotification?.('Could not close the profile session', 3500);
+        }
     }
 
     switchTab(tabId) {
@@ -561,6 +629,36 @@ export class MainMenu {
                 flex-direction: column;
                 gap: 5px;
             }
+
+            .mm-profile-session {
+                margin-top: auto;
+                padding-top: 16px;
+                border-top: 1px solid rgba(255,255,255,0.1);
+                display: flex;
+                flex-direction: column;
+                gap: 7px;
+            }
+            .mm-profile-label {
+                color: rgba(255,255,255,0.4);
+                font-size: 10px;
+                text-transform: uppercase;
+                letter-spacing: 1.1px;
+            }
+            .mm-profile-name {
+                margin-bottom: 5px;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+                font-size: 14px;
+            }
+            .mm-profile-action {
+                width: 100%;
+                padding: 8px 10px;
+                background: rgba(255,255,255,0.04);
+                text-align: left;
+                font-size: 12px;
+            }
+            .mm-profile-action:hover { background: rgba(255,255,255,0.1); }
 
             .mm-nav-item {
                 background: transparent;

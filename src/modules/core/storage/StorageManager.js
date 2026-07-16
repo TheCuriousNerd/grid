@@ -1,12 +1,19 @@
 export class StorageManager {
-    constructor(namespace = 'grid') {
+    constructor(namespace = 'grid', profileSession = null) {
         const params = new URLSearchParams(window.location.search);
 
         // Optional profile isolates localStorage (identity, prefs) so multiple
         // instances with distinct identities can run against one browser origin,
         // e.g. ?profile=b&serverPort=313 for local multi-user testing.
         const profile = params.get('profile');
-        this.namespace = profile ? `${namespace}-${profile}` : namespace;
+        this.legacyNamespace = profile ? `${namespace}-${profile}` : namespace;
+        this.profileSession = profileSession || window.gridProfileSession || null;
+        this.profileId = String(this.profileSession?.profileId || '').replace(/[^a-zA-Z0-9]/g, '');
+        this.legacyFiles = this.profileSession?.legacyFiles === true;
+        this.namespace = this.profileId
+            ? `${namespace}-profile-${this.profileId}`
+            : this.legacyNamespace;
+        this.filePrefix = this.profileId ? `profile_${this.profileId}_` : '';
 
         const port = params.get('serverPort') || 312;
 
@@ -21,6 +28,19 @@ export class StorageManager {
 
     _getKey(key) {
         return `${this.namespace}:${key}`;
+    }
+
+    _getLegacyKey(key) {
+        return `${this.legacyNamespace}:${key}`;
+    }
+
+    _isMachineFile(filename) {
+        return filename === 'plaza_state.json';
+    }
+
+    _physicalFilename(filename) {
+        if (!this.filePrefix || this._isMachineFile(filename)) return filename;
+        return `${this.filePrefix}${filename}`;
     }
 
     // --- Preference Storage (localStorage) ---
@@ -38,7 +58,13 @@ export class StorageManager {
 
     get(key, defaultValue = null) {
         try {
-            const raw = localStorage.getItem(this._getKey(key));
+            let raw = localStorage.getItem(this._getKey(key));
+            if (raw === null && this.legacyFiles && this.namespace !== this.legacyNamespace) {
+                raw = localStorage.getItem(this._getLegacyKey(key));
+                if (raw !== null && key !== 'identity' && key !== 'userProfile') {
+                    localStorage.setItem(this._getKey(key), raw);
+                }
+            }
             if (raw === null) return defaultValue;
             return JSON.parse(raw);
         } catch (e) {
@@ -66,7 +92,7 @@ export class StorageManager {
 
     // --- File Storage (Server API) ---
 
-    async saveFile(filename, content) {
+    async _savePhysicalFile(filename, content) {
         try {
             const response = await fetch(`${this.apiBase}/save`, {
                 method: 'POST',
@@ -80,9 +106,13 @@ export class StorageManager {
         }
     }
 
-    async readFile(filename) {
+    async saveFile(filename, content) {
+        return await this._savePhysicalFile(this._physicalFilename(filename), content);
+    }
+
+    async _readPhysicalFile(filename) {
         try {
-            const response = await fetch(`${this.apiBase}/load/${filename}`);
+            const response = await fetch(`${this.apiBase}/load/${encodeURIComponent(filename)}`);
             if (!response.ok) throw new Error('File not found');
             return await response.json();
         } catch (e) {
@@ -91,10 +121,38 @@ export class StorageManager {
         }
     }
 
+    async readFile(filename) {
+        const physical = this._physicalFilename(filename);
+        const current = await this._readPhysicalFile(physical);
+        if (current !== null || physical === filename || !this.legacyFiles) return current;
+
+        const legacy = await this._readPhysicalFile(filename);
+        if (legacy !== null) {
+            // Copy-on-read makes the first secured profile migration
+            // transactional while leaving the old file available as rollback.
+            await this._savePhysicalFile(physical, legacy);
+        }
+        return legacy;
+    }
+
     async listFiles() {
         try {
             const response = await fetch(`${this.apiBase}/list`);
-            return await response.json();
+            const files = await response.json();
+            if (!this.filePrefix) return files;
+
+            const logical = new Set();
+            for (const filename of files) {
+                if (this._isMachineFile(filename)) {
+                    logical.add(filename);
+                } else if (filename.startsWith(this.filePrefix)) {
+                    logical.add(filename.slice(this.filePrefix.length));
+                } else if (this.legacyFiles && !filename.startsWith('profile_') &&
+                    filename !== 'profiles_index.json') {
+                    logical.add(filename);
+                }
+            }
+            return [...logical];
         } catch (e) {
             console.error('File list error:', e);
             return [];

@@ -1,0 +1,569 @@
+import { argon2id } from 'hash-wasm';
+
+import { ProfileGate } from './ProfileGate.js';
+
+const INDEX_FILE = 'profiles_index.json';
+const BACKUP_FORMAT = 'grid-profile';
+const INDEX_VERSION = 1;
+const VAULT_VERSION = 1;
+const DEFAULT_KDF = Object.freeze({
+    algorithm: 'argon2id',
+    iterations: 3,
+    memorySize: 64 * 1024,
+    parallelism: 1,
+    hashLength: 32
+});
+
+function bytesToBase64(bytes) {
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    }
+    return btoa(binary);
+}
+
+function base64ToBytes(value) {
+    const binary = atob(value);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+    return bytes;
+}
+
+function randomBytes(length) {
+    const bytes = new Uint8Array(length);
+    crypto.getRandomValues(bytes);
+    return bytes;
+}
+
+function arrayBufferToHex(buffer) {
+    return Array.from(new Uint8Array(buffer))
+        .map((byte) => byte.toString(16).padStart(2, '0'))
+        .join('');
+}
+
+function colorFromPublicKey(publicKey) {
+    const raw = String(publicKey || '').slice(2, 8).padEnd(6, '0');
+    const channel = (offset) => (64 + (parseInt(raw.slice(offset, offset + 2), 16) % 160))
+        .toString(16).padStart(2, '0');
+    return `#${channel(0)}${channel(2)}${channel(4)}`;
+}
+
+function normalizeColor(value, fallback) {
+    return typeof value === 'string' && /^#[0-9a-f]{6}([0-9a-f]{2})?$/i.test(value)
+        ? value.toLowerCase()
+        : fallback;
+}
+
+function clone(value) {
+    return value === undefined ? undefined : JSON.parse(JSON.stringify(value));
+}
+
+function profileFile(id) {
+    return `profile_vault_${String(id).replace(/[^a-zA-Z0-9]/g, '')}.json`;
+}
+
+function profileFromDescriptor(descriptor) {
+    return {
+        id: descriptor.userId,
+        publicKey: descriptor.publicKey,
+        name: descriptor.name,
+        color: descriptor.color,
+        bio: descriptor.bio || '',
+        created: descriptor.created
+    };
+}
+
+function normalizeDescriptor(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const id = typeof raw.id === 'string' ? raw.id : '';
+    const publicKey = typeof raw.publicKey === 'string' ? raw.publicKey.toLowerCase() : '';
+    const userId = typeof raw.userId === 'string' ? raw.userId : publicKey.slice(0, 32);
+    const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 32) : '';
+    if (!/^[a-zA-Z0-9-]{8,64}$/.test(id) || !/^04[0-9a-f]{128}$/.test(publicKey) ||
+        !/^[a-zA-Z0-9-]{8,64}$/.test(userId) || !name) return null;
+    return {
+        id,
+        userId,
+        publicKey,
+        name,
+        color: normalizeColor(raw.color, colorFromPublicKey(publicKey)),
+        bio: typeof raw.bio === 'string' ? raw.bio.slice(0, 200) : '',
+        created: Number.isFinite(raw.created) ? raw.created : Date.now(),
+        lastUsed: Number.isFinite(raw.lastUsed) ? raw.lastUsed : null,
+        legacyFiles: raw.legacyFiles === true
+    };
+}
+
+function validateVault(raw) {
+    if (!raw || raw.version !== VAULT_VERSION || raw.kdf?.algorithm !== 'argon2id') return false;
+    const kdf = raw.kdf;
+    return typeof kdf.salt === 'string' && kdf.salt.length <= 128 &&
+        Number.isInteger(kdf.iterations) && kdf.iterations >= 1 && kdf.iterations <= 10 &&
+        Number.isInteger(kdf.memorySize) && kdf.memorySize >= 32 && kdf.memorySize <= 256 * 1024 &&
+        Number.isInteger(kdf.parallelism) && kdf.parallelism >= 1 && kdf.parallelism <= 8 &&
+        kdf.hashLength === 32 && raw.cipher === 'aes-256-gcm' &&
+        typeof raw.iv === 'string' && raw.iv.length <= 64 &&
+        typeof raw.ciphertext === 'string' && raw.ciphertext.length <= 1024 * 1024;
+}
+
+export class HttpProfileTransport {
+    constructor(location = window.location) {
+        const params = new URLSearchParams(location.search || '');
+        const port = params.get('serverPort') || 312;
+        this.apiBase = `http://localhost:${port}/api/storage`;
+    }
+
+    async load(filename) {
+        const response = await fetch(`${this.apiBase}/load/${encodeURIComponent(filename)}`);
+        if (response.status === 404) return null;
+        if (!response.ok) throw new Error(`Profile storage returned ${response.status}`);
+        return await response.json();
+    }
+
+    async save(filename, content) {
+        const response = await fetch(`${this.apiBase}/save`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filename, content })
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok || result.error) {
+            throw new Error(result.error || `Profile storage returned ${response.status}`);
+        }
+        return result;
+    }
+}
+
+export class ProfileManager {
+    #vaultKey = null;
+    #vaultPayload = null;
+    #runtimeIdentity = null;
+    #vaultWriteQueue = Promise.resolve();
+
+    constructor({
+        transport = null,
+        kdf = DEFAULT_KDF,
+        documentRef = globalThis.document,
+        storage = globalThis.localStorage,
+        locationRef = globalThis.location,
+        historyRef = globalThis.history
+    } = {}) {
+        this.transport = transport || new HttpProfileTransport(locationRef);
+        this.kdf = { ...DEFAULT_KDF, ...kdf };
+        this.document = documentRef;
+        this.storage = storage;
+        this.location = locationRef;
+        this.history = historyRef;
+        this.index = { version: INDEX_VERSION, lastUsedId: null, profiles: [] };
+        this.session = null;
+        this._legacy = null;
+        this.gate = new ProfileGate(this, documentRef);
+    }
+
+    async start() {
+        await this._loadIndex();
+        this._legacy = this._readLegacyProfile();
+        const action = new URLSearchParams(this.location?.search || '').get('profileAction');
+        const session = await this.gate.open({ action });
+        this._clearActionFromUrl();
+        return session;
+    }
+
+    getProfiles() {
+        return this.index.profiles.map(clone);
+    }
+
+    getLegacyProfile() {
+        return this._legacy ? clone(this._legacy.profile) : null;
+    }
+
+    getSession() {
+        return this.session ? clone(this.session) : null;
+    }
+
+    _getRuntimeIdentity() {
+        if (!this.session || !this.#runtimeIdentity) return null;
+        return {
+            keyPair: this.#runtimeIdentity.keyPair,
+            publicKeyHex: this.#runtimeIdentity.publicKeyHex,
+            publicKeyJwk: clone(this.#runtimeIdentity.publicKeyJwk)
+        };
+    }
+
+    async createProfile({ name, password, color = null }) {
+        const cleanName = String(name || '').trim().slice(0, 32);
+        this._validatePassword(password);
+        if (!cleanName) throw new Error('Enter a display name');
+
+        const identity = await this._generateIdentity();
+        const now = Date.now();
+        const descriptor = normalizeDescriptor({
+            id: crypto.randomUUID(),
+            userId: identity.publicKeyHex.slice(0, 32),
+            publicKey: identity.publicKeyHex,
+            name: cleanName,
+            color: color || colorFromPublicKey(identity.publicKeyHex),
+            created: now,
+            lastUsed: now,
+            legacyFiles: false
+        });
+        const payload = { profile: profileFromDescriptor(descriptor), identity };
+        const encrypted = await this._encryptPayload(payload, password);
+
+        await this.transport.save(profileFile(descriptor.id), encrypted.vault);
+        this.index.profiles.push(descriptor);
+        this.index.lastUsedId = descriptor.id;
+        await this._saveIndex();
+        return await this._activate(descriptor, payload, encrypted.key);
+    }
+
+    async secureLegacyProfile(password) {
+        this._validatePassword(password);
+        if (!this._legacy) throw new Error('No legacy profile is available');
+
+        const identity = clone(this._legacy.identity);
+        const legacyProfile = this._legacy.profile;
+        const publicKey = identity.publicKeyHex;
+        const now = Date.now();
+        const descriptor = normalizeDescriptor({
+            id: crypto.randomUUID(),
+            userId: legacyProfile.id || publicKey.slice(0, 32),
+            publicKey,
+            name: legacyProfile.name || `User ${publicKey.slice(0, 8)}`,
+            color: legacyProfile.color || colorFromPublicKey(publicKey),
+            bio: legacyProfile.bio || '',
+            created: legacyProfile.created || now,
+            lastUsed: now,
+            legacyFiles: true
+        });
+        const payload = { profile: profileFromDescriptor(descriptor), identity };
+        const encrypted = await this._encryptPayload(payload, password);
+
+        await this.transport.save(profileFile(descriptor.id), encrypted.vault);
+        this.index.profiles.push(descriptor);
+        this.index.lastUsedId = descriptor.id;
+        await this._saveIndex();
+
+        // Prove the on-disk vault can be opened before removing plaintext keys.
+        const verified = await this._decryptVault(encrypted.vault, password);
+        this._removeLegacySecrets();
+        this._legacy = null;
+        return await this._activate(descriptor, payload, encrypted.key, verified.runtimeIdentity);
+    }
+
+    async unlockProfile(id, password) {
+        const descriptor = this.index.profiles.find((profile) => profile.id === id);
+        if (!descriptor) throw new Error('Profile not found');
+        const vault = await this.transport.load(profileFile(id));
+        if (!validateVault(vault)) throw new Error('Profile vault is missing or damaged');
+
+        let decrypted;
+        try {
+            decrypted = await this._decryptVault(vault, password);
+        } catch {
+            throw new Error('Incorrect password or damaged profile vault');
+        }
+        if (decrypted.payload?.identity?.publicKeyHex !== descriptor.publicKey) {
+            throw new Error('Profile vault does not match this identity');
+        }
+
+        descriptor.lastUsed = Date.now();
+        this.index.lastUsedId = descriptor.id;
+        await this._saveIndex();
+        return await this._activate(
+            descriptor,
+            decrypted.payload,
+            decrypted.key,
+            decrypted.runtimeIdentity
+        );
+    }
+
+    async updateProfile(fields) {
+        if (!this.session || !this.#vaultKey || !this.#vaultPayload) return null;
+        const allowed = {};
+        if (typeof fields.name === 'string' && fields.name.trim()) {
+            allowed.name = fields.name.trim().slice(0, 32);
+        }
+        if (typeof fields.bio === 'string') allowed.bio = fields.bio.trim().slice(0, 200);
+        if (typeof fields.color === 'string') {
+            const color = normalizeColor(fields.color, null);
+            if (color) allowed.color = color;
+        }
+        const descriptor = this.index.profiles.find((profile) => profile.id === this.session.profileId);
+        if (!descriptor) return null;
+
+        Object.assign(descriptor, allowed);
+        this.#vaultPayload.profile = { ...this.#vaultPayload.profile, ...allowed };
+        this.session.profile = { ...this.session.profile, ...allowed };
+        await this._queueVaultWrite(async () => {
+            await this._writeUnlockedVault();
+            await this._saveIndex();
+        });
+        return clone(this.session.profile);
+    }
+
+    async changePassword(currentPassword, newPassword) {
+        if (!this.session || !this.#vaultPayload) throw new Error('No profile is unlocked');
+        this._validatePassword(newPassword);
+        await this._queueVaultWrite(async () => {
+            const currentVault = await this.transport.load(profileFile(this.session.profileId));
+            try {
+                await this._decryptVault(currentVault, currentPassword);
+            } catch {
+                throw new Error('Current password is incorrect');
+            }
+            const encrypted = await this._encryptPayload(this.#vaultPayload, newPassword);
+            await this.transport.save(profileFile(this.session.profileId), encrypted.vault);
+            this.#vaultKey = encrypted.key;
+        });
+        return true;
+    }
+
+    async exportCurrentProfile() {
+        if (!this.session) throw new Error('No profile is unlocked');
+        await this.#vaultWriteQueue;
+        const descriptor = this.index.profiles.find((profile) => profile.id === this.session.profileId);
+        const vault = await this.transport.load(profileFile(this.session.profileId));
+        if (!descriptor || !validateVault(vault)) throw new Error('Profile vault is unavailable');
+        return {
+            format: BACKUP_FORMAT,
+            version: 1,
+            exportedAt: Date.now(),
+            profile: clone(descriptor),
+            vault
+        };
+    }
+
+    async importProfile(backup) {
+        if (!backup || backup.format !== BACKUP_FORMAT || backup.version !== 1) {
+            throw new Error('This is not a Grid profile backup');
+        }
+        const descriptor = normalizeDescriptor(backup.profile);
+        if (!descriptor || !validateVault(backup.vault)) throw new Error('Profile backup is damaged');
+        if (this.index.profiles.some((profile) => profile.id === descriptor.id || profile.publicKey === descriptor.publicKey)) {
+            throw new Error('That identity is already on this machine');
+        }
+        descriptor.lastUsed = null;
+        descriptor.legacyFiles = false;
+        await this.transport.save(profileFile(descriptor.id), backup.vault);
+        this.index.profiles.push(descriptor);
+        await this._saveIndex();
+        return clone(descriptor);
+    }
+
+    async exitSession(action = 'switch') {
+        await this.#vaultWriteQueue;
+        if (globalThis.window?.grid?.shutdown) {
+            await globalThis.window.grid.shutdown();
+        }
+        this.session = null;
+        this.#vaultKey = null;
+        this.#vaultPayload = null;
+        this.#runtimeIdentity = null;
+        if (globalThis.window) {
+            globalThis.window.gridProfileSession = null;
+            globalThis.window.grid = null;
+        }
+
+        const url = new URL(this.location.href);
+        url.searchParams.delete('profileAction');
+        if (action === 'create') url.searchParams.set('profileAction', 'create');
+        this.location.assign(url.toString());
+    }
+
+    async _loadIndex() {
+        const saved = await this.transport.load(INDEX_FILE);
+        const profiles = Array.isArray(saved?.profiles)
+            ? saved.profiles.map(normalizeDescriptor).filter(Boolean)
+            : [];
+        this.index = {
+            version: INDEX_VERSION,
+            lastUsedId: profiles.some((profile) => profile.id === saved?.lastUsedId)
+                ? saved.lastUsedId
+                : null,
+            profiles
+        };
+    }
+
+    async _saveIndex() {
+        await this.transport.save(INDEX_FILE, this.index);
+    }
+
+    _readLegacyProfile() {
+        if (!this.storage) return null;
+        const params = new URLSearchParams(this.location?.search || '');
+        const namedProfile = params.get('profile');
+        const namespace = namedProfile ? `grid-${namedProfile}` : 'grid';
+        let identity = null;
+        let profile = null;
+        try {
+            identity = JSON.parse(this.storage.getItem(`${namespace}:identity`));
+            profile = JSON.parse(this.storage.getItem(`${namespace}:userProfile`));
+        } catch {
+            return null;
+        }
+        if (!identity?.privateKeyJwk || !identity?.publicKeyHex || !identity?.publicKeyJwk) return null;
+        if (this.index.profiles.some((entry) => entry.publicKey === identity.publicKeyHex)) return null;
+        return { namespace, identity, profile: profile || {} };
+    }
+
+    _removeLegacySecrets() {
+        if (!this._legacy?.namespace || !this.storage) return;
+        this.storage.removeItem(`${this._legacy.namespace}:identity`);
+        this.storage.removeItem(`${this._legacy.namespace}:userProfile`);
+    }
+
+    async _generateIdentity() {
+        const keyPair = await crypto.subtle.generateKey(
+            { name: 'ECDSA', namedCurve: 'P-256' },
+            true,
+            ['sign', 'verify']
+        );
+        const publicKeyRaw = await crypto.subtle.exportKey('raw', keyPair.publicKey);
+        return {
+            publicKeyHex: arrayBufferToHex(publicKeyRaw),
+            publicKeyJwk: await crypto.subtle.exportKey('jwk', keyPair.publicKey),
+            privateKeyJwk: await crypto.subtle.exportKey('jwk', keyPair.privateKey)
+        };
+    }
+
+    async _deriveVaultKey(password, kdf) {
+        const raw = await argon2id({
+            password,
+            salt: base64ToBytes(kdf.salt),
+            iterations: kdf.iterations,
+            memorySize: kdf.memorySize,
+            parallelism: kdf.parallelism,
+            hashLength: kdf.hashLength,
+            outputType: 'binary'
+        });
+        return await crypto.subtle.importKey('raw', raw, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    }
+
+    async _encryptPayload(payload, password) {
+        const salt = randomBytes(16);
+        const iv = randomBytes(12);
+        const kdf = { ...this.kdf, salt: bytesToBase64(salt) };
+        const key = await this._deriveVaultKey(password, kdf);
+        const plaintext = new TextEncoder().encode(JSON.stringify(payload));
+        const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, plaintext);
+        return {
+            key,
+            vault: {
+                version: VAULT_VERSION,
+                kdf,
+                cipher: 'aes-256-gcm',
+                iv: bytesToBase64(iv),
+                ciphertext: bytesToBase64(new Uint8Array(ciphertext))
+            }
+        };
+    }
+
+    async _decryptVault(vault, password) {
+        if (!validateVault(vault)) throw new Error('Invalid profile vault');
+        const key = await this._deriveVaultKey(password, vault.kdf);
+        const plaintext = await crypto.subtle.decrypt(
+            { name: 'AES-GCM', iv: base64ToBytes(vault.iv) },
+            key,
+            base64ToBytes(vault.ciphertext)
+        );
+        const payload = JSON.parse(new TextDecoder().decode(plaintext));
+        if (!payload?.identity?.privateKeyJwk || !payload?.profile?.publicKey) {
+            throw new Error('Invalid profile payload');
+        }
+        if (payload.profile.publicKey !== payload.identity.publicKeyHex ||
+            payload.profile.id !== payload.identity.publicKeyHex.slice(0, 32)) {
+            throw new Error('Profile does not match its identity');
+        }
+        const runtimeIdentity = await this._validateIdentityPair(payload.identity);
+        return { key, payload, runtimeIdentity };
+    }
+
+    async _validateIdentityPair(identity) {
+        const publicKey = await crypto.subtle.importKey(
+            'jwk',
+            identity.publicKeyJwk,
+            { name: 'ECDSA', namedCurve: 'P-256' },
+            true,
+            ['verify']
+        );
+        const privateKey = await crypto.subtle.importKey(
+            'jwk',
+            identity.privateKeyJwk,
+            { name: 'ECDSA', namedCurve: 'P-256' },
+            false,
+            ['sign']
+        );
+        const rawPublicKey = await crypto.subtle.exportKey('raw', publicKey);
+        if (arrayBufferToHex(rawPublicKey) !== identity.publicKeyHex) {
+            throw new Error('Identity public key does not match its fingerprint');
+        }
+        const challenge = new TextEncoder().encode('grid-profile-vault-check-v1');
+        const signature = await crypto.subtle.sign(
+            { name: 'ECDSA', hash: 'SHA-256' },
+            privateKey,
+            challenge
+        );
+        const verified = await crypto.subtle.verify(
+            { name: 'ECDSA', hash: 'SHA-256' },
+            publicKey,
+            signature,
+            challenge
+        );
+        if (!verified) throw new Error('Identity keypair does not match');
+        return {
+            keyPair: { publicKey, privateKey },
+            publicKeyHex: identity.publicKeyHex,
+            publicKeyJwk: clone(identity.publicKeyJwk)
+        };
+    }
+
+    async _activate(descriptor, payload, key, runtimeIdentity = null) {
+        this.#vaultKey = key;
+        this.#vaultPayload = clone(payload);
+        this.#runtimeIdentity = runtimeIdentity || await this._validateIdentityPair(payload.identity);
+        this.session = {
+            profileId: descriptor.id,
+            profile: clone(payload.profile),
+            legacyFiles: descriptor.legacyFiles === true,
+            unlockedAt: Date.now()
+        };
+        if (globalThis.window) globalThis.window.gridProfileSession = clone(this.session);
+        return clone(this.session);
+    }
+
+    async _writeUnlockedVault() {
+        const iv = randomBytes(12);
+        const plaintext = new TextEncoder().encode(JSON.stringify(this.#vaultPayload));
+        const ciphertext = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, this.#vaultKey, plaintext);
+        const current = await this.transport.load(profileFile(this.session.profileId));
+        if (!validateVault(current)) throw new Error('Profile vault is unavailable');
+        await this.transport.save(profileFile(this.session.profileId), {
+            ...current,
+            iv: bytesToBase64(iv),
+            ciphertext: bytesToBase64(new Uint8Array(ciphertext))
+        });
+    }
+
+    _queueVaultWrite(work) {
+        const operation = this.#vaultWriteQueue.then(work);
+        this.#vaultWriteQueue = operation.catch(() => {});
+        return operation;
+    }
+
+    _validatePassword(password) {
+        if (typeof password !== 'string' || password.length < 10) {
+            throw new Error('Use a password with at least 10 characters');
+        }
+    }
+
+    _clearActionFromUrl() {
+        if (!this.location?.href || !this.history?.replaceState) return;
+        const url = new URL(this.location.href);
+        if (!url.searchParams.has('profileAction')) return;
+        url.searchParams.delete('profileAction');
+        this.history.replaceState(null, '', url.toString());
+    }
+}
+
+export const ProfileFiles = Object.freeze({ INDEX_FILE, profileFile });

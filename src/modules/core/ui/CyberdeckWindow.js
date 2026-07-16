@@ -455,6 +455,8 @@ export class CyberdeckWindow {
         pane.appendChild(form);
 
         if (info.isSelf) {
+            pane.appendChild(this._buildSecuritySection());
+
             const hint = document.createElement('div');
             hint.className = 'cyb-hint';
             hint.textContent = 'Changes save automatically and update your avatar for everyone in the space.';
@@ -598,6 +600,145 @@ export class CyberdeckWindow {
         line.append(key, copy);
         row.appendChild(line);
         return row;
+    }
+
+    _buildSecuritySection() {
+        const section = document.createElement('section');
+        section.className = 'cyb-security';
+
+        const heading = document.createElement('div');
+        heading.className = 'cyb-security-heading';
+        heading.textContent = 'Security & recovery';
+
+        const copy = document.createElement('div');
+        copy.className = 'cyb-security-copy';
+        copy.textContent = 'Your private identity key is encrypted with your profile password. Keep an encrypted backup off this machine; it restores the identity, not worlds, messages, or files.';
+
+        const actions = document.createElement('div');
+        actions.className = 'cyb-security-actions';
+
+        const changeButton = document.createElement('button');
+        changeButton.type = 'button';
+        changeButton.className = 'cyb-btn';
+        changeButton.textContent = 'Change password';
+
+        const exportButton = document.createElement('button');
+        exportButton.type = 'button';
+        exportButton.className = 'cyb-btn';
+        exportButton.textContent = 'Export encrypted backup';
+
+        const status = document.createElement('div');
+        status.className = 'cyb-security-status';
+        status.setAttribute('role', 'status');
+
+        const changeForm = this._buildPasswordChangeForm(status, changeButton);
+        changeButton.onclick = () => {
+            const opening = changeForm.hidden;
+            changeForm.hidden = !opening;
+            changeButton.textContent = opening ? 'Cancel password change' : 'Change password';
+            status.textContent = '';
+            if (opening) changeForm.querySelector('input')?.focus();
+        };
+        exportButton.onclick = () => this._exportProfileBackup(status, exportButton);
+
+        actions.append(changeButton, exportButton);
+        section.append(heading, copy, actions, changeForm, status);
+        return section;
+    }
+
+    _buildPasswordChangeForm(status, toggleButton) {
+        const form = document.createElement('form');
+        form.className = 'cyb-password-form';
+        form.hidden = true;
+
+        const current = this._passwordInput('Current password', 'current-password');
+        const next = this._passwordInput('New password', 'new-password');
+        const confirm = this._passwordInput('Confirm new password', 'new-password');
+
+        const submit = document.createElement('button');
+        submit.type = 'submit';
+        submit.className = 'cyb-btn cyb-btn-primary';
+        submit.textContent = 'Update password';
+
+        form.append(current.row, next.row, confirm.row, submit);
+        form.addEventListener('submit', async (event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            if (next.input.value !== confirm.input.value) {
+                status.textContent = 'New passwords do not match.';
+                status.dataset.tone = 'error';
+                confirm.input.focus();
+                return;
+            }
+
+            submit.disabled = true;
+            status.textContent = 'Updating encrypted vault…';
+            status.dataset.tone = '';
+            try {
+                await this.grid.profileManager?.changePassword?.(
+                    current.input.value,
+                    next.input.value
+                );
+                form.reset();
+                form.hidden = true;
+                toggleButton.textContent = 'Change password';
+                status.textContent = 'Password updated.';
+                status.dataset.tone = 'success';
+            } catch (error) {
+                status.textContent = error?.message || 'Could not change the password.';
+                status.dataset.tone = 'error';
+            } finally {
+                submit.disabled = false;
+            }
+        });
+        form.addEventListener('keydown', (event) => event.stopPropagation());
+        return form;
+    }
+
+    _passwordInput(label, autocomplete) {
+        const row = document.createElement('label');
+        row.className = 'cyb-password-field';
+        const text = document.createElement('span');
+        text.textContent = label;
+        const input = document.createElement('input');
+        input.className = 'cyb-input';
+        input.type = 'password';
+        input.required = true;
+        input.minLength = 10;
+        input.autocomplete = autocomplete;
+        row.append(text, input);
+        return { row, input };
+    }
+
+    async _exportProfileBackup(status, button) {
+        button.disabled = true;
+        status.textContent = 'Preparing encrypted backup…';
+        status.dataset.tone = '';
+        try {
+            const backup = await this.grid.profileManager?.exportCurrentProfile?.();
+            if (!backup) throw new Error('Profile backup is unavailable');
+
+            const blob = new Blob([JSON.stringify(backup, null, 2)], {
+                type: 'application/json'
+            });
+            const url = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            const profileName = String(backup.profile?.name || 'profile')
+                .trim()
+                .replace(/[^a-zA-Z0-9_-]+/g, '-')
+                .replace(/^-|-$/g, '') || 'profile';
+            link.href = url;
+            link.download = `${profileName}.grid-profile.json`;
+            link.click();
+            URL.revokeObjectURL(url);
+            status.textContent = 'Encrypted backup exported. Import it from the profile picker.';
+            status.dataset.tone = 'success';
+        } catch (error) {
+            status.textContent = error?.message || 'Could not export the profile backup.';
+            status.dataset.tone = 'error';
+        } finally {
+            button.disabled = false;
+        }
     }
 
     // --- Avatar tab ---
@@ -1384,6 +1525,64 @@ export class CyberdeckWindow {
             .cyb-btn:disabled { opacity: 0.4; cursor: default; }
             .cyb-btn-small { padding: 3px 9px; flex-shrink: 0; }
             .cyb-btn-icon { padding: 3px 7px; font-size: 12px; line-height: 1.4; }
+            .cyb-btn-primary {
+                background: rgba(99,102,241,0.28);
+                border-color: rgba(99,102,241,0.65);
+                color: #e0e7ff;
+            }
+
+            .cyb-security {
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                margin-top: 16px;
+                padding: 12px;
+                border: 1px solid rgba(99,102,241,0.28);
+                border-radius: 9px;
+                background: rgba(99,102,241,0.07);
+            }
+            .cyb-security-heading {
+                color: #e0e7ff;
+                font-size: 12px;
+                font-weight: 700;
+                letter-spacing: 0.08em;
+                text-transform: uppercase;
+            }
+            .cyb-security-copy {
+                color: rgba(255,255,255,0.55);
+                font-size: 11px;
+                line-height: 1.5;
+            }
+            .cyb-security-actions { display: flex; flex-wrap: wrap; gap: 7px; }
+            .cyb-password-form {
+                display: grid;
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+                align-items: end;
+                gap: 7px;
+                margin-top: 2px;
+                padding-top: 9px;
+                border-top: 1px solid rgba(255,255,255,0.09);
+            }
+            .cyb-password-form[hidden] { display: none; }
+            .cyb-password-field {
+                display: flex;
+                flex-direction: column;
+                gap: 4px;
+                color: rgba(255,255,255,0.48);
+                font-size: 10px;
+            }
+            .cyb-password-field .cyb-input { min-width: 0; }
+            .cyb-security-status {
+                min-height: 1.4em;
+                color: rgba(255,255,255,0.55);
+                font-size: 11px;
+                line-height: 1.4;
+            }
+            .cyb-security-status[data-tone="error"] { color: #fca5a5; }
+            .cyb-security-status[data-tone="success"] { color: #86efac; }
+            @media (max-width: 560px) {
+                .cyb-password-form { grid-template-columns: 1fr; }
+            }
 
             .cyb-avatar-stage {
                 display: flex;

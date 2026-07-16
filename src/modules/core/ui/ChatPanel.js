@@ -252,6 +252,13 @@ export class ChatPanel {
             metaRow.className = 'chat-meta';
             metaRow.appendChild(name);
             metaRow.appendChild(time);
+            if (msg.authentication?.verified) {
+                const authentication = document.createElement('span');
+                authentication.className = 'chat-authenticated';
+                authentication.textContent = 'SIGNED';
+                authentication.title = `Verified signature from ${String(msg.authentication.signer || '').slice(0, 12)}…`;
+                metaRow.appendChild(authentication);
+            }
 
             item.appendChild(metaRow);
             item.appendChild(text);
@@ -420,6 +427,15 @@ export class ChatPanel {
             .chat-time {
                 color: rgba(255,255,255,0.35);
                 font-size: 10px;
+            }
+            .chat-authenticated {
+                padding: 1px 4px;
+                border: 1px solid rgba(74,222,128,0.28);
+                border-radius: 4px;
+                color: rgba(134,239,172,0.72);
+                font-size: 8px;
+                font-weight: 700;
+                letter-spacing: 0.08em;
             }
             .chat-text {
                 color: rgba(255,255,255,0.9);
