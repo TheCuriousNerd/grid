@@ -1340,7 +1340,16 @@ export class SpaceManager {
                 }
 
                 if (previousActiveLayer !== VISITING_LAYER) {
-                    await this.unloadLayer(previousActiveLayer);
+                    if (previousActiveLayer >= 0) {
+                        // Keep the personal runtime authoritative until the
+                        // remote snapshot has been constructed successfully.
+                        // A large ingest can finish while that construction is
+                        // awaiting async entity work, so take the same stable
+                        // flush/release path used by personal layer switches.
+                        await this._releaseLayerRuntime(previousActiveLayer);
+                    } else {
+                        await this.unloadLayer(previousActiveLayer);
+                    }
                 }
 
                 const spaceId = remapped.snapshot.spaceId || null;
