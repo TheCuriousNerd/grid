@@ -2,7 +2,7 @@
   "id": "ext.ai-dev",
   "name": "AI Dev",
   "version": "0.1.0",
-  "description": "Private in-space Codex development, review, and module sharing",
+  "description": "Private Codex conversation and embodied Grid development",
   "client": {
     "entry": "index.js"
   },

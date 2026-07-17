@@ -8,13 +8,14 @@ import { WebSocket } from 'ws';
 
 import {
     AgentHost,
-    moduleSyntaxEnvironment,
+    SPACE_TOOL_METHOD,
     normalizeNotification
 } from '../server/index.js';
 import {
     AI_DEV_PERMISSION_CONFIG,
     AI_DEV_PERMISSION_PROFILE,
-    CodexAppServerAdapter
+    CodexAppServerAdapter,
+    GRID_SPACE_DYNAMIC_TOOLS
 } from '../server/CodexAppServerAdapter.js';
 import { startServer } from '../../../../server/server.js';
 
@@ -224,23 +225,156 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
         assert.equal(params.sandbox, undefined);
         assert.equal(params.sandboxPolicy, undefined);
     }
+    assert.deepEqual(threadStart.dynamicTools, GRID_SPACE_DYNAMIC_TOOLS);
+    assert.deepEqual(
+        threadStart.dynamicTools.map((tool) => tool.name),
+        [
+            'grid_observe_space',
+            'grid_move_self',
+            'grid_spawn_primitive',
+            'grid_transform_entity',
+            'grid_rename_entity',
+            'grid_interact_entity'
+        ]
+    );
+    assert.match(threadStart.developerInstructions, /embodied as DEV/i);
     assert.ok(requests.some((entry) => entry.method === 'thread/backgroundTerminals/clean'));
     assert.ok(requests.some((entry) => entry.method === 'thread/unsubscribe'));
 });
 
-test('packaged Electron syntax checks run the child executable in Node mode', () => {
-    const electronEnv = moduleSyntaxEnvironment(
-        { HOME: '/tmp/grid-test-home', PATH: '/usr/bin' },
-        '28.3.3'
-    );
-    assert.equal(electronEnv.ELECTRON_RUN_AS_NODE, '1');
-    assert.equal(electronEnv.HOME, '/tmp/grid-test-home');
+test('Grid space tools route only to the socket controlling the owning thread', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-space-tools-'));
+    const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
+    const responses = [];
+    try {
+        const session = createHostSession(host);
+        const controller = fakeSocket();
+        const secondWindow = fakeSocket();
+        controller.aiSession = session;
+        secondWindow.aiSession = session;
+        session.sockets.add(controller);
+        session.sockets.add(secondWindow);
+        session.threads.add('thread-space');
+        host.threads.set('thread-space', {
+            id: 'thread-space',
+            sessionId: session.id,
+            activeTurnId: 'turn-space',
+            controllerSocket: controller,
+            spaceToolCallsByTurn: new Map(),
+            events: [],
+            eventBytes: 0
+        });
+        host.adapter = {
+            respond(id, result) { responses.push({ id, result }); },
+            async stop() {}
+        };
+        host.adapterReady = Promise.resolve(host.adapter);
 
-    const nodeEnv = moduleSyntaxEnvironment(
-        { HOME: '/tmp/grid-test-home', PATH: '/usr/bin' },
-        undefined
-    );
-    assert.equal(nodeEnv.ELECTRON_RUN_AS_NODE, undefined);
+        host._onAdapterRequest({
+            id: 71,
+            method: SPACE_TOOL_METHOD,
+            params: {
+                threadId: 'thread-space',
+                turnId: 'turn-space',
+                callId: 'call-space',
+                tool: 'grid_observe_space',
+                arguments: {}
+            }
+        });
+
+        const forwarded = controller.sent.find((message) => message.type === 'space/tool/request');
+        assert.ok(forwarded);
+        assert.equal(forwarded.payload.tool, 'grid_observe_space');
+        assert.equal(secondWindow.sent.some((message) => message.type === 'space/tool/request'), false);
+
+        await assert.rejects(
+            host._handleMessage(secondWindow, {
+                type: 'space/tool/respond',
+                requestId: 'forged-result',
+                payload: {
+                    requestId: forwarded.payload.requestId,
+                    success: true,
+                    result: { entities: [] }
+                }
+            }),
+            /no longer available/i
+        );
+        assert.equal(responses.length, 0);
+
+        await host._handleMessage(controller, {
+            type: 'space/tool/respond',
+            requestId: 'real-result',
+            payload: {
+                requestId: forwarded.payload.requestId,
+                success: true,
+                result: { context: { type: 'personal' }, entities: [] },
+                summary: 'Observed the active space'
+            }
+        });
+        assert.equal(responses.length, 1);
+        assert.equal(responses[0].id, 71);
+        assert.equal(responses[0].result.success, true);
+        assert.deepEqual(responses[0].result.contentItems.map((item) => item.type), ['inputText']);
+        assert.match(responses[0].result.contentItems[0].text, /"entities":\[\]/);
+        assert.equal(
+            host.threads.get('thread-space').events.some((event) => event.kind === 'space-action'),
+            true
+        );
+
+        await assert.rejects(
+            host._handleMessage(controller, {
+                type: 'space/tool/respond',
+                requestId: 'duplicate-result',
+                payload: { requestId: forwarded.payload.requestId, success: true, result: {} }
+            }),
+            /no longer available/i
+        );
+
+        host._onAdapterRequest({
+            id: 72,
+            method: SPACE_TOOL_METHOD,
+            params: {
+                threadId: 'thread-space',
+                turnId: 'turn-space',
+                tool: 'grid_run_arbitrary_javascript',
+                arguments: { source: 'danger()' }
+            }
+        });
+        assert.equal(responses.length, 2);
+        assert.equal(responses[1].result.success, false);
+        assert.match(responses[1].result.contentItems[0].text, /unsupported/i);
+    } finally {
+        await host.close();
+        await fs.rm(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('a new turn reclaims world-tool routing for the Grid window that starts it', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-controller-'));
+    const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
+    const session = createHostSession(host);
+    const originalWindow = fakeSocket();
+    const remainingWindow = fakeSocket();
+    originalWindow.aiSession = session;
+    remainingWindow.aiSession = session;
+    session.sockets.add(originalWindow);
+    session.sockets.add(remainingWindow);
+    try {
+        const started = await host._startThread(session, { mode: 'module' }, originalWindow);
+        const thread = host.threads.get(started.threadId);
+        thread.controllerSocket = null;
+
+        const turn = await host._startTurn(session, {
+            threadId: thread.id,
+            prompt: 'Continue from the remaining Grid window'
+        }, remainingWindow);
+
+        assert.ok(turn.turnId);
+        assert.equal(thread.controllerSocket, remainingWindow);
+    } finally {
+        await host.close();
+        await fs.rm(dataDir, { recursive: true, force: true });
+    }
 });
 
 test('configured pairing-code mode still requires a fresh signed profile challenge', async () => {
@@ -431,7 +565,7 @@ test('concurrent thread starts cannot bypass the per-session cap', async () => {
     }
 });
 
-test('module mode denies app-server permission expansion requests without prompting', async () => {
+test('sandbox mode denies app-server permission expansion requests without prompting', async () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-permission-denial-'));
     const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
     const session = createHostSession(host);
@@ -466,34 +600,6 @@ test('module mode denies app-server permission expansion requests without prompt
             event.turnId === 'turn-permission-1' &&
             event.approvalType === 'permissions'));
         assert.equal(thread.events.some((event) => event.kind === 'approval-requested'), false);
-    } finally {
-        await host.close();
-        await fs.rm(dataDir, { recursive: true, force: true });
-    }
-});
-
-test('workspace review refuses symlinks that escape the session workspace', async (t) => {
-    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-symlink-'));
-    const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
-    const session = createHostSession(host);
-    try {
-        const workspace = host._ensureWorkspace(session);
-        const outside = path.join(dataDir, 'outside.js');
-        await fs.writeFile(outside, 'TOP_SECRET', 'utf8');
-        try {
-            await fs.symlink(outside, path.join(workspace, 'leak.js'));
-        } catch (error) {
-            if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error?.code)) {
-                t.skip('Creating symlinks requires elevated Windows privileges');
-                return;
-            }
-            throw error;
-        }
-
-        await assert.rejects(
-            host._readWorkspaceFile(session, 'leak.js'),
-            /outside|symbolic link/i
-        );
     } finally {
         await host.close();
         await fs.rm(dataDir, { recursive: true, force: true });
@@ -637,6 +743,31 @@ test('AI Dev isolates threads, events, and approvals between capability sessions
             message.payload?.kind === 'turn-completed' &&
             message.payload?.turnId === questionTurn.value.turnId);
 
+        const spaceTurn = await alice.request('turn/start', {
+            threadId: aliceThread,
+            prompt: 'Look around this Grid space [grid-observe]'
+        });
+        assert.equal(spaceTurn.ok, true);
+        const spaceRequest = await alice.waitFor((message) =>
+            message.type === 'space/tool/request' &&
+            message.payload?.turnId === spaceTurn.value.turnId);
+        assert.equal(spaceRequest.payload.tool, 'grid_observe_space');
+        await new Promise((resolve) => setTimeout(resolve, 25));
+        assert.equal(bob.messages.some((message) =>
+            message.type === 'space/tool/request' &&
+            message.payload?.threadId === aliceThread), false);
+        const spaceResult = await alice.request('space/tool/respond', {
+            requestId: spaceRequest.payload.requestId,
+            success: true,
+            result: { context: { type: 'personal' }, entities: [] },
+            summary: 'Observed the active space'
+        });
+        assert.equal(spaceResult.ok, true);
+        await alice.waitFor((message) =>
+            message.type === 'thread/event' &&
+            message.payload?.kind === 'turn-completed' &&
+            message.payload?.turnId === spaceTurn.value.turnId);
+
         const bobThread = bobThreadResult.value.threadId;
         assert.equal(alice.messages.some((message) =>
             message.type === 'thread/event' && message.payload?.threadId === bobThread), false);
@@ -649,57 +780,38 @@ test('AI Dev isolates threads, events, and approvals between capability sessions
     }
 });
 
-test('module workspace review stays inside its sandbox and syntax check does not execute code', async () => {
-    const previousAdapter = process.env.GRID_AI_DEV_ADAPTER;
-    process.env.GRID_AI_DEV_ADAPTER = 'mock';
+test('AI Dev sandbox guidance migrates the removed review workflow without replacing user code', async () => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-workspace-'));
-    const started = await startServer(44740, dataDir);
-    const client = new AgentClient(`ws://127.0.0.1:${started.port}/api/addons/ai-dev`);
+    const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
+    const session = createHostSession(host);
     try {
-        await client.open();
-        await client.connect();
-        const files = await client.request('workspace/list');
-        assert.equal(files.ok, true);
-        assert.ok(files.value.files.some((file) => file.path === 'module.js'));
+        const workspace = host._ensureWorkspace(session);
+        const agentsPath = path.join(workspace, 'AGENTS.md');
+        const modulePath = path.join(workspace, 'module.js');
+        const readmePath = path.join(workspace, 'README.md');
         for (const reference of [
             'references/hello-grid.js',
             'references/MODULE_SYSTEM.md',
             'references/HOT_RELOAD.md'
         ]) {
-            assert.ok(files.value.files.some((file) => file.path === reference), reference);
+            assert.equal(await fs.stat(path.join(workspace, reference)).then(() => true), true);
         }
+        assert.doesNotMatch(await fs.readFile(agentsPath, 'utf8'), /review/i);
+        assert.doesNotMatch(await fs.readFile(modulePath, 'utf8'), /review/i);
+        assert.doesNotMatch(await fs.readFile(readmePath, 'utf8'), /review/i);
 
-        const reviewed = await client.request('workspace/read', { path: 'module.js' });
-        assert.equal(reviewed.ok, true);
-        assert.match(reviewed.value.source, /export default/);
-        assert.match(reviewed.value.integrity, /^sha256-[a-f0-9]{64}$/);
-
-        const checked = await client.request('workspace/test', { path: 'module.js' });
-        assert.equal(checked.ok, true);
-        assert.equal(checked.value.ok, true, checked.value.output);
-
-        const directCheck = await client.request('module/check', {
-            source: reviewed.value.source,
-            integrity: reviewed.value.integrity
-        });
-        assert.equal(directCheck.ok, true);
-        assert.equal(directCheck.value.ok, true, directCheck.value.output);
-
-        const tamperedCheck = await client.request('module/check', {
-            source: `${reviewed.value.source}\n// tampered`,
-            integrity: reviewed.value.integrity
-        });
-        assert.equal(tamperedCheck.ok, false);
-        assert.match(tamperedCheck.error.message, /integrity/i);
-
-        const traversal = await client.request('workspace/read', { path: '../profile_vault.json' });
-        assert.equal(traversal.ok, false);
-        assert.match(traversal.error.message, /outside/i);
+        await fs.appendFile(modulePath, '\n// user-authored change\n', 'utf8');
+        await fs.writeFile(
+            readmePath,
+            '# Grid AI Dev workspace\n\nReview and syntax-check `module.js` in Grid before loading it.\n',
+            'utf8'
+        );
+        session.workspace = null;
+        host._ensureWorkspace(session);
+        assert.doesNotMatch(await fs.readFile(readmePath, 'utf8'), /review/i);
+        assert.match(await fs.readFile(modulePath, 'utf8'), /user-authored change/);
     } finally {
-        await client.close();
-        await closeStarted(started);
+        await host.close();
         await fs.rm(dataDir, { recursive: true, force: true });
-        if (previousAdapter === undefined) delete process.env.GRID_AI_DEV_ADAPTER;
-        else process.env.GRID_AI_DEV_ADAPTER = previousAdapter;
     }
 });
