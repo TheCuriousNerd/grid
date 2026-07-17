@@ -1017,6 +1017,655 @@ test('local storage catalog includes managed copies, references, and broken refe
     assert.equal(byHash.get(cachedHash).inCurrentSpace, false);
 });
 
+test('missing-file catalog combines active-profile manifests and broken references by hash', async (t) => {
+    const missingHash = '1'.repeat(64);
+    const availableHash = '2'.repeat(64);
+    const brokenHash = '3'.repeat(64);
+    const templateHash = '4'.repeat(64);
+    const unknownSizeHash = '5'.repeat(64);
+    const storage = makeStorage();
+    storage.api.getBlobStats = async ({ details } = {}) => {
+        assert.equal(details, true);
+        return {
+            blobs: [{
+                hash: availableHash,
+                size: 5,
+                storageKind: 'copy',
+                available: true
+            }],
+            references: [{
+                hash: brokenHash,
+                size: 19,
+                storageKind: 'missing',
+                referenced: true,
+                available: false,
+                broken: true,
+                reason: 'source-missing',
+                sourcePath: '/private/path-must-not-leak'
+            }],
+            entries: []
+        };
+    };
+    storage.api.listFiles = async () => ['object_templates_local.json'];
+    storage.api.readFile = async (name) => name === 'object_templates_local.json'
+        ? {
+            templates: [{
+                name: 'template-map.png',
+                hash: templateHash,
+                size: 23,
+                mimeType: 'image/png'
+            }]
+        }
+        : null;
+    const duplicate = {
+        id: 'missing-live',
+        type: 'core:file',
+        data: {
+            name: 'missing.bin',
+            hash: missingHash,
+            size: 11,
+            mimeType: 'application/octet-stream',
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const available = {
+        id: 'available-live',
+        type: 'core:file',
+        data: {
+            name: 'available.txt',
+            hash: availableHash,
+            size: 5,
+            mimeType: 'text/plain',
+            state: 'local'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key',
+        entities: [duplicate, available]
+    }));
+    t.after(() => manager.destroy());
+    manager.files.set('same-missing-hash', {
+        name: 'missing-alias.bin',
+        hash: missingHash,
+        size: 11,
+        mimeType: 'application/octet-stream'
+    });
+    manager.files.set('legacy-size-missing', {
+        name: 'legacy-no-size.bin',
+        hash: unknownSizeHash,
+        mimeType: 'application/octet-stream'
+    });
+
+    const rows = await manager.listMissingFiles();
+    assert.deepEqual(new Set(rows.map((row) => row.hash)), new Set([
+        missingHash,
+        brokenHash,
+        templateHash,
+        unknownSizeHash
+    ]));
+    assert.equal(rows.filter((row) => row.hash === missingHash).length, 1,
+        'duplicate manifests collapse to one content target');
+    assert.equal(rows.some((row) => row.hash === availableHash), false);
+    const missing = rows.find((row) => row.hash === missingHash);
+    assert.equal(missing.name, 'missing-alias.bin');
+    assert.ok(missing.aliases.includes('missing.bin'));
+    assert.equal(missing.inCurrentSpace, true);
+    assert.equal(missing.currentSpaceCount, 1);
+    const broken = rows.find((row) => row.hash === brokenHash);
+    assert.deepEqual({
+        referenced: broken.referenced,
+        broken: broken.broken,
+        reason: broken.reason,
+        size: broken.size
+    }, {
+        referenced: true,
+        broken: true,
+        reason: 'source-missing',
+        size: 19
+    });
+    assert.equal(JSON.stringify(rows).includes('/private/path-must-not-leak'), false);
+    assert.equal(rows.find((row) => row.hash === templateHash).name, 'template-map.png');
+    assert.equal(rows.find((row) => row.hash === unknownSizeHash).size, null,
+        'legacy manifests preserve an unknown size instead of becoming zero-byte targets');
+});
+
+test('browser missing-file recovery size-prefilters, hashes in chunks, and restores every same-hash view', async (t) => {
+    const bytes = new Uint8Array(CHUNK_BYTES + 31);
+    for (let index = 0; index < bytes.length; index++) bytes[index] = index % 251;
+    const expectedHash = createHash('sha256').update(bytes).digest('hex');
+    const storage = makeStorage();
+    let stored = null;
+    storage.api.getBlobStats = async () => ({
+        references: [{
+            hash: expectedHash,
+            size: bytes.length,
+            storageKind: 'missing',
+            referenced: true,
+            available: false,
+            broken: true,
+            reason: 'source-changed'
+        }],
+        blobs: [],
+        entries: []
+    });
+    storage.api.listFiles = async () => [];
+    storage.api.saveBlob = async (hash, file, meta, onProgress, signal) => {
+        assert.equal(hash, expectedHash);
+        assert.equal(meta.origin, 'owned');
+        assert.match(meta.spaceKey, /^personal:/);
+        assert.equal(signal.aborted, false);
+        onProgress?.({ loaded: file.size, total: file.size });
+        stored = { hash, file, meta };
+        return true;
+    };
+
+    const first = {
+        id: 'missing-one',
+        type: 'core:file',
+        data: {
+            hash: expectedHash,
+            name: 'archive.bin',
+            size: bytes.length,
+            mimeType: 'application/octet-stream',
+            state: 'unavailable'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const second = {
+        id: 'missing-two',
+        type: 'core:file',
+        data: {
+            hash: expectedHash,
+            name: 'archive-copy.bin',
+            size: bytes.length,
+            mimeType: 'application/octet-stream',
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const grid = makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key',
+        entities: [first, second]
+    });
+    const manager = new FileManager(grid);
+    t.after(() => manager.destroy());
+    manager.files.set(first.id, { ...first.data, id: first.id });
+
+    const partialSession = 'recovery-partial-session';
+    storage.partials.set(expectedHash, {
+        total: 2,
+        size: bytes.length,
+        chunkSize: CHUNK_BYTES,
+        session: partialSession,
+        chunks: new Map([[0, new Uint8Array([1, 2, 3])]])
+    });
+    manager.persistedPartialsByHash.set(expectedHash, {
+        hash: expectedHash,
+        size: bytes.length,
+        session: partialSession,
+        state: 'paused'
+    });
+    const staleController = new AbortController();
+    const staleTransfer = {
+        requestId: 'stale-recovery-transfer',
+        fileId: first.id,
+        fileIds: [first.id, second.id],
+        hash: expectedHash,
+        provider: 'remote-owner',
+        providerPeerId: null,
+        state: 'failed',
+        error: 'provider offline',
+        size: bytes.length,
+        total: 2,
+        completedRanges: [[0, 0]],
+        receivedBytes: 3,
+        controller: staleController,
+        partialSession,
+        startedAt: Date.now(),
+        updatedAt: Date.now()
+    };
+    manager.transfersByHash.set(expectedHash, staleTransfer);
+    manager.transfers.set(staleTransfer.requestId, staleTransfer);
+    manager.autoDownloadQueue.set('queued-same-hash', {
+        fileId: 'queued-same-hash',
+        fileIds: ['queued-same-hash'],
+        hash: expectedHash,
+        state: 'queued',
+        size: bytes.length
+    });
+
+    let wrongSizeSlices = 0;
+    const wrongSize = {
+        name: 'not-a-candidate.bin',
+        size: bytes.length - 1,
+        slice() {
+            wrongSizeSlices++;
+            throw new Error('size-prefilter should skip this file');
+        }
+    };
+    const wrongBytes = new Uint8Array(bytes.length);
+    wrongBytes.fill(7);
+    const wrongBlob = new Blob([wrongBytes]);
+    const wrongCandidate = {
+        name: 'same-size-wrong-content.bin',
+        size: wrongBlob.size,
+        slice: wrongBlob.slice.bind(wrongBlob)
+    };
+    const exactBlob = new Blob([bytes]);
+    let maxSlice = 0;
+    const exact = {
+        name: 'found-archive.bin',
+        size: exactBlob.size,
+        slice(start, end) {
+            maxSlice = Math.max(maxSlice, end - start);
+            return exactBlob.slice(start, end);
+        }
+    };
+    const events = [];
+    for (const event of [
+        'missing-file-restored', 'transfer-complete',
+        'storage-changed', 'missing-files-restored'
+    ]) manager.on(event, (payload) => events.push({ event, payload }));
+
+    const result = await manager.restoreMissingFiles([
+        wrongSize,
+        wrongCandidate,
+        exact
+    ]);
+
+    assert.equal(result.state, 'complete');
+    assert.equal(result.restoredCount, 1);
+    assert.equal(result.recovered.length, 1,
+        'the window completion alias reports only verified restores');
+    assert.equal(result.matchedCount, 1);
+    assert.equal(result.candidateFiles, 2);
+    assert.equal(result.hashedFiles, 2);
+    assert.equal(wrongSizeSlices, 0);
+    assert.ok(maxSlice <= CHUNK_BYTES, `largest hash allocation was ${maxSlice}`);
+    assert.equal(stored.file, exact);
+    assert.equal(first.data.state, 'local');
+    assert.equal(second.data.state, 'local');
+    assert.deepEqual(new Set(result.restored[0].fileIds), new Set([first.id, second.id]));
+    assert.equal(grid.modules.get('core.entities').api.getAll().length, 2,
+        'recovery does not spawn a duplicate world entity');
+    assert.ok(events.some(({ event, payload }) =>
+        event === 'transfer-complete' && payload.hash === expectedHash));
+    assert.ok(events.some(({ event }) => event === 'storage-changed'));
+    assert.equal(JSON.stringify(result).includes('webkitRelativePath'), false);
+    assert.equal(staleController.signal.aborted, true);
+    assert.equal(manager.transfers.has(staleTransfer.requestId), false);
+    assert.equal(manager.transfersByHash.has(expectedHash), false);
+    assert.equal(manager.persistedPartialsByHash.has(expectedHash), false);
+    assert.equal(manager.autoDownloadQueue.has('queued-same-hash'), false);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(storage.partials.has(expectedHash), false);
+    assert.equal(manager.getTransferSnapshot(first.id), null,
+        'a recovered file no longer reports stale failed or paused transfer state');
+    manager._failTransfer(staleTransfer.requestId, 'late timeout', staleTransfer);
+    assert.equal(first.data.state, 'local',
+        'a late transfer callback cannot undo local recovery');
+});
+
+test('recovery during an awaited peer handshake cannot restart the retired transfer', async (t) => {
+    const hash = 'f'.repeat(64);
+    const storage = makeStorage();
+    const hub = new NetworkHub();
+    hub.add('provider-peer', 'provider-key');
+    const localNetwork = hub.add('local-peer', 'local-key');
+    const originalSendSigned = localNetwork.sendSignedToPeer;
+    let releaseRequest;
+    let requestStartedResolve;
+    const requestStarted = new Promise((resolve) => { requestStartedResolve = resolve; });
+    let cancellations = 0;
+    localNetwork.sendSignedToPeer = async (peerId, type, payload) => {
+        if (type === 'file-fetch-request') {
+            requestStartedResolve();
+            return await new Promise((resolve) => { releaseRequest = resolve; });
+        }
+        if (type === 'file-fetch-cancel') cancellations++;
+        return await originalSendSigned(peerId, type, payload);
+    };
+    const entity = {
+        id: 'recovered-during-handshake',
+        type: 'core:file',
+        data: {
+            hash,
+            size: 9,
+            name: 'handshake.bin',
+            owner: 'provider-key',
+            state: 'remote'
+        },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const manager = new FileManager(makeGrid({
+        network: localNetwork,
+        storage,
+        userKey: 'local-key',
+        entity
+    }));
+    t.after(() => manager.destroy());
+    let lateStarts = 0;
+    manager.on('transfer-started', () => { lateStarts++; });
+
+    const pending = manager.requestTransfer(entity.id, 'provider-key');
+    await requestStarted;
+    manager._markHashAvailable(hash, {
+        size: 9,
+        storageKind: 'reference',
+        source: 'test-recovery'
+    });
+    assert.equal(entity.data.state, 'local');
+    releaseRequest(true);
+
+    const result = await pending;
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(result, { ok: false, reason: 'cancelled' });
+    assert.equal(entity.data.state, 'local');
+    assert.equal(manager.transfersByHash.has(hash), false);
+    assert.equal(manager.transfers.size, 0);
+    assert.equal(lateStarts, 0);
+    assert.ok(cancellations >= 1);
+});
+
+test('browser missing-file recovery hashes non-empty candidates for unknown-size manifests', async (t) => {
+    const bytes = Buffer.from('non-empty legacy file without a manifest size');
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const storage = makeStorage();
+    let saved = null;
+    let saveAttempts = 0;
+    storage.api.getBlobStats = async () => ({
+        references: [{
+            hash,
+            storageKind: 'missing',
+            referenced: true,
+            available: false,
+            broken: true,
+            reason: 'source-missing'
+        }],
+        blobs: [],
+        entries: []
+    });
+    storage.api.listFiles = async () => [];
+    storage.api.saveBlob = async (savedHash, file) => {
+        saveAttempts++;
+        saved = { hash: savedHash, file };
+        return saveAttempts > 1;
+    };
+    const entity = {
+        id: 'legacy-unknown-size',
+        type: 'core:file',
+        data: { hash, name: 'legacy.bin', state: 'unavailable' },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key',
+        entity
+    }));
+    t.after(() => manager.destroy());
+    manager.files.set(entity.id, { ...entity.data, id: entity.id });
+
+    const blob = new Blob([bytes]);
+    const selected = { name: 'renamed.bin', size: blob.size, slice: blob.slice.bind(blob) };
+    const result = await manager.restoreMissingFiles([selected, selected]);
+
+    assert.equal(result.matchedCount, 1);
+    assert.equal(result.restoredCount, 1);
+    assert.equal(result.hashedFiles, 2);
+    assert.equal(result.failed.length, 0,
+        'a later successful exact copy clears the earlier storage failure for the same hash');
+    assert.equal(saveAttempts, 2);
+    assert.equal(saved.hash, hash);
+    assert.equal(saved.file, selected);
+    assert.equal(entity.data.size, bytes.length);
+    assert.equal(entity.data.state, 'local');
+});
+
+test('browser missing-file recovery aborts before storing a partially hashed file', async (t) => {
+    const bytes = new Uint8Array(CHUNK_BYTES + 1);
+    const hash = createHash('sha256').update(bytes).digest('hex');
+    const storage = makeStorage();
+    let saves = 0;
+    storage.api.getBlobStats = async () => ({
+        references: [{
+            hash,
+            size: bytes.length,
+            storageKind: 'missing',
+            referenced: true,
+            available: false,
+            broken: true
+        }],
+        entries: [],
+        blobs: []
+    });
+    storage.api.listFiles = async () => [];
+    storage.api.saveBlob = async () => { saves++; return true; };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+    manager.files.set('abort-target', {
+        hash,
+        size: bytes.length,
+        name: 'abort.bin',
+        mimeType: 'application/octet-stream'
+    });
+    const blob = new Blob([bytes]);
+    const file = { name: 'abort.bin', size: blob.size, slice: blob.slice.bind(blob) };
+    const controller = new AbortController();
+
+    await assert.rejects(manager.restoreMissingFiles([file], {
+        signal: controller.signal,
+        onProgress(progress) {
+            if (progress.phase === 'hashing' && progress.currentFileBytes > 0) controller.abort();
+        }
+    }), { name: 'AbortError' });
+    assert.equal(saves, 0);
+});
+
+test('desktop missing-file search forwards unknown sizes and publishes verified matches', async (t) => {
+    const hash = '9'.repeat(64);
+    const storage = makeStorage();
+    let startedTargets = null;
+    storage.api.getBlobStats = async () => ({
+        references: [{
+            hash,
+            size: 42,
+            storageKind: 'missing',
+            referenced: true,
+            available: false,
+            broken: true,
+            reason: 'source-missing'
+        }],
+        entries: [],
+        blobs: []
+    });
+    storage.api.listFiles = async () => [];
+    storage.api.canSearchMissingFiles = () => true;
+    storage.api.startMissingFileSearch = async (targets) => {
+        startedTargets = structuredClone(targets);
+        return { cancelled: false, jobId: 'desktop-search-job' };
+    };
+    storage.api.getMissingFileSearch = async () => ({
+        jobId: 'desktop-search-job',
+        state: 'complete',
+        scannedFiles: 12,
+        scannedDirectories: 3,
+        candidateFiles: 2,
+        hashedFiles: 1,
+        hashedBytes: 42,
+        totalTargets: 1,
+        matchedCount: 1,
+        remainingCount: 0,
+        matches: [{
+            hash,
+            size: 42,
+            storageKind: 'reference',
+            sourcePath: '/private/found.bin'
+        }]
+    });
+    storage.api.cancelMissingFileSearch = async () => true;
+    storage.api.getBlobStatus = async () => ({
+        hash,
+        size: 42,
+        storageKind: 'reference',
+        referenced: true,
+        available: true,
+        broken: false
+    });
+    const entity = {
+        id: 'desktop-missing',
+        type: 'core:file',
+        data: { hash, size: 42, name: 'found.bin', state: 'unavailable' },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key',
+        entity
+    }));
+    t.after(() => manager.destroy());
+
+    const progress = [];
+    const result = await manager.searchMissingFilesOnDesktop([{ hash, size: null }], {
+        onProgress: (snapshot) => progress.push(snapshot)
+    });
+    assert.deepEqual(startedTargets, [{ hash, size: null }]);
+    assert.equal(result.state, 'complete');
+    assert.equal(result.restoredCount, 1);
+    assert.equal(result.recovered.length, 1);
+    assert.equal(result.restored[0].storageKind, 'reference');
+    assert.equal(progress.at(-1).restoredCount, 1,
+        'the final progress snapshot includes verified restores');
+    assert.equal(entity.data.state, 'local');
+    assert.equal(JSON.stringify(result).includes('/private/found.bin'), false);
+});
+
+test('desktop missing-file search cancellation stops the native job', async (t) => {
+    const hash = '8'.repeat(64);
+    const storage = makeStorage();
+    let cancelledJob = null;
+    storage.api.canSearchMissingFiles = () => true;
+    storage.api.startMissingFileSearch = async () => ({
+        cancelled: false,
+        jobId: 'cancel-search-job'
+    });
+    storage.api.getMissingFileSearch = async () => ({
+        jobId: 'cancel-search-job',
+        state: 'scanning',
+        totalTargets: 1,
+        scannedFiles: 1,
+        matches: []
+    });
+    storage.api.cancelMissingFileSearch = async (jobId) => {
+        cancelledJob = jobId;
+        return {
+            jobId,
+            state: 'cancelled',
+            totalTargets: 1,
+            matchedCount: 1,
+            remainingCount: 0,
+            matches: [{ hash, size: 7, storageKind: 'reference' }]
+        };
+    };
+    storage.api.getBlobStatus = async () => ({
+        hash,
+        size: 7,
+        storageKind: 'reference',
+        referenced: true,
+        available: true,
+        broken: false
+    });
+    const entity = {
+        id: 'cancelled-search-match',
+        type: 'core:file',
+        data: { hash, size: 7, name: 'found-before-cancel.bin', state: 'unavailable' },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key',
+        entity
+    }));
+    t.after(() => manager.destroy());
+    const controller = new AbortController();
+    let terminal = null;
+    manager.on('missing-files-restored', (result) => { terminal = result; });
+
+    await assert.rejects(manager.searchMissingFilesOnDesktop([{ hash, size: 7 }], {
+        signal: controller.signal,
+        onProgress(progress) {
+            if (progress.state === 'scanning') controller.abort();
+        }
+    }), { name: 'AbortError' });
+    assert.equal(cancelledJob, 'cancel-search-job');
+    assert.equal(entity.data.state, 'local',
+        'matches committed before cancellation are still published locally');
+    assert.equal(terminal?.cancelled, true);
+    assert.equal(terminal?.restoredCount, 1);
+});
+
+test('desktop missing-file search publishes committed batches before reporting a later failure', async (t) => {
+    const hash = '7'.repeat(64);
+    const storage = makeStorage();
+    storage.api.canSearchMissingFiles = () => true;
+    storage.api.startMissingFileSearch = async () => ({
+        cancelled: false,
+        jobId: 'partially-failed-search'
+    });
+    storage.api.getMissingFileSearch = async () => ({
+        jobId: 'partially-failed-search',
+        state: 'failed',
+        error: 'search-root-unavailable',
+        totalTargets: 2,
+        matchedCount: 1,
+        remainingCount: 1,
+        matches: [{ hash, size: 9, storageKind: 'reference' }]
+    });
+    storage.api.cancelMissingFileSearch = async () => true;
+    storage.api.getBlobStatus = async () => ({
+        hash,
+        size: 9,
+        storageKind: 'reference',
+        referenced: true,
+        available: true,
+        broken: false
+    });
+    const entity = {
+        id: 'committed-before-failure',
+        type: 'core:file',
+        data: { hash, size: 9, name: 'partial.bin', state: 'unavailable' },
+        updateVisualState(state) { this.data.state = state; }
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key',
+        entity
+    }));
+    t.after(() => manager.destroy());
+
+    await assert.rejects(
+        manager.searchMissingFilesOnDesktop([{ hash, size: 9 }, {
+            hash: '6'.repeat(64), size: 10
+        }]),
+        (error) => error.message === 'search-root-unavailable' &&
+            error.recoveryResult?.restoredCount === 1
+    );
+    assert.equal(entity.data.state, 'local');
+});
+
 test('local file opening preserves MIME types and streams very large files', async (t) => {
     const previousWindow = globalThis.window;
     const opened = [];

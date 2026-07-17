@@ -1,6 +1,7 @@
 import { FileManager } from './FileManager.js';
 import { FileEntity } from './entities/FileEntity.js';
 import { DirectoryEntity } from './entities/DirectoryEntity.js';
+import { MissingFilesWindow } from './MissingFilesWindow.js';
 import {
     applyModelOrientationToEntity,
     isGifType,
@@ -186,6 +187,8 @@ export default {
             }
         }
         await this.manager.init();
+        this.missingFilesWindow = new MissingFilesWindow(grid);
+        this.missingFilesWindow.init();
 
         // Autoplay gets exactly one retry when a remote video's bytes become
         // available. Keep this manager-owned so live FileEntity instances can
@@ -277,6 +280,10 @@ export default {
         this.api.getDataUsageSnapshot = this.api.getDataUsageSnapshot.bind(this);
         this.api.listCurrentSpaceFiles = this.api.listCurrentSpaceFiles.bind(this);
         this.api.listLocalStorageFiles = this.api.listLocalStorageFiles.bind(this);
+        this.api.listMissingFiles = this.api.listMissingFiles.bind(this);
+        this.api.restoreMissingFiles = this.api.restoreMissingFiles.bind(this);
+        this.api.searchMissingFilesOnDesktop = this.api.searchMissingFilesOnDesktop.bind(this);
+        this.api.openMissingFileFinder = this.api.openMissingFileFinder.bind(this);
         this.api.clearOldRemoteData = this.api.clearOldRemoteData.bind(this);
         this.api.getDownloadCachePolicy = this.api.getDownloadCachePolicy.bind(this);
         this.api.getModelPreviewLimitBytes = this.api.getModelPreviewLimitBytes.bind(this);
@@ -311,6 +318,8 @@ export default {
                     }))
             }
             : null;
+        this.missingFilesWindow?.destroy?.();
+        this.missingFilesWindow = null;
         if (this._autoplayTransferComplete) {
             this.manager?.off?.('transfer-complete', this._autoplayTransferComplete);
         }
@@ -433,6 +442,22 @@ export default {
 
         async listLocalStorageFiles() {
             return await this.manager.listLocalStorageFiles();
+        },
+
+        async listMissingFiles() {
+            return await this.manager.listMissingFiles();
+        },
+
+        async restoreMissingFiles(files, options = {}) {
+            return await this.manager.restoreMissingFiles(files, options);
+        },
+
+        async searchMissingFilesOnDesktop(targets, options = {}) {
+            return await this.manager.searchMissingFilesOnDesktop(targets, options);
+        },
+
+        openMissingFileFinder() {
+            return this.missingFilesWindow?.open?.() || null;
         },
 
         async clearOldRemoteData(options = {}) {
