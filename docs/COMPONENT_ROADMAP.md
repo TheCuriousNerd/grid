@@ -26,10 +26,10 @@ source:
 Tiers are ordered by dependency: Tier 1 changes how every space looks immediately,
 Tier 2 is the infrastructure the later tiers consume.
 
-**Status:** Tiers 1-4 landed 2026-07-16 (Tier 1+2: PR #68; Tier 3+4
-stacked on it). The checked VFX/shader items below are implemented in the
-current feature source as deliberately bounded MVPs. Unchecked items are the
-remaining roadmap; they must not be inferred from a similarly named control.
+**Status:** Tiers 1-4 landed 2026-07-16 (Tier 1+2: PR #68; Tier 3+4:
+PR #70), and the bounded shader/camera-effects Tier 5 landed in PR #85 on
+2026-07-17. The checked items below are implemented on `main`. Unchecked items
+are the remaining roadmap; they must not be inferred from a similarly named control.
 The current runtime contracts and ownership model are documented in
 `docs/VFX_AND_SHADERS.md`.
 
@@ -214,6 +214,7 @@ The official Unity and Epic comparison sources are linked in
 - [ ] Form-based State Machine editor (replace raw JSON textareas)
 - [ ] Undo for component edits (UndoHistory exists; ComponentEditor bypasses it)
 - [ ] Live preview while scrubbing sliders (commit on `input` with debounce)
-- [ ] Copy/paste component + per-field reset-to-default
+- [x] Copy/paste components through a versioned in-app/system clipboard format
+- [ ] Per-field reset-to-default
 - [ ] Drag-and-drop into asset slots; click-to-pick object references
 - [ ] Selection-driven gizmo visibility (show light/volume gizmos when selected)

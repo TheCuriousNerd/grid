@@ -1,8 +1,129 @@
 # Grid Extension API
 
-This document describes the API for creating Grid extensions. Extensions can add new entity types, modify behaviors, create UI, and interact with the multiplayer system.
+This document contains two different layers:
 
-## Extension Structure
+1. **Current runtime API** — the module loader and scoped surface implemented in
+   the source today.
+2. **Historical planned API** — the larger `grid.entities`, `grid.storage`,
+   `.gridext`, sandbox, and registry design retained below for product planning.
+
+Do not copy code from the historical section into a current module without first
+checking the implementation. In particular, runtime modules do not currently
+receive top-level `grid.entities`, `grid.ui`, `grid.storage`, or `grid.network`
+facades, and manifest permissions are not an enforced security sandbox.
+
+## Current runtime API
+
+External modules are plain ES modules fetched as source and imported through a
+fresh Blob URL. They export an optional `manifest` and a default module
+definition:
+
+```javascript
+export const manifest = {
+  id: 'ext.example',
+  name: 'Example',
+  version: '1.0.0',
+  dependencies: ['core.entities', 'core.ui']
+};
+
+export default {
+  onLoad(grid, ctx) {
+    this.grid = grid;
+
+    grid.modules.get('core.ui')?.api?.showNotification?.('Example loaded');
+
+    // Scoped bus listeners are removed automatically on unload.
+    grid.modules.on('entity:removed', ({ id }) => {
+      console.log('Removed', id);
+    });
+
+    // Track returned disposers with the module context.
+    const entities = grid.modules.get('core.entities');
+    const Entity = entities.api.getEntityBaseClass();
+    class ExampleEntity extends Entity {}
+    ctx.use(entities.api.registerType('ext.example:object', ExampleEntity, {
+      owner: grid.moduleId
+    }));
+  },
+
+  onUpdate(deltaTime) {
+    // Called while the module is active.
+  },
+
+  onUnload(grid, { reloading } = {}) {
+    // Remove foreign-emitter listeners and owned world resources here.
+    // Return serializable/live state only when reloading if it should survive.
+    if (reloading) return { /* state for ctx.previousState */ };
+  }
+};
+```
+
+Install and manage a module from the in-world console:
+
+```text
+mod install /modules/hello-grid.js
+mod list
+mod reload ext.hello-grid
+mod disable ext.hello-grid
+mod enable ext.hello-grid
+mod uninstall ext.hello-grid
+```
+
+The complete executable example is
+[`public/modules/hello-grid.js`](../public/modules/hello-grid.js).
+
+### Scoped `grid` surface
+
+Modules currently receive:
+
+| Member | Purpose |
+|---|---|
+| `grid.moduleId` | The owner id assigned to the loaded module |
+| `grid.modules` | Live module lookup, tracked event bus, lifecycle/install operations |
+| `grid.hooks` | Owner-scoped hook registration |
+| `grid.ctx` / `ctx` | Tracked DOM listeners, timers, RAF, disposers, abort signal, previous state |
+| `grid.engine` | Raw engine reference; use narrowly |
+| `grid.profileManager` | Current local profile manager |
+
+Use `grid.modules.get('core.<name>')` at the moment an API is needed. Do not
+cache another module instance in a long-lived closure because dependencies can
+hot-swap.
+
+### Current lifecycle hooks
+
+- `onLoad(grid, ctx)`
+- `onReady(grid)`
+- `onUpdate(deltaTime)`
+- `onUnload(grid, { reloading })`
+- `onEnable(grid)` / `onDisable(grid)`
+- `onSpaceEnter(space)` / `onSpaceLeave(space)`
+
+Current hook points include `module:load` and `entity:spawn`. Return a transformed
+value or `null` to veto from a filter hook.
+
+### Loader constraints and trust boundary
+
+- External modules cannot use bare imports such as `import * as THREE from
+  'three'`; use runtime-provided APIs and `window.THREE` where necessary.
+- Source loaded from a URL is fetched with `cache: 'no-store'` and re-imported
+  fresh on reload.
+- The loader validates declared dependencies and versions when versions are
+  available, but it does not isolate module JavaScript or enforce the permission
+  strings in the planned manifest format below.
+- Installed external code therefore has renderer-level authority and must be
+  treated as trusted code.
+- Follow [HOT_RELOAD.md](./HOT_RELOAD.md), [WIDGET_SYSTEM.md](./WIDGET_SYSTEM.md),
+  and the registration sections of [OBJECT_COMPONENTS.md](./OBJECT_COMPONENTS.md)
+  for implemented extension patterns.
+
+---
+
+## Historical planned API design
+
+The remainder of this file is a design specification. It is useful for naming
+and product direction, but many APIs and workflows below are not implemented.
+
+### Extension Structure
 
 ```
 my-extension/

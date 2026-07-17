@@ -11,7 +11,9 @@ The repository is native ES modules (`"type": "module"`). The main runtime stack
 - Read the implementation before assuming an older guide is current.
 - `docs/HOT_RELOAD.md` documents the module behavior that is implemented today.
 - `docs/MODULE_SYSTEM.md` is the larger module specification and contains aspirational behavior as well as implemented behavior.
-- `docs/PERMISSIONS.md` and `docs/EXTENSION_API.md` are the detailed permission and extension references.
+- `docs/PERMISSIONS.md` and `docs/EXTENSION_API.md` now separate current runtime
+  behavior from the larger historical design. Do not treat their planned
+  capability catalog or top-level `grid.*` facades as implemented APIs.
 - Do not commit `grid_data/`; it contains per-install identities, spaces, permissions, and blobs.
 
 ## Commands
@@ -26,6 +28,18 @@ npm run electron        # Vite + Electron + embedded server; renderer HMR enable
 npm run mvp             # Electron with DEV_LOCAL_DATA=true (repo-local grid_data)
 
 npm run smoke:test      # Deterministic server/WebSocket smoke suite
+npm run test:console    # Console manager lifecycle
+npm run test:minimap    # Minimap and Space Map
+npm run test:widgets    # Widget manager and FPS widget
+npm run test:windows    # Managed windows
+npm run test:objects    # Objects menu/world editing paths
+npm run test:files      # File manager
+npm run test:storage    # Large files, Electron references, blob GC
+npm run test:spaces     # Named world saves and space persistence
+npm run test:components # Component/logic/visual/VFX/model suites
+npm run test:input      # Input controller
+npm run test:profiles   # Profile vault and signed chat
+npm run test:templates  # Object templates
 npm run build           # Browser bundle in dist/, including PDF runtime assets
 npm run preview         # Preview dist/; run the backend separately for full features
 npm run build:mac       # macOS package in dist-electron/
@@ -33,7 +47,12 @@ npm run build:win       # 32-bit Windows portable build in dist-electron/
 npm run build:all       # macOS, then Windows
 ```
 
-There is no lint script or broad unit-test suite. For most code changes, run `npm run build` and `npm run smoke:test`, then exercise the affected UI in the browser or Electron. `npm run mvp` uses the packaged/static HTTP path, so keep `dist/` current with `npm run build` when testing that mode.
+There is no lint script or single catch-all test command. Run the focused script
+for the changed surface plus `npm run build` and/or `npm run smoke:test` as the
+verification matrix requires, then exercise affected UI in the browser or
+Electron. Some tests are not wired into a package script; inspect
+`test/*.test.mjs` for adjacent coverage. `npm run mvp` uses the packaged/static
+HTTP path, so keep `dist/` current with `npm run build` when testing that mode.
 
 ## Runtime Topology and Data
 
@@ -41,6 +60,10 @@ There is no lint script or broad unit-test suite. For most code changes, run `np
 - `src/core/Engine.js` loads core modules in dependency order, loads installed external modules, restores the startup space, and starts the update loop.
 - Browser development normally uses Vite on 5173 and `server/server.js` on 312.
 - Electron starts the backend itself. Development loads Vite over HTTP; the packaged/static path serves `dist/` from the backend and loads `http://localhost:<port>/index.html`.
+- Electron keeps `sandbox: true`, `contextIsolation: true`, and
+  `nodeIntegration: false`. The preload bridge grants narrow, user-initiated
+  local-file-reference authority; do not expose raw filesystem paths or widen
+  the renderer's Node access.
 - Do not change the packaged app back to `file://`. Workers, blob workers, and the PDF WASM/font assets require an HTTP origin.
 - The backend tries port 312 and increments if it is occupied. Electron passes the selected port in `?serverPort=`.
 - Query parameters support local multi-client testing: `profile`, `serverHost`, `serverPort`, and `serverProtocol=ws|wss`. `profile` isolates localStorage identity/preferences on one browser origin.
@@ -77,6 +100,7 @@ src/
     ├── spaces/                     Personal layers, plaza, parties, persistence
     ├── presence/                   Avatars and colocated presence
     ├── files/                      File entities, blobs, transfer, media controls
+    ├── components/                 Object/space component registry and runtime
     ├── inventory/                  Per-user file/folder stash window, world drag in/out
     ├── voice/                      WebRTC voice, VAD, spatial audio
     └── console/                    In-world console and module commands
@@ -87,6 +111,7 @@ server/p2p.js                       UDP discovery and inter-server mesh
 vite.config.js                      Build config and PDF runtime asset copying
 public/modules/hello-grid.js        Working external-module example
 scripts/smoke-test.mjs              Server/network smoke checks
+test/                               Focused Node test suites
 docs/                               Architecture and feature documentation
 ```
 
@@ -100,7 +125,11 @@ High-change UI files deserve special attention:
 
 ## Module System and Hot Reload
 
-Core load order is defined explicitly in `Engine.js`: foundation (`storage`, `crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`, `ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`, `presence`), files, voice, then installed external modules. Do not reorder it casually.
+Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
+`crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`,
+`ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`,
+`presence`), creator/content systems (`files`, `components`, `inventory`), voice,
+then installed external modules. Do not reorder it casually.
 
 Supported lifecycle hooks are:
 
@@ -123,7 +152,10 @@ Every new or changed module must survive its own reload and reloads of its depen
 4. Make `onLoad` re-runnable. Runtime reload may reuse the definition object; Vite HMR may supply a fresh one.
 5. For reloads, return live state from `onUnload(..., { reloading: true })` and restore it from `ctx.previousState`. For a real unload, destroy resources and world objects.
 6. Guard asynchronous work with `ctx.signal` or a destroyed flag so a dead instance cannot mutate the replacement.
-7. Shared registries must tag registrations by owner, purge unloaded owners, and carry foreign registrations across their own reload. Entity types, commands, keybindings, network listeners, and window kinds already use this pattern.
+7. Shared registries must tag registrations by owner, purge unloaded owners,
+   and carry foreign registrations across their own reload. Entity types,
+   component/behavior definitions, commands, keybindings, network listeners,
+   window kinds, and widget kinds already use this pattern.
 8. Never make an irreversible global patch. Store and restore the original value on unload.
 
 The manager serializes lifecycle work at frame boundaries, rolls back failed reloads, validates manifest dependencies, and disables a module after five consecutive `onUpdate` failures. Lifecycle events include `module:loaded`, `module:before-unload`, `module:unloaded`, `module:reloaded`, `module:enabled`, `module:disabled`, `module:error`, and `modules:ready`.
@@ -147,7 +179,8 @@ Before shipping module changes, reload the changed module twice and reload `core
 
 `Entity` is the base world object and owns position, Euler rotation, scale, `data`, a Three.js object, optional name tag, update behavior, and cleanup. Registered types currently include:
 
-- `core:cube`, `core:sphere`, `core:pyramid`, `core:window`
+- `core:cube`, `core:sphere`, `core:pyramid`, `core:cylinder`, `core:plane`,
+  `core:capsule`, `core:torus`, `core:window`
 - `core:avatar`
 - `core:file`, `core:directory`
 
@@ -238,7 +271,9 @@ Blob hashes are lowercase SHA-256 and uploads are verified. Serve blobs relative
 
 WebSocket clients identify before joining the roster. Broadcasts skip unidentified, hidden, and P2P sockets. P2P sockets are tagged `isP2P` and must never re-enter client fan-out, or servers create a broadcast storm. Mesh messages use deduplication, and recent-connection persistence is debounced. Preserve those boundaries when adding message types.
 
-`startServer(preferredPort, dataDir, staticDir)` resolves to `{ server, port, wss, getP2P }`; tests should close upgraded WebSocket/P2P resources as well as the HTTP server when they create them.
+`startServer(preferredPort, dataDir, staticDir)` resolves to `{ server, port, wss,
+getP2P, createFileReferenceToken }`; tests should close upgraded WebSocket/P2P
+resources as well as the HTTP server when they create them.
 
 ## Default Controls
 
@@ -247,7 +282,8 @@ Bindings are user-rebindable; register actions through `core.input` rather than 
 - W/A/S/D: move; Space: up; Left Ctrl or Z: down; Left Shift: sprint
 - Q/E: rotate; right-drag: look
 - Escape: main menu/cancel active interaction; profile switch, create, and lock live in the menu
-- M: Space Map; O: Objects; N: Network; H: Help; backquote: console
+- M: Space Map; O: Objects; I: Inventory; C: Cyberdeck; F: Friends; N: Network;
+  H: Help; backquote: console
 - Ctrl/Cmd+Z: undo; Ctrl/Cmd+Shift+Z or Ctrl+Y: redo; Ctrl/Cmd+D: duplicate
 - Shift during transforms: snap; 1/2/3 during free transform: move/rotate/scale
 
@@ -264,7 +300,9 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Module lifecycle/registry | Reload self plus `core.network`, `core.ui`, `core.scene`, `core.entities`; unload and disable/enable |
 | Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
 | Managed window | Desktop drag/resize/scroll, place in 3D, wheel, resize, retract, persistence reload |
+| Managed widget | `npm run test:widgets`; dock/free drag, movement lock, persistence, UI reload |
 | Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, cleanup |
+| Components/templates/VFX | `npm run test:components` and/or `npm run test:templates`; edit, persist/reload, duplicate, sync, cleanup |
 | PDF or Electron loading | `npm run build`; packaged/static HTTP path; real image-bearing PDF and fallback |
 | Multiplayer/permissions | At least two isolated profiles; owner and visitor behavior; reconnect/reload |
 | Profiles/identity/chat signing | Create, wrong-password rejection, unlock, switch/lock, password change, backup/import, legacy migration, and signed-message reload |
@@ -276,3 +314,15 @@ The automated smoke suite covers server boot, peer discovery, room broadcast, di
 - PR #23 added runtime hot loading, module contexts, hook ownership, dependency checks, HMR, state carry-over, and fault isolation. New code must follow the hot-reload rules above.
 - PR #24 added the in-space PDF/text viewer, HTTP-served packaged app, bundled PDF runtime assets, placed-window scrolling, and placed-window resize. Do not regress the HTTP origin or CSS3D/window input workarounds.
 - PRs #19-#22 expanded transform history, media playback, Help navigation, and general window scrolling. New interactions should participate in undo/redo, and new panels should use `WindowManager`.
+- PRs #49-#73 added the component runtime, object templates/hierarchy, richer
+  media/model/environment/logic components, creator controls, and space/user
+  components. Preserve component IDs/versions, asset manifests, owner-aware
+  registries, permission-aware commits, and reload-safe runtime reconciliation.
+- PRs #74 and #77 added encrypted full profiles and passwordless guests. Keep
+  public profile descriptors separate from identity vault secrets, keep profile
+  document/localStorage namespaces isolated, and preserve migration/upgrade
+  recovery semantics.
+- PRs #84-#85 hardened cross-profile blob GC and added bounded particle,
+  material-shader, and camera-effect systems. GC must consider every local
+  profile and fail closed; custom shaders remain default-off, opt-in, bounded
+  renderer inputs rather than general script execution.
