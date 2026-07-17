@@ -10,6 +10,7 @@ import os from 'os'; // Added for os.tmpdir()
 import crypto from 'crypto';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
+import { createAddonHost } from './addons.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR_LOCK_FILE = '.grid-server.lock';
@@ -194,7 +195,7 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
     }
 }
 
-function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLock) {
+async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLock) {
     const app = express();
 
     const isLoopbackAddress = (address = '') => (
@@ -210,7 +211,6 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
             return false;
         }
     };
-
     // Storage contains private local bytes. Browser access is limited to the
     // local Grid renderer; server-to-server mesh traffic uses WebSockets and
     // does not need these HTTP routes. This also makes CORS preflights stop an
@@ -2752,6 +2752,19 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
         });
     });
 
+    // Server-capable external modules are discovered as self-contained add-on
+    // packages. Each package owns an exact, reserved /api/addons/<slug> route;
+    // its server entry activates on the first trusted runtime connection by
+    // default. Add-on sockets never enter the renderer roster, broadcast
+    // fan-out, heartbeat, or P2P mesh.
+    const addonHost = await createAddonHost({
+        staticDir,
+        dataDir: DATA_DIR,
+        repoDir: process.cwd(),
+        isLoopbackAddress,
+        isTrustedBrowserOrigin
+    });
+
     // WebSocket Server
     const wss = new WebSocketServer({
         noServer: true,
@@ -2822,6 +2835,11 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
             });
 
             server.on('upgrade', (request, socket, head) => {
+                try { new URL(request.url || '/', 'http://localhost'); } catch {
+                    socket.destroy();
+                    return;
+                }
+                if (addonHost.handleUpgrade(request, socket, head)) return;
                 const isP2P = request.headers['x-grid-p2p'] === 'true';
 
                 wss.handleUpgrade(request, socket, head, (ws) => {
@@ -2851,12 +2869,43 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
             server.listen(port, () => {
                 console.log(`Grid Server running on port ${port}`);
                 console.log(`Storage backend: ${DATA_DIR}`);
+                let resolveCloseCleanup;
+                const closeCleanup = new Promise((resolve) => {
+                    resolveCloseCleanup = resolve;
+                });
                 server.once('close', () => {
                     stopP2P();
                     stopReferenceState();
                     flushPartialCheckpoints();
-                    releaseDataDirLock();
+                    void addonHost.close().finally(() => {
+                        // Add-ons may own child processes and private state in
+                        // the same data directory. Do not release the lock
+                        // until their async shutdown is actually complete.
+                        releaseDataDirLock();
+                        resolveCloseCleanup();
+                    });
                 });
+
+                // Preserve Node's familiar server.close(callback) surface,
+                // but make its callback mean the whole Grid server is closed,
+                // including server add-ons and their child processes.
+                const closeHttpServer = server.close.bind(server);
+                let gracefulClose = null;
+                server.close = (callback) => {
+                    if (!gracefulClose) {
+                        gracefulClose = (async () => {
+                            await addonHost.close();
+                            await new Promise((resolve, reject) => {
+                                closeHttpServer((error) => error ? reject(error) : resolve());
+                            });
+                            await closeCleanup;
+                        })();
+                    }
+                    if (typeof callback === 'function') {
+                        gracefulClose.then(() => callback(), (error) => callback(error));
+                    }
+                    return server;
+                };
 
                 // Start P2P Manager once port is confirmed (unless disabled for tests/tools)
                 if (process.env.GRID_DISABLE_P2P === 'true') {
@@ -2941,6 +2990,7 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
                     port,
                     wss,
                     getP2P: () => p2pManager,
+                    addonHost,
                     createFileReferenceToken,
                     startMissingFileSearch,
                     cancelMissingFileSearch
@@ -3232,7 +3282,22 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
     // For minimal diff, let's just use a new name and update calls.
     const broadcast = (msg, sourceWs) => connectionBroadcast(msg, sourceWs, false);
 
-    return tryListen(preferredPort);
+    return tryListen(preferredPort).catch(async (error) => {
+        // A failed bind happens after add-on discovery and after the Grid WSS
+        // heartbeat has been created. Tear both down here so callers can
+        // retry cleanly without leaking child processes, intervals, or the
+        // data-directory lock.
+        clearInterval(interval);
+        stopP2P();
+        stopReferenceState();
+        flushPartialCheckpoints();
+        for (const socket of wss.clients) {
+            try { socket.terminate(); } catch {}
+        }
+        await addonHost.close();
+        releaseDataDirLock();
+        throw error;
+    });
 }
 
 // Auto-start if run directly

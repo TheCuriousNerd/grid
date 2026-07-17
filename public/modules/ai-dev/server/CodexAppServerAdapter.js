@@ -1,0 +1,482 @@
+import { EventEmitter } from 'events';
+import { spawn } from 'child_process';
+import fs from 'fs';
+
+const MAX_PROTOCOL_LINE_BYTES = 2 * 1024 * 1024;
+const MAX_STDERR_BYTES = 256 * 1024;
+const DEFAULT_REQUEST_TIMEOUT_MS = 45_000;
+const AI_DEV_PERMISSION_PROFILE = 'grid_ai_dev_restricted';
+// Inject a process-local named profile instead of mutating the user's Codex
+// config. Unlike legacy workspace-write, this profile does not grant a
+// root-wide read capability: it exposes only Codex's minimal platform runtime
+// plus the runtime workspace root selected for each thread. Network remains
+// disabled. The app-server validates and materializes this profile itself.
+const AI_DEV_PERMISSION_CONFIG =
+    'permissions.grid_ai_dev_restricted={' +
+    'description="Grid AI Dev isolated workspace",' +
+    'filesystem={":minimal"="read",":workspace_roots"={"."="write"}},' +
+    'network={enabled=false}' +
+    '}';
+
+function minimalChildEnvironment(source = process.env) {
+    const allowed = [
+        'HOME', 'CODEX_HOME', 'PATH', 'LANG', 'LC_ALL', 'LC_CTYPE',
+        'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'WINDIR', 'USERPROFILE'
+    ];
+    const env = {};
+    for (const key of allowed) {
+        if (typeof source[key] === 'string' && source[key]) env[key] = source[key];
+    }
+    env.NO_COLOR = '1';
+    return env;
+}
+
+function boundedText(value, limit = 128 * 1024) {
+    if (typeof value !== 'string') return '';
+    return value.length > limit ? `${value.slice(0, limit)}\n… output truncated by Grid …` : value;
+}
+
+function spawnAndCollect(command, args, { env, timeoutMs = 4_000 } = {}) {
+    return new Promise((resolve) => {
+        let settled = false;
+        let stdout = '';
+        let stderr = '';
+        let child;
+        const finish = (result) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(result);
+        };
+        try {
+            child = spawn(command, args, {
+                shell: false,
+                stdio: ['ignore', 'pipe', 'pipe'],
+                env: env || minimalChildEnvironment()
+            });
+        } catch (error) {
+            resolve({ ok: false, error });
+            return;
+        }
+        const timer = setTimeout(() => {
+            try { child.kill('SIGKILL'); } catch { /* already exited */ }
+            finish({ ok: false, error: new Error('Codex binary check timed out') });
+        }, timeoutMs);
+        timer.unref?.();
+        child.stdout.on('data', (chunk) => {
+            if (stdout.length < 32_768) stdout += chunk.toString('utf8');
+        });
+        child.stderr.on('data', (chunk) => {
+            if (stderr.length < 32_768) stderr += chunk.toString('utf8');
+        });
+        child.once('error', (error) => finish({ ok: false, error }));
+        child.once('exit', (code, signal) => finish({
+            ok: code === 0,
+            code,
+            signal,
+            stdout: boundedText(stdout, 32_768),
+            stderr: boundedText(stderr, 32_768)
+        }));
+    });
+}
+
+export class CodexAppServerAdapter extends EventEmitter {
+    constructor({ codexBin = process.env.GRID_CODEX_BIN || null } = {}) {
+        super();
+        this.configuredBin = codexBin;
+        this.binary = null;
+        this.version = null;
+        this.child = null;
+        this.ready = null;
+        this.stopping = false;
+        this.nextRequestId = 1;
+        this.pending = new Map();
+        this.stdoutBuffer = '';
+        this.stderrBuffer = '';
+        this.permissionProfileId = null;
+    }
+
+    async start() {
+        if (this.ready) return await this.ready;
+        this.ready = this._start();
+        try {
+            return await this.ready;
+        } catch (error) {
+            this.ready = null;
+            throw error;
+        }
+    }
+
+    async _start() {
+        const { binary, version } = await this._resolveBinary();
+        this.binary = binary;
+        this.version = version;
+        this.stopping = false;
+        // A failed or interrupted previous start must not poison the next
+        // newline-delimited protocol session with partial bytes.
+        this.stdoutBuffer = '';
+        this.stderrBuffer = '';
+
+        const child = spawn(binary, [
+            '-c', AI_DEV_PERMISSION_CONFIG,
+            'app-server', '--stdio'
+        ], {
+            shell: false,
+            stdio: ['pipe', 'pipe', 'pipe'],
+            env: minimalChildEnvironment()
+        });
+        this.child = child;
+        child.stdout.setEncoding('utf8');
+        child.stderr.setEncoding('utf8');
+        child.stdout.on('data', (chunk) => this._onStdout(chunk));
+        child.stderr.on('data', (chunk) => this._onStderr(chunk));
+        child.once('error', (error) => this._onExit(error));
+        child.once('exit', (code, signal) => {
+            this._onExit(new Error(
+                this.stopping
+                    ? 'Codex app-server stopped'
+                    : `Codex app-server exited (${signal || code})`
+            ));
+        });
+
+        await this.request('initialize', {
+            clientInfo: {
+                name: 'grid_ai_dev',
+                title: 'Grid AI Dev',
+                version: '0.1.0'
+            },
+            capabilities: { experimentalApi: true }
+        }, 15_000, { skipStart: true });
+        this.notify('initialized', {});
+
+        // Restricted-read profiles and runtime workspace roots are the current
+        // app-server security API. Fail closed when the installed Codex is too
+        // old, an administrator disallows the profile, or configuration
+        // materialization does not expose the exact injected profile.
+        let catalog;
+        try {
+            catalog = await this.request('permissionProfile/list', {
+                cwd: process.cwd(),
+                limit: 100
+            }, 15_000, { skipStart: true });
+        } catch (error) {
+            throw new Error(
+                `This Codex version cannot enforce AI Dev's restricted-read profile: ${error.message}`
+            );
+        }
+        const profile = (catalog?.data || []).find(
+            (candidate) => candidate?.id === AI_DEV_PERMISSION_PROFILE
+        );
+        if (!profile?.allowed) {
+            throw new Error(
+                'Codex did not allow AI Dev\'s restricted-read permission profile'
+            );
+        }
+        this.permissionProfileId = AI_DEV_PERMISSION_PROFILE;
+        return { binary, version };
+    }
+
+    async _resolveBinary() {
+        const candidates = [];
+        if (this.configuredBin) candidates.push(this.configuredBin);
+        // Validate PATH instead of trusting command -v: an npm wrapper may be
+        // installed while its platform package is absent.
+        candidates.push('codex');
+        if (process.platform === 'darwin') {
+            candidates.push('/Applications/Codex.app/Contents/Resources/codex');
+        }
+
+        const seen = new Set();
+        const failures = [];
+        for (const candidate of candidates) {
+            if (!candidate || seen.has(candidate)) continue;
+            seen.add(candidate);
+            if (candidate.includes('/') && !fs.existsSync(candidate)) {
+                failures.push(`${candidate}: not found`);
+                continue;
+            }
+            const result = await spawnAndCollect(candidate, ['--version']);
+            if (result.ok) {
+                return {
+                    binary: candidate,
+                    version: (result.stdout || result.stderr || '').trim() || 'unknown'
+                };
+            }
+            failures.push(`${candidate}: ${result.error?.message || result.stderr || `exit ${result.code}`}`);
+        }
+        throw new Error(
+            'Could not start Codex. Set GRID_CODEX_BIN to a working Codex CLI. ' +
+            failures.join('; ')
+        );
+    }
+
+    _onStdout(chunk) {
+        this.stdoutBuffer += chunk;
+        if (Buffer.byteLength(this.stdoutBuffer, 'utf8') > MAX_PROTOCOL_LINE_BYTES * 2) {
+            this._protocolFailure(new Error('Codex app-server protocol buffer exceeded its limit'));
+            return;
+        }
+        while (true) {
+            const newline = this.stdoutBuffer.indexOf('\n');
+            if (newline < 0) break;
+            const line = this.stdoutBuffer.slice(0, newline).trim();
+            this.stdoutBuffer = this.stdoutBuffer.slice(newline + 1);
+            if (!line) continue;
+            if (Buffer.byteLength(line, 'utf8') > MAX_PROTOCOL_LINE_BYTES) {
+                this._protocolFailure(new Error('Codex app-server sent an oversized protocol message'));
+                return;
+            }
+            let message;
+            try {
+                message = JSON.parse(line);
+            } catch {
+                this._protocolFailure(new Error('Codex app-server sent malformed JSON'));
+                return;
+            }
+            this._onMessage(message);
+        }
+    }
+
+    _onStderr(chunk) {
+        if (this.stderrBuffer.length < MAX_STDERR_BYTES) {
+            this.stderrBuffer += chunk;
+            if (this.stderrBuffer.length > MAX_STDERR_BYTES) {
+                this.stderrBuffer = this.stderrBuffer.slice(-MAX_STDERR_BYTES);
+            }
+        }
+    }
+
+    _onMessage(message) {
+        if (Object.prototype.hasOwnProperty.call(message, 'id') && !message.method) {
+            const pending = this.pending.get(String(message.id));
+            if (!pending) return;
+            this.pending.delete(String(message.id));
+            clearTimeout(pending.timer);
+            if (message.error) {
+                const error = new Error(message.error.message || 'Codex request failed');
+                error.code = message.error.code;
+                error.data = message.error.data;
+                pending.reject(error);
+            } else {
+                pending.resolve(message.result);
+            }
+            return;
+        }
+
+        if (message.method && Object.prototype.hasOwnProperty.call(message, 'id')) {
+            this.emit('server-request', {
+                id: message.id,
+                method: message.method,
+                params: message.params || {}
+            });
+            return;
+        }
+
+        if (message.method) {
+            this.emit('notification', {
+                method: message.method,
+                params: message.params || {}
+            });
+        }
+    }
+
+    _protocolFailure(error) {
+        this.emit('error', error);
+        try { this.child?.kill('SIGKILL'); } catch { /* already exited */ }
+    }
+
+    _onExit(error) {
+        const child = this.child;
+        if (!child) return;
+        this.child = null;
+        this.ready = null;
+        for (const pending of this.pending.values()) {
+            clearTimeout(pending.timer);
+            pending.reject(error);
+        }
+        this.pending.clear();
+        if (!this.stopping) this.emit('error', error);
+    }
+
+    async request(method, params = {}, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, { skipStart = false } = {}) {
+        if (!skipStart) await this.start();
+        if (!this.child?.stdin?.writable) throw new Error('Codex app-server is not running');
+        const id = this.nextRequestId++;
+        return await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.pending.delete(String(id));
+                reject(new Error(`Codex request timed out: ${method}`));
+            }, timeoutMs);
+            timer.unref?.();
+            this.pending.set(String(id), { resolve, reject, timer, method });
+            this.child.stdin.write(`${JSON.stringify({ id, method, params })}\n`, (error) => {
+                if (!error) return;
+                const pending = this.pending.get(String(id));
+                if (!pending) return;
+                this.pending.delete(String(id));
+                clearTimeout(timer);
+                reject(error);
+            });
+        });
+    }
+
+    notify(method, params = {}) {
+        if (!this.child?.stdin?.writable) return false;
+        this.child.stdin.write(`${JSON.stringify({ method, params })}\n`);
+        return true;
+    }
+
+    respond(id, result = null, error = null) {
+        if (!this.child?.stdin?.writable) return false;
+        const message = error
+            ? { id, error: { code: error.code || -32603, message: error.message || 'Request denied' } }
+            : { id, result };
+        this.child.stdin.write(`${JSON.stringify(message)}\n`);
+        return true;
+    }
+
+    async getStatus() {
+        const result = await this.request('account/read', { refreshToken: false });
+        return {
+            authenticated: !!result?.account,
+            accountType: result?.account?.type || null,
+            planType: result?.account?.planType || null,
+            requiresOpenaiAuth: result?.requiresOpenaiAuth === true,
+            adapter: 'codex',
+            version: this.version
+        };
+    }
+
+    async startLogin({ deviceCode = false } = {}) {
+        const params = deviceCode
+            ? { type: 'chatgptDeviceCode' }
+            : { type: 'chatgpt', useHostedLoginSuccessPage: true, appBrand: 'codex' };
+        const result = await this.request('account/login/start', params, 30_000);
+        return {
+            type: result?.type || params.type,
+            loginId: result?.loginId || null,
+            authUrl: result?.authUrl || null,
+            verificationUrl: result?.verificationUrl || null,
+            userCode: result?.userCode || null
+        };
+    }
+
+    async cancelLogin(loginId) {
+        await this.request('account/login/cancel', { loginId });
+        return { cancelled: true };
+    }
+
+    async logout() {
+        await this.request('account/logout', {});
+        return { loggedOut: true };
+    }
+
+    async listModels() {
+        const result = await this.request('model/list', {});
+        const models = Array.isArray(result?.data)
+            ? result.data
+            : Array.isArray(result?.models)
+                ? result.models
+                : Array.isArray(result)
+                    ? result
+                    : [];
+        return models.slice(0, 100).map((model) => ({
+            id: model.id || model.model || model.slug || null,
+            displayName: model.displayName || model.name || model.id || model.slug || null,
+            description: boundedText(model.description || '', 2_000),
+            isDefault: model.isDefault === true || model.default === true,
+            defaultReasoningEffort: model.defaultReasoningEffort || model.defaultEffort || null,
+            supportedReasoningEfforts: (
+                model.supportedReasoningEfforts || model.reasoningEfforts || []
+            ).map((entry) => typeof entry === 'string' ? entry : entry?.effort).filter(Boolean)
+        })).filter((model) => model.id);
+    }
+
+    async startThread({ cwd, model = null, mode = 'module' } = {}) {
+        if (!this.permissionProfileId) {
+            throw new Error('AI Dev restricted-read permissions are unavailable');
+        }
+        const params = {
+            cwd,
+            approvalPolicy: 'on-request',
+            approvalsReviewer: 'user',
+            permissions: this.permissionProfileId,
+            runtimeWorkspaceRoots: [cwd],
+            ephemeral: true,
+            developerInstructions: mode === 'module'
+                ? 'Work only in this dedicated Grid external-module workspace. Keep candidates self-contained, hot-reload safe, and reviewable. Do not execute generated modules; Grid handles review and loading separately.'
+                : 'Work only inside this Grid checkout. Prefer focused tests and preserve local-first, hot-reload, persistence, permission, and renderer-isolation boundaries.'
+        };
+        if (model) params.model = model;
+        const result = await this.request('thread/start', params);
+        return {
+            threadId: result?.thread?.id || result?.threadId || result?.id,
+            model: result?.model || result?.thread?.model || model,
+            effort: result?.reasoningEffort || result?.effort || null,
+            mode
+        };
+    }
+
+    async startTurn({ threadId, prompt, cwd, model = null, effort = null } = {}) {
+        if (!this.permissionProfileId) {
+            throw new Error('AI Dev restricted-read permissions are unavailable');
+        }
+        const params = {
+            threadId,
+            input: [{ type: 'text', text: prompt, text_elements: [] }],
+            cwd,
+            approvalPolicy: 'on-request',
+            approvalsReviewer: 'user',
+            summary: 'concise',
+            permissions: this.permissionProfileId,
+            runtimeWorkspaceRoots: [cwd]
+        };
+        if (model) params.model = model;
+        if (effort) params.effort = effort;
+        const result = await this.request('turn/start', params);
+        return {
+            turnId: result?.turn?.id || result?.turnId || result?.id,
+            status: result?.turn?.status || 'inProgress'
+        };
+    }
+
+    async interruptTurn(threadId, turnId) {
+        await this.request('turn/interrupt', { threadId, turnId });
+        return { interrupted: true };
+    }
+
+    async closeThread(threadId) {
+        // AI Dev threads are intentionally ephemeral, so archive/delete are
+        // invalid. Stop any background terminals, then release this app-server
+        // connection's subscription; the server unloads an inactive thread.
+        await this.request('thread/backgroundTerminals/clean', { threadId }).catch(() => {});
+        await this.request('thread/unsubscribe', { threadId });
+        return { closed: true };
+    }
+
+    async stop() {
+        this.stopping = true;
+        const child = this.child;
+        if (!child) return;
+        const exited = new Promise((resolve) => {
+            if (this.child !== child) return resolve();
+            child.once('exit', resolve);
+            child.once('error', resolve);
+        });
+        try { child.stdin.end(); } catch { /* already closed */ }
+        const timer = setTimeout(() => {
+            try { child.kill('SIGKILL'); } catch { /* already exited */ }
+        }, 2_000);
+        timer.unref?.();
+        try { child.kill('SIGTERM'); } catch { /* already exited */ }
+        await exited;
+        clearTimeout(timer);
+    }
+}
+
+export {
+    AI_DEV_PERMISSION_CONFIG,
+    AI_DEV_PERMISSION_PROFILE,
+    boundedText,
+    minimalChildEnvironment
+};

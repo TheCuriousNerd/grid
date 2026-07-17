@@ -1,0 +1,705 @@
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { WebSocket } from 'ws';
+
+import {
+    AgentHost,
+    moduleSyntaxEnvironment,
+    normalizeNotification
+} from '../server/index.js';
+import {
+    AI_DEV_PERMISSION_CONFIG,
+    AI_DEV_PERMISSION_PROFILE,
+    CodexAppServerAdapter
+} from '../server/CodexAppServerAdapter.js';
+import { startServer } from '../../../../server/server.js';
+
+process.env.GRID_DISABLE_P2P = 'true';
+delete process.env.GRID_AI_DEV_PAIRING_CODE;
+
+function toHex(value) {
+    return [...new Uint8Array(value)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+async function createIdentity() {
+    return await webcrypto.subtle.generateKey(
+        { name: 'ECDSA', namedCurve: 'P-256' },
+        true,
+        ['sign', 'verify']
+    );
+}
+
+async function createSignedProof(data, identity = null) {
+    const keys = identity || await createIdentity();
+    return {
+        data,
+        signature: toHex(await webcrypto.subtle.sign(
+            { name: 'ECDSA', hash: 'SHA-256' },
+            keys.privateKey,
+            new TextEncoder().encode(JSON.stringify(data))
+        )),
+        signer: toHex(await webcrypto.subtle.exportKey('raw', keys.publicKey))
+    };
+}
+
+class AgentClient {
+    constructor(url, origin = 'http://localhost:5173') {
+        this.url = url;
+        this.origin = origin;
+        this.socket = null;
+        this.messages = [];
+        this.counter = 1;
+        this.identity = createIdentity();
+    }
+
+    async open() {
+        this.socket = new WebSocket(this.url, { headers: { Origin: this.origin } });
+        this.socket.on('message', (raw) => {
+            try { this.messages.push(JSON.parse(raw.toString('utf8'))); } catch { /* ignore */ }
+        });
+        await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('AI Dev socket did not open')), 5_000);
+            this.socket.once('open', () => {
+                clearTimeout(timer);
+                resolve();
+            });
+            this.socket.once('error', (error) => {
+                clearTimeout(timer);
+                reject(error);
+            });
+        });
+    }
+
+    send(type, payload = {}, requestId = null) {
+        this.socket.send(JSON.stringify({ type, payload, ...(requestId ? { requestId } : {}) }));
+    }
+
+    async connect(credentials = {}) {
+        if (credentials.sessionId || credentials.sessionSecret) {
+            this.send('session/connect', credentials);
+            return await this.waitFor((message) => message.type === 'session/ready');
+        }
+        const challengeMessage = await this.waitFor((message) => message.type === 'session/challenge');
+        await this.sendSignedConnect(challengeMessage.payload);
+        const pairing = await this.waitFor((message) => message.type === 'session/pairing-required');
+        const nextChallenge = await this.waitFor((message) =>
+            message.type === 'session/challenge' &&
+            message.payload?.challengeId !== challengeMessage.payload?.challengeId);
+        if (pairing.payload?.mode === 'confirm') {
+            assert.match(pairing.payload.confirmationToken, /^[A-Za-z0-9_-]{32}$/);
+            await this.sendSignedConnect(nextChallenge.payload, {
+                confirmationToken: pairing.payload.confirmationToken
+            });
+        } else if (pairing.payload?.mode === 'code' && credentials.pairingCode) {
+            await this.sendSignedConnect(nextChallenge.payload, {
+                pairingCode: credentials.pairingCode
+            });
+        } else {
+            throw new Error(`Unexpected AI Dev pairing mode: ${pairing.payload?.mode}`);
+        }
+        return await this.waitFor((message) => message.type === 'session/ready');
+    }
+
+    async sendSignedConnect(challenge, extra = {}) {
+        const keys = await this.identity;
+        const publicKey = toHex(await webcrypto.subtle.exportKey('raw', keys.publicKey));
+        const data = { ...challenge, profileId: 'test-profile' };
+        const signature = toHex(await webcrypto.subtle.sign(
+            { name: 'ECDSA', hash: 'SHA-256' },
+            keys.privateKey,
+            new TextEncoder().encode(JSON.stringify(data))
+        ));
+        this.send('session/connect', {
+            profileId: 'test-profile',
+            ...extra,
+            proof: { data, signature, signer: publicKey }
+        });
+    }
+
+    async request(type, payload = {}) {
+        const requestId = `request-${this.counter++}`;
+        this.send(type, payload, requestId);
+        return await this.waitFor((message) =>
+            message.type === 'request/result' && message.requestId === requestId);
+    }
+
+    async waitFor(predicate, timeoutMs = 5_000) {
+        const existing = this.messages.find(predicate);
+        if (existing) return existing;
+        return await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => {
+                this.socket.off('message', onMessage);
+                reject(new Error('Timed out waiting for AI Dev message'));
+            }, timeoutMs);
+            const onMessage = (raw) => {
+                let message;
+                try { message = JSON.parse(raw.toString('utf8')); } catch { return; }
+                if (!predicate(message)) return;
+                clearTimeout(timer);
+                this.socket.off('message', onMessage);
+                resolve(message);
+            };
+            this.socket.on('message', onMessage);
+        });
+    }
+
+    async close() {
+        if (!this.socket || this.socket.readyState === WebSocket.CLOSED) return;
+        const closed = new Promise((resolve) => this.socket.once('close', resolve));
+        this.socket.close();
+        await closed;
+    }
+}
+
+async function closeStarted(started) {
+    await started.addonHost.close();
+    await new Promise((resolve) => started.wss.close(() => resolve()));
+    await new Promise((resolve) => started.server.close(() => resolve()));
+}
+
+function createHostSession(host, id = 'test-session') {
+    const session = {
+        id,
+        secret: 'test-secret',
+        sockets: new Set(),
+        threads: new Set(),
+        createdAt: Date.now(),
+        lastSeenAt: Date.now(),
+        disconnectTimer: null,
+        workspace: null
+    };
+    host.sessions.set(id, session);
+    return session;
+}
+
+function fakeSocket() {
+    return {
+        aiSession: null,
+        aiChallenge: null,
+        aiBootstrapAttempts: 0,
+        readyState: 1,
+        sent: [],
+        send(raw) { this.sent.push(JSON.parse(raw)); },
+        close() { this.readyState = 3; }
+    };
+}
+
+test('Codex adapter uses a process-local restricted-read permission profile', async () => {
+    assert.match(AI_DEV_PERMISSION_CONFIG, /":minimal"="read"/);
+    assert.match(AI_DEV_PERMISSION_CONFIG, /":workspace_roots"/);
+    assert.match(AI_DEV_PERMISSION_CONFIG, /network=\{enabled=false\}/);
+
+    const adapter = new CodexAppServerAdapter();
+    adapter.permissionProfileId = AI_DEV_PERMISSION_PROFILE;
+    const requests = [];
+    adapter.request = async (method, params) => {
+        requests.push({ method, params });
+        if (method === 'thread/start') {
+            return { thread: { id: 'thread-1' }, model: 'test-model' };
+        }
+        if (method === 'turn/start') {
+            return { turn: { id: 'turn-1', status: 'inProgress' } };
+        }
+        if (method === 'thread/unsubscribe') return { status: 'unsubscribed' };
+        return {};
+    };
+
+    await adapter.startThread({ cwd: '/tmp/isolated-grid-module', mode: 'module' });
+    await adapter.startTurn({
+        threadId: 'thread-1',
+        prompt: 'Build a module',
+        cwd: '/tmp/isolated-grid-module'
+    });
+    await adapter.closeThread('thread-1');
+
+    const threadStart = requests.find((entry) => entry.method === 'thread/start').params;
+    const turnStart = requests.find((entry) => entry.method === 'turn/start').params;
+    for (const params of [threadStart, turnStart]) {
+        assert.equal(params.permissions, AI_DEV_PERMISSION_PROFILE);
+        assert.deepEqual(params.runtimeWorkspaceRoots, ['/tmp/isolated-grid-module']);
+        assert.equal(params.sandbox, undefined);
+        assert.equal(params.sandboxPolicy, undefined);
+    }
+    assert.ok(requests.some((entry) => entry.method === 'thread/backgroundTerminals/clean'));
+    assert.ok(requests.some((entry) => entry.method === 'thread/unsubscribe'));
+});
+
+test('packaged Electron syntax checks run the child executable in Node mode', () => {
+    const electronEnv = moduleSyntaxEnvironment(
+        { HOME: '/tmp/grid-test-home', PATH: '/usr/bin' },
+        '28.3.3'
+    );
+    assert.equal(electronEnv.ELECTRON_RUN_AS_NODE, '1');
+    assert.equal(electronEnv.HOME, '/tmp/grid-test-home');
+
+    const nodeEnv = moduleSyntaxEnvironment(
+        { HOME: '/tmp/grid-test-home', PATH: '/usr/bin' },
+        undefined
+    );
+    assert.equal(nodeEnv.ELECTRON_RUN_AS_NODE, undefined);
+});
+
+test('configured pairing-code mode still requires a fresh signed profile challenge', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-bootstrap-'));
+    const host = new AgentHost({
+        dataDir,
+        enabled: true,
+        adapterName: 'mock',
+        pairingCode: 'test-pairing-code'
+    });
+    try {
+        const identity = await createIdentity();
+        const ws = fakeSocket();
+        const challenge = host._issueBootstrapChallenge(ws);
+        const data = { ...challenge, profileId: 'profile-1234' };
+        const proof = await createSignedProof(data, identity);
+
+        await assert.rejects(
+            host._connectSession(fakeSocket(), {}),
+            /challenge|signature/i,
+            'an empty localhost connect cannot mint a capability'
+        );
+        await host._connectSession(ws, {
+            profileId: 'profile-1234',
+            proof
+        });
+        assert.equal(ws.aiSession, null);
+        const pairingPrompt = ws.sent.find((message) => message.type === 'session/pairing-required');
+        assert.equal(pairingPrompt.payload.mode, 'code');
+        assert.equal(pairingPrompt.payload.confirmationToken, undefined);
+
+        const pairedChallenge = ws.aiChallenge;
+        const pairedProof = await createSignedProof(
+            { ...pairedChallenge, profileId: 'profile-1234' },
+            identity
+        );
+        await host._connectSession(ws, {
+            profileId: 'profile-1234',
+            pairingCode: 'test-pairing-code',
+            proof: pairedProof
+        });
+        assert.ok(ws.aiSession?.secret);
+        assert.equal(ws.aiSession.ownerPublicKey, proof.signer);
+        assert.match(ws.aiSession.workspaceKey, /^[a-f0-9]{40}$/);
+
+        await assert.rejects(
+            host._connectSession(ws, { profileId: 'profile-1234', proof }),
+            /challenge/i,
+            'the socket-bound challenge is single-use'
+        );
+
+        const reconnect = fakeSocket();
+        await host._connectSession(reconnect, {
+            sessionId: ws.aiSession.id,
+            sessionSecret: ws.aiSession.secret
+        });
+        assert.equal(reconnect.aiSession, ws.aiSession);
+    } finally {
+        await host.close();
+        await fs.rm(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('runtime profile confirmation is explicit, signed, short-lived, and socket-bound', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-confirm-'));
+    const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock', pairingCode: null });
+    try {
+        const identity = await createIdentity();
+        const profileId = 'profile-confirm';
+        const owner = fakeSocket();
+        const firstChallenge = host._issueBootstrapChallenge(owner);
+        await host._connectSession(owner, {
+            profileId,
+            proof: await createSignedProof({ ...firstChallenge, profileId }, identity)
+        });
+
+        assert.equal(owner.aiSession, null, 'signed possession alone must not auto-authorize');
+        const prompt = owner.sent.find((message) => message.type === 'session/pairing-required');
+        assert.equal(prompt.payload.mode, 'confirm');
+        assert.match(prompt.payload.confirmationToken, /^[A-Za-z0-9_-]{32}$/);
+        assert.ok(prompt.payload.expiresAt > Date.now());
+        assert.ok(prompt.payload.expiresAt <= Date.now() + 10 * 60 * 1000);
+        assert.equal(owner.aiPairingConfirmation.signer,
+            (await createSignedProof({ unrelated: true }, identity)).signer);
+        assert.equal(owner.aiPairingConfirmation.profileId, profileId);
+
+        const thief = fakeSocket();
+        const thiefChallenge = host._issueBootstrapChallenge(thief);
+        await host._connectSession(thief, {
+            profileId,
+            confirmationToken: prompt.payload.confirmationToken,
+            proof: await createSignedProof({ ...thiefChallenge, profileId }, identity)
+        });
+        assert.equal(thief.aiSession, null, 'a confirmation token cannot move to another socket');
+        const thiefPrompt = thief.sent.find((message) => message.type === 'session/pairing-required');
+        assert.equal(thiefPrompt.payload.mode, 'confirm');
+        assert.notEqual(thiefPrompt.payload.confirmationToken, prompt.payload.confirmationToken);
+
+        owner.aiPairingConfirmation.expiresAt = Date.now() - 1;
+        const expiredChallenge = owner.aiChallenge;
+        await host._connectSession(owner, {
+            profileId,
+            confirmationToken: prompt.payload.confirmationToken,
+            proof: await createSignedProof({ ...expiredChallenge, profileId }, identity)
+        });
+        assert.equal(owner.aiSession, null, 'an expired confirmation token cannot authorize');
+        const refreshedPrompt = owner.sent
+            .filter((message) => message.type === 'session/pairing-required')
+            .at(-1);
+        assert.notEqual(refreshedPrompt.payload.confirmationToken, prompt.payload.confirmationToken);
+
+        const confirmationChallenge = owner.aiChallenge;
+        await host._connectSession(owner, {
+            profileId,
+            confirmationToken: refreshedPrompt.payload.confirmationToken,
+            proof: await createSignedProof({ ...confirmationChallenge, profileId }, identity)
+        });
+        assert.ok(owner.aiSession?.secret);
+        assert.equal(owner.aiPairingConfirmation, null, 'the socket-bound token is consumed');
+    } finally {
+        await host.close();
+        await fs.rm(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('large app-server change summaries are omitted without throwing', () => {
+    const event = normalizeNotification('item/completed', {
+        threadId: 'thread-large-change',
+        turnId: 'turn-large-change',
+        item: {
+            id: 'item-large-change',
+            type: 'fileChange',
+            status: 'completed',
+            changes: [{ path: 'module.js', kind: 'update', diff: 'x'.repeat(300_000) }]
+        }
+    });
+
+    assert.equal(event.item.changesTruncated, true);
+    assert.deepEqual(event.item.changes, []);
+});
+
+test('a turn completed before start response is not resurrected as active', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-fast-turn-'));
+    const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
+    const session = createHostSession(host);
+    try {
+        const thread = await host._startThread(session, { mode: 'module' });
+        const first = await host._startTurn(session, {
+            threadId: thread.threadId,
+            prompt: 'Complete immediately'
+        });
+        assert.ok(first.turnId);
+        assert.equal(host.threads.get(thread.threadId).activeTurnId, null);
+
+        const second = await host._startTurn(session, {
+            threadId: thread.threadId,
+            prompt: 'A subsequent turn still starts'
+        });
+        assert.ok(second.turnId);
+        assert.equal(host.threads.get(thread.threadId).activeTurnId, null);
+    } finally {
+        await host.close();
+        await fs.rm(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('concurrent thread starts cannot bypass the per-session cap', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-thread-cap-'));
+    const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
+    const session = createHostSession(host);
+    try {
+        const results = await Promise.allSettled(
+            Array.from({ length: 10 }, () => host._startThread(session, { mode: 'module' }))
+        );
+        assert.equal(results.filter((result) => result.status === 'fulfilled').length, 6);
+        assert.equal(results.filter((result) => result.status === 'rejected').length, 4);
+        assert.equal(session.threads.size, 6);
+
+        const firstThreadId = results.find((result) => result.status === 'fulfilled').value.threadId;
+        await host._closeThread(session, { threadId: firstThreadId });
+        assert.equal(session.threads.size, 5);
+        const replacement = await host._startThread(session, { mode: 'module' });
+        assert.ok(replacement.threadId);
+        assert.equal(session.threads.size, 6);
+    } finally {
+        await host.close();
+        await fs.rm(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('module mode denies app-server permission expansion requests without prompting', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-permission-denial-'));
+    const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
+    const session = createHostSession(host);
+    try {
+        const started = await host._startThread(session, { mode: 'module' });
+        const responses = [];
+        host.adapter.respond = (id, result) => responses.push({ id, result });
+
+        host._onAdapterRequest({
+            id: 'permission-request-1',
+            method: 'item/permissions/requestApproval',
+            params: {
+                threadId: started.threadId,
+                turnId: 'turn-permission-1',
+                itemId: 'item-permission-1',
+                permissions: {
+                    filesystem: { write: ['/tmp/outside-module-workspace'] },
+                    network: { enabled: true }
+                },
+                availableDecisions: ['accept', 'acceptForSession', 'decline']
+            }
+        });
+
+        assert.deepEqual(responses, [{
+            id: 'permission-request-1',
+            result: { permissions: {}, scope: 'turn' }
+        }]);
+        assert.equal(host.pendingApprovals.size, 0);
+        const thread = host.threads.get(started.threadId);
+        assert.ok(thread.events.some((event) =>
+            event.kind === 'approval-denied-policy' &&
+            event.turnId === 'turn-permission-1' &&
+            event.approvalType === 'permissions'));
+        assert.equal(thread.events.some((event) => event.kind === 'approval-requested'), false);
+    } finally {
+        await host.close();
+        await fs.rm(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('workspace review refuses symlinks that escape the session workspace', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-symlink-'));
+    const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
+    const session = createHostSession(host);
+    try {
+        const workspace = host._ensureWorkspace(session);
+        const outside = path.join(dataDir, 'outside.js');
+        await fs.writeFile(outside, 'TOP_SECRET', 'utf8');
+        try {
+            await fs.symlink(outside, path.join(workspace, 'leak.js'));
+        } catch (error) {
+            if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error?.code)) {
+                t.skip('Creating symlinks requires elevated Windows privileges');
+                return;
+            }
+            throw error;
+        }
+
+        await assert.rejects(
+            host._readWorkspaceFile(session, 'leak.js'),
+            /outside|symbolic link/i
+        );
+    } finally {
+        await host.close();
+        await fs.rm(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('AI Dev route activates on first trusted use without a startup feature flag', async () => {
+    const previousEnabled = process.env.GRID_AI_DEV;
+    const previousAdapter = process.env.GRID_AI_DEV_ADAPTER;
+    delete process.env.GRID_AI_DEV;
+    process.env.GRID_AI_DEV_ADAPTER = 'mock';
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-on-demand-'));
+    const started = await startServer(44710, dataDir);
+    const client = new AgentClient(`ws://127.0.0.1:${started.port}/api/addons/ai-dev`);
+    try {
+        assert.deepEqual(started.addonHost.active, []);
+        assert.equal(started.addonHost.status.find((entry) => entry.id === 'ext.ai-dev')?.state, 'dormant');
+        await client.open();
+        await client.waitFor((message) => message.type === 'session/challenge');
+        assert.equal(started.addonHost.active.some((entry) => entry.id === 'ext.ai-dev'), true);
+        assert.equal(started.addonHost.status.find((entry) => entry.id === 'ext.ai-dev')?.state, 'active');
+    } finally {
+        await client.close();
+        await closeStarted(started);
+        await fs.rm(dataDir, { recursive: true, force: true });
+        if (previousEnabled === undefined) delete process.env.GRID_AI_DEV;
+        else process.env.GRID_AI_DEV = previousEnabled;
+        if (previousAdapter === undefined) delete process.env.GRID_AI_DEV_ADAPTER;
+        else process.env.GRID_AI_DEV_ADAPTER = previousAdapter;
+    }
+});
+
+test('AI Dev requires a trusted local browser Origin', async () => {
+    const previousAdapter = process.env.GRID_AI_DEV_ADAPTER;
+    process.env.GRID_AI_DEV_ADAPTER = 'mock';
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-origin-'));
+    const started = await startServer(44720, dataDir);
+    try {
+        assert.equal(started.addonHost.status.find((entry) => entry.id === 'ext.ai-dev')?.state, 'dormant');
+        const status = await new Promise((resolve, reject) => {
+            const socket = new WebSocket(`ws://127.0.0.1:${started.port}/api/addons/ai-dev`, {
+                headers: { Origin: 'https://attacker.example' }
+            });
+            socket.once('unexpected-response', (_request, response) => {
+                response.resume();
+                resolve(response.statusCode);
+            });
+            socket.once('open', () => reject(new Error('Untrusted Origin opened AI Dev')));
+            socket.once('error', () => { /* unexpected-response is authoritative */ });
+        });
+        assert.equal(status, 403);
+        assert.equal(started.addonHost.status.find((entry) => entry.id === 'ext.ai-dev')?.state, 'dormant');
+        assert.deepEqual(started.addonHost.active, []);
+    } finally {
+        await closeStarted(started);
+        await fs.rm(dataDir, { recursive: true, force: true });
+        if (previousAdapter === undefined) delete process.env.GRID_AI_DEV_ADAPTER;
+        else process.env.GRID_AI_DEV_ADAPTER = previousAdapter;
+    }
+});
+
+test('AI Dev isolates threads, events, and approvals between capability sessions', async () => {
+    const previousAdapter = process.env.GRID_AI_DEV_ADAPTER;
+    process.env.GRID_AI_DEV_ADAPTER = 'mock';
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-isolation-'));
+    const started = await startServer(44730, dataDir);
+    const alice = new AgentClient(`ws://127.0.0.1:${started.port}/api/addons/ai-dev`);
+    const bob = new AgentClient(`ws://127.0.0.1:${started.port}/api/addons/ai-dev`);
+    try {
+        await Promise.all([alice.open(), bob.open()]);
+        const [aliceReady, bobReady] = await Promise.all([alice.connect(), bob.connect()]);
+        assert.notEqual(aliceReady.payload.sessionId, bobReady.payload.sessionId);
+        assert.ok(aliceReady.payload.sessionSecret);
+        assert.ok(bobReady.payload.sessionSecret);
+
+        const aliceThreadResult = await alice.request('thread/start', { mode: 'module' });
+        const bobThreadResult = await bob.request('thread/start', { mode: 'module' });
+        assert.equal(aliceThreadResult.ok, true);
+        assert.equal(bobThreadResult.ok, true);
+        const aliceThread = aliceThreadResult.value.threadId;
+
+        const crossTurn = await bob.request('turn/start', {
+            threadId: aliceThread,
+            prompt: 'This must not be accepted'
+        });
+        assert.equal(crossTurn.ok, false);
+        assert.match(crossTurn.error.message, /not found/i);
+
+        const startedTurn = await alice.request('turn/start', {
+            threadId: aliceThread,
+            prompt: 'Please test this [approve-command]'
+        });
+        assert.equal(startedTurn.ok, true);
+        const approval = await alice.waitFor((message) =>
+            message.type === 'thread/event' &&
+            message.payload?.kind === 'approval-requested' &&
+            message.payload?.threadId === aliceThread);
+
+        await new Promise((resolve) => setTimeout(resolve, 50));
+        assert.equal(bob.messages.some((message) =>
+            message.type === 'thread/event' && message.payload?.threadId === aliceThread), false);
+
+        const crossApproval = await bob.request('approval/respond', {
+            requestId: approval.payload.requestId,
+            decision: 'accept'
+        });
+        assert.equal(crossApproval.ok, false);
+
+        const ownApproval = await alice.request('approval/respond', {
+            requestId: approval.payload.requestId,
+            decision: 'accept'
+        });
+        assert.equal(ownApproval.ok, true);
+        const completed = await alice.waitFor((message) =>
+            message.type === 'thread/event' &&
+            message.payload?.kind === 'turn-completed' &&
+            message.payload?.threadId === aliceThread);
+        assert.equal(completed.payload.status, 'completed');
+
+        const questionTurn = await alice.request('turn/start', {
+            threadId: aliceThread,
+            prompt: 'Ask the owner only [ask-user]'
+        });
+        assert.equal(questionTurn.ok, true);
+        const question = await alice.waitFor((message) =>
+            message.type === 'thread/event' &&
+            message.payload?.kind === 'user-input-requested' &&
+            message.payload?.turnId === questionTurn.value.turnId);
+        const crossAnswer = await bob.request('user-input/respond', {
+            requestId: question.payload.requestId,
+            answers: { direction: ['Fast'] }
+        });
+        assert.equal(crossAnswer.ok, false);
+        const ownAnswer = await alice.request('user-input/respond', {
+            requestId: question.payload.requestId,
+            answers: { direction: ['Safe'] }
+        });
+        assert.equal(ownAnswer.ok, true);
+        await alice.waitFor((message) =>
+            message.type === 'thread/event' &&
+            message.payload?.kind === 'turn-completed' &&
+            message.payload?.turnId === questionTurn.value.turnId);
+
+        const bobThread = bobThreadResult.value.threadId;
+        assert.equal(alice.messages.some((message) =>
+            message.type === 'thread/event' && message.payload?.threadId === bobThread), false);
+    } finally {
+        await Promise.all([alice.close(), bob.close()]);
+        await closeStarted(started);
+        await fs.rm(dataDir, { recursive: true, force: true });
+        if (previousAdapter === undefined) delete process.env.GRID_AI_DEV_ADAPTER;
+        else process.env.GRID_AI_DEV_ADAPTER = previousAdapter;
+    }
+});
+
+test('module workspace review stays inside its sandbox and syntax check does not execute code', async () => {
+    const previousAdapter = process.env.GRID_AI_DEV_ADAPTER;
+    process.env.GRID_AI_DEV_ADAPTER = 'mock';
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-workspace-'));
+    const started = await startServer(44740, dataDir);
+    const client = new AgentClient(`ws://127.0.0.1:${started.port}/api/addons/ai-dev`);
+    try {
+        await client.open();
+        await client.connect();
+        const files = await client.request('workspace/list');
+        assert.equal(files.ok, true);
+        assert.ok(files.value.files.some((file) => file.path === 'module.js'));
+        for (const reference of [
+            'references/hello-grid.js',
+            'references/MODULE_SYSTEM.md',
+            'references/HOT_RELOAD.md'
+        ]) {
+            assert.ok(files.value.files.some((file) => file.path === reference), reference);
+        }
+
+        const reviewed = await client.request('workspace/read', { path: 'module.js' });
+        assert.equal(reviewed.ok, true);
+        assert.match(reviewed.value.source, /export default/);
+        assert.match(reviewed.value.integrity, /^sha256-[a-f0-9]{64}$/);
+
+        const checked = await client.request('workspace/test', { path: 'module.js' });
+        assert.equal(checked.ok, true);
+        assert.equal(checked.value.ok, true, checked.value.output);
+
+        const directCheck = await client.request('module/check', {
+            source: reviewed.value.source,
+            integrity: reviewed.value.integrity
+        });
+        assert.equal(directCheck.ok, true);
+        assert.equal(directCheck.value.ok, true, directCheck.value.output);
+
+        const tamperedCheck = await client.request('module/check', {
+            source: `${reviewed.value.source}\n// tampered`,
+            integrity: reviewed.value.integrity
+        });
+        assert.equal(tamperedCheck.ok, false);
+        assert.match(tamperedCheck.error.message, /integrity/i);
+
+        const traversal = await client.request('workspace/read', { path: '../profile_vault.json' });
+        assert.equal(traversal.ok, false);
+        assert.match(traversal.error.message, /outside/i);
+    } finally {
+        await client.close();
+        await closeStarted(started);
+        await fs.rm(dataDir, { recursive: true, force: true });
+        if (previousAdapter === undefined) delete process.env.GRID_AI_DEV_ADAPTER;
+        else process.env.GRID_AI_DEV_ADAPTER = previousAdapter;
+    }
+});

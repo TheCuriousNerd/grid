@@ -15,8 +15,12 @@ import { HelpMenu } from '../src/modules/core/ui/HelpMenu.js';
 import { NetworkPanel } from '../src/modules/core/ui/NetworkPanel.js';
 import { ObjectsMenu } from '../src/modules/core/ui/ObjectsMenu.js';
 import { SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
-import { WindowManager } from '../src/modules/core/ui/WindowManager.js';
+import {
+    PRIVATE_WINDOW_ANCHOR_KIND,
+    WindowManager
+} from '../src/modules/core/ui/WindowManager.js';
 import { WorldInteractions } from '../src/modules/core/ui/WorldInteractions.js';
+import { WindowEntity, WINDOW_WORLD_SCALE } from '../src/modules/core/entities/default/WindowEntity.js';
 
 class FakeElement {
     constructor(tagName, document) {
@@ -458,10 +462,215 @@ test('managed windows expose refresh, tab, and live title hooks', (t) => {
     ], 'closed handles cannot rebuild detached content');
 });
 
-test('remote layer replacement discards owned placed windows instead of duplicating them', (t) => {
+test('private placement shows an accessible privacy marker beside the 3D control', (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({
+        title: 'Private panel',
+        privatePlacement: true
+    });
+
+    assert.equal(win.privatePlacement, true);
+    assert.equal(win.header.children[1], win.toggle3dBtn);
+    assert.equal(win.header.children[2], win.privateIndicator,
+        'the privacy marker is immediately beside the 3D cube');
+    assert.equal(win.privateIndicator.hidden, false);
+    assert.equal(win.privateIndicator.getAttribute('role'), 'img');
+    assert.equal(
+        win.privateIndicator.getAttribute('aria-label'),
+        'Private in world — only you can view this window'
+    );
+    assert.equal(
+        win.toggle3dBtn.getAttribute('aria-label'),
+        'Place private window in world (contents visible only to you)'
+    );
+});
+
+test('private placement serializes a generic anchor and its owner can retract it', async (t) => {
+    const { grid, manager } = createHarness(t);
+    const win = manager.create({
+        title: 'Private panel',
+        kind: 'ext.private-panel',
+        params: { recordId: 'record-1' },
+        privatePlacement: true
+    });
+    win.el.getBoundingClientRect = () => ({ width: 420, height: 360 });
+
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(0, 2, 5);
+    camera.lookAt(0, 1, 0);
+    camera.updateMatrixWorld(true);
+    let spawnedData = null;
+    let privateRecords = {};
+    const removed = [];
+    const anchor = {
+        id: 'private-window-anchor',
+        data: { owner: 'owner-key', private: true },
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    grid.modules.get = (id) => {
+        if (id === 'core.scene') return { camera };
+        if (id === 'core.entities') {
+            return {
+                api: {
+                    spawn: async (_type, data) => {
+                        spawnedData = data;
+                        return anchor;
+                    },
+                    remove: (entityId) => { removed.push(entityId); return true; }
+                }
+            };
+        }
+        if (id === 'core.storage') {
+            return {
+                api: {
+                    get: () => privateRecords,
+                    set: (_key, value) => { privateRecords = value; return true; }
+                }
+            };
+        }
+        if (id === 'core.spaces') return { api: { getActiveEntityIds: () => null } };
+        return null;
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= { add() {}, remove() {} };
+    };
+
+    await win.toggle3D();
+
+    assert.equal(spawnedData.private, true);
+    assert.equal(spawnedData.title, 'Private window');
+    assert.notEqual(spawnedData.title, win.title);
+    assert.equal(spawnedData.kind, PRIVATE_WINDOW_ANCHOR_KIND);
+    assert.equal(Object.hasOwn(spawnedData, 'params'), false,
+        'private reconstruction params never enter the shared entity snapshot');
+    assert.deepEqual(privateRecords[anchor.id], {
+        kind: 'ext.private-panel',
+        params: { recordId: 'record-1' }
+    });
+    assert.equal(win.entityId, anchor.id);
+    assert.equal(win.ownsEntity, true);
+
+    await win.toggle3D();
+    assert.deepEqual(removed, [anchor.id]);
+    assert.equal(privateRecords[anchor.id], undefined);
+});
+
+test('deleting a private anchor clears its local reconstruction record', (t) => {
+    const { grid, manager } = createHarness(t);
+    let privateRecords = {};
+    grid.modules.get = (id) => id === 'core.storage'
+        ? {
+            api: {
+                get: () => privateRecords,
+                set: (_key, value) => { privateRecords = value; return true; }
+            }
+        }
+        : null;
+
+    const win = manager.create({
+        title: 'Private panel',
+        kind: 'private-panel',
+        params: { recordId: 'record-1' },
+        privatePlacement: true
+    });
+    win.entityId = 'private-anchor';
+    win.ownsEntity = true;
+    assert.equal(manager._rememberPrivatePlacement(win.entityId, win.kind, win.params), true);
+
+    grid.modules.emit('entity:removed', { id: win.entityId, reason: 'user-delete' });
+
+    assert.equal(win.entityId, null);
+    assert.equal(manager.windows.has(win), true, 'the owner keeps a desktop window');
+    assert.equal(privateRecords['private-anchor'], undefined);
+    assert.equal(manager.privatePlacementRecords.has('private-anchor'), false);
+});
+
+test('private adoption is centrally limited to the authoritative entity owner', (t) => {
+    const { document, grid, manager } = createHarness(t);
+    let currentKey = 'visitor-key';
+    let builderCalls = 0;
+    let adoptedParams = null;
+    const privateRecords = {
+        'owner-copy': {
+            kind: 'ext.private-panel',
+            params: { recordId: 'record-1' }
+        }
+    };
+    grid.modules.get = (id) => {
+        if (id === 'core.users') {
+            return { api: { getCurrentUser: () => ({ publicKey: currentKey }) } };
+        }
+        if (id === 'core.entities') return { api: { getAll: () => [] } };
+        if (id === 'core.storage') {
+            return { api: { get: () => privateRecords, set: () => true } };
+        }
+        if (id === 'core.spaces') return { api: { getActiveEntityIds: () => null } };
+        return null;
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= { add() {}, remove() {} };
+    };
+    manager.registerKind('ext.private-panel', (params) => {
+        builderCalls++;
+        adoptedParams = params;
+        return {
+            title: 'Private panel',
+            content: document.createElement('div')
+        };
+    });
+    const privateEntity = (id) => ({
+        id,
+        type: 'core:window',
+        data: {
+            owner: 'owner-key',
+            private: true,
+            kind: PRIVATE_WINDOW_ANCHOR_KIND
+        },
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    });
+
+    manager._maybeAdopt(privateEntity('visitor-copy'));
+    assert.equal(builderCalls, 0, 'foreign private content builder is never called');
+    assert.equal(manager.windows.size, 0);
+
+    currentKey = 'owner-key';
+    manager._maybeAdopt(privateEntity('owner-copy'));
+    const [adopted] = manager.windows;
+    assert.equal(builderCalls, 1);
+    assert.deepEqual(adoptedParams, { recordId: 'record-1' });
+    assert.equal(adopted.privatePlacement, true);
+    assert.equal(adopted.ownsEntity, true);
+    assert.equal(adopted.entityId, 'owner-copy');
+});
+
+test('private window entities are textureless blank planes', async () => {
+    const entity = new WindowEntity('private-window', 'core:window', {
+        title: 'Private panel',
+        width: 420,
+        height: 360,
+        private: true
+    }, { modules: { get: () => null } });
+
+    await entity.onCreate();
+
+    assert.equal(entity.mesh.material.map, null);
+    assert.equal(entity.mesh.material.transparent, false);
+    assert.equal(entity.mesh.material.color.getHex(), 0x14141e);
+    assert.equal(entity.mesh.geometry.parameters.width, 420 * WINDOW_WORLD_SCALE);
+    assert.equal(entity.mesh.geometry.parameters.height, 360 * WINDOW_WORLD_SCALE);
+    entity.onDestroy();
+});
+
+test('layer unload and replacement discard placed windows instead of duplicating them', (t) => {
     const { grid, manager } = createHarness(t);
 
-    for (const reason of ['remote-layer-sync', 'remote-layer-sync-rollback']) {
+    for (const reason of ['layer-unload', 'remote-layer-sync', 'remote-layer-sync-rollback']) {
         const win = manager.create({
             title: 'Properties — Radio',
             kind: 'entity-properties',

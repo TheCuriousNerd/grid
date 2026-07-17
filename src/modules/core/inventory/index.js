@@ -3,7 +3,7 @@ import { InventoryWindow } from './InventoryWindow.js';
 import { ObjectTemplateManager } from './ObjectTemplateManager.js';
 
 /**
- * core.inventory - a per-user stash of files and folders, browsed in a
+ * core.inventory - a per-user stash of files, folders, and module chips, browsed in a
  * floating window (I key). Items move between the inventory and the world
  * by drag & drop in both directions; see InventoryManager/InventoryWindow.
  */
@@ -86,7 +86,7 @@ export default {
             this.window?.open('templates');
         },
 
-        // Move world file/folder entities into the inventory. Returns
+        // Move supported world entities into the inventory. Returns
         // { captured, undo, redo } or null (undo/redo for the caller's
         // history stack).
         async captureEntities(entityIds, path = []) {
