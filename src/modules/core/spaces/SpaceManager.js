@@ -12,6 +12,7 @@ import {
     WORLD_SAVE_FILE_MIME,
     WORLD_SAVE_FILE_VERSION,
     isWorldSaveFileMeta,
+    normalizeWorldSavePreview,
     worldSaveFilename
 } from './WorldSaveFile.js';
 
@@ -611,6 +612,7 @@ export class SpaceManager {
                 name: save.name,
                 createdAt: save.createdAt,
                 source: save.source ? { ...save.source } : null,
+                preview: save.preview ? { ...save.preview } : null,
                 objectCount: save.snapshot?.entities?.length || 0
             }))
             .sort((a, b) => b.createdAt - a.createdAt);
@@ -624,6 +626,7 @@ export class SpaceManager {
             name: save.name,
             createdAt: save.createdAt,
             source: save.source || null,
+            preview: save.preview || null,
             snapshot: save.snapshot
         });
         return {
@@ -716,6 +719,7 @@ export class SpaceManager {
 
         let clonedSnapshot;
         let source = null;
+        const preview = normalizeWorldSavePreview(raw.preview);
         try {
             clonedSnapshot = this._cloneJSON({
                 version: WORLD_SNAPSHOT_VERSION,
@@ -739,6 +743,7 @@ export class SpaceManager {
             name,
             createdAt: Date.now(),
             source,
+            ...(preview ? { preview } : {}),
             snapshot: clonedSnapshot
         };
     }
@@ -761,10 +766,14 @@ export class SpaceManager {
 
     // Read-only capture is allowed in personal layers, visited layers, and the
     // plaza. Avatars/transient folder views are excluded by _snapshotLayer.
-    createWorldSave(name = '') {
+    createWorldSave(name = '', preview = null) {
         if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
         return this._queueWorldSaveMutation(async () => {
-            const save = await this._captureWorldSave(name);
+            const normalizedPreview = preview == null ? null : normalizeWorldSavePreview(preview);
+            if (preview != null && !normalizedPreview) {
+                throw new Error('World save preview is invalid or too large');
+            }
+            const save = await this._captureWorldSave(name, crypto.randomUUID(), normalizedPreview);
             if (!save) return null;
 
             this.worldSaves.push(save);
@@ -784,14 +793,24 @@ export class SpaceManager {
     // ID and name. Saves are per identity, so this remains available to
     // visitors just like createWorldSave; only destructive world restore is
     // owner-restricted.
-    overwriteWorldSave(saveId) {
+    overwriteWorldSave(saveId, preview = undefined) {
         if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
         return this._queueWorldSaveMutation(async () => {
             const index = this.worldSaves.findIndex((save) => save.id === saveId);
             if (index < 0) return null;
 
             const previous = this.worldSaves[index];
-            const replacement = await this._captureWorldSave(previous.name, previous.id);
+            const normalizedPreview = preview === undefined
+                ? (previous.preview || null)
+                : normalizeWorldSavePreview(preview);
+            if (preview !== undefined && preview != null && !normalizedPreview) {
+                throw new Error('World save preview is invalid or too large');
+            }
+            const replacement = await this._captureWorldSave(
+                previous.name,
+                previous.id,
+                normalizedPreview
+            );
             if (!replacement) return null;
             this.worldSaves[index] = replacement;
             try {
@@ -806,7 +825,7 @@ export class SpaceManager {
         });
     }
 
-    async _captureWorldSave(name = '', id = crypto.randomUUID()) {
+    async _captureWorldSave(name = '', id = crypto.randomUUID(), preview = null) {
         // A layer entry can discover a dropped revision while it drains
         // buffered messages and immediately require another signed snapshot.
         // Do not capture the intermediate, known-stale view.
@@ -838,8 +857,58 @@ export class SpaceManager {
                 name: trimmed || `${source.layerName} ${new Date(createdAt).toLocaleString()}`,
                 createdAt,
                 source,
+                ...(preview ? { preview } : {}),
                 snapshot
             };
+        });
+    }
+
+    setWorldSavePreview(saveId, preview) {
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(null);
+        const normalizedPreview = normalizeWorldSavePreview(preview);
+        if (!normalizedPreview) {
+            return Promise.reject(new Error('World save preview is invalid or too large'));
+        }
+        return this._queueWorldSaveMutation(async () => {
+            if (!this._acceptingWorldSaveOperations) return null;
+            const index = this.worldSaves.findIndex((save) => save.id === saveId);
+            if (index < 0) return null;
+
+            const previous = this.worldSaves[index];
+            this.worldSaves[index] = { ...previous, preview: normalizedPreview };
+            try {
+                await this._persistWorldSaves();
+            } catch (e) {
+                this.worldSaves[index] = previous;
+                throw e;
+            }
+
+            this.grid.modules.emit('world-save:preview-changed', { id: saveId, hasPreview: true });
+            return this.listWorldSaves().find((save) => save.id === saveId) || null;
+        });
+    }
+
+    clearWorldSavePreview(saveId) {
+        if (!this._acceptingWorldSaveOperations) return Promise.resolve(false);
+        return this._queueWorldSaveMutation(async () => {
+            if (!this._acceptingWorldSaveOperations) return false;
+            const index = this.worldSaves.findIndex((save) => save.id === saveId);
+            if (index < 0) return false;
+            const previous = this.worldSaves[index];
+            if (!previous.preview) return true;
+
+            const replacement = { ...previous };
+            delete replacement.preview;
+            this.worldSaves[index] = replacement;
+            try {
+                await this._persistWorldSaves();
+            } catch (e) {
+                this.worldSaves[index] = previous;
+                throw e;
+            }
+
+            this.grid.modules.emit('world-save:preview-changed', { id: saveId, hasPreview: false });
+            return true;
         });
     }
 
@@ -2990,7 +3059,15 @@ export class SpaceManager {
         const stored = await storage?.api?.readFile?.(this._worldSavesFilename());
 
         this.worldSaves = Array.isArray(stored?.saves)
-            ? stored.saves.filter((save) => this._isStoredWorldSave(save))
+            ? stored.saves
+                .filter((save) => this._isStoredWorldSave(save))
+                .map((save) => {
+                    const normalized = { ...save };
+                    const preview = normalizeWorldSavePreview(save.preview);
+                    if (preview) normalized.preview = preview;
+                    else delete normalized.preview;
+                    return normalized;
+                })
             : [];
         this.worldSavesLoaded = true;
         console.log(`[Spaces] Loaded ${this.worldSaves.length} explicit world save(s)`);

@@ -1318,6 +1318,50 @@ export default {
             return normalizeCameraFov(this.camera?.fov);
         },
 
+        // Draw the current local camera into a small, detached 2D canvas.
+        // Rendering and framebuffer access stay scene-owned; callers receive
+        // only the pixels they need for thumbnails or other local UI.
+        captureCameraFrame({ width = 640, height = 360 } = {}) {
+            if (!this.renderer || !this.scene || !this.camera) return null;
+            const outputWidth = Math.round(THREE.MathUtils.clamp(Number(width) || 640, 1, 1920));
+            const outputHeight = Math.round(THREE.MathUtils.clamp(Number(height) || 360, 1, 1080));
+
+            if (this.postProcessManager) this.postProcessManager.render(0);
+            else this.renderer.render(this.scene, this.camera);
+
+            const source = this.renderer.domElement;
+            const sourceWidth = Number(source?.width);
+            const sourceHeight = Number(source?.height);
+            if (!source || !sourceWidth || !sourceHeight) return null;
+
+            const output = document.createElement('canvas');
+            output.width = outputWidth;
+            output.height = outputHeight;
+            const context = output.getContext('2d', { alpha: false });
+            if (!context) return null;
+
+            const sourceAspect = sourceWidth / sourceHeight;
+            const targetAspect = outputWidth / outputHeight;
+            let sx = 0;
+            let sy = 0;
+            let sw = sourceWidth;
+            let sh = sourceHeight;
+            if (sourceAspect > targetAspect) {
+                sw = sourceHeight * targetAspect;
+                sx = (sourceWidth - sw) / 2;
+            } else if (sourceAspect < targetAspect) {
+                sh = sourceWidth / targetAspect;
+                sy = (sourceHeight - sh) / 2;
+            }
+
+            context.fillStyle = '#111111';
+            context.fillRect(0, 0, outputWidth, outputHeight);
+            context.imageSmoothingEnabled = true;
+            context.imageSmoothingQuality = 'high';
+            context.drawImage(source, sx, sy, sw, sh, 0, 0, outputWidth, outputHeight);
+            return output;
+        },
+
         // Apply FOV immediately so sliders can preview without queuing a
         // storage write for every pixel. The UI persists once the gesture
         // commits by calling this again with the default persist option.
