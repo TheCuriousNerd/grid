@@ -6,6 +6,7 @@ import {
     MediaControls,
     VOLUME_HIDE_DELAY_MS
 } from '../src/modules/core/files/MediaControls.js';
+import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 
 function installBrowserStubs(t) {
     const previousDocument = globalThis.document;
@@ -86,16 +87,77 @@ test('video sound control reveals, adjusts, times out, and closes on look-away',
     assert.equal(controls.volumePopover.visible, false);
 });
 
-test('audio controls keep the original layout without a sound button', (t) => {
+test('audio controls expose the same sound button and volume slider as video', (t) => {
     installBrowserStubs(t);
-    const controls = new MediaControls(null, 'audio-1', { width: 0.62 });
+    const volumes = [];
+    const controls = new MediaControls(null, 'audio-1', {
+        width: 0.62,
+        initialVolume: 0.6,
+        onVolume: (volume) => volumes.push(volume)
+    });
+    t.after(() => controls.dispose());
+    controls.group.updateMatrixWorld(true);
+
+    assert.equal(controls.hasVolumeControl, true);
+    const button = controls.group.children.find(
+        (child) => child.userData.mediaAction === 'volume-toggle'
+    );
+    assert.ok(button);
+    assert.equal(controls.handleMouseDown(button), true);
+    assert.equal(controls.volumePopover.visible, true);
+
+    const midpoint = controls.volumeTrack.localToWorld(new THREE.Vector3());
+    assert.equal(controls.handleMouseDown(controls.volumeTrack, midpoint), true);
+    assert.ok(Math.abs(volumes.at(-1) - 0.5) < 1e-12);
+});
+
+test('audio file entities wire and hot-refresh their shared volume control', (t) => {
+    installBrowserStubs(t);
+    const commits = [];
+    const entity = Object.create(FileEntity.prototype);
+    entity.id = 'audio-object';
+    entity.mediaKind = 'audio';
+    entity.data = { volume: 0.6 };
+    entity.grid = {
+        modules: {
+            get: (id) => id === 'core.spaces'
+                ? { api: { commitEntityTransform: (entityId) => commits.push(entityId) } }
+                : null
+        }
+    };
+    const root = new THREE.Group();
+    t.after(() => entity.mediaControls?.dispose());
+
+    entity._buildMediaControls(root, { width: 0.62, y: 0.02, z: 0.36 });
+    assert.equal(entity.mediaControls.hasVolumeControl, true);
+    entity.mediaControls._setVolume(0.25);
+    assert.equal(entity.data.volume, 0.25);
+    entity.mediaControls.onVolumeCommit(0.25);
+    assert.deepEqual(commits, [entity.id]);
+
+    entity.mediaControls.dispose();
+    const stale = new MediaControls(entity.grid, entity.id, { width: 0.62 });
+    root.add(stale.group);
+    entity.mediaControls = stale;
+    assert.equal(entity.refreshMediaControls(), true);
+    assert.equal(entity.mediaControls.hasVolumeControl, true);
+    assert.deepEqual(entity.mediaControls.group.position.toArray(), [0, 0.02, 0.36]);
+});
+
+test('time readout cannot erase the translucent control background at oblique angles', (t) => {
+    installBrowserStubs(t);
+    const controls = new MediaControls(null, 'audio-1', {
+        width: 0.62,
+        onVolume() {}
+    });
     t.after(() => controls.dispose());
 
-    assert.equal(controls.hasVolumeControl, false);
-    assert.equal(controls.volumePopover, undefined);
-    assert.equal(controls.group.children.some(
-        (child) => child.userData.mediaAction === 'volume-toggle'
-    ), false);
+    assert.equal(controls.panel.material.transparent, true);
+    assert.equal(controls.panel.material.depthWrite, false);
+    assert.equal(controls.timeLabel.material.transparent, true);
+    assert.equal(controls.timeLabel.material.depthWrite, false);
+    assert.ok(controls.timeLabel.renderOrder > controls.panel.renderOrder,
+        'the translucent backing always draws before the transparent time canvas');
 });
 
 test('opened volume slider raycasts in front of the overlapping video surface', (t) => {
