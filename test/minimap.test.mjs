@@ -515,6 +515,64 @@ test('each Space Map save row can overwrite that save with the current world', a
     assert.equal(refreshes, 1);
 });
 
+test('Space Map Saves imports native OS file drops from files and items', async (t) => {
+    const { document } = installFakeDOM(t);
+    const grid = { modules: { get: () => null } };
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    const imports = [];
+    spaceMap._importWorldSaveSources = async (sources) => {
+        imports.push(sources);
+        return sources.length;
+    };
+    const list = document.createElement('div');
+    list.classList = { add() {}, remove() {} };
+    spaceMap._installSaveListDropHandlers(list);
+
+    const saveFile = new Blob(['save'], { type: 'application/octet-stream' });
+    Object.defineProperty(saveFile, 'name', { value: 'Desktop.grid-save' });
+    const ordinaryFile = new Blob(['notes'], { type: 'text/plain' });
+    Object.defineProperty(ordinaryFile, 'name', { value: 'notes.txt' });
+    const makeEvent = (dataTransfer) => {
+        let prevented = false;
+        let stopped = false;
+        return {
+            dataTransfer,
+            preventDefault() { prevented = true; },
+            stopPropagation() { stopped = true; },
+            get prevented() { return prevented; },
+            get stopped() { return stopped; }
+        };
+    };
+
+    const filesTransfer = {
+        types: ['Files'],
+        files: [saveFile, ordinaryFile],
+        items: [],
+        dropEffect: 'none'
+    };
+    const dragover = makeEvent(filesTransfer);
+    list.listeners.get('dragover')[0](dragover);
+    assert.equal(dragover.prevented, true);
+    assert.equal(dragover.stopped, true);
+    assert.equal(filesTransfer.dropEffect, 'copy');
+
+    const fileDrop = makeEvent(filesTransfer);
+    await list.listeners.get('drop')[0](fileDrop);
+    assert.equal(fileDrop.prevented, true);
+    assert.equal(fileDrop.stopped, true);
+    assert.deepEqual(imports[0], [{ meta: saveFile, blob: saveFile }]);
+
+    const itemSave = new Blob(['item-save']);
+    Object.defineProperty(itemSave, 'name', { value: 'Item.grid-save' });
+    const itemDrop = makeEvent({
+        types: ['Files'],
+        files: [],
+        items: [{ kind: 'file', getAsFile: () => itemSave }]
+    });
+    await list.listeners.get('drop')[0](itemDrop);
+    assert.deepEqual(imports[1], [{ meta: itemSave, blob: itemSave }]);
+});
+
 test('Space Map Access tab changes visibility and creates explicit grants', (t) => {
     const { document } = installFakeDOM(t);
     const changes = [];

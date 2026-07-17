@@ -957,10 +957,20 @@ export class SpaceMap {
             ));
         });
 
+        const getNativeFiles = (dataTransfer) => {
+            const files = Array.from(dataTransfer?.files || []);
+            if (files.length) return files;
+            return Array.from(dataTransfer?.items || [])
+                .filter((item) => item?.kind === 'file')
+                .map((item) => item.getAsFile?.())
+                .filter(Boolean);
+        };
         const isFileDrag = (event) => {
             const types = event.dataTransfer?.types;
             return types?.includes(INVENTORY_DRAG_MIME)
-                || types?.includes(LOCAL_FILE_DRAG_MIME);
+                || types?.includes(LOCAL_FILE_DRAG_MIME)
+                || types?.includes('Files')
+                || getNativeFiles(event.dataTransfer).length > 0;
         };
         list.addEventListener('dragover', (event) => {
             if (!isFileDrag(event)) return;
@@ -989,15 +999,24 @@ export class SpaceMap {
                 return;
             }
 
-            let payload = null;
-            try {
-                payload = JSON.parse(event.dataTransfer.getData(LOCAL_FILE_DRAG_MIME));
-            } catch { /* foreign payload */ }
-            const meta = payload?.file;
-            const blob = isWorldSaveFileMeta(meta)
-                ? await this.grid.modules.get('core.files')?.api?.ensureBlob?.(null, meta)
-                : null;
-            await this._importWorldSaveSources([{ meta, blob }]);
+            if (types.includes(LOCAL_FILE_DRAG_MIME)) {
+                let payload = null;
+                try {
+                    payload = JSON.parse(event.dataTransfer.getData(LOCAL_FILE_DRAG_MIME));
+                } catch { /* foreign payload */ }
+                const meta = payload?.file;
+                const blob = isWorldSaveFileMeta(meta)
+                    ? await this.grid.modules.get('core.files')?.api?.ensureBlob?.(null, meta)
+                    : null;
+                await this._importWorldSaveSources([{ meta, blob }]);
+                return;
+            }
+
+            const files = getNativeFiles(event.dataTransfer)
+                .filter((file) => isWorldSaveFileMeta(file));
+            await this._importWorldSaveSources(
+                files.map((file) => ({ meta: file, blob: file }))
+            );
         });
     }
 
