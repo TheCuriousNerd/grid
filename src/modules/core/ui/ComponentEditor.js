@@ -186,7 +186,7 @@ function statusMessages(value) {
     if (value.message) {
         const messageKind = value.state === 'error'
             ? 'error'
-            : ['unknown', 'unsupported'].includes(value.state)
+            : ['unknown', 'unsupported', 'warning', 'blocked'].includes(value.state)
                 ? 'warning'
                 : 'info';
         add(messageKind, value.message);

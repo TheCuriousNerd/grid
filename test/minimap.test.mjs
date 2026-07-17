@@ -515,12 +515,14 @@ test('Space Map spawn lookup survives the production browser transform', async (
     assert.equal(component.layerId, 7);
 });
 
-test('Settings persists the opt-in flat image and PDF placement preference', async (t) => {
+test('Settings persists custom shader consent and flat image/PDF placement', async (t) => {
     const { document } = installFakeDOM(t);
     const writes = [];
     const events = [];
     const settings = {
         doubleClickMouseLook: true,
+        allowSpaceCameraEffects: true,
+        allowCustomShaders: false,
         inventoryCopyOnDragOut: false,
         spawnImagesAndPdfsFlat: false
     };
@@ -546,15 +548,34 @@ test('Settings persists the opt-in flat image and PDF placement preference', asy
 
     await menu.renderSettingsContent();
     const toggles = findAllByTag(menu.contentArea, 'input');
-    assert.equal(toggles.length, 3);
-    assert.equal(toggles[1].checked, false);
+    const settingText = findAllByTag(menu.contentArea, 'div')
+        .map((element) => element.textContent);
+    assert.equal(toggles.length, 5);
+    assert.ok(settingText.includes('Custom shaders'));
+    assert.ok(settingText.some((value) => value.includes('authored material and camera GLSL')));
+    assert.equal(toggles[1].checked, true, 'space camera effects are locally allowed');
+    assert.equal(toggles[2].checked, false, 'custom shaders require explicit consent');
+    assert.equal(toggles[3].checked, false);
 
-    toggles[1].checked = true;
-    toggles[1].dispatch('change');
+    toggles[2].checked = true;
+    toggles[2].dispatch('change');
     await new Promise((resolve) => setImmediate(resolve));
-    assert.deepEqual(writes, [{ key: 'spawnImagesAndPdfsFlat', value: true }]);
-    assert.deepEqual(events, [{
-        event: 'settings:changed',
-        payload: { key: 'spawnImagesAndPdfsFlat', value: true }
-    }]);
+
+    toggles[3].checked = true;
+    toggles[3].dispatch('change');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(writes, [
+        { key: 'allowCustomShaders', value: true },
+        { key: 'spawnImagesAndPdfsFlat', value: true }
+    ]);
+    assert.deepEqual(events, [
+        {
+            event: 'settings:changed',
+            payload: { key: 'allowCustomShaders', value: true }
+        },
+        {
+            event: 'settings:changed',
+            payload: { key: 'spawnImagesAndPdfsFlat', value: true }
+        }
+    ]);
 });

@@ -16,6 +16,163 @@ const TRANSPARENCY_MODES = new Set(['inherit', 'opaque', 'cutout', 'fade']);
 const MAX_TEXTURE_TILING = 100;
 const MAX_TEXTURE_OFFSET = 1;
 
+export const MAX_MATERIAL_SHADER_SOURCE_LENGTH = 4096;
+
+export const MATERIAL_SURFACE_SHADER_PRESETS = Object.freeze({
+    custom: Object.freeze({
+        label: 'Custom only',
+        body: ''
+    }),
+    hologram: Object.freeze({
+        label: 'Hologram',
+        body: `
+float gridHologramBand = 0.5 + 0.5 * sin(gridLocalPosition.y * 32.0 - gridTime * 7.0);
+vec3 gridHologramTint = vec3(0.04, 0.72, 1.0);
+vec3 gridHologramLight = outgoingLight * gridHologramTint + gridHologramTint * gridHologramBand * 0.35;
+outgoingLight = mix(outgoingLight, gridHologramLight, clamp(gridIntensity, 0.0, 1.0));`
+    }),
+    pulse: Object.freeze({
+        label: 'Energy pulse',
+        body: `
+float gridPulse = 0.5 + 0.5 * sin(gridTime * 4.0);
+outgoingLight *= 1.0 + gridPulse * max(gridIntensity, 0.0) * 0.6;`
+    }),
+    scanlines: Object.freeze({
+        label: 'Scanlines',
+        body: `
+float gridScanline = 0.5 + 0.5 * sin((gridLocalPosition.y + gridUv.y) * 120.0 - gridTime * 5.0);
+float gridScanlineLevel = mix(0.55, 1.15, smoothstep(0.35, 0.65, gridScanline));
+outgoingLight *= mix(1.0, gridScanlineLevel, clamp(gridIntensity, 0.0, 1.0));`
+    }),
+    iridescent: Object.freeze({
+        label: 'Iridescent flow',
+        body: `
+vec3 gridIridescent = 0.5 + 0.5 * cos(
+    gridTime * 1.6 + gridLocalPosition.xyx * vec3(2.2, 2.8, 3.4) + vec3(0.0, 2.1, 4.2)
+);
+outgoingLight = mix(outgoingLight, outgoingLight * gridIridescent * 1.6, clamp(gridIntensity, 0.0, 1.0));`
+    }),
+    posterize: Object.freeze({
+        label: 'Posterized light',
+        body: `
+float gridPosterizeLevels = max(2.0, 8.0 - clamp(gridIntensity, 0.0, 4.0));
+vec3 gridPosterized = floor(max(outgoingLight, vec3(0.0)) * gridPosterizeLevels + 0.5) / gridPosterizeLevels;
+outgoingLight = mix(outgoingLight, gridPosterized, clamp(gridIntensity, 0.0, 1.0));`
+    })
+});
+
+const MATERIAL_SHADER_MODES = new Set(['standard', 'surface-shader']);
+const MATERIAL_SHADER_INPUT_DESCRIPTION =
+    'Runs before Three.js opaque output, tone mapping, color conversion, and fog. ' +
+    'Statements may read gridTime, gridDeltaTime, gridIntensity, gridLocalPosition, and gridUv, ' +
+    'and may modify outgoingLight or diffuseColor.a. Custom source only runs when ' +
+    'Settings > Visual Effects > Custom shaders is enabled locally. main(), preprocessor directives, early exits, ' +
+    'framebuffer writes, unbalanced blocks, and loops are not allowed.';
+const GRID_VERTEX_DECLARATIONS = `
+// GRID material surface inputs
+varying vec3 vGridMaterialLocalPosition;
+varying vec2 vGridMaterialUv;
+`;
+const GRID_FRAGMENT_DECLARATIONS = `
+// GRID material surface inputs
+uniform float gridTime;
+uniform float gridDeltaTime;
+uniform float gridIntensity;
+varying vec3 vGridMaterialLocalPosition;
+varying vec2 vGridMaterialUv;
+`;
+
+function stripShaderComments(source) {
+    return source
+        .replace(/\/\*[\s\S]*?\*\//g, '')
+        .replace(/\/\/[^\n\r]*/g, '');
+}
+
+export function validateMaterialShaderFragmentBody(value) {
+    if (typeof value !== 'string') return 'Custom fragment statements must be text';
+    if (value.length > MAX_MATERIAL_SHADER_SOURCE_LENGTH) {
+        return `Custom fragment statements must be at most ${MAX_MATERIAL_SHADER_SOURCE_LENGTH} characters`;
+    }
+    // GLSL preprocessing splices escaped newlines before tokenization. Do the
+    // same before validation so blocked tokens cannot be split across lines.
+    const source = stripShaderComments(value.replace(/\\\r?\n/g, ''));
+    if (/^\s*#/m.test(source)) return 'Custom fragment statements cannot contain preprocessor directives';
+    if (/\bmain\s*\(/i.test(source)) return 'Custom fragment statements cannot define or call main()';
+    if (/\b(?:for|while|do)\b/i.test(source)) return 'Custom fragment statements cannot contain loops';
+    if (/\b(?:return|discard)\b/i.test(source)) {
+        return 'Custom fragment statements cannot exit the material shader early';
+    }
+    if (/\b(?:gl_(?:FragColor|FragData|FragDepth(?:EXT)?)|pc_fragColor)\b/.test(source)) {
+        return 'Custom fragment statements cannot write directly to framebuffer or depth outputs';
+    }
+    let braceDepth = 0;
+    for (const character of source) {
+        if (character === '{') braceDepth++;
+        if (character === '}' && --braceDepth < 0) {
+            return 'Custom fragment statement blocks must be balanced and cannot escape their surface hook';
+        }
+    }
+    if (braceDepth !== 0) {
+        return 'Custom fragment statement blocks must be balanced and cannot escape their surface hook';
+    }
+    return null;
+}
+
+function shaderConfiguration(properties = {}, allowCustomShaders = false) {
+    const mode = MATERIAL_SHADER_MODES.has(properties.mode) ? properties.mode : 'standard';
+    const preset = Object.hasOwn(MATERIAL_SURFACE_SHADER_PRESETS, properties.shaderPreset)
+        ? properties.shaderPreset
+        : 'hologram';
+    const authoredCustomBody = typeof properties.shaderFragmentBody === 'string'
+        ? properties.shaderFragmentBody
+        : '';
+    return {
+        mode,
+        preset,
+        authoredCustomBody,
+        customBody: allowCustomShaders ? authoredCustomBody : '',
+        customBlocked: !allowCustomShaders && authoredCustomBody.trim().length > 0,
+        intensity: finiteNumber(properties.shaderIntensity, 1, 0, 4)
+    };
+}
+
+function shaderKeyMaterial(inherited, preset, body) {
+    // The authored source is bounded to 4 KiB. Keeping the complete tuple in
+    // an unambiguous JSON encoding avoids hash collisions both when deciding
+    // whether to replace hooks and in Three's program cache.
+    return JSON.stringify(['grid-material-surface-v2', inherited, preset, body]);
+}
+
+function injectBeforeMain(source, declarations) {
+    const match = /void\s+main\s*\(\s*\)\s*\{/.exec(source);
+    if (!match) return null;
+    return `${source.slice(0, match.index)}${declarations}\n${source.slice(match.index)}`;
+}
+
+function injectSurfaceShader(shader, body) {
+    const projectAnchor = '#include <project_vertex>';
+    const opaqueAnchor = '#include <opaque_fragment>';
+    if (!shader?.vertexShader?.includes(projectAnchor)
+        || !shader?.fragmentShader?.includes(opaqueAnchor)) return false;
+
+    const vertexShader = injectBeforeMain(shader.vertexShader, GRID_VERTEX_DECLARATIONS);
+    const fragmentShader = injectBeforeMain(shader.fragmentShader, GRID_FRAGMENT_DECLARATIONS);
+    if (!vertexShader || !fragmentShader) return false;
+
+    shader.vertexShader = vertexShader.replace(projectAnchor, `
+vGridMaterialLocalPosition = transformed;
+vGridMaterialUv = uv;
+${projectAnchor}`);
+    shader.fragmentShader = fragmentShader.replace(opaqueAnchor, `
+{
+    vec3 gridLocalPosition = vGridMaterialLocalPosition;
+    vec2 gridUv = vGridMaterialUv;
+${body || ''}
+}
+${opaqueAnchor}`);
+    return true;
+}
+
 function textureAssetKey(asset) {
     if (!asset || typeof asset !== 'object') return 'none';
     return JSON.stringify([
@@ -78,22 +235,79 @@ export class MaterialSurfaceComponentRuntime {
         this._tint = new THREE.Color();
         this._emissive = new THREE.Color();
         this._emissiveContribution = new THREE.Color();
+        this.shaderTime = 0;
+        this.shaderDeltaTime = 0;
+        this.allowCustomShaders = false;
+        this.textureFailureMessage = '';
+        this._onSettingsChanged = null;
     }
 
-    start() {
+    async start() {
         if (!this.object?.mesh?.traverse) throw new Error('This object has no visual materials');
+        this._bindSettingsListener();
+        await this._refreshCustomShaderPermission();
+        if (this.destroyed) return false;
         this._reconcileMaterials();
-        this.context.setStatus('ready', '');
-        return this._syncConfiguredTextures();
+        this._setRuntimeStatus();
+        return await this._syncConfiguredTextures();
     }
 
-    update() {
+    async update() {
+        await this._refreshCustomShaderPermission();
+        if (this.destroyed) return false;
         this._reconcileMaterials(true);
-        return this._syncConfiguredTextures();
+        this._setRuntimeStatus();
+        return await this._syncConfiguredTextures();
     }
 
-    updateFrame() {
+    updateFrame(deltaTime = 0) {
+        this.shaderDeltaTime = finiteNumber(deltaTime, 0, 0, 0.25);
+        this.shaderTime += this.shaderDeltaTime;
         this._reconcileMaterials(false);
+    }
+
+    _bindSettingsListener() {
+        if (this._onSettingsChanged) return;
+        this._onSettingsChanged = ({ key, value } = {}) => {
+            if (key !== 'allowCustomShaders' || this.destroyed) return;
+            this.allowCustomShaders = value === true;
+            this._reconcileMaterials(true);
+            this._setRuntimeStatus();
+        };
+        this.context.grid?.modules?.on?.('settings:changed', this._onSettingsChanged);
+    }
+
+    async _refreshCustomShaderPermission() {
+        let allowed = false;
+        try {
+            const storage = this.context.grid?.modules?.get?.('core.storage')?.api;
+            const settings = await storage?.getUserSettings?.();
+            allowed = settings?.allowCustomShaders === true;
+        } catch {
+            // Missing or unreadable local consent is deliberately fail-closed.
+        }
+        if (!this.destroyed) this.allowCustomShaders = allowed;
+        return allowed;
+    }
+
+    _setRuntimeStatus() {
+        if (this.textureFailureMessage) {
+            this.context.setStatus('error', this.textureFailureMessage);
+            return;
+        }
+        const config = shaderConfiguration(
+            this.context.getComponent()?.properties || {},
+            this.allowCustomShaders
+        );
+        if (config.mode === 'surface-shader' && config.customBlocked) {
+            this.context.setStatus(
+                'warning',
+                'Custom fragment source is locally blocked. Enable Custom shaders in Settings > Visual Effects ' +
+                'to run it; the authored source is preserved and built-in presets remain active.'
+            );
+            return;
+        }
+        this.context.setStatus('ready', '');
     }
 
     _reconcileMaterials(force = false) {
@@ -126,7 +340,15 @@ export class MaterialSurfaceComponentRuntime {
                 originals,
                 overrides,
                 wasArray: Array.isArray(mesh.material),
-                versions: originals.map((material) => material.version)
+                versions: originals.map((material) => material.version),
+                shaderStates: originals.map(() => ({
+                    appliedKey: null,
+                    baseHook: null,
+                    baseCacheKey: null,
+                    installedHook: null,
+                    installedCacheKey: null,
+                    uniformSets: new Set()
+                }))
             };
             mesh.material = record.wasArray ? overrides : overrides[0];
             this.records.set(mesh, record);
@@ -142,6 +364,97 @@ export class MaterialSurfaceComponentRuntime {
         // through applyStoredAppearance, so entities that gate shadow casting
         // on their live material alpha (primitives) re-check here.
         this.object._syncShadowCasting?.();
+        this._updateShaderUniforms();
+    }
+
+    _syncShaderHook(override, original, state, config) {
+        if (!override || !original || !state) return false;
+        const baseHook = typeof original.onBeforeCompile === 'function'
+            ? original.onBeforeCompile
+            : null;
+        const baseCacheKey = typeof original.customProgramCacheKey === 'function'
+            ? original.customProgramCacheKey
+            : null;
+
+        if (config.mode !== 'surface-shader') {
+            const changed = state.appliedKey !== null
+                || override.onBeforeCompile !== baseHook
+                || override.customProgramCacheKey !== baseCacheKey;
+            state.appliedKey = null;
+            state.baseHook = baseHook;
+            state.baseCacheKey = baseCacheKey;
+            state.installedHook = null;
+            state.installedCacheKey = null;
+            state.uniformSets.clear();
+            if (baseHook) override.onBeforeCompile = baseHook;
+            else delete override.onBeforeCompile;
+            if (baseCacheKey) override.customProgramCacheKey = baseCacheKey;
+            else delete override.customProgramCacheKey;
+            return changed;
+        }
+
+        const presetBody = MATERIAL_SURFACE_SHADER_PRESETS[config.preset]?.body || '';
+        const body = `${presetBody}\n${config.customBody}`;
+        const shaderKey = shaderKeyMaterial('', config.preset, body);
+        if (state.appliedKey === shaderKey
+            && state.baseHook === baseHook
+            && state.baseCacheKey === baseCacheKey
+            && override.onBeforeCompile === state.installedHook
+            && override.customProgramCacheKey === state.installedCacheKey) return false;
+
+        state.appliedKey = shaderKey;
+        state.baseHook = baseHook;
+        state.baseCacheKey = baseCacheKey;
+        state.uniformSets.clear();
+        const runtime = this;
+        override.onBeforeCompile = function onBeforeGridMaterialSurfaceCompile(shader, renderer) {
+            baseHook?.call(this, shader, renderer);
+            if (!injectSurfaceShader(shader, body)) {
+                console.warn(
+                    '[Material / Surface] The authored material does not expose the standard opaque shader hooks'
+                );
+                return;
+            }
+            shader.uniforms.gridTime = { value: runtime.shaderTime };
+            shader.uniforms.gridDeltaTime = { value: runtime.shaderDeltaTime };
+            shader.uniforms.gridIntensity = { value: shaderConfiguration(
+                runtime.context.getComponent()?.properties || {},
+                runtime.allowCustomShaders
+            ).intensity };
+            state.uniformSets.add(shader.uniforms);
+        };
+        override.customProgramCacheKey = function gridMaterialSurfaceProgramCacheKey() {
+            let inherited = '';
+            try {
+                const inheritedValue = baseCacheKey?.call(original);
+                inherited = inheritedValue === undefined || inheritedValue === null
+                    ? ''
+                    : String(inheritedValue);
+            } catch {
+                // A third-party cache-key hook should not prevent GRID from
+                // assigning a deterministic key to this shader variant.
+            }
+            return shaderKeyMaterial(inherited, config.preset, body);
+        };
+        state.installedHook = override.onBeforeCompile;
+        state.installedCacheKey = override.customProgramCacheKey;
+        return true;
+    }
+
+    _updateShaderUniforms() {
+        const config = shaderConfiguration(
+            this.context.getComponent()?.properties || {},
+            this.allowCustomShaders
+        );
+        for (const record of this.records.values()) {
+            for (const state of record.shaderStates || []) {
+                for (const uniforms of state.uniformSets || []) {
+                    if (uniforms.gridTime) uniforms.gridTime.value = this.shaderTime;
+                    if (uniforms.gridDeltaTime) uniforms.gridDeltaTime.value = this.shaderDeltaTime;
+                    if (uniforms.gridIntensity) uniforms.gridIntensity.value = config.intensity;
+                }
+            }
+        }
     }
 
     _loadTexture(url) {
@@ -207,13 +520,13 @@ export class MaterialSurfaceComponentRuntime {
         this._applyLoadedTextureSettings(this.context.getComponent()?.properties || properties);
         this._reconcileMaterials(false);
         if (failures.length) {
-            this.context.setStatus(
-                'error',
-                `Texture maps failed to load; other surface settings remain active. ${failures.join(' ')}`
-            );
+            this.textureFailureMessage =
+                `Texture maps failed to load; other surface settings remain active. ${failures.join(' ')}`;
+            this._setRuntimeStatus();
             return false;
         }
-        this.context.setStatus('ready', '');
+        this.textureFailureMessage = '';
+        this._setRuntimeStatus();
         return true;
     }
 
@@ -291,6 +604,7 @@ export class MaterialSurfaceComponentRuntime {
 
     _applyRecord(record, force) {
         const properties = this.context.getComponent()?.properties || {};
+        const shaderConfig = shaderConfiguration(properties, this.allowCustomShaders);
         const tint = safeColor(properties.tint, '#ffffff');
         const emissive = safeColor(properties.emissive, '#000000');
         this._tint.copy(tint.color);
@@ -316,6 +630,12 @@ export class MaterialSurfaceComponentRuntime {
                 override[MATERIAL_SURFACE_ORIGINAL] = original;
                 record.versions[index] = original.version;
             }
+            const shaderChanged = this._syncShaderHook(
+                override,
+                original,
+                record.shaderStates?.[index],
+                shaderConfig
+            );
 
             // Maps are assigned after the copy() resync above so edits to the
             // authored material never wipe the component's texture slots.
@@ -423,13 +743,14 @@ export class MaterialSurfaceComponentRuntime {
             override.side = nextSide;
             override.visible = original.visible;
             if (nextWireframe !== undefined) override.wireframe = nextWireframe;
-            if (force || structuralChange || mapsChanged) override.needsUpdate = true;
+            if (force || structuralChange || mapsChanged || shaderChanged) override.needsUpdate = true;
         });
     }
 
     _releaseRecord(mesh, record, restore) {
         this.records.delete(mesh);
         if (restore && sameAssignment(mesh, record)) mesh.material = record.original;
+        for (const state of record.shaderStates || []) state.uniformSets?.clear?.();
         for (const material of new Set(record.overrides)) {
             // Model disposal may have already unwrapped and disposed this
             // temporary material before the next component frame observes the
@@ -446,6 +767,10 @@ export class MaterialSurfaceComponentRuntime {
         this.destroyed = true;
         this.needsUpdate = false;
         this.loadGeneration++;
+        if (this._onSettingsChanged) {
+            this.context.grid?.modules?.off?.('settings:changed', this._onSettingsChanged);
+            this._onSettingsChanged = null;
+        }
         for (const [mesh, record] of [...this.records]) this._releaseRecord(mesh, record, true);
         this.records.clear();
         for (const property of [...this.textures.keys()]) this._disposeSlot(property);
@@ -462,9 +787,9 @@ export class MaterialSurfaceComponentRuntime {
 export function createMaterialSurfaceComponentDefinition() {
     return {
         type: 'material-surface',
-        version: 1,
+        version: 2,
         displayName: 'Material / Surface',
-        description: 'Non-destructively restyles this object and attached model materials.',
+        description: 'Non-destructively restyles this object and can add a bounded PBR-preserving surface shader.',
         category: 'Appearance',
         targets: ['object'],
         allowMultiple: false,
@@ -492,7 +817,11 @@ export function createMaterialSurfaceComponentDefinition() {
             offsetX: 0,
             offsetY: 0,
             transparencyMode: 'inherit',
-            alphaCutoff: 0.5
+            alphaCutoff: 0.5,
+            mode: 'standard',
+            shaderPreset: 'hologram',
+            shaderIntensity: 1,
+            shaderFragmentBody: ''
         },
         propertySchema: {
             tint: {
@@ -569,6 +898,57 @@ export function createMaterialSurfaceComponentDefinition() {
             alphaCutoff: {
                 type: 'number', label: 'Alpha cutoff', min: 0, max: 1, step: 0.01,
                 visibleWhen: { property: 'transparencyMode', equals: 'cutout' }
+            },
+            mode: {
+                type: 'enum', label: 'Material mode',
+                options: [
+                    { value: 'standard', label: 'Standard surface' },
+                    { value: 'surface-shader', label: 'Surface shader' }
+                ],
+                description: 'Surface shaders modify the lit result while preserving authored PBR maps, tone mapping, and fog.'
+            },
+            shaderPreset: {
+                type: 'enum', label: 'Shader preset',
+                options: Object.entries(MATERIAL_SURFACE_SHADER_PRESETS).map(([value, preset]) => ({
+                    value,
+                    label: preset.label
+                })),
+                visibleWhen: { property: 'mode', equals: 'surface-shader' }
+            },
+            shaderIntensity: {
+                type: 'number', label: 'Shader intensity', min: 0, max: 4, step: 0.05,
+                visibleWhen: { property: 'mode', equals: 'surface-shader' }
+            },
+            shaderFragmentBody: {
+                type: 'string', label: 'Custom fragment statements',
+                multiline: true,
+                rows: 8,
+                maxLength: MAX_MATERIAL_SHADER_SOURCE_LENGTH,
+                placeholder: 'outgoingLight += vec3(0.1) * gridIntensity;',
+                description: MATERIAL_SHADER_INPUT_DESCRIPTION,
+                visibleWhen: { property: 'mode', equals: 'surface-shader' }
+            }
+        },
+        validate(component) {
+            const error = validateMaterialShaderFragmentBody(
+                component?.properties?.shaderFragmentBody ?? ''
+            );
+            return error ? [{ path: 'properties.shaderFragmentBody', message: error }] : [];
+        },
+        migrations: {
+            1(component) {
+                return {
+                    ...component,
+                    version: 2,
+                    enabled: component.enabled !== false,
+                    properties: {
+                        ...(component.properties || {}),
+                        mode: 'standard',
+                        shaderPreset: 'custom',
+                        shaderIntensity: 1,
+                        shaderFragmentBody: ''
+                    }
+                };
             }
         },
         createRuntime: (context) => new MaterialSurfaceComponentRuntime(context)

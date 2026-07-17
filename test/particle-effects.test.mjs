@@ -3,7 +3,9 @@ import test from 'node:test';
 import * as THREE from 'three';
 import {
     COLOR_LUT_SIZE,
+    FIXED_SIMULATION_STEP,
     MAX_PARTICLE_COUNT,
+    MAX_PARTICLE_SEED,
     ParticleEffectsComponentRuntime,
     buildParticleColorLUT,
     createParticleEffectsComponentDefinition,
@@ -20,7 +22,7 @@ function makeComponent(properties, id = 'particles-1') {
     return {
         id,
         type: 'particle-effects',
-        version: 2,
+        version: 3,
         enabled: true,
         properties: {
             ...createParticleEffectsComponentDefinition().defaultProperties,
@@ -69,13 +71,44 @@ function makeRuntime(properties, options = {}) {
     return { runtime, root, object, component, harness };
 }
 
+function particleSnapshot(runtime) {
+    return runtime.particles.map((particle) => ({
+        position: { ...particle.position },
+        velocity: { ...particle.velocity },
+        age: particle.age,
+        lifetime: particle.lifetime,
+        angle: particle.angle,
+        angularVelocity: particle.angularVelocity,
+        seed: particle.seed
+    }));
+}
+
+function roundedParticleSnapshot(runtime, places = 12) {
+    const scale = 10 ** places;
+    const rounded = (value) => Math.round(value * scale) / scale;
+    return particleSnapshot(runtime).map((particle) => ({
+        ...particle,
+        position: Object.fromEntries(
+            Object.entries(particle.position).map(([key, value]) => [key, rounded(value)])
+        ),
+        velocity: Object.fromEntries(
+            Object.entries(particle.velocity).map(([key, value]) => [key, rounded(value)])
+        ),
+        age: rounded(particle.age),
+        lifetime: rounded(particle.lifetime),
+        angle: rounded(particle.angle),
+        angularVelocity: rounded(particle.angularVelocity),
+        seed: rounded(particle.seed)
+    }));
+}
+
 function registryWithParticles() {
     const registry = new ComponentRegistry();
     registry.register(createParticleEffectsComponentDefinition(), { owner: 'test' });
     return registry;
 }
 
-test('v1 components migrate to v2 preserving mapped values and identity', () => {
+test('v1 components migrate through v2 to v3 preserving mapped values and identity', () => {
     const registry = registryWithParticles();
     const legacy = {
         id: 'legacy-particles',
@@ -111,7 +144,7 @@ test('v1 components migrate to v2 preserving mapped values and identity', () => 
     const component = prepared.component;
     assert.equal(component.id, 'legacy-particles');
     assert.equal(component.type, 'particle-effects');
-    assert.equal(component.version, 2);
+    assert.equal(component.version, 3);
     assert.deepEqual(component.properties.colorOverLife, [
         { t: 0, color: '#11223344' },
         { t: 1, color: '#aabbcc' }
@@ -133,6 +166,42 @@ test('v1 components migrate to v2 preserving mapped values and identity', () => 
     assert.equal(component.properties.speedVariance, 0.25);
     assert.equal(component.properties.lifetimeVariance, 0.2);
     assert.equal(component.properties.blending, 'normal');
+    assert.equal(component.properties.simulationMode, 'frame');
+    assert.equal(component.properties.playbackSpeed, 1);
+    assert.equal(component.properties.rateOverDistance, 0);
+    assert.ok(Number.isSafeInteger(component.properties.seed));
+    assert.ok(component.properties.seed >= 0 && component.properties.seed <= MAX_PARTICLE_SEED);
+});
+
+test('v2 migration preserves legacy frame timing while v3 defaults use fixed timing', () => {
+    const registry = registryWithParticles();
+    const prepared = registry.prepare({
+        id: 'v2-particles',
+        type: 'particle-effects',
+        version: 2,
+        enabled: true,
+        properties: {
+            autoplay: false,
+            rate: 37,
+            maxParticles: 91,
+            simulationSpace: 'world',
+            colorOverLife: [{ t: 0, color: '#123456' }, { t: 1, color: '#abcdef00' }],
+            sizeOverLife: [{ t: 0, v: 0.3 }, { t: 1, v: 0.1 }],
+            gravity: { x: 1, y: -2, z: 3 },
+            fadeOut: false
+        }
+    }, 'object');
+
+    assert.deepEqual(prepared.errors, []);
+    assert.equal(prepared.component.version, 3);
+    assert.equal(prepared.component.properties.rate, 37);
+    assert.equal(prepared.component.properties.maxParticles, 91);
+    assert.equal(prepared.component.properties.simulationSpace, 'world');
+    assert.deepEqual(prepared.component.properties.gravity, { x: 1, y: -2, z: 3 });
+    assert.equal(prepared.component.properties.simulationMode, 'frame');
+    assert.equal(prepared.component.properties.playbackSpeed, 1);
+    assert.equal(prepared.component.properties.rateOverDistance, 0);
+    assert.equal(registry.create('particle-effects').properties.simulationMode, 'fixed');
 });
 
 test('migrated configuration reproduces the legacy color, size, and fade math', () => {
@@ -441,6 +510,7 @@ test('looping emitters restart their emission window when the duration elapses',
 
 test('rotation, blending, damping, and noise properties drive the simulation', () => {
     const { runtime, harness, component } = makeRuntime({
+        simulationMode: 'frame',
         startRotation: 90,
         rotationSpeed: 180,
         rotationSpeedVariance: 0,
@@ -518,12 +588,300 @@ test('fade-out toggle controls the legacy alpha multiply', () => {
     steady.runtime.destroy();
 });
 
+test('authored seeds replay deterministically and different seeds diverge', () => {
+    const properties = {
+        seed: 4401,
+        rate: 0,
+        maxParticles: 32,
+        shape: 'sphere',
+        shapeRadius: 2,
+        radiusThickness: 0.4,
+        speed: 3,
+        speedVariance: 0.6,
+        lifetime: 4,
+        lifetimeVariance: 0.5,
+        startRotation: 180,
+        rotationSpeed: 90,
+        rotationSpeedVariance: 0.5,
+        gravity: { x: 0, y: 0, z: 0 }
+    };
+    const first = makeRuntime(properties);
+    first.runtime.burst({ count: 12 });
+    const initial = particleSnapshot(first.runtime);
+
+    first.runtime.restartEmission();
+    first.runtime.burst({ count: 12 });
+    assert.deepEqual(particleSnapshot(first.runtime), initial,
+        'Restart clears live state and replays the authored seed exactly');
+
+    const second = makeRuntime({ ...properties, seed: 4402 });
+    second.runtime.burst({ count: 12 });
+    assert.notDeepEqual(particleSnapshot(second.runtime), initial,
+        'a different authored seed produces a different particle sequence');
+
+    first.runtime.destroy();
+    second.runtime.destroy();
+});
+
+test('fixed 60 Hz simulation is consistent across render-frame chunking', () => {
+    const properties = {
+        seed: 921,
+        simulationMode: 'fixed',
+        playbackSpeed: 1,
+        rate: 60,
+        maxParticles: 64,
+        shape: 'cone',
+        spread: 25,
+        speed: 2,
+        speedVariance: 0.3,
+        lifetime: 5,
+        lifetimeVariance: 0.2,
+        gravity: { x: 0.5, y: -1, z: 0.25 },
+        noiseStrength: 1.5,
+        noiseFrequency: 1.2
+    };
+    const oneFrame = makeRuntime(properties);
+    const sixFrames = makeRuntime(properties);
+    oneFrame.runtime.startEmission();
+    sixFrames.runtime.startEmission();
+
+    oneFrame.runtime.updateFrame(FIXED_SIMULATION_STEP * 6);
+    for (let index = 0; index < 6; index++) {
+        sixFrames.runtime.updateFrame(FIXED_SIMULATION_STEP);
+    }
+
+    assert.equal(oneFrame.runtime.particles.length, 6);
+    assert.deepEqual(
+        particleSnapshot(oneFrame.runtime),
+        particleSnapshot(sixFrames.runtime)
+    );
+    oneFrame.runtime.destroy();
+    sixFrames.runtime.destroy();
+});
+
+test('fixed world motion interleaves time and distance emission consistently across frame chunks', () => {
+    const properties = {
+        seed: 771,
+        simulationMode: 'fixed',
+        simulationSpace: 'world',
+        playbackSpeed: 1,
+        rate: 60,
+        rateOverDistance: 1,
+        maxParticles: 64,
+        startDelay: FIXED_SIMULATION_STEP * 3,
+        duration: FIXED_SIMULATION_STEP * 2,
+        looping: false,
+        shape: 'box',
+        boxSize: { x: 0.5, y: 0.25, z: 0.75 },
+        speed: 2,
+        speedVariance: 0.25,
+        lifetime: 5,
+        lifetimeVariance: 0.2,
+        gravity: { x: 0.25, y: -0.5, z: 0.75 }
+    };
+    const singleScene = new THREE.Group();
+    const chunkedScene = new THREE.Group();
+    const single = makeRuntime(properties, { sceneRoot: singleScene });
+    const chunked = makeRuntime(properties, { sceneRoot: chunkedScene });
+    singleScene.add(single.root);
+    chunkedScene.add(chunked.root);
+    single.runtime.startEmission();
+    chunked.runtime.startEmission();
+
+    single.root.position.x = 6;
+    single.runtime.updateFrame(FIXED_SIMULATION_STEP * 6);
+    for (let index = 0; index < 6; index++) {
+        chunked.root.position.x = index + 1;
+        chunked.runtime.updateFrame(FIXED_SIMULATION_STEP);
+    }
+
+    assert.equal(single.runtime.particles.length, 4,
+        'two active ticks each emit one distance and one time-rate particle');
+    assert.deepEqual(
+        roundedParticleSnapshot(single.runtime),
+        roundedParticleSnapshot(chunked.runtime),
+        'fixed motion, RNG ordering, delay, and duration are render-frame independent'
+    );
+    single.runtime.destroy();
+    chunked.runtime.destroy();
+});
+
+test('fixed prewarm uses exact 60 Hz ticks while frame mode preserves legacy cadence', () => {
+    const captureDeltas = (simulationMode) => {
+        const root = new THREE.Group();
+        const object = { id: `prewarm-${simulationMode}`, mesh: root };
+        const component = makeComponent({
+            autoplay: true,
+            prewarm: true,
+            simulationMode,
+            lifetime: 0.055,
+            rate: 0,
+            burstInterval: 0
+        }, `prewarm-${simulationMode}`);
+        const harness = makeContext(component, object);
+        const runtime = new ParticleEffectsComponentRuntime(harness.context);
+        const deltas = [];
+        const step = runtime._step.bind(runtime);
+        runtime._step = (delta, config) => {
+            deltas.push(delta);
+            step(delta, config);
+        };
+        runtime.start();
+        runtime.destroy();
+        return deltas;
+    };
+
+    const fixed = captureDeltas('fixed');
+    assert.equal(fixed.length, 4, 'non-integral lifetimes round up by less than one fixed tick');
+    assert.ok(fixed.every((delta) => delta === FIXED_SIMULATION_STEP));
+
+    const frame = captureDeltas('frame');
+    assert.equal(frame.length, 2);
+    assert.ok(frame.every((delta) => Math.abs(delta - 0.0275) < 1e-12));
+});
+
+test('world-space distance emission interpolates particles along fast emitter movement', () => {
+    const sceneRoot = new THREE.Group();
+    const { runtime, root } = makeRuntime({
+        seed: 17,
+        simulationMode: 'fixed',
+        simulationSpace: 'world',
+        rate: 0,
+        rateOverDistance: 4,
+        maxParticles: 64,
+        shape: 'point',
+        speed: 0,
+        lifetime: 10,
+        lifetimeVariance: 0,
+        gravity: { x: 0, y: 0, z: 0 }
+    }, { sceneRoot });
+    sceneRoot.add(root);
+    root.updateMatrixWorld(true);
+    runtime.startEmission();
+
+    root.position.x = 2.5;
+    root.updateMatrixWorld(true);
+    runtime.updateFrame(0);
+
+    assert.equal(runtime.particles.length, 10);
+    runtime.particles.forEach((particle, index) => {
+        assert.ok(Math.abs(particle.position.x - (index + 1) * 0.25) < 1e-9,
+            `particle ${index + 1} is sampled at its distance threshold`);
+        assert.ok(Math.abs(particle.position.y) < 1e-9);
+        assert.ok(Math.abs(particle.position.z) < 1e-9);
+    });
+    assert.equal(runtime.geometry.drawRange.count, 10);
+    runtime.destroy();
+});
+
+test('distance catch-up is bounded and pause freezes live particles', () => {
+    const sceneRoot = new THREE.Group();
+    const distance = makeRuntime({
+        simulationSpace: 'world',
+        rate: 0,
+        rateOverDistance: 1000,
+        maxParticles: 1000,
+        speed: 0,
+        lifetime: 10,
+        gravity: { x: 0, y: 0, z: 0 }
+    }, { sceneRoot });
+    sceneRoot.add(distance.root);
+    distance.root.updateMatrixWorld(true);
+    distance.runtime.startEmission();
+    distance.root.position.x = 100;
+    distance.root.updateMatrixWorld(true);
+    distance.runtime.updateFrame(0);
+    assert.equal(distance.runtime.particles.length, 512,
+        'one movement frame cannot schedule more than the bounded distance budget');
+    assert.ok(distance.runtime.distanceEmissionAccumulator >= 0
+        && distance.runtime.distanceEmissionAccumulator < 1);
+    distance.runtime.destroy();
+
+    const paused = makeRuntime({
+        seed: 123,
+        simulationMode: 'fixed',
+        rate: 0,
+        speed: 2,
+        speedVariance: 0,
+        lifetime: 10,
+        lifetimeVariance: 0,
+        gravity: { x: 0, y: 0, z: 0 }
+    });
+    paused.runtime.burst({ count: 1 });
+    const beforePause = particleSnapshot(paused.runtime);
+    assert.equal(paused.runtime.pause(), true);
+    paused.runtime.updateFrame(0.25);
+    assert.deepEqual(particleSnapshot(paused.runtime), beforePause);
+    assert.equal(paused.runtime.resume(), true);
+    paused.runtime.updateFrame(FIXED_SIMULATION_STEP);
+    assert.notDeepEqual(particleSnapshot(paused.runtime), beforePause);
+    paused.runtime.destroy();
+});
+
+test('pause and zero playback rebase movement without losing fractional distance progress', () => {
+    const sceneRoot = new THREE.Group();
+    const effect = makeRuntime({
+        seed: 88,
+        simulationMode: 'fixed',
+        simulationSpace: 'world',
+        playbackSpeed: 1,
+        rate: 0,
+        rateOverDistance: 1,
+        maxParticles: 16,
+        shape: 'point',
+        speed: 0,
+        lifetime: 10,
+        lifetimeVariance: 0,
+        gravity: { x: 0, y: 0, z: 0 }
+    }, { sceneRoot });
+    sceneRoot.add(effect.root);
+    effect.runtime.startEmission();
+
+    effect.root.position.x = 0.4;
+    effect.runtime.updateFrame(0);
+    assert.ok(Math.abs(effect.runtime.distanceEmissionAccumulator - 0.4) < 1e-12);
+    effect.runtime.pause();
+    effect.runtime.updateFrame(FIXED_SIMULATION_STEP);
+    assert.ok(Math.abs(effect.runtime.distanceEmissionAccumulator - 0.4) < 1e-12,
+        'pause preserves the partial distance threshold');
+    effect.runtime.resume();
+    effect.root.position.x = 1;
+    effect.runtime.updateFrame(0);
+    assert.equal(effect.runtime.particles.length, 1);
+    assert.ok(Math.abs(effect.runtime.particles[0].position.x - 1) < 1e-12);
+
+    effect.runtime.restartEmission();
+    effect.root.position.x = 1.4;
+    effect.runtime.updateFrame(0);
+    assert.ok(Math.abs(effect.runtime.distanceEmissionAccumulator - 0.4) < 1e-12);
+    const frozen = makeComponent({
+        ...effect.component.properties,
+        playbackSpeed: 0
+    }, effect.component.id);
+    effect.harness.setComponent(frozen);
+    effect.runtime.update(frozen, JSON.stringify(effect.component));
+    effect.root.position.x = 10;
+    effect.runtime.updateFrame(FIXED_SIMULATION_STEP);
+    assert.ok(Math.abs(effect.runtime.distanceEmissionAccumulator - 0.4) < 1e-12,
+        'zero playback preserves the partial threshold while ignoring frozen movement');
+
+    const resumed = makeComponent({ ...frozen.properties, playbackSpeed: 1 }, frozen.id);
+    effect.harness.setComponent(resumed);
+    effect.runtime.update(resumed, JSON.stringify(frozen));
+    effect.root.position.x = 10.6;
+    effect.runtime.updateFrame(0);
+    assert.equal(effect.runtime.particles.length, 1);
+    assert.ok(Math.abs(effect.runtime.particles[0].position.x - 10.6) < 1e-9,
+        'resumed emission continues from the preserved fraction without a catch-up trail');
+    effect.runtime.destroy();
+});
+
 test('schema accepts its own defaults and every emitter shape', () => {
     const registry = registryWithParticles();
     const definition = createParticleEffectsComponentDefinition();
     const component = registry.create('particle-effects');
     assert.deepEqual(registry.validate(component, 'object'), []);
-    assert.equal(component.version, 2);
+    assert.equal(component.version, 3);
     for (const option of definition.propertySchema.shape.options) {
         const shaped = registry.create('particle-effects', { shape: option.value });
         assert.deepEqual(registry.validate(shaped, 'object'), [],
@@ -534,7 +892,16 @@ test('schema accepts its own defaults and every emitter shape', () => {
     assert.equal(definition.defaultProperties.maxParticles, 256);
     assert.equal(definition.propertySchema.sizeOverLife.minValue, 0);
     assert.equal(definition.propertySchema.texture.assetKind, 'image/');
-    assert.deepEqual(Object.keys(definition.actions), ['start', 'stop', 'burst', 'reset']);
+    assert.equal(definition.defaultProperties.simulationMode, 'fixed');
+    assert.equal(definition.defaultProperties.playbackSpeed, 1);
+    assert.equal(definition.defaultProperties.rateOverDistance, 0);
+    assert.deepEqual(Object.keys(definition.actions), [
+        'start', 'stop', 'pause', 'resume', 'restart', 'burst', 'reset'
+    ]);
+    assert.deepEqual(
+        definition.runtimeControls.map((control) => control.action),
+        ['restart', 'pause', 'resume', 'burst']
+    );
     assert.deepEqual(
         definition.propertySchema.boxSize.visibleWhen,
         { property: 'shape', equals: 'box' }
