@@ -15,6 +15,7 @@ import {
     projectWorldToMinimap
 } from '../src/modules/core/ui/Minimap.js';
 import { getLayerSpawnPoint, SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
+import { WORLD_SAVE_DRAG_MIME } from '../src/modules/core/spaces/WorldSaveFile.js';
 
 class FakeText {
     constructor(text) {
@@ -475,6 +476,28 @@ test('each Space Map save row can overwrite that save with the current world', a
     spaceMap._refreshAll = () => { refreshes++; };
 
     spaceMap._renderSavesTab(root, spaces);
+    const saveRow = (() => {
+        const visit = (node) => {
+            if (node.className?.split?.(/\s+/).includes('sm-save-item')) return node;
+            for (const child of node.children || []) {
+                const found = visit(child);
+                if (found) return found;
+            }
+            return null;
+        };
+        return visit(root);
+    })();
+    assert.equal(saveRow.draggable, true);
+    const dragData = new Map();
+    const dataTransfer = {
+        effectAllowed: 'none',
+        setData(type, value) { dragData.set(type, value); }
+    };
+    saveRow.listeners.get('dragstart')[0]({ dataTransfer });
+    assert.equal(dataTransfer.effectAllowed, 'copy');
+    assert.deepEqual(JSON.parse(dragData.get(WORLD_SAVE_DRAG_MIME)), {
+        saveId: save.id
+    });
     const overwriteButton = findAllByTag(root, 'button').find(
         (button) => button.dataset.focusKey === `save-${save.id}`
     );

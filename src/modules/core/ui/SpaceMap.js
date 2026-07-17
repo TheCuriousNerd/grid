@@ -15,6 +15,15 @@
  */
 import { MINIMAP_WIDGET_ID } from './Minimap.js';
 import { ComponentEditor } from './ComponentEditor.js';
+import {
+    WORLD_SAVE_DRAG_MIME,
+    WORLD_SAVE_FILE_EXTENSION,
+    isWorldSaveFileMeta,
+    worldSaveDescriptorToFile
+} from '../spaces/WorldSaveFile.js';
+
+const INVENTORY_DRAG_MIME = 'application/x-grid-inventory';
+const LOCAL_FILE_DRAG_MIME = 'application/x-grid-local-file';
 
 export function getLayerSpawnPoint(spacesModule, layerId = undefined) {
     // Keep the optional call out of the default-parameter expression. The
@@ -78,6 +87,7 @@ export class SpaceMap {
         this.grid.modules.on('space:loaded', refresh);
         this.grid.modules.on('space:components-changed', refresh);
         this.grid.modules.on('world-save:created', refresh);
+        this.grid.modules.on('world-save:imported', refresh);
         this.grid.modules.on('world-save:overwritten', refresh);
         this.grid.modules.on('world-save:deleted', refresh);
         this.grid.modules.on('world-save:restored', refresh);
@@ -96,6 +106,28 @@ export class SpaceMap {
         // teardown. The Access tab should discover connected people and newly
         // accepted/removed friends without requiring the window to reopen.
         this._bindAccessIdentityListeners();
+
+        // Save rows are HTML drag sources. A document-level target lets them
+        // materialize through core.files anywhere in the 3D world, while the
+        // Inventory window consumes the same drag before it reaches here.
+        this._onWorldSaveDragOver = (event) => {
+            if (!event.dataTransfer?.types?.includes(WORLD_SAVE_DRAG_MIME)) return;
+            if (event.target?.closest?.('.space-map-body, .ginv-root')) return;
+            event.preventDefault();
+            event.dataTransfer.dropEffect = 'copy';
+        };
+        this._onWorldSaveDrop = (event) => {
+            if (!event.dataTransfer?.types?.includes(WORLD_SAVE_DRAG_MIME)) return;
+            if (event.target?.closest?.('.space-map-body, .ginv-root')) return;
+            event.preventDefault();
+            let payload = null;
+            try {
+                payload = JSON.parse(event.dataTransfer.getData(WORLD_SAVE_DRAG_MIME));
+            } catch { /* foreign payload */ }
+            if (payload?.saveId) void this._dropWorldSaveIntoWorld(payload.saveId);
+        };
+        document.addEventListener('dragover', this._onWorldSaveDragOver);
+        document.addEventListener('drop', this._onWorldSaveDrop);
     }
 
     destroy() {
@@ -111,6 +143,10 @@ export class SpaceMap {
         }
         this._unbindAccessIdentityListeners();
         this._accessIdentityRefresh = null;
+        document.removeEventListener('dragover', this._onWorldSaveDragOver);
+        document.removeEventListener('drop', this._onWorldSaveDrop);
+        this._onWorldSaveDragOver = null;
+        this._onWorldSaveDrop = null;
         document.getElementById('space-map-styles')?.remove();
     }
 
@@ -835,6 +871,136 @@ export class SpaceMap {
         this.grid.modules.get('core.ui')?.api?.showNotification?.(message, 2500);
     }
 
+    _positionInFront() {
+        const camera = this.grid.modules.get('core.scene')?.camera;
+        if (!camera?.position?.clone || !camera?.getWorldDirection) {
+            return { x: 0, y: 1, z: -3 };
+        }
+        const direction = camera.getWorldDirection(camera.position.clone().set(0, 0, 0));
+        const position = camera.position.clone().addScaledVector(direction, 3);
+        return { x: position.x, y: Math.max(position.y, 0.5), z: position.z };
+    }
+
+    async _dropWorldSaveIntoWorld(saveId) {
+        const descriptor = this.grid.modules.get('core.spaces')?.api?.exportWorldSave?.(saveId);
+        const file = worldSaveDescriptorToFile(descriptor);
+        if (!file) {
+            this._notify('That world save is no longer available');
+            return null;
+        }
+        const entity = await this.grid.modules.get('core.files')?.api
+            ?.spawnFileEntity?.(file, this._positionInFront());
+        this._notify(entity
+            ? `Placed ${file.name} in the world`
+            : 'Could not place the world save file');
+        return entity || null;
+    }
+
+    async _importWorldSaveBlob(blob, meta) {
+        if (!blob || !isWorldSaveFileMeta(meta)) return null;
+        return await this.grid.modules.get('core.spaces')?.api
+            ?.importWorldSaveFile?.(blob, meta);
+    }
+
+    async _importWorldSaveSources(sources = []) {
+        let imported = 0;
+        let unavailable = 0;
+        for (const source of sources) {
+            if (!isWorldSaveFileMeta(source?.meta)) continue;
+            let blob = source.blob || null;
+            if (!blob && source.entity) {
+                const files = this.grid.modules.get('core.files')?.api;
+                blob = await files?.ensureBlob?.(source.entity.id, source.entity.data);
+                if (!blob && source.entity.requestTransfer) {
+                    await source.entity.requestTransfer();
+                    blob = await files?.ensureBlob?.(source.entity.id, source.entity.data);
+                }
+            }
+            if (!blob) {
+                unavailable++;
+                continue;
+            }
+            try {
+                if (await this._importWorldSaveBlob(blob, source.meta)) imported++;
+            } catch (error) {
+                console.warn('[SpaceMap] Could not import world save file:', error);
+            }
+        }
+
+        if (imported) {
+            this._notify(`Imported ${imported} world save${imported === 1 ? '' : 's'}`);
+            this._refreshAll();
+        } else if (unavailable) {
+            this._notify('The world save file is still downloading or unavailable');
+        } else {
+            this._notify(`Only ${WORLD_SAVE_FILE_EXTENSION} files can be added to Saves`);
+        }
+        return imported;
+    }
+
+    _installSaveListDropHandlers(list) {
+        list.dataset.gridEntityDrop = 'core:file';
+        list.addEventListener('grid:entity-drop', (event) => {
+            const entities = this.grid.modules.get('core.entities');
+            const accepted = (event.detail?.entityIds || [])
+                .map((id) => entities?.api?.get?.(id))
+                .filter((entity) => entity?.type === 'core:file'
+                    && isWorldSaveFileMeta(entity.data));
+            if (!accepted.length) {
+                this._notify(`Only ${WORLD_SAVE_FILE_EXTENSION} files can be added to Saves`);
+                return;
+            }
+            event.preventDefault();
+            event.detail?.preserveEntities?.(accepted.map((entity) => entity.id));
+            event.detail?.respondWith?.(this._importWorldSaveSources(
+                accepted.map((entity) => ({ meta: entity.data, entity }))
+            ));
+        });
+
+        const isFileDrag = (event) => {
+            const types = event.dataTransfer?.types;
+            return types?.includes(INVENTORY_DRAG_MIME)
+                || types?.includes(LOCAL_FILE_DRAG_MIME);
+        };
+        list.addEventListener('dragover', (event) => {
+            if (!isFileDrag(event)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            event.dataTransfer.dropEffect = 'copy';
+            list.classList.add('sm-save-drop-hover');
+        });
+        list.addEventListener('dragleave', (event) => {
+            if (!list.contains(event.relatedTarget)) list.classList.remove('sm-save-drop-hover');
+        });
+        list.addEventListener('drop', async (event) => {
+            if (!isFileDrag(event)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            list.classList.remove('sm-save-drop-hover');
+            const types = event.dataTransfer.types;
+            if (types.includes(INVENTORY_DRAG_MIME)) {
+                let payload = null;
+                try {
+                    payload = JSON.parse(event.dataTransfer.getData(INVENTORY_DRAG_MIME));
+                } catch { /* foreign payload */ }
+                const sources = await this.grid.modules.get('core.inventory')?.api
+                    ?.readFiles?.(payload?.records || []) || [];
+                await this._importWorldSaveSources(sources);
+                return;
+            }
+
+            let payload = null;
+            try {
+                payload = JSON.parse(event.dataTransfer.getData(LOCAL_FILE_DRAG_MIME));
+            } catch { /* foreign payload */ }
+            const meta = payload?.file;
+            const blob = isWorldSaveFileMeta(meta)
+                ? await this.grid.modules.get('core.files')?.api?.ensureBlob?.(null, meta)
+                : null;
+            await this._importWorldSaveSources([{ meta, blob }]);
+        });
+    }
+
     // --- Components tab (active-space capabilities) ---
     _renderComponentsTab(root, spacesModule) {
         const layerId = spacesModule.api.getActiveLayer?.() ?? 0;
@@ -875,7 +1041,7 @@ export class SpaceMap {
 
         const intro = document.createElement('div');
         intro.className = 'sm-save-note';
-        intro.textContent = 'Save every object in the world as it looks now. People and avatars are never included.';
+        intro.textContent = `Save every object in the world as it looks now. Drag saves into the world or Inventory; drop ${WORLD_SAVE_FILE_EXTENSION} files here to import them. People and avatars are never included.`;
         root.appendChild(intro);
 
         const form = document.createElement('div');
@@ -938,7 +1104,8 @@ export class SpaceMap {
         root.appendChild(ownerNote);
 
         const list = document.createElement('div');
-        list.className = 'sm-list';
+        list.className = 'sm-list sm-save-drop-target';
+        this._installSaveListDropHandlers(list);
         const saves = spacesModule.api.listWorldSaves?.() || [];
 
         if (!saves.length) {
@@ -951,6 +1118,20 @@ export class SpaceMap {
         for (const save of saves) {
             const row = document.createElement('div');
             row.className = 'sm-save-item';
+            row.draggable = true;
+            row.title = `Drag ${save.name} into the world or Inventory`;
+            row.addEventListener('dragstart', (event) => {
+                if (!event.dataTransfer) {
+                    event.preventDefault();
+                    return;
+                }
+                event.dataTransfer.setData(WORLD_SAVE_DRAG_MIME, JSON.stringify({
+                    saveId: save.id
+                }));
+                event.dataTransfer.effectAllowed = 'copy';
+                row.classList?.add?.('sm-save-dragging');
+            });
+            row.addEventListener('dragend', () => row.classList?.remove?.('sm-save-dragging'));
 
             const info = document.createElement('div');
             info.className = 'sm-save-info';
@@ -1627,6 +1808,16 @@ export class SpaceMap {
                 padding: 9px 10px;
                 background: rgba(255,255,255,0.03);
                 border-radius: 8px;
+                cursor: grab;
+            }
+            .sm-save-item:active { cursor: grabbing; }
+            .sm-save-item.sm-save-dragging { opacity: 0.55; }
+            .sm-save-drop-target.sm-save-drop-hover,
+            .sm-save-drop-target.grid-entity-drop-hover {
+                outline: 2px dashed #818cf8;
+                outline-offset: 3px;
+                border-radius: 8px;
+                background: rgba(99,102,241,0.08);
             }
             .sm-save-info {
                 display: flex;
