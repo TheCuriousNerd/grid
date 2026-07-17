@@ -461,6 +461,49 @@ or file dependencies deterministically restores the default background.
 HDR/EXR, six-face cubemaps, reflections, and image-based lighting wait for a
 shared texture/PMREM lease.
 
+### Camera Effects
+
+`space-camera-effects` is a single-instance space component that applies a
+color effect to the local user's view of the 3D world. Built-in choices are
+None, Vignette, Grayscale, Sepia, Pixelate, Scanlines, and Chromatic
+Aberration; an intensity control blends the processed result back toward the
+original frame. The effect applies only to the WebGL world canvas, so Grid's
+DOM windows and controls remain readable.
+
+`core.scene` owns the `EffectComposer`, render targets, and the fixed
+RenderPass -> ShaderPass -> OutputPass pipeline for the one active local
+camera. The space component lends it serializable configuration through an
+opaque runtime token. A stale runtime therefore cannot reset its successor's
+effect. The pipeline is lazy: None, zero intensity, a local opt-out, and spaces
+without this component all retain the ordinary direct-render path without
+allocating composer resources.
+
+Custom GLSL is an inline fragment-body MVP, not an unrestricted post-process
+stack. The body may read `uv`, `originalColor`, `uTime`, `uDeltaTime`,
+`uFrame`, `uResolution`, `uCameraNear`, `uCameraFar`, and `uIntensity`, sample
+`tDiffuse`, and write `color`. Grid wraps it in the existing fragment `main`
+and intensity blend. Source is capped at 16 KiB of UTF-8, and blank bodies,
+preprocessor directives, second `main` functions, loops, `return`, `discard`,
+direct framebuffer/depth writes, image stores, and unbalanced wrapper braces
+are rejected. Validation performs GLSL escaped-newline splicing before it
+checks tokens, so those restrictions cannot be bypassed across physical lines.
+The fullscreen effect material is compiled in isolation before the first
+composed frame, so a broken material in the world is not attributed to the
+camera pass. On a camera-pass compile or render failure the composer is
+disposed, the component reports the bounded diagnostic, and that client falls
+back to direct scene rendering until the configuration changes or the user
+retries it.
+
+Every user can turn **Space camera effects** off in their local Visual Effects
+settings. This changes only that user's rendering; it does not edit the
+space's synchronized component. When camera effects are allowed, built-in
+presets need no further consent. Custom source is preserved but blocked unless
+the user explicitly enables **Custom shaders**, a separate local setting that
+defaults off and also governs Material Surface custom bodies. The current pass
+has no depth, normal, or motion texture and cannot be ordered with additional
+passes. See
+`docs/VFX_AND_SHADERS.md` for the two shader contracts and ownership boundary.
+
 ### Ordinary Video Autoplay
 
 Ordinary Video objects expose a persistent **Autoplay** property beside Loop
@@ -696,8 +739,32 @@ A **Transparency** mode (default `inherit` = the previous opacity-driven
 behavior) adds explicit paths: `opaque` forces solid rendering, `cutout`
 discards pixels below the **Alpha cutoff** while staying in the depth-writing
 pass (opacity/tint-alpha still scale the tested alpha, enabling dissolves),
-and `fade` forces alpha blending even at full opacity. All new properties are
-optional with safe defaults — no version bump, existing saves unaffected.
+and `fade` forces alpha blending even at full opacity.
+
+Version 2 adds a **Surface shader** mode without replacing the authored
+material or its PBR lighting path. Presets include Hologram, Energy Pulse,
+Scanlines, Iridescent Flow, and Posterized Light, plus Custom Only. Grid first
+runs an authored material's own `onBeforeCompile` hook, then injects the preset
+and optional custom statements immediately before Three.js's opaque output;
+tone mapping, color conversion, and fog still run afterward. A deterministic
+program-cache key includes the selected preset and custom source. The same
+hook is applied to late-loaded model meshes, and teardown restores the exact
+original material pointers and hooks.
+
+Custom surface statements may read `gridTime`, `gridDeltaTime`,
+`gridIntensity`, `gridLocalPosition`, and `gridUv`, and may modify
+`outgoingLight` or `diffuseColor.a`. Authored custom source is preserved but
+blocked unless that user enables the default-off local **Custom shaders**
+setting; built-in surface presets remain active without that consent. Source
+is capped at 4,096 characters. Validation performs GLSL escaped-newline
+splicing before comment/token checks and rejects preprocessor directives,
+`main`, loops, `return`, `discard`, direct framebuffer/depth writes, and braces
+that are unbalanced or would close Grid's wrapper block. This is a bounded GLSL
+extension point, not a shader graph or a security/performance sandbox: syntax
+errors and expensive loop-free expressions can still fail or burden a client's
+GPU. It exposes no author-defined uniforms, texture inputs, vertex body,
+includes, or reusable shader assets yet. Version 1 attachments migrate to
+Standard Surface mode, preserving their previous appearance.
 
 ### Media Screen
 
@@ -727,7 +794,8 @@ and bounded startup policy as the managed file viewer.
 
 ### Particle / Effects
 
-`particle-effects` (version 2) is a Shuriken-lite emitter. Color and size use
+`particle-effects` (version 3) is a Shuriken-lite CPU emitter rendered as one
+point-sprite batch. Color and size use
 Tier 2 field types: **`colorOverLife`** is an alpha-aware gradient sampled per
 particle from an interpolated lookup table, **`sizeOverLife`** is a curve
 (min 0), and the old forced end-of-life fade is the explicit **`fadeOut`**
@@ -765,8 +833,36 @@ rotate sprites per particle.
 **Emission timing**: `duration` (0 = infinite) with `looping`, `startDelay`,
 scheduled bursts via `burstInterval` + `burstCount` (the `burst` action still
 accepts `args.count`), and `prewarm` to start fully populated. The `start`,
-`stop`, `burst`, and `reset` actions are unchanged and stay composable with
-the no-code logic components.
+`stop`, `burst`, and `reset` actions stay composable with the no-code logic
+components.
+
+Version 3 adds an authorable per-emitter random **seed**, **playback speed**
+(0 freezes advancement), and Fixed 60 Hz or legacy Per Frame simulation.
+Fixed stepping makes a seeded effect reproduce the same particle state when
+the same simulated time and action schedule arrive in different render-frame
+chunks. In world space it also queues sampled emitter motion and consumes the
+matching path slice alongside each fixed step, preserving the ordering of
+time-rate and distance-rate emissions across equivalent frame chunking.
+`restart` clears live particles and replays the authored seed exactly;
+`pause`/`resume` freeze and continue existing particles, while the inspector
+also exposes Restart, Pause, Resume, and Burst controls. Pause and playback
+speed 0 keep rebasing emitter motion so frozen movement does not create a
+catch-up trail, but preserve any fractional distance threshold already earned.
+Existing v2 saves migrate to Per Frame timing so their integration behavior
+does not silently change; newly created v3 emitters default to Fixed 60 Hz.
+
+Prewarm in Fixed mode uses exact 60 Hz steps when a lifetime fits within the
+240-step cap (up to four seconds). Legacy Per Frame mode keeps its previous
+30 Hz-targeted full-span cadence. Longer prewarm spans are still bounded to 240
+steps and approximate the full lifetime with larger steps.
+
+World-space emitters may also set **Particles per world unit**. Grid samples
+the thresholds along the emitter's movement segment, rather than clumping the
+whole distance burst at the latest transform, which produces continuous trails
+from fast-moving objects even when time emission is zero. Distance catch-up is
+bounded to 512 particles per rendered frame and consumes excess whole
+thresholds instead of building an unbounded backlog. Fixed-step catch-up is
+likewise bounded to 30 simulation steps per rendered frame.
 
 **Performance**: particle objects are pooled (no allocation per emit), GPU
 buffers are sized to the authored `maxParticles` and re-uploaded only over
@@ -1036,8 +1132,13 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   authority and replication semantics rather than per-frame property writes.
 - Model Animation clips are picked from a live runtime-populated dropdown
   (`runtime-enum`), falling back to free text while clips load. Particles
-  support textures, flipbooks, and emitter shapes but still have no collision,
-  and Text / Sign uses available system fonts.
+  support seeded fixed-step simulation, distance trails, textures, flipbooks,
+  and emitter shapes, but still have no collision, event/sub-emitter modules,
+  mesh particles, or ribbons. Text / Sign uses available system fonts.
+- Material Surface custom source is an inline fragment body with fixed inputs;
+  reusable shader assets, declared custom uniforms/textures, vertex hooks,
+  per-slot targeting, and a node editor remain future work. Camera Effects is
+  one color-only pass; it has no ordered stack or depth/normal/motion inputs.
 - Media Screen web surfaces follow the same CSS3D overlay constraints as
   placed windows: remote sites may block framing. A throttled grid of depth
   rays applies a coarse alpha mask when world geometry covers only part of a

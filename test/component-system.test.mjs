@@ -649,6 +649,7 @@ test('core components registers space environment types and rebuilds dependency-
     assert.equal(module.registry.get('space-grid')?.allowMultiple, false);
     assert.equal(module.registry.get('space-spawn-point')?.allowMultiple, false);
     assert.equal(module.registry.get('space-users')?.allowMultiple, false);
+    assert.equal(module.registry.get('space-camera-effects')?.allowMultiple, false);
     assert.equal(module.registry.get('light')?.allowMultiple, true);
     assert.equal(module.registry.get('billboard')?.allowMultiple, false);
     for (const type of [
@@ -701,7 +702,7 @@ test('core components registers space environment types and rebuilds dependency-
     assert.deepEqual(lifecycle, [
         ['suspend', [
             'space-lighting', 'space-skybox', 'space-grid',
-            'space-users', 'collider-walkable'
+            'space-users', 'space-camera-effects', 'collider-walkable'
         ], 'Scene environment is reloading'],
         ['suspend', [
             'model', 'model-animation', 'audio-source',
@@ -712,7 +713,7 @@ test('core components registers space environment types and rebuilds dependency-
         ['suspend', 'media-screen', 'UI surface manager is reloading'],
         ['refresh', [
             'space-lighting', 'space-skybox', 'space-grid',
-            'space-users', 'collider-walkable'
+            'space-users', 'space-camera-effects', 'collider-walkable'
         ]],
         ['refresh', [
             'model', 'model-animation', 'audio-source',
@@ -2496,6 +2497,107 @@ test('component mutation APIs enforce permissions before touching live records',
     assert.deepEqual(object.data.components, []);
     assert.equal(reconciles, 0);
     assert.equal(commits, 0);
+});
+
+test('component property edits validate the complete candidate atomically', async () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'validated-shader-probe',
+        version: 1,
+        displayName: 'Validated Shader Probe',
+        targets: ['object'],
+        defaultProperties: { preset: 'built-in', body: '' },
+        propertySchema: {
+            preset: { type: 'enum', options: ['built-in', 'custom'] },
+            body: { type: 'string' }
+        },
+        validate(component) {
+            const properties = component?.properties || {};
+            if (properties.preset === 'custom' && /\breturn\b/.test(properties.body || '')) {
+                return [{
+                    path: 'properties.body',
+                    message: 'Custom shader body cannot return'
+                }];
+            }
+            return [];
+        }
+    });
+
+    const component = {
+        id: 'validated-shader-1',
+        type: 'validated-shader-probe',
+        version: 1,
+        enabled: true,
+        // Inert source is intentionally retained until Custom is selected.
+        properties: { preset: 'built-in', body: 'return;' }
+    };
+    const object = {
+        id: 'validated-shader-object',
+        data: { owner: 'local-user', components: [component] }
+    };
+    let reconciles = 0;
+    let commits = 0;
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.entities') return { api: { get: () => object } };
+                if (id === 'core.spaces') {
+                    return { api: {
+                        getActiveLayer: () => 0,
+                        getContext: () => ({ type: 'personal' }),
+                        getActiveEntityIds: () => new Set([object.id])
+                    } };
+                }
+                if (id === 'core.permissions') return { api: { can: () => true } };
+                return null;
+            },
+            emit() {}
+        }
+    };
+    const module = {
+        grid,
+        registry,
+        runtime: { reconcileTarget() { reconciles++; } },
+        _canModifyTarget: CoreComponents._canModifyTarget,
+        _resolveMutableTarget: CoreComponents._resolveMutableTarget,
+        _commitTarget() { commits++; }
+    };
+    const setProperties = (updates) => CoreComponents.api.setComponentProperties.call(
+        module,
+        { kind: 'object', id: object.id },
+        component.id,
+        updates
+    );
+
+    await assert.rejects(
+        setProperties({ preset: 'custom' }),
+        /Custom shader body cannot return/
+    );
+    assert.deepEqual(component.properties, { preset: 'built-in', body: 'return;' });
+    assert.equal(reconciles, 0);
+    assert.equal(commits, 0);
+
+    assert.equal(await setProperties({
+        preset: 'custom',
+        body: 'color.rgb *= 0.5;'
+    }), true);
+    assert.deepEqual(component.properties, {
+        preset: 'custom',
+        body: 'color.rgb *= 0.5;'
+    });
+    assert.equal(reconciles, 1);
+    assert.equal(commits, 1);
+
+    await assert.rejects(
+        setProperties({ body: 'return;' }),
+        /Custom shader body cannot return/
+    );
+    assert.deepEqual(component.properties, {
+        preset: 'custom',
+        body: 'color.rgb *= 0.5;'
+    });
+    assert.equal(reconciles, 1);
+    assert.equal(commits, 1);
 });
 
 test('space component editing uses remote Admin grants and keeps Plaza read-only', () => {

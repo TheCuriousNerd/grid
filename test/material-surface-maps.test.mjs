@@ -2,30 +2,55 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 import {
+    MATERIAL_SURFACE_SHADER_PRESETS,
     MATERIAL_SURFACE_TEXTURE_SLOTS,
+    MAX_MATERIAL_SHADER_SOURCE_LENGTH,
     MaterialSurfaceComponentRuntime,
     createMaterialSurfaceComponentDefinition
 } from '../src/modules/core/components/builtins/MaterialSurfaceComponent.js';
+import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
 
-const defaults = createMaterialSurfaceComponentDefinition().defaultProperties;
+const definition = createMaterialSurfaceComponentDefinition();
+const defaults = definition.defaultProperties;
 
 function makeComponent(properties, id = 'material-surface-1') {
     return {
         id,
         type: 'material-surface',
-        version: 1,
+        version: definition.version,
         enabled: true,
         properties: { ...defaults, ...properties }
     };
 }
 
-function makeContext(component, object) {
+function makeContext(component, object, { allowCustomShaders = true } = {}) {
     let current = component;
+    let customShadersAllowed = allowCustomShaders;
     const statuses = [];
     const releases = [];
     const resolutions = [];
+    const listeners = new Map();
+    const modules = {
+        get(id) {
+            if (id !== 'core.storage') return null;
+            return {
+                api: {
+                    async getUserSettings() {
+                        return { allowCustomShaders: customShadersAllowed };
+                    }
+                }
+            };
+        },
+        on(event, handler) {
+            if (!listeners.has(event)) listeners.set(event, new Set());
+            listeners.get(event).add(handler);
+        },
+        off(event, handler) {
+            listeners.get(event)?.delete(handler);
+        }
+    };
     const context = {
-        grid: { modules: { get: () => null } },
+        grid: { modules },
         object,
         component: current,
         getComponent: () => current,
@@ -48,6 +73,12 @@ function makeContext(component, object) {
         setComponent(next) {
             current = next;
             context.component = next;
+        },
+        setCustomShaderPermission(value) {
+            customShadersAllowed = value === true;
+            for (const handler of [...(listeners.get('settings:changed') || [])]) {
+                handler({ key: 'allowCustomShaders', value: customShadersAllowed });
+            }
         }
     };
 }
@@ -76,7 +107,6 @@ function imageAsset(fill, name) {
 }
 
 test('material surface exposes texture map slots and transparency schema', () => {
-    const definition = createMaterialSurfaceComponentDefinition();
     for (const slot of MATERIAL_SURFACE_TEXTURE_SLOTS) {
         assert.equal(definition.defaultProperties[slot.property], null);
         assert.equal(definition.propertySchema[slot.property].type, 'asset');
@@ -102,6 +132,307 @@ test('material surface exposes texture map slots and transparency schema', () =>
     );
     assert.equal(defaults.normalScale, 1);
     assert.equal(defaults.aoIntensity, 1);
+    assert.equal(definition.version, 2);
+    assert.equal(defaults.mode, 'standard');
+    assert.deepEqual(
+        definition.propertySchema.mode.options.map((option) => option.value),
+        ['standard', 'surface-shader']
+    );
+    assert.deepEqual(
+        definition.propertySchema.shaderPreset.options.map((option) => option.value),
+        Object.keys(MATERIAL_SURFACE_SHADER_PRESETS)
+    );
+    for (const input of [
+        'gridTime', 'gridDeltaTime', 'gridIntensity', 'gridLocalPosition', 'gridUv'
+    ]) {
+        assert.match(definition.propertySchema.shaderFragmentBody.description, new RegExp(input));
+    }
+});
+
+test('material surface v1 migrates to standard mode and custom statements are bounded', () => {
+    const registry = new ComponentRegistry();
+    registry.register(definition);
+    const legacy = {
+        id: 'legacy-surface',
+        type: 'material-surface',
+        version: 1,
+        enabled: true,
+        properties: {
+            tint: '#123456',
+            opacity: 0.75,
+            mode: 'surface-shader',
+            shaderPreset: 'pulse',
+            shaderIntensity: 4,
+            shaderFragmentBody: 'outgoingLight = vec3(0.0);'
+        }
+    };
+    const migrated = registry.prepare(legacy, 'object');
+    assert.equal(migrated.errors.length, 0);
+    assert.equal(migrated.migrated, true);
+    assert.equal(migrated.component.version, 2);
+    assert.equal(migrated.component.properties.mode, 'standard');
+    assert.equal(migrated.component.properties.shaderPreset, 'custom');
+    assert.equal(migrated.component.properties.shaderIntensity, 1);
+    assert.equal(migrated.component.properties.shaderFragmentBody, '');
+    assert.equal(migrated.component.properties.tint, '#123456');
+    assert.equal(migrated.component.properties.opacity, 0.75);
+
+    const errorsFor = (shaderFragmentBody) => registry.prepare({
+        ...migrated.component,
+        properties: { ...migrated.component.properties, mode: 'surface-shader', shaderFragmentBody }
+    }, 'object').errors.map((error) => error.message).join('; ');
+    assert.match(errorsFor('x'.repeat(MAX_MATERIAL_SHADER_SOURCE_LENGTH + 1)), /at most 4096/);
+    assert.match(errorsFor('void main() { outgoingLight = vec3(1.0); }'), /main/);
+    assert.match(errorsFor('#define BRIGHT 1\noutgoingLight *= float(BRIGHT);'), /preprocessor/);
+    assert.match(errorsFor('for (int i = 0; i < 2; i++) outgoingLight *= 0.9;'), /loops/);
+    assert.match(errorsFor('while (gridTime > 0.0) { break; }'), /loops/);
+    assert.match(errorsFor('do { outgoingLight *= 0.9; } while (false);'), /loops/);
+    assert.match(errorsFor('return;'), /exit/);
+    assert.match(errorsFor('ret\\\nurn;'), /exit/);
+    assert.match(errorsFor('discard;'), /exit/);
+    assert.match(errorsFor('gl_FragColor = vec4(1.0);'), /framebuffer/);
+    assert.match(errorsFor('gl_Frag\\\nColor = vec4(1.0);'), /framebuffer/);
+    assert.match(errorsFor('gl_FragDepthEXT = 0.5;'), /framebuffer/);
+    assert.match(errorsFor('pc_fragColor = vec4(1.0);'), /framebuffer/);
+    assert.match(errorsFor('} outgoingLight = vec3(0.0); {'), /balanced/);
+    assert.match(errorsFor('if (gridTime > 0.0) { outgoingLight *= 0.5;'), /balanced/);
+    assert.equal(errorsFor('if (gridTime > 0.0) { outgoingLight *= 0.5; }'), '');
+    assert.equal(errorsFor('// for and main are harmless in comments\noutgoingLight *= 1.1;'), '');
+});
+
+test('surface shader injects after authored hooks, caches by source, and updates uniforms', async () => {
+    const original = new THREE.MeshStandardMaterial({ color: '#ffffff' });
+    original.onBeforeCompile = (shader) => {
+        shader.fragmentShader = shader.fragmentShader.replace(
+            'void main()',
+            '// authored material hook\nvoid main()'
+        );
+    };
+    original.customProgramCacheKey = () => 'authored-key';
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), original);
+    const component = makeComponent({
+        mode: 'surface-shader',
+        shaderPreset: 'pulse',
+        shaderIntensity: 1.5,
+        shaderFragmentBody: 'outgoingLight += vec3(gridIntensity * 0.01);'
+    });
+    const harness = makeContext(component, { id: 'shader-host', mesh });
+    const runtime = new MaterialSurfaceComponentRuntime(harness.context);
+    await runtime.start();
+
+    const override = mesh.material;
+    const shader = {
+        uniforms: {},
+        vertexShader: `
+void main() {
+    vec3 transformed = position;
+    #include <project_vertex>
+}`,
+        fragmentShader: `
+void main() {
+    vec4 diffuseColor = vec4(1.0);
+    vec3 outgoingLight = vec3(1.0);
+    #include <opaque_fragment>
+}`
+    };
+    override.onBeforeCompile(shader, {});
+    assert.match(shader.fragmentShader, /authored material hook/);
+    assert.match(shader.fragmentShader, /float gridPulse/);
+    assert.match(shader.fragmentShader, /outgoingLight \+= vec3\(gridIntensity \* 0\.01\)/);
+    assert.ok(
+        shader.fragmentShader.indexOf('outgoingLight +=')
+        < shader.fragmentShader.indexOf('#include <opaque_fragment>')
+    );
+    assert.match(shader.vertexShader, /vGridMaterialLocalPosition = transformed/);
+    assert.match(shader.vertexShader, /vGridMaterialUv = uv/);
+    assert.deepEqual(
+        [shader.uniforms.gridTime.value, shader.uniforms.gridDeltaTime.value,
+            shader.uniforms.gridIntensity.value],
+        [0, 0, 1.5]
+    );
+    const firstCacheKey = override.customProgramCacheKey();
+    assert.match(firstCacheKey, /^\["grid-material-surface-v2","authored-key","pulse",/);
+
+    runtime.updateFrame(0.125);
+    assert.deepEqual(
+        [shader.uniforms.gridTime.value, shader.uniforms.gridDeltaTime.value],
+        [0.125, 0.125]
+    );
+
+    const before = JSON.stringify(harness.context.getComponent());
+    harness.setComponent(makeComponent({
+        ...component.properties,
+        shaderIntensity: 2.25,
+        shaderFragmentBody: 'outgoingLight *= 0.75;'
+    }));
+    await runtime.update(harness.context.getComponent(), before);
+    assert.notEqual(override.customProgramCacheKey(), firstCacheKey);
+
+    const nextShader = {
+        uniforms: {},
+        vertexShader: shader.vertexShader.replace(
+            /\/\/ GRID material surface inputs[\s\S]*?void main\(\)/,
+            'void main()'
+        ).replace(
+            /vGridMaterialLocalPosition = transformed;[\s\S]*?#include <project_vertex>/,
+            '#include <project_vertex>'
+        ),
+        fragmentShader: `
+void main() {
+    vec4 diffuseColor = vec4(1.0);
+    vec3 outgoingLight = vec3(1.0);
+    #include <opaque_fragment>
+}`
+    };
+    override.onBeforeCompile(nextShader, {});
+    assert.match(nextShader.fragmentShader, /outgoingLight \*= 0\.75/);
+    assert.equal(nextShader.uniforms.gridIntensity.value, 2.25);
+
+    const standardBefore = JSON.stringify(harness.context.getComponent());
+    harness.setComponent(makeComponent({ ...harness.context.getComponent().properties, mode: 'standard' }));
+    await runtime.update(harness.context.getComponent(), standardBefore);
+    assert.equal(override.onBeforeCompile, original.onBeforeCompile);
+    assert.equal(override.customProgramCacheKey, original.customProgramCacheKey);
+
+    runtime.destroy();
+    assert.equal(mesh.material, original);
+    mesh.geometry.dispose();
+    original.dispose();
+});
+
+test('custom shader source is locally blocked without hiding presets or erasing authored data', async () => {
+    const customSource = 'outgoingLight += vec3(0.123);';
+    const component = makeComponent({
+        mode: 'surface-shader',
+        shaderPreset: 'pulse',
+        shaderFragmentBody: customSource
+    });
+    const original = new THREE.MeshStandardMaterial();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), original);
+    const harness = makeContext(component, { id: 'shader-consent-host', mesh }, {
+        allowCustomShaders: false
+    });
+    const runtime = new MaterialSurfaceComponentRuntime(harness.context);
+    await runtime.start();
+
+    const compile = () => {
+        const shader = {
+            uniforms: {},
+            vertexShader: `void main() {
+    vec3 transformed = position;
+    #include <project_vertex>
+}`,
+            fragmentShader: `void main() {
+    vec4 diffuseColor = vec4(1.0);
+    vec3 outgoingLight = vec3(1.0);
+    #include <opaque_fragment>
+}`
+        };
+        mesh.material.onBeforeCompile(shader, {});
+        return shader.fragmentShader;
+    };
+
+    const blockedShader = compile();
+    assert.match(blockedShader, /float gridPulse/, 'the built-in preset remains available');
+    assert.doesNotMatch(blockedShader, /0\.123/, 'authored GLSL is not executed without local consent');
+    assert.equal(harness.context.getComponent().properties.shaderFragmentBody, customSource,
+        'the authored component data remains intact');
+    assert.equal(harness.statuses.at(-1).state, 'warning');
+    assert.match(harness.statuses.at(-1).message, /Settings > Visual Effects/);
+
+    harness.setCustomShaderPermission(true);
+    assert.match(compile(), /0\.123/, 'enabling the local setting activates the retained source');
+    assert.deepEqual(harness.statuses.at(-1), { state: 'ready', message: '' });
+
+    const hookAfterConsent = mesh.material.onBeforeCompile;
+    runtime.destroy();
+    harness.setCustomShaderPermission(false);
+    assert.equal(mesh.material, original);
+    assert.equal(mesh.material.onBeforeCompile, original.onBeforeCompile);
+    assert.notEqual(hookAfterConsent, original.onBeforeCompile);
+    mesh.geometry.dispose();
+    original.dispose();
+});
+
+test('surface shader cache keys retain complete source and cannot alias old 32-bit collisions', async () => {
+    const firstSource = '//u9e\noutgoingLight*=1.;';
+    const secondSource = '//122n0\noutgoingLight*=1.;';
+    const legacyHash = (source) => {
+        const value = `custom\u0000${source}`;
+        let hash = 2166136261;
+        for (let index = 0; index < value.length; index++) {
+            hash ^= value.charCodeAt(index);
+            hash = Math.imul(hash, 16777619);
+        }
+        return hash >>> 0;
+    };
+    assert.equal(legacyHash(firstSource), legacyHash(secondSource),
+        'fixture demonstrates the removed 32-bit collision');
+
+    const original = new THREE.MeshStandardMaterial();
+    const mesh = new THREE.Mesh(new THREE.BoxGeometry(), original);
+    const component = makeComponent({
+        mode: 'surface-shader',
+        shaderPreset: 'custom',
+        shaderFragmentBody: firstSource
+    });
+    const harness = makeContext(component, { id: 'shader-key-host', mesh });
+    const runtime = new MaterialSurfaceComponentRuntime(harness.context);
+    await runtime.start();
+    const firstKey = mesh.material.customProgramCacheKey();
+    assert.match(firstKey, /u9e/);
+
+    harness.setComponent(makeComponent({
+        ...component.properties,
+        shaderFragmentBody: secondSource
+    }));
+    await runtime.update();
+    const secondKey = mesh.material.customProgramCacheKey();
+    assert.match(secondKey, /122n0/);
+    assert.notEqual(secondKey, firstKey);
+
+    runtime.destroy();
+    mesh.geometry.dispose();
+    original.dispose();
+});
+
+test('surface shader reaches late meshes and teardown restores exact material pointers', async () => {
+    const root = new THREE.Group();
+    const original = new THREE.MeshStandardMaterial();
+    const first = new THREE.Mesh(new THREE.BoxGeometry(), original);
+    root.add(first);
+    const component = makeComponent({ mode: 'surface-shader', shaderPreset: 'hologram' });
+    const harness = makeContext(component, { id: 'late-shader-host', mesh: root });
+    const runtime = new MaterialSurfaceComponentRuntime(harness.context);
+    await runtime.start();
+
+    const firstOverride = first.material;
+    assert.notEqual(firstOverride, original);
+    assert.match(firstOverride.customProgramCacheKey(), /grid-material-surface-v2/);
+    assert.match(firstOverride.customProgramCacheKey(), /hologram/);
+
+    const lateOriginal = new THREE.MeshBasicMaterial();
+    const late = new THREE.Mesh(new THREE.SphereGeometry(), lateOriginal);
+    root.add(late);
+    runtime.updateFrame(0.016);
+    assert.notEqual(late.material, lateOriginal);
+    assert.match(late.material.customProgramCacheKey(), /grid-material-surface-v2/);
+    assert.match(late.material.customProgramCacheKey(), /hologram/);
+
+    let firstDisposals = 0;
+    let lateDisposals = 0;
+    firstOverride.addEventListener('dispose', () => firstDisposals++);
+    late.material.addEventListener('dispose', () => lateDisposals++);
+    runtime.destroy();
+    runtime.destroy();
+    assert.equal(first.material, original);
+    assert.equal(late.material, lateOriginal);
+    assert.deepEqual([firstDisposals, lateDisposals], [1, 1]);
+
+    first.geometry.dispose();
+    late.geometry.dispose();
+    original.dispose();
+    lateOriginal.dispose();
 });
 
 test('transparency modes drive alphaTest/transparent/depthWrite and inherit restores', async () => {
