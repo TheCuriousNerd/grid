@@ -32,10 +32,12 @@ export default {
         this.api.addRemoteUser = this.api.addRemoteUser.bind(this);
         this.api.removeRemoteUser = this.api.removeRemoteUser.bind(this);
         this.api.getFriends = this.api.getFriends.bind(this);
+        this.api.isFriend = this.api.isFriend.bind(this);
         this.api.getFriendRequests = this.api.getFriendRequests.bind(this);
         this.api.sendFriendRequest = this.api.sendFriendRequest.bind(this);
         this.api.acceptFriendRequest = this.api.acceptFriendRequest.bind(this);
         this.api.rejectFriendRequest = this.api.rejectFriendRequest.bind(this);
+        this.api.removeFriend = this.api.removeFriend.bind(this);
         this.api.blockUser = this.api.blockUser.bind(this);
         this.api.unblockUser = this.api.unblockUser.bind(this);
         this.api.getBlockedUsers = this.api.getBlockedUsers.bind(this);
@@ -97,6 +99,10 @@ export default {
             return this.friends.getFriends();
         },
 
+        isFriend(publicKey) {
+            return this.friends.isFriend(publicKey);
+        },
+
         getFriendRequests() {
             return this.friends.getFriendRequests();
         },
@@ -111,6 +117,10 @@ export default {
 
         rejectFriendRequest(publicKey) {
             return this.friends.rejectFriendRequest(publicKey);
+        },
+
+        async removeFriend(publicKey) {
+            return await this.friends.removeFriend(publicKey);
         },
 
         blockUser(publicKey) {

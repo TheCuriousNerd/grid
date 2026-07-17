@@ -32,7 +32,7 @@ command.
 | `npm run test:objects` | Objects menu and world-object workflows |
 | `npm run test:files` | File manager and transfer behavior |
 | `npm run test:storage` | Large files, Electron file references, blob GC |
-| `npm run test:spaces` | Named world saves and space persistence |
+| `npm run test:spaces` | Named world saves, space persistence, and layer access policies |
 | `npm run test:components` | Component runtime, logic, visual/VFX, models |
 | `npm run test:input` | Bindings and input controller |
 | `npm run test:profiles` | Profile vaults, migration, signed chat |

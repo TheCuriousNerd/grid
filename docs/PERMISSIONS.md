@@ -11,6 +11,19 @@ persists grants, revokes, access mode, visibility, whitelists, and per-user
 levels; routes grant/revoke updates over the network; and checks visitor edits
 on the layer owner's node.
 
+Owners manage these policies from **Space Map → Access**. Each owned layer can
+be Private, Friends, or Public, with explicit per-user Viewer, Editor, Admin,
+or Blocked overrides. Private still admits explicit grants. Friends is resolved
+against the owner's accepted local friend list, never a visitor claim. Public
+and Friends visits receive a signed, session-only Viewer level from the owner;
+explicit grants remain persisted and synchronized separately.
+
+Changing visibility, revoking a rule, blocking a user, or removing a friend
+revalidates active visitors. Anyone who no longer qualifies receives an
+owner-authenticated kick and returns to the Plaza. An explicit Blocked rule
+always overrides Public or Friends visibility; **Use default** removes that rule
+and returns the person to the layer-wide policy.
+
 Levels are `NONE`, `VIEWER`, `EDITOR`, `ADMIN`, and `OWNER`. Implemented action
 checks are:
 
@@ -24,16 +37,14 @@ presence:broadcast presence:view
 ```
 
 The runtime API is reached through `grid.modules.get('core.permissions').api`
-and exposes `can`, `canUser`, visit/join checks, level lookup, grant/revoke,
-layer permission/mode/visibility setters, whitelist helpers, and an event
-emitter. Layer IDs are owner-scoped; pass an owner public key when querying a
-remote owner's layer.
+and exposes `can`, `canUser`, visit/join checks, level lookup, grant/revoke/clear,
+layer permission/mode/visibility setters, whitelist helpers, session access,
+and an event emitter. Layer IDs are owner-scoped; pass an owner public key when
+querying a remote owner's layer.
 
 Current limitations:
 
 - permissions are primarily layer-centric, not a full object/file policy matrix
-- `friends` visibility is reserved but its authoritative friend check is not
-  implemented
 - external modules run as trusted renderer JavaScript
 - module manifest permission strings are not prompted for or enforced by a
   sandbox/API proxy

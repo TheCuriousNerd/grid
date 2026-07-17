@@ -335,7 +335,16 @@ export class NetworkManager {
             return true;
         }
 
-        this._emit('friend-event', { from: fromPeerId, event: eventPayload });
+        const senderPublicKey = signer
+            || (data.signed ? data.signer : null)
+            || this.getPeerById(fromPeerId)?.publicKey
+            || null;
+        if (!senderPublicKey) {
+            console.warn('[Network] Dropping friend event without an authenticated sender');
+            return true;
+        }
+
+        this._emit('friend-event', { from: fromPeerId, senderPublicKey, event: eventPayload });
         return true;
     }
 
@@ -1128,6 +1137,7 @@ export class NetworkManager {
                 label: 'Block User',
                 icon: '🚫',
                 action: () => {
+                    this.grid.modules.get('core.users')?.api?.blockUser?.(publicKey);
                     this.blockPeer(peer);
                     ui?.showNotification?.(`Blocked ${peerName}`, 2000);
                     onAction?.('block');

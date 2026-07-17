@@ -1288,6 +1288,7 @@ export class SpaceManager {
 
         if (!response || response.denied) {
             finishEntry();
+            permissions?.api?.clearRemoteAccess?.(publicKey, layerId);
             const ui = this.grid.modules.get('core.ui');
             ui?.api?.showNotification?.('Access denied to this layer', 3000);
             return false;
@@ -1404,6 +1405,14 @@ export class SpaceManager {
                     owner: publicKey,
                     targetLayer: layerId
                 };
+                // The owner's signed response is the authority for visibility-
+                // based access (public/friends) that has no durable grant.
+                const accessLevel = Number.isInteger(response.accessLevel)
+                    && response.accessLevel >= 1
+                    && response.accessLevel <= 3
+                    ? response.accessLevel
+                    : 1;
+                permissions?.api?.recordRemoteAccess?.(publicKey, layerId, accessLevel);
                 this._refreshPendingEntityVisibility();
                 // A fresh, request-bound owner signature makes this snapshot
                 // the authoritative baseline, even if local revision storage
@@ -3591,6 +3600,45 @@ export class SpaceManager {
         return !!sent;
     }
 
+    // Re-check visitors after an access policy or friendship change. A targeted
+    // public key is safe to message even when it is in another layer because
+    // the receiver authenticates the owner and ignores non-matching contexts.
+    revalidateVisitors(layerId = 0, publicKey = null) {
+        const permissions = this.grid.modules.get('core.permissions');
+        if (!permissions?.api?.canUserVisitLayer) return [];
+
+        const users = this.grid.modules.get('core.users');
+        const ownerPublicKey = users?.api?.getCurrentUser?.()?.publicKey || null;
+        const candidates = new Set();
+
+        if (publicKey) {
+            candidates.add(publicKey);
+        } else {
+            const presences = this.grid.modules.get('core.presence')?.api
+                ?.getRemotePresences?.() || [];
+            for (const presence of presences) {
+                const activity = presence?.activity;
+                if (!presence?.publicKey
+                    || activity?.context !== 'visiting'
+                    || activity.owner !== ownerPublicKey
+                    || (activity.layerId ?? 0) !== layerId) {
+                    continue;
+                }
+                candidates.add(presence.publicKey);
+            }
+        }
+
+        const kicked = [];
+        for (const candidate of candidates) {
+            if (candidate === ownerPublicKey
+                || permissions.api.canUserVisitLayer(candidate, layerId)) {
+                continue;
+            }
+            if (this.kickVisitor(candidate, layerId)) kicked.push(candidate);
+        }
+        return kicked;
+    }
+
     _onLayerKick(data) {
         const layerId = data?.layerId ?? 0;
 
@@ -3604,6 +3652,9 @@ export class SpaceManager {
             || (this.context.targetLayer ?? 0) !== layerId) {
             return;
         }
+
+        this.grid.modules.get('core.permissions')?.api
+            ?.clearRemoteAccess?.(senderKey, layerId);
 
         const ui = this.grid.modules.get('core.ui');
         ui?.api?.showNotification?.('You were removed from this layer by its owner', 3000);
@@ -3705,11 +3756,13 @@ export class SpaceManager {
         }
 
         const snapshot = this._snapshotLayer(layerId);
+        const accessLevel = permissions?.api?.getLevel?.(requesterPublicKey, layerId) ?? 1;
         await network?.api?.sendSignedToPeer?.(fromPeerId, 'space-layer-response', {
             requestId,
             ownerPublicKey: currentUser?.publicKey || null,
             layerId,
             denied: false,
+            accessLevel,
             worldRevision: this._getWorldRevision(currentUser?.publicKey, layerId),
             snapshot
         });
