@@ -614,9 +614,35 @@ export default {
             component = resolved?.components.find((item) => item?.id === componentId);
             if (!component || component.type !== definition.type
                 || component.version !== definition.version) return false;
-            if (!component.properties || typeof component.properties !== 'object'
-                || Array.isArray(component.properties)) {
-                component.properties = {};
+            const currentProperties = component.properties
+                && typeof component.properties === 'object'
+                && !Array.isArray(component.properties)
+                ? component.properties
+                : {};
+            // Property schemas validate each edited value in isolation. Run
+            // the definition-level validator against the complete candidate
+            // before touching the live record as well, because component
+            // invariants may depend on multiple fields (for example, a shader
+            // body only becomes executable when its preset switches to
+            // Custom). This also keeps rejected batches atomic.
+            const candidate = {
+                ...component,
+                properties: {
+                    ...currentProperties,
+                    ...preparedUpdates
+                }
+            };
+            const componentErrors = this.registry.validate(
+                candidate,
+                resolved.target.kind
+            );
+            if (componentErrors.length) {
+                throw new Error(componentErrors
+                    .map((error) => error.message)
+                    .join('; '));
+            }
+            if (component.properties !== currentProperties) {
+                component.properties = currentProperties;
             }
             Object.assign(component.properties, preparedUpdates);
             this.runtime.reconcileTarget(resolved.target);
