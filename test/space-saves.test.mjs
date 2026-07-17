@@ -5,10 +5,13 @@ import entitiesModuleDefinition from '../src/modules/core/entities/index.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+import { createWorldSavePreview } from '../src/modules/core/ui/WorldSavePreview.js';
 import {
     WORLD_SAVE_FILE_FORMAT,
     WORLD_SAVE_FILE_MIME,
-    WORLD_SAVE_FILE_VERSION
+    WORLD_SAVE_FILE_VERSION,
+    WORLD_SAVE_PREVIEW_MAX_BYTES,
+    normalizeWorldSavePreview
 } from '../src/modules/core/spaces/WorldSaveFile.js';
 
 const OWNER_KEY = 'owner-public-key';
@@ -18,6 +21,48 @@ const VISITING_LAYER = -2;
 
 function clone(value) {
     return value === undefined ? undefined : structuredClone(value);
+}
+
+function makeWebPBytes(byteLength, width, height) {
+    const bytes = Buffer.alloc(Math.max(byteLength, 30));
+    bytes.write('RIFF', 0, 'ascii');
+    bytes.writeUInt32LE(bytes.length - 8, 4);
+    bytes.write('WEBP', 8, 'ascii');
+    bytes.write('VP8 ', 12, 'ascii');
+    bytes.writeUInt32LE(bytes.length - 20, 16);
+    bytes.set([0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a], 20);
+    bytes.writeUInt16LE(width, 26);
+    bytes.writeUInt16LE(height, 28);
+    return bytes;
+}
+
+function makeJpegBytes(byteLength, width, height) {
+    const bytes = Buffer.alloc(Math.max(byteLength, 23));
+    bytes.set([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08]);
+    bytes.writeUInt16BE(height, 7);
+    bytes.writeUInt16BE(width, 9);
+    bytes.set([
+        0x03,
+        0x01, 0x11, 0x00,
+        0x02, 0x11, 0x00,
+        0x03, 0x11, 0x00,
+        0xff, 0xd9
+    ], 11);
+    return bytes;
+}
+
+function makePreviewBytes(byteLength, mimeType, width, height) {
+    return mimeType === 'image/jpeg'
+        ? makeJpegBytes(byteLength, width, height)
+        : makeWebPBytes(byteLength, width, height);
+}
+
+function makePreview(byteLength = 48, mimeType = 'image/webp', width = 640, height = 360) {
+    return {
+        dataUrl: `data:${mimeType};base64,${makePreviewBytes(byteLength, mimeType, width, height).toString('base64')}`,
+        width,
+        height
+    };
 }
 
 function vector(value = {}, fallback = 0) {
@@ -273,6 +318,49 @@ function replacementPayload(snapshot, {
     };
 }
 
+test('preview encoding produces a fixed-aspect image inside the byte budget', async () => {
+    const drawCalls = [];
+    const context = {
+        fillRect() {},
+        drawImage(...args) { drawCalls.push(args); }
+    };
+    const canvas = {
+        width: 0,
+        height: 0,
+        getContext: () => context,
+        toBlob(callback, mimeType) {
+            callback(new Blob([makePreviewBytes(1024, mimeType, 640, 360)], { type: mimeType }));
+        }
+    };
+    const preview = await createWorldSavePreview(
+        { width: 1920, height: 1080 },
+        { documentRef: { createElement: () => canvas } }
+    );
+
+    assert.equal(preview.width, 640);
+    assert.equal(preview.height, 360);
+    assert.equal(preview.mimeType, 'image/webp');
+    assert.equal(preview.byteLength, 1024);
+    assert.ok(preview.byteLength <= WORLD_SAVE_PREVIEW_MAX_BYTES);
+    assert.equal(drawCalls.length, 1);
+});
+
+test('world save preview validation checks encoded image dimensions', () => {
+    const webp = makePreview(48, 'image/webp', 640, 360);
+    const jpeg = makePreview(64, 'image/jpeg', 512, 288);
+    assert.ok(normalizeWorldSavePreview(webp));
+    assert.ok(normalizeWorldSavePreview(jpeg));
+
+    assert.equal(normalizeWorldSavePreview({ ...webp, width: 320 }), null,
+        'declared dimensions must match the encoded WebP canvas');
+    assert.equal(normalizeWorldSavePreview({ ...jpeg, height: 144 }), null,
+        'declared dimensions must match the encoded JPEG frame');
+
+    const oversizedIntrinsic = makePreview(48, 'image/webp', 641, 360);
+    assert.equal(normalizeWorldSavePreview({ ...oversizedIntrinsic, width: 640 }), null,
+        'encoded dimensions cannot hide an oversized bitmap behind bounded metadata');
+});
+
 async function deliverSignedReplacement(harness, {
     verified = true,
     signer = OWNER_KEY,
@@ -425,7 +513,8 @@ test('world saves export as portable files and import as independent save entrie
         label: 'Packed',
         position: { x: 2, y: 3, z: 4 }
     }));
-    const original = await harness.manager.createWorldSave('Portable: Checkpoint');
+    const preview = makePreview();
+    const original = await harness.manager.createWorldSave('Portable: Checkpoint', preview);
 
     const descriptor = harness.manager.exportWorldSave(original.id);
     assert.equal(descriptor.name, 'Portable- Checkpoint.grid-save');
@@ -434,6 +523,7 @@ test('world saves export as portable files and import as independent save entrie
     assert.equal(envelope.format, WORLD_SAVE_FILE_FORMAT);
     assert.equal(envelope.version, WORLD_SAVE_FILE_VERSION);
     assert.equal('id' in envelope.save, false);
+    assert.deepEqual(envelope.save.preview, normalizeWorldSavePreview(preview));
     assert.deepEqual(
         envelope.save.snapshot.entities.map((entity) => entity.id),
         ['portable-cube']
@@ -447,6 +537,7 @@ test('world saves export as portable files and import as independent save entrie
     assert.notEqual(imported.id, original.id);
     assert.equal(imported.name, original.name);
     assert.equal(imported.objectCount, 1);
+    assert.deepEqual(imported.preview, normalizeWorldSavePreview(preview));
     assert.equal(harness.manager.worldSaves.length, 2);
     assert.notEqual(
         storedSave(harness.manager, imported.id).snapshot,
@@ -454,6 +545,73 @@ test('world saves export as portable files and import as independent save entrie
     );
     assert.ok(harness.events.some(({ event, payload }) =>
         event === 'world-save:imported' && payload.id === imported.id));
+});
+
+test('world save previews are bounded, replaceable, clearable, and preserved on overwrite', async () => {
+    const harness = createHarness();
+    harness.addEntity(makeEntity('preview-cube'));
+    const initialPreview = makePreview(48, 'image/webp');
+    const replacementPreview = makePreview(64, 'image/jpeg', 512, 288);
+
+    const created = await harness.manager.createWorldSave('Preview checkpoint', initialPreview);
+    assert.deepEqual(created.preview, normalizeWorldSavePreview(initialPreview));
+    assert.deepEqual(storedSave(harness.manager, created.id).preview, created.preview);
+
+    const overwritten = await harness.manager.overwriteWorldSave(created.id);
+    assert.deepEqual(overwritten.preview, created.preview, 'world-only overwrite should preserve preview');
+
+    const updated = await harness.manager.setWorldSavePreview(created.id, replacementPreview);
+    assert.deepEqual(updated.preview, normalizeWorldSavePreview(replacementPreview));
+    assert.ok(harness.events.some(({ event, payload }) =>
+        event === 'world-save:preview-changed'
+        && payload.id === created.id
+        && payload.hasPreview === true));
+
+    assert.equal(await harness.manager.clearWorldSavePreview(created.id), true);
+    assert.equal(harness.manager.listWorldSaves()[0].preview, null);
+    assert.equal('preview' in storedSave(harness.manager, created.id), false);
+    assert.ok(harness.events.some(({ event, payload }) =>
+        event === 'world-save:preview-changed'
+        && payload.id === created.id
+        && payload.hasPreview === false));
+
+    await assert.rejects(
+        harness.manager.setWorldSavePreview(created.id, makePreview(WORLD_SAVE_PREVIEW_MAX_BYTES + 1)),
+        /invalid or too large/
+    );
+    assert.equal(await harness.manager.clearWorldSavePreview('missing-save'), false);
+});
+
+test('world save imports discard unsafe or oversized optional previews', async () => {
+    const harness = createHarness();
+    const portable = {
+        format: WORLD_SAVE_FILE_FORMAT,
+        version: WORLD_SAVE_FILE_VERSION,
+        save: makeSave('unsafe-preview', [makeSavedEntity('safe-cube')])
+    };
+    portable.save.preview = {
+        dataUrl: 'data:image/svg+xml;base64,PHN2Zz48L3N2Zz4=',
+        width: 640,
+        height: 360
+    };
+
+    const imported = await harness.manager.importWorldSaveFile(JSON.stringify(portable), {
+        name: 'unsafe-preview.grid-save',
+        mimeType: WORLD_SAVE_FILE_MIME
+    });
+    assert.ok(imported);
+    assert.equal(imported.preview, null);
+    assert.equal('preview' in storedSave(harness.manager, imported.id), false);
+
+    const oversizedIntrinsic = makePreview(48, 'image/webp', 641, 360);
+    portable.save.preview = { ...oversizedIntrinsic, width: 640 };
+    const crafted = await harness.manager.importWorldSaveFile(JSON.stringify(portable), {
+        name: 'crafted-preview.grid-save',
+        mimeType: WORLD_SAVE_FILE_MIME
+    });
+    assert.ok(crafted);
+    assert.equal(crafted.preview, null);
+    assert.equal('preview' in storedSave(harness.manager, crafted.id), false);
 });
 
 test('world save imports reject ordinary JSON and unsafe snapshots', async () => {

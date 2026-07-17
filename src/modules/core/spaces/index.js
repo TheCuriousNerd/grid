@@ -289,6 +289,8 @@ export default {
         this.api.exportWorldSave = this.api.exportWorldSave.bind(this);
         this.api.importWorldSaveFile = this.api.importWorldSaveFile.bind(this);
         this.api.overwriteWorldSave = this.api.overwriteWorldSave.bind(this);
+        this.api.setWorldSavePreview = this.api.setWorldSavePreview.bind(this);
+        this.api.clearWorldSavePreview = this.api.clearWorldSavePreview.bind(this);
         this.api.deleteWorldSave = this.api.deleteWorldSave.bind(this);
         this.api.canRestoreWorldSave = this.api.canRestoreWorldSave.bind(this);
         this.api.restoreWorldSave = this.api.restoreWorldSave.bind(this);
@@ -421,8 +423,8 @@ export default {
             return this.manager.listWorldSaves();
         },
 
-        async createWorldSave(name) {
-            return await this.manager.createWorldSave(name);
+        async createWorldSave(name, preview = null) {
+            return await this.manager.createWorldSave(name, preview);
         },
 
         exportWorldSave(saveId) {
@@ -433,8 +435,16 @@ export default {
             return await this.manager.importWorldSaveFile(file, meta);
         },
 
-        async overwriteWorldSave(saveId) {
-            return await this.manager.overwriteWorldSave(saveId);
+        async overwriteWorldSave(saveId, preview = undefined) {
+            return await this.manager.overwriteWorldSave(saveId, preview);
+        },
+
+        async setWorldSavePreview(saveId, preview) {
+            return await this.manager.setWorldSavePreview(saveId, preview);
+        },
+
+        async clearWorldSavePreview(saveId) {
+            return await this.manager.clearWorldSavePreview(saveId);
         },
 
         async deleteWorldSave(saveId) {

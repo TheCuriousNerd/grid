@@ -18,9 +18,15 @@ import { ComponentEditor } from './ComponentEditor.js';
 import {
     WORLD_SAVE_DRAG_MIME,
     WORLD_SAVE_FILE_EXTENSION,
+    WORLD_SAVE_PREVIEW_HEIGHT,
+    WORLD_SAVE_PREVIEW_WIDTH,
     isWorldSaveFileMeta,
     worldSaveDescriptorToFile
 } from '../spaces/WorldSaveFile.js';
+import {
+    createWorldSavePreview,
+    createWorldSavePreviewFromFile
+} from './WorldSavePreview.js';
 
 const INVENTORY_DRAG_MIME = 'application/x-grid-inventory';
 const LOCAL_FILE_DRAG_MIME = 'application/x-grid-local-file';
@@ -63,6 +69,7 @@ export class SpaceMap {
 
     init() {
         this._destroyed = false;
+        this._previewInputs = new Set();
         this._injectStyles();
 
         const input = this.grid.modules.get('core.input');
@@ -89,6 +96,7 @@ export class SpaceMap {
         this.grid.modules.on('world-save:created', refresh);
         this.grid.modules.on('world-save:imported', refresh);
         this.grid.modules.on('world-save:overwritten', refresh);
+        this.grid.modules.on('world-save:preview-changed', refresh);
         this.grid.modules.on('world-save:deleted', refresh);
         this.grid.modules.on('world-save:restored', refresh);
         this.grid.modules.on('widget:visibility-changed', ({ id }) => {
@@ -147,6 +155,9 @@ export class SpaceMap {
         document.removeEventListener('drop', this._onWorldSaveDrop);
         this._onWorldSaveDragOver = null;
         this._onWorldSaveDrop = null;
+        for (const input of this._previewInputs || []) input.remove();
+        this._previewInputs?.clear?.();
+        this._previewInputs = null;
         document.getElementById('space-map-styles')?.remove();
     }
 
@@ -1043,6 +1054,106 @@ export class SpaceMap {
         }
     }
 
+    async _captureWorldSavePreview() {
+        const frame = this.grid.modules.get('core.scene')?.api?.captureCameraFrame?.({
+            width: WORLD_SAVE_PREVIEW_WIDTH,
+            height: WORLD_SAVE_PREVIEW_HEIGHT
+        });
+        if (!frame) return null;
+        return await createWorldSavePreview(frame);
+    }
+
+    _showWorldSavePreviewMenu(save, x, y) {
+        const ui = this.grid.modules.get('core.ui');
+        if (!ui?.api?.showContextMenu) return;
+        const items = [
+            { header: `Preview for ${save.name}` },
+            {
+                label: 'Capture Current View',
+                icon: '📷',
+                action: () => void this._captureAndSetWorldSavePreview(save)
+            },
+            {
+                label: 'Choose Image…',
+                icon: '🖼️',
+                action: () => this._chooseWorldSavePreviewImage(save)
+            }
+        ];
+        if (save.preview) {
+            items.push(
+                { separator: true },
+                {
+                    label: 'Clear Preview',
+                    icon: '🗑️',
+                    action: () => void this._clearWorldSavePreview(save)
+                }
+            );
+        }
+        ui.api.showContextMenu(Number(x) || 0, Number(y) || 0, items, { saveId: save.id });
+    }
+
+    async _captureAndSetWorldSavePreview(save) {
+        try {
+            const preview = await this._captureWorldSavePreview();
+            if (this._destroyed) return;
+            if (!preview) throw new Error('The current camera frame is unavailable');
+            await this._setWorldSavePreview(save, preview);
+        } catch (error) {
+            console.error('[SpaceMap] Could not capture world save preview:', error);
+            this._notify('Could not capture the current view');
+        }
+    }
+
+    _chooseWorldSavePreviewImage(save) {
+        const input = document.createElement('input');
+        input.type = 'file';
+        input.accept = 'image/png,image/jpeg,image/webp,image/gif,image/avif';
+        input.hidden = true;
+        const cleanup = () => {
+            this._previewInputs?.delete?.(input);
+            input.remove();
+        };
+        this._previewInputs?.add?.(input);
+        input.addEventListener('cancel', cleanup, { once: true });
+        input.addEventListener('change', async () => {
+            const file = input.files?.[0] || null;
+            try {
+                if (!file) return;
+                const preview = await createWorldSavePreviewFromFile(file);
+                if (this._destroyed) return;
+                await this._setWorldSavePreview(save, preview);
+            } catch (error) {
+                console.error('[SpaceMap] Could not use world save preview image:', error);
+                this._notify(error?.message || 'Could not use that preview image');
+            } finally {
+                cleanup();
+            }
+        }, { once: true });
+        document.body.appendChild(input);
+        input.click();
+    }
+
+    async _setWorldSavePreview(save, preview) {
+        const updated = await this.grid.modules.get('core.spaces')?.api
+            ?.setWorldSavePreview?.(save.id, preview);
+        if (!updated) throw new Error('The world save is no longer available');
+        this._notify(`Updated preview for “${save.name}”`);
+        this._refreshAll();
+    }
+
+    async _clearWorldSavePreview(save) {
+        try {
+            const cleared = await this.grid.modules.get('core.spaces')?.api
+                ?.clearWorldSavePreview?.(save.id);
+            if (!cleared) throw new Error('The world save is no longer available');
+            this._notify(`Cleared preview for “${save.name}”`);
+            this._refreshAll();
+        } catch (error) {
+            console.error('[SpaceMap] Could not clear world save preview:', error);
+            this._notify('Could not clear this preview');
+        }
+    }
+
     // --- Saves tab ---
     _renderSavesTab(root, spacesModule) {
         const status = document.createElement('div');
@@ -1060,7 +1171,7 @@ export class SpaceMap {
 
         const intro = document.createElement('div');
         intro.className = 'sm-save-note';
-        intro.textContent = `Save every object in the world as it looks now. Drag saves into the world or Inventory; drop ${WORLD_SAVE_FILE_EXTENSION} files here to import them. People and avatars are never included.`;
+        intro.textContent = `Save every object in the world as it looks now. New saves include your current camera view; select a thumbnail to capture it again or choose an image, and right-click it to clear. Drag saves into the world or Inventory; drop ${WORLD_SAVE_FILE_EXTENSION} files here to import them. People and avatars are never included.`;
         root.appendChild(intro);
 
         const form = document.createElement('div');
@@ -1094,8 +1205,12 @@ export class SpaceMap {
             saveBtn.disabled = true;
             saveBtn.textContent = 'Saving…';
             try {
+                const preview = await this._captureWorldSavePreview().catch((error) => {
+                    console.warn('[SpaceMap] Could not capture world save preview:', error);
+                    return null;
+                });
                 const liveSpaces = this.grid.modules.get('core.spaces');
-                const saved = await liveSpaces?.api?.createWorldSave?.(nameInput.value);
+                const saved = await liveSpaces?.api?.createWorldSave?.(nameInput.value, preview);
                 if (!saved) throw new Error('Save was not created');
                 this.grid.modules.get('core.ui')?.api?.showNotification?.(`Saved “${saved.name}”`, 2200);
                 delete root.dataset.saveDraft;
@@ -1152,6 +1267,38 @@ export class SpaceMap {
             });
             row.addEventListener('dragend', () => row.classList?.remove?.('sm-save-dragging'));
 
+            const previewBtn = document.createElement('button');
+            previewBtn.className = `sm-save-preview${save.preview ? ' has-preview' : ''}`;
+            previewBtn.type = 'button';
+            previewBtn.draggable = false;
+            previewBtn.setAttribute('aria-label', `${save.preview ? 'Change' : 'Add'} preview for ${save.name}`);
+            previewBtn.title = save.preview
+                ? 'Preview options (right-click to clear)'
+                : 'Add a preview from your camera or an image';
+            if (save.preview) {
+                const previewImage = document.createElement('img');
+                previewImage.className = 'sm-save-preview-image';
+                previewImage.src = save.preview.dataUrl;
+                previewImage.alt = '';
+                previewImage.draggable = false;
+                previewBtn.appendChild(previewImage);
+            } else {
+                const placeholder = document.createElement('span');
+                placeholder.className = 'sm-save-preview-empty';
+                placeholder.textContent = 'Add preview';
+                previewBtn.appendChild(placeholder);
+            }
+            const showPreviewMenu = (x, y) => this._showWorldSavePreviewMenu(save, x, y);
+            previewBtn.onclick = () => {
+                const rect = previewBtn.getBoundingClientRect();
+                showPreviewMenu(rect.left, rect.bottom + 4);
+            };
+            previewBtn.addEventListener('contextmenu', (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                showPreviewMenu(event.clientX, event.clientY);
+            });
+
             const info = document.createElement('div');
             info.className = 'sm-save-info';
             const title = document.createElement('span');
@@ -1178,8 +1325,15 @@ export class SpaceMap {
                 overwriteBtn.disabled = true;
                 overwriteBtn.textContent = 'Saving…';
                 try {
+                    const preview = await this._captureWorldSavePreview().catch((error) => {
+                        console.warn('[SpaceMap] Could not capture world save preview:', error);
+                        return undefined;
+                    });
                     const liveSpaces = this.grid.modules.get('core.spaces');
-                    const overwritten = await liveSpaces?.api?.overwriteWorldSave?.(save.id);
+                    const overwritten = await liveSpaces?.api?.overwriteWorldSave?.(
+                        save.id,
+                        preview || undefined
+                    );
                     if (!overwritten) throw new Error('Overwrite was rejected');
                     this.grid.modules.get('core.ui')?.api?.showNotification?.(
                         `Updated “${save.name}”`, 2200
@@ -1276,7 +1430,7 @@ export class SpaceMap {
             };
 
             actions.append(overwriteBtn, loadBtn, deleteBtn);
-            row.append(info, actions);
+            row.append(previewBtn, info, actions);
             list.appendChild(row);
         }
 
@@ -1831,6 +1985,42 @@ export class SpaceMap {
             }
             .sm-save-item:active { cursor: grabbing; }
             .sm-save-item.sm-save-dragging { opacity: 0.55; }
+            .sm-save-preview {
+                position: relative;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                flex: 0 0 96px;
+                width: 96px;
+                height: 54px;
+                padding: 0;
+                overflow: hidden;
+                border: 1px solid rgba(255,255,255,0.13);
+                border-radius: 7px;
+                background: linear-gradient(145deg, rgba(99,102,241,0.13), rgba(255,255,255,0.035));
+                color: rgba(255,255,255,0.48);
+                cursor: pointer;
+            }
+            .sm-save-preview:hover,
+            .sm-save-preview:focus-visible {
+                border-color: rgba(129,140,248,0.75);
+                outline: none;
+            }
+            .sm-save-preview-image {
+                display: block;
+                width: 100%;
+                height: 100%;
+                object-fit: cover;
+            }
+            .sm-save-preview-empty {
+                max-width: 70px;
+                font-size: 9px;
+                font-weight: 650;
+                line-height: 1.25;
+                text-align: center;
+                text-transform: uppercase;
+                letter-spacing: 0.45px;
+            }
             .sm-save-drop-target.sm-save-drop-hover,
             .sm-save-drop-target.grid-entity-drop-hover {
                 outline: 2px dashed #818cf8;
@@ -1841,6 +2031,7 @@ export class SpaceMap {
             .sm-save-info {
                 display: flex;
                 flex-direction: column;
+                flex: 1;
                 min-width: 0;
                 gap: 3px;
             }
