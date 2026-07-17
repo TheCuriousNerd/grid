@@ -1,7 +1,7 @@
 import { PermissionManager, PermissionLevel, LayerMode, LayerVisibility, ActionRequirements } from './PermissionManager.js';
 
 export default {
-    async onLoad(grid) {
+    async onLoad(grid, ctx) {
         this.grid = grid;
         console.log('core.permissions loading...');
 
@@ -11,6 +11,13 @@ export default {
         // Store remote permissions (permissions granted to us by others)
         this.remotePermissions = new Map(); // ownerPublicKey -> { layerId: level }
         await this._loadRemotePermissions();
+        this.remoteSessionPermissions = ctx?.previousState?.remoteSessionPermissions
+            ? new Map(ctx.previousState.remoteSessionPermissions)
+            : new Map();
+
+        this.manager.on('permissions-changed', (change) => {
+            this.grid.modules.emit('permissions:changed', change);
+        });
 
         // Listen for permission grants/revokes and send to affected users
         this.manager.on('permission-granted', ({ publicKey, level, layerId }) => {
@@ -33,12 +40,15 @@ export default {
         this.api.getLevel = this.api.getLevel.bind(this);
         this.api.grant = this.api.grant.bind(this);
         this.api.revoke = this.api.revoke.bind(this);
+        this.api.clearUserPermission = this.api.clearUserPermission.bind(this);
         this.api.canJoinLayer = this.api.canJoinLayer.bind(this);
         this.api.canVisitLayer = this.api.canVisitLayer.bind(this);
         this.api.setLayerPermissions = this.api.setLayerPermissions.bind(this);
         this.api.getLayerPermissions = this.api.getLayerPermissions.bind(this);
         this.api.setLayerMode = this.api.setLayerMode.bind(this);
         this.api.setLayerVisibility = this.api.setLayerVisibility.bind(this);
+        this.api.recordRemoteAccess = this.api.recordRemoteAccess.bind(this);
+        this.api.clearRemoteAccess = this.api.clearRemoteAccess.bind(this);
         this.api.allowUser = this.api.allowUser.bind(this);
         this.api.disallowUser = this.api.disallowUser.bind(this);
         this.api.on = this.api.on.bind(this);
@@ -52,6 +62,16 @@ export default {
         if (!storage?.api?.readFile) return;
 
         try {
+            // This file is optional for a fresh profile. Check the logical
+            // profile-scoped listing first so its normal absence does not
+            // produce a noisy 404 in StorageManager or the browser console.
+            if (storage.api.listFiles) {
+                const files = await storage.api.listFiles();
+                if (Array.isArray(files) && !files.includes('remote_permissions.json')) {
+                    console.log('[Permissions] No saved remote permissions found');
+                    return;
+                }
+            }
             const data = await storage.api.readFile('remote_permissions.json');
             if (data?.owners && typeof data.owners === 'object') {
                 this.remotePermissions = new Map(Object.entries(data.owners));
@@ -109,8 +129,8 @@ export default {
             // reloads, so the closure's `network` may be a dead instance.
             const net = this.grid.modules.get('core.network');
             const senderPublicKey = net?.api?.getPeerById?.(data.fromPeerId)?.publicKey;
-            if (senderPublicKey && senderPublicKey !== ownerPublicKey) {
-                console.warn(`[Permissions] Ignoring permission update: sender ${senderPublicKey.slice(0, 8)} is not the owner`);
+            if (!senderPublicKey || senderPublicKey !== ownerPublicKey) {
+                console.warn('[Permissions] Ignoring permission update from an unauthenticated owner');
                 return;
             }
 
@@ -120,6 +140,7 @@ export default {
             }
             const ownerPerms = this.remotePermissions.get(ownerPublicKey);
             ownerPerms[layerId] = level;
+            this._setRemoteSessionAccess(ownerPublicKey, layerId, level);
             this._saveRemotePermissions();
             this.grid.modules.emit('permissions:changed', {
                 ownerPublicKey,
@@ -150,7 +171,7 @@ export default {
         network.api.on?.('permission-update', this._onPermissionUpdate);
     },
 
-    onUnload(grid) {
+    onUnload(grid, { reloading } = {}) {
         // Local and remote permissions are persisted to storage, so a
         // reload re-initializes from disk; only the network hook needs
         // manual cleanup.
@@ -160,6 +181,11 @@ export default {
             this._onPermissionUpdate = null;
         }
         this.manager = null;
+        if (reloading) {
+            return {
+                remoteSessionPermissions: new Map(this.remoteSessionPermissions || [])
+            };
+        }
     },
 
     // Export constants for use by other modules
@@ -171,12 +197,15 @@ export default {
     api: {
         // Check if current user can perform action
         can(action, options = {}) {
-            return this.manager.can(action, options);
+            const publicKey = this.grid.modules.get('core.users')?.api
+                ?.getCurrentUser?.()?.publicKey;
+            if (!publicKey) return false;
+            return this._canUserWithContext(publicKey, action, options);
         },
 
         // Check if specific user can perform action
         canUser(publicKey, action, options = {}) {
-            return this.manager.canUser(publicKey, action, options);
+            return this._canUserWithContext(publicKey, action, options);
         },
 
         // Owner-side check: can this user visit one of OUR layers?
@@ -196,8 +225,9 @@ export default {
             if (currentUser && publicKey === currentUser.publicKey
                 && ownerPublicKey && ownerPublicKey !== currentUser.publicKey) {
                 // Our level on a remote owner's layer comes from grants they sent us.
-                const level = this.remotePermissions.get(ownerPublicKey)?.[layerId];
-                return level ?? 0;
+                const explicitLevel = this.remotePermissions.get(ownerPublicKey)?.[layerId];
+                if (explicitLevel !== undefined) return explicitLevel;
+                return this.remoteSessionPermissions.get(ownerPublicKey)?.[layerId] ?? 0;
             }
 
             return this.manager.getLevel(publicKey, layerId);
@@ -211,6 +241,10 @@ export default {
         // Revoke permission from user
         revoke(publicKey, layerId) {
             return this.manager.revoke(publicKey, layerId);
+        },
+
+        clearUserPermission(publicKey, layerId) {
+            return this.manager.clearUserPermission(publicKey, layerId);
         },
 
         // Check if user can join layer
@@ -229,20 +263,16 @@ export default {
                 console.log(`[Permissions] Found remote perms for owner:`, ownerPerms);
                 const level = ownerPerms[layerId];
                 console.log(`[Permissions] Level for layer ${layerId}: ${level}`);
-                if (level !== undefined && level > 0) {
-                    console.log(`[Permissions] Found remote permission: level ${level} for layer ${layerId}`);
-                    return true;
+                if (level !== undefined) {
+                    return level > PermissionLevel.NONE;
                 }
-                console.log(`[Permissions] Remote permission exists but level is ${level}`);
-            } else {
-                console.log(`[Permissions] No remote permissions found for owner ${ownerPublicKey?.slice(0, 8)}`);
             }
 
-            // Fall back to local check (may not be accurate for remote layers)
-            console.log(`[Permissions] Falling back to local check...`);
-            const localResult = this.manager.canVisitLayer(ownerPublicKey, layerId);
-            console.log(`[Permissions] Local check result: ${localResult}`);
-            return localResult;
+            const sessionLevel = this.remoteSessionPermissions.get(ownerPublicKey)?.[layerId];
+            if (sessionLevel !== undefined) return sessionLevel > PermissionLevel.NONE;
+
+            const users = this.grid.modules.get('core.users');
+            return users?.api?.getCurrentUser?.()?.publicKey === ownerPublicKey;
         },
 
         // Set permissions for a layer
@@ -265,6 +295,31 @@ export default {
             return this.manager.setLayerVisibility(layerId, visibility);
         },
 
+        // Called only after a signed owner response authorizes a visit.
+        recordRemoteAccess(ownerPublicKey, layerId, level) {
+            if (!ownerPublicKey
+                || !Number.isSafeInteger(layerId)
+                || !Number.isInteger(level)
+                || level < PermissionLevel.VIEWER
+                || level > PermissionLevel.ADMIN) {
+                return false;
+            }
+            this._setRemoteSessionAccess(ownerPublicKey, layerId, level);
+            this.grid.modules.emit('permissions:changed', { ownerPublicKey, layerId, level });
+            return true;
+        },
+
+        clearRemoteAccess(ownerPublicKey, layerId) {
+            const ownerLevels = this.remoteSessionPermissions.get(ownerPublicKey);
+            if (!ownerLevels || ownerLevels[layerId] === undefined) return false;
+            delete ownerLevels[layerId];
+            if (Object.keys(ownerLevels).length === 0) {
+                this.remoteSessionPermissions.delete(ownerPublicKey);
+            }
+            this.grid.modules.emit('permissions:changed', { ownerPublicKey, layerId, level: 0 });
+            return true;
+        },
+
         // Add user to whitelist
         allowUser(publicKey, layerId) {
             return this.manager.allowUser(publicKey, layerId);
@@ -283,5 +338,40 @@ export default {
         off(event, callback) {
             this.manager.off(event, callback);
         }
+    },
+
+    _setRemoteSessionAccess(ownerPublicKey, layerId, level) {
+        if (!this.remoteSessionPermissions.has(ownerPublicKey)) {
+            this.remoteSessionPermissions.set(ownerPublicKey, {});
+        }
+        this.remoteSessionPermissions.get(ownerPublicKey)[layerId] = level;
+    },
+
+    _canUserWithContext(publicKey, action, options = {}) {
+        const spaces = this.grid.modules.get('core.spaces');
+        const context = spaces?.api?.getContext?.();
+        const activeLayer = spaces?.api?.getActiveLayer?.();
+        const currentUserKey = this.grid.modules.get('core.users')?.api
+            ?.getCurrentUser?.()?.publicKey;
+        const targetsActiveVisit = context?.type === 'visiting'
+            && publicKey === currentUserKey
+            && (options.layerId === undefined
+                || options.layerId === activeLayer
+                || options.layerId === context.targetLayer);
+
+        if (targetsActiveVisit) {
+            const remoteLayerId = context.targetLayer ?? 0;
+            const explicitLevel = this.remotePermissions.get(context.owner)?.[remoteLayerId];
+            const level = explicitLevel !== undefined
+                ? explicitLevel
+                : this.remoteSessionPermissions.get(context.owner)?.[remoteLayerId] ?? 0;
+            return this.manager.canUser(publicKey, action, {
+                ...options,
+                layerId: remoteLayerId,
+                levelOverride: level
+            });
+        }
+
+        return this.manager.canUser(publicKey, action, options);
     }
 };

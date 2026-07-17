@@ -99,6 +99,7 @@ export class FriendsManager {
 
         this.ui?.api?.showNotification?.('Friend request accepted', 2500);
         this._emit('friend-added', { publicKey: fromPublicKey });
+        this._announceFriendsChanged(fromPublicKey, 'added');
         this._persist();
     }
 
@@ -111,18 +112,51 @@ export class FriendsManager {
 
     blockUser(publicKey) {
         if (!publicKey) return;
+        const wasFriend = this.friends.has(publicKey);
         this.blockedUsers.add(publicKey);
         this.incomingRequests.delete(publicKey);
         this.outgoingRequests.delete(publicKey);
         this.friends.delete(publicKey);
+        this.presenceSnapshots.delete(publicKey);
+        if (wasFriend) this._emit('friend-removed', { publicKey, reason: 'blocked' });
+        this._emit('user-blocked', { publicKey });
+        this._announceFriendsChanged(publicKey, 'blocked');
         this._persist();
         this.ui?.api?.showNotification?.('User blocked', 2500);
+        return true;
     }
 
     unblockUser(publicKey) {
-        if (!publicKey) return;
-        this.blockedUsers.delete(publicKey);
+        if (!publicKey || !this.blockedUsers.delete(publicKey)) return false;
+        this._emit('user-unblocked', { publicKey });
+        this._announceFriendsChanged(publicKey, 'unblocked');
         this._persist();
+        return true;
+    }
+
+    async removeFriend(publicKey) {
+        if (!publicKey || !this.friends.delete(publicKey)) return false;
+
+        this.presenceSnapshots.delete(publicKey);
+        this._emit('friend-removed', { publicKey, reason: 'removed' });
+        this._announceFriendsChanged(publicKey, 'removed');
+        await this._persist();
+
+        const peer = this.network?.api?.getPeerByPublicKey?.(publicKey);
+        if (peer?.id) {
+            try {
+                await this.network.api.sendFriendEvent(peer.id, {
+                    event: 'remove',
+                    from: this.users?.api?.getPublicKey?.(),
+                    timestamp: Date.now()
+                });
+            } catch (error) {
+                console.warn('[Friends] Could not notify removed friend:', error);
+            }
+        }
+
+        this.ui?.api?.showNotification?.('Friend removed', 2500);
+        return true;
     }
 
     getFriends() {
@@ -130,6 +164,12 @@ export class FriendsManager {
             ...friend,
             presence: this.presenceSnapshots.get(friend.publicKey) || null
         }));
+    }
+
+    isFriend(publicKey) {
+        return !!publicKey
+            && !this.blockedUsers.has(publicKey)
+            && this.friends.has(publicKey);
     }
 
     getFriendRequests() {
@@ -217,7 +257,17 @@ export class FriendsManager {
                 this.outgoingRequests.delete(sender);
                 this.ui?.api?.showNotification?.('Friend request accepted', 3500);
                 this._emit('friend-added', { publicKey: sender });
+                this._announceFriendsChanged(sender, 'added');
                 this._persist();
+                break;
+            case 'remove':
+                if (this.friends.delete(sender)) {
+                    this.presenceSnapshots.delete(sender);
+                    this.ui?.api?.showNotification?.('A friend removed you', 3000);
+                    this._emit('friend-removed', { publicKey: sender, reason: 'remote-removed' });
+                    this._announceFriendsChanged(sender, 'remote-removed');
+                    this._persist();
+                }
                 break;
             case 'status':
                 this._handlePresenceChange(eventData.presence || {});
@@ -255,6 +305,10 @@ export class FriendsManager {
         const label = presence.name || key?.slice(0, 8) || 'Friend';
         const statusLabel = presence.availability || presence.status || 'online';
         this.ui?.api?.showNotification?.(`${label} is now ${statusLabel}`, 2500);
+    }
+
+    _announceFriendsChanged(publicKey, reason) {
+        this.grid.modules.emit?.('friends:changed', { publicKey, reason });
     }
 
     // Event system

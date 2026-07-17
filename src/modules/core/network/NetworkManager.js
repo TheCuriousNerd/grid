@@ -1128,6 +1128,7 @@ export class NetworkManager {
                 label: 'Block User',
                 icon: '🚫',
                 action: () => {
+                    this.grid.modules.get('core.users')?.api?.blockUser?.(publicKey);
                     this.blockPeer(peer);
                     ui?.showNotification?.(`Blocked ${peerName}`, 2000);
                     onAction?.('block');

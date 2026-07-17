@@ -58,6 +58,13 @@ export class PermissionManager {
 
     async init() {
         await this._loadPermissions();
+        this.grid.modules.on?.('friends:changed', ({ publicKey } = {}) => {
+            for (const [layerId, permissions] of this.layerPermissions) {
+                if (permissions?.visibility === LayerVisibility.FRIENDS) {
+                    this._revalidateVisitors(layerId, publicKey || null);
+                }
+            }
+        });
         console.log('[Permissions] Initialized');
     }
 
@@ -103,8 +110,11 @@ export class PermissionManager {
             ...existing,
             ...permissions
         });
-        this._emit('permissions-changed', { layerId, permissions: this.layerPermissions.get(layerId) });
+        const next = this.layerPermissions.get(layerId);
+        this._emit('permissions-changed', { layerId, permissions: next });
         this._savePermissions();
+        this._revalidateVisitors(layerId);
+        return true;
     }
 
     // Get permissions for a layer
@@ -203,8 +213,7 @@ export class PermissionManager {
                 return true;
 
             case LayerVisibility.FRIENDS:
-                // TODO: Check if visitor is in owner's friends list
-                return false;
+                return this.grid.modules.get('core.users')?.api?.isFriend?.(visitorPublicKey) === true;
 
             case LayerVisibility.PRIVATE:
             default:
@@ -265,8 +274,10 @@ export class PermissionManager {
 
     // Check if a specific user can perform an action
     canUser(publicKey, action, options = {}) {
-        const { layerId, targetOwnerId } = options;
-        const level = this.getLevel(publicKey, layerId);
+        const { layerId, targetOwnerId, levelOverride } = options;
+        const level = Number.isInteger(levelOverride)
+            ? levelOverride
+            : this.getLevel(publicKey, layerId);
 
         // Check "own" variants for entity operations
         if (action === 'entity:modify' && targetOwnerId) {
@@ -295,6 +306,14 @@ export class PermissionManager {
     grant(publicKey, level, layerId) {
         console.log(`[Permissions] grant() called: publicKey=${publicKey?.slice(0, 8)}, level=${level}, layerId=${layerId}`);
 
+        if (!this._isValidPublicKey(publicKey)
+            || !Number.isInteger(level)
+            || level < PermissionLevel.VIEWER
+            || level > PermissionLevel.ADMIN) {
+            console.warn('[Permissions] Refusing invalid grant');
+            return false;
+        }
+
         if (!this.can('layer:permissions', { layerId })) {
             console.warn('[Permissions] Not authorized to grant permissions');
             return false;
@@ -307,6 +326,7 @@ export class PermissionManager {
         perms.users[publicKey] = level;
 
         // Also add to allowed list if whitelist mode
+        if (!perms.allowed) perms.allowed = [];
         if (perms.mode === LayerMode.WHITELIST && !perms.allowed.includes(publicKey)) {
             perms.allowed.push(publicKey);
         }
@@ -314,13 +334,14 @@ export class PermissionManager {
         this.setLayerPermissions(layerId, perms);
         console.log(`[Permissions] Successfully granted level ${level} to user on layer ${layerId}`);
         this._emit('permission-granted', { publicKey, level, layerId });
-        this._savePermissions();
         return true;
     }
 
     // Revoke permission from a user
     revoke(publicKey, layerId) {
         console.log(`[Permissions] revoke() called: publicKey=${publicKey?.slice(0, 8)}, layerId=${layerId}`);
+
+        if (!this._isValidPublicKey(publicKey)) return false;
 
         if (!this.can('layer:permissions', { layerId })) {
             console.warn('[Permissions] Not authorized to revoke permissions');
@@ -344,7 +365,21 @@ export class PermissionManager {
         this.setLayerPermissions(layerId, perms);
         console.log(`[Permissions] Successfully revoked permissions for user on layer ${layerId}`);
         this._emit('permission-revoked', { publicKey, layerId });
-        this._savePermissions();
+        return true;
+    }
+
+    // Remove an explicit grant/deny so the layer visibility policy applies.
+    clearUserPermission(publicKey, layerId) {
+        if (!this._isValidPublicKey(publicKey)
+            || !this.can('layer:permissions', { layerId })) {
+            return false;
+        }
+
+        const perms = this.getLayerPermissions(layerId);
+        if (perms.users) delete perms.users[publicKey];
+        if (perms.allowed) perms.allowed = perms.allowed.filter(key => key !== publicKey);
+        this.setLayerPermissions(layerId, perms);
+        this._emit('permission-cleared', { publicKey, layerId });
         return true;
     }
 
@@ -363,6 +398,10 @@ export class PermissionManager {
 
     // Set layer visibility (for visiting from Plaza)
     setLayerVisibility(layerId, visibility) {
+        if (!Object.values(LayerVisibility).includes(visibility)) {
+            console.warn(`[Permissions] Invalid layer visibility: ${visibility}`);
+            return false;
+        }
         if (!this.can('layer:permissions', { layerId })) {
             console.warn('[Permissions] Not authorized to change layer visibility');
             return false;
@@ -393,7 +432,6 @@ export class PermissionManager {
             this.setLayerPermissions(layerId, perms);
             console.log(`[Permissions] Successfully added user to allowed list on layer ${layerId}`);
             this._emit('user-allowed', { publicKey, layerId });
-            this._savePermissions();
         } else {
             console.log(`[Permissions] User already in allowed list on layer ${layerId}`);
         }
@@ -415,7 +453,6 @@ export class PermissionManager {
             this.setLayerPermissions(layerId, perms);
             console.log(`[Permissions] Successfully removed user from allowed list on layer ${layerId}`);
             this._emit('user-disallowed', { publicKey, layerId });
-            this._savePermissions();
         }
         return true;
     }
@@ -443,6 +480,18 @@ export class PermissionManager {
 
         // Fallback to current user as owner
         return currentUserKey || null;
+    }
+
+    _isValidPublicKey(publicKey) {
+        return typeof publicKey === 'string'
+            && publicKey.length > 0
+            && publicKey.length <= 4096
+            && publicKey.trim() === publicKey
+            && !/\s/.test(publicKey);
+    }
+
+    _revalidateVisitors(layerId, publicKey = null) {
+        this.grid.modules.get('core.spaces')?.api?.revalidateVisitors?.(layerId, publicKey);
     }
 
     // Event system

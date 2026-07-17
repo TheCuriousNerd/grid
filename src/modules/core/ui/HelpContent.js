@@ -267,7 +267,8 @@ export const HELP_PAGES = [
         title: 'Spaces & Layers',
         blurb: 'Navigate layers, save worlds, and configure space-wide components.',
         keywords: ['space', 'layer', 'plaza', 'visit', 'map', 'world', 'switch', 'home', 'save',
-            'snapshot', 'load', 'restore', 'lighting', 'skybox', 'ambient audio', 'space component',
+            'snapshot', 'load', 'restore', 'access', 'permission', 'private', 'public', 'friends',
+            'viewer', 'editor', 'admin', 'lighting', 'skybox', 'ambient audio', 'space component',
             'grid', 'floor', 'background', 'timer', 'state machine'],
         html: `
             <p>Your world is organized into <strong>layers</strong> — independent spaces you own and can
@@ -280,6 +281,9 @@ export const HELP_PAGES = [
                     Plaza or back home, switch between your layers, and load saved space definitions into a layer.</li>
                 <li><strong>Layers tab</strong> — create new layers, rename them, clear their contents, or
                     delete ones you no longer need.</li>
+                <li><strong>Access tab</strong> — choose Private, Friends, or Public entry for each layer,
+                    and add explicit Viewer, Editor, Admin, or Blocked rules. Explicit rules override the
+                    layer default; <em>Use default</em> removes the override.</li>
                 <li><strong>Components tab</strong> — configure space-wide audio, lighting, skybox, grid/floor,
                     and logic behaviors. Visitors can inspect them; changing them requires space-admin access.</li>
                 <li><strong>Saves tab</strong> — capture every current world object in an optionally named snapshot.
@@ -293,6 +297,9 @@ export const HELP_PAGES = [
             <p>Your saves are kept with your local identity, so an owner can use a snapshot from another layer
             as the starting point for the active layer.</p>
             <h3>Visiting</h3>
+            <p>Friends-only access is checked by the layer owner. If the owner makes a layer more private,
+            revokes your rule, removes you as a friend, or blocks you while you are visiting, you return to
+            the Plaza immediately.</p>
             <p>When visiting another user, the Space Map shows their layers with your access level for
             each — from <em>Viewer</em> (look but don't touch) through <em>Editor</em> and <em>Admin</em>
             to <em>Owner</em>. Locked layers need the owner to grant you access.</p>
