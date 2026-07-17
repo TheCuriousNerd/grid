@@ -347,7 +347,8 @@ export const HELP_PAGES = [
                 <li><strong>Duplicate</strong> — press <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>D</kbd>, choose
                     <strong>Edit → Clone</strong>, or hold <kbd>ALT</kbd> while dragging to pull off a copy.</li>
                 <li><strong>Lock drag movement</strong> — use <strong>Edit → Lock Drag Movement</strong>
-                    or the <strong>Lock movement</strong> Properties toggle to prevent accidental dragging.
+                    or the <strong>Lock movement</strong> toggle beside <strong>Hide object</strong> at the top
+                    of an object’s Properties window to prevent accidental dragging.
                     This also protects a placed window's title bar. Deliberate Move and Transform tools still work.</li>
             </ul>
             <h3>Precise editing</h3>
@@ -400,8 +401,9 @@ export const HELP_PAGES = [
                 <li><strong>Appearance, models &amp; media</strong> — Model, Model Animation, Light, Billboard,
                     Material / Surface, Text / Sign, Particle / Effects, Audio Source, and Media Screen. Billboard
                     keeps an object upright and facing you. Media Screen can show an image, video, PDF page, or
-                    managed website; video and audio cards show elapsed/total playback time. Website interaction
-                    is optional and scripts stay off unless explicitly allowed.</li>
+                    managed website; asset screens can hide their bezel and honor image transparency, while video
+                    and audio cards show elapsed/total playback time. Website interaction is optional and scripts
+                    stay off unless explicitly allowed.</li>
                 <li><strong>Motion, structure &amp; navigation</strong> — Transform Animator, Parent / Attachment,
                     Collider / Walkable Surface, and Portal / Spawn Point. These can animate transforms, make one
                     object follow another, add Walk Mode floors or walls, and teleport the local user.</li>
@@ -455,7 +457,7 @@ export const HELP_PAGES = [
             </ul>
             <h3>Media &amp; models</h3>
             <p>Video and audio play where they sit in the world, with controls on the object and spatial sound.
-            The video sound button opens the shared volume slider; changes apply to everyone, and the slider
+            Their sound buttons open the shared volume slider; changes apply to everyone, and the slider
             closes after 10 seconds without interaction or when you look away. Animated GIFs also play directly
             on their world surface. Open
             <strong>Properties</strong> to adjust media volume, GIF speed, video/GIF looping, video autoplay,

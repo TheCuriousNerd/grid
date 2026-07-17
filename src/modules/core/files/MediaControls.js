@@ -6,7 +6,7 @@ import * as THREE from 'three';
  * One consistent widget across every playable object in the system (video
  * screens, audio pucks, anything else that opts in): a play/pause button on
  * the left, a click/drag scrubber in the middle and a current/total time
- * readout on the right. Video controls can also opt into a shared volume
+ * readout on the right. Media controls can also opt into a shared volume
  * button whose slider closes after inactivity or when the entity loses hover.
  *
  * The meshes are tagged with userData.mediaAction so the
@@ -77,10 +77,12 @@ export class MediaControls {
     }
 
     _flatMaterial(color, opacity = 1) {
+        const transparent = opacity < 1;
         return new THREE.MeshBasicMaterial({
             color,
             side: THREE.DoubleSide,
-            transparent: opacity < 1,
+            transparent,
+            depthWrite: !transparent,
             opacity
         });
     }
@@ -90,11 +92,16 @@ export class MediaControls {
         const h = STYLE.height;
 
         // Backing panel
-        const panel = new THREE.Mesh(
+        this.panel = new THREE.Mesh(
             new THREE.PlaneGeometry(w, h),
             this._flatMaterial(STYLE.panel, STYLE.panelOpacity)
         );
-        this.group.add(this._tag(panel, 'panel'));
+        // Render the translucent backing before the transparent time canvas
+        // regardless of view angle. Without an explicit order, Three's
+        // distance sort can flip the two planes near grazing angles and make
+        // the bar disappear behind the canvas's transparent pixels.
+        this.panel.renderOrder = 1;
+        this.group.add(this._tag(this.panel, 'panel'));
 
         // --- Play/pause button (left) ---
         const btnX = -w / 2 + 0.075;
@@ -135,16 +142,18 @@ export class MediaControls {
         this._timeCanvas.height = 48;
         this._timeTexture = new THREE.CanvasTexture(this._timeCanvas);
         const labelW = 0.21;
-        const label = new THREE.Mesh(
+        this.timeLabel = new THREE.Mesh(
             new THREE.PlaneGeometry(labelW, labelW * (48 / 192)),
             new THREE.MeshBasicMaterial({
                 map: this._timeTexture,
                 transparent: true,
+                depthWrite: false,
                 side: THREE.DoubleSide
             })
         );
-        label.position.set(w / 2 - labelW / 2 - 0.02, 0, 0.004);
-        this.group.add(this._tag(label, 'panel'));
+        this.timeLabel.position.set(w / 2 - labelW / 2 - 0.02, 0, 0.004);
+        this.timeLabel.renderOrder = 2;
+        this.group.add(this._tag(this.timeLabel, 'panel'));
 
         // --- Scrubber (middle) ---
         const trackLeft = btnX + 0.075;
