@@ -515,6 +515,80 @@ test('each Space Map save row can overwrite that save with the current world', a
     assert.equal(refreshes, 1);
 });
 
+test('a save thumbnail context menu can clear its preview', async (t) => {
+    const { document } = installFakeDOM(t);
+    const clears = [];
+    const contextMenus = [];
+    const notifications = [];
+    const save = {
+        id: 'preview-save',
+        name: 'Picture checkpoint',
+        createdAt: 1_750_000_000_000,
+        objectCount: 1,
+        source: { layerName: 'Owned Layer' },
+        preview: {
+            dataUrl: 'data:image/webp;base64,WlpaWg==',
+            mimeType: 'image/webp',
+            width: 640,
+            height: 360,
+            byteLength: 4
+        }
+    };
+    const spaces = { api: {
+        canRestoreWorldSave: () => true,
+        listWorldSaves: () => [save],
+        async clearWorldSavePreview(saveId) {
+            clears.push(saveId);
+            return true;
+        }
+    } };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.ui', { api: {
+            showContextMenu: (x, y, items, context) => contextMenus.push({ x, y, items, context }),
+            showNotification: (message) => notifications.push(message)
+        } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    const root = document.createElement('div');
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    let refreshes = 0;
+    spaceMap._refreshAll = () => { refreshes++; };
+
+    spaceMap._renderSavesTab(root, spaces);
+    const findByClass = (node, className) => {
+        if (node.className?.split?.(/\s+/).includes(className)) return node;
+        for (const child of node.children || []) {
+            const found = findByClass(child, className);
+            if (found) return found;
+        }
+        return null;
+    };
+    const thumbnail = findByClass(root, 'sm-save-preview');
+    assert.ok(thumbnail);
+    let prevented = false;
+    let stopped = false;
+    thumbnail.listeners.get('contextmenu')[0]({
+        clientX: 41,
+        clientY: 53,
+        preventDefault() { prevented = true; },
+        stopPropagation() { stopped = true; }
+    });
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.equal(contextMenus.length, 1);
+    assert.deepEqual(contextMenus[0].context, { saveId: save.id });
+    const clearItem = contextMenus[0].items.find((item) => item.label === 'Clear Preview');
+    assert.ok(clearItem);
+
+    clearItem.action();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(clears, [save.id]);
+    assert.deepEqual(notifications, ['Cleared preview for “Picture checkpoint”']);
+    assert.equal(refreshes, 1);
+});
+
 test('Space Map Saves imports native OS file drops from files and items', async (t) => {
     const { document } = installFakeDOM(t);
     const grid = { modules: { get: () => null } };

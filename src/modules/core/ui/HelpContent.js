@@ -287,7 +287,8 @@ export const HELP_PAGES = [
                 <li><strong>Components tab</strong> — configure space-wide audio, lighting, skybox, grid/floor,
                     and logic behaviors. Visitors can inspect them; changing them requires space-admin access.</li>
                 <li><strong>Saves tab</strong> — capture every current world object in an optionally named snapshot.
-                    People and avatars are never included.</li>
+                    New saves use your current camera view as a compact preview; select a thumbnail to capture
+                    it again or choose an image, and right-click it to clear. People and avatars are never included.</li>
             </ul>
             <h3>World saves</h3>
             <p>Anyone can create and delete their own saves, including while visiting another user's space.
@@ -295,7 +296,8 @@ export const HELP_PAGES = [
             layer for everyone currently there, while people stay connected. The Load button asks for a second
             confirmation because this replacement is destructive.</p>
             <p>Your saves are kept with your local identity, so an owner can use a snapshot from another layer
-            as the starting point for the active layer.</p>
+            as the starting point for the active layer. Preview images are embedded in exported save files and
+            automatically cropped and compressed to a small fixed budget.</p>
             <h3>Visiting</h3>
             <p>Friends-only access is checked by the layer owner. If the owner makes a layer more private,
             revokes your rule, removes you as a friend, or blocks you while you are visiting, you return to
