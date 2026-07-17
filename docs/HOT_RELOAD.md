@@ -130,10 +130,12 @@ alive across their own reloads:
   re-parents every live mesh into the fresh scene, so the world survives
   a renderer swap.
 
-`core.storage`, `core.crypto`, and `core.permissions` keep no carry-over
-state: everything they own is persisted, so a reload simply re-initializes
-from disk. During a profile session, `core.crypto` re-imports the already
-unlocked vault identity as a non-extractable signing key.
+`core.storage` and `core.crypto` keep no carry-over state: everything they own
+is persisted, so a reload simply re-initializes from disk. `core.permissions`
+also reloads durable grants from disk, while carrying the session-only access
+level learned from a signed Public/Friends layer response. During a profile
+session, `core.crypto` re-imports the already unlocked vault identity as a
+non-extractable signing key.
 
 ## Writing hot-reload-safe modules
 

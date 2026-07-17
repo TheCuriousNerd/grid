@@ -35,7 +35,7 @@ npm run test:windows    # Managed windows
 npm run test:objects    # Objects menu/world editing paths
 npm run test:files      # File manager
 npm run test:storage    # Large files, Electron references, blob GC
-npm run test:spaces     # Named world saves and space persistence
+npm run test:spaces     # World saves, space persistence, layer access policies
 npm run test:components # Component/logic/visual/VFX/model suites
 npm run test:input      # Input controller
 npm run test:profiles   # Profile vault and signed chat

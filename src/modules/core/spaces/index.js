@@ -292,6 +292,7 @@ export default {
         this.api.restoreWorldSave = this.api.restoreWorldSave.bind(this);
         this.api.enterUserLayer = this.api.enterUserLayer.bind(this);
         this.api.kickVisitor = this.api.kickVisitor.bind(this);
+        this.api.revalidateVisitors = this.api.revalidateVisitors.bind(this);
         this.api.returnToPlaza = this.api.returnToPlaza.bind(this);
         this.api.returnHome = this.api.returnHome.bind(this);
         this.api.getContext = this.api.getContext.bind(this);
@@ -446,6 +447,10 @@ export default {
         // Eject a visitor from one of our layers (no permission change)
         kickVisitor(publicKey, layerId = 0) {
             return this.manager.kickVisitor(publicKey, layerId);
+        },
+
+        revalidateVisitors(layerId = 0, publicKey = null) {
+            return this.manager.revalidateVisitors(layerId, publicKey);
         },
 
         // Return to the public Plaza

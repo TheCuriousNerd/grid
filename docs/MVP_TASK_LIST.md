@@ -59,7 +59,9 @@ Working foundation:
 Main remaining gaps:
 - Bundle size/chunking remains open; VFX also needs broader runtime budget and
   scalability tooling
-- Permissions are layer-centric (owner-scoped levels, public/private visibility, revoke hard-lock, kick) but not yet a full object/file policy model
+- Permissions are layer-centric (owner-scoped levels, Private/Friends/Public
+  visibility, explicit Viewer/Editor/Admin/Blocked rules, revoke hard-lock, and
+  active-visitor revalidation) but not yet a full object/file policy model
 - External modules run as trusted renderer JavaScript. The planned module
   capability catalog is not an enforced sandbox or consent flow yet
 - Cross-server discovery on one machine needs a manually shared presence file; real-LAN UDP discovery is unverified on separate hardware
@@ -153,7 +155,11 @@ Done when:
 
 - [x] Blob store garbage collection (`POST /api/storage/blobs/gc`, keep-list + grace period, triggered by FileManager after boot)
 - [x] Module cleanup: network panel UI extracted from NetworkManager into `ui/NetworkPanel.js`; ChatManager naming deduped (`network/RoomChatManager.js`, `chat/DirectMessageManager.js`)
-- [x] Layer visibility/permissions over network: colocation-gated presence, owner-scoped permission levels, `visibility: 'public'` layers, revoke hard-locks (explicit deny) and bounces active visitors, owner kick without permission change
+- [x] Layer visibility/permissions over network: colocation-gated presence,
+  owner-scoped permission levels, Space Map Access controls for
+  Private/Friends/Public visibility, explicit Viewer/Editor/Admin/Blocked
+  overrides, signed session access, active-visitor revalidation, and owner kick
+  without permission change
 - [x] Plaza P2P persistence: per-node `plaza_state.json` delta recording (even while away/offline), two-way merge with tombstones on plaza entry
 - [x] Dynamic layers with Space Map management window (including Clear that persists as empty)
 - [x] 3D model import and rendering (.glb, .gltf, .obj, .stl, .ply, .fbx) with Show-model toggle, scene lighting, whole-bounds click detection
@@ -183,7 +189,7 @@ Done when:
 
 - [ ] Real-LAN UDP discovery validation on separate physical hardware
 - [ ] Performance pass on bundle size/chunking (~1MB single chunk today)
-- [ ] Deep permissions model completion (friends-only visibility checks, full policy matrix, object/file-level rules)
+- [ ] Deep permissions model completion (full policy matrix and object/file-level rules)
 - [ ] Permission-enforced external-module installation, consent, isolation, and distribution
 - [ ] Multi-provider file failover/resume/cross-network bridging
 - [ ] Plaza merge hardening (close the offline-node tombstone resurrection edge case)
