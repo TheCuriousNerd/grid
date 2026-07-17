@@ -204,7 +204,7 @@ test('media screen decodes GIF frames into a stable canvas when ImageDecoder is 
             this.closed = false;
             this.tracks = {
                 ready: Promise.resolve(),
-                selectedTrack: { frameCount: 2, repetitionCount: Infinity }
+                selectedTrack: { frameCount: 8, repetitionCount: Infinity }
             };
             decoders.push(this);
         }
@@ -243,16 +243,17 @@ test('media screen decodes GIF frames into a stable canvas when ImageDecoder is 
         });
         assert.ok(runtime.texture instanceof THREE.CanvasTexture);
         assert.equal(runtime.animatedImageDecoder, decoders[0]);
-        assert.equal(runtime.animatedImageFrameCount, 2);
+        assert.equal(runtime.animatedImageFrameCount, 8);
         assert.equal(runtime.mountedAnimatedImage, null);
         assert.equal(image.parentNode, null,
             'explicitly decoded GIFs do not depend on a hidden DOM image advancing');
         assert.deepEqual(drawnFrames, ['browser', 0]);
 
-        runtime.updateFrame(0.1);
+        runtime.updateFrame(0.45);
         await new Promise((resolve) => setTimeout(resolve, 0));
-        assert.equal(runtime.animatedImageFrameIndex, 1);
-        assert.deepEqual(drawnFrames, ['browser', 0, 1]);
+        assert.equal(runtime.animatedImageFrameIndex, 4,
+            'a dropped render interval skips to the matching decoded frame');
+        assert.deepEqual(drawnFrames, ['browser', 0, 4]);
 
         await runtime.destroy();
         assert.equal(decoders[0].closed, true);
