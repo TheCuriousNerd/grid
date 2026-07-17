@@ -23,9 +23,43 @@ function clone(value) {
     return value === undefined ? undefined : structuredClone(value);
 }
 
+function makeWebPBytes(byteLength, width, height) {
+    const bytes = Buffer.alloc(Math.max(byteLength, 30));
+    bytes.write('RIFF', 0, 'ascii');
+    bytes.writeUInt32LE(bytes.length - 8, 4);
+    bytes.write('WEBP', 8, 'ascii');
+    bytes.write('VP8 ', 12, 'ascii');
+    bytes.writeUInt32LE(bytes.length - 20, 16);
+    bytes.set([0x00, 0x00, 0x00, 0x9d, 0x01, 0x2a], 20);
+    bytes.writeUInt16LE(width, 26);
+    bytes.writeUInt16LE(height, 28);
+    return bytes;
+}
+
+function makeJpegBytes(byteLength, width, height) {
+    const bytes = Buffer.alloc(Math.max(byteLength, 23));
+    bytes.set([0xff, 0xd8, 0xff, 0xc0, 0x00, 0x11, 0x08]);
+    bytes.writeUInt16BE(height, 7);
+    bytes.writeUInt16BE(width, 9);
+    bytes.set([
+        0x03,
+        0x01, 0x11, 0x00,
+        0x02, 0x11, 0x00,
+        0x03, 0x11, 0x00,
+        0xff, 0xd9
+    ], 11);
+    return bytes;
+}
+
+function makePreviewBytes(byteLength, mimeType, width, height) {
+    return mimeType === 'image/jpeg'
+        ? makeJpegBytes(byteLength, width, height)
+        : makeWebPBytes(byteLength, width, height);
+}
+
 function makePreview(byteLength = 48, mimeType = 'image/webp', width = 640, height = 360) {
     return {
-        dataUrl: `data:${mimeType};base64,${Buffer.alloc(byteLength, 0x5a).toString('base64')}`,
+        dataUrl: `data:${mimeType};base64,${makePreviewBytes(byteLength, mimeType, width, height).toString('base64')}`,
         width,
         height
     };
@@ -295,7 +329,7 @@ test('preview encoding produces a fixed-aspect image inside the byte budget', as
         height: 0,
         getContext: () => context,
         toBlob(callback, mimeType) {
-            callback(new Blob([new Uint8Array(1024)], { type: mimeType }));
+            callback(new Blob([makePreviewBytes(1024, mimeType, 640, 360)], { type: mimeType }));
         }
     };
     const preview = await createWorldSavePreview(
@@ -309,6 +343,22 @@ test('preview encoding produces a fixed-aspect image inside the byte budget', as
     assert.equal(preview.byteLength, 1024);
     assert.ok(preview.byteLength <= WORLD_SAVE_PREVIEW_MAX_BYTES);
     assert.equal(drawCalls.length, 1);
+});
+
+test('world save preview validation checks encoded image dimensions', () => {
+    const webp = makePreview(48, 'image/webp', 640, 360);
+    const jpeg = makePreview(64, 'image/jpeg', 512, 288);
+    assert.ok(normalizeWorldSavePreview(webp));
+    assert.ok(normalizeWorldSavePreview(jpeg));
+
+    assert.equal(normalizeWorldSavePreview({ ...webp, width: 320 }), null,
+        'declared dimensions must match the encoded WebP canvas');
+    assert.equal(normalizeWorldSavePreview({ ...jpeg, height: 144 }), null,
+        'declared dimensions must match the encoded JPEG frame');
+
+    const oversizedIntrinsic = makePreview(48, 'image/webp', 641, 360);
+    assert.equal(normalizeWorldSavePreview({ ...oversizedIntrinsic, width: 640 }), null,
+        'encoded dimensions cannot hide an oversized bitmap behind bounded metadata');
 });
 
 async function deliverSignedReplacement(harness, {
@@ -552,6 +602,16 @@ test('world save imports discard unsafe or oversized optional previews', async (
     assert.ok(imported);
     assert.equal(imported.preview, null);
     assert.equal('preview' in storedSave(harness.manager, imported.id), false);
+
+    const oversizedIntrinsic = makePreview(48, 'image/webp', 641, 360);
+    portable.save.preview = { ...oversizedIntrinsic, width: 640 };
+    const crafted = await harness.manager.importWorldSaveFile(JSON.stringify(portable), {
+        name: 'crafted-preview.grid-save',
+        mimeType: WORLD_SAVE_FILE_MIME
+    });
+    assert.ok(crafted);
+    assert.equal(crafted.preview, null);
+    assert.equal('preview' in storedSave(harness.manager, crafted.id), false);
 });
 
 test('world save imports reject ordinary JSON and unsafe snapshots', async () => {
