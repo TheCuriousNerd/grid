@@ -1,6 +1,52 @@
 # Grid Permissions System
 
-Grid uses a capability-based permission system. Every module (including core modules like the Module Manager) must declare the permissions it needs. Permissions follow the format:
+This document contains the implemented layer/user permission model and a much
+larger planned module-capability catalog. They are not the same enforcement
+system.
+
+## Current layer permission runtime
+
+`core.permissions` currently enforces actions within owner-scoped layers. It
+persists grants, revokes, access mode, visibility, whitelists, and per-user
+levels; routes grant/revoke updates over the network; and checks visitor edits
+on the layer owner's node.
+
+Levels are `NONE`, `VIEWER`, `EDITOR`, `ADMIN`, and `OWNER`. Implemented action
+checks are:
+
+```text
+entity:view       entity:spawn       entity:modify
+entity:modify:own entity:delete      entity:delete:own
+space:view        space:modify       space:invite
+space:kick        space:restore
+layer:create      layer:delete       layer:permissions layer:join
+presence:broadcast presence:view
+```
+
+The runtime API is reached through `grid.modules.get('core.permissions').api`
+and exposes `can`, `canUser`, visit/join checks, level lookup, grant/revoke,
+layer permission/mode/visibility setters, whitelist helpers, and an event
+emitter. Layer IDs are owner-scoped; pass an owner public key when querying a
+remote owner's layer.
+
+Current limitations:
+
+- permissions are primarily layer-centric, not a full object/file policy matrix
+- `friends` visibility is reserved but its authoritative friend check is not
+  implemented
+- external modules run as trusted renderer JavaScript
+- module manifest permission strings are not prompted for or enforced by a
+  sandbox/API proxy
+
+## Planned module capability catalog
+
+Everything after this point is a design specification for a future
+permission-enforced module system. The 100+ strings, consent flows, desktop
+permissions, capability mismatch UI, and sandbox diagrams below are not current
+runtime guarantees.
+
+In the proposed design, every module (including core modules) declares the
+permissions it needs. Permissions follow the format:
 
 ```
 resource:operation[:scope]
@@ -46,7 +92,7 @@ Total permissions: **100+** across these categories:
 
 ---
 
-## Complete Permission Reference
+## Planned Permission Reference
 
 ### Entities
 
@@ -478,7 +524,8 @@ grid.permissions.on('revoked', (permission) => { });
 
 ## Core Modules
 
-These are the core modules that ship with Grid. Each is a module with its own permissions:
+This is a proposed mapping between core responsibilities and capability groups,
+not the current core-module inventory or an enforced grant list:
 
 | Module | Description | Key Permissions Used |
 |--------|-------------|---------------------|
@@ -495,7 +542,8 @@ These are the core modules that ship with Grid. Each is a module with its own pe
 | `core.assets` | Asset loading | `assets:*` |
 | `core.audio` | Audio system | `audio:*` |
 
-Third-party modules never receive `system:unsafe` or `permissions:grant/revoke` without explicit user override.
+In the proposed model, third-party modules would never receive `system:unsafe`
+or `permissions:grant/revoke` without explicit user override.
 
 ---
 
@@ -514,13 +562,13 @@ Some permission combinations require extra scrutiny:
 
 ### Permission Escalation Prevention
 
-Modules cannot:
+In the proposed enforcement model, modules would not be able to:
 - Grant themselves permissions
 - Grant permissions to other modules (unless they have `permissions:grant`)
 - Access other modules' private storage
 - Impersonate other modules
 
-### Sandbox Enforcement
+### Proposed Sandbox Enforcement
 
 ```
 ┌─────────────────────────────────────────────────────────┐
