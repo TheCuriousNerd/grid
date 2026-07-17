@@ -359,7 +359,7 @@ unloading is not optional.
 
 With `npm run dev` / `npm run electron`, editing any core module (or
 anything it imports) hot-swaps that module in the running world via
-`reloadModule` instead of a full page reload — all 17 core modules are
+`reloadModule` instead of a full page reload — all 19 core modules are
 in the accept boundary (`HOT_DEPS`, top of `src/core/Engine.js`).
 Editing the core files themselves (`Engine.js`, `ModuleManager.js`,
 `main.js`, ...) still falls back to Vite's full page reload.
