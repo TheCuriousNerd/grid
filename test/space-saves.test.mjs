@@ -1193,6 +1193,36 @@ test('switching personal layers snapshots and unloads inactive runtime objects',
     );
 });
 
+test('space leave lifecycle runs before a personal layer is snapshotted', async () => {
+    const calls = [];
+    const manager = new SpaceManager({
+        engine: {
+            modules: {
+                notifySpaceLeave: async (space) => calls.push(`leave:${space.id}`),
+                notifySpaceEnter: async () => {}
+            }
+        },
+        modules: { get: () => null, emit: () => {} }
+    });
+    manager.activeLayer = PERSONAL_LAYER;
+    manager.context = { type: 'personal', owner: OWNER_KEY, targetLayer: PERSONAL_LAYER };
+    manager.layers.set(PERSONAL_LAYER, 'home');
+    manager.layerInfo.set(PERSONAL_LAYER, {
+        id: PERSONAL_LAYER,
+        name: 'Home',
+        owner: OWNER_KEY,
+        spaceId: 'home'
+    });
+    manager.layerEntities.set(PERSONAL_LAYER, new Set(['transient-addon-entity']));
+    manager._stagePersistedLayerSnapshot = () => { calls.push('snapshot'); };
+    manager._persistState = async () => { calls.push('persist'); };
+    manager.unloadLayer = async () => { calls.push('unload'); };
+
+    await manager._releaseLayerRuntime(PERSONAL_LAYER);
+
+    assert.deepEqual(calls, ['leave:home', 'snapshot', 'persist', 'unload']);
+});
+
 test('a pending ingest completed after layer release merges into the staged snapshot', async () => {
     const harness = createHarness();
     const nextLayer = PERSONAL_LAYER + 1;

@@ -8,9 +8,10 @@ import {
 } from '../files/FileTypeSupport.js';
 
 /**
- * InventoryManager - a per-user, cross-space stash of files and folders.
+ * InventoryManager - a per-user, cross-space stash of files, folders, and
+ * inert module-chip records.
  *
- * Items use the same child-metadata shape as DirectoryEntity children
+ * File and folder items use the same child-metadata shape as DirectoryEntity children
  * ({ cid, name, isDirectory, size, mimeType, modelUpAxis, loopAnimation,
  * autoplay, animationSpeed, volume, showBezel, movementLocked, visible, hash, lastModified,
  * children, origin }), so
@@ -19,7 +20,8 @@ import {
  * the entity; placing an item spawns an identical entity back into the
  * space. Bytes stay in the content-addressed blob store throughout — the
  * inventory only holds references, and FileManager's blob GC keeps every
- * hash referenced by a saved inventory file.
+ * hash referenced by a saved inventory file. Module records are data only:
+ * placing one creates a core:module chip and never evaluates its source.
  *
  * Persistence: one JSON file per user identity (inventory_<key>.json) via
  * core.storage. Saves are immediate, not debounced — a captured entity is
@@ -338,6 +340,9 @@ export class InventoryManager {
         const walk = (children) => {
             for (const child of children || []) {
                 if (child?.hash) into.add(child.hash);
+                if (/^[a-f0-9]{64}$/.test(child?.artifact?.hash || '')) {
+                    into.add(child.artifact.hash);
+                }
                 if (child?.children) walk(child.children);
             }
         };
@@ -361,43 +366,65 @@ export class InventoryManager {
     // world — it cannot claw back stored metadata. So in a visited layer,
     // only entities the visitor owns can be stashed.
     canCaptureEntity(entity) {
-        if (!entity || (entity.type !== 'core:file' && entity.type !== 'core:directory')) {
+        const supported = entity?.type === 'core:file'
+            || entity?.type === 'core:directory'
+            || (entity?.type === 'core:module' && !!entity.data?.moduleId);
+        if (!supported) {
             return false;
         }
         // Generated views (module-chip info files) have memory-only bytes —
         // a stored copy would be permanently unopenable.
         if (entity.data?.generated) return false;
-        if (!this._isVisiting()) return true;
+        if (!this._isVisiting()) {
+            return this._canLocally(
+                'entity:modify', entity.data?.owner, entity.data?.mutationAccess);
+        }
         const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
         return !!myKey && entity.data?.owner === myKey;
     }
 
-    _canLocally(action, targetOwnerId) {
+    _canLocally(action, targetOwnerId, targetAccess) {
         // While visiting, the layer owner enforces permissions authoritatively.
         if (this._isVisiting()) return true;
         const permissions = this.grid.modules.get('core.permissions');
         if (!permissions?.api?.can) return true;
         const layerId = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ?? 0;
-        return permissions.api.can(action, { layerId, targetOwnerId });
+        return permissions.api.can(action, { layerId, targetOwnerId, targetAccess });
     }
 
     // Child metadata for a live world entity (mirrors the folder drag-in
     // shape, plus provenance the inventory keeps for later placement).
     metaFromEntity(entity) {
         const data = entity.data || {};
+        const isModule = entity.type === 'core:module';
         const meta = {
             cid: data.childId || crypto.randomUUID(),
-            name: data.name || (entity.type === 'core:directory' ? 'Folder' : 'File'),
+            name: data.name || (entity.type === 'core:directory'
+                ? 'Folder'
+                : isModule ? (data.moduleId || 'Module') : 'File'),
             isDirectory: entity.type === 'core:directory',
             addedAt: Date.now(),
             owner: data.owner || null
         };
+        if (data.mutationAccess != null) {
+            meta.mutationAccess = JSON.parse(JSON.stringify(data.mutationAccess));
+        }
         if (Array.isArray(data.components) && data.components.length) {
             meta.components = JSON.parse(JSON.stringify(data.components));
         }
         if (data.visible === false) meta.visible = false;
         if (data.movementLocked === true) meta.movementLocked = true;
-        if (meta.isDirectory) {
+        if (isModule) {
+            meta.itemType = 'module';
+            meta.moduleId = data.moduleId;
+            meta.moduleType = data.moduleType === 'core' ? 'core' : 'user';
+            meta.source = data.source ?? null;
+            meta.version = data.version ?? null;
+            if (data.integrity != null) meta.integrity = data.integrity;
+            if (data.artifact != null) {
+                meta.artifact = JSON.parse(JSON.stringify(data.artifact));
+            }
+        } else if (meta.isDirectory) {
             meta.origin = data.origin || 'imported';
             meta.children = JSON.parse(JSON.stringify(data.children || []));
         } else {
@@ -439,7 +466,7 @@ export class InventoryManager {
         return snapshot;
     }
 
-    // Take file/folder entities out of the world and into the inventory.
+    // Take supported world entities out of the world and into the inventory.
     // Returns { captured, undo, redo } — undo/redo close over records, not
     // live entities, so they survive respawns.
     async captureEntities(entityIds, path = []) {
@@ -454,7 +481,8 @@ export class InventoryManager {
             const entity = entities.api.get(id);
             if (!entity) continue;
             if (!this.canCaptureEntity(entity)) continue;
-            if (!this._canLocally('entity:modify', entity.data?.owner)) continue;
+            if (!this._canLocally(
+                'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) continue;
 
             // A folder captured while expanded folds up first so its
             // transient child entities don't linger in the world.
@@ -609,13 +637,48 @@ export class InventoryManager {
     async _spawnManifest(meta, position) {
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
-        const files = this.grid.modules.get('core.files');
         if (!entities?.api?.spawn) return null;
+
+        const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
+        if (meta?.itemType === 'module') {
+            // A module inventory item is an inert handle. Reconstituting the
+            // chip must never load/install/evaluate its optional source.
+            if (!meta.moduleId) return null;
+            const files = this.grid.modules.get('core.files');
+            const artifact = meta.artifact != null
+                ? (files?.api?.prepareManifestForCurrentSpace
+                    ? await files.api.prepareManifestForCurrentSpace(meta.artifact)
+                    : JSON.parse(JSON.stringify(meta.artifact)))
+                : null;
+            const data = {
+                position,
+                moduleId: meta.moduleId,
+                name: meta.name || meta.moduleId,
+                moduleType: meta.moduleType === 'core' ? 'core' : 'user',
+                source: meta.source ?? null,
+                version: meta.version ?? null,
+                owner: meta.owner || myKey,
+                expanded: false,
+                ...(meta.integrity != null ? { integrity: meta.integrity } : {}),
+                ...(artifact != null
+                    ? { artifact: JSON.parse(JSON.stringify(artifact)) }
+                    : {}),
+                ...(meta.mutationAccess != null
+                    ? { mutationAccess: JSON.parse(JSON.stringify(meta.mutationAccess)) }
+                    : {}),
+                ...(meta.visible === false ? { visible: false } : {}),
+                ...(meta.movementLocked === true ? { movementLocked: true } : {})
+            };
+            const entity = await entities.api.spawn('core:module', data);
+            if (entity) spaces?.api?.commitEntityTransform?.(entity.id);
+            return entity;
+        }
+
+        const files = this.grid.modules.get('core.files');
 
         const prepared = files?.api?.prepareManifestForCurrentSpace
             ? await files.api.prepareManifestForCurrentSpace(meta)
             : meta;
-        const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
         const components = Array.isArray(prepared.components)
             ? (this.grid.modules.get('core.components')?.api
                 ?.cloneComponents?.(prepared.components)

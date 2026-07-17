@@ -180,9 +180,14 @@ export class ScopedModules {
     reloadModule(id, def, manifest) { return this._manager.reloadModule(id, def, manifest); }
     setEnabled(id, enabled) { return this._manager.setEnabled(id, enabled); }
     install(url) { return this._manager.install(url); }
+    installFromCode(code, options) { return this._manager.installFromCode(code, options); }
     uninstall(id) { return this._manager.uninstall(id); }
     loadFromURL(url, options) { return this._manager.loadFromURL(url, options); }
     loadFromCode(code, options) { return this._manager.loadFromCode(code, options); }
+    loadOrReloadFromCode(code, options) {
+        return this._manager.loadOrReloadFromCode(code, options);
+    }
+    reloadFromCode(code, options) { return this._manager.reloadFromCode(code, options); }
     list() { return this._manager.list(); }
     getState(id) { return this._manager.getState(id); }
 

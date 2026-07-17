@@ -1084,22 +1084,46 @@ export class CyberdeckWindow {
     _moduleRows() {
         const loaded = this.grid.modules.list?.() || [];
         const loadedIds = new Set(loaded.map((m) => m.id));
-        const installed = this.grid.modules.get('core.storage')
+        const stored = this.grid.modules.get('core.storage')
             ?.api?.get?.('installedModules', []) || [];
+        const installed = Array.isArray(stored) ? stored : [];
+        const installedById = new Map(installed
+            .filter((entry) => entry?.id)
+            .map((entry) => [entry.id, entry]));
+        const describeInstalled = (entry) => {
+            const pinnedCode = entry?.kind === 'code' ||
+                Object.prototype.hasOwnProperty.call(entry || {}, 'code');
+            return {
+                installKind: pinnedCode ? 'code' : entry?.url ? 'url' : null,
+                code: pinnedCode && typeof entry?.code === 'string' ? entry.code : null,
+                integrity: pinnedCode ? entry?.integrity || null : null,
+                artifact: entry?.artifact || null,
+                source: pinnedCode
+                    ? (entry?.integrity ? `pinned:${entry.integrity}` : 'pinned source')
+                    : entry?.url || null
+            };
+        };
 
-        const rows = loaded.map(({ id, state, manifest }) => ({
-            id,
-            state,
-            manifest,
-            isCore: manifest?.type === 'core',
-            source: manifest?.source || installed.find((e) => e.id === id)?.url || null,
-            installed: installed.some((e) => e.id === id)
-        }));
+        const rows = loaded.map(({ id, state, manifest }) => {
+            const entry = installedById.get(id);
+            const details = describeInstalled(entry);
+            return {
+                id,
+                state,
+                manifest,
+                isCore: manifest?.type === 'core',
+                ...details,
+                source: manifest?.source && manifest.source !== 'inline'
+                    ? manifest.source
+                    : details.source,
+                installed: !!entry
+            };
+        });
         for (const entry of installed) {
             if (loadedIds.has(entry.id)) continue;
             rows.push({
                 id: entry.id, state: null, manifest: null,
-                isCore: false, source: entry.url, installed: true
+                isCore: false, ...describeInstalled(entry), installed: true
             });
         }
         return rows;
@@ -1174,7 +1198,9 @@ export class CyberdeckWindow {
                 moduleId: row.id,
                 moduleType: row.isCore ? 'core' : 'user',
                 source: row.source,
-                version: row.manifest?.version || null
+                version: row.manifest?.version || null,
+                integrity: row.integrity || null,
+                artifact: row.artifact || null
             }));
             e.dataTransfer.effectAllowed = 'copy';
         });
@@ -1250,11 +1276,26 @@ export class CyberdeckWindow {
             ));
             actions.appendChild(actionBtn('↺', 'Reload (hot swap)', (btn) => {
                 btn.disabled = true;
-                this._moduleOp(() => this.grid.modules.reloadModule(row.id));
+                this._moduleOp(() => row.installKind === 'code' && row.code
+                    ? this.grid.modules.reloadFromCode(row.code, {
+                        id: row.id,
+                        integrity: row.integrity,
+                        externalOnly: true
+                    })
+                    : this.grid.modules.reloadModule(row.id));
             }));
-        } else if (!row.state && row.source) {
+        } else if (!row.state && (
+            (row.installKind === 'code' && row.code) ||
+            (row.installKind !== 'code' && row.source)
+        )) {
             actions.appendChild(actionBtn('▶', 'Load now', () =>
-                this._moduleOp(() => this.grid.modules.loadFromURL(row.source, { id: row.id }))));
+                this._moduleOp(() => row.installKind === 'code' && row.code
+                    ? this.grid.modules.loadOrReloadFromCode(row.code, {
+                        id: row.id,
+                        integrity: row.integrity,
+                        externalOnly: true
+                    })
+                    : this.grid.modules.loadFromURL(row.source, { id: row.id }))));
         }
 
         if (!row.isCore) {
@@ -1331,7 +1372,9 @@ export class CyberdeckWindow {
             name: payload.moduleId,
             moduleType: payload.moduleType || 'user',
             source: payload.source || null,
-            version: payload.version || null
+            version: payload.version || null,
+            ...(payload.integrity ? { integrity: payload.integrity } : {}),
+            ...(payload.artifact ? { artifact: payload.artifact } : {})
         });
         if (entity) {
             spaces?.api?.commitEntityTransform?.(entity.id);

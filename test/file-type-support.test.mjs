@@ -491,6 +491,113 @@ test('inventory capture and placement round-trip video autoplay', async () => {
     assert.equal(inventory.items.length, 0);
 });
 
+test('inventory round-trips module chips as inert records with object access policy', async () => {
+    const entities = new Map();
+    const spawned = [];
+    const permissionChecks = [];
+    const commits = [];
+    const artifactHash = 'e'.repeat(64);
+    const sourceText = 'globalThis.__inventoryModuleExecuted = true; export default {};';
+    const mutationAccess = { mode: 'specific', users: ['collaborator'] };
+    const refreshedCapability = { token: 'current-space-capability' };
+    const source = {
+        id: 'module-chip',
+        type: 'core:module',
+        data: {
+            moduleId: 'ext.generated',
+            name: 'Generated Module',
+            moduleType: 'user',
+            source: sourceText,
+            version: '1.2.3',
+            integrity: `sha256-${'f'.repeat(64)}`,
+            artifact: { hash: artifactHash, review: 'required' },
+            owner: 'owner',
+            mutationAccess
+        },
+        position: new THREE.Vector3(1, 2, 3),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    entities.set(source.id, source);
+
+    const modules = new Map([
+        ['core.entities', { api: {
+            get: (id) => entities.get(id),
+            remove: (id) => entities.delete(id),
+            spawn: async (type, data) => {
+                const entity = { id: `placed-module-${spawned.length + 1}`, type, data };
+                spawned.push(entity);
+                entities.set(entity.id, entity);
+                return entity;
+            }
+        } }],
+        ['core.permissions', { api: {
+            can: (action, options) => {
+                permissionChecks.push({ action, options });
+                return true;
+            }
+        } }],
+        ['core.files', { api: {
+            prepareManifestForCurrentSpace: async (artifact) => ({
+                ...artifact,
+                owner: 'owner',
+                shareCapability: refreshedCapability
+            })
+        } }],
+        ['core.spaces', { api: {
+            getActiveLayer: () => 3,
+            getContext: () => ({ type: 'personal' }),
+            commitEntityTransform: (id) => commits.push(id)
+        } }],
+        ['core.storage', { api: { saveFile: async () => true } }],
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'owner' }) } }],
+        ['core.ui', { api: { showNotification: () => {} } }]
+    ]);
+    const inventory = new InventoryManager({
+        modules: {
+            get: (id) => modules.get(id),
+            emit: () => {}
+        }
+    });
+
+    const capture = await inventory.captureEntities([source.id]);
+    assert.equal(capture.captured, 1);
+    assert.equal(inventory.items[0].itemType, 'module');
+    assert.equal(inventory.items[0].moduleId, 'ext.generated');
+    assert.equal(inventory.items[0].source, sourceText);
+    assert.equal(inventory.items[0].version, '1.2.3');
+    assert.equal(inventory.items[0].integrity, `sha256-${'f'.repeat(64)}`);
+    assert.equal(inventory.items[0].artifact.hash, artifactHash);
+    assert.deepEqual(permissionChecks[0], {
+        action: 'entity:modify',
+        options: { layerId: 3, targetOwnerId: 'owner', targetAccess: mutationAccess }
+    });
+    assert.notEqual(inventory.items[0].mutationAccess, mutationAccess);
+
+    const keep = inventory.collectHashes();
+    assert.equal(keep.has(artifactHash), true);
+
+    const placed = await inventory.placeInWorld(
+        [inventory.items[0].cid], [], { x: 7, y: 1, z: -4 });
+    assert.equal(placed.length, 1);
+    assert.equal(spawned[0].type, 'core:module');
+    assert.equal(spawned[0].data.moduleId, 'ext.generated');
+    assert.equal(spawned[0].data.source, sourceText);
+    assert.equal(spawned[0].data.integrity, `sha256-${'f'.repeat(64)}`);
+    assert.deepEqual(spawned[0].data.artifact, {
+        hash: artifactHash,
+        review: 'required',
+        owner: 'owner',
+        shareCapability: refreshedCapability
+    });
+    assert.deepEqual(spawned[0].data.mutationAccess, mutationAccess);
+    assert.deepEqual(spawned[0].data.position, { x: 7, y: 1, z: -4 });
+    assert.deepEqual(commits, [spawned[0].id]);
+    assert.equal(globalThis.__inventoryModuleExecuted, undefined,
+        'placing a module chip must not evaluate its source');
+    assert.equal(inventory.items.length, 0);
+});
+
 test('local storage placement spawns a persistent world copy without changing inventory', async () => {
     const spawned = [];
     const commits = [];

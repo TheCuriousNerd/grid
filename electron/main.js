@@ -6,6 +6,7 @@ import { startServer } from '../server/server.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+const isViteRendererDev = process.env.npm_lifecycle_event === 'electron';
 
 // Determine data directory: use project folder for dev, App Support for production
 const isDevLocalData = process.env.DEV_LOCAL_DATA === 'true';
@@ -126,10 +127,13 @@ ipcMain.handle('grid:start-missing-file-search', async (event, payload = {}) => 
 
 app.whenReady().then(async () => {
     try {
-        // The server also serves the built app (dist/) so the window loads
-        // over http://localhost instead of file:// — file URLs can't spawn
-        // Workers or fetch wasm/font assets (pdf.js image decoding).
-        const started = await startServer(312, dataDir, path.join(__dirname, '../dist'));
+        // Vite owns renderer assets during `npm run electron`, so add-on
+        // discovery must use the matching source modules instead of any stale
+        // dist/modules left by an earlier build. Static and packaged launches
+        // still use dist/ over HTTP because file URLs cannot spawn Workers or
+        // fetch wasm/font assets used by PDF.js.
+        const staticDir = isViteRendererDev ? null : path.join(__dirname, '../dist');
+        const started = await startServer(312, dataDir, staticDir);
         const { port } = started;
         serverPort = port;
         createFileReferenceToken = started.createFileReferenceToken;
@@ -182,7 +186,7 @@ const createWindow = () => {
     });
 
     const queryInfo = `?serverPort=${serverPort}`;
-    const targetUrl = process.env.npm_lifecycle_event === 'electron'
+    const targetUrl = isViteRendererDev
         ? `http://localhost:5173${queryInfo}`
         : `http://localhost:${serverPort}/index.html${queryInfo}`;
     gridWindowOrigins.set(win, new URL(targetUrl).origin);

@@ -17,6 +17,39 @@ const MAX_CONSECUTIVE_UPDATE_ERRORS = 5;
 // Storage key for user-installed (external) modules.
 const INSTALLED_KEY = 'installedModules';
 
+// Persisted source modules are content-pinned. The integrity value is kept
+// deliberately simple (algorithm + lowercase hex) so it can be displayed on
+// module chips and compared without another encoding layer.
+const CODE_INTEGRITY_PREFIX = 'sha256-';
+const MAX_PERSISTED_CODE_BYTES = 1024 * 1024;
+
+export async function computeCodeIntegrity(code) {
+    if (typeof code !== 'string') {
+        throw new TypeError('Module source must be a string');
+    }
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) {
+        throw new Error('SHA-256 is unavailable in this runtime');
+    }
+    const digest = await subtle.digest('SHA-256', new TextEncoder().encode(code));
+    const hex = [...new Uint8Array(digest)]
+        .map((byte) => byte.toString(16).padStart(2, '0'))
+        .join('');
+    return `${CODE_INTEGRITY_PREFIX}${hex}`;
+}
+
+export async function verifyCodeIntegrity(code, expected) {
+    if (typeof expected !== 'string' ||
+        !/^sha256-[a-f0-9]{64}$/.test(expected)) {
+        throw new Error('Installed source module is missing a valid SHA-256 integrity value');
+    }
+    const actual = await computeCodeIntegrity(code);
+    if (actual !== expected) {
+        throw new Error(`Module source integrity mismatch (expected ${expected}, got ${actual})`);
+    }
+    return actual;
+}
+
 export class ModuleManager {
     constructor(grid) {
         this.grid = grid;
@@ -304,6 +337,36 @@ export class ModuleManager {
         this.emit('modules:ready', {});
     }
 
+    // Space lifecycle is dispatched by core.spaces around an actual world
+    // transition. Keep it in the manager so every loaded module receives the
+    // documented hooks in deterministic load order, with the same fault
+    // isolation as onReady/onEnable rather than one bad addon blocking travel.
+    async notifySpaceLeave(space) {
+        await this._notifySpaceLifecycle('onSpaceLeave', space, [...this.loadOrder].reverse());
+    }
+
+    async notifySpaceEnter(space) {
+        await this._notifySpaceLifecycle('onSpaceEnter', space, [...this.loadOrder]);
+    }
+
+    async _notifySpaceLifecycle(hook, space, ids) {
+        for (const id of ids) {
+            // Disabled modules have already received onDisable and must stay
+            // paused across travel; delivering onSpaceEnter could recreate
+            // UI/world state behind the user's explicit disable action.
+            if (this.states.get(id) !== ACTIVE) continue;
+            const module = this.modules.get(id);
+            if (typeof module?.[hook] !== 'function') continue;
+            try {
+                await module[hook](space);
+            } catch (error) {
+                const phase = hook === 'onSpaceEnter' ? 'space-enter' : 'space-leave';
+                console.error(`[Modules] Error in ${id}.${hook}:`, error);
+                this.emit('module:error', { id, error, phase });
+            }
+        }
+    }
+
     isReady() {
         return this._ready;
     }
@@ -416,12 +479,74 @@ export class ModuleManager {
     // Load a module from source text (e.g. fetched from storage or typed
     // in a dev tool) via a blob URL import.
     async loadFromCode(code, options = {}) {
+        const prepared = await this._prepareCode(code, options);
+        return this.loadModule(prepared.id, prepared.def, prepared.manifest);
+    }
+
+    // Import source before touching the live instance, then either load it or
+    // route it through reloadModule's state carry-over and rollback path.
+    // This is the safe primitive for iterative module editors.
+    async loadOrReloadFromCode(code, options = {}) {
+        const prepared = await this._prepareCode(code, options);
+        if (this.modules.has(prepared.id)) {
+            return this.reloadModule(prepared.id, prepared.def, prepared.manifest);
+        }
+        return this.loadModule(prepared.id, prepared.def, prepared.manifest);
+    }
+
+    async reloadFromCode(code, options = {}) {
+        const prepared = await this._prepareCode(code, options);
+        if (!this.modules.has(prepared.id)) {
+            throw new Error(`Module '${prepared.id}' is not loaded`);
+        }
+        return this.reloadModule(prepared.id, prepared.def, prepared.manifest);
+    }
+
+    async _prepareCode(code, options = {}) {
+        if (typeof code !== 'string') {
+            throw new TypeError('Module source must be a string');
+        }
+        if (options.externalOnly) {
+            if (typeof options.id !== 'string' || !options.id) {
+                throw new Error('External source modules require an explicit id');
+            }
+            if (options.id.startsWith('core.')) {
+                // Reject a core target before importing. Module imports run
+                // top-level JavaScript, so a post-import check is too late.
+                throw new Error('Source installs cannot replace or masquerade as core modules');
+            }
+        }
+        const integrity = options.integrity
+            ? await verifyCodeIntegrity(code, options.integrity)
+            : await computeCodeIntegrity(code);
+        // Verify first, import second: persisted code that no longer matches
+        // its pin is never evaluated, even transiently.
         const { def, manifest } = await importFromCode(code);
         const id = options.id || manifest.id;
         if (!id) {
             throw new Error('loadFromCode: module must have a manifest.id or an explicit id option');
         }
-        return this.loadModule(id, def, { ...manifest, source: 'inline' });
+        if (options.externalOnly) {
+            if (manifest.id && manifest.id !== options.id) {
+                throw new Error(
+                    `Module manifest id '${manifest.id}' does not match reviewed id '${options.id}'`
+                );
+            }
+            if (manifest.type === 'core') {
+                throw new Error('Source installs cannot replace or masquerade as core modules');
+            }
+        }
+        return {
+            id,
+            def,
+            integrity,
+            manifest: {
+                ...manifest,
+                source: 'inline',
+                sourceType: 'code',
+                integrity,
+            },
+        };
     }
 
     // Install: load from URL now and persist it so it loads on every boot.
@@ -438,6 +563,72 @@ export class ModuleManager {
                 installed.push({ id, url });
                 storage.api.set(INSTALLED_KEY, installed);
             }
+        }
+        return module;
+    }
+
+    // Explicitly install reviewed source text. Merely receiving or storing a
+    // module chip never calls this method; callers must opt in to evaluating
+    // the source. The exact reviewed bytes and their hash are stored in the
+    // current profile's installedModules record.
+    async installFromCode(code, options = {}) {
+        if (new TextEncoder().encode(code).byteLength > MAX_PERSISTED_CODE_BYTES) {
+            throw new Error('Module source is too large to install (maximum 1 MiB)');
+        }
+        const prepared = await this._prepareCode(code, { ...options, externalOnly: true });
+        const currentManifest = this.manifests.get(prepared.id);
+        if (prepared.id.startsWith('core.') || prepared.manifest.type === 'core' ||
+            currentManifest?.type === 'core') {
+            throw new Error('Source installs cannot replace core modules');
+        }
+
+        const storage = this.get('core.storage');
+        if (!storage?.api?.get || !storage.api.set) {
+            throw new Error('Cannot persist source module: storage is unavailable');
+        }
+        const current = storage.api.get(INSTALLED_KEY, []);
+        const previousInstalled = Array.isArray(current) ? current : [];
+        const installed = [...previousInstalled];
+        const entry = {
+            id: prepared.id,
+            kind: 'code',
+            code,
+            integrity: prepared.integrity,
+        };
+        if (options.artifact && typeof options.artifact === 'object') {
+            entry.artifact = JSON.parse(JSON.stringify(options.artifact));
+        }
+        const existing = installed.findIndex((item) => item?.id === prepared.id);
+        if (existing === -1) installed.push(entry);
+        else installed.splice(existing, 1, entry);
+
+        // Persist before changing the live runtime. A failed localStorage
+        // write must not leave an unrecorded module running while reporting
+        // that installation succeeded.
+        if (storage.api.set(INSTALLED_KEY, installed) === false) {
+            throw new Error('Could not persist the reviewed source module');
+        }
+
+        let module;
+        try {
+            module = this.modules.has(prepared.id)
+                ? await this.reloadModule(prepared.id, prepared.def, prepared.manifest)
+                : await this.loadModule(prepared.id, prepared.def, prepared.manifest);
+        } catch (error) {
+            if (storage.api.set(INSTALLED_KEY, previousInstalled) === false) {
+                const rollbackError = new Error(
+                    'Source module failed to load and its previous install record could not be restored',
+                    { cause: error }
+                );
+                throw rollbackError;
+            }
+            throw error;
+        }
+        if (!module) {
+            if (storage.api.set(INSTALLED_KEY, previousInstalled) === false) {
+                throw new Error('Module load was vetoed and its install record could not be restored');
+            }
+            return null;
         }
         return module;
     }
@@ -459,12 +650,34 @@ export class ModuleManager {
         const storage = this.get('core.storage');
         if (!storage) return;
         const installed = storage.api.get(INSTALLED_KEY, []);
+        if (!Array.isArray(installed)) return;
         for (const entry of installed) {
             try {
-                await this.loadFromURL(entry.url, { id: entry.id });
+                if (entry?.kind === 'code' || Object.hasOwn(entry || {}, 'code')) {
+                    if (typeof entry.id !== 'string' || typeof entry.code !== 'string') {
+                        throw new Error('Invalid persisted source module record');
+                    }
+                    // Check the pin here as well as in loadOrReloadFromCode so
+                    // a future override/wrapper cannot accidentally bypass the
+                    // boot-time fail-closed boundary.
+                    await verifyCodeIntegrity(entry.code, entry.integrity);
+                    await this.loadOrReloadFromCode(entry.code, {
+                        id: entry.id,
+                        integrity: entry.integrity,
+                        externalOnly: true,
+                    });
+                } else {
+                    if (typeof entry?.url !== 'string' || !entry.url) {
+                        throw new Error('Invalid persisted URL module record');
+                    }
+                    await this.loadFromURL(entry.url, { id: entry.id });
+                }
             } catch (e) {
-                console.error(`[Modules] Failed to load installed module '${entry.id}' from ${entry.url}:`, e);
-                this.emit('module:error', { id: entry.id, error: e, phase: 'install-load' });
+                const source = entry?.kind === 'code' || Object.hasOwn(entry || {}, 'code')
+                    ? 'pinned source'
+                    : entry?.url;
+                console.error(`[Modules] Failed to load installed module '${entry?.id}' from ${source}:`, e);
+                this.emit('module:error', { id: entry?.id, error: e, phase: 'install-load' });
             }
         }
     }
