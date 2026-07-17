@@ -5,6 +5,11 @@ import entitiesModuleDefinition from '../src/modules/core/entities/index.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
+import {
+    WORLD_SAVE_FILE_FORMAT,
+    WORLD_SAVE_FILE_MIME,
+    WORLD_SAVE_FILE_VERSION
+} from '../src/modules/core/spaces/WorldSaveFile.js';
 
 const OWNER_KEY = 'owner-public-key';
 const VISITOR_KEY = 'visitor-public-key';
@@ -412,6 +417,66 @@ test('a visitor can overwrite a named save with the current world without changi
     assert.ok(harness.events.some(({ event, payload }) =>
         event === 'world-save:overwritten' && payload.id === previous.id));
     assert.equal(await harness.manager.overwriteWorldSave('missing-save'), null);
+});
+
+test('world saves export as portable files and import as independent save entries', async () => {
+    const harness = createHarness();
+    harness.addEntity(makeEntity('portable-cube', 'core:cube', {
+        label: 'Packed',
+        position: { x: 2, y: 3, z: 4 }
+    }));
+    const original = await harness.manager.createWorldSave('Portable: Checkpoint');
+
+    const descriptor = harness.manager.exportWorldSave(original.id);
+    assert.equal(descriptor.name, 'Portable- Checkpoint.grid-save');
+    assert.equal(descriptor.mimeType, WORLD_SAVE_FILE_MIME);
+    const envelope = JSON.parse(descriptor.text);
+    assert.equal(envelope.format, WORLD_SAVE_FILE_FORMAT);
+    assert.equal(envelope.version, WORLD_SAVE_FILE_VERSION);
+    assert.equal('id' in envelope.save, false);
+    assert.deepEqual(
+        envelope.save.snapshot.entities.map((entity) => entity.id),
+        ['portable-cube']
+    );
+
+    const imported = await harness.manager.importWorldSaveFile(descriptor.text, {
+        name: descriptor.name,
+        mimeType: descriptor.mimeType
+    });
+    assert.ok(imported);
+    assert.notEqual(imported.id, original.id);
+    assert.equal(imported.name, original.name);
+    assert.equal(imported.objectCount, 1);
+    assert.equal(harness.manager.worldSaves.length, 2);
+    assert.notEqual(
+        storedSave(harness.manager, imported.id).snapshot,
+        storedSave(harness.manager, original.id).snapshot
+    );
+    assert.ok(harness.events.some(({ event, payload }) =>
+        event === 'world-save:imported' && payload.id === imported.id));
+});
+
+test('world save imports reject ordinary JSON and unsafe snapshots', async () => {
+    const harness = createHarness();
+    await assert.rejects(
+        harness.manager.importWorldSaveFile('{}', {
+            name: 'notes.json',
+            mimeType: 'application/json'
+        }),
+        /must end in \.grid-save/
+    );
+    await assert.rejects(
+        harness.manager.importWorldSaveFile(JSON.stringify({
+            format: WORLD_SAVE_FILE_FORMAT,
+            version: WORLD_SAVE_FILE_VERSION,
+            save: makeSave('unsafe', [makeSavedEntity('avatar', 'core:avatar')])
+        }), {
+            name: 'unsafe.grid-save',
+            mimeType: WORLD_SAVE_FILE_MIME
+        }),
+        /malformed or incompatible/
+    );
+    assert.deepEqual(harness.manager.listWorldSaves(), []);
 });
 
 test('a preparing local file keeps its original layer until its hash is ready', () => {

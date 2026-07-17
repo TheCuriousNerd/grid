@@ -1,4 +1,8 @@
 import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
+import {
+    WORLD_SAVE_DRAG_MIME,
+    worldSaveDescriptorToFile
+} from '../spaces/WorldSaveFile.js';
 import { ObjectTemplatePane } from './ObjectTemplatePane.js';
 
 export const INVENTORY_MIME = 'application/x-grid-inventory';
@@ -1014,22 +1018,43 @@ export class InventoryWindow {
     // background (move to the viewed folder, e.g. from another window).
     _makeInternalDropTarget(el, root, getPath) {
         el.addEventListener('dragover', (e) => {
-            if (!e.dataTransfer?.types?.includes(INVENTORY_MIME)) return;
+            const inventoryDrag = e.dataTransfer?.types?.includes(INVENTORY_MIME);
+            const worldSaveDrag = e.dataTransfer?.types?.includes(WORLD_SAVE_DRAG_MIME);
+            if (!inventoryDrag && !worldSaveDrag) return;
             e.preventDefault();
             e.stopPropagation();
-            e.dataTransfer.dropEffect = 'move';
+            e.dataTransfer.dropEffect = worldSaveDrag ? 'copy' : 'move';
             el.classList.add('ginv-drop-hover');
         });
         el.addEventListener('dragleave', () => el.classList.remove('ginv-drop-hover'));
-        el.addEventListener('drop', (e) => {
-            if (!e.dataTransfer?.types?.includes(INVENTORY_MIME)) return;
+        el.addEventListener('drop', async (e) => {
+            const inventoryDrag = e.dataTransfer?.types?.includes(INVENTORY_MIME);
+            const worldSaveDrag = e.dataTransfer?.types?.includes(WORLD_SAVE_DRAG_MIME);
+            if (!inventoryDrag && !worldSaveDrag) return;
             e.preventDefault();
             e.stopPropagation();
             el.classList.remove('ginv-drop-hover');
             let payload = null;
             try {
-                payload = JSON.parse(e.dataTransfer.getData(INVENTORY_MIME));
+                payload = JSON.parse(e.dataTransfer.getData(
+                    worldSaveDrag ? WORLD_SAVE_DRAG_MIME : INVENTORY_MIME));
             } catch (err) { /* foreign payload */ }
+
+            if (worldSaveDrag) {
+                const descriptor = this.grid.modules.get('core.spaces')?.api
+                    ?.exportWorldSave?.(payload?.saveId);
+                const file = worldSaveDescriptorToFile(descriptor);
+                if (!file) return;
+                const added = await this.manager.addFile(file, getPath());
+                this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    added
+                        ? `Added ${added.name} to inventory`
+                        : 'Could not add the world save to inventory',
+                    3000
+                );
+                return;
+            }
+
             if (!payload?.records?.length) return;
 
             const toPath = getPath();

@@ -151,6 +151,39 @@ export class InventoryManager {
         return true;
     }
 
+    async addFile(file, path = []) {
+        const stored = await this.grid.modules.get('core.files')?.api?.storeFile?.(file);
+        if (!stored?.hash) return null;
+        const meta = {
+            ...stored,
+            cid: crypto.randomUUID(),
+            isDirectory: false,
+            addedAt: Date.now()
+        };
+        const added = await this.addItems([meta], path);
+        return added ? meta : null;
+    }
+
+    // Resolve HTML drag payload records to local file bytes without exposing
+    // the inventory's mutable metadata objects. Import targets use copy
+    // semantics; reading a file never removes it from the stash.
+    async readFiles(records = []) {
+        const files = [];
+        const seen = new Set();
+        for (const record of records) {
+            const key = `${JSON.stringify(record?.path || [])}:${record?.cid || ''}`;
+            if (seen.has(key)) continue;
+            seen.add(key);
+            const folder = this.resolveFolder(record?.path || []);
+            const meta = folder?.children?.find((item) => item.cid === record?.cid);
+            if (!meta || meta.isDirectory) continue;
+            const blob = await this.ensureItemBlob(meta);
+            if (!blob) continue;
+            files.push({ meta: JSON.parse(JSON.stringify(meta)), blob });
+        }
+        return files;
+    }
+
     // Remove items by cid; returns the removed metas (with their original
     // indices) so callers can restore them for undo.
     async removeItems(cids, path = []) {

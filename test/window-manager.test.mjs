@@ -10,6 +10,7 @@ import {
     localStorageTag,
     localStorageTags
 } from '../src/modules/core/inventory/InventoryWindow.js';
+import { InventoryManager } from '../src/modules/core/inventory/InventoryManager.js';
 import { HelpMenu } from '../src/modules/core/ui/HelpMenu.js';
 import { NetworkPanel } from '../src/modules/core/ui/NetworkPanel.js';
 import { ObjectsMenu } from '../src/modules/core/ui/ObjectsMenu.js';
@@ -644,6 +645,108 @@ test('inventory local files drag into the world with copy-only semantics', async
         position: { x: 3, y: 1, z: 5 }
     }]);
     assert.match(notifications[0], /Placed a copy of photo\.png/);
+});
+
+test('generated files enter inventory storage and can be read back for import targets', async () => {
+    const blob = new Blob(['save bytes'], {
+        type: 'application/vnd.grid.world-save+json'
+    });
+    Object.defineProperties(blob, {
+        name: { value: 'Checkpoint.grid-save' },
+        lastModified: { value: 123 }
+    });
+    const hash = 'd'.repeat(64);
+    const writes = [];
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.files') return { api: {
+                    storeFile: async () => ({
+                        name: blob.name,
+                        size: blob.size,
+                        mimeType: blob.type,
+                        hash,
+                        owner: 'local-key',
+                        lastModified: blob.lastModified
+                    }),
+                    ensureBlob: async (_id, meta) => meta.hash === hash ? blob : null
+                } };
+                if (id === 'core.storage') return { api: {
+                    saveFile: async (name, value) => writes.push({ name, value })
+                } };
+                if (id === 'core.users') return { api: {
+                    getCurrentUser: () => ({ publicKey: 'local-key' })
+                } };
+                return null;
+            },
+            emit() {}
+        }
+    };
+    const manager = new InventoryManager(grid);
+    manager.loaded = true;
+
+    const added = await manager.addFile(blob);
+    const resolved = await manager.readFiles([{ cid: added.cid, path: [] }]);
+
+    assert.equal(added.name, blob.name);
+    assert.equal(added.hash, hash);
+    assert.equal(writes.length, 1);
+    assert.equal(resolved.length, 1);
+    assert.equal(resolved[0].blob, blob);
+    assert.deepEqual(resolved[0].meta, added);
+    assert.notEqual(resolved[0].meta, added);
+});
+
+test('copy-style DOM entity drops restore the source instead of committing a move', async (t) => {
+    const { document, grid, manager } = createHarness(t);
+    const entity = {
+        id: 'portable-save-file',
+        type: 'core:file',
+        data: { name: 'Checkpoint.grid-save' }
+    };
+    const applied = [];
+    const commits = [];
+    grid.modules.get = (id) => {
+        if (id === 'core.entities') return { api: {
+            get: (entityId) => entityId === entity.id ? entity : null
+        } };
+        if (id === 'core.spaces') return { api: {
+            commitEntityTransform: (entityId) => commits.push(entityId)
+        } };
+        return null;
+    };
+    const dropTarget = {
+        dataset: { gridEntityDrop: 'core:file' },
+        closest() { return this; },
+        dispatchEvent(event) {
+            event.detail.preserveEntities([entity.id]);
+            event.detail.respondWith(Promise.resolve());
+            event.preventDefault();
+            return false;
+        }
+    };
+    document.elementFromPoint = () => dropTarget;
+    const interactions = new WorldInteractions(grid, manager);
+    interactions._applyTransformSnapshots = (snapshots, options) => {
+        applied.push({ snapshots, options });
+    };
+    const before = [{
+        id: entity.id,
+        position: { x: 1, y: 2, z: 3 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 }
+    }];
+
+    const consumed = await interactions._handleDomDrop(
+        { clientX: 10, clientY: 20 },
+        [{ entity }],
+        false,
+        before
+    );
+
+    assert.equal(consumed, true);
+    assert.deepEqual(applied, [{ snapshots: before, options: { commit: false } }]);
+    assert.deepEqual(commits, []);
 });
 
 test('inventory refreshes visible local-file badges when the active layer changes', async (t) => {

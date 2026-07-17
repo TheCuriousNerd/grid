@@ -256,6 +256,7 @@ export default {
 
         // Bind API methods
         this.api.spawnFileEntity = this.api.spawnFileEntity.bind(this);
+        this.api.storeFile = this.api.storeFile.bind(this);
         this.api.spawnDirectoryEntity = this.api.spawnDirectoryEntity.bind(this);
         this.api.getFileBlob = this.api.getFileBlob.bind(this);
         this.api.ensureBlob = this.api.ensureBlob.bind(this);
@@ -342,6 +343,10 @@ export default {
         // Spawn a file entity from a File object
         async spawnFileEntity(file, position) {
             return await this.manager.spawnFileEntity(file, position);
+        },
+
+        async storeFile(file) {
+            return await this.manager.storeFile(file);
         },
 
         // Spawn a directory entity from a directory entry
