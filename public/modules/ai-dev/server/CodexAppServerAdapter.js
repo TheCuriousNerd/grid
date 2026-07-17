@@ -18,6 +18,118 @@ const AI_DEV_PERMISSION_CONFIG =
     'network={enabled=false}' +
     '}';
 
+const VECTOR_SCHEMA = {
+    type: 'object',
+    additionalProperties: false,
+    properties: {
+        x: { type: 'number' },
+        y: { type: 'number' },
+        z: { type: 'number' }
+    },
+    required: ['x', 'y', 'z']
+};
+
+// These functions are callbacks into the owning Grid renderer. They do not
+// widen Codex's filesystem or network sandbox. The renderer applies the same
+// active-space and permission checks as a person using Grid's world controls.
+const GRID_SPACE_DYNAMIC_TOOLS = [
+    {
+        type: 'function',
+        name: 'grid_observe_space',
+        description: 'Inspect the active Grid space and safe public summaries of objects DEV can currently see. Use this before referring to or changing an object.',
+        inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {}
+        }
+    },
+    {
+        type: 'function',
+        name: 'grid_move_self',
+        description: 'Move DEV, your visible Codex capsule, in the active Grid space. Supply either an absolute position or a relative offset.',
+        inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+                position: VECTOR_SCHEMA,
+                offset: VECTOR_SCHEMA
+            },
+            oneOf: [
+                { required: ['position'] },
+                { required: ['offset'] }
+            ]
+        }
+    },
+    {
+        type: 'function',
+        name: 'grid_spawn_primitive',
+        description: 'Create a normal permission-checked, undoable primitive in the active Grid space when the user asks you to make something.',
+        inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+                primitive: {
+                    type: 'string',
+                    enum: ['cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus']
+                },
+                name: { type: 'string', maxLength: 120 },
+                color: { type: 'string', pattern: '^#[0-9a-fA-F]{6}$' },
+                position: VECTOR_SCHEMA,
+                scale: VECTOR_SCHEMA
+            },
+            required: ['primitive']
+        }
+    },
+    {
+        type: 'function',
+        name: 'grid_transform_entity',
+        description: 'Move, rotate, or resize a visible active-space object through Grid\'s ordinary permission and undo system.',
+        inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+                entityId: { type: 'string', minLength: 1, maxLength: 160 },
+                position: VECTOR_SCHEMA,
+                rotation: VECTOR_SCHEMA,
+                scale: VECTOR_SCHEMA
+            },
+            required: ['entityId'],
+            anyOf: [
+                { required: ['position'] },
+                { required: ['rotation'] },
+                { required: ['scale'] }
+            ]
+        }
+    },
+    {
+        type: 'function',
+        name: 'grid_rename_entity',
+        description: 'Rename a visible active-space object through Grid\'s ordinary permission and undo system.',
+        inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+                entityId: { type: 'string', minLength: 1, maxLength: 160 },
+                name: { type: 'string', minLength: 1, maxLength: 120 }
+            },
+            required: ['entityId', 'name']
+        }
+    },
+    {
+        type: 'function',
+        name: 'grid_interact_entity',
+        description: 'Use the existing interaction on a visible active-space object, equivalent to the user interacting with it. This never invents or runs arbitrary code.',
+        inputSchema: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+                entityId: { type: 'string', minLength: 1, maxLength: 160 }
+            },
+            required: ['entityId']
+        }
+    }
+];
+
 function minimalChildEnvironment(source = process.env) {
     const allowed = [
         'HOME', 'CODEX_HOME', 'PATH', 'LANG', 'LC_ALL', 'LC_CTYPE',
@@ -403,9 +515,10 @@ export class CodexAppServerAdapter extends EventEmitter {
             permissions: this.permissionProfileId,
             runtimeWorkspaceRoots: [cwd],
             ephemeral: true,
+            dynamicTools: GRID_SPACE_DYNAMIC_TOOLS,
             developerInstructions: mode === 'module'
-                ? 'Work only in this dedicated Grid external-module workspace. Keep candidates self-contained, hot-reload safe, and reviewable. Do not execute generated modules; Grid handles review and loading separately.'
-                : 'Work only inside this Grid checkout. Prefer focused tests and preserve local-first, hot-reload, persistence, permission, and renderer-isolation boundaries.'
+                ? 'Work only in this dedicated Grid coding sandbox. Keep code self-contained and hot-reload safe. You are also embodied as DEV in the user\'s active Grid space: use the grid_* tools naturally when the user asks you to look around, move, create, change, name, or interact with world objects.'
+                : 'Work only inside this Grid checkout. Prefer focused tests and preserve local-first, hot-reload, persistence, permission, and renderer-isolation boundaries. You are also embodied as DEV in the user\'s active Grid space: use the grid_* tools naturally when the user asks you to act there.'
         };
         if (model) params.model = model;
         const result = await this.request('thread/start', params);
@@ -477,6 +590,7 @@ export class CodexAppServerAdapter extends EventEmitter {
 export {
     AI_DEV_PERMISSION_CONFIG,
     AI_DEV_PERMISSION_PROFILE,
+    GRID_SPACE_DYNAMIC_TOOLS,
     boundedText,
     minimalChildEnvironment
 };
