@@ -5078,7 +5078,7 @@ export class WorldInteractions {
 
         // Released over a DOM drop target (e.g. an inventory window)?
         // A listener that consumes the event takes the dragged entities.
-        if (await this._handleDomDrop(event, members, duplicated)) return;
+        if (await this._handleDomDrop(event, members, duplicated, undoBefore)) return;
 
         // Files/folders released over a folder move into it; folder
         // children released elsewhere move out. Members consumed by a
@@ -5136,19 +5136,29 @@ export class WorldInteractions {
     // Elements marked data-grid-entity-drop (e.g. the inventory window's
     // list) receive a cancelable 'grid:entity-drop' CustomEvent when a
     // dragged entity is released over them. detail: { entityIds,
-    // registerUndo(entry), respondWith(promise) }. Consuming the event
+    // registerUndo(entry), respondWith(promise), preserveEntities(ids) }.
+    // preserveEntities supports copy-style targets (such as importing a save
+    // file) by returning surviving source entities to their pre-drag poses.
+    // Consuming the event
     // (preventDefault) claims the entities; respondWith lets the handler's
     // async work finish before survivors are committed.
-    async _handleDomDrop(event, members, duplicated) {
+    async _handleDomDrop(event, members, duplicated, undoBefore = []) {
         if (!members.some((m) => this._isDomDroppable(m.entity))) return false;
         const dropEl = document.elementFromPoint(event.clientX, event.clientY)
             ?.closest?.('[data-grid-entity-drop]');
         if (!dropEl || !this._domDropAccepts(dropEl, members)) return false;
 
+        const memberIds = new Set(members.map((member) => member.entity.id));
+        const preserveIds = new Set();
         const detail = {
             entityIds: members.map((m) => m.entity.id),
             registerUndo: (entry) => this.history.push(entry),
-            respondWith: (promise) => { detail._response = promise; }
+            respondWith: (promise) => { detail._response = promise; },
+            preserveEntities: (ids = detail.entityIds) => {
+                for (const id of ids || []) {
+                    if (memberIds.has(id)) preserveIds.add(id);
+                }
+            }
         };
         const consumed = !dropEl.dispatchEvent(
             new CustomEvent('grid:entity-drop', { cancelable: true, detail }));
@@ -5160,11 +5170,26 @@ export class WorldInteractions {
             console.warn('[WorldInteractions] Entity drop handler failed:', e);
         }
 
-        // Anything the handler didn't take (mixed selections) stays where
-        // it was released — commit those transforms as a normal move.
         const entities = this.grid.modules.get('core.entities');
+        const livePreserved = new Set([...preserveIds].filter((id) => entities?.api?.get?.(id)));
+        if (duplicated && livePreserved.size) {
+            // Alt-drag created temporary copies. A copy-style DOM target reads
+            // them and then discards those ghosts, leaving the originals as
+            // the source of truth.
+            this._removeByIds([...livePreserved]);
+            livePreserved.clear();
+        } else if (livePreserved.size) {
+            this._applyTransformSnapshots(
+                undoBefore.filter((snapshot) => livePreserved.has(snapshot.id)),
+                { commit: false }
+            );
+        }
+
+        // Anything the handler neither took nor preserved (mixed selections)
+        // stays where it was released — commit those transforms as a normal move.
         const spaces = this.grid.modules.get('core.spaces');
-        const survivors = members.filter((m) => entities?.api?.get?.(m.entity.id));
+        const survivors = members.filter((m) =>
+            entities?.api?.get?.(m.entity.id) && !livePreserved.has(m.entity.id));
         for (const member of survivors) {
             spaces?.api?.commitEntityTransform?.(
                 member.entity.id,

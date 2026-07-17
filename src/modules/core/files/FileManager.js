@@ -38,6 +38,7 @@ const ASSET_REFERENCE_PRIVATE_KEYS = new Set([
 const GRID_INTERNAL_DRAG_TYPES = Object.freeze([
     'application/x-grid-inventory',
     'application/x-grid-local-file',
+    'application/x-grid-world-save',
     'application/x-grid-module',
     'application/x-grid-component',
     'application/x-grid-object-hierarchy'
@@ -645,6 +646,35 @@ export class FileManager {
             x: basePosition.x + col * 1.2,
             y: basePosition.y,
             z: basePosition.z + row * 1.2
+        };
+    }
+
+    // Persist a browser File/Blob through the normal content-addressed file
+    // pipeline without first materializing a world entity. Inventory imports
+    // use this for generated portable files such as world saves.
+    async storeFile(file) {
+        if (this._destroyed || !file || typeof file.name !== 'string') return null;
+        const currentUser = this.grid.modules.get('core.users')?.api?.getCurrentUser?.();
+        const owner = currentUser?.publicKey || null;
+        const shareSpace = this._getTransferSpaceBinding();
+        const stored = await this._storeFileBlob(file, {
+            origin: 'owned',
+            spaceKey: this._getCurrentSpaceKey(),
+            referenceEligible: false
+        });
+        const hash = typeof stored === 'string' ? stored : stored?.hash;
+        if (!hash || this._destroyed) return null;
+
+        const mimeType = resolveMimeType(file.type, file.name);
+        return {
+            name: file.name,
+            size: stored?.size ?? file.size,
+            mimeType,
+            hash,
+            owner,
+            lastModified: file.lastModified,
+            storageKind: stored?.storageKind || 'copy',
+            shareCapability: await this._createShareCapability(hash, owner, shareSpace)
         };
     }
 

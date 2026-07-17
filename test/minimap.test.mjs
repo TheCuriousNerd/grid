@@ -15,6 +15,7 @@ import {
     projectWorldToMinimap
 } from '../src/modules/core/ui/Minimap.js';
 import { getLayerSpawnPoint, SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
+import { WORLD_SAVE_DRAG_MIME } from '../src/modules/core/spaces/WorldSaveFile.js';
 
 class FakeText {
     constructor(text) {
@@ -475,6 +476,28 @@ test('each Space Map save row can overwrite that save with the current world', a
     spaceMap._refreshAll = () => { refreshes++; };
 
     spaceMap._renderSavesTab(root, spaces);
+    const saveRow = (() => {
+        const visit = (node) => {
+            if (node.className?.split?.(/\s+/).includes('sm-save-item')) return node;
+            for (const child of node.children || []) {
+                const found = visit(child);
+                if (found) return found;
+            }
+            return null;
+        };
+        return visit(root);
+    })();
+    assert.equal(saveRow.draggable, true);
+    const dragData = new Map();
+    const dataTransfer = {
+        effectAllowed: 'none',
+        setData(type, value) { dragData.set(type, value); }
+    };
+    saveRow.listeners.get('dragstart')[0]({ dataTransfer });
+    assert.equal(dataTransfer.effectAllowed, 'copy');
+    assert.deepEqual(JSON.parse(dragData.get(WORLD_SAVE_DRAG_MIME)), {
+        saveId: save.id
+    });
     const overwriteButton = findAllByTag(root, 'button').find(
         (button) => button.dataset.focusKey === `save-${save.id}`
     );
@@ -490,6 +513,64 @@ test('each Space Map save row can overwrite that save with the current world', a
     assert.deepEqual(overwrites, [save.id]);
     assert.deepEqual(notifications, ['Updated “Checkpoint”']);
     assert.equal(refreshes, 1);
+});
+
+test('Space Map Saves imports native OS file drops from files and items', async (t) => {
+    const { document } = installFakeDOM(t);
+    const grid = { modules: { get: () => null } };
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    const imports = [];
+    spaceMap._importWorldSaveSources = async (sources) => {
+        imports.push(sources);
+        return sources.length;
+    };
+    const list = document.createElement('div');
+    list.classList = { add() {}, remove() {} };
+    spaceMap._installSaveListDropHandlers(list);
+
+    const saveFile = new Blob(['save'], { type: 'application/octet-stream' });
+    Object.defineProperty(saveFile, 'name', { value: 'Desktop.grid-save' });
+    const ordinaryFile = new Blob(['notes'], { type: 'text/plain' });
+    Object.defineProperty(ordinaryFile, 'name', { value: 'notes.txt' });
+    const makeEvent = (dataTransfer) => {
+        let prevented = false;
+        let stopped = false;
+        return {
+            dataTransfer,
+            preventDefault() { prevented = true; },
+            stopPropagation() { stopped = true; },
+            get prevented() { return prevented; },
+            get stopped() { return stopped; }
+        };
+    };
+
+    const filesTransfer = {
+        types: ['Files'],
+        files: [saveFile, ordinaryFile],
+        items: [],
+        dropEffect: 'none'
+    };
+    const dragover = makeEvent(filesTransfer);
+    list.listeners.get('dragover')[0](dragover);
+    assert.equal(dragover.prevented, true);
+    assert.equal(dragover.stopped, true);
+    assert.equal(filesTransfer.dropEffect, 'copy');
+
+    const fileDrop = makeEvent(filesTransfer);
+    await list.listeners.get('drop')[0](fileDrop);
+    assert.equal(fileDrop.prevented, true);
+    assert.equal(fileDrop.stopped, true);
+    assert.deepEqual(imports[0], [{ meta: saveFile, blob: saveFile }]);
+
+    const itemSave = new Blob(['item-save']);
+    Object.defineProperty(itemSave, 'name', { value: 'Item.grid-save' });
+    const itemDrop = makeEvent({
+        types: ['Files'],
+        files: [],
+        items: [{ kind: 'file', getAsFile: () => itemSave }]
+    });
+    await list.listeners.get('drop')[0](itemDrop);
+    assert.deepEqual(imports[1], [{ meta: itemSave, blob: itemSave }]);
 });
 
 test('Space Map Access tab changes visibility and creates explicit grants', (t) => {

@@ -286,6 +286,8 @@ export default {
         this.api.getLayerInfo = this.api.getLayerInfo.bind(this);
         this.api.listWorldSaves = this.api.listWorldSaves.bind(this);
         this.api.createWorldSave = this.api.createWorldSave.bind(this);
+        this.api.exportWorldSave = this.api.exportWorldSave.bind(this);
+        this.api.importWorldSaveFile = this.api.importWorldSaveFile.bind(this);
         this.api.overwriteWorldSave = this.api.overwriteWorldSave.bind(this);
         this.api.deleteWorldSave = this.api.deleteWorldSave.bind(this);
         this.api.canRestoreWorldSave = this.api.canRestoreWorldSave.bind(this);
@@ -421,6 +423,14 @@ export default {
 
         async createWorldSave(name) {
             return await this.manager.createWorldSave(name);
+        },
+
+        exportWorldSave(saveId) {
+            return this.manager.exportWorldSave(saveId);
+        },
+
+        async importWorldSaveFile(file, meta = {}) {
+            return await this.manager.importWorldSaveFile(file, meta);
         },
 
         async overwriteWorldSave(saveId) {

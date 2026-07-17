@@ -80,6 +80,7 @@ const MIME_TYPES_BY_EXTENSION = Object.freeze({
     css: 'text/css',
     html: 'text/html',
     json: 'application/json',
+    'grid-save': 'application/vnd.grid.world-save+json',
     xml: 'application/xml',
     yaml: 'text/yaml',
     yml: 'text/yaml',
