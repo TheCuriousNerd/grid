@@ -225,7 +225,13 @@ export class MainMenu {
 
         // Toggle rows: label + description + checkbox, persisted to user
         // settings; listeners react live via the settings:changed event.
-        const toggleRow = (section, key, label, description) => {
+        const toggleRow = (
+            section,
+            key,
+            label,
+            description,
+            { defaultValue = true } = {}
+        ) => {
             const row = document.createElement('div');
             row.className = 'mm-list-item';
             row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;';
@@ -240,7 +246,9 @@ export class MainMenu {
 
             const box = document.createElement('input');
             box.type = 'checkbox';
-            box.checked = settings[key] !== false;
+            box.checked = Object.prototype.hasOwnProperty.call(settings, key)
+                ? settings[key] === true
+                : defaultValue;
             box.style.cursor = 'pointer';
             box.addEventListener('change', async () => {
                 await storage?.api?.setUserSetting?.(key, box.checked);
@@ -268,6 +276,21 @@ export class MainMenu {
             'doubleClickMouseLook',
             'Double-click mouse look',
             'Double-click empty space to lock the mouse and steer the camera; Esc or double-click again to release.'
+        );
+
+        const visualEffects = makeSection('Visual Effects');
+        toggleRow(
+            visualEffects,
+            'allowSpaceCameraEffects',
+            'Space camera effects',
+            'Allow the active space to color and stylize the 3D world. Grid windows and controls remain unaffected.'
+        );
+        toggleRow(
+            visualEffects,
+            'allowCustomShaders',
+            'Custom shaders',
+            'Allow spaces to run authored material and camera GLSL on this device. Keep this off unless you trust the space.',
+            { defaultValue: false }
         );
 
         const placement = makeSection('Placement');

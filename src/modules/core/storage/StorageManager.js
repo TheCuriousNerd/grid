@@ -746,6 +746,8 @@ export class StorageManager {
             doubleClickMouseLook: true,
             cameraFov: 75,
             walkMode: false,
+            allowSpaceCameraEffects: true,
+            allowCustomShaders: false,
             inventoryCopyOnDragOut: false,
             spawnImagesAndPdfsFlat: false,
             friends: [],

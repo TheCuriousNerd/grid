@@ -117,7 +117,9 @@ test('visual component definitions expose authored properties and runtime action
     assert.equal(particles.propertySchema.directionX.editor, 'direction3d');
     assert.equal(particles.propertySchema.showGizmo.type, 'boolean');
     assert.equal(particles.propertySchema.showVolume.type, 'boolean');
-    assert.deepEqual(Object.keys(particles.actions), ['start', 'stop', 'burst', 'reset']);
+    assert.deepEqual(Object.keys(particles.actions), [
+        'start', 'stop', 'pause', 'resume', 'restart', 'burst', 'reset'
+    ]);
     assert.deepEqual(Object.keys(animation.actions), ['play', 'pause', 'stop', 'toggle', 'restart']);
     assert.equal(animation.propertySchema.loop.options.length, 3);
 });
@@ -224,7 +226,7 @@ test('text wrapping preserves explicit blank lines and splits oversized tokens',
     ]);
 });
 
-test('material surface clones shared inputs, styles late meshes, and restores exact pointers', () => {
+test('material surface clones shared inputs, styles late meshes, and restores exact pointers', async () => {
     const root = new THREE.Group();
     const shared = new THREE.MeshStandardMaterial({
         color: '#808080', emissive: '#010203', roughness: 0.8, metalness: 0.1, opacity: 0.8
@@ -250,7 +252,7 @@ test('material surface clones shared inputs, styles late meshes, and restores ex
     });
     const harness = makeContext(component, object);
     const runtime = new MaterialSurfaceComponentRuntime(harness.context);
-    runtime.start();
+    await runtime.start();
 
     assert.notEqual(first.material, shared);
     assert.notEqual(second.material, shared);
@@ -291,7 +293,7 @@ test('material surface clones shared inputs, styles late meshes, and restores ex
     lateOriginal.dispose();
 });
 
-test('material surface opacity re-syncs opacity-gated shadow casting on the host entity', () => {
+test('material surface opacity re-syncs opacity-gated shadow casting on the host entity', async () => {
     const original = new THREE.MeshStandardMaterial({ color: '#ffffff' });
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(), original);
     mesh.castShadow = true;
@@ -309,7 +311,7 @@ test('material surface opacity re-syncs opacity-gated shadow casting on the host
     const component = makeComponent('material-surface', { opacity: 0.05 });
     const harness = makeContext(component, object);
     const runtime = new MaterialSurfaceComponentRuntime(harness.context);
-    runtime.start();
+    await runtime.start();
     assert.equal(mesh.castShadow, false, 'near-invisible override stops casting');
 
     component.properties.opacity = 1;
@@ -326,7 +328,7 @@ test('material surface opacity re-syncs opacity-gated shadow casting on the host
     original.dispose();
 });
 
-test('material surface combines source and authored emissive intensity independently', () => {
+test('material surface combines source and authored emissive intensity independently', async () => {
     const original = new THREE.MeshStandardMaterial({
         emissive: '#204060',
         emissiveIntensity: 0.25
@@ -339,7 +341,7 @@ test('material surface combines source and authored emissive intensity independe
     });
     const harness = makeContext(component, { id: 'emissive-host', mesh });
     const runtime = new MaterialSurfaceComponentRuntime(harness.context);
-    runtime.start();
+    await runtime.start();
 
     const expected = original.emissive.clone().multiplyScalar(original.emissiveIntensity)
         .add(new THREE.Color('#4080c0').multiplyScalar(2));
@@ -357,7 +359,7 @@ test('material surface combines source and authored emissive intensity independe
     original.dispose();
 });
 
-test('material surface color alpha multiplies tint opacity and emissive contribution', () => {
+test('material surface color alpha multiplies tint opacity and emissive contribution', async () => {
     const original = new THREE.MeshStandardMaterial({
         color: '#ffffff',
         opacity: 0.8,
@@ -372,7 +374,7 @@ test('material surface color alpha multiplies tint opacity and emissive contribu
     });
     const harness = makeContext(component, { id: 'alpha-surface', mesh });
     const runtime = new MaterialSurfaceComponentRuntime(harness.context);
-    runtime.start();
+    await runtime.start();
 
     assert.ok(Math.abs(mesh.material.opacity - 0.8 * 128 / 255) < 1e-9);
     assert.equal(mesh.material.transparent, true);
@@ -426,7 +428,7 @@ test('Model visibility keeps the underlying material when Material Surface is au
     });
     const surfaceHarness = makeContext(surfaceComponent, object);
     const surface = new MaterialSurfaceComponentRuntime(surfaceHarness.context);
-    surface.start();
+    await surface.start();
     const temporaryBaseMaterial = base.material;
     assert.notEqual(temporaryBaseMaterial, baseMaterial);
 

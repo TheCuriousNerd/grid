@@ -1,0 +1,349 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+    buildCameraEffectFragmentShader,
+    normalizeCameraEffectConfig,
+    PostProcessManager
+} from '../src/modules/core/scene/PostProcessManager.js';
+
+class FakeComposer {
+    static instances = [];
+
+    constructor(renderer) {
+        this.renderer = renderer;
+        this.passes = [];
+        this.renderCalls = [];
+        this.disposed = false;
+        this.readBuffer = { texture: { name: 'read' } };
+        this.writeBuffer = { texture: { name: 'write' } };
+        FakeComposer.instances.push(this);
+    }
+
+    addPass(pass) { this.passes.push(pass); }
+    setPixelRatio(value) { this.pixelRatio = value; }
+    setSize(width, height) { this.size = { width, height }; }
+
+    render(deltaTime) {
+        this.renderCalls.push(deltaTime);
+        if (this.throwOnRender) throw new Error('composer render failed');
+        if (this.reportSceneShaderError) {
+            const gl = {
+                getProgramInfoLog: () => 'scene material link failed',
+                getShaderInfoLog: () => ''
+            };
+            this.renderer.debug?.onShaderError?.(gl, {}, {}, {});
+        }
+    }
+
+    dispose() { this.disposed = true; }
+}
+
+class FakeRenderPass {
+    constructor(scene, camera) {
+        this.scene = scene;
+        this.camera = camera;
+    }
+
+    dispose() { this.disposed = true; }
+}
+
+class FakeShaderPass {
+    constructor(shader) {
+        this.shader = shader;
+        this.uniforms = Object.fromEntries(Object.entries(shader.uniforms).map(([key, uniform]) => [
+            key,
+            { value: uniform.value?.clone?.() || uniform.value }
+        ]));
+    }
+
+    render(renderer) {
+        this.renderCalls = (this.renderCalls || 0) + 1;
+        if (this.reportShaderError) {
+            const gl = {
+                getProgramInfoLog: () => 'camera effect link failed',
+                getShaderInfoLog: () => ''
+            };
+            renderer.debug?.onShaderError?.(gl, {}, {}, {});
+        }
+    }
+
+    dispose() { this.disposed = true; }
+}
+
+class FakeOutputPass {
+    dispose() { this.disposed = true; }
+}
+
+function createHarness(options = {}) {
+    FakeComposer.instances.length = 0;
+    const renderer = {
+        directRenders: 0,
+        resetTargets: 0,
+        debug: { onShaderError: null },
+        render(scene, camera) {
+            this.directRenders++;
+            this.lastScene = scene;
+            this.lastCamera = camera;
+        },
+        setRenderTarget(target) {
+            if (target === null) this.resetTargets++;
+            this.renderTarget = target;
+        },
+        getRenderTarget() {
+            return this.renderTarget || null;
+        }
+    };
+    const scene = { name: 'scene' };
+    const camera = { near: 0.25, far: 500 };
+    const manager = new PostProcessManager(renderer, scene, camera, {
+        width: 800,
+        height: 450,
+        pixelRatio: 2,
+        ...options,
+        classes: {
+            EffectComposer: FakeComposer,
+            RenderPass: FakeRenderPass,
+            ShaderPass: FakeShaderPass,
+            OutputPass: FakeOutputPass
+        }
+    });
+    return { manager, renderer, scene, camera };
+}
+
+test('camera effect normalization and shader wrapper expose the bounded fragment contract', () => {
+    assert.deepEqual(normalizeCameraEffectConfig({
+        preset: 'vignette',
+        intensity: 3
+    }), {
+        preset: 'vignette',
+        intensity: 1,
+        fragmentBody: '',
+        active: true
+    });
+    assert.equal(normalizeCameraEffectConfig({ preset: 'none' }).active, false);
+    assert.throws(
+        () => normalizeCameraEffectConfig({ preset: 'custom', fragmentBody: '' }),
+        /requires fragment statements/
+    );
+    assert.throws(
+        () => normalizeCameraEffectConfig({
+            preset: 'custom',
+            fragmentBody: 'for (int i = 0; i < 4; i++) { color.rgb *= 0.9; }'
+        }),
+        /cannot contain loops/
+    );
+    for (const [fragmentBody, message] of [
+        ['return;', /cannot return/],
+        ['discard;', /cannot discard/],
+        ['gl_FragColor = color;', /framebuffer output/],
+        ['gl_FragDepth = 0.5;', /framebuffer output/],
+        ['gl_FragDepthEXT = 0.5;', /framebuffer output/],
+        ['gl_FragData[0] = color;', /framebuffer output/],
+        ['gl_SampleMask[0] = 0;', /framebuffer output/],
+        ['imageStore(target, ivec2(0), color);', /framebuffer output/],
+        ['} gl_FragColor = color; {', /framebuffer output/],
+        ['} color.rgb *= 0.5;', /cannot close/],
+        ['if (color.r > 0.5) { color.r *= 0.5;', /balanced braces/]
+    ]) {
+        assert.throws(
+            () => normalizeCameraEffectConfig({ preset: 'custom', fragmentBody }),
+            message
+        );
+    }
+    const lineSplicedReturn = ['ret', String.fromCharCode(92), '\n', 'urn;'].join('');
+    assert.throws(
+        () => normalizeCameraEffectConfig({
+            preset: 'custom',
+            fragmentBody: lineSplicedReturn
+        }),
+        /cannot return/
+    );
+
+    const shader = buildCameraEffectFragmentShader({
+        preset: 'custom',
+        intensity: 0.5,
+        fragmentBody: 'color.rgb = 1.0 - color.rgb;'
+    });
+    assert.match(shader, /uniform sampler2D tDiffuse/);
+    assert.match(shader, /uniform vec2 uResolution/);
+    assert.match(shader, /color\.rgb = 1\.0 - color\.rgb/);
+    assert.match(shader, /gl_FragColor = mix\(/);
+    assert.match(shader, /texture2D\(tDiffuse, clamp\(vUv/);
+
+    assert.doesNotThrow(() => normalizeCameraEffectConfig({
+        preset: 'custom',
+        fragmentBody: '// for and while are harmless in comments\ncolor.rgb *= 0.5;'
+    }));
+});
+
+test('inactive camera effects retain the zero-overhead direct renderer path', () => {
+    const { manager, renderer, scene, camera } = createHarness();
+
+    assert.equal(FakeComposer.instances.length, 0);
+    assert.equal(manager.render(1 / 60), false);
+    assert.equal(renderer.directRenders, 1);
+    assert.equal(renderer.lastScene, scene);
+    assert.equal(renderer.lastCamera, camera);
+    assert.equal(FakeComposer.instances.length, 0);
+
+    const owner = Symbol('none');
+    assert.equal(manager.apply(owner, { preset: 'none', intensity: 1 }), true);
+    assert.equal(FakeComposer.instances.length, 0);
+    assert.equal(manager.render(1 / 60), false);
+    assert.equal(renderer.directRenders, 2);
+});
+
+test('active effects use RenderPass, ShaderPass, and OutputPass with live uniforms and resize', () => {
+    const { manager, renderer } = createHarness();
+    const owner = Symbol('space effect');
+    const statuses = [];
+
+    assert.equal(manager.apply(owner, {
+        preset: 'sepia',
+        intensity: 0.6
+    }, {
+        onStatus: (state, message) => statuses.push({ state, message })
+    }), true);
+    assert.equal(FakeComposer.instances.length, 1);
+    const composer = FakeComposer.instances[0];
+    assert.equal(composer.passes.length, 3);
+    assert.ok(composer.passes[0] instanceof FakeRenderPass);
+    assert.ok(composer.passes[1] instanceof FakeShaderPass);
+    assert.ok(composer.passes[2] instanceof FakeOutputPass);
+
+    assert.equal(manager.render(0.25), true);
+    assert.equal(renderer.directRenders, 0);
+    assert.deepEqual(composer.renderCalls, [0.25]);
+    assert.equal(manager.effectPass.uniforms.uTime.value, 0.25);
+    assert.equal(manager.effectPass.uniforms.uDeltaTime.value, 0.25);
+    assert.equal(manager.effectPass.uniforms.uFrame.value, 1);
+    assert.deepEqual(manager.effectPass.uniforms.uResolution.value.toArray(), [1600, 900]);
+    assert.equal(manager.effectPass.uniforms.uCameraNear.value, 0.25);
+    assert.equal(manager.effectPass.uniforms.uCameraFar.value, 500);
+    assert.equal(manager.effectPass.uniforms.uIntensity.value, 0.6);
+
+    manager.setSize(640, 360, 1.5);
+    assert.deepEqual(composer.size, { width: 640, height: 360 });
+    assert.equal(composer.pixelRatio, 1.5);
+    assert.deepEqual(manager.effectPass.uniforms.uResolution.value.toArray(), [960, 540]);
+    assert.deepEqual(statuses.at(-1), { state: 'ready', message: '' });
+});
+
+test('owner tokens protect replacements from stale reset and local opt-out is live', () => {
+    const { manager, renderer } = createHarness();
+    const oldOwner = Symbol('old');
+    const newOwner = Symbol('new');
+
+    assert.equal(manager.apply(oldOwner, { preset: 'vignette', intensity: 0.5 }), true);
+    const oldComposer = manager.composer;
+    assert.equal(manager.apply(newOwner, { preset: 'grayscale', intensity: 1 }), true);
+    assert.equal(oldComposer.disposed, true);
+    assert.equal(manager.reset(oldOwner), false);
+    assert.equal(manager.getStatus().active, true);
+
+    assert.equal(manager.setEnabled(false), false);
+    assert.equal(manager.getStatus().active, false);
+    assert.equal(manager.render(0.1), false);
+    assert.equal(renderer.directRenders, 1);
+
+    assert.equal(manager.setEnabled(true), true);
+    assert.equal(FakeComposer.instances.length, 3);
+    assert.equal(manager.getStatus().active, true);
+    assert.equal(manager.reset(newOwner), true);
+    assert.equal(manager.getStatus().active, false);
+});
+
+test('custom camera GLSL is preserved but locally blocked until explicit consent', () => {
+    const { manager, renderer } = createHarness();
+    const statuses = [];
+    const owner = Symbol('custom');
+    assert.equal(manager.apply(owner, {
+        preset: 'custom',
+        intensity: 0.8,
+        fragmentBody: 'color.rgb = vec3(1.0) - color.rgb;'
+    }, {
+        onStatus: (state, message) => statuses.push({ state, message })
+    }), true);
+
+    assert.equal(FakeComposer.instances.length, 0, 'default-off consent allocates no pipeline');
+    assert.equal(manager.getStatus().preset, 'custom', 'authored source remains selected');
+    assert.equal(manager.getStatus().blocked, true);
+    assert.equal(manager.getStatus().customShadersAllowed, false);
+    assert.match(manager.getStatus().warning, /custom camera shader is blocked/i);
+    assert.equal(statuses.at(-1).state, 'warning');
+    assert.equal(manager.render(0.1), false);
+    assert.equal(renderer.directRenders, 1);
+
+    assert.equal(manager.setAllowCustomShaders(true), true);
+    assert.equal(FakeComposer.instances.length, 1);
+    assert.equal(manager.getStatus().active, true);
+    assert.deepEqual(statuses.at(-1), { state: 'ready', message: '' });
+
+    const composer = manager.composer;
+    assert.equal(manager.setAllowCustomShaders(false), false);
+    assert.equal(composer.disposed, true);
+    assert.equal(manager.getStatus().blocked, true);
+    assert.equal(manager.getStatus().preset, 'custom');
+    assert.equal(statuses.at(-1).state, 'warning');
+});
+
+test('render and shader compilation failures dispose the pipeline and redraw directly', () => {
+    const { manager, renderer } = createHarness({ allowCustomShaders: true });
+    const statuses = [];
+    assert.equal(manager.apply(Symbol('broken'), {
+        preset: 'custom',
+        intensity: 1,
+        fragmentBody: 'color.rgb = vec3(1.0);'
+    }, {
+        onStatus: (state, message) => statuses.push({ state, message })
+    }), true);
+
+    const composer = manager.composer;
+    manager.effectPass.reportShaderError = true;
+    assert.equal(manager.render(1 / 60), false);
+    assert.equal(composer.disposed, true);
+    assert.equal(renderer.resetTargets, 1);
+    assert.equal(renderer.directRenders, 1);
+    assert.match(manager.getStatus().error, /camera effect link failed/);
+    assert.equal(statuses.at(-1).state, 'error');
+
+    // Once failed, later frames remain on the cheap direct path until the
+    // component changes or the user explicitly retries by toggling the setting.
+    assert.equal(manager.render(1 / 60), false);
+    assert.equal(renderer.directRenders, 2);
+});
+
+test('scene material shader errors are not attributed to a valid camera effect', () => {
+    const { manager, renderer } = createHarness();
+    let sceneDiagnostics = 0;
+    renderer.debug.onShaderError = () => { sceneDiagnostics++; };
+    assert.equal(manager.apply(Symbol('valid effect'), {
+        preset: 'sepia',
+        intensity: 1
+    }), true);
+    const composer = manager.composer;
+    composer.reportSceneShaderError = true;
+
+    assert.equal(manager.render(1 / 60), true);
+    assert.equal(sceneDiagnostics, 1, 'ordinary renderer diagnostics remain connected');
+    assert.equal(manager.composer, composer);
+    assert.equal(manager.getStatus().active, true);
+    assert.equal(manager.getStatus().error, '');
+    assert.equal(renderer.directRenders, 0);
+});
+
+test('destroy disposes renderer-bound resources idempotently', () => {
+    const { manager } = createHarness();
+    manager.apply(Symbol('owner'), { preset: 'scanlines', intensity: 0.4 });
+    const composer = manager.composer;
+    const effectPass = manager.effectPass;
+    const outputPass = manager.outputPass;
+
+    manager.destroy();
+    manager.destroy();
+    assert.equal(composer.disposed, true);
+    assert.equal(effectPass.disposed, true);
+    assert.equal(outputPass.disposed, true);
+    assert.equal(manager.render(0.1), false);
+});

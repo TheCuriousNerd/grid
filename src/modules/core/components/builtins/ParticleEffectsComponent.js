@@ -14,9 +14,15 @@ import {
 
 export const MAX_PARTICLE_COUNT = 5000;
 export const COLOR_LUT_SIZE = 64;
+export const MAX_PARTICLE_SEED = 0x7fffffff;
+export const FIXED_SIMULATION_STEP = 1 / 60;
 
 const MAX_PREWARM_STEPS = 240;
 const MAX_SCHEDULED_BURSTS_PER_FRAME = 16;
+const MAX_FIXED_STEPS_PER_FRAME = 30;
+const MAX_DISTANCE_PARTICLES_PER_FRAME = 512;
+const MAX_FIXED_MOTION_SEGMENTS = 256;
+const DEFAULT_PARTICLE_SEED = 12345;
 const DEFAULT_START_COLOR = '#fff59d';
 const DEFAULT_END_COLOR = '#ff5722';
 const DEFAULT_START_SIZE = 0.08;
@@ -36,6 +42,16 @@ function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
 
 function integer(value, fallback, min, max) {
     return Math.round(finiteNumber(value, fallback, min, max));
+}
+
+function seedFromComponentId(value) {
+    const text = String(value || 'particle-effects');
+    let hash = 0x811c9dc5;
+    for (let index = 0; index < text.length; index++) {
+        hash ^= text.charCodeAt(index);
+        hash = Math.imul(hash, 0x01000193);
+    }
+    return hash >>> 1;
 }
 
 function legacyColorStops(properties) {
@@ -164,7 +180,11 @@ export function resolveParticleEmitterConfig(properties = {}) {
     const sizeKeys = sanitizeCurve(properties.sizeOverLife);
     return {
         autoplay: properties.autoplay === true,
+        seed: integer(properties.seed, DEFAULT_PARTICLE_SEED, 0, MAX_PARTICLE_SEED),
+        simulationMode: properties.simulationMode === 'fixed' ? 'fixed' : 'frame',
+        playbackSpeed: finiteNumber(properties.playbackSpeed, 1, 0, 4),
         rate: finiteNumber(properties.rate, 20, 0, 1000),
+        rateOverDistance: finiteNumber(properties.rateOverDistance, 0, 0, 1000),
         maxParticles: integer(properties.maxParticles, 256, 1, MAX_PARTICLE_COUNT),
         burstCount: integer(properties.burstCount, 24, 1, MAX_PARTICLE_COUNT),
         lifetime: finiteNumber(properties.lifetime, 2, 0.05, 120),
@@ -292,7 +312,9 @@ export class ParticleEffectsComponentRuntime {
         this.particles = [];
         this.pool = [];
         this.emitting = false;
+        this.paused = false;
         this.emissionAccumulator = 0;
+        this.distanceEmissionAccumulator = 0;
         this.destroyed = false;
         this.needsUpdate = true;
         this.texture = null;
@@ -307,6 +329,15 @@ export class ParticleEffectsComponentRuntime {
         this._emissionElapsed = 0;
         this._delayRemaining = 0;
         this._burstTimer = 0;
+        this._fixedAccumulator = 0;
+        this._randomState = DEFAULT_PARTICLE_SEED;
+        this._hasEmitterWorldPosition = false;
+        this._fixedMotionSegments = [];
+        this._fixedMotionSegmentPool = [];
+        this._hasFixedEmitterPosition = false;
+        this._distanceParticlesRemainingThisFrame = MAX_DISTANCE_PARTICLES_PER_FRAME;
+        this._distanceActiveStart = 0;
+        this._distanceActiveEnd = 0;
         this._positions = null;
         this._colors = null;
         this._sizes = null;
@@ -321,6 +352,17 @@ export class ParticleEffectsComponentRuntime {
         this._worldPosition = new THREE.Vector3();
         this._worldQuaternion = new THREE.Quaternion();
         this._worldScale = new THREE.Vector3(1, 1, 1);
+        this._lastEmitterWorldPosition = new THREE.Vector3();
+        this._currentEmitterWorldPosition = new THREE.Vector3();
+        this._matrixEmitterWorldPosition = new THREE.Vector3();
+        this._interpolatedEmitterWorldPosition = new THREE.Vector3();
+        this._motionStartWorldPosition = new THREE.Vector3();
+        this._motionEndWorldPosition = new THREE.Vector3();
+        this._motionChunkStart = new THREE.Vector3();
+        this._motionChunkEnd = new THREE.Vector3();
+        this._activeMotionStart = new THREE.Vector3();
+        this._activeMotionEnd = new THREE.Vector3();
+        this._fixedEmitterWorldPosition = new THREE.Vector3();
         this._lutSample = { r: 1, g: 1, b: 1, a: 1 };
     }
 
@@ -328,6 +370,7 @@ export class ParticleEffectsComponentRuntime {
         if (!this.object?.mesh?.add) throw new Error('This object has no visual root for particles');
         const component = this.context.getComponent();
         const config = this._rebuildConfig(component);
+        this._resetRandom(config.seed);
         this._allocateGeometry(config.maxParticles);
         this.material = new THREE.ShaderMaterial({
             vertexShader: VERTEX_SHADER,
@@ -352,6 +395,7 @@ export class ParticleEffectsComponentRuntime {
         this.points.userData.materialSurfaceIgnore = true;
         this.points.frustumCulled = false;
         this._applyPlacement(config, component);
+        this._resetEmitterMotion(config);
         this._applyMaterialSettings(config);
         if (config.texture) void this._applyConfiguredTexture();
         if (config.autoplay) this._beginEmission(config);
@@ -377,8 +421,28 @@ export class ParticleEffectsComponentRuntime {
             // reference; re-interpreting them in the new one would teleport
             // the effect. Restart the visual cleanly instead.
             while (this.particles.length) this.pool.push(this.particles.pop());
+            this.distanceEmissionAccumulator = 0;
+            this._hasEmitterWorldPosition = false;
+            this._fixedAccumulator = 0;
+            this._clearFixedMotion();
+        }
+        const previousSimulationMode = previousProperties?.simulationMode === 'fixed'
+            ? 'fixed'
+            : 'frame';
+        if (previousProperties && previousSimulationMode !== config.simulationMode) {
+            this._fixedAccumulator = 0;
+            this._clearFixedMotion();
+        }
+        if (previousProperties
+            && finiteNumber(previousProperties.rateOverDistance, 0, 0, 1000)
+                !== config.rateOverDistance) {
+            this.distanceEmissionAccumulator = 0;
+            this._hasEmitterWorldPosition = false;
+            this._fixedAccumulator = 0;
+            this._clearFixedMotion();
         }
         this._applyPlacement(config, component);
+        if (!this._hasEmitterWorldPosition) this._resetEmitterMotion(config);
         this._applyMaterialSettings(config);
         const previousHash = previousProperties?.texture?.hash || null;
         const nextHash = config.texture?.hash || null;
@@ -538,12 +602,242 @@ export class ParticleEffectsComponentRuntime {
         }
     }
 
+    _resetRandom(seed = DEFAULT_PARTICLE_SEED) {
+        this._randomState = integer(seed, DEFAULT_PARTICLE_SEED, 0, MAX_PARTICLE_SEED) >>> 0;
+    }
+
+    _random() {
+        // Mulberry32 keeps the full emitter simulation reproducible without
+        // sharing or mutating global random state. Zero is a valid authored
+        // seed and does not collapse this generator to a constant sequence.
+        this._randomState = (this._randomState + 0x6d2b79f5) >>> 0;
+        let value = this._randomState;
+        value = Math.imul(value ^ (value >>> 15), value | 1);
+        value ^= value + Math.imul(value ^ (value >>> 7), value | 61);
+        return ((value ^ (value >>> 14)) >>> 0) / 4294967296;
+    }
+
+    _getEmitterWorldPosition(config, out) {
+        if (!this._worldSpaceActive || !this.object?.mesh?.matrixWorld) return false;
+        this.object.mesh.updateWorldMatrix?.(true, false);
+        out.set(config.offset.x, config.offset.y, config.offset.z)
+            .applyMatrix4(this.object.mesh.matrixWorld);
+        return true;
+    }
+
+    _clearFixedMotion() {
+        while (this._fixedMotionSegments.length) {
+            this._fixedMotionSegmentPool.push(this._fixedMotionSegments.pop());
+        }
+        this._hasFixedEmitterPosition = false;
+    }
+
+    _captureEmitterMotion(config) {
+        if (!this._getEmitterWorldPosition(config, this._currentEmitterWorldPosition)) {
+            this._hasEmitterWorldPosition = false;
+            return false;
+        }
+        if (!this._hasEmitterWorldPosition) {
+            this._lastEmitterWorldPosition.copy(this._currentEmitterWorldPosition);
+            this._hasEmitterWorldPosition = true;
+        }
+        this._motionStartWorldPosition.copy(this._lastEmitterWorldPosition);
+        this._motionEndWorldPosition.copy(this._currentEmitterWorldPosition);
+        this._lastEmitterWorldPosition.copy(this._currentEmitterWorldPosition);
+        return true;
+    }
+
+    _resetEmitterMotion(config = this._config) {
+        this.distanceEmissionAccumulator = 0;
+        this._clearFixedMotion();
+        this._hasEmitterWorldPosition = this._getEmitterWorldPosition(
+            config,
+            this._lastEmitterWorldPosition
+        );
+    }
+
+    _rebaseEmitterMotion(config = this._config) {
+        this._hasEmitterWorldPosition = this._getEmitterWorldPosition(
+            config,
+            this._lastEmitterWorldPosition
+        );
+    }
+
+    _enqueueFixedMotion(start, end, duration) {
+        if (!(duration > 1e-12)) return;
+        const segment = this._fixedMotionSegmentPool.pop() || {
+            start: new THREE.Vector3(),
+            end: new THREE.Vector3(),
+            duration: 0,
+            consumed: 0
+        };
+        segment.start.copy(start);
+        segment.end.copy(end);
+        segment.duration = duration;
+        segment.consumed = 0;
+        this._fixedMotionSegments.push(segment);
+
+        // Very low playback speeds can collect many render-frame samples
+        // before one simulation tick. Keep that queue bounded by collapsing
+        // its oldest remaining polyline section into a chord.
+        while (this._fixedMotionSegments.length > MAX_FIXED_MOTION_SEGMENTS) {
+            const first = this._fixedMotionSegments[0];
+            const second = this._fixedMotionSegments[1];
+            const firstRemaining = Math.max(0, first.duration - first.consumed);
+            const secondRemaining = Math.max(0, second.duration - second.consumed);
+            if (first.duration > 1e-12 && first.consumed > 0) {
+                first.start.lerp(first.end, first.consumed / first.duration);
+            } else if (firstRemaining <= 1e-12) {
+                first.start.copy(first.end);
+            }
+            first.end.copy(second.end);
+            first.duration = firstRemaining + secondRemaining;
+            first.consumed = 0;
+            this._fixedMotionSegments.splice(1, 1);
+            this._fixedMotionSegmentPool.push(second);
+        }
+    }
+
+    _resolveDistanceActiveRange(delta, config) {
+        this._distanceActiveStart = 0;
+        this._distanceActiveEnd = 0;
+        if (!this._worldSpaceActive || !this.emitting
+            || config.rateOverDistance <= 0 || !(delta > 0)) return false;
+        let start = 0;
+        if (this._delayRemaining > 0) {
+            if (this._delayRemaining + 1e-12 >= delta) return false;
+            start = this._delayRemaining;
+        }
+        let active = delta - start;
+        if (config.duration > 0) {
+            const remaining = config.duration - this._emissionElapsed;
+            if (remaining <= 1e-12) return false;
+            active = Math.min(active, remaining);
+        }
+        if (active <= 1e-12) return false;
+        this._distanceActiveStart = start;
+        this._distanceActiveEnd = start + active;
+        return true;
+    }
+
+    _distanceCurrentlyActive(config) {
+        return this._worldSpaceActive && this.emitting && config.rateOverDistance > 0
+            && this._delayRemaining <= 1e-12
+            && (config.duration <= 0
+                || this._emissionElapsed + 1e-12 < config.duration);
+    }
+
+    _emitDistancePath(start, end, config) {
+        const distance = start.distanceTo(end);
+        if (!Number.isFinite(distance) || distance <= 1e-9 || config.rateOverDistance <= 0) {
+            return;
+        }
+        const previousAccumulator = this.distanceEmissionAccumulator;
+        const accumulated = previousAccumulator + distance * config.rateOverDistance;
+        if (!Number.isFinite(accumulated)) {
+            this.distanceEmissionAccumulator = 0;
+            return;
+        }
+        const scheduledCount = Math.floor(accumulated + 1e-12);
+        // Whole scheduled particles are consumed even if a teleport or a full
+        // pool hits the per-frame cap. Keeping only the fractional remainder
+        // prevents an unbounded catch-up queue.
+        this.distanceEmissionAccumulator = Math.max(0, accumulated - scheduledCount);
+        if (scheduledCount > 0) {
+            const emitCount = Math.min(
+                scheduledCount,
+                Math.max(0, this._distanceParticlesRemainingThisFrame)
+            );
+            this._distanceParticlesRemainingThisFrame -= emitCount;
+            if (emitCount <= 0) return;
+            this._emit(
+                emitCount,
+                config,
+                {
+                    worldPath: {
+                        start,
+                        end,
+                        distance,
+                        rate: config.rateOverDistance,
+                        previousAccumulator,
+                        scheduledCount
+                    }
+                }
+            );
+        }
+    }
+
+    _emitTimedMotionSlice(start, end, segmentStart, segmentEnd, activeStart, activeEnd, config) {
+        const overlapStart = Math.max(segmentStart, activeStart);
+        const overlapEnd = Math.min(segmentEnd, activeEnd);
+        const span = segmentEnd - segmentStart;
+        if (overlapEnd <= overlapStart + 1e-12 || span <= 1e-12) return;
+        this._activeMotionStart.lerpVectors(
+            start,
+            end,
+            THREE.MathUtils.clamp((overlapStart - segmentStart) / span, 0, 1)
+        );
+        this._activeMotionEnd.lerpVectors(
+            start,
+            end,
+            THREE.MathUtils.clamp((overlapEnd - segmentStart) / span, 0, 1)
+        );
+        this._emitDistancePath(this._activeMotionStart, this._activeMotionEnd, config);
+    }
+
+    _processFixedMotion(delta, config) {
+        this._hasFixedEmitterPosition = false;
+        const hasActiveRange = this._resolveDistanceActiveRange(delta, config);
+        let remaining = delta;
+        let cursor = 0;
+        while (remaining > 1e-12 && this._fixedMotionSegments.length) {
+            const segment = this._fixedMotionSegments[0];
+            const segmentRemaining = Math.max(0, segment.duration - segment.consumed);
+            if (segmentRemaining <= 1e-12) {
+                this._fixedMotionSegments.shift();
+                this._fixedMotionSegmentPool.push(segment);
+                continue;
+            }
+            const consumed = Math.min(remaining, segmentRemaining);
+            const from = segment.duration > 1e-12 ? segment.consumed / segment.duration : 1;
+            const to = segment.duration > 1e-12
+                ? (segment.consumed + consumed) / segment.duration
+                : 1;
+            this._motionChunkStart.lerpVectors(segment.start, segment.end, from);
+            this._motionChunkEnd.lerpVectors(segment.start, segment.end, to);
+            this._fixedEmitterWorldPosition.copy(this._motionChunkEnd);
+            this._hasFixedEmitterPosition = true;
+            if (hasActiveRange) {
+                this._emitTimedMotionSlice(
+                    this._motionChunkStart,
+                    this._motionChunkEnd,
+                    cursor,
+                    cursor + consumed,
+                    this._distanceActiveStart,
+                    this._distanceActiveEnd,
+                    config
+                );
+            }
+            segment.consumed += consumed;
+            cursor += consumed;
+            remaining -= consumed;
+            if (segment.duration - segment.consumed <= 1e-12) {
+                this._fixedMotionSegments.shift();
+                this._fixedMotionSegmentPool.push(segment);
+            }
+        }
+    }
+
     _beginEmission(config = this._config) {
         this.emitting = true;
+        this.paused = false;
         this.emissionAccumulator = 0;
+        this.distanceEmissionAccumulator = 0;
         this._emissionElapsed = 0;
         this._burstTimer = 0;
+        this._fixedAccumulator = 0;
         this._delayRemaining = config?.startDelay || 0;
+        this._resetEmitterMotion(config);
         if (config?.prewarm) this._prewarm(config);
     }
 
@@ -552,8 +846,16 @@ export class ParticleEffectsComponentRuntime {
         // lifetime, so the authored start delay is considered served.
         this._delayRemaining = 0;
         const span = Math.max(0.05, config.lifetime);
-        const steps = Math.min(MAX_PREWARM_STEPS, Math.max(1, Math.ceil(span * 30)));
-        const step = span / steps;
+        const fixedSteps = Math.max(1, Math.ceil(span / FIXED_SIMULATION_STEP));
+        const usesExactFixedSteps = config.simulationMode === 'fixed'
+            && fixedSteps <= MAX_PREWARM_STEPS;
+        const steps = config.simulationMode === 'fixed'
+            ? Math.min(MAX_PREWARM_STEPS, fixedSteps)
+            : Math.min(MAX_PREWARM_STEPS, Math.max(1, Math.ceil(span * 30)));
+        // Fixed prewarm uses the exact runtime quantum whenever it fits the
+        // bounded budget. Long fixed effects and legacy frame-mode effects use
+        // the prior bounded full-span approximation.
+        const step = usesExactFixedSteps ? FIXED_SIMULATION_STEP : span / steps;
         for (let index = 0; index < steps; index++) this._step(step, config);
         this._flushBuffers();
     }
@@ -569,7 +871,38 @@ export class ParticleEffectsComponentRuntime {
         if (this.destroyed) return false;
         this.emitting = false;
         this.emissionAccumulator = 0;
+        this.distanceEmissionAccumulator = 0;
         this._delayRemaining = 0;
+        this._clearFixedMotion();
+        this._setStatus();
+        return true;
+    }
+
+    pause() {
+        if (this.destroyed) return false;
+        this.paused = true;
+        this._setStatus();
+        return true;
+    }
+
+    resume() {
+        if (this.destroyed) return false;
+        this.paused = false;
+        // Paused frames keep rebasing the transform so movement while frozen
+        // never becomes a catch-up trail. Preserve both fractional distance
+        // progress and any partial fixed tick from before the pause.
+        this._rebaseEmitterMotion(this._config || this._rebuildConfig());
+        this._setStatus();
+        return true;
+    }
+
+    restartEmission() {
+        if (this.destroyed) return false;
+        const config = this._config || this._rebuildConfig();
+        while (this.particles.length) this.pool.push(this.particles.pop());
+        this._resetRandom(config.seed);
+        this._beginEmission(config);
+        this._flushBuffers();
         this._setStatus();
         return true;
     }
@@ -587,7 +920,10 @@ export class ParticleEffectsComponentRuntime {
         if (this.destroyed) return false;
         while (this.particles.length) this.pool.push(this.particles.pop());
         this.emissionAccumulator = 0;
+        this.distanceEmissionAccumulator = 0;
         this._burstTimer = 0;
+        this._fixedAccumulator = 0;
+        this._resetEmitterMotion(this._config || this._rebuildConfig());
         this._flushBuffers();
         this._setStatus();
         return true;
@@ -596,10 +932,76 @@ export class ParticleEffectsComponentRuntime {
     updateFrame(deltaTime) {
         if (this.destroyed || !this.points) return;
         this._syncParent();
-        if (!this.emitting && this.particles.length === 0) return;
-        const delta = finiteNumber(deltaTime, 0, 0, 0.25);
         const config = this._config || this._rebuildConfig();
-        this._step(delta, config);
+        const hasEmitterMotion = this._captureEmitterMotion(config);
+        this._distanceParticlesRemainingThisFrame = MAX_DISTANCE_PARTICLES_PER_FRAME;
+        if (this.paused) return;
+        if (!this.emitting && this.particles.length === 0) return;
+        const frameDelta = finiteNumber(deltaTime, 0, 0, 0.25);
+        const scaledDelta = Math.min(
+            FIXED_SIMULATION_STEP * MAX_FIXED_STEPS_PER_FRAME,
+            frameDelta * config.playbackSpeed
+        );
+        if (config.simulationMode === 'fixed') {
+            const nextAccumulator = Math.min(
+                FIXED_SIMULATION_STEP * MAX_FIXED_STEPS_PER_FRAME,
+                this._fixedAccumulator + scaledDelta
+            );
+            const acceptedDelta = Math.max(0, nextAccumulator - this._fixedAccumulator);
+            if (hasEmitterMotion && acceptedDelta > 1e-12) {
+                // When catch-up is capped, compress the full sampled movement
+                // into the accepted simulation span instead of leaving stale
+                // path data queued after the dropped time.
+                this._enqueueFixedMotion(
+                    this._motionStartWorldPosition,
+                    this._motionEndWorldPosition,
+                    acceptedDelta
+                );
+            } else if (hasEmitterMotion && frameDelta <= 1e-12
+                && config.playbackSpeed > 0 && this._distanceCurrentlyActive(config)) {
+                // A transform can be committed without elapsed render time
+                // (editor manipulation and tests do this). Keep distance-only
+                // emission responsive without advancing particle time.
+                this._emitDistancePath(
+                    this._motionStartWorldPosition,
+                    this._motionEndWorldPosition,
+                    config
+                );
+            }
+            this._fixedAccumulator = nextAccumulator;
+            let steps = 0;
+            while (this._fixedAccumulator + 1e-12 >= FIXED_SIMULATION_STEP
+                && steps < MAX_FIXED_STEPS_PER_FRAME) {
+                this._processFixedMotion(FIXED_SIMULATION_STEP, config);
+                this._step(FIXED_SIMULATION_STEP, config);
+                this._hasFixedEmitterPosition = false;
+                this._fixedAccumulator = Math.max(
+                    0,
+                    this._fixedAccumulator - FIXED_SIMULATION_STEP
+                );
+                steps++;
+            }
+        } else if (scaledDelta > 0) {
+            if (hasEmitterMotion && this._resolveDistanceActiveRange(scaledDelta, config)) {
+                this._emitTimedMotionSlice(
+                    this._motionStartWorldPosition,
+                    this._motionEndWorldPosition,
+                    0,
+                    scaledDelta,
+                    this._distanceActiveStart,
+                    this._distanceActiveEnd,
+                    config
+                );
+            }
+            this._step(scaledDelta, config);
+        } else if (hasEmitterMotion && frameDelta <= 1e-12
+            && config.playbackSpeed > 0 && this._distanceCurrentlyActive(config)) {
+            this._emitDistancePath(
+                this._motionStartWorldPosition,
+                this._motionEndWorldPosition,
+                config
+            );
+        }
         this._flushBuffers();
     }
 
@@ -657,13 +1059,18 @@ export class ParticleEffectsComponentRuntime {
         let active = delta;
         if (this._delayRemaining > 0) {
             this._delayRemaining -= delta;
-            if (this._delayRemaining >= 0) return;
+            if (this._delayRemaining >= -1e-12) {
+                this._delayRemaining = this._delayRemaining <= 1e-12
+                    ? 0
+                    : this._delayRemaining;
+                return;
+            }
             active = -this._delayRemaining;
             this._delayRemaining = 0;
         }
         if (config.duration > 0) {
             const remaining = config.duration - this._emissionElapsed;
-            if (remaining <= 0) {
+            if (remaining <= 1e-12) {
                 this._completeEmissionWindow(config);
                 return;
             }
@@ -686,9 +1093,9 @@ export class ParticleEffectsComponentRuntime {
         if (config.burstInterval > 0 && config.burstCount > 0) {
             this._burstTimer += active;
             let fired = 0;
-            while (this._burstTimer >= config.burstInterval
+            while (this._burstTimer + 1e-12 >= config.burstInterval
                 && fired < MAX_SCHEDULED_BURSTS_PER_FRAME) {
-                this._burstTimer -= config.burstInterval;
+                this._burstTimer = Math.max(0, this._burstTimer - config.burstInterval);
                 this._emit(config.burstCount, config);
                 fired++;
             }
@@ -696,7 +1103,7 @@ export class ParticleEffectsComponentRuntime {
                 this._burstTimer %= config.burstInterval;
             }
         }
-        if (config.duration > 0 && this._emissionElapsed >= config.duration) {
+        if (config.duration > 0 && this._emissionElapsed + 1e-12 >= config.duration) {
             this._completeEmissionWindow(config);
         }
     }
@@ -712,13 +1119,15 @@ export class ParticleEffectsComponentRuntime {
             this._emissionElapsed = 0;
             this._burstTimer = 0;
             this._delayRemaining = config.startDelay || 0;
+            if (this._delayRemaining > 0) this.distanceEmissionAccumulator = 0;
             return;
         }
         this.emitting = false;
+        this.distanceEmissionAccumulator = 0;
         this._setStatus();
     }
 
-    _emit(count, config) {
+    _emit(count, config, { worldPath = null } = {}) {
         const available = Math.max(
             0,
             Math.min(config.maxParticles, this._capacity || config.maxParticles)
@@ -736,6 +1145,9 @@ export class ParticleEffectsComponentRuntime {
                 this._worldQuaternion,
                 this._worldScale
             );
+            this._matrixEmitterWorldPosition
+                .set(config.offset.x, config.offset.y, config.offset.z)
+                .applyMatrix4(this.object.mesh.matrixWorld);
         }
         for (let index = 0; index < amount; index++) {
             const particle = this.pool.pop() || {
@@ -749,7 +1161,7 @@ export class ParticleEffectsComponentRuntime {
             };
             this._sampleShape(config, this._spawnPosition, this._spawnVelocity);
             const speed = config.speed
-                * (1 + (Math.random() * 2 - 1) * config.speedVariance);
+                * (1 + (this._random() * 2 - 1) * config.speedVariance);
             this._spawnVelocity.multiplyScalar(speed);
             if (worldSpace) {
                 this._spawnPosition.x += config.offset.x;
@@ -757,6 +1169,40 @@ export class ParticleEffectsComponentRuntime {
                 this._spawnPosition.z += config.offset.z;
                 this._spawnPosition.applyMatrix4(this.object.mesh.matrixWorld);
                 this._spawnVelocity.applyQuaternion(this._worldQuaternion);
+                if (worldPath?.distance > 1e-9 && worldPath.rate > 0) {
+                    // Normally one particle is emitted at every exact distance
+                    // threshold. If capacity or the catch-up cap trims this
+                    // frame, spread the retained samples over the entire path
+                    // instead of leaving a dense clump at its beginning.
+                    const scheduledIndex = amount >= worldPath.scheduledCount
+                        ? index
+                        : amount <= 1
+                            ? worldPath.scheduledCount - 1
+                            : Math.round(
+                                index * (worldPath.scheduledCount - 1) / (amount - 1)
+                            );
+                    const distanceAlongPath = (
+                        1 - worldPath.previousAccumulator + scheduledIndex
+                    ) / worldPath.rate;
+                    const pathProgress = THREE.MathUtils.clamp(
+                        distanceAlongPath / worldPath.distance,
+                        0,
+                        1
+                    );
+                    this._interpolatedEmitterWorldPosition
+                        .lerpVectors(worldPath.start, worldPath.end, pathProgress);
+                    this._spawnPosition
+                        .sub(this._matrixEmitterWorldPosition)
+                        .add(this._interpolatedEmitterWorldPosition);
+                } else if (this._hasFixedEmitterPosition) {
+                    // Time-rate particles share the same substep emitter
+                    // translation as distance particles. This keeps their
+                    // origins and PRNG interleaving stable when one render
+                    // frame is split into several frames.
+                    this._spawnPosition
+                        .sub(this._matrixEmitterWorldPosition)
+                        .add(this._fixedEmitterWorldPosition);
+                }
             }
             particle.position.x = this._spawnPosition.x;
             particle.position.y = this._spawnPosition.y;
@@ -767,14 +1213,14 @@ export class ParticleEffectsComponentRuntime {
             particle.age = 0;
             particle.lifetime = Math.max(
                 0.001,
-                config.lifetime * (1 + (Math.random() * 2 - 1) * config.lifetimeVariance)
+                config.lifetime * (1 + (this._random() * 2 - 1) * config.lifetimeVariance)
             );
             particle.angle = config.startRotation > 0
-                ? (Math.random() * 2 - 1) * config.startRotation
+                ? (this._random() * 2 - 1) * config.startRotation
                 : 0;
             particle.angularVelocity = config.rotationSpeed
-                * (1 + (Math.random() * 2 - 1) * config.rotationSpeedVariance);
-            particle.seed = Math.random();
+                * (1 + (this._random() * 2 - 1) * config.rotationSpeedVariance);
+            particle.seed = this._random();
             this.particles.push(particle);
         }
     }
@@ -786,16 +1232,16 @@ export class ParticleEffectsComponentRuntime {
         switch (config.shape) {
         case 'box': {
             position.set(
-                (Math.random() - 0.5) * config.boxSize.x,
-                (Math.random() - 0.5) * config.boxSize.y,
-                (Math.random() - 0.5) * config.boxSize.z
+                (this._random() - 0.5) * config.boxSize.x,
+                (this._random() - 0.5) * config.boxSize.y,
+                (this._random() - 0.5) * config.boxSize.z
             );
             this._sampleConeDirection(config.spread, velocity);
             return;
         }
         case 'cone': {
             const radius = this._sampleAnnulusRadius(config, 2);
-            const azimuth = Math.random() * config.arc;
+            const azimuth = this._random() * config.arc;
             position.set(
                 Math.cos(azimuth) * radius,
                 0,
@@ -806,7 +1252,7 @@ export class ParticleEffectsComponentRuntime {
         }
         case 'circle': {
             const radius = this._sampleAnnulusRadius(config, 2);
-            const azimuth = Math.random() * config.arc;
+            const azimuth = this._random() * config.arc;
             const x = Math.cos(azimuth);
             const z = Math.sin(azimuth);
             position.set(x * radius, 0, z * radius).applyQuaternion(this._rotation);
@@ -816,10 +1262,10 @@ export class ParticleEffectsComponentRuntime {
         case 'sphere':
         case 'hemisphere': {
             const cosPolar = config.shape === 'hemisphere'
-                ? Math.random()
-                : 1 - 2 * Math.random();
+                ? this._random()
+                : 1 - 2 * this._random();
             const sinPolar = Math.sqrt(Math.max(0, 1 - cosPolar * cosPolar));
-            const azimuth = Math.random() * config.arc;
+            const azimuth = this._random() * config.arc;
             velocity.set(
                 Math.cos(azimuth) * sinPolar,
                 cosPolar,
@@ -837,9 +1283,9 @@ export class ParticleEffectsComponentRuntime {
     }
 
     _sampleConeDirection(spread, velocity) {
-        const cosAngle = THREE.MathUtils.lerp(Math.cos(spread), 1, Math.random());
+        const cosAngle = THREE.MathUtils.lerp(Math.cos(spread), 1, this._random());
         const sinAngle = Math.sqrt(Math.max(0, 1 - cosAngle * cosAngle));
-        const azimuth = Math.random() * Math.PI * 2;
+        const azimuth = this._random() * Math.PI * 2;
         velocity.set(
             Math.cos(azimuth) * sinAngle,
             cosAngle,
@@ -852,7 +1298,7 @@ export class ParticleEffectsComponentRuntime {
     // exponent (2 for discs, 3 for spheres).
     _sampleAnnulusRadius(config, exponent) {
         const inner = Math.pow(config.radiusThickness, exponent);
-        const u = inner + (1 - inner) * Math.random();
+        const u = inner + (1 - inner) * this._random();
         return config.shapeRadius * Math.pow(u, 1 / exponent);
     }
 
@@ -1002,7 +1448,10 @@ export class ParticleEffectsComponentRuntime {
             this.context.setStatus('error', this._textureError);
             return;
         }
-        this.context.setStatus('ready', this.emitting ? '' : 'Emitter stopped');
+        this.context.setStatus(
+            'ready',
+            this.paused ? 'Simulation paused' : this.emitting ? '' : 'Emitter stopped'
+        );
     }
 
     destroy() {
@@ -1010,9 +1459,12 @@ export class ParticleEffectsComponentRuntime {
         this.destroyed = true;
         this.needsUpdate = false;
         this.emitting = false;
+        this.paused = false;
         this.textureGeneration++;
         this.particles.length = 0;
         this.pool.length = 0;
+        this._clearFixedMotion();
+        this._fixedMotionSegmentPool.length = 0;
         this.points?.removeFromParent?.();
         disposeComponentGizmo(this.directionGizmo);
         disposeComponentGizmo(this.volumeGizmo);
@@ -1052,7 +1504,7 @@ export function createParticleEffectsComponentDefinition() {
     const directionVisible = { property: 'shape', oneOf: DIRECTIONAL_SHAPES };
     return {
         type: 'particle-effects',
-        version: 2,
+        version: 3,
         displayName: 'Particle / Effects',
         description: 'Emits a bounded lightweight particle effect from this object.',
         category: 'Effects',
@@ -1060,7 +1512,11 @@ export function createParticleEffectsComponentDefinition() {
         allowMultiple: true,
         defaultProperties: {
             autoplay: true,
+            seed: DEFAULT_PARTICLE_SEED,
+            simulationMode: 'fixed',
+            playbackSpeed: 1,
             rate: 20,
+            rateOverDistance: 0,
             maxParticles: 256,
             duration: 0,
             looping: true,
@@ -1111,7 +1567,29 @@ export function createParticleEffectsComponentDefinition() {
         },
         propertySchema: {
             autoplay: { type: 'boolean', label: 'Autoplay' },
+            seed: {
+                type: 'integer', label: 'Random seed', min: 0, max: MAX_PARTICLE_SEED,
+                description: 'Makes particle variation reproducible. Restart the effect to replay this seed.'
+            },
+            simulationMode: {
+                type: 'enum',
+                label: 'Simulation timing',
+                options: [
+                    { value: 'fixed', label: 'Fixed 60 Hz (consistent)' },
+                    { value: 'frame', label: 'Per frame (legacy)' }
+                ],
+                description: 'Fixed timing produces the same simulation across different render frame rates.'
+            },
+            playbackSpeed: {
+                type: 'number', label: 'Playback speed', min: 0, max: 4, step: 0.05,
+                description: 'Scales emission and particle aging. 0 freezes time without changing the authored state.'
+            },
             rate: { type: 'number', label: 'Particles per second', min: 0, max: 1000, step: 1 },
+            rateOverDistance: {
+                type: 'number', label: 'Particles per world unit', min: 0, max: 1000, step: 0.1,
+                visibleWhen: { property: 'simulationSpace', equals: 'world' },
+                description: 'Emits along movement in world space so fast-moving objects leave continuous trails.'
+            },
             maxParticles: {
                 type: 'integer', label: 'Maximum live particles',
                 min: 1, max: MAX_PARTICLE_COUNT
@@ -1312,14 +1790,49 @@ export function createParticleEffectsComponentDefinition() {
                         fadeOut: true
                     }
                 };
+            },
+            2(component) {
+                const properties = { ...(component.properties || {}) };
+                return {
+                    ...component,
+                    version: 3,
+                    enabled: component.enabled !== false,
+                    properties: {
+                        ...properties,
+                        // Version 2 advanced once per rendered frame. Keep that
+                        // integration contract for saved effects while new v3
+                        // emitters opt into fixed 60 Hz stepping by default.
+                        simulationMode: 'frame',
+                        playbackSpeed: 1,
+                        rateOverDistance: 0,
+                        seed: integer(
+                            properties.seed,
+                            seedFromComponentId(component.id),
+                            0,
+                            MAX_PARTICLE_SEED
+                        )
+                    }
+                };
             }
         },
         actions: {
             start: runtimeAction('Start emitting', 'startEmission'),
             stop: runtimeAction('Stop emitting', 'stopEmission'),
+            pause: runtimeAction('Pause simulation', 'pause'),
+            resume: runtimeAction('Resume simulation', 'resume'),
+            restart: runtimeAction('Restart from seed', 'restartEmission'),
             burst: runtimeAction('Burst particles', 'burst'),
             reset: runtimeAction('Clear particles', 'reset')
         },
+        runtimeControls: [
+            {
+                type: 'button', action: 'restart', label: 'Restart effect',
+                description: 'Clears live particles and replays the authored random seed.'
+            },
+            { type: 'button', action: 'pause', label: 'Pause simulation' },
+            { type: 'button', action: 'resume', label: 'Resume simulation' },
+            { type: 'button', action: 'burst', label: 'Burst now' }
+        ],
         createRuntime: (context) => new ParticleEffectsComponentRuntime(context)
     };
 }

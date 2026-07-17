@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { splitSerializedColor } from '../../../core/color.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
+import { PostProcessManager } from './PostProcessManager.js';
 
 export const DEFAULT_CAMERA_FOV = 75;
 export const MIN_CAMERA_FOV = 30;
@@ -805,6 +806,31 @@ export default {
         this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
         document.body.appendChild(this.renderer.domElement);
 
+        // The composer remains completely lazy: until an active space applies
+        // an effect, PostProcessManager.render() uses this renderer's original
+        // direct path and allocates no render targets or passes. Read the local
+        // opt-out before component runtimes can attach later in engine startup.
+        this.postProcessManager = new PostProcessManager(
+            this.renderer,
+            this.scene,
+            this.camera,
+            {
+                enabled: false,
+                width: window.innerWidth,
+                height: window.innerHeight,
+                pixelRatio: window.devicePixelRatio
+            }
+        );
+        let allowSpaceCameraEffects = true;
+        let allowCustomShaders = false;
+        try {
+            const settings = await this.grid.modules.get('core.storage')?.api?.getUserSettings?.();
+            allowSpaceCameraEffects = settings?.allowSpaceCameraEffects !== false;
+            allowCustomShaders = settings?.allowCustomShaders === true;
+        } catch { /* retain the safe default */ }
+        this.postProcessManager.setAllowCustomShaders(allowCustomShaders);
+        this.postProcessManager.setEnabled(allowSpaceCameraEffects);
+
         // Environment state deliberately starts from the legacy defaults on
         // every scene load. Space component runtimes reapply their authored
         // state after a scene reload instead of the scene carrying external
@@ -1041,6 +1067,18 @@ export default {
         grid.modules.on('settings:changed', ({ key, value }) => {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
             if (key === 'walkMode') this.api.setWalkMode(value === true, { persist: false });
+            if (key === 'allowSpaceCameraEffects') {
+                this.postProcessManager?.setEnabled?.(value !== false);
+                this.grid.modules.emit('camera:effects-enabled-changed', {
+                    enabled: value !== false
+                });
+            }
+            if (key === 'allowCustomShaders') {
+                this.postProcessManager?.setAllowCustomShaders?.(value === true);
+                this.grid.modules.emit('camera:custom-shaders-enabled-changed', {
+                    enabled: value === true
+                });
+            }
         });
         ctx.addDOMListener(document, 'pointerlockchange', () => {
             const locked = document.pointerLockElement === this.renderer.domElement;
@@ -1128,6 +1166,8 @@ export default {
         this.shadowCatcher?.material?.dispose?.();
         this.shadowCatcher = null;
         this.directionalLight?.shadow?.map?.dispose?.();
+        this.postProcessManager?.destroy?.();
+        this.postProcessManager = null;
         this.renderer?.dispose();
         // Give the GPU context back — browsers only allow a handful.
         this.renderer?.forceContextLoss?.();
@@ -1293,6 +1333,26 @@ export default {
                 this.grid.modules.get('core.storage')?.api?.setUserSetting?.('cameraFov', fov);
             }
             return fov;
+        },
+
+        applyCameraEffects(ownerToken, value = {}, options = {}) {
+            return this.postProcessManager?.apply?.(ownerToken, value, options) === true;
+        },
+
+        resetCameraEffects(ownerToken) {
+            return this.postProcessManager?.reset?.(ownerToken) === true;
+        },
+
+        getCameraEffectsStatus() {
+            return this.postProcessManager?.getStatus?.() || {
+                enabled: false,
+                customShadersAllowed: false,
+                active: false,
+                preset: 'none',
+                blocked: false,
+                warning: '',
+                error: 'Camera effects are unavailable'
+            };
         },
 
         // Environment writers use opaque, per-runtime owner tokens. A reset
@@ -1474,6 +1534,11 @@ export default {
         this.camera.aspect = window.innerWidth / window.innerHeight;
         this.camera.updateProjectionMatrix();
         this.renderer.setSize(window.innerWidth, window.innerHeight);
+        this.postProcessManager?.setSize?.(
+            window.innerWidth,
+            window.innerHeight,
+            window.devicePixelRatio
+        );
     },
 
     onUpdate(deltaTime) {
@@ -1481,7 +1546,8 @@ export default {
         this.updateHover();
 
         if (this.renderer && this.scene && this.camera) {
-            this.renderer.render(this.scene, this.camera);
+            if (this.postProcessManager) this.postProcessManager.render(deltaTime);
+            else this.renderer.render(this.scene, this.camera);
         }
     },
 
