@@ -111,6 +111,13 @@ export class MediaScreenComponentRuntime {
         this.animatedImageCanvasContext = null;
         this.mountedAnimatedImage = null;
         this.animatedImageElapsed = 0;
+        this.animatedImageDecoder = null;
+        this.animatedImageDecodePending = false;
+        this.animatedImageFrameCount = 0;
+        this.animatedImageFrameIndex = 0;
+        this.animatedImageFrameDuration = 0;
+        this.animatedImageRepetitionCount = Infinity;
+        this.animatedImageCompletedRepetitions = 0;
         this.video = null;
         this.sourceUrl = null;
         this.referenceId = null;
@@ -246,7 +253,11 @@ export class MediaScreenComponentRuntime {
                 name: asset.name
             }).catch(() => false);
             if (!this._isCurrent(generation)) return;
-            await this._loadImage(this.sourceUrl, generation, { animated });
+            await this._loadImage(this.sourceUrl, generation, {
+                animated,
+                blob,
+                mimeType: asset.mimeType
+            });
         }
         else if (kind === 'video') await this._loadVideo(this.sourceUrl, generation);
         else await this._loadPdf(blob, generation);
@@ -257,7 +268,11 @@ export class MediaScreenComponentRuntime {
         return !this.destroyed && generation === this.generation && !!this.root;
     }
 
-    async _loadImage(url, generation, { animated = false } = {}) {
+    async _loadImage(url, generation, {
+        animated = false,
+        blob = null,
+        mimeType = ''
+    } = {}) {
         const sourceTexture = await new THREE.TextureLoader().loadAsync(url);
         if (!this._isCurrent(generation)) {
             sourceTexture.dispose();
@@ -269,7 +284,17 @@ export class MediaScreenComponentRuntime {
         const fitted = fitMediaScreenTextureSize(sourceWidth, sourceHeight);
         let texture = sourceTexture;
         let canvasContext = null;
-        if (fitted.width !== Math.round(sourceWidth) || fitted.height !== Math.round(sourceHeight)) {
+        // Animated HTML image sources can expose frame-sized decode surfaces
+        // to WebGL. Updating a Texture created directly from that <img> then
+        // makes ANGLE reject later uploads when a frame's surface differs from
+        // the initially allocated texture, leaving the media screen blank.
+        // Keep animated uploads on a fixed-size canvas even when the source is
+        // already within the texture cap; updateFrame() copies each decoded
+        // frame into these stable dimensions before marking it dirty.
+        const needsCanvas = animated
+            || fitted.width !== Math.round(sourceWidth)
+            || fitted.height !== Math.round(sourceHeight);
+        if (needsCanvas) {
             const canvas = document.createElement('canvas');
             canvas.width = fitted.width;
             canvas.height = fitted.height;
@@ -281,21 +306,81 @@ export class MediaScreenComponentRuntime {
                 texture = new THREE.CanvasTexture(canvas);
                 sourceTexture.dispose();
                 if (animated) canvasContext = context;
+            } else if (animated) {
+                sourceTexture.dispose();
+                throw new Error('The animated image could not be prepared for display');
             }
+        }
+        const usesFrameDecoder = animated && canvasContext
+            ? await this._prepareAnimatedImageDecoder(
+                blob,
+                mimeType,
+                canvasContext,
+                generation
+            )
+            : false;
+        if (!this._isCurrent(generation)) {
+            texture.dispose();
+            return;
         }
         texture.colorSpace = THREE.SRGBColorSpace;
         this._installTexture(texture, sourceWidth, sourceHeight);
         if (animated) {
-            // HTMLImageElement advances GIF/APNG frames independently of
-            // Three. Keep Chromium's decoder alive and re-upload the current
-            // frame from updateFrame(); oversized images redraw into their
-            // bounded canvas texture before each upload.
+            // Keep every decoded frame inside the bounded canvas texture.
+            // ImageDecoder advances it explicitly when available; older
+            // runtimes retain a mounted HTML image as the frame source.
             this.animatedImage = true;
-            this.animatedImageSource = image;
+            this.animatedImageSource = usesFrameDecoder ? null : image;
             this.animatedImageCanvasContext = canvasContext;
-            this.mountedAnimatedImage = this._mountAnimatedImageSource(image);
+            this.mountedAnimatedImage = usesFrameDecoder
+                ? null
+                : this._mountAnimatedImageSource(image);
             this.animatedImageElapsed = 0;
             this.needsUpdate = true;
+        }
+    }
+
+    async _prepareAnimatedImageDecoder(blob, mimeType, canvasContext, generation) {
+        const Decoder = globalThis.ImageDecoder;
+        if (!Decoder || !blob?.arrayBuffer || !canvasContext) return false;
+        const type = String(blob.type || mimeType || '').split(';', 1)[0].trim().toLowerCase();
+        if (!type.startsWith('image/')) return false;
+
+        let decoder = null;
+        let frame = null;
+        try {
+            const data = await blob.arrayBuffer();
+            if (!this._isCurrent(generation)) return false;
+            decoder = new Decoder({ data, type });
+            await decoder.tracks.ready;
+            if (!this._isCurrent(generation)) return false;
+            const track = decoder.tracks.selectedTrack;
+            if (!track || track.frameCount <= 1) return false;
+            const result = await decoder.decode({ frameIndex: 0 });
+            frame = result.image;
+            if (!this._isCurrent(generation)) return false;
+            const canvas = canvasContext.canvas;
+            canvasContext.drawImage(frame, 0, 0, canvas.width, canvas.height);
+            this.animatedImageDecoder = decoder;
+            this.animatedImageFrameCount = track.frameCount;
+            this.animatedImageFrameIndex = 0;
+            this.animatedImageFrameDuration = Math.max(
+                Number(frame.duration) / 1_000_000 || 0.1,
+                0.02
+            );
+            this.animatedImageRepetitionCount = Number.isFinite(track.repetitionCount)
+                ? Math.max(0, track.repetitionCount)
+                : Infinity;
+            this.animatedImageCompletedRepetitions = 0;
+            decoder = null;
+            return true;
+        } catch {
+            // Older runtimes and formats unsupported by ImageDecoder keep the
+            // mounted browser-image fallback below.
+            return false;
+        } finally {
+            frame?.close?.();
+            decoder?.close?.();
         }
     }
 
@@ -562,13 +647,55 @@ export class MediaScreenComponentRuntime {
         if (this.animatedImage && this.texture) {
             const elapsed = Math.max(0, Number(deltaTime) || 0);
             this.animatedImageElapsed += elapsed;
-            if (elapsed <= 0 || this.animatedImageElapsed >= 1 / 30) {
+            if (this.animatedImageDecoder) {
+                if (!this.animatedImageDecodePending
+                    && this.animatedImageElapsed >= this.animatedImageFrameDuration) {
+                    const framesToAdvance = Math.floor(
+                        this.animatedImageElapsed / this.animatedImageFrameDuration
+                    );
+                    this.animatedImageElapsed %= this.animatedImageFrameDuration;
+
+                    const remainingRepetitions = Number.isFinite(this.animatedImageRepetitionCount)
+                        ? Math.max(
+                            0,
+                            this.animatedImageRepetitionCount
+                                - this.animatedImageCompletedRepetitions
+                        )
+                        : Infinity;
+                    const framesUntilCompletion = Number.isFinite(remainingRepetitions)
+                        ? (this.animatedImageFrameCount - 1 - this.animatedImageFrameIndex)
+                            + remainingRepetitions * this.animatedImageFrameCount
+                        : Infinity;
+
+                    if (framesToAdvance > framesUntilCompletion) {
+                        this.animatedImageCompletedRepetitions = this.animatedImageRepetitionCount;
+                        this.animatedImageElapsed = 0;
+                        const lastFrame = this.animatedImageFrameCount - 1;
+                        if (lastFrame !== this.animatedImageFrameIndex) {
+                            void this._decodeAnimatedImageFrame(lastFrame);
+                        }
+                        return;
+                    }
+
+                    const absoluteFrame = this.animatedImageFrameIndex + framesToAdvance;
+                    const completedRepetitions = Math.floor(
+                        absoluteFrame / this.animatedImageFrameCount
+                    );
+                    this.animatedImageCompletedRepetitions += completedRepetitions;
+                    const nextFrame = absoluteFrame % this.animatedImageFrameCount;
+                    void this._decodeAnimatedImageFrame(nextFrame);
+                }
+            } else if (elapsed <= 0 || this.animatedImageElapsed >= 1 / 30) {
                 this.animatedImageElapsed %= 1 / 30;
                 if (this.animatedImageCanvasContext && this.animatedImageSource) {
                     const canvas = this.animatedImageCanvasContext.canvas;
-                    this.animatedImageCanvasContext.drawImage(
-                        this.animatedImageSource, 0, 0, canvas.width, canvas.height
-                    );
+                    try {
+                        this.animatedImageCanvasContext.drawImage(
+                            this.animatedImageSource, 0, 0, canvas.width, canvas.height
+                        );
+                    } catch {
+                        return; // source disappeared while this runtime was being replaced
+                    }
                 }
                 this.texture.needsUpdate = true;
             }
@@ -578,6 +705,40 @@ export class MediaScreenComponentRuntime {
         if (this.occlusionElapsed < WEB_OCCLUSION_INTERVAL_SECONDS) return;
         this.occlusionElapsed = 0;
         this._syncWebOcclusion();
+    }
+
+    async _decodeAnimatedImageFrame(frameIndex) {
+        const decoder = this.animatedImageDecoder;
+        if (!decoder || this.animatedImageDecodePending) return;
+        this.animatedImageDecodePending = true;
+        let frame = null;
+        try {
+            const result = await decoder.decode({ frameIndex });
+            frame = result.image;
+            if (this.destroyed || decoder !== this.animatedImageDecoder) return;
+            const canvas = this.animatedImageCanvasContext?.canvas;
+            if (!canvas) return;
+            this.animatedImageCanvasContext.drawImage(
+                frame,
+                0,
+                0,
+                canvas.width,
+                canvas.height
+            );
+            this.animatedImageFrameIndex = frameIndex;
+            this.animatedImageFrameDuration = Math.max(
+                Number(frame.duration) / 1_000_000 || 0.1,
+                0.02
+            );
+            this.texture.needsUpdate = true;
+        } catch {
+            // Closing or hot-reloading the component can reject an in-flight decode.
+        } finally {
+            frame?.close?.();
+            if (decoder === this.animatedImageDecoder) {
+                this.animatedImageDecodePending = false;
+            }
+        }
     }
 
     _syncWebOcclusion() {
@@ -1140,6 +1301,14 @@ export class MediaScreenComponentRuntime {
         this.webAnchor = null;
         this.mountedAnimatedImage?.remove?.();
         this.mountedAnimatedImage = null;
+        this.animatedImageDecoder?.close?.();
+        this.animatedImageDecoder = null;
+        this.animatedImageDecodePending = false;
+        this.animatedImageFrameCount = 0;
+        this.animatedImageFrameIndex = 0;
+        this.animatedImageFrameDuration = 0;
+        this.animatedImageRepetitionCount = Infinity;
+        this.animatedImageCompletedRepetitions = 0;
         this.animatedImage = false;
         this.animatedImageSource = null;
         this.animatedImageCanvasContext = null;
