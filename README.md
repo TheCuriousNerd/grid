@@ -22,9 +22,9 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
   folders, render images/PDFs/text/media/models, store files in a personal
   inventory, and save configured objects as reusable templates.
 - **Manage spaces** — create personal layers, visit another user's layer, use the
-  shared Plaza, configure access, select a starting location/movement mode, and
-  create named world saves. Any user can make a save; only the space owner can
-  restore one when it replaces world objects.
+  shared Plaza, configure layer entry and per-object edit/delete access, select a
+  starting location/movement mode, and create named world saves. Any user can
+  make a save; only the space owner can restore one when it replaces world objects.
 - **Collaborate over a LAN** — discover Grid servers, see colocated presence,
   chat, call with spatial WebRTC audio, and transfer content-addressed files with
   SHA-256 verification and re-seeding.
@@ -208,7 +208,7 @@ specifications and intentionally describe more than the current runtime.
 | [Smoke Tests](./docs/SMOKE_TESTS.md) | Current runtime | Fast server/WebSocket validation and targeted test map |
 | [Extension API](./docs/EXTENSION_API.md) | Mixed | Current runtime module surface first; historical planned API afterward |
 | [Module System](./docs/MODULE_SYSTEM.md) | Mixed specification | Implemented runtime status plus the broader architecture design |
-| [Permissions](./docs/PERMISSIONS.md) | Mixed specification | Current layer permission model plus planned module capability catalog |
+| [Permissions](./docs/PERMISSIONS.md) | Mixed specification | Current layer/object mutation model plus planned module capability catalog |
 | [MVP Task List](./docs/MVP_TASK_LIST.md) | Status/history | MVP completion record, post-MVP work, remaining hardening |
 | [Component Power Roadmap](./docs/COMPONENT_ROADMAP.md) | Roadmap | Landed component tiers and remaining engine/VFX work |
 
@@ -218,7 +218,8 @@ Current high-value gaps include:
 
 - Validate UDP discovery on separate physical machines and harden Plaza merge
   edge cases.
-- Deepen object/file-level permission policies beyond the current layer Access controls.
+- Add object confidentiality and file read/download policies beyond the current
+  layer-entry and object-mutation controls.
 - Add robust multi-provider transfer failover/resume and cross-network bridging.
 - Split large renderer chunks and continue performance/budget tooling for VFX.
 - Turn external modules into a permission-enforced distribution system; the

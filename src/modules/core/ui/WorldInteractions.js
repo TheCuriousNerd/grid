@@ -21,6 +21,10 @@ import {
     normalizeObjectRotationSpeed
 } from '../entities/Entity.js';
 import {
+    ObjectMutationMode,
+    normalizeObjectMutationAccess
+} from '../permissions/PermissionManager.js';
+import {
     applyModelOrientationToEntity,
     getModelOrientationCorrection,
     getPortableModelUpAxis,
@@ -362,6 +366,10 @@ export class WorldInteractions {
             // different surface (such as the context menu) changes their state.
             if (id && reason === 'remote-visibility') {
                 this._refreshPropertiesWindows(id);
+            } else if (id && reason === 'remote-object-access') {
+                // A policy change can alter every editable surface, not only
+                // the Access tab, so rebuild each pinned copy in place.
+                this._refreshPropertiesWindows(id);
             } else if (id && reason === 'remote-transform') {
                 this._refreshPropertiesWindows(id, 'Properties');
             }
@@ -464,19 +472,12 @@ export class WorldInteractions {
     }
 
     // --- Permission helpers ---
-    _isVisiting() {
-        return this.grid.modules.get('core.spaces')?.api?.getContext?.()?.type === 'visiting';
-    }
-
-    _canLocally(action, targetOwnerId) {
-        // While visiting, the layer owner enforces permissions authoritatively.
-        if (this._isVisiting()) return true;
-
+    _canLocally(action, targetOwnerId, targetAccess = null) {
         const permissions = this.grid.modules.get('core.permissions');
         if (!permissions?.api?.can) return true;
 
         const layerId = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ?? 0;
-        return permissions.api.can(action, { layerId, targetOwnerId });
+        return permissions.api.can(action, { layerId, targetOwnerId, targetAccess });
     }
 
     // --- Global shortcuts ---
@@ -832,7 +833,8 @@ export class WorldInteractions {
 
     // Delete entities (permission-checked) with an undo entry.
     _deleteEntities(list, label = 'delete') {
-        const allowed = list.filter((e) => this._canLocally('entity:delete', e.data?.owner));
+        const allowed = list.filter((e) => this._canLocally(
+            'entity:delete', e.data?.owner, e.data?.mutationAccess));
         if (!allowed.length) return;
 
         // Expanded folders cascade-despawn their transient child entities
@@ -949,7 +951,8 @@ export class WorldInteractions {
         const components = this.grid.modules.get('core.components');
         // Generated views (module-chip info files) have memory-only bytes;
         // a copy would be a permanently unopenable husk.
-        targets = targets.filter((t) => !t.data?.generated);
+        targets = targets.filter((t) => !t.data?.generated && this._canLocally(
+            'entity:duplicate', t.data?.owner, t.data?.mutationAccess));
         const plannedIdBySource = new Map();
         const reservedIds = new Set();
         for (const target of targets) {
@@ -1136,9 +1139,12 @@ export class WorldInteractions {
         }
 
         const owner = entity.data?.owner;
-        const canModify = this._canLocally('entity:modify', owner);
-        const canDelete = this._canLocally('entity:delete', owner);
+        const targetAccess = entity.data?.mutationAccess;
+        const canModify = this._canLocally('entity:modify', owner, targetAccess);
+        const canDelete = this._canLocally('entity:delete', owner, targetAccess);
         const canSpawn = this._canLocally('entity:spawn');
+        const canDuplicate = canSpawn
+            && this._canLocally('entity:duplicate', owner, targetAccess);
         const resizePolicy = this._getResizePolicy(entity.id);
 
         const typeName = entity.type.split(':')[1] || entity.type;
@@ -1327,7 +1333,7 @@ export class WorldInteractions {
             {
                 label: 'Clone',
                 icon: '⧉',
-                disabled: !canSpawn,
+                disabled: !canDuplicate,
                 action: () => this._clone(entity)
             }
         ];
@@ -1673,8 +1679,11 @@ export class WorldInteractions {
         const ui = this.grid.modules.get('core.ui');
         const targets = [...this.selection.values()].map((s) => s.entity);
         const n = targets.length;
-        const canModify = this._canLocally('entity:modify', entity.data?.owner);
+        const canModify = this._canLocally(
+            'entity:modify', entity.data?.owner, entity.data?.mutationAccess);
         const canSpawn = this._canLocally('entity:spawn');
+        const canDuplicate = canSpawn && targets.some((target) => this._canLocally(
+            'entity:duplicate', target.data?.owner, target.data?.mutationAccess));
 
         const align = (axis) => ({
             label: `Align ${axis.toUpperCase()} (to this)`,
@@ -1692,7 +1701,7 @@ export class WorldInteractions {
             {
                 label: 'Clone All',
                 icon: '⧉',
-                disabled: !canSpawn,
+                disabled: !canDuplicate,
                 action: async () => {
                     const spawned = await this._duplicateEntities(targets, { x: 0.75, y: 0, z: 0.75 });
                     if (spawned.length) this._pushSpawnUndo('clone', spawned);
@@ -1761,7 +1770,8 @@ export class WorldInteractions {
     // Set every selected object's axis value to the right-clicked one's.
     _alignSelection(anchor, axis) {
         const targets = [...this.selection.values()].map((s) => s.entity)
-            .filter((t) => this._canLocally('entity:modify', t.data?.owner));
+            .filter((t) => this._canLocally(
+                'entity:modify', t.data?.owner, t.data?.mutationAccess));
         const anchorValue = this._visibleTransform(anchor).position[axis];
         const before = this._beginTransformEdit(targets);
         for (const target of targets) {
@@ -1773,7 +1783,8 @@ export class WorldInteractions {
     // Space the selection evenly between its two outermost objects.
     _distributeSelection(axis) {
         const targets = [...this.selection.values()].map((s) => s.entity)
-            .filter((t) => this._canLocally('entity:modify', t.data?.owner))
+            .filter((t) => this._canLocally(
+                'entity:modify', t.data?.owner, t.data?.mutationAccess))
             .sort((a, b) => this._visibleTransform(a).position[axis]
                 - this._visibleTransform(b).position[axis]);
         if (targets.length < 3) return;
@@ -1824,7 +1835,8 @@ export class WorldInteractions {
     // Clear rotation and scale back to defaults (position stays).
     _resetTransform(entity) {
         const targets = this._transformTargets(entity)
-            .filter((t) => this._canLocally('entity:modify', t.data?.owner));
+            .filter((t) => this._canLocally(
+                'entity:modify', t.data?.owner, t.data?.mutationAccess));
         if (!targets.length) return;
 
         const before = this._beginTransformEdit(targets);
@@ -1855,7 +1867,8 @@ export class WorldInteractions {
         if (!clip) return;
 
         const targets = this._transformTargets(entity)
-            .filter((t) => this._canLocally('entity:modify', t.data?.owner));
+            .filter((t) => this._canLocally(
+                'entity:modify', t.data?.owner, t.data?.mutationAccess));
         const before = this._beginTransformEdit(targets);
 
         let applied = 0;
@@ -1887,7 +1900,8 @@ export class WorldInteractions {
             ? this._getResizePolicy(liveEntity.id, componentId)
             : null;
         if (!policy || !liveEntity?.mesh) return false;
-        if (!this._canLocally('entity:modify', liveEntity.data?.owner)) {
+        if (!this._canLocally(
+            'entity:modify', liveEntity.data?.owner, liveEntity.data?.mutationAccess)) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 'You do not have permission to resize this object', 2500);
             return false;
@@ -2216,8 +2230,8 @@ export class WorldInteractions {
                 return;
             }
 
-            const editable = targets.filter((entity) =>
-                this._canLocally('entity:modify', entity.data?.owner));
+            const editable = targets.filter((entity) => this._canLocally(
+                'entity:modify', entity.data?.owner, entity.data?.mutationAccess));
             const shared = SHARED_TOGGLE_DEFINITIONS.filter((definition) =>
                 targets.every((entity) => definition.applies(entity)));
 
@@ -2309,7 +2323,8 @@ export class WorldInteractions {
         if (!definition) return false;
         const targets = this._getMultiPropertyTargets(entityIds).filter((entity) =>
             definition.applies(entity)
-            && this._canLocally('entity:modify', entity.data?.owner));
+            && this._canLocally(
+                'entity:modify', entity.data?.owner, entity.data?.mutationAccess));
         if (!targets.length) return false;
 
         const before = this._captureSharedToggleSnapshots(targets, key);
@@ -2535,7 +2550,8 @@ export class WorldInteractions {
                 'display:flex;justify-content:flex-end;align-items:center;margin-bottom:6px;';
             const visibilityButton = document.createElement('button');
             const isVisible = entity.data?.visible !== false;
-            const canModify = this._canLocally('entity:modify', entity.data?.owner);
+            const canModify = this._canLocally(
+                'entity:modify', entity.data?.owner, entity.data?.mutationAccess);
             visibilityButton.className = 'entity-properties-visibility-toggle';
             visibilityButton.type = 'button';
             visibilityButton.dataset.visible = String(isVisible);
@@ -2563,10 +2579,13 @@ export class WorldInteractions {
             const pane = document.createElement('div');
             content.append(tools, tabBar, pane);
             const panes = {
-                Properties: () => this._buildPropertiesPane(entity),
-                Components: () => this._buildComponentsPane(entity),
-                Info: () => this._buildInfoPane(entity)
+                Properties: () => this._buildPropertiesPane(entity)
             };
+            if (!entity.data?.transient) {
+                panes.Access = () => this._buildObjectAccessPane(entity);
+            }
+            panes.Components = () => this._buildComponentsPane(entity);
+            panes.Info = () => this._buildInfoPane(entity);
             if (entity.type === 'core:file') panes.Data = () => createFileDataView(this.grid, entity.id);
 
             disposeCurrentPane = () => {
@@ -2637,11 +2656,205 @@ export class WorldInteractions {
         };
     }
 
+    _collectObjectAccessIdentities(objectOwner) {
+        const users = this.grid.modules.get('core.users');
+        const presence = this.grid.modules.get('core.presence');
+        const identities = new Map();
+        const add = (record = {}, fallbackName = '') => {
+            const publicKey = record.publicKey;
+            if (!publicKey || publicKey === objectOwner) return;
+            const known = identities.get(publicKey) || {};
+            identities.set(publicKey, {
+                ...known,
+                ...record,
+                name: record.alias || record.name || record.presence?.name
+                    || known.name || fallbackName || `${publicKey.slice(0, 12)}…`
+            });
+        };
+        for (const friend of users?.api?.getFriends?.() || []) add(friend, 'Friend');
+        for (const user of users?.api?.getRemoteUsers?.() || []) add(user, 'Connected user');
+        for (const remote of presence?.api?.getRemotePresences?.() || []) add(remote);
+        return identities;
+    }
+
+    _buildObjectAccessPane(entity) {
+        const pane = document.createElement('div');
+        pane.className = 'entity-object-access-pane';
+        const access = normalizeObjectMutationAccess(entity.data?.mutationAccess);
+        const canManage = this._canLocally(
+            'entity:permissions', entity.data?.owner, access);
+        const identities = this._collectObjectAccessIdentities(entity.data?.owner);
+
+        const notice = document.createElement('div');
+        notice.style.cssText =
+            'padding:9px 10px;margin-bottom:12px;border-radius:7px;' +
+            'background:rgba(99,102,241,.12);border:1px solid rgba(129,140,248,.22);' +
+            'color:#cbd5e1;font-size:11px;line-height:1.45;';
+        notice.textContent =
+            'Controls who can edit or delete this object. It does not hide object data or file bytes already synchronized to a peer.';
+        pane.appendChild(notice);
+
+        const commit = (raw) => {
+            entity.data.mutationAccess = normalizeObjectMutationAccess(raw);
+            this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+            this._refreshPropertiesWindows(entity.id);
+        };
+
+        const label = document.createElement('label');
+        label.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-bottom:10px;';
+        const labelText = document.createElement('span');
+        labelText.textContent = 'Who can change this object';
+        labelText.style.cssText = 'color:#cbd5e1;font-size:11px;font-weight:600;';
+        const mode = document.createElement('select');
+        mode.className = 'entity-object-access-mode';
+        mode.disabled = !canManage;
+        mode.style.cssText =
+            'width:100%;box-sizing:border-box;background:#222;color:#eee;border:1px solid #555;' +
+            'border-radius:5px;padding:6px 8px;font:inherit;';
+        for (const [value, text] of [
+            [ObjectMutationMode.INHERIT, 'Inherit layer rules'],
+            [ObjectMutationMode.OWNER, 'Only the object owner'],
+            [ObjectMutationMode.LAYER_EDITORS, 'Layer editors'],
+            [ObjectMutationMode.SPECIFIC, 'Specific people']
+        ]) {
+            mode.appendChild(new Option(text, value));
+        }
+        mode.value = access.mode;
+        mode.addEventListener('change', () => commit({
+            mode: mode.value,
+            users: access.users
+        }));
+        label.append(labelText, mode);
+        pane.appendChild(label);
+
+        const descriptions = {
+            [ObjectMutationMode.INHERIT]:
+                'Uses the layer role: Editors can change any object, while Viewers can change objects they own.',
+            [ObjectMutationMode.OWNER]:
+                'Only the object owner and the layer owner can change it.',
+            [ObjectMutationMode.LAYER_EDITORS]:
+                'The object owner, layer Editors/Admins, and the layer owner can change it.',
+            [ObjectMutationMode.SPECIFIC]:
+                'The object owner, selected people, and the layer owner can change it.'
+        };
+        const description = document.createElement('div');
+        description.className = 'entity-object-access-description';
+        description.textContent = descriptions[access.mode];
+        description.style.cssText =
+            'margin-bottom:12px;color:#94a3b8;font-size:10px;line-height:1.4;';
+        pane.appendChild(description);
+
+        if (access.mode === ObjectMutationMode.SPECIFIC) {
+            const list = document.createElement('div');
+            list.className = 'entity-object-access-users';
+            list.style.cssText = 'display:flex;flex-direction:column;gap:6px;margin-bottom:10px;';
+            if (!access.users.length) {
+                const empty = document.createElement('div');
+                empty.textContent = 'No collaborators yet.';
+                empty.style.cssText =
+                    'padding:9px;border:1px dashed #475569;border-radius:6px;color:#94a3b8;font-size:11px;';
+                list.appendChild(empty);
+            }
+            for (const publicKey of access.users) {
+                const identity = identities.get(publicKey);
+                const row = document.createElement('div');
+                row.style.cssText =
+                    'display:flex;align-items:center;gap:8px;padding:7px 8px;border-radius:6px;' +
+                    'background:rgba(255,255,255,.035);border:1px solid rgba(255,255,255,.08);';
+                const info = document.createElement('span');
+                info.style.cssText = 'display:flex;flex:1;min-width:0;flex-direction:column;gap:2px;';
+                const name = document.createElement('strong');
+                name.textContent = identity?.name || `${publicKey.slice(0, 12)}…`;
+                name.style.cssText = 'color:#f1f5f9;font-size:11px;';
+                const key = document.createElement('span');
+                key.textContent = publicKey;
+                key.title = publicKey;
+                key.style.cssText =
+                    'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#64748b;' +
+                    'font:9px ui-monospace,SFMono-Regular,Menlo,monospace;';
+                info.append(name, key);
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.textContent = 'Remove';
+                remove.disabled = !canManage;
+                remove.style.cssText =
+                    'padding:4px 7px;border-radius:4px;border:1px solid #7f1d1d;' +
+                    'background:rgba(127,29,29,.18);color:#fecaca;font:inherit;cursor:pointer;';
+                remove.addEventListener('click', () => commit({
+                    mode: ObjectMutationMode.SPECIFIC,
+                    users: access.users.filter((candidate) => candidate !== publicKey)
+                }));
+                row.append(info, remove);
+                list.appendChild(row);
+            }
+            pane.appendChild(list);
+
+            const known = document.createElement('select');
+            known.className = 'entity-object-access-known';
+            known.disabled = !canManage;
+            known.style.cssText = mode.style.cssText + 'margin-bottom:6px;';
+            known.appendChild(new Option('Choose a friend or connected user…', ''));
+            for (const [publicKey, identity] of identities) {
+                if (access.users.includes(publicKey)) continue;
+                known.appendChild(new Option(
+                    `${identity.name || publicKey.slice(0, 12)} · ${publicKey.slice(0, 10)}…`,
+                    publicKey
+                ));
+            }
+
+            const addRow = document.createElement('div');
+            addRow.style.cssText = 'display:flex;gap:6px;';
+            const input = document.createElement('input');
+            input.className = 'entity-object-access-key';
+            input.setAttribute('aria-label', 'Collaborator public key');
+            input.placeholder = 'Or paste a public key';
+            input.disabled = !canManage;
+            input.style.cssText =
+                'flex:1;min-width:0;box-sizing:border-box;background:#222;color:#eee;' +
+                'border:1px solid #555;border-radius:5px;padding:6px 8px;font:inherit;';
+            known.addEventListener('change', () => {
+                if (known.value) input.value = known.value;
+            });
+            const add = document.createElement('button');
+            add.type = 'button';
+            add.textContent = 'Add';
+            add.disabled = !canManage;
+            add.style.cssText =
+                'padding:6px 10px;border-radius:5px;border:1px solid #4f46e5;' +
+                'background:rgba(79,70,229,.25);color:#e0e7ff;font:inherit;cursor:pointer;';
+            add.addEventListener('click', () => {
+                const publicKey = input.value?.trim();
+                const next = normalizeObjectMutationAccess({
+                    mode: ObjectMutationMode.SPECIFIC,
+                    users: [...access.users, publicKey]
+                });
+                if (!publicKey || !next.users.includes(publicKey)) {
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                        'Choose a person or enter a valid public key', 2500);
+                    return;
+                }
+                commit(next);
+            });
+            addRow.append(input, add);
+            pane.append(known, addRow);
+        }
+
+        if (!canManage) {
+            const readOnly = document.createElement('div');
+            readOnly.textContent = 'Only the object owner or layer owner can change this policy.';
+            readOnly.style.cssText = 'margin-top:12px;color:#fbbf24;font-size:10px;line-height:1.4;';
+            pane.appendChild(readOnly);
+        }
+
+        return pane;
+    }
+
     _buildComponentsPane(entity) {
         const editor = new ComponentEditor(this.grid, {
             target: { kind: 'object', id: entity.id },
             targetKind: 'object',
-            readOnly: !this._canLocally('entity:modify', entity.data?.owner),
+            readOnly: !this._canLocally(
+                'entity:modify', entity.data?.owner, entity.data?.mutationAccess),
             intro: 'Attach reusable capabilities to this object. Configuration is saved with the object; playback and other runtime state are not.'
         });
         const pane = editor.build();
@@ -2728,7 +2941,8 @@ export class WorldInteractions {
     }
 
     _setEntityMovementLocked(entity, locked, { refresh = true } = {}) {
-        if (!entity?.data || !this._canLocally('entity:modify', entity.data.owner)) {
+        if (!entity?.data || !this._canLocally(
+            'entity:modify', entity.data.owner, entity.data.mutationAccess)) {
             return false;
         }
 
@@ -2763,7 +2977,8 @@ export class WorldInteractions {
     }
 
     _buildPropertiesPane(entity) {
-        const canModify = this._canLocally('entity:modify', entity.data?.owner);
+        const canModify = this._canLocally(
+            'entity:modify', entity.data?.owner, entity.data?.mutationAccess);
         // Persists the layer (entity data included) and nudges peers with
         // the current transform.
         const commit = () => this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
@@ -3405,7 +3620,8 @@ export class WorldInteractions {
         const data = entity.data || {};
         const isFile = entity.type === 'core:file';
         const isDirectory = entity.type === 'core:directory';
-        const canModify = this._canLocally('entity:modify', data.owner);
+        const canModify = this._canLocally(
+            'entity:modify', data.owner, data.mutationAccess);
         const commit = () => this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
         const updaters = [];
 
@@ -4573,11 +4789,13 @@ export class WorldInteractions {
         if (mediaAction) {
             const globalVolumeAction = mediaAction.startsWith('volume');
             if (globalVolumeAction
-                && !this._canLocally('entity:modify', entity.data?.owner)) return;
+                && !this._canLocally(
+                    'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) return;
             if (entity.mediaControls?.handleMouseDown(object, point)) return;
         }
 
-        if (!this._canLocally('entity:modify', entity.data?.owner)) {
+        if (!this._canLocally(
+            'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) {
             // No drag rights, but the control bar is view state — like
             // play/scrub above, a plain click still toggles it.
             if (entity.type === 'core:file' && entity.isMediaFile?.()) {
@@ -4607,7 +4825,8 @@ export class WorldInteractions {
         }
         group = group.filter((member) =>
             member.data?.movementLocked !== true
-            && this._canLocally('entity:modify', member.data?.owner));
+            && this._canLocally(
+                'entity:modify', member.data?.owner, member.data?.mutationAccess));
         if (!group.length) return;
 
         const scene = this.grid.modules.get('core.scene');
@@ -5100,7 +5319,8 @@ export class WorldInteractions {
         const target = this._currentDropTarget(grabbed, members);
 
         if (target) {
-            if (!this._canLocally('entity:modify', target.data?.owner)) {
+            if (!this._canLocally(
+                'entity:modify', target.data?.owner, target.data?.mutationAccess)) {
                 ui?.api?.showNotification?.('You cannot modify that folder', 2500);
                 return false;
             }
@@ -5208,7 +5428,8 @@ export class WorldInteractions {
 
         for (const entity of outbound) {
             const parent = entities?.api?.get?.(entity.data.parentDir);
-            if (parent && !this._canLocally('entity:modify', parent.data?.owner)) continue;
+            if (parent && !this._canLocally(
+                'entity:modify', parent.data?.owner, parent.data?.mutationAccess)) continue;
 
             // Capture everything needed before removeChild refreshes the
             // folder view and despawns this entity.
@@ -5497,7 +5718,8 @@ export class WorldInteractions {
 
         for (const entity of entities.api.getAll()) {
             if (entity.type === 'core:avatar' || !entity.mesh?.visible) continue;
-            if (!this._canLocally('entity:modify', entity.data?.owner)) continue;
+            if (!this._canLocally(
+                'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) continue;
 
             const v = entity.position.clone().project(scene.camera);
             if (v.z < -1 || v.z > 1) continue; // behind the camera / out of range

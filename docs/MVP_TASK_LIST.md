@@ -184,12 +184,15 @@ Done when:
   capability flow
 - [x] Blob GC protects manifests across every local profile and fails closed when
   a profile document cannot be read
+- [x] Per-object mutation access with owner-only, layer-Editor, and named-person
+  policies, owner-authoritative visitor enforcement, and Properties Access controls
 
 ## P2 (Post-MVP / Growth)
 
 - [ ] Real-LAN UDP discovery validation on separate physical hardware
 - [ ] Performance pass on bundle size/chunking (~1MB single chunk today)
-- [ ] Deep permissions model completion (full policy matrix and object/file-level rules)
+- [ ] Deep permissions model completion (object confidentiality plus file
+  read/download rules beyond the landed object mutation policies)
 - [ ] Permission-enforced external-module installation, consent, isolation, and distribution
 - [ ] Multi-provider file failover/resume/cross-network bridging
 - [ ] Plaza merge hardening (close the offline-node tombstone resurrection edge case)
