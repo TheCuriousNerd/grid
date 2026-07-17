@@ -395,6 +395,10 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
     const REFERENCE_JOB_RETENTION_MS = 60 * 60 * 1000;
     const MAX_REFERENCE_TOKENS = 1024;
     const MAX_REFERENCE_JOBS = 1024;
+    const RECOVERY_JOB_RETENTION_MS = 60 * 60 * 1000;
+    const MAX_RECOVERY_JOBS = 8;
+    const MAX_RECOVERY_TARGETS = 10_000;
+    const RECOVERY_REFERENCE_BATCH_SIZE = 64;
     const GC_GRACE_MS = 60 * 60 * 1000;
     const ROLLBACK_CAPABILITY_TTL_MS = GC_GRACE_MS;
     const MAX_ROLLBACK_CAPABILITIES = 100_000;
@@ -409,6 +413,7 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
     const referenceMetadataFlushTimes = new Map();
     const referenceTokens = new Map();
     const referenceJobs = new Map();
+    const recoveryJobs = new Map();
     // Rollback is a short-lived capability for one exact storage generation,
     // never a hash-level delete permission. A later ingest of the same hash
     // invalidates the prior generation before that adopter receives a response.
@@ -1041,11 +1046,24 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
                 referenceJobs.delete(jobId);
             }
         }
+        for (const [jobId, job] of recoveryJobs) {
+            if (['queued', 'scanning'].includes(job.state)) continue;
+            if ((job.finishedAt || job.updatedAt || job.createdAt) + RECOVERY_JOB_RETENTION_MS <= now) {
+                recoveryJobs.delete(jobId);
+            }
+        }
         if (referenceJobs.size >= MAX_REFERENCE_JOBS) {
             for (const [jobId, job] of referenceJobs) {
                 if (['queued', 'hashing'].includes(job.state)) continue;
                 referenceJobs.delete(jobId);
                 if (referenceJobs.size < MAX_REFERENCE_JOBS) break;
+            }
+        }
+        if (recoveryJobs.size > MAX_RECOVERY_JOBS) {
+            for (const [jobId, job] of recoveryJobs) {
+                if (['queued', 'scanning'].includes(job.state)) continue;
+                recoveryJobs.delete(jobId);
+                if (recoveryJobs.size <= MAX_RECOVERY_JOBS) break;
             }
         }
     };
@@ -1062,6 +1080,10 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
         for (const job of referenceJobs.values()) {
             if (['queued', 'hashing'].includes(job.state)) job.controller?.abort?.();
         }
+        for (const job of recoveryJobs.values()) {
+            if (['queued', 'scanning'].includes(job.state)) job.controller?.abort?.();
+        }
+        recoveryJobs.clear();
         try { writeReferenceCatalog(); } catch (error) {
             console.warn('[Storage] Could not flush file reference catalog:', error?.code || 'error');
         }
@@ -1253,6 +1275,474 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
             delete job.fingerprint;
             delete job.controller;
         }
+    };
+
+    const recoveryAbortError = () => Object.assign(new Error('cancelled'), { code: 'ABORT_ERR' });
+    const isPathInsideRoot = (root, candidate) => {
+        const relative = path.relative(root, candidate);
+        return relative === '' || (relative !== '..' && !relative.startsWith(`..${path.sep}`) &&
+            !path.isAbsolute(relative));
+    };
+    const canonicalRecoveryRoot = (sourcePath) => {
+        if (typeof sourcePath !== 'string' || sourcePath.length < 1 || sourcePath.length > 32768 ||
+            !path.isAbsolute(sourcePath)) return null;
+        let initial;
+        try { initial = fs.lstatSync(sourcePath); } catch { return null; }
+        if (initial.isSymbolicLink() || !initial.isDirectory()) return null;
+        let canonical;
+        try { canonical = fs.realpathSync.native?.(sourcePath) || fs.realpathSync(sourcePath); } catch { return null; }
+        if (isPathInsideDataDirectory(canonical)) return null;
+        return canonical;
+    };
+    const normalizeRecoveryTargets = (targets) => {
+        if (!Array.isArray(targets) || targets.length < 1) {
+            throw requestError('At least one missing file target is required', 400);
+        }
+        if (targets.length > MAX_RECOVERY_TARGETS) {
+            throw requestError(`At most ${MAX_RECOVERY_TARGETS} missing files can be searched at once`, 400);
+        }
+        const normalized = new Map();
+        for (const target of targets) {
+            const hash = target?.hash;
+            const rawSize = target?.size;
+            const size = rawSize === null || rawSize === undefined
+                ? null
+                : (typeof rawSize === 'number' ? parseSafeInteger(rawSize) : null);
+            if (!isValidHash(hash) || (rawSize !== null && rawSize !== undefined && size === null)) {
+                throw requestError('Missing file targets require a valid SHA-256 hash and size', 400);
+            }
+            const previous = normalized.get(hash);
+            if (previous && previous.size !== null && size !== null && previous.size !== size) {
+                throw requestError('Conflicting sizes were supplied for one missing file hash', 400);
+            }
+            if (!previous || (previous.size === null && size !== null)) {
+                normalized.set(hash, { hash, size });
+            }
+        }
+        return normalized;
+    };
+    const recoveryTargetNeedsRepair = (hash) => {
+        if (fs.existsSync(blobPath(hash))) return false;
+        const inspection = inspectBlobReference(hash);
+        return !inspection.reference || inspection.reason !== null;
+    };
+    const sanitizedRecoveryJob = (job) => {
+        // A match is renderer-visible only after it is already backed by a
+        // managed copy, a healthy existing reference, or a successfully
+        // persisted recovery catalog batch. Pending paths remain private and
+        // cannot be mistaken for restored bytes if a later batch fails.
+        const matches = job.matches.filter((match) => job.committedHashes?.has(match.hash));
+        return {
+            jobId: job.id,
+            state: job.state,
+            scannedFiles: job.scannedFiles,
+            scannedDirectories: job.scannedDirectories,
+            candidateFiles: job.candidateFiles,
+            hashedFiles: job.hashedFiles,
+            hashedBytes: job.hashedBytes,
+            totalTargets: job.totalTargets,
+            matchedCount: matches.length,
+            remainingCount: Math.max(0, job.totalTargets - matches.length),
+            matches: matches.map((match) => ({ ...match })),
+            skippedEntries: job.skippedEntries,
+            error: job.error || null
+        };
+    };
+    const hashRecoveryCandidate = async (job, sourcePath) => {
+        let descriptor;
+        let stream;
+        const abort = () => stream?.destroy?.(recoveryAbortError());
+        try {
+            if (job.controller.signal.aborted || referenceStateStopped) throw recoveryAbortError();
+            descriptor = openReadOnlyNoFollow(sourcePath);
+            const before = descriptorFingerprint(descriptor);
+            if (!before) return null;
+            const size = Number(before.size);
+            if (!job.hashesBySize.has(size) && job.unknownHashes.size === 0) return null;
+
+            const digest = crypto.createHash('sha256');
+            stream = fs.createReadStream(sourcePath, {
+                fd: descriptor,
+                autoClose: false,
+                highWaterMark: 4 * 1024 * 1024
+            });
+            job.controller.signal.addEventListener('abort', abort, { once: true });
+            if (job.controller.signal.aborted) abort();
+            for await (const chunk of stream) {
+                if (job.controller.signal.aborted || referenceStateStopped) throw recoveryAbortError();
+                digest.update(chunk);
+                job.hashedBytes = Math.min(Number.MAX_SAFE_INTEGER, job.hashedBytes + chunk.length);
+                job.updatedAt = Date.now();
+            }
+            job.hashedFiles++;
+            if (job.controller.signal.aborted || referenceStateStopped) throw recoveryAbortError();
+            const after = descriptorFingerprint(descriptor);
+            if (!after || !fingerprintsEqual(before, after)) return null;
+            return { hash: digest.digest('hex'), size, fingerprint: after };
+        } finally {
+            job.controller.signal.removeEventListener('abort', abort);
+            if (stream && !stream.readableEnded && !stream.destroyed) stream.destroy();
+            if (descriptor !== undefined) {
+                try { fs.closeSync(descriptor); } catch { /* already closed */ }
+            }
+        }
+    };
+    const restoreStagedRecoveryTarget = (job, hash, staged) => {
+        job.targets.set(hash, staged.target);
+        if (staged.target.size === null) {
+            job.unknownHashes.add(hash);
+        } else {
+            if (!job.hashesBySize.has(staged.target.size)) {
+                job.hashesBySize.set(staged.target.size, new Set());
+            }
+            job.hashesBySize.get(staged.target.size).add(hash);
+        }
+        job.committedHashes.delete(hash);
+        job.matches = job.matches.filter((match) => match.hash !== hash);
+        job.remainingCount = Math.max(0, job.totalTargets - job.committedHashes.size);
+    };
+    const stagedRecoverySourceIsStable = (job, staged) => {
+        let descriptor;
+        try {
+            const canonical = safeReferencePath(staged.sourcePath);
+            // Re-establish the user's directory grant at commit time. A parent
+            // directory may have been swapped for a symlink or junction during
+            // a long scan even though the exact inode fingerprint still exists.
+            if (!canonical || canonical !== staged.sourcePath ||
+                !isPathInsideRoot(job.rootPath, canonical) ||
+                isPathInsideDataDirectory(canonical)) return null;
+            descriptor = openReadOnlyNoFollow(canonical);
+            const fingerprint = descriptorFingerprint(descriptor);
+            return fingerprint && fingerprintsEqual(fingerprint, staged.fingerprint)
+                ? canonical
+                : null;
+        } catch {
+            return null;
+        } finally {
+            if (descriptor !== undefined) {
+                try { fs.closeSync(descriptor); } catch { /* already closed */ }
+            }
+        }
+    };
+    const commitRecoveryReferences = (job) => {
+        if (!job.pendingReferences?.size) return;
+        const applied = [];
+        for (const [hash, staged] of job.pendingReferences) {
+            const match = job.matches.find((candidate) => candidate.hash === hash);
+            if (fs.existsSync(blobPath(hash))) {
+                if (match) match.storageKind = 'copy';
+                job.committedHashes.add(hash);
+                continue;
+            }
+            const current = inspectBlobReference(hash);
+            if (current.reference && current.reason === null) {
+                if (match) match.storageKind = 'reference';
+                job.committedHashes.add(hash);
+                continue;
+            }
+            // The source was exact when hashed, but a long scan may finish
+            // much later. Re-open it under O_NOFOLLOW and compare the stable
+            // descriptor fingerprint before publishing any private reference.
+            const validatedSourcePath = stagedRecoverySourceIsStable(job, staged);
+            if (!validatedSourcePath) {
+                restoreStagedRecoveryTarget(job, hash, staged);
+                continue;
+            }
+
+            const previous = blobReferences[hash];
+            const now = Date.now();
+            blobReferences[hash] = {
+                sourcePath: validatedSourcePath,
+                size: staged.size,
+                fingerprint: staged.fingerprint,
+                origin: 'owned',
+                spaceKey: normalizeSpaceKey(previous?.spaceKey),
+                createdAt: Number.isFinite(previous?.createdAt) ? previous.createdAt : now,
+                lastAccessAt: now
+            };
+            applied.push({ hash, previous, staged });
+            if (match) match.storageKind = 'reference';
+        }
+        job.pendingReferences.clear();
+        if (!applied.length) {
+            job.remainingCount = Math.max(0, job.totalTargets - job.committedHashes.size);
+            return;
+        }
+        try {
+            // One atomic catalog replacement commits the whole recovery batch;
+            // scan size no longer multiplies synchronous full-catalog writes.
+            writeReferenceCatalog();
+        } catch (error) {
+            for (const { hash, previous, staged } of applied.reverse()) {
+                if (previous) blobReferences[hash] = previous;
+                else delete blobReferences[hash];
+                restoreStagedRecoveryTarget(job, hash, staged);
+            }
+            throw error;
+        }
+        // Rollback generations and flush bookkeeping change only after the
+        // atomic catalog replacement succeeds; a disk-write failure must leave
+        // the prior reference transaction fully usable.
+        for (const { hash } of applied) {
+            invalidateRollbackGeneration(hash);
+            referenceMetadataFlushTimes.delete(hash);
+            job.committedHashes.add(hash);
+        }
+        job.remainingCount = Math.max(0, job.totalTargets - job.committedHashes.size);
+    };
+    const adoptRecoveryMatch = (job, sourcePath, candidate) => {
+        const target = job.targets.get(candidate.hash);
+        if (!target || (target.size !== null && target.size !== candidate.size)) return false;
+        if (job.controller.signal.aborted || referenceStateStopped) throw recoveryAbortError();
+
+        let storageKind = 'copy';
+        let committed = true;
+        if (!fs.existsSync(blobPath(candidate.hash))) {
+            const current = inspectBlobReference(candidate.hash);
+            if (current.reference && current.reason === null) {
+                // Another recovery completed while this candidate was hashing.
+                // Preserve that healthy source instead of replacing it with a
+                // stale target from an older UI snapshot.
+                storageKind = 'reference';
+            } else {
+                job.pendingReferences.set(candidate.hash, {
+                    sourcePath,
+                    size: candidate.size,
+                    fingerprint: candidate.fingerprint,
+                    target
+                });
+                storageKind = 'reference';
+                committed = false;
+            }
+        }
+
+        job.targets.delete(candidate.hash);
+        if (target.size === null) {
+            job.unknownHashes.delete(candidate.hash);
+        } else {
+            const sameSize = job.hashesBySize.get(target.size);
+            sameSize?.delete(candidate.hash);
+            if (sameSize?.size === 0) job.hashesBySize.delete(target.size);
+        }
+        job.matches.push({ hash: candidate.hash, size: candidate.size, storageKind });
+        if (committed) job.committedHashes.add(candidate.hash);
+        job.remainingCount = Math.max(0, job.totalTargets - job.committedHashes.size);
+        job.updatedAt = Date.now();
+        if (job.pendingReferences.size >= RECOVERY_REFERENCE_BATCH_SIZE) {
+            commitRecoveryReferences(job);
+        }
+        return true;
+    };
+    const runRecoveryJob = async (job) => {
+        try {
+            if (job.controller.signal.aborted || referenceStateStopped) throw recoveryAbortError();
+            job.state = 'scanning';
+            job.updatedAt = Date.now();
+            const directories = [job.rootPath];
+
+            while (directories.length > 0 && job.targets.size > 0) {
+                if (job.controller.signal.aborted || referenceStateStopped) throw recoveryAbortError();
+                const requestedDirectory = directories.pop();
+                let canonicalDirectory;
+                try {
+                    canonicalDirectory = fs.realpathSync.native?.(requestedDirectory) ||
+                        fs.realpathSync(requestedDirectory);
+                } catch (error) {
+                    if (requestedDirectory === job.rootPath) {
+                        throw Object.assign(new Error('root unavailable'), { code: 'ERECOVERYROOT' });
+                    }
+                    job.skippedEntries++;
+                    continue;
+                }
+                if (!isPathInsideRoot(job.rootPath, canonicalDirectory) ||
+                    isPathInsideDataDirectory(canonicalDirectory)) {
+                    job.skippedEntries++;
+                    continue;
+                }
+
+                let directory;
+                try {
+                    directory = await fs.promises.opendir(canonicalDirectory);
+                } catch (error) {
+                    if (requestedDirectory === job.rootPath) {
+                        throw Object.assign(new Error('root unavailable'), { code: 'ERECOVERYROOT' });
+                    }
+                    job.skippedEntries++;
+                    continue;
+                }
+                job.scannedDirectories++;
+                try {
+                    for await (const entry of directory) {
+                        if (job.controller.signal.aborted || referenceStateStopped) throw recoveryAbortError();
+                        if (job.targets.size === 0) break;
+                        const entryPath = path.join(canonicalDirectory, entry.name);
+                        let stat;
+                        try { stat = await fs.promises.lstat(entryPath); } catch {
+                            job.skippedEntries++;
+                            continue;
+                        }
+                        if (stat.isSymbolicLink()) {
+                            job.skippedEntries++;
+                            continue;
+                        }
+                        if (stat.isDirectory()) {
+                            let nested;
+                            try { nested = await fs.promises.realpath(entryPath); } catch {
+                                job.skippedEntries++;
+                                continue;
+                            }
+                            if (!isPathInsideRoot(job.rootPath, nested) || isPathInsideDataDirectory(nested)) {
+                                job.skippedEntries++;
+                                continue;
+                            }
+                            directories.push(nested);
+                            continue;
+                        }
+                        if (!stat.isFile()) continue;
+                        job.scannedFiles++;
+                        job.updatedAt = Date.now();
+                        if (!job.hashesBySize.has(stat.size) && job.unknownHashes.size === 0) continue;
+
+                        const canonicalFile = safeReferencePath(entryPath);
+                        if (!canonicalFile || !isPathInsideRoot(job.rootPath, canonicalFile)) {
+                            job.skippedEntries++;
+                            continue;
+                        }
+                        job.candidateFiles++;
+                        let candidate;
+                        try {
+                            candidate = await hashRecoveryCandidate(job, canonicalFile);
+                        } catch (error) {
+                            if (error?.code === 'ABORT_ERR') throw error;
+                            job.skippedEntries++;
+                            continue;
+                        }
+                        if (!candidate || !job.targets.has(candidate.hash)) continue;
+                        adoptRecoveryMatch(job, canonicalFile, candidate);
+                    }
+                } finally {
+                    try { await directory.close(); } catch { /* for-await closes it normally */ }
+                }
+            }
+
+            commitRecoveryReferences(job);
+            job.state = 'complete';
+            job.error = null;
+        } catch (error) {
+            if (job.controller.signal.aborted || referenceStateStopped || error?.code === 'ABORT_ERR') {
+                if (referenceStateStopped) {
+                    // Server shutdown releases the data-directory lock without
+                    // awaiting jobs. Never write after a replacement server may
+                    // have acquired that lock; staged paths are intentionally
+                    // discarded on process/server teardown.
+                    job.state = 'cancelled';
+                    job.error = 'cancelled';
+                } else {
+                    try {
+                        // Keep exact matches found before an explicit user or
+                        // owning-window cancellation.
+                        commitRecoveryReferences(job);
+                        job.state = 'cancelled';
+                        job.error = 'cancelled';
+                    } catch (commitError) {
+                        console.warn('[Storage] Missing-file recovery commit failed:',
+                            commitError?.code || commitError?.name || 'error');
+                        job.state = 'failed';
+                        job.error = 'storage-error';
+                    }
+                }
+            } else if (error?.code === 'ERECOVERYROOT') {
+                job.state = 'failed';
+                job.error = 'search-root-unavailable';
+            } else {
+                console.warn('[Storage] Missing-file recovery failed:', error?.code || error?.name || 'error');
+                job.state = 'failed';
+                job.error = 'storage-error';
+            }
+        } finally {
+            job.remainingCount = Math.max(0, job.totalTargets - job.committedHashes.size);
+            job.updatedAt = Date.now();
+            job.finishedAt = Date.now();
+            const completed = sanitizedRecoveryJob(job);
+            job.resolveDone?.(completed);
+            delete job.rootPath;
+            delete job.targets;
+            delete job.hashesBySize;
+            delete job.unknownHashes;
+            delete job.pendingReferences;
+            delete job.controller;
+            delete job.resolveDone;
+        }
+    };
+    const startMissingFileSearch = (sourcePath, targets) => {
+        if (referenceStateStopped) throw requestError('Missing-file search is unavailable', 503);
+        pruneReferenceState();
+        if (recoveryJobs.size >= MAX_RECOVERY_JOBS) {
+            for (const [jobId, job] of recoveryJobs) {
+                if (['queued', 'scanning'].includes(job.state)) continue;
+                recoveryJobs.delete(jobId);
+                if (recoveryJobs.size < MAX_RECOVERY_JOBS) break;
+            }
+        }
+        if (recoveryJobs.size >= MAX_RECOVERY_JOBS) {
+            throw requestError('Too many missing-file searches are active', 503);
+        }
+        const rootPath = canonicalRecoveryRoot(sourcePath);
+        if (!rootPath) throw requestError('Selected directory cannot be searched', 400);
+        const normalized = normalizeRecoveryTargets(targets);
+        for (const hash of [...normalized.keys()]) {
+            if (!recoveryTargetNeedsRepair(hash)) normalized.delete(hash);
+        }
+        const hashesBySize = new Map();
+        const unknownHashes = new Set();
+        for (const target of normalized.values()) {
+            if (target.size === null) {
+                unknownHashes.add(target.hash);
+                continue;
+            }
+            if (!hashesBySize.has(target.size)) hashesBySize.set(target.size, new Set());
+            hashesBySize.get(target.size).add(target.hash);
+        }
+
+        const jobId = crypto.randomUUID();
+        let resolveDone;
+        const done = new Promise((resolve) => { resolveDone = resolve; });
+        const job = {
+            id: jobId,
+            state: 'queued',
+            rootPath,
+            targets: normalized,
+            hashesBySize,
+            unknownHashes,
+            pendingReferences: new Map(),
+            committedHashes: new Set(),
+            scannedFiles: 0,
+            scannedDirectories: 0,
+            candidateFiles: 0,
+            hashedFiles: 0,
+            hashedBytes: 0,
+            totalTargets: normalized.size,
+            remainingCount: normalized.size,
+            matches: [],
+            skippedEntries: 0,
+            error: null,
+            controller: new AbortController(),
+            done,
+            resolveDone,
+            createdAt: Date.now(),
+            updatedAt: Date.now(),
+            finishedAt: null
+        };
+        recoveryJobs.set(jobId, job);
+        setImmediate(() => { void runRecoveryJob(job); });
+        return { jobId, done };
+    };
+    const cancelMissingFileSearch = (jobId) => {
+        if (typeof jobId !== 'string') return false;
+        const job = recoveryJobs.get(jobId);
+        if (!job) return false;
+        if (['queued', 'scanning'].includes(job.state)) job.controller?.abort?.();
+        return true;
     };
 
     const runPartialLocked = async (hash, operation) => {
@@ -1483,6 +1973,28 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
         if (!job) return res.status(404).json({ error: 'File reference job not found' });
         if (['queued', 'hashing'].includes(job.state)) job.controller?.abort?.();
         res.json({ success: true, jobId: job.id });
+    });
+
+    // Missing-file scans are started only through the direct authority returned
+    // by startServer(). HTTP can observe or cancel an opaque job id, but it can
+    // never submit a local directory path for the backend to traverse.
+    app.get('/api/storage/recovery/jobs/:jobId', (req, res) => {
+        pruneReferenceState();
+        const job = recoveryJobs.get(req.params.jobId);
+        if (!job) return res.status(404).json({ error: 'Missing-file search not found' });
+        res.json(sanitizedRecoveryJob(job));
+    });
+
+    app.delete('/api/storage/recovery/jobs/:jobId', async (req, res) => {
+        const job = recoveryJobs.get(req.params.jobId);
+        if (!job) return res.status(404).json({ error: 'Missing-file search not found' });
+        const done = job.done;
+        cancelMissingFileSearch(job.id);
+        // Wait until any already-hashed matches have either committed or been
+        // discarded. This gives the renderer one authoritative, path-free
+        // cancellation result instead of racing its refresh against the batch.
+        const status = await done;
+        res.json({ success: true, jobId: job.id, status });
     });
 
     // Hash-unknown ingest: stream once, compute SHA-256, and atomically promote.
@@ -2428,7 +2940,9 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
                     port,
                     wss,
                     getP2P: () => p2pManager,
-                    createFileReferenceToken
+                    createFileReferenceToken,
+                    startMissingFileSearch,
+                    cancelMissingFileSearch
                 });
             });
         });

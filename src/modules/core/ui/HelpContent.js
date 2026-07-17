@@ -423,7 +423,8 @@ export const HELP_PAGES = [
         blurb: 'Import, open, view, transfer, and customize files, media, and models.',
         keywords: ['file', 'folder', 'directory', 'drag', 'drop', 'upload', 'download', 'pdf', 'text',
             'image', 'gif', 'video', 'audio', 'media', 'play', 'loop', 'autoplay', 'bezel', 'model',
-            'glb', 'gltf', 'obj', 'stl', 'ply', 'fbx', 'double click', 'viewer'],
+            'glb', 'gltf', 'obj', 'stl', 'ply', 'fbx', 'double click', 'viewer', 'missing',
+            'recover', 'reconnect', 'moved', 'find file'],
         html: `
             <h3>Bringing files in</h3>
             <p>Drag files or folders from your computer and drop them anywhere in the 3D space. They appear
@@ -474,6 +475,10 @@ export const HELP_PAGES = [
             is skipped and must be dropped individually; smaller files in the folder still use managed storage.
             The original must remain at the same path and stay unchanged; if it moves, changes, or its drive is
             offline, Grid keeps the object but marks the referenced bytes unavailable.</p>
+            <p>If Grid can no longer open known file bytes, choose <strong>Cyberdeck → Data → Find missing
+            files…</strong>, then select a folder to search. Grid includes its subfolders and reconnects only
+            byte-for-byte SHA-256 matches, so renamed files can be found without trusting their names. Folder
+            locations remain private to this device.</p>
             <p class="help-note">Want to carry files between spaces? Press <kbd>I</kbd> for your personal
             Inventory — see the “Inventory” help page.</p>
         `
