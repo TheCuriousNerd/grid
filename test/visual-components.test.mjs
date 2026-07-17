@@ -117,6 +117,10 @@ test('visual component definitions expose authored properties and runtime action
     assert.equal(particles.propertySchema.directionX.editor, 'direction3d');
     assert.equal(particles.propertySchema.showGizmo.type, 'boolean');
     assert.equal(particles.propertySchema.showVolume.type, 'boolean');
+    assert.deepEqual(
+        particles.propertySchema.blending.options.map((option) => option.value),
+        ['normal', 'additive', 'subtractive', 'multiply']
+    );
     assert.deepEqual(Object.keys(particles.actions), [
         'start', 'stop', 'pause', 'resume', 'restart', 'burst', 'reset'
     ]);
