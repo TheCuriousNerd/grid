@@ -8,5 +8,8 @@
 # other installs (e.g. stale layer owners denying access).
 /grid_data
 
+# Local browser-automation snapshots and console logs.
+/.playwright-cli
+
 # Personal Claude Code permission settings
 .claude/settings.local.json

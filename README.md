@@ -218,7 +218,7 @@ Current high-value gaps include:
 
 - Validate UDP discovery on separate physical machines and harden Plaza merge
   edge cases.
-- Deepen friends-only and object/file-level permission policies.
+- Deepen object/file-level permission policies beyond the current layer Access controls.
 - Add robust multi-provider transfer failover/resume and cross-network bridging.
 - Split large renderer chunks and continue performance/budget tooling for VFX.
 - Turn external modules into a permission-enforced distribution system; the

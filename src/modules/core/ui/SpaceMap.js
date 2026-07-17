@@ -5,6 +5,7 @@
  *  - Map: current context, Plaza/home navigation, switching between layers,
  *    and loading space definitions into a layer.
  *  - Layers: layer management — add new layers, delete existing ones.
+ *  - Access: per-layer visibility and explicit Viewer/Editor/Admin grants.
  *  - Saves: per-user world snapshots; everyone can save, only an owner can
  *    replace the objects in the active space from a snapshot.
  *  - Components: ambient and policy capabilities attached to the active space.
@@ -67,6 +68,7 @@ export class SpaceMap {
         // Refresh every space-map body on screen — the desktop copy and any
         // placed-in-world copies all update together.
         const refresh = () => this._refreshAll();
+        this._accessIdentityRefresh = refresh;
         this.grid.modules.on('layer:changed', refresh);
         this.grid.modules.on('layer:created', refresh);
         this.grid.modules.on('layer:deleted', refresh);
@@ -83,8 +85,17 @@ export class SpaceMap {
             if (id === MINIMAP_WIDGET_ID) refresh();
         });
         this.grid.modules.on('module:reloaded', ({ id }) => {
-            if (id === 'core.spaces') refresh();
+            if (id === 'core.users') {
+                this._unbindAccessIdentityListeners();
+                this._bindAccessIdentityListeners();
+            }
+            if (id === 'core.spaces' || id === 'core.users') refresh();
         });
+
+        // These are foreign emitters, so retain one handler and remove it on
+        // teardown. The Access tab should discover connected people and newly
+        // accepted/removed friends without requiring the window to reopen.
+        this._bindAccessIdentityListeners();
     }
 
     destroy() {
@@ -98,7 +109,33 @@ export class SpaceMap {
             input.api.off('toggleSpaceMap', this._toggleHandler);
             this._toggleHandler = null;
         }
+        this._unbindAccessIdentityListeners();
+        this._accessIdentityRefresh = null;
         document.getElementById('space-map-styles')?.remove();
+    }
+
+    _bindAccessIdentityListeners() {
+        const users = this.grid.modules.get('core.users');
+        const refresh = this._accessIdentityRefresh;
+        if (!users || !refresh) return;
+        this._accessIdentityUsers = users;
+        users.api?.on?.('user-joined', refresh);
+        users.api?.on?.('user-updated', refresh);
+        users.api?.on?.('user-left', refresh);
+        users.friends?.on?.('friend-added', refresh);
+        users.friends?.on?.('friend-removed', refresh);
+    }
+
+    _unbindAccessIdentityListeners() {
+        const users = this._accessIdentityUsers;
+        const refresh = this._accessIdentityRefresh;
+        if (!users || !refresh) return;
+        users.api?.off?.('user-joined', refresh);
+        users.api?.off?.('user-updated', refresh);
+        users.api?.off?.('user-left', refresh);
+        users.friends?.off?.('friend-added', refresh);
+        users.friends?.off?.('friend-removed', refresh);
+        this._accessIdentityUsers = null;
     }
 
     toggle() {
@@ -183,6 +220,7 @@ export class SpaceMap {
         for (const [id, label] of [
             ['map', 'Map'],
             ['layers', 'Layers'],
+            ['access', 'Access'],
             ['components', 'Components'],
             ['saves', 'Saves']
         ]) {
@@ -208,6 +246,8 @@ export class SpaceMap {
 
         if (root.dataset.tab === 'layers') {
             this._renderLayersTab(root, spacesModule);
+        } else if (root.dataset.tab === 'access') {
+            this._renderAccessTab(root, spacesModule);
         } else if (root.dataset.tab === 'components') {
             this._renderComponentsTab(root, spacesModule);
         } else if (root.dataset.tab === 'saves') {
@@ -524,6 +564,275 @@ export class SpaceMap {
         list.appendChild(addBtn);
 
         root.appendChild(this._buildSection('Manage Layers', list));
+    }
+
+    // --- Access tab (owner-managed layer visibility and per-user roles) ---
+    _renderAccessTab(root, spacesModule) {
+        const permissions = this.grid.modules.get('core.permissions');
+        const users = this.grid.modules.get('core.users');
+        if (!permissions?.api) {
+            root.appendChild(this._buildNotice('Access controls are unavailable right now.'));
+            return;
+        }
+
+        const currentUser = users?.api?.getCurrentUser?.() || null;
+        const layers = (spacesModule.api.listLayers?.() || [])
+            .filter((layer) => layer?.id >= 0
+                && (!layer.owner || layer.owner === currentUser?.publicKey));
+        if (!layers.length) {
+            root.appendChild(this._buildNotice('No owned layers are available to manage.'));
+            return;
+        }
+
+        const requestedLayer = Number(root.dataset.accessLayer);
+        const activeLayer = spacesModule.api.getActiveLayer?.();
+        const fallbackLayer = layers.some((layer) => layer.id === activeLayer)
+            ? activeLayer
+            : layers[0].id;
+        const layerId = layers.some((layer) => layer.id === requestedLayer)
+            ? requestedLayer
+            : fallbackLayer;
+        root.dataset.accessLayer = String(layerId);
+
+        const layerPicker = document.createElement('label');
+        layerPicker.className = 'sm-access-field';
+        const layerLabel = document.createElement('span');
+        layerLabel.className = 'sm-access-label';
+        layerLabel.textContent = 'Layer';
+        const layerSelect = document.createElement('select');
+        layerSelect.className = 'sm-access-select';
+        layerSelect.dataset.focusKey = 'access-layer';
+        for (const layer of layers) {
+            const option = document.createElement('option');
+            option.value = String(layer.id);
+            option.textContent = layer.name || `Layer ${layer.id}`;
+            layerSelect.appendChild(option);
+        }
+        layerSelect.value = String(layerId);
+        layerSelect.onchange = () => {
+            root.dataset.accessLayer = layerSelect.value;
+            this._renderBody(root);
+        };
+        layerPicker.append(layerLabel, layerSelect);
+        root.appendChild(this._buildSection('Manage access', layerPicker));
+
+        const canManage = permissions.api.can?.('layer:permissions', { layerId }) === true;
+        const layerPermissions = permissions.api.getLayerPermissions?.(layerId) || {};
+        const visibility = layerPermissions.visibility || 'private';
+        const visibilityOptions = [
+            ['private', 'Private', 'Only you and people with an explicit grant can enter.'],
+            ['friends', 'Friends', 'Your accepted friends can enter as Viewers unless overridden.'],
+            ['public', 'Public', 'Anyone connected to your openGRID network can enter as a Viewer.']
+        ];
+        const visibilityList = document.createElement('div');
+        visibilityList.className = 'sm-visibility-list';
+        for (const [value, title, description] of visibilityOptions) {
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = `sm-visibility-option ${visibility === value ? 'active' : ''}`;
+            button.dataset.focusKey = `access-visibility-${value}`;
+            button.disabled = !canManage;
+            button.setAttribute('aria-pressed', visibility === value ? 'true' : 'false');
+
+            const heading = document.createElement('span');
+            heading.className = 'sm-visibility-title';
+            heading.textContent = title;
+            const detail = document.createElement('span');
+            detail.className = 'sm-visibility-description';
+            detail.textContent = description;
+            button.append(heading, detail);
+            button.onclick = () => {
+                if (!permissions.api.setLayerVisibility?.(layerId, value)) {
+                    this._notify('Could not update layer visibility');
+                    return;
+                }
+                this._notify(`${title} access enabled`);
+                this._refreshAll();
+            };
+            visibilityList.appendChild(button);
+        }
+        root.appendChild(this._buildSection('Who can enter', visibilityList));
+
+        const identities = this._collectAccessIdentities(currentUser?.publicKey);
+        const entries = Object.entries(layerPermissions.users || {})
+            .filter(([publicKey]) => publicKey && publicKey !== currentUser?.publicKey)
+            .sort(([left], [right]) => {
+                const leftName = identities.get(left)?.name || left;
+                const rightName = identities.get(right)?.name || right;
+                return leftName.localeCompare(rightName);
+            });
+        const peopleList = document.createElement('div');
+        peopleList.className = 'sm-access-people';
+
+        if (!entries.length) {
+            peopleList.appendChild(this._buildNotice(
+                'No explicit rules. The visibility setting above applies to everyone.'
+            ));
+        } else {
+            for (const [publicKey, rawLevel] of entries) {
+                const level = Number(rawLevel) || 0;
+                const identity = identities.get(publicKey) || {};
+                const row = document.createElement('div');
+                row.className = `sm-access-person ${level === 0 ? 'blocked' : ''}`;
+
+                const info = document.createElement('div');
+                info.className = 'sm-access-person-info';
+                const name = document.createElement('span');
+                name.className = 'sm-access-person-name';
+                name.textContent = identity.name || `${publicKey.slice(0, 12)}…`;
+                const key = document.createElement('span');
+                key.className = 'sm-access-person-key';
+                key.textContent = publicKey;
+                key.title = publicKey;
+                info.append(name, key);
+
+                const actions = document.createElement('div');
+                actions.className = 'sm-access-person-actions';
+                const role = this._buildAccessLevelSelect(level, true);
+                role.dataset.focusKey = `access-role-${publicKey}`;
+                role.disabled = !canManage;
+                role.onchange = () => {
+                    const nextLevel = Number(role.value);
+                    const changed = nextLevel === 0
+                        ? permissions.api.revoke?.(publicKey, layerId)
+                        : permissions.api.grant?.(publicKey, nextLevel, layerId);
+                    if (!changed) this._notify('Could not update this access rule');
+                    else this._notify(`${identity.name || 'User'}: ${this._accessLevelName(nextLevel)}`);
+                    this._refreshAll();
+                };
+
+                const inherit = document.createElement('button');
+                inherit.type = 'button';
+                inherit.className = 'sm-btn';
+                inherit.textContent = 'Use default';
+                inherit.title = 'Remove this explicit rule and use the layer visibility policy';
+                inherit.dataset.focusKey = `access-default-${publicKey}`;
+                inherit.disabled = !canManage;
+                inherit.onclick = () => {
+                    if (!permissions.api.clearUserPermission?.(publicKey, layerId)) {
+                        this._notify('Could not remove this access rule');
+                        return;
+                    }
+                    this._notify(`${identity.name || 'User'} now uses the layer default`);
+                    this._refreshAll();
+                };
+
+                actions.append(role, inherit);
+                row.append(info, actions);
+                peopleList.appendChild(row);
+            }
+        }
+        root.appendChild(this._buildSection('Explicit access', peopleList));
+
+        const addForm = document.createElement('div');
+        addForm.className = 'sm-access-add';
+        const knownSelect = document.createElement('select');
+        knownSelect.className = 'sm-access-select';
+        knownSelect.dataset.focusKey = 'access-known-person';
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = 'Choose a friend or connected user…';
+        knownSelect.appendChild(placeholder);
+        for (const [publicKey, identity] of identities) {
+            if (publicKey === currentUser?.publicKey) continue;
+            const option = document.createElement('option');
+            option.value = publicKey;
+            option.textContent = `${identity.name || publicKey.slice(0, 12)} · ${publicKey.slice(0, 10)}…`;
+            knownSelect.appendChild(option);
+        }
+
+        const publicKeyInput = document.createElement('input');
+        publicKeyInput.className = 'sm-access-input';
+        publicKeyInput.placeholder = 'Or paste a public key';
+        publicKeyInput.setAttribute('aria-label', 'Public key');
+        publicKeyInput.dataset.focusKey = 'access-public-key';
+        knownSelect.onchange = () => {
+            if (knownSelect.value) publicKeyInput.value = knownSelect.value;
+        };
+
+        const grantRow = document.createElement('div');
+        grantRow.className = 'sm-access-grant-row';
+        const grantLevel = this._buildAccessLevelSelect(1, false);
+        grantLevel.dataset.focusKey = 'access-new-role';
+        const grantButton = document.createElement('button');
+        grantButton.type = 'button';
+        grantButton.className = 'sm-btn sm-access-grant';
+        grantButton.textContent = 'Add access';
+        grantButton.disabled = !canManage;
+        grantButton.dataset.focusKey = 'access-add';
+        grantButton.onclick = () => {
+            const publicKey = publicKeyInput.value?.trim();
+            const level = Number(grantLevel.value);
+            if (!publicKey || publicKey === currentUser?.publicKey) {
+                this._notify('Choose another user or paste their public key');
+                return;
+            }
+            if (!permissions.api.grant?.(publicKey, level, layerId)) {
+                this._notify('Could not add this access rule');
+                return;
+            }
+            this._notify(`${identities.get(publicKey)?.name || 'User'}: ${this._accessLevelName(level)}`);
+            this._refreshAll();
+        };
+        grantRow.append(grantLevel, grantButton);
+        addForm.append(knownSelect, publicKeyInput, grantRow);
+        root.appendChild(this._buildSection('Add a person', addForm));
+
+        if (!canManage) {
+            root.appendChild(this._buildNotice('Only the layer owner can change access.'));
+        }
+    }
+
+    _collectAccessIdentities(ownerPublicKey) {
+        const users = this.grid.modules.get('core.users');
+        const presence = this.grid.modules.get('core.presence');
+        const identities = new Map();
+        const add = (record = {}, fallbackName = '') => {
+            const publicKey = record.publicKey;
+            if (!publicKey || publicKey === ownerPublicKey) return;
+            const known = identities.get(publicKey) || {};
+            identities.set(publicKey, {
+                ...known,
+                ...record,
+                name: record.alias || record.name || record.presence?.name
+                    || known.name || fallbackName || `${publicKey.slice(0, 12)}…`
+            });
+        };
+        for (const friend of users?.api?.getFriends?.() || []) add(friend, 'Friend');
+        for (const user of users?.api?.getRemoteUsers?.() || []) add(user, 'Connected user');
+        for (const remotePresence of presence?.api?.getRemotePresences?.() || []) add(remotePresence);
+        return identities;
+    }
+
+    _buildAccessLevelSelect(level, includeBlocked) {
+        const select = document.createElement('select');
+        select.className = 'sm-access-role';
+        const levels = includeBlocked
+            ? [[0, 'Blocked'], [1, 'Viewer'], [2, 'Editor'], [3, 'Admin']]
+            : [[1, 'Viewer'], [2, 'Editor'], [3, 'Admin']];
+        for (const [value, label] of levels) {
+            const option = document.createElement('option');
+            option.value = String(value);
+            option.textContent = label;
+            select.appendChild(option);
+        }
+        select.value = String(level);
+        return select;
+    }
+
+    _accessLevelName(level) {
+        return ['Blocked', 'Viewer', 'Editor', 'Admin'][level] || 'Blocked';
+    }
+
+    _buildNotice(message) {
+        const notice = document.createElement('div');
+        notice.className = 'sm-access-note';
+        notice.textContent = message;
+        return notice;
+    }
+
+    _notify(message) {
+        this.grid.modules.get('core.ui')?.api?.showNotification?.(message, 2500);
     }
 
     // --- Components tab (active-space capabilities) ---
@@ -873,12 +1182,13 @@ export class SpaceMap {
                 padding-bottom: 6px;
             }
             .sm-tab {
+                flex: 1 1 auto;
                 background: transparent;
                 border: none;
                 color: rgba(255,255,255,0.55);
                 font-size: 13px;
                 font-weight: 600;
-                padding: 5px 12px;
+                padding: 5px 8px;
                 border-radius: 6px;
                 cursor: pointer;
             }
@@ -1134,6 +1444,122 @@ export class SpaceMap {
                 margin-top: 2px;
             }
             .sm-add-btn:hover { background: rgba(99,102,241,0.35); }
+
+            .sm-access-field, .sm-access-add {
+                display: flex;
+                flex-direction: column;
+                gap: 7px;
+            }
+            .sm-access-label {
+                color: rgba(255,255,255,0.55);
+                font-size: 11px;
+                font-weight: 600;
+            }
+            .sm-access-select, .sm-access-input, .sm-access-role {
+                min-width: 0;
+                background: rgba(255,255,255,0.06);
+                border: 1px solid rgba(255,255,255,0.15);
+                border-radius: 6px;
+                color: #fff;
+                font: inherit;
+                font-size: 12px;
+                padding: 7px 9px;
+            }
+            .sm-access-select:focus, .sm-access-input:focus, .sm-access-role:focus {
+                outline: none;
+                border-color: rgba(99,102,241,0.75);
+            }
+            .sm-access-input::placeholder { color: rgba(255,255,255,0.34); }
+            .sm-visibility-list {
+                display: grid;
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+                gap: 6px;
+            }
+            .sm-visibility-option {
+                display: flex;
+                flex-direction: column;
+                gap: 4px;
+                min-width: 0;
+                padding: 9px;
+                border: 1px solid rgba(255,255,255,0.1);
+                border-radius: 8px;
+                background: rgba(255,255,255,0.03);
+                color: #fff;
+                text-align: left;
+                cursor: pointer;
+            }
+            .sm-visibility-option:hover:not(:disabled) {
+                background: rgba(255,255,255,0.07);
+            }
+            .sm-visibility-option.active {
+                border-color: rgba(99,102,241,0.75);
+                background: rgba(99,102,241,0.15);
+            }
+            .sm-visibility-option:disabled { opacity: 0.5; cursor: not-allowed; }
+            .sm-visibility-title { font-size: 12px; font-weight: 650; }
+            .sm-visibility-description {
+                color: rgba(255,255,255,0.48);
+                font-size: 10px;
+                line-height: 1.35;
+            }
+            .sm-access-people {
+                display: flex;
+                flex-direction: column;
+                gap: 6px;
+            }
+            .sm-access-person {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 10px;
+                padding: 8px 10px;
+                border: 1px solid transparent;
+                border-radius: 8px;
+                background: rgba(255,255,255,0.03);
+            }
+            .sm-access-person.blocked {
+                border-color: rgba(248,113,113,0.2);
+                background: rgba(248,113,113,0.06);
+            }
+            .sm-access-person-info {
+                display: flex;
+                flex-direction: column;
+                min-width: 0;
+                gap: 2px;
+            }
+            .sm-access-person-name {
+                color: rgba(255,255,255,0.9);
+                font-size: 12px;
+                font-weight: 600;
+            }
+            .sm-access-person-key {
+                max-width: 150px;
+                overflow: hidden;
+                color: rgba(255,255,255,0.34);
+                font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                font-size: 9px;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .sm-access-person-actions {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+                flex: 0 0 auto;
+            }
+            .sm-access-role { padding: 4px 6px; }
+            .sm-access-add { padding-bottom: 2px; }
+            .sm-access-grant-row { display: flex; gap: 7px; }
+            .sm-access-grant-row .sm-access-role { flex: 1; }
+            .sm-access-grant { flex: 1; }
+            .sm-access-note {
+                color: rgba(255,255,255,0.5);
+                font-size: 11px;
+                line-height: 1.45;
+                padding: 9px 10px;
+                border: 1px dashed rgba(255,255,255,0.1);
+                border-radius: 8px;
+            }
 
             .sm-save-note, .sm-restore-note {
                 color: rgba(255,255,255,0.6);

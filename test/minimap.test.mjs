@@ -492,6 +492,116 @@ test('each Space Map save row can overwrite that save with the current world', a
     assert.equal(refreshes, 1);
 });
 
+test('Space Map Access tab changes visibility and creates explicit grants', (t) => {
+    const { document } = installFakeDOM(t);
+    const changes = [];
+    const layerPermissions = { visibility: 'private', users: {} };
+    const spaces = { api: {
+        getActiveLayer: () => 2,
+        listLayers: () => [{ id: 2, name: 'Workshop', owner: 'owner-key', active: true }]
+    } };
+    const permissions = { api: {
+        can: () => true,
+        getLayerPermissions: () => layerPermissions,
+        setLayerVisibility(layerId, visibility) {
+            changes.push({ type: 'visibility', layerId, visibility });
+            layerPermissions.visibility = visibility;
+            return true;
+        },
+        grant(publicKey, level, layerId) {
+            changes.push({ type: 'grant', publicKey, level, layerId });
+            layerPermissions.users[publicKey] = level;
+            return true;
+        },
+        revoke: () => true,
+        clearUserPermission: () => true
+    } };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.permissions', permissions],
+        ['core.users', { api: {
+            getCurrentUser: () => ({ publicKey: 'owner-key' }),
+            getFriends: () => [{ publicKey: 'friend-key', alias: 'Taylor' }],
+            getRemoteUsers: () => []
+        } }],
+        ['core.presence', { api: { getRemotePresences: () => [] } }],
+        ['core.ui', { api: { showNotification() {} } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    const root = document.createElement('div');
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    let refreshes = 0;
+    spaceMap._refreshAll = () => { refreshes++; };
+
+    spaceMap._renderAccessTab(root, spaces);
+    const friendsButton = findAllByTag(root, 'button').find(
+        (button) => button.children?.[0]?.textContent === 'Friends'
+    );
+    assert.ok(friendsButton);
+    assert.equal(friendsButton.getAttribute('aria-pressed'), 'false');
+    friendsButton.onclick();
+    assert.deepEqual(changes[0], { type: 'visibility', layerId: 2, visibility: 'friends' });
+
+    const knownPeople = findAllByTag(root, 'select').find(
+        (select) => select.dataset.focusKey === 'access-known-person'
+    );
+    const keyInput = findAllByTag(root, 'input').find(
+        (input) => input.getAttribute('aria-label') === 'Public key'
+    );
+    knownPeople.value = 'friend-key';
+    knownPeople.onchange();
+    assert.equal(keyInput.value, 'friend-key');
+
+    const grantButton = findAllByTag(root, 'button').find(
+        (button) => button.textContent === 'Add access'
+    );
+    grantButton.onclick();
+    assert.deepEqual(changes[1], {
+        type: 'grant', publicKey: 'friend-key', level: 1, layerId: 2
+    });
+    assert.equal(refreshes, 2);
+
+    const rerendered = document.createElement('div');
+    spaceMap._renderAccessTab(rerendered, spaces);
+    const personName = findAllByTag(rerendered, 'span').find(
+        (span) => span.className === 'sm-access-person-name'
+    );
+    assert.equal(personName.textContent, 'Taylor');
+    const role = findAllByTag(rerendered, 'select').find(
+        (select) => select.dataset.focusKey === 'access-role-friend-key'
+    );
+    assert.equal(role.value, '1');
+});
+
+test('Space Map Access identity listeners detach from a replaced users module', () => {
+    const calls = [];
+    const makeUsers = (name) => ({
+        api: {
+            on: (event) => calls.push(`${name}:on:${event}`),
+            off: (event) => calls.push(`${name}:off:${event}`)
+        },
+        friends: {
+            on: (event) => calls.push(`${name}:on:${event}`),
+            off: (event) => calls.push(`${name}:off:${event}`)
+        }
+    });
+    let users = makeUsers('old');
+    const spaceMap = new SpaceMap({ modules: {
+        get: (id) => id === 'core.users' ? users : null
+    } }, null);
+    spaceMap._accessIdentityRefresh = () => {};
+
+    spaceMap._bindAccessIdentityListeners();
+    users = makeUsers('new');
+    spaceMap._unbindAccessIdentityListeners();
+    spaceMap._bindAccessIdentityListeners();
+
+    assert.ok(calls.includes('old:off:user-joined'));
+    assert.ok(calls.includes('old:off:friend-removed'));
+    assert.ok(calls.includes('new:on:user-joined'));
+    assert.ok(calls.includes('new:on:friend-removed'));
+});
+
 test('Space Map spawn lookup survives the production browser transform', async () => {
     const source = `globalThis.getLayerSpawnPoint = (${getLayerSpawnPoint.toString()});`;
     const transformed = await transform(source, {

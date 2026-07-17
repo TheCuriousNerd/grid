@@ -58,6 +58,7 @@ export class FriendsList {
         // Subscribe to updates
         this.users?.friends?.on?.('friend-status-changed', this._onFriendUpdate);
         this.users?.friends?.on?.('friend-added', this._onFriendUpdate);
+        this.users?.friends?.on?.('friend-removed', this._onFriendUpdate);
         this.users?.friends?.on?.('request-received', this._onFriendUpdate);
         this.presence?.api?.on?.('presence-update', this._onPresenceChange);
         this.presence?.api?.on?.('status-change', this._onPresenceChange);
@@ -72,6 +73,7 @@ export class FriendsList {
         document.getElementById('friends-list-styles')?.remove();
         this.users?.friends?.off?.('friend-status-changed', this._onFriendUpdate);
         this.users?.friends?.off?.('friend-added', this._onFriendUpdate);
+        this.users?.friends?.off?.('friend-removed', this._onFriendUpdate);
         this.users?.friends?.off?.('request-received', this._onFriendUpdate);
         this.presence?.api?.off?.('presence-update', this._onPresenceChange);
         this.presence?.api?.off?.('status-change', this._onPresenceChange);
@@ -314,6 +316,16 @@ export class FriendsList {
             network.api.getPeerByPublicKey(friend.publicKey) || { name: friend.alias, publicKey: friend.publicKey },
             { onAction: () => {} }
         ) || { menuItems: [] };
+        menuItems.push(
+            { separator: true },
+            {
+                label: 'Remove Friend',
+                icon: '➖',
+                action: async () => {
+                    await this.grid.modules.get('core.users')?.api?.removeFriend?.(friend.publicKey);
+                }
+            }
+        );
         ui.api.showContextMenu(window.innerWidth - 180, 150, menuItems, { friend, presence });
     }
 
