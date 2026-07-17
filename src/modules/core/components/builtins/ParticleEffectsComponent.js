@@ -28,6 +28,21 @@ const DEFAULT_END_COLOR = '#ff5722';
 const DEFAULT_START_SIZE = 0.08;
 const DEFAULT_END_SIZE = 0.015;
 const EMITTER_SHAPES = ['point', 'sphere', 'hemisphere', 'box', 'circle', 'cone'];
+export const PARTICLE_BLENDING_OPTIONS = Object.freeze([
+    Object.freeze({ value: 'normal', label: 'Normal (alpha)' }),
+    Object.freeze({ value: 'additive', label: 'Additive (glow)' }),
+    Object.freeze({ value: 'subtractive', label: 'Subtractive (darken)' }),
+    Object.freeze({ value: 'multiply', label: 'Multiply (tint)' })
+]);
+const PARTICLE_BLENDING_SETTINGS = new Map([
+    ['normal', { three: THREE.NormalBlending, shaderColorMode: 0 }],
+    ['additive', { three: THREE.AdditiveBlending, shaderColorMode: 0 }],
+    // Three's subtractive and multiply factors do not use source alpha for
+    // their RGB result. The shader color modes below fold particle/texture
+    // alpha into RGB so soft edges, gradients, and fade-out remain effective.
+    ['subtractive', { three: THREE.SubtractiveBlending, shaderColorMode: 1 }],
+    ['multiply', { three: THREE.MultiplyBlending, shaderColorMode: 2 }]
+]);
 // Shapes whose particles travel along the authored direction cone; radial
 // shapes (sphere/hemisphere/circle) instead emit outward from their surface.
 const DIRECTIONAL_SHAPES = ['point', 'cone', 'box'];
@@ -42,6 +57,10 @@ function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
 
 function integer(value, fallback, min, max) {
     return Math.round(finiteNumber(value, fallback, min, max));
+}
+
+function particleBlending(value) {
+    return PARTICLE_BLENDING_SETTINGS.has(value) ? value : 'normal';
 }
 
 function seedFromComponentId(value) {
@@ -220,7 +239,7 @@ export function resolveParticleEmitterConfig(properties = {}) {
             finiteNumber(properties.rotationSpeed, 0, -3600, 3600)
         ),
         rotationSpeedVariance: finiteNumber(properties.rotationSpeedVariance, 0, 0, 1),
-        blending: properties.blending === 'additive' ? 'additive' : 'normal',
+        blending: particleBlending(properties.blending),
         texture: properties.texture && typeof properties.texture === 'object'
             ? properties.texture
             : null,
@@ -267,6 +286,7 @@ uniform sampler2D uTexture;
 uniform float uUseTexture;
 uniform vec2 uTiles;
 uniform float uFrameOverLife;
+uniform float uBlendColorMode;
 varying vec3 vColor;
 varying float vAlpha;
 varying float vAngle;
@@ -296,8 +316,22 @@ void main() {
         float softEdge = 1.0 - smoothstep(0.36, 0.5, distanceToCenter);
         base = vec4(1.0, 1.0, 1.0, softEdge);
     }
-    gl_FragColor = vec4(vColor * base.rgb, vAlpha * base.a);
-    if (gl_FragColor.a < 0.001) discard;
+    vec4 particleColor = vec4(vColor * base.rgb, vAlpha * base.a);
+    if (particleColor.a < 0.001) discard;
+    if (uBlendColorMode > 1.5) {
+        // Multiply uses source RGB as the destination factor. Blend toward
+        // white as alpha falls so a transparent particle has no visual effect.
+        particleColor.rgb = mix(vec3(1.0), particleColor.rgb, particleColor.a);
+        // Three applies the multiply factor to RGBA. An opaque source alpha
+        // preserves the destination alpha while encoded RGB still carries the
+        // particle's authored opacity.
+        particleColor.a = 1.0;
+    } else if (uBlendColorMode > 0.5) {
+        // Subtractive uses one-minus-source-color as the destination factor.
+        // Scaling source RGB by alpha keeps soft edges and fade-out gradual.
+        particleColor.rgb *= particleColor.a;
+    }
+    gl_FragColor = particleColor;
 }`;
 
 export class ParticleEffectsComponentRuntime {
@@ -379,7 +413,8 @@ export class ParticleEffectsComponentRuntime {
                 uTexture: { value: null },
                 uUseTexture: { value: 0 },
                 uTiles: { value: new THREE.Vector2(1, 1) },
-                uFrameOverLife: { value: 1 }
+                uFrameOverLife: { value: 1 },
+                uBlendColorMode: { value: 0 }
             },
             vertexColors: true,
             transparent: true,
@@ -525,13 +560,13 @@ export class ParticleEffectsComponentRuntime {
 
     _applyMaterialSettings(config) {
         if (!this.material) return;
-        const blending = config.blending === 'additive'
-            ? THREE.AdditiveBlending
-            : THREE.NormalBlending;
-        if (this.material.blending !== blending) {
-            this.material.blending = blending;
+        const blending = PARTICLE_BLENDING_SETTINGS.get(config.blending)
+            || PARTICLE_BLENDING_SETTINGS.get('normal');
+        if (this.material.blending !== blending.three) {
+            this.material.blending = blending.three;
             this.material.needsUpdate = true;
         }
+        this.material.uniforms.uBlendColorMode.value = blending.shaderColorMode;
         this.material.uniforms.uTiles.value.set(config.tilesX, config.tilesY);
         this.material.uniforms.uFrameOverLife.value = config.frameOverLife ? 1 : 0;
     }
@@ -1504,7 +1539,7 @@ export function createParticleEffectsComponentDefinition() {
     const directionVisible = { property: 'shape', oneOf: DIRECTIONAL_SHAPES };
     return {
         type: 'particle-effects',
-        version: 3,
+        version: 4,
         displayName: 'Particle / Effects',
         description: 'Emits a bounded lightweight particle effect from this object.',
         category: 'Effects',
@@ -1733,10 +1768,9 @@ export function createParticleEffectsComponentDefinition() {
             blending: {
                 type: 'enum',
                 label: 'Blending',
-                options: [
-                    { value: 'normal', label: 'Normal' },
-                    { value: 'additive', label: 'Additive (glow)' }
-                ]
+                options: PARTICLE_BLENDING_OPTIONS.map((option) => ({ ...option })),
+                description: 'Controls how particles combine with the scene. '
+                    + 'Subtractive and Multiply preserve texture alpha, soft edges, and lifetime fades.'
             },
             texture: {
                 type: 'asset', assetKind: 'image/', label: 'Particle texture',
@@ -1812,6 +1846,16 @@ export function createParticleEffectsComponentDefinition() {
                             MAX_PARTICLE_SEED
                         )
                     }
+                };
+            },
+            3(component) {
+                return {
+                    ...component,
+                    version: 4,
+                    enabled: component.enabled !== false,
+                    // Version 4 expands the persisted blending enum. Existing
+                    // normal/additive effects need no visual migration.
+                    properties: { ...(component.properties || {}) }
                 };
             }
         },
