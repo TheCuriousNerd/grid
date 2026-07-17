@@ -509,6 +509,40 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
         }
     };
 
+    // Blob bytes are shared by every local profile, while renderer document
+    // listings are intentionally profile-scoped. Never trust one renderer's
+    // keep-list as a complete view of this data directory: union in every
+    // persisted JSON reference before either destructive blob endpoint runs.
+    // If any stored JSON document is unreadable, fail closed rather than risk
+    // treating its referenced bytes as orphaned.
+    const addPersistedBlobReferences = (keep) => {
+        const collect = (root) => {
+            const pending = [root];
+            while (pending.length > 0) {
+                const value = pending.pop();
+                if (!value || typeof value !== 'object') continue;
+                if (isValidHash(value.hash)) keep.add(value.hash);
+                for (const child of Object.values(value)) {
+                    if (child && typeof child === 'object') pending.push(child);
+                }
+            }
+        };
+
+        for (const entry of fs.readdirSync(DATA_DIR, { withFileTypes: true })) {
+            if (!entry.isFile()) continue;
+            const safeName = publicStorageName(entry.name);
+            if (!safeName || path.extname(safeName).toLowerCase() !== '.json') continue;
+            try {
+                collect(JSON.parse(fs.readFileSync(path.join(DATA_DIR, safeName), 'utf8')));
+            } catch (error) {
+                const failure = new Error(`Could not safely inspect stored document ${safeName}`);
+                failure.code = 'EGRIDBLOBGCUNREADABLE';
+                failure.cause = error;
+                throw failure;
+            }
+        }
+    };
+
     // A process can disappear after streaming hundreds of GiB but before the
     // atomic rename/final cleanup. These names are private implementation
     // details and never valid user blobs or resumable partials, so remove
@@ -1513,6 +1547,12 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
         if (!keepList) return res.status(400).json({ error: 'Expected { keep: [hashes] }' });
 
         const keep = new Set(keepList.filter(isValidHash));
+        try {
+            addPersistedBlobReferences(keep);
+        } catch (err) {
+            console.error('Blob GC reference scan error:', err);
+            return res.status(500).json({ error: 'Could not verify persisted blob references' });
+        }
         pruneRollbackCapabilities();
         const rollback = new Map();
         for (const candidate of Array.isArray(req.body?.rollback) ? req.body.rollback : []) {
@@ -1719,6 +1759,7 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
         try {
             reconcileBlobMetadata();
             const keep = new Set(keepList.filter(isValidHash));
+            addPersistedBlobReferences(keep);
             const cutoff = Date.now() - age;
             let kept = 0, skippedOwned = 0, skippedRecent = 0;
             let remoteBytes = 0;
