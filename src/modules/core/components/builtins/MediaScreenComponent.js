@@ -650,17 +650,39 @@ export class MediaScreenComponentRuntime {
             if (this.animatedImageDecoder) {
                 if (!this.animatedImageDecodePending
                     && this.animatedImageElapsed >= this.animatedImageFrameDuration) {
-                    let nextFrame = this.animatedImageFrameIndex + 1;
-                    if (nextFrame >= this.animatedImageFrameCount) {
-                        if (this.animatedImageCompletedRepetitions
-                            >= this.animatedImageRepetitionCount) {
-                            this.animatedImageElapsed = 0;
-                            return;
-                        }
-                        this.animatedImageCompletedRepetitions++;
-                        nextFrame = 0;
-                    }
+                    const framesToAdvance = Math.floor(
+                        this.animatedImageElapsed / this.animatedImageFrameDuration
+                    );
                     this.animatedImageElapsed %= this.animatedImageFrameDuration;
+
+                    const remainingRepetitions = Number.isFinite(this.animatedImageRepetitionCount)
+                        ? Math.max(
+                            0,
+                            this.animatedImageRepetitionCount
+                                - this.animatedImageCompletedRepetitions
+                        )
+                        : Infinity;
+                    const framesUntilCompletion = Number.isFinite(remainingRepetitions)
+                        ? (this.animatedImageFrameCount - 1 - this.animatedImageFrameIndex)
+                            + remainingRepetitions * this.animatedImageFrameCount
+                        : Infinity;
+
+                    if (framesToAdvance > framesUntilCompletion) {
+                        this.animatedImageCompletedRepetitions = this.animatedImageRepetitionCount;
+                        this.animatedImageElapsed = 0;
+                        const lastFrame = this.animatedImageFrameCount - 1;
+                        if (lastFrame !== this.animatedImageFrameIndex) {
+                            void this._decodeAnimatedImageFrame(lastFrame);
+                        }
+                        return;
+                    }
+
+                    const absoluteFrame = this.animatedImageFrameIndex + framesToAdvance;
+                    const completedRepetitions = Math.floor(
+                        absoluteFrame / this.animatedImageFrameCount
+                    );
+                    this.animatedImageCompletedRepetitions += completedRepetitions;
+                    const nextFrame = absoluteFrame % this.animatedImageFrameCount;
                     void this._decodeAnimatedImageFrame(nextFrame);
                 }
             } else if (elapsed <= 0 || this.animatedImageElapsed >= 1 / 30) {
