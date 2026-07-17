@@ -335,7 +335,16 @@ export class NetworkManager {
             return true;
         }
 
-        this._emit('friend-event', { from: fromPeerId, event: eventPayload });
+        const senderPublicKey = signer
+            || (data.signed ? data.signer : null)
+            || this.getPeerById(fromPeerId)?.publicKey
+            || null;
+        if (!senderPublicKey) {
+            console.warn('[Network] Dropping friend event without an authenticated sender');
+            return true;
+        }
+
+        this._emit('friend-event', { from: fromPeerId, senderPublicKey, event: eventPayload });
         return true;
     }
 

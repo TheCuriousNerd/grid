@@ -8,6 +8,7 @@ import {
     PermissionManager
 } from '../src/modules/core/permissions/PermissionManager.js';
 import { FriendsManager } from '../src/modules/core/users/FriendsManager.js';
+import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 
 const OWNER = 'owner-public-key';
@@ -125,6 +126,31 @@ test('removing a friend is persisted, announced, and synchronized when reachable
     assert.equal(sent[0].event.event, 'remove');
     assert.ok(busEvents.some(({ event, payload }) =>
         event === 'friends:changed' && payload.publicKey === FRIEND));
+});
+
+test('remote friend removal uses the authenticated peer instead of a claimed sender', async () => {
+    const network = new NetworkManager({ modules: { get: () => null } });
+    network.peers = [{ id: 'stranger-peer', publicKey: STRANGER }];
+    let delivered = null;
+    network.on('friend-event', (payload) => { delivered = payload; });
+
+    await network._maybeHandleFriendEvent('stranger-peer', {
+        type: 'friend-event',
+        event: 'remove',
+        from: FRIEND
+    });
+    assert.equal(delivered.senderPublicKey, STRANGER);
+
+    const grid = { modules: { get: () => null, emit() {} } };
+    const friends = new FriendsManager(grid);
+    friends.friends.set(FRIEND, { publicKey: FRIEND });
+    friends.friends.set(STRANGER, { publicKey: STRANGER });
+    friends._handleFriendEvent(delivered);
+
+    assert.equal(friends.isFriend(FRIEND), true,
+        'a forged payload cannot remove an unrelated friend');
+    assert.equal(friends.isFriend(STRANGER), true,
+        'a sender mismatch is rejected without changing friend state');
 });
 
 test('signed visit access is kept as session state without becoming a durable grant', () => {
