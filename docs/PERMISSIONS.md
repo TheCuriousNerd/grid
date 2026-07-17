@@ -4,7 +4,7 @@ This document contains the implemented layer/user permission model and a much
 larger planned module-capability catalog. They are not the same enforcement
 system.
 
-## Current layer permission runtime
+## Current layer and object permission runtime
 
 `core.permissions` currently enforces actions within owner-scoped layers. It
 persists grants, revokes, access mode, visibility, whitelists, and per-user
@@ -30,6 +30,7 @@ checks are:
 ```text
 entity:view       entity:spawn       entity:modify
 entity:modify:own entity:delete      entity:delete:own
+entity:duplicate  entity:permissions
 space:view        space:modify       space:invite
 space:kick        space:restore
 layer:create      layer:delete       layer:permissions layer:join
@@ -42,9 +43,36 @@ layer permission/mode/visibility setters, whitelist helpers, session access,
 and an event emitter. Layer IDs are owner-scoped; pass an owner public key when
 querying a remote owner's layer.
 
+### Per-object mutation access
+
+Persisted world entities can narrow or extend who may edit and delete them.
+Open an object's **Properties → Access** tab to choose one of these modes:
+
+- **Inherit layer rules** — Editors can change the object; a Viewer can still
+  change an object they own.
+- **Only the object owner** — the object owner can change it at Viewer level.
+- **Layer editors** — the object owner and users with Editor or Admin layer
+  access can change it.
+- **Specific people** — the object owner and up to 64 named public keys can
+  change it at Viewer level.
+
+The layer owner always retains moderation authority. Only the object owner or
+layer owner can change the object's access policy; a named collaborator cannot
+rewrite the rule that grants their access. Cloning also requires Editor-level
+spawn rights in the destination layer, even when the user may edit the source.
+The normalized policy is stored in `entity.data.mutationAccess`, travels with
+space snapshots and live property deltas, and is preserved when the object is
+duplicated.
+
+These controls govern object mutation, not confidentiality. They do not hide
+entity metadata or revoke file bytes that have already synchronized to a peer.
+Expanded folder children are transient views of the directory's metadata and do
+not expose an independent Access tab.
+
 Current limitations:
 
-- permissions are primarily layer-centric, not a full object/file policy matrix
+- object rules cover edit/delete mutation, not object visibility, metadata
+  disclosure, file download/read policy, or a full object/file capability matrix
 - external modules run as trusted renderer JavaScript
 - module manifest permission strings are not prompted for or enforced by a
   sandbox/API proxy

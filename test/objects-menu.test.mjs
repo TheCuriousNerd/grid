@@ -682,6 +682,96 @@ test('Properties visibility buttons stay available across tabs and synchronize e
     interactions.destroy();
 });
 
+test('object Access controls persist named collaborators and remain owner-managed', (t) => {
+    const object = makeEntity('shared-cube', 'core:cube', {
+        name: 'Shared Cube',
+        owner: 'local-owner'
+    });
+    object.position = new THREE.Vector3();
+    object.rotation = new THREE.Euler();
+    object.scale = new THREE.Vector3(1, 1, 1);
+    object.mesh = new THREE.Group();
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id],
+        currentUser: { publicKey: 'local-owner' }
+    });
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(text, value) {
+        const option = harness.document.createElement('option');
+        option.textContent = text;
+        option.value = value;
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+
+    harness.modulesById.set('core.users', { api: {
+        getCurrentUser: () => ({ publicKey: 'local-owner' }),
+        getFriends: () => [{ publicKey: 'friend-key', alias: 'Taylor' }],
+        getRemoteUsers: () => []
+    } });
+    harness.modulesById.set('core.presence', { api: { getRemotePresences: () => [] } });
+    const permissionChecks = [];
+    let canManage = true;
+    harness.modulesById.set('core.permissions', { api: {
+        can(action, options) {
+            permissionChecks.push({ action, options: structuredClone(options) });
+            return action === 'entity:permissions' ? canManage : true;
+        }
+    } });
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id) => commits.push(id);
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    let pane = interactions._buildObjectAccessPane(object);
+    const mode = pane.querySelector('.entity-object-access-mode');
+    assert.equal(mode.value, 'inherit');
+    assert.equal(mode.disabled, false);
+    assert.match(pane.children[0].textContent, /does not hide object data or file bytes/);
+
+    mode.value = 'specific';
+    mode.dispatch('change');
+    assert.deepEqual(object.data.mutationAccess, { mode: 'specific', users: [] });
+    assert.deepEqual(commits, [object.id]);
+
+    pane = interactions._buildObjectAccessPane(object);
+    const known = pane.querySelector('.entity-object-access-known');
+    const key = pane.querySelector('.entity-object-access-key');
+    known.value = 'friend-key';
+    known.dispatch('change');
+    assert.equal(key.value, 'friend-key');
+    pane.querySelectorAll('button').find((button) => button.textContent === 'Add').dispatch('click');
+    assert.deepEqual(object.data.mutationAccess, {
+        mode: 'specific',
+        users: ['friend-key']
+    });
+    assert.deepEqual(commits, [object.id, object.id]);
+    assert.deepEqual(permissionChecks[0], {
+        action: 'entity:permissions',
+        options: {
+            layerId: 0,
+            targetOwnerId: 'local-owner',
+            targetAccess: { mode: 'inherit', users: [] }
+        }
+    });
+
+    const clone = interactions._cloneData(object, { x: 1, y: 0, z: 0 });
+    assert.deepEqual(clone.mutationAccess, object.data.mutationAccess,
+        'duplicates preserve the source mutation policy');
+    assert.notEqual(clone.mutationAccess, object.data.mutationAccess,
+        'the duplicate receives an independent serializable copy');
+
+    canManage = false;
+    pane = interactions._buildObjectAccessPane(object);
+    assert.equal(pane.querySelector('.entity-object-access-mode').disabled, true);
+    assert.equal(pane.querySelectorAll('button')
+        .find((button) => button.textContent === 'Remove').disabled, true);
+    assert.match(pane.children.at(-1).textContent, /Only the object owner or layer owner/);
+});
+
 test('a pinned Properties window shows unavailable state and reconnects on same-ID respawn', (t) => {
     const object = makeEntity('returning-object', 'core:cube', { name: 'Returning Object' });
     object.position = new THREE.Vector3();
@@ -1119,7 +1209,7 @@ test('Edit submenu preserves per-action permission disabled states', (t) => {
     });
     harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
     harness.modulesById.set('core.permissions', {
-        api: { can: (action) => action === 'entity:spawn' }
+        api: { can: (action) => action === 'entity:spawn' || action === 'entity:duplicate' }
     });
     const interactions = new WorldInteractions(harness.grid, harness.windowManager);
 

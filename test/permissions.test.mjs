@@ -4,8 +4,10 @@ import test from 'node:test';
 import PermissionsModule from '../src/modules/core/permissions/index.js';
 import {
     LayerVisibility,
+    ObjectMutationMode,
     PermissionLevel,
-    PermissionManager
+    PermissionManager,
+    normalizeObjectMutationAccess
 } from '../src/modules/core/permissions/PermissionManager.js';
 import { FriendsManager } from '../src/modules/core/users/FriendsManager.js';
 import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
@@ -14,6 +16,7 @@ import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 const OWNER = 'owner-public-key';
 const FRIEND = 'friend-public-key';
 const STRANGER = 'stranger-public-key';
+const COLLABORATOR = 'collaborator-public-key';
 const LAYER = 2;
 
 function createPermissionHarness() {
@@ -76,6 +79,99 @@ test('friends visibility is owner-authoritative and explicit rules override it',
     assert.equal(manager.grant(STRANGER, PermissionLevel.OWNER, LAYER), false);
     assert.equal(manager.setLayerVisibility(LAYER, 'unknown'), false);
     assert.ok(harness.saves.length >= 4);
+});
+
+test('object mutation policies narrow layer roles and grant named Viewers without widening spawn rights', async () => {
+    const harness = createPermissionHarness();
+    const manager = new PermissionManager(harness.grid);
+    await manager.init();
+    manager.setLayerVisibility(LAYER, LayerVisibility.PUBLIC);
+    assert.equal(manager.grant(STRANGER, PermissionLevel.EDITOR, LAYER), true);
+
+    const targetOwnerId = FRIEND;
+    const can = (publicKey, action, targetAccess) => manager.canUser(publicKey, action, {
+        layerId: LAYER,
+        targetOwnerId,
+        targetAccess
+    });
+
+    assert.equal(can(FRIEND, 'entity:modify', null), true,
+        'object owners retain the existing Viewer-level own-object capability');
+    assert.equal(can(STRANGER, 'entity:modify', null), true,
+        'inherit mode continues to honor layer Editors');
+    assert.equal(can(COLLABORATOR, 'entity:modify', null), false,
+        'an unrelated Viewer cannot mutate an inherited object');
+
+    const ownerOnly = { mode: ObjectMutationMode.OWNER };
+    assert.equal(can(STRANGER, 'entity:modify', ownerOnly), false,
+        'owner-only narrows an otherwise valid Editor');
+    assert.equal(can(FRIEND, 'entity:delete', ownerOnly), true);
+    assert.equal(can(OWNER, 'entity:delete', ownerOnly), true,
+        'the layer owner retains moderation authority');
+
+    const layerEditors = { mode: ObjectMutationMode.LAYER_EDITORS };
+    assert.equal(can(STRANGER, 'entity:modify', layerEditors), true);
+    assert.equal(can(COLLABORATOR, 'entity:modify', layerEditors), false);
+
+    const specific = {
+        mode: ObjectMutationMode.SPECIFIC,
+        users: [COLLABORATOR]
+    };
+    assert.equal(can(COLLABORATOR, 'entity:modify', specific), true,
+        'a named Viewer may edit this object');
+    assert.equal(can(COLLABORATOR, 'entity:delete', specific), true,
+        'a named Viewer may delete this object');
+    assert.equal(can(COLLABORATOR, 'entity:duplicate', specific), false,
+        'copying still requires layer Editor/spawn rights');
+    assert.equal(can(STRANGER, 'entity:duplicate', specific), false,
+        'an Editor not named by a specific policy cannot copy the source');
+    assert.equal(can(FRIEND, 'entity:duplicate', specific), false,
+        'object ownership alone does not grant destination spawn rights');
+    assert.equal(can(OWNER, 'entity:duplicate', specific), true);
+
+    assert.equal(can(FRIEND, 'entity:permissions', specific), true);
+    assert.equal(can(OWNER, 'entity:permissions', specific), true);
+    assert.equal(can(COLLABORATOR, 'entity:permissions', specific), false,
+        'collaborators cannot rewrite the policy that grants their access');
+    assert.equal(can(STRANGER, 'entity:permissions', layerEditors), false,
+        'layer Editors cannot rewrite object access unless they own the object');
+
+    assert.equal(manager.canUser(COLLABORATOR, 'entity:modify', {
+        layerId: LAYER,
+        targetAccess: specific
+    }), true, 'specific access remains enforceable on a legacy ownerless object');
+    assert.equal(manager.canUser(STRANGER, 'entity:modify', {
+        layerId: LAYER,
+        targetAccess: ownerOnly
+    }), false, 'owner-only on an ownerless object reserves mutation for the layer owner');
+});
+
+test('object mutation access normalization is bounded, deterministic, and rejects malformed keys', () => {
+    const users = [
+        COLLABORATOR,
+        COLLABORATOR,
+        '',
+        ' leading-space',
+        'embedded space',
+        ...Array.from({ length: 70 }, (_, index) => `valid-public-key-${index}`)
+    ];
+    const normalized = normalizeObjectMutationAccess({
+        mode: ObjectMutationMode.SPECIFIC,
+        users
+    });
+
+    assert.equal(normalized.mode, ObjectMutationMode.SPECIFIC);
+    assert.equal(normalized.users[0], COLLABORATOR);
+    assert.equal(normalized.users.length, 64);
+    assert.equal(new Set(normalized.users).size, normalized.users.length);
+    assert.deepEqual(normalizeObjectMutationAccess({ mode: 'unknown', users: [COLLABORATOR] }), {
+        mode: ObjectMutationMode.INHERIT,
+        users: []
+    });
+    assert.deepEqual(normalizeObjectMutationAccess(null), {
+        mode: ObjectMutationMode.INHERIT,
+        users: []
+    });
 });
 
 test('friendship changes revalidate every friends-only layer', async () => {

@@ -316,7 +316,8 @@ export const HELP_PAGES = [
         keywords: ['object', 'entity', 'spawn', 'cube', 'create', 'delete', 'context menu', 'select',
             'box select', 'marquee', 'multi-select', 'hierarchy', 'go to', 'transform', 'gizmo', 'snap',
             'undo', 'redo', 'duplicate', 'align', 'distribute', 'properties', 'tag', 'search', 'sort',
-            'lock', 'movement lock', 'drag lock', 'template', 'spinner', 'rotate', 'rotation speed'],
+            'lock', 'movement lock', 'drag lock', 'template', 'spinner', 'rotate', 'rotation speed',
+            'access', 'permission', 'owner', 'collaborator'],
         html: `
             <p>Everything placed in a space — cubes, files, folders, avatars, placed windows — is an
             <strong>entity</strong> with a position, rotation, and scale.</p>
@@ -358,8 +359,10 @@ export const HELP_PAGES = [
                 <li>Right-click a multi-selection to align objects on X/Y/Z, distribute three or more evenly,
                     or open <strong>Multi-Properties</strong> to change their shared toggles together. A mixed
                     checkbox means the selected objects currently use different values.</li>
-                <li><strong>Properties</strong> edits appearance, file behavior, and attached components;
-                    <strong>Get Info</strong> shows identity and ownership details.</li>
+                <li><strong>Properties</strong> edits appearance and file behavior. Its <strong>Access</strong>
+                    tab lets an object owner choose layer inheritance, owner-only editing, layer Editors, or
+                    specific collaborators; the layer owner always retains moderation. Components remain in
+                    their own tab, and <strong>Get Info</strong> shows identity and ownership details.</li>
                 <li>Properties keeps the original fixed-speed X/Y <strong>Spinner</strong> and adds a separate,
                     upright <strong>Rotate Y</strong> toggle with slider and numeric speed in degrees per second.</li>
             </ul>
@@ -368,8 +371,9 @@ export const HELP_PAGES = [
             <kbd>Ctrl</kbd>/<kbd>Cmd</kbd>+<kbd>Shift</kbd>+<kbd>Z</kbd> or <kbd>Ctrl</kbd>+<kbd>Y</kbd> redoes
             them. The history keeps up to 100 edits, including transforms, renames, duplication, deletion,
             and inventory moves.</p>
-            <p class="help-note">In shared spaces, what you can spawn, move, or delete depends on your
-            permission level for that layer — see “Spaces &amp; Layers”.</p>
+            <p class="help-note">In shared spaces, what you can spawn, move, clone, or delete depends on your
+            layer role and the object's Access policy. Object Access controls editing, not secrecy: synchronized
+            metadata and file bytes already held by a peer are not hidden or recalled.</p>
         `
     },
     {
