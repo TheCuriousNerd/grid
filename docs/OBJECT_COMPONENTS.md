@@ -794,7 +794,7 @@ and bounded startup policy as the managed file viewer.
 
 ### Particle / Effects
 
-`particle-effects` (version 3) is a Shuriken-lite CPU emitter rendered as one
+`particle-effects` (version 4) is a Shuriken-lite CPU emitter rendered as one
 point-sprite batch. Color and size use
 Tier 2 field types: **`colorOverLife`** is an alpha-aware gradient sampled per
 particle from an interpolated lookup table, **`sizeOverLife`** is a curve
@@ -819,10 +819,13 @@ pseudo-curl turbulence. **`simulationSpace: 'world'`** parents the points to
 the scene root and spawns at the emitter's world transform, so smoke trails
 detach and stay put while the object moves (`local` remains the default).
 
-**Rendering**: `blending` picks normal or additive. World file-image planes
-render early and write depth for visible texels, so per-fragment depth rather
-than emitter-origin sorting decides which image/particle surface is in front
-without forcing particles above unrelated transparent signs. An optional image
+**Rendering**: `blending` picks normal alpha, additive glow, subtractive
+darkening, or multiply tinting. Subtractive and multiply fold particle alpha
+into their color factors so soft sprite edges, alpha gradients, and lifetime
+fades remain gradual. World file-image planes render early and write depth for
+visible texels, so per-fragment depth rather than emitter-origin sorting
+decides which image/particle surface is in front without forcing particles
+above unrelated transparent signs. An optional image
 **`texture`** replaces the procedural soft disc (sRGB, loaded through the
 component asset pipeline so P2P transfer and blob GC keep working);
 `tilesX`/`tilesY` (1–16) turn it into a flipbook whose frame is computed
@@ -836,7 +839,7 @@ accepts `args.count`), and `prewarm` to start fully populated. The `start`,
 `stop`, `burst`, and `reset` actions stay composable with the no-code logic
 components.
 
-Version 3 adds an authorable per-emitter random **seed**, **playback speed**
+Version 3 added an authorable per-emitter random **seed**, **playback speed**
 (0 freezes advancement), and Fixed 60 Hz or legacy Per Frame simulation.
 Fixed stepping makes a seeded effect reproduce the same particle state when
 the same simulated time and action schedule arrive in different render-frame
@@ -849,7 +852,12 @@ also exposes Restart, Pause, Resume, and Burst controls. Pause and playback
 speed 0 keep rebasing emitter motion so frozen movement does not create a
 catch-up trail, but preserve any fractional distance threshold already earned.
 Existing v2 saves migrate to Per Frame timing so their integration behavior
-does not silently change; newly created v3 emitters default to Fixed 60 Hz.
+does not silently change; version 3 made Fixed 60 Hz the default for new
+emitters.
+
+Version 4 expands the persisted blending enum with alpha-aware subtractive and
+multiply modes. Existing normal and additive effects migrate without changing
+their authored properties or appearance.
 
 Prewarm in Fixed mode uses exact 60 Hz steps when a lifetime fits within the
 240-step cap (up to four seconds). Legacy Per Frame mode keeps its previous

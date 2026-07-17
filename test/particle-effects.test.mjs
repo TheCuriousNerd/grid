@@ -6,6 +6,7 @@ import {
     FIXED_SIMULATION_STEP,
     MAX_PARTICLE_COUNT,
     MAX_PARTICLE_SEED,
+    PARTICLE_BLENDING_OPTIONS,
     ParticleEffectsComponentRuntime,
     buildParticleColorLUT,
     createParticleEffectsComponentDefinition,
@@ -22,7 +23,7 @@ function makeComponent(properties, id = 'particles-1') {
     return {
         id,
         type: 'particle-effects',
-        version: 3,
+        version: 4,
         enabled: true,
         properties: {
             ...createParticleEffectsComponentDefinition().defaultProperties,
@@ -108,7 +109,7 @@ function registryWithParticles() {
     return registry;
 }
 
-test('v1 components migrate through v2 to v3 preserving mapped values and identity', () => {
+test('v1 components migrate through v4 preserving mapped values and identity', () => {
     const registry = registryWithParticles();
     const legacy = {
         id: 'legacy-particles',
@@ -144,7 +145,7 @@ test('v1 components migrate through v2 to v3 preserving mapped values and identi
     const component = prepared.component;
     assert.equal(component.id, 'legacy-particles');
     assert.equal(component.type, 'particle-effects');
-    assert.equal(component.version, 3);
+    assert.equal(component.version, 4);
     assert.deepEqual(component.properties.colorOverLife, [
         { t: 0, color: '#11223344' },
         { t: 1, color: '#aabbcc' }
@@ -173,7 +174,7 @@ test('v1 components migrate through v2 to v3 preserving mapped values and identi
     assert.ok(component.properties.seed >= 0 && component.properties.seed <= MAX_PARTICLE_SEED);
 });
 
-test('v2 migration preserves legacy frame timing while v3 defaults use fixed timing', () => {
+test('v2 migration preserves legacy frame timing while current defaults use fixed timing', () => {
     const registry = registryWithParticles();
     const prepared = registry.prepare({
         id: 'v2-particles',
@@ -193,7 +194,7 @@ test('v2 migration preserves legacy frame timing while v3 defaults use fixed tim
     }, 'object');
 
     assert.deepEqual(prepared.errors, []);
-    assert.equal(prepared.component.version, 3);
+    assert.equal(prepared.component.version, 4);
     assert.equal(prepared.component.properties.rate, 37);
     assert.equal(prepared.component.properties.maxParticles, 91);
     assert.equal(prepared.component.properties.simulationSpace, 'world');
@@ -202,6 +203,23 @@ test('v2 migration preserves legacy frame timing while v3 defaults use fixed tim
     assert.equal(prepared.component.properties.playbackSpeed, 1);
     assert.equal(prepared.component.properties.rateOverDistance, 0);
     assert.equal(registry.create('particle-effects').properties.simulationMode, 'fixed');
+});
+
+test('v3 blending values migrate to v4 without changing their look', () => {
+    const registry = registryWithParticles();
+    for (const blending of ['normal', 'additive']) {
+        const prepared = registry.prepare({
+            id: `v3-${blending}`,
+            type: 'particle-effects',
+            version: 3,
+            enabled: true,
+            properties: { blending }
+        }, 'object');
+        assert.equal(prepared.migrated, true);
+        assert.deepEqual(prepared.errors, []);
+        assert.equal(prepared.component.version, 4);
+        assert.equal(prepared.component.properties.blending, blending);
+    }
 });
 
 test('migrated configuration reproduces the legacy color, size, and fade math', () => {
@@ -561,6 +579,44 @@ test('rotation, blending, damping, and noise properties drive the simulation', (
     noisy.runtime.destroy();
 });
 
+test('particle blending modes map to Three with alpha-aware darkening modes', () => {
+    const expected = [
+        ['normal', THREE.NormalBlending, 0],
+        ['additive', THREE.AdditiveBlending, 0],
+        ['subtractive', THREE.SubtractiveBlending, 1],
+        ['multiply', THREE.MultiplyBlending, 2]
+    ];
+    assert.deepEqual(
+        PARTICLE_BLENDING_OPTIONS.map((option) => option.value),
+        expected.map(([value]) => value)
+    );
+
+    const { runtime, harness, component } = makeRuntime({});
+    let previous = component;
+    for (const [value, threeBlending, shaderColorMode] of expected) {
+        const next = makeComponent({ ...previous.properties, blending: value }, component.id);
+        harness.setComponent(next);
+        runtime.update(next, JSON.stringify(previous));
+        assert.equal(runtime.material.blending, threeBlending, `${value} uses its Three mode`);
+        assert.equal(runtime.material.uniforms.uBlendColorMode.value, shaderColorMode,
+            `${value} uses its alpha-aware shader color mode`);
+        previous = next;
+    }
+    assert.match(
+        runtime.material.fragmentShader,
+        /mix\(vec3\(1\.0\), particleColor\.rgb, particleColor\.a\)/,
+        'multiply folds particle alpha into the destination color factor'
+    );
+    assert.match(runtime.material.fragmentShader, /particleColor\.rgb \*= particleColor\.a/,
+        'subtractive folds particle alpha into the destination color factor');
+    assert.match(runtime.material.fragmentShader, /particleColor\.a = 1\.0/,
+        'multiply preserves the destination framebuffer alpha');
+    runtime.destroy();
+
+    assert.equal(resolveParticleEmitterConfig({ blending: 'multiply' }).blending, 'multiply');
+    assert.equal(resolveParticleEmitterConfig({ blending: 'not-a-mode' }).blending, 'normal');
+});
+
 test('fade-out toggle controls the legacy alpha multiply', () => {
     const fading = makeRuntime({
         colorOverLife: [{ t: 0, color: '#ffffff' }, { t: 1, color: '#ffffff' }],
@@ -881,12 +937,22 @@ test('schema accepts its own defaults and every emitter shape', () => {
     const definition = createParticleEffectsComponentDefinition();
     const component = registry.create('particle-effects');
     assert.deepEqual(registry.validate(component, 'object'), []);
-    assert.equal(component.version, 3);
+    assert.equal(component.version, 4);
     for (const option of definition.propertySchema.shape.options) {
         const shaped = registry.create('particle-effects', { shape: option.value });
         assert.deepEqual(registry.validate(shaped, 'object'), [],
             `defaults remain valid for the '${option.value}' shape`);
     }
+    assert.deepEqual(definition.propertySchema.blending.options, PARTICLE_BLENDING_OPTIONS);
+    for (const option of definition.propertySchema.blending.options) {
+        const blended = registry.create('particle-effects', { blending: option.value });
+        assert.deepEqual(registry.validate(blended, 'object'), [],
+            `defaults remain valid for the '${option.value}' blending mode`);
+    }
+    assert.throws(
+        () => registry.create('particle-effects', { blending: 'not-a-mode' }),
+        /Blending has an unsupported value/
+    );
     assert.equal(definition.propertySchema.maxParticles.max, MAX_PARTICLE_COUNT);
     assert.equal(MAX_PARTICLE_COUNT, 5000);
     assert.equal(definition.defaultProperties.maxParticles, 256);

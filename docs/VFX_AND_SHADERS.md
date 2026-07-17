@@ -4,7 +4,7 @@ Grid currently exposes three related but deliberately separate systems:
 
 | System | Serialized host | Runtime owner | Current scope |
 |---|---|---|---|
-| `particle-effects` v3 | Object component | Component runtime | One CPU emitter rendered as one point-sprite batch |
+| `particle-effects` v4 | Object component | Component runtime | One CPU emitter rendered as one point-sprite batch |
 | `material-surface` v2 | Object component | Component runtime wrapping authored materials | PBR-preserving fragment statements on the object's mesh materials |
 | `space-camera-effects` v1 | Space component | `core.scene` `PostProcessManager` | One color-only full-screen pass for the active local camera |
 
@@ -14,7 +14,7 @@ lifecycle ownership, and they are not yet a Unity VFX Graph, Shuriken module
 stack, Unreal Niagara system, or general post-processing graph. The remaining
 work is tracked in `docs/COMPONENT_ROADMAP.md`.
 
-## Particle / Effects v3
+## Particle / Effects v4
 
 The emitter simulation remains CPU-side. A runtime owns its particle pool,
 typed geometry buffers, shader material, optional texture reference, and all
@@ -72,8 +72,10 @@ catch-up queue. The ordinary `maxParticles` capacity still applies.
 
 All live particles in one component use one `THREE.Points` object and one
 shader material. It supports a procedural soft disc or one image/flipbook,
-normal or additive blending, gradient color, curve size, sprite rotation, and
-local or world simulation. It does not provide mesh particles, ribbons,
+normal, additive, subtractive, or multiply blending, gradient color, curve
+size, sprite rotation, and local or world simulation. Multiply and subtractive
+fold particle alpha into their color factors so soft edges and fades remain
+gradual. It does not provide mesh particles, ribbons,
 stretched billboards, soft-particle depth fades, collision, events,
 sub-emitters, GPU simulation, or engine-wide LOD/budget arbitration.
 

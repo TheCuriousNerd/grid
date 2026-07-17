@@ -71,7 +71,8 @@ migrations.
 
 ## Tier 3 — Particles overhaul (Shuriken-lite)
 
-- [x] Blending mode enum (normal/additive) — the sparks/glow look
+- [x] Blending mode enum (normal/additive/subtractive/multiply) for glow,
+      darkening, and tint effects with alpha-aware soft edges
 - [x] Texture sprites + flipbook (texture sheet) animation
 - [x] Emitter shapes: sphere, hemisphere, box, circle, cone-with-radius (+ arc)
 - [x] World-space simulation toggle (smoke trails detach from moving objects)
