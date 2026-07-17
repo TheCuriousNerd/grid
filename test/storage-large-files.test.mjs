@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import syncFs from 'node:fs';
 import http from 'node:http';
 import fs from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -1321,6 +1322,68 @@ test('native missing-file recovery recursively repairs references without exposi
     assert.equal((await json(await fetch(`${base}/blob/${second.hash}/status`))).available, true);
     assert.equal((await json(await fetch(
         `${base}/blob/${sha256(unknownSizeBytes)}/status`))).available, true);
+});
+
+test('server shutdown cancels recovery before the final catalog commit', async (t) => {
+    const container = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-recovery-shutdown-'));
+    const dataDir = path.join(container, 'grid-data');
+    const searchRoot = path.join(container, 'search');
+    await fs.mkdir(searchRoot, { recursive: true });
+    const canonicalSearchRoot = await fs.realpath(searchRoot);
+
+    const bytes = Buffer.from('match staged while directory close is pending');
+    const hash = sha256(bytes);
+    await fs.writeFile(path.join(searchRoot, 'match.bin'), bytes);
+
+    let first = await startServer(33500 + (process.pid % 1000), dataDir);
+    let replacement = null;
+    const originalOpendir = syncFs.promises.opendir;
+    let signalDirectoryClose;
+    const directoryCloseStarted = new Promise((resolve) => { signalDirectoryClose = resolve; });
+    let releaseDirectoryClose;
+    const directoryCloseGate = new Promise((resolve) => { releaseDirectoryClose = resolve; });
+    syncFs.promises.opendir = async (...args) => {
+        const directory = await originalOpendir(...args);
+        if (path.resolve(args[0]) !== canonicalSearchRoot) return directory;
+        return {
+            [Symbol.asyncIterator]() {
+                return directory[Symbol.asyncIterator]();
+            },
+            async close() {
+                signalDirectoryClose();
+                await directoryCloseGate;
+                try { await directory.close(); } catch { /* for-await already closed it */ }
+            }
+        };
+    };
+    t.after(async () => {
+        releaseDirectoryClose();
+        syncFs.promises.opendir = originalOpendir;
+        await closeStartedServer(first);
+        await closeStartedServer(replacement);
+        await fs.rm(container, { recursive: true, force: true });
+    });
+
+    const launched = first.startMissingFileSearch(searchRoot, [{ hash, size: bytes.length }]);
+    await Promise.race([
+        directoryCloseStarted,
+        new Promise((_, reject) => setTimeout(() => reject(
+            new Error('Timed out waiting for recovery directory close')), 5000))
+    ]);
+
+    await closeStartedServer(first);
+    first = null;
+    replacement = await startServer(33600 + (process.pid % 1000), dataDir);
+    releaseDirectoryClose();
+
+    const cancelled = await launched.done;
+    assert.equal(cancelled.state, 'cancelled');
+    assert.equal(cancelled.matchedCount, 0);
+    assert.equal(cancelled.remainingCount, 1);
+
+    const catalog = JSON.parse(
+        await fs.readFile(path.join(dataDir, 'blob_references.json'), 'utf8'));
+    assert.equal(catalog.references[hash], undefined);
 });
 
 test('missing-file recovery validates scope, skips backend data, and cancels safely', async (t) => {

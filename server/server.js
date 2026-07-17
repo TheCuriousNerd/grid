@@ -1625,6 +1625,7 @@ function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLoc
                 }
             }
 
+            if (job.controller.signal.aborted || referenceStateStopped) throw recoveryAbortError();
             commitRecoveryReferences(job);
             job.state = 'complete';
             job.error = null;
