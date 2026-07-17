@@ -773,10 +773,12 @@ object surface. File sources use content-addressed component asset references;
 images and PDFs become owned textures, while video adds autoplay, loop, mute,
 volume, speed, and generic playback actions. Contain, cover, and stretch fit
 modes share authored size, local position/rotation, opacity, background color,
-double-sided controls, plus an optional **Replace base visual** toggle. Still
-images are downsampled to a 2048-pixel maximum dimension before GPU upload and
-skip mipmap generation so large source files do not consume unbounded world
-texture memory.
+double-sided controls, optional bezel visibility, image/media alpha
+transparency, plus an optional **Replace base visual** toggle. Enabling
+transparency hides the bezel backing so transparent pixels reveal the world;
+the separate opacity control still fades the whole screen. Still images are
+downsampled to a 2048-pixel maximum dimension before GPU upload and skip mipmap
+generation so large source files do not consume unbounded world texture memory.
 
 Video screens expose a live elapsed/total-time progress control in their
 expanded component card and can seek without persisting playback position.

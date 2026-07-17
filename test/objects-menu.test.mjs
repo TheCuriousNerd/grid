@@ -559,8 +559,11 @@ test('open Properties windows refresh movement lock changes from menus and peers
     const interactions = new WorldInteractions(harness.grid, harness.windowManager);
     interactions.init();
     const win = interactions._showProperties(object, 20, 30);
-    const lockInput = () => win.content.querySelectorAll('input').find((input) =>
-        input.title.startsWith('Prevent direct click-and-drag movement'));
+    const lockInput = () => win.content.querySelector('.entity-properties-movement-lock-toggle');
+    assert.equal(win.content.children[0].contains(lockInput()), true,
+        'movement lock stays in the top tools beside object visibility');
+    assert.equal(win.content.children[2].querySelector('.entity-properties-movement-lock-toggle'), null,
+        'movement lock is no longer buried in the Properties tab fields');
     assert.equal(lockInput()?.checked, false);
 
     interactions._onEntityRightClick({
@@ -584,7 +587,7 @@ test('open Properties windows refresh movement lock changes from menus and peers
     interactions.destroy();
 });
 
-test('Properties visibility buttons stay available across tabs and synchronize every copy', async (t) => {
+test('Properties top controls stay available across tabs and synchronize every copy', async (t) => {
     const object = makeEntity('visibility-object', 'core:cube', {
         name: 'Visibility Object',
         owner: 'local-user'
@@ -624,6 +627,8 @@ test('Properties visibility buttons stay available across tabs and synchronize e
     const primary = createInspector('Properties');
     const duplicate = createInspector('Info');
     const button = (win) => win.content.querySelector('.entity-properties-visibility-toggle');
+    const movementLock = (win) =>
+        win.content.querySelector('.entity-properties-movement-lock-toggle');
 
     assert.equal(button(primary).textContent, '👁 Hide object');
     assert.equal(button(primary).dataset.visible, 'true');
@@ -632,7 +637,17 @@ test('Properties visibility buttons stay available across tabs and synchronize e
     duplicate.setTab('Components');
     assert.equal(button(duplicate).textContent, '👁 Hide object',
         'the visibility control stays outside the active tab pane');
+    assert.equal(movementLock(duplicate).checked, false,
+        'the movement lock stays outside the active tab pane');
     duplicate.setTab('Info');
+
+    movementLock(primary).checked = true;
+    movementLock(primary).dispatch('change');
+    assert.equal(object.data.movementLocked, true);
+    assert.equal(movementLock(primary).checked, true);
+    assert.equal(movementLock(duplicate).checked, true,
+        'movement lock changes synchronize every open inspector');
+    commits.length = 0;
 
     button(primary).dispatch('click');
     assert.equal(object.data.visible, false);
@@ -3080,33 +3095,30 @@ test('Properties keeps legacy Spinner separate from authored Y-axis rotation', (
     const row = (label) => pane.children.find(
         (candidate) => candidate.children[0]?.textContent === label);
     const spinnerRow = row('Spinner');
-    const movementLockRow = row('Lock movement');
     const rotateRow = row('Rotate Y');
     const speedRow = row('Y speed');
     assert.ok(spinnerRow);
-    assert.ok(movementLockRow);
+    assert.equal(row('Lock movement'), undefined,
+        'movement lock is rendered in the Properties window header tools');
     assert.ok(rotateRow);
     assert.ok(speedRow);
     assert.equal(spinnerRow.children[1].checked, true);
-    assert.equal(movementLockRow.children[1].checked, false);
     assert.equal(rotateRow.children[1].checked, false);
     assert.equal(speedRow.children[1].value, '45');
     assert.equal(speedRow.children[2].value, '45');
 
     spinnerRow.children[1].checked = false;
     spinnerRow.children[1].dispatch('change');
-    movementLockRow.children[1].checked = true;
-    movementLockRow.children[1].dispatch('change');
     rotateRow.children[1].checked = true;
     rotateRow.children[1].dispatch('change');
     speedRow.children[2].value = '120';
     speedRow.children[2].dispatch('change');
 
     assert.equal(entity.data.animate, false);
-    assert.equal(entity.data.movementLocked, true);
+    assert.equal(entity.data.movementLocked, undefined);
     assert.equal(entity.data.rotate, true);
     assert.equal(entity.data.rotationSpeed, 120);
-    assert.equal(commits, 4);
+    assert.equal(commits, 3);
 });
 
 test('movement lock persists through transient folder metadata', (t) => {

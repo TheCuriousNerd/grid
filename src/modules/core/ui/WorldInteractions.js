@@ -2547,7 +2547,8 @@ export class WorldInteractions {
             // attached capabilities remain independently organized below it.
             const tools = document.createElement('div');
             tools.style.cssText =
-                'display:flex;justify-content:flex-end;align-items:center;margin-bottom:6px;';
+                'display:flex;justify-content:flex-end;align-items:center;gap:6px;flex-wrap:wrap;' +
+                'margin-bottom:6px;';
             const visibilityButton = document.createElement('button');
             const isVisible = entity.data?.visible !== false;
             const canModify = this._canLocally(
@@ -2572,7 +2573,39 @@ export class WorldInteractions {
             visibilityButton.addEventListener('click', () => {
                 this._setSharedToggleForEntities([entity.id], 'visible', !isVisible);
             });
-            tools.appendChild(visibilityButton);
+
+            const movementLocked = entity.data?.movementLocked === true;
+            const movementLockControl = document.createElement('label');
+            movementLockControl.className = 'entity-properties-movement-lock-control';
+            movementLockControl.dataset.locked = String(movementLocked);
+            movementLockControl.style.cssText =
+                'display:inline-flex;align-items:center;gap:5px;min-height:27px;padding:3px 9px;' +
+                'box-sizing:border-box;border-radius:5px;font:inherit;' +
+                `border:1px solid ${movementLocked ? '#818cf8' : '#4b5563'};` +
+                `background:${movementLocked ? 'rgba(99,102,241,.2)' : 'rgba(255,255,255,.04)'};` +
+                `color:${movementLocked ? '#c7d2fe' : '#cbd5e1'};` +
+                `cursor:${canModify ? 'pointer' : 'not-allowed'};` +
+                `opacity:${canModify ? '1' : '.5'};`;
+            const movementLockBox = document.createElement('input');
+            movementLockBox.className = 'entity-properties-movement-lock-toggle';
+            movementLockBox.type = 'checkbox';
+            movementLockBox.checked = movementLocked;
+            movementLockBox.disabled = !canModify;
+            movementLockBox.style.cssText = 'margin:0;accent-color:#818cf8;cursor:inherit;';
+            movementLockBox.setAttribute(
+                'aria-label',
+                `${movementLocked ? 'Unlock' : 'Lock'} movement for ${this._propertiesWindowTitle(entity).replace('Properties — ', '')}`
+            );
+            movementLockBox.title = canModify
+                ? 'Prevent direct click-and-drag movement; Move and Transform tools remain available'
+                : 'You do not have permission to change this object';
+            movementLockBox.addEventListener('change', () => {
+                this._setEntityMovementLocked(entity, movementLockBox.checked);
+            });
+            const movementLockLabel = document.createElement('span');
+            movementLockLabel.textContent = 'Lock movement';
+            movementLockControl.append(movementLockBox, movementLockLabel);
+            tools.append(visibilityButton, movementLockControl);
 
             const tabBar = document.createElement('div');
             tabBar.style.cssText = 'display:flex;gap:2px;margin-bottom:10px;border-bottom:1px solid #444;';
@@ -2967,12 +3000,12 @@ export class WorldInteractions {
                 entity,
                 reason: 'movement-lock'
             });
-            if (refresh) this._refreshPropertiesWindows(entity.id, 'Properties');
+            if (refresh) this._refreshPropertiesWindows(entity.id);
             return true;
         }
 
         this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
-        if (refresh) this._refreshPropertiesWindows(entity.id, 'Properties');
+        if (refresh) this._refreshPropertiesWindows(entity.id);
         return true;
     }
 
@@ -3504,21 +3537,6 @@ export class WorldInteractions {
             });
             addRow('Name tag', tagBox);
         }
-
-        // Protect deliberate layouts from accidental pickup/carry dragging.
-        // Explicit editing tools remain available so a locked object can
-        // always be repositioned without first unlocking it.
-        const movementLockBox = document.createElement('input');
-        movementLockBox.type = 'checkbox';
-        movementLockBox.checked = entity.data.movementLocked === true;
-        movementLockBox.disabled = !canModify;
-        movementLockBox.style.cursor = 'pointer';
-        movementLockBox.title =
-            'Prevent direct click-and-drag movement; Move and Transform tools remain available';
-        movementLockBox.addEventListener('change', () => {
-            this._setEntityMovementLocked(entity, movementLockBox.checked, { refresh: false });
-        });
-        addRow('Lock movement', movementLockBox);
 
         // Original fixed-speed X+Y tumble, preserved for existing objects.
         const spinnerBox = document.createElement('input');

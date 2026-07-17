@@ -1220,7 +1220,7 @@ export class FileEntity extends Entity {
     }
 
     _buildMediaControls(group, { width, y, z }) {
-        const volumeOptions = this.mediaKind === 'video'
+        const volumeOptions = this.mediaKind === 'video' || this.mediaKind === 'audio'
             ? {
                 initialVolume: this.globalPlaybackVolume(),
                 onVolume: (volume) => this.setGlobalPlaybackVolume(volume),
@@ -1240,17 +1240,22 @@ export class FileEntity extends Entity {
         this.applyMediaControlsVisibility();
     }
 
-    // Live file entities survive a core.files reload. Rebuild only an older
-    // video bar that predates the sound control; subsequent reloads keep the
+    // Live file entities survive a core.files reload. Rebuild an older media
+    // bar that predates its sound control; subsequent reloads keep the
     // already-current controls and their shared volume display.
     refreshMediaControls() {
-        if (this.mediaKind !== 'video' || !this.mediaControls
+        const layout = this.mediaKind === 'video'
+            ? { width: 0.94, y: -0.375, z: 0.01 }
+            : this.mediaKind === 'audio'
+                ? { width: 0.62, y: 0.02, z: 0.36 }
+                : null;
+        if (!layout || !this.mediaControls
             || this.mediaControls.hasVolumeControl === true) return false;
         const parent = this.mediaControls.group?.parent;
         if (!parent) return false;
         this.mediaControls.dispose();
         this.mediaControls = null;
-        this._buildMediaControls(parent, { width: 0.94, y: -0.375, z: 0.01 });
+        this._buildMediaControls(parent, layout);
         return true;
     }
 

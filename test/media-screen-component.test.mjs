@@ -283,6 +283,14 @@ test('media screen exposes playback and reload actions for generic triggers', ()
     assert.equal(definition.type, 'media-screen');
     assert.equal(definition.allowMultiple, true);
     assert.equal(definition.defaultProperties.replaceBaseVisual, false);
+    assert.equal(definition.defaultProperties.showBezel, true);
+    assert.equal(definition.defaultProperties.enableTransparency, false);
+    assert.equal(definition.propertySchema.showBezel.label, 'Show bezel');
+    assert.equal(definition.propertySchema.enableTransparency.label, 'Enable transparency');
+    assert.deepEqual(
+        definition.propertySchema.enableTransparency.visibleWhen,
+        { property: 'sourceMode', equals: 'asset' }
+    );
     assert.equal(definition.propertySchema.replaceBaseVisual.label, 'Replace base visual');
     assert.deepEqual(
         Object.keys(definition.actions),
@@ -577,6 +585,57 @@ test('media screen builds and disposes an empty authored surface without leaking
         assert.equal(geometry.attributes.position.array.length > 0, true);
     } finally {
         globalThis.document = previousDocument;
+    }
+});
+
+test('media screen bezel and asset alpha transparency update without rebuilding', async () => {
+    const previousDocument = globalThis.document;
+    globalThis.document = {};
+    const definition = createMediaScreenComponentDefinition();
+    const component = {
+        id: 'transparent-screen',
+        properties: { ...definition.defaultProperties }
+    };
+    const runtime = new MediaScreenComponentRuntime({
+        object: { id: 'transparent-host', mesh: new THREE.Group() },
+        getComponent: () => component,
+        setStatus() {},
+        grid: { modules: { get: () => null } },
+        releaseAsset() {}
+    });
+    try {
+        await runtime.start();
+        runtime._installTexture(new THREE.Texture(), 1, 1);
+        assert.equal(runtime.backing.visible, true);
+        assert.equal(runtime.contentMaterial.transparent, false);
+        assert.equal(runtime.contentMaterial.depthWrite, true);
+
+        let previousSnapshot = JSON.stringify(component);
+        component.properties.showBezel = false;
+        await runtime.update(component, previousSnapshot);
+        assert.equal(runtime.backing.visible, false, 'the bezel can be hidden independently');
+        assert.equal(runtime.contentMaterial.transparent, false);
+
+        previousSnapshot = JSON.stringify(component);
+        component.properties.showBezel = true;
+        component.properties.enableTransparency = true;
+        await runtime.update(component, previousSnapshot);
+        assert.equal(runtime.backing.visible, false,
+            'alpha-aware media cannot retain an opaque backing behind transparent pixels');
+        assert.equal(runtime.contentMaterial.transparent, true,
+            'the texture alpha channel participates in blending');
+        assert.equal(runtime.contentMaterial.depthWrite, false);
+
+        previousSnapshot = JSON.stringify(component);
+        component.properties.enableTransparency = false;
+        await runtime.update(component, previousSnapshot);
+        assert.equal(runtime.backing.visible, true);
+        assert.equal(runtime.contentMaterial.transparent, false);
+        assert.equal(runtime.contentMaterial.depthWrite, true);
+    } finally {
+        await runtime.destroy();
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
     }
 });
 
