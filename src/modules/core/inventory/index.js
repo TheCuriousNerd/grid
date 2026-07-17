@@ -40,6 +40,8 @@ export default {
         this.api.toggle = this.api.toggle.bind(this);
         this.api.open = this.api.open.bind(this);
         this.api.captureEntities = this.api.captureEntities.bind(this);
+        this.api.addFile = this.api.addFile.bind(this);
+        this.api.readFiles = this.api.readFiles.bind(this);
         this.api.placeInWorld = this.api.placeInWorld.bind(this);
         this.api.getItems = this.api.getItems.bind(this);
         this.api.search = this.api.search.bind(this);
@@ -89,6 +91,14 @@ export default {
         // history stack).
         async captureEntities(entityIds, path = []) {
             return await this.manager?.captureEntities(entityIds, path);
+        },
+
+        async addFile(file, path = []) {
+            return await this.manager?.addFile(file, path);
+        },
+
+        async readFiles(records = []) {
+            return await this.manager?.readFiles(records) || [];
         },
 
         // Spawn inventory items into the world; removes them from the

@@ -5,6 +5,15 @@ import {
     reconcileEntityPersistenceTransform
 } from '../entities/Entity.js';
 import { normalizeObjectMutationAccess } from '../permissions/PermissionManager.js';
+import {
+    WORLD_SAVE_FILE_EXTENSION,
+    WORLD_SAVE_FILE_FORMAT,
+    WORLD_SAVE_FILE_MAX_BYTES,
+    WORLD_SAVE_FILE_MIME,
+    WORLD_SAVE_FILE_VERSION,
+    isWorldSaveFileMeta,
+    worldSaveFilename
+} from './WorldSaveFile.js';
 
 // Special layer IDs.
 const PLAZA_LAYER = -1;
@@ -605,6 +614,133 @@ export class SpaceManager {
                 objectCount: save.snapshot?.entities?.length || 0
             }))
             .sort((a, b) => b.createdAt - a.createdAt);
+    }
+
+    exportWorldSave(saveId) {
+        const save = this.worldSaves.find((entry) => entry.id === saveId);
+        if (!save) return null;
+
+        const portableSave = this._cloneJSON({
+            name: save.name,
+            createdAt: save.createdAt,
+            source: save.source || null,
+            snapshot: save.snapshot
+        });
+        return {
+            name: worldSaveFilename(save.name),
+            mimeType: WORLD_SAVE_FILE_MIME,
+            lastModified: save.createdAt,
+            text: JSON.stringify({
+                format: WORLD_SAVE_FILE_FORMAT,
+                version: WORLD_SAVE_FILE_VERSION,
+                exportedAt: Date.now(),
+                save: portableSave
+            })
+        };
+    }
+
+    async importWorldSaveFile(file, meta = {}) {
+        if (!this._acceptingWorldSaveOperations) return null;
+        const fileMeta = {
+            name: meta?.name || file?.name || '',
+            mimeType: meta?.mimeType || file?.type || ''
+        };
+        if (!isWorldSaveFileMeta(fileMeta)) {
+            throw new Error(`World save files must end in ${WORLD_SAVE_FILE_EXTENSION}`);
+        }
+
+        const declaredSize = typeof file === 'string'
+            ? new Blob([file]).size
+            : Number(file?.size);
+        if (Number.isFinite(declaredSize) && declaredSize > WORLD_SAVE_FILE_MAX_BYTES) {
+            throw new Error('World save file is too large');
+        }
+        const text = typeof file === 'string'
+            ? file
+            : await file?.text?.();
+        if (typeof text !== 'string') throw new Error('World save file bytes are unavailable');
+        if (new Blob([text]).size > WORLD_SAVE_FILE_MAX_BYTES) {
+            throw new Error('World save file is too large');
+        }
+
+        let envelope;
+        try {
+            envelope = JSON.parse(text);
+        } catch {
+            throw new Error('World save file is not valid JSON');
+        }
+        const imported = this._normalizeImportedWorldSave(envelope, fileMeta.name);
+        if (!imported) throw new Error('World save file is malformed or incompatible');
+
+        return await this._queueWorldSaveMutation(async () => {
+            if (!this._acceptingWorldSaveOperations) return null;
+            this.worldSaves.push(imported);
+            try {
+                await this._persistWorldSaves();
+            } catch (error) {
+                this.worldSaves = this.worldSaves.filter((save) => save.id !== imported.id);
+                throw error;
+            }
+
+            this.grid.modules.emit('world-save:imported', { id: imported.id });
+            return this.listWorldSaves().find((save) => save.id === imported.id) || null;
+        });
+    }
+
+    _normalizeImportedWorldSave(envelope, fallbackFilename = '') {
+        if (!envelope || envelope.format !== WORLD_SAVE_FILE_FORMAT
+            || envelope.version !== WORLD_SAVE_FILE_VERSION
+            || !envelope.save || typeof envelope.save !== 'object'
+            || Array.isArray(envelope.save)) return null;
+
+        const raw = envelope.save;
+        const snapshot = raw.snapshot;
+        if (!snapshot || snapshot.version !== WORLD_SNAPSHOT_VERSION
+            || !Array.isArray(snapshot.entities)
+            || (snapshot.components !== undefined && !Array.isArray(snapshot.components))) {
+            return null;
+        }
+
+        const seen = new Set();
+        for (const entity of snapshot.entities) {
+            const id = entity?.id || entity?.data?.id;
+            if (!entity || typeof entity.type !== 'string' || !entity.type
+                || entity.type.length > 256
+                || !entity.data || typeof entity.data !== 'object' || Array.isArray(entity.data)
+                || typeof id !== 'string' || !id || id.length > 512 || seen.has(id)
+                || entity.type === 'core:avatar' || entity.data.transient === true) {
+                return null;
+            }
+            seen.add(id);
+        }
+
+        let clonedSnapshot;
+        let source = null;
+        try {
+            clonedSnapshot = this._cloneJSON({
+                version: WORLD_SNAPSHOT_VERSION,
+                components: snapshot.components || [],
+                entities: snapshot.entities
+            });
+            if (raw.source && typeof raw.source === 'object' && !Array.isArray(raw.source)) {
+                source = this._cloneJSON(raw.source);
+            }
+        } catch {
+            return null;
+        }
+
+        const fallback = String(fallbackFilename || '')
+            .replace(new RegExp(`${WORLD_SAVE_FILE_EXTENSION.replace('.', '\\.')}$`, 'i'), '');
+        const name = String(raw.name || fallback || 'Imported World Save')
+            .trim()
+            .slice(0, 80) || 'Imported World Save';
+        return {
+            id: crypto.randomUUID(),
+            name,
+            createdAt: Date.now(),
+            source,
+            snapshot: clonedSnapshot
+        };
     }
 
     // A restore is deliberately stricter than space:modify: admins can edit

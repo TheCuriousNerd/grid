@@ -33,12 +33,54 @@ test('OS file drop handling ignores every GRID-internal drag type', () => {
     for (const type of [
         'application/x-grid-inventory',
         'application/x-grid-local-file',
+        'application/x-grid-world-save',
         'application/x-grid-module',
         'application/x-grid-component',
         'application/x-grid-object-hierarchy'
     ]) {
         assert.equal(isGridInternalDrag(event(['text/plain', type])), true, type);
     }
+});
+
+test('generated portable files can be stored without spawning a world entity', async (t) => {
+    const storage = makeStorage();
+    const hash = 'a'.repeat(64);
+    const storedCalls = [];
+    storage.api.storeBlob = async (file, meta) => {
+        storedCalls.push({ file, meta });
+        return { hash, size: file.size, storageKind: 'copy' };
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+
+    const file = new Blob(['portable save'], {
+        type: 'application/vnd.grid.world-save+json'
+    });
+    Object.defineProperties(file, {
+        name: { value: 'Checkpoint.grid-save' },
+        lastModified: { value: 123 }
+    });
+
+    const manifest = await manager.storeFile(file);
+
+    assert.equal(storedCalls.length, 1);
+    assert.equal(storedCalls[0].file, file);
+    assert.equal(storedCalls[0].meta.referenceEligible, false);
+    assert.deepEqual(manifest, {
+        name: file.name,
+        size: file.size,
+        mimeType: file.type,
+        hash,
+        owner: 'local-key',
+        lastModified: 123,
+        storageKind: 'copy',
+        shareCapability: null
+    });
+    assert.equal(manager.blobsByHash.get(hash), file);
 });
 
 test('OS file drops spawn three metres in front of the camera', async () => {
