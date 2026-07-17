@@ -21,6 +21,39 @@ export const LayerVisibility = {
     PRIVATE: 'private'    // Only owner (default)
 };
 
+// Per-object mutation policy. This deliberately governs authoring actions
+// only; it is not a confidentiality or file-download boundary.
+export const ObjectMutationMode = {
+    INHERIT: 'inherit',
+    OWNER: 'owner',
+    LAYER_EDITORS: 'layer-editors',
+    SPECIFIC: 'specific'
+};
+
+const OBJECT_MUTATION_MODES = new Set(Object.values(ObjectMutationMode));
+
+export function normalizeObjectMutationAccess(raw) {
+    const mode = OBJECT_MUTATION_MODES.has(raw?.mode)
+        ? raw.mode
+        : ObjectMutationMode.INHERIT;
+    const users = [];
+    if (mode === ObjectMutationMode.SPECIFIC && Array.isArray(raw?.users)) {
+        for (const publicKey of raw.users) {
+            if (typeof publicKey !== 'string'
+                || !publicKey
+                || publicKey.length > 4096
+                || publicKey.trim() !== publicKey
+                || /\s/.test(publicKey)
+                || users.includes(publicKey)) {
+                continue;
+            }
+            users.push(publicKey);
+            if (users.length >= 64) break;
+        }
+    }
+    return { mode, users };
+}
+
 // Permission actions and their required levels
 export const ActionRequirements = {
     // Entity actions
@@ -30,6 +63,8 @@ export const ActionRequirements = {
     'entity:modify:own': PermissionLevel.VIEWER,
     'entity:delete': PermissionLevel.EDITOR,
     'entity:delete:own': PermissionLevel.VIEWER,
+    'entity:duplicate': PermissionLevel.EDITOR,
+    'entity:permissions': PermissionLevel.VIEWER,
 
     // Space actions
     'space:view': PermissionLevel.VIEWER,
@@ -260,7 +295,6 @@ export class PermissionManager {
 
     // Check if current user can perform an action
     can(action, options = {}) {
-        const { layerId, targetOwnerId } = options;
         const users = this.grid.modules.get('core.users');
         const currentUser = users?.api?.getCurrentUser?.();
         const publicKey = currentUser?.publicKey;
@@ -269,15 +303,54 @@ export class PermissionManager {
             return false;
         }
 
-        return this.canUser(publicKey, action, { layerId, targetOwnerId });
+        return this.canUser(publicKey, action, options);
     }
 
     // Check if a specific user can perform an action
     canUser(publicKey, action, options = {}) {
-        const { layerId, targetOwnerId, levelOverride } = options;
+        const { layerId, targetOwnerId, targetAccess, levelOverride } = options;
         const level = Number.isInteger(levelOverride)
             ? levelOverride
             : this.getLevel(publicKey, layerId);
+
+        const isObjectOwner = !!targetOwnerId && targetOwnerId === publicKey;
+        const isLayerOwner = level >= PermissionLevel.OWNER;
+
+        // Object owners manage their own mutation policy; the layer owner
+        // retains moderation authority. Editors named by the policy cannot
+        // rewrite it to elevate themselves or others.
+        if (action === 'entity:permissions') {
+            return isLayerOwner || (isObjectOwner && level >= PermissionLevel.VIEWER);
+        }
+
+        const objectAction = action === 'entity:modify'
+            || action === 'entity:delete'
+            || action === 'entity:duplicate';
+        if (objectAction && (targetOwnerId || targetAccess != null)) {
+            const access = normalizeObjectMutationAccess(targetAccess);
+            if (level < PermissionLevel.VIEWER) return false;
+
+            if (access.mode !== ObjectMutationMode.INHERIT) {
+                let policyAllows = isLayerOwner || isObjectOwner;
+                if (access.mode === ObjectMutationMode.LAYER_EDITORS) {
+                    policyAllows ||= level >= PermissionLevel.EDITOR;
+                } else if (access.mode === ObjectMutationMode.SPECIFIC) {
+                    policyAllows ||= access.users.includes(publicKey);
+                }
+                if (!policyAllows) return false;
+
+                // A duplicate creates a new object, so it still needs the
+                // layer-level spawn/editor capability even when the source
+                // object names a Viewer as a collaborator.
+                if (action === 'entity:duplicate') {
+                    return level >= ActionRequirements['entity:duplicate'];
+                }
+
+                // Owner/specific mutation rules intentionally let a Viewer
+                // edit or delete this object without widening layer access.
+                return true;
+            }
+        }
 
         // Check "own" variants for entity operations
         if (action === 'entity:modify' && targetOwnerId) {

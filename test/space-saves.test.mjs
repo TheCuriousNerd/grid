@@ -644,6 +644,97 @@ test('non-serializable visitor spawn payloads are denied before apply or rebroad
     assert.equal(harness.directMessages.at(-1)?.payload?.reason, 'malformed spawn payload');
 });
 
+test('authoritative visitor edits use persisted object access and reserve policy changes for owners', async () => {
+    const harness = createHarness();
+    const object = harness.addEntity(makeEntity('shared-object', 'core:cube', {
+        owner: 'different-object-owner',
+        mutationAccess: {
+            mode: 'specific',
+            users: [VISITOR_KEY]
+        }
+    }));
+    const checks = [];
+    harness.grid.modules.get('core.permissions').api.canUser = (publicKey, action, options) => {
+        checks.push({ publicKey, action, options: clone(options) });
+        if (action === 'entity:permissions') {
+            return publicKey === options.targetOwnerId || publicKey === OWNER_KEY;
+        }
+        if (action === 'entity:modify') {
+            return options.targetAccess?.mode === 'specific'
+                && options.targetAccess.users?.includes(publicKey);
+        }
+        return false;
+    };
+
+    await harness.manager._processLayerEntityRequest({
+        type: 'layer-entity-request',
+        action: 'move',
+        fromPeerId: 'visitor-peer',
+        ownerPublicKey: OWNER_KEY,
+        layerId: PERSONAL_LAYER,
+        entityId: object.id,
+        position: { x: 4, y: 5, z: 6 },
+        properties: {
+            mutationAccess: {
+                mode: 'specific',
+                users: [VISITOR_KEY]
+            }
+        }
+    });
+
+    assert.equal(object.position.x, 4);
+    assert.equal(checks.some(({ action }) => action === 'entity:permissions'), false,
+        'echoing the unchanged access record in an ordinary commit is not a policy rewrite');
+    assert.deepEqual(checks.at(-1), {
+        publicKey: VISITOR_KEY,
+        action: 'entity:modify',
+        options: {
+            layerId: PERSONAL_LAYER,
+            targetOwnerId: 'different-object-owner',
+            targetAccess: { mode: 'specific', users: [VISITOR_KEY] }
+        }
+    });
+    assert.equal(harness.signedBroadcasts.length, 1);
+
+    await harness.manager._processLayerEntityRequest({
+        type: 'layer-entity-request',
+        action: 'move',
+        fromPeerId: 'visitor-peer',
+        ownerPublicKey: OWNER_KEY,
+        layerId: PERSONAL_LAYER,
+        entityId: object.id,
+        properties: {
+            mutationAccess: { mode: 'owner', users: [VISITOR_KEY] }
+        }
+    });
+
+    assert.deepEqual(object.data.mutationAccess, {
+        mode: 'specific',
+        users: [VISITOR_KEY]
+    }, 'a collaborator cannot rewrite the policy that grants their access');
+    assert.equal(harness.directMessages.at(-1)?.payload?.reason,
+        'only the object or layer owner can change object access');
+    assert.equal(harness.signedBroadcasts.length, 1,
+        'denied policy changes are not rebroadcast');
+
+    object.data.owner = VISITOR_KEY;
+    await harness.manager._processLayerEntityRequest({
+        type: 'layer-entity-request',
+        action: 'move',
+        fromPeerId: 'visitor-peer',
+        ownerPublicKey: OWNER_KEY,
+        layerId: PERSONAL_LAYER,
+        entityId: object.id,
+        properties: {
+            mutationAccess: { mode: 'owner', users: [VISITOR_KEY] }
+        }
+    });
+
+    assert.deepEqual(object.data.mutationAccess, { mode: 'owner', users: [] },
+        'the object owner can replace the policy and unused user entries are removed');
+    assert.equal(harness.signedBroadcasts.length, 2);
+});
+
 test('destroying a directory placeholder cancels its FileManager ingest', () => {
     const removed = [];
     const grid = {

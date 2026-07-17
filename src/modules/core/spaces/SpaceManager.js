@@ -4,6 +4,7 @@ import {
     normalizeObjectRotationSpeed,
     reconcileEntityPersistenceTransform
 } from '../entities/Entity.js';
+import { normalizeObjectMutationAccess } from '../permissions/PermissionManager.js';
 
 // Special layer IDs.
 const PLAZA_LAYER = -1;
@@ -22,6 +23,14 @@ const WORLD_REPLACEMENT_MAX_AGE_MS = 5 * 60 * 1000;
 const WORLD_REPLACEMENT_MAX_FUTURE_MS = 60 * 1000;
 const REMOTE_REQUEST_TIMEOUT_MS = 10000;
 const MODEL_UP_AXIS_VALUES = new Set(['auto', 'y-up', 'z-up']);
+
+function sameObjectMutationAccess(left, right) {
+    const a = normalizeObjectMutationAccess(left);
+    const b = normalizeObjectMutationAccess(right);
+    return a.mode === b.mode
+        && a.users.length === b.users.length
+        && a.users.every((publicKey) => b.users.includes(publicKey));
+}
 
 // How long remove-tombstones for plaza entities are kept. They block stale
 // peers from resurrecting deleted entities during sync merges.
@@ -1593,6 +1602,9 @@ export class SpaceManager {
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'movementLocked')) {
             patch.movementLocked = entity.data.movementLocked === true;
         }
+        if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'mutationAccess')) {
+            patch.mutationAccess = normalizeObjectMutationAccess(entity.data.mutationAccess);
+        }
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'visible')) {
             patch.visible = entity.data.visible !== false;
         }
@@ -1677,6 +1689,10 @@ export class SpaceManager {
         if (Object.prototype.hasOwnProperty.call(properties, 'movementLocked')
             && typeof properties.movementLocked === 'boolean') {
             entity.data.movementLocked = properties.movementLocked;
+            applied = true;
+        }
+        if (Object.prototype.hasOwnProperty.call(properties, 'mutationAccess')) {
+            entity.data.mutationAccess = normalizeObjectMutationAccess(properties.mutationAccess);
             applied = true;
         }
         if (Object.prototype.hasOwnProperty.call(properties, 'visible')
@@ -2147,6 +2163,8 @@ export class SpaceManager {
                 const entity = entitiesModule.api.get(delta.entityId);
                 if (entity && this.layerEntities.get(layerId)?.has(delta.entityId)) {
                     const visibilityBefore = entity.data?.visible !== false;
+                    const accessChanged = Object.prototype.hasOwnProperty.call(
+                        delta.properties || {}, 'mutationAccess');
                     if (delta.position) {
                         entity.position.set(delta.position.x || 0, delta.position.y || 0, delta.position.z || 0);
                     }
@@ -2163,7 +2181,9 @@ export class SpaceManager {
                     this.grid.modules.emit('entity:changed', {
                         id: entity.id,
                         entity,
-                        reason: visibilityChanged ? 'remote-visibility' : 'remote-transform'
+                        reason: accessChanged
+                            ? 'remote-object-access'
+                            : visibilityChanged ? 'remote-visibility' : 'remote-transform'
                     });
                     applied = true;
                 }
@@ -2325,14 +2345,42 @@ export class SpaceManager {
             return;
         }
 
-        // For remove/move, ownership of the target entity enables the 'own' capability path.
+        // For remove/move, the current authoritative entity record supplies
+        // both ownership and the narrow per-object mutation policy.
         let targetOwnerId = requesterPublicKey;
+        let targetAccess = null;
         if (action !== 'spawn' && data.entityId) {
-            targetOwnerId = this._getEntityOwner(data.entityId, layerId) || undefined;
+            const target = this._getEntityPermissionTarget(data.entityId, layerId);
+            targetOwnerId = target?.owner || undefined;
+            targetAccess = target?.mutationAccess || null;
+        }
+
+        const hasObjectAccessPatch = action === 'move'
+            && Object.prototype.hasOwnProperty.call(data.properties || {}, 'mutationAccess');
+        if (hasObjectAccessPatch) {
+            data.properties.mutationAccess = normalizeObjectMutationAccess(
+                data.properties.mutationAccess);
+        }
+        const changesObjectAccess = hasObjectAccessPatch
+            && !sameObjectMutationAccess(data.properties.mutationAccess, targetAccess);
+        if (changesObjectAccess) {
+            const canManageAccess = permissions?.api?.canUser?.(
+                requesterPublicKey,
+                'entity:permissions',
+                { layerId, targetOwnerId, targetAccess }
+            ) === true;
+            if (!canManageAccess) {
+                deny('only the object or layer owner can change object access');
+                return;
+            }
         }
 
         const allowed = permissions?.api?.canUser
-            ? permissions.api.canUser(requesterPublicKey, permAction, { layerId, targetOwnerId })
+            ? permissions.api.canUser(requesterPublicKey, permAction, {
+                layerId,
+                targetOwnerId,
+                targetAccess
+            })
             : false;
 
         if (!allowed) {
@@ -2412,6 +2460,9 @@ export class SpaceManager {
         entity.id = id;
         entity.data.id = id;
         entity.data.owner = requesterPublicKey;
+        if (Object.prototype.hasOwnProperty.call(entity.data, 'mutationAccess')) {
+            entity.data.mutationAccess = normalizeObjectMutationAccess(entity.data.mutationAccess);
+        }
 
         if (entity.type === 'core:directory') {
             if (entity.data.children === undefined) entity.data.children = [];
@@ -2422,6 +2473,9 @@ export class SpaceManager {
                 const child = pending.pop();
                 if (!child || typeof child !== 'object' || Array.isArray(child)) return null;
                 child.owner = requesterPublicKey;
+                if (Object.prototype.hasOwnProperty.call(child, 'mutationAccess')) {
+                    child.mutationAccess = normalizeObjectMutationAccess(child.mutationAccess);
+                }
                 if (child.children !== undefined) {
                     if (!Array.isArray(child.children)) return null;
                     pending.push(...child.children);
@@ -2456,13 +2510,26 @@ export class SpaceManager {
     }
 
     _getEntityOwner(entityId, layerId) {
+        return this._getEntityPermissionTarget(entityId, layerId)?.owner || null;
+    }
+
+    _getEntityPermissionTarget(entityId, layerId) {
         const entitiesModule = this.grid.modules.get('core.entities');
         const live = entitiesModule?.api?.get?.(entityId);
-        if (live) return live.data?.owner || null;
+        if (live) {
+            return {
+                owner: live.data?.owner || null,
+                mutationAccess: live.data?.mutationAccess || null
+            };
+        }
 
         const snapshot = this._getPersistedLayerSnapshot(layerId);
         const persisted = snapshot?.entities?.find?.(e => e.id === entityId);
-        return persisted?.data?.owner || null;
+        if (!persisted) return null;
+        return {
+            owner: persisted.data?.owner || null,
+            mutationAccess: persisted.data?.mutationAccess || null
+        };
     }
 
     _shouldTrackEntity(entity) {

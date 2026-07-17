@@ -1527,7 +1527,8 @@ export class ObjectsMenu {
         const interactions = this._worldInteractions();
         if (!interactions?._setEntityMovementLocked) return false;
         return interactions._canLocally
-            ? interactions._canLocally('entity:modify', entity.data?.owner)
+            ? interactions._canLocally(
+                'entity:modify', entity.data?.owner, entity.data?.mutationAccess)
             : true;
     }
 
@@ -1580,7 +1581,8 @@ export class ObjectsMenu {
         if (!entity?.id || entity.type === 'core:avatar' || entity.data?.listOnly) return false;
         const interactions = this._worldInteractions();
         return interactions?._canLocally
-            ? interactions._canLocally('entity:modify', entity.data?.owner)
+            ? interactions._canLocally(
+                'entity:modify', entity.data?.owner, entity.data?.mutationAccess)
             : true;
     }
 

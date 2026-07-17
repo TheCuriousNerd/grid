@@ -1,4 +1,11 @@
-import { PermissionManager, PermissionLevel, LayerMode, LayerVisibility, ActionRequirements } from './PermissionManager.js';
+import {
+    PermissionManager,
+    PermissionLevel,
+    LayerMode,
+    LayerVisibility,
+    ObjectMutationMode,
+    ActionRequirements
+} from './PermissionManager.js';
 
 export default {
     async onLoad(grid, ctx) {
@@ -208,6 +215,7 @@ export default {
     PermissionLevel,
     LayerMode,
     LayerVisibility,
+    ObjectMutationMode,
     ActionRequirements,
 
     api: {
