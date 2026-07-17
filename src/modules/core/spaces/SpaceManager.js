@@ -1119,7 +1119,7 @@ export class SpaceManager {
      * @param {string} id - The Space ID to load
      * @param {number} layer - The layer index (default 0)
      */
-    async load(id, layer = 0) {
+    async load(id, layer = 0, { notifyLifecycle = true } = {}) {
         console.log(`Loading space: ${id} into layer ${layer}`);
         const definition = this.spaces.get(id);
 
@@ -1137,6 +1137,10 @@ export class SpaceManager {
                 owner: this.layerInfo.get(layer)?.owner || null,
                 targetLayer: layer
             });
+        const isLayerActive = (layer === this.activeLayer);
+        if (notifyLifecycle && isLayerActive) {
+            await this._notifySpaceLeave(layer, this.context);
+        }
         await this.unloadLayer(layer);
 
         // 2. Set up layer metadata if not already present
@@ -1172,7 +1176,6 @@ export class SpaceManager {
         const info = this.layerInfo.get(layer);
         if (info) info.spaceId = id;
 
-        const isLayerActive = (layer === this.activeLayer);
         const components = this._cloneComponentRecords(definition.components, []);
 
         // Loading a definition into an inactive personal layer should update
@@ -1256,6 +1259,10 @@ export class SpaceManager {
             this._schedulePersist();
         }
 
+        if (notifyLifecycle && isLayerActive) {
+            await this._notifySpaceEnter(layer, this.context);
+        }
+
         return true;
     }
 
@@ -1297,7 +1304,9 @@ export class SpaceManager {
             this._syncSuspendDepth++;
             try {
                 for (const id of entityIds) {
-                    entitiesModule.api.remove(id);
+                    entitiesModule.api.remove(id, {
+                        reason: clearPersisted ? 'layer-cleared' : 'layer-unload'
+                    });
                 }
             } finally {
                 this._syncSuspendDepth--;
@@ -1329,6 +1338,7 @@ export class SpaceManager {
         if (previousLayer >= 0) {
             await this._releaseLayerRuntime(previousLayer);
         } else {
+            await this._notifySpaceLeave(previousLayer, this.context);
             this._setLayerVisibility(previousLayer, false);
         }
         this.activeLayer = layerId;
@@ -1361,6 +1371,8 @@ export class SpaceManager {
             spaceId: this.layers.get(this.activeLayer)
         });
 
+        await this._notifySpaceEnter(layerId, this.context);
+
         if (layerId >= 0) {
             this._schedulePersist();
         }
@@ -1390,24 +1402,51 @@ export class SpaceManager {
         return { ...this.context };
     }
 
+    _spaceLifecycleDescriptor(layer = this.activeLayer, context = this.context) {
+        const info = this.layerInfo.get(layer) || null;
+        return {
+            id: this.layers.get(layer) ?? info?.spaceId ?? null,
+            layer,
+            name: info?.name || null,
+            owner: info?.owner ?? context?.owner ?? null,
+            context: { ...(context || {}) }
+        };
+    }
+
+    async _notifySpaceLeave(layer = this.activeLayer, context = this.context) {
+        await this.grid.engine?.modules?.notifySpaceLeave?.(
+            this._spaceLifecycleDescriptor(layer, context)
+        );
+    }
+
+    async _notifySpaceEnter(layer = this.activeLayer, context = this.context) {
+        await this.grid.engine?.modules?.notifySpaceEnter?.(
+            this._spaceLifecycleDescriptor(layer, context)
+        );
+    }
+
     // Load the Plaza (public space)
     async loadPlaza() {
         console.log('[Spaces] Loading Plaza...');
 
         const previousActiveLayer = this.activeLayer;
         if (this.activeLayer === VISITING_LAYER) {
+            await this._notifySpaceLeave(previousActiveLayer, this.context);
             await this.unloadLayer(VISITING_LAYER);
         } else if (this.activeLayer >= 0) {
             await this._releaseLayerRuntime(this.activeLayer);
-        } else if (this.activeLayer !== PLAZA_LAYER) {
-            await this.unloadLayer(this.activeLayer);
+        } else {
+            await this._notifySpaceLeave(previousActiveLayer, this.context);
+            if (this.activeLayer !== PLAZA_LAYER) {
+                await this.unloadLayer(this.activeLayer);
+            }
         }
 
         // Set activeLayer BEFORE loading so entities are spawned visible
         this.activeLayer = PLAZA_LAYER;
 
         // Load plaza into the special plaza layer
-        await this.load('plaza', PLAZA_LAYER);
+        await this.load('plaza', PLAZA_LAYER, { notifyLifecycle: false });
 
         // Overlay the replicated community state (persisted locally), then
         // ask connected peers for anything we missed while away/offline.
@@ -1423,16 +1462,13 @@ export class SpaceManager {
         this._refreshPendingEntityVisibility();
 
         this.grid.modules.emit('context:changed', this.context);
+        await this._notifySpaceEnter(PLAZA_LAYER, this.context);
         if (previousActiveLayer >= 0) this._schedulePersist();
         return true;
     }
 
     // Return to Plaza from anywhere
     async returnToPlaza() {
-        if (this.context.type === 'visiting') {
-            await this.unloadLayer(VISITING_LAYER);
-        }
-
         return await this.loadPlaza();
     }
 
@@ -1535,6 +1571,7 @@ export class SpaceManager {
                 // passed all non-destructive validation.
                 const previousActiveLayer = this.activeLayer;
                 const previousContext = { ...this.context };
+                await this._notifySpaceLeave(previousActiveLayer, previousContext);
                 if (previousActiveLayer >= 0) {
                     this._stagePersistedLayerSnapshot(previousActiveLayer);
                     await this._persistState();
@@ -1554,6 +1591,7 @@ export class SpaceManager {
                     this.context = previousContext;
                     this._setLayerVisibility(previousActiveLayer, true);
                     this._refreshPendingEntityVisibility();
+                    await this._notifySpaceEnter(previousActiveLayer, previousContext);
                     return false;
                 }
 
@@ -1565,7 +1603,9 @@ export class SpaceManager {
                         // awaiting async entity work, so take the same stable
                         // flush/release path used by personal layer switches.
                         try {
-                            await this._releaseLayerRuntime(previousActiveLayer);
+                            await this._releaseLayerRuntime(previousActiveLayer, {
+                                notifyLifecycle: false
+                            });
                         } catch (error) {
                             // The remote runtime is not committed until the
                             // previous personal layer is durably released. A
@@ -1596,6 +1636,7 @@ export class SpaceManager {
                                 }
                             }
                             this._refreshPendingEntityVisibility();
+                            await this._notifySpaceEnter(previousActiveLayer, previousContext);
                             throw error;
                         }
                     } else {
@@ -1646,6 +1687,7 @@ export class SpaceManager {
                 }
 
                 this.grid.modules.emit('context:changed', this.context);
+                await this._notifySpaceEnter(VISITING_LAYER, this.context);
                 this.grid.modules.emit('layer:visiting', {
                     owner: publicKey,
                     layerId
@@ -1675,6 +1717,7 @@ export class SpaceManager {
             if (previousActiveLayer >= 0) {
                 await this._releaseLayerRuntime(previousActiveLayer);
             } else {
+                await this._notifySpaceLeave(previousActiveLayer, this.context);
                 await this.unloadLayer(previousActiveLayer);
             }
         }
@@ -1692,7 +1735,7 @@ export class SpaceManager {
             });
         } else {
             // Load default home space into the layer
-            await this.load('home', layerId);
+            await this.load('home', layerId, { notifyLifecycle: false });
         }
 
         // Update context
@@ -1707,6 +1750,7 @@ export class SpaceManager {
         this._refreshPendingEntityVisibility();
 
         this.grid.modules.emit('context:changed', this.context);
+        await this._notifySpaceEnter(layerId, this.context);
         this._markPersistedStateMutation();
         this._schedulePersist();
         return true;
@@ -2880,7 +2924,10 @@ export class SpaceManager {
         return true;
     }
 
-    async _releaseLayerRuntime(layerId) {
+    async _releaseLayerRuntime(layerId, { notifyLifecycle = true } = {}) {
+        if (notifyLifecycle) {
+            await this._notifySpaceLeave(layerId, this.context);
+        }
         if (!this.layerEntities.has(layerId)) return false;
         const releaseState = {
             phase: 'live',
@@ -2925,6 +2972,9 @@ export class SpaceManager {
                 // The runtime is still authoritative. Capture any completion
                 // that landed after the failed write so retry cannot omit it.
                 this._stagePersistedLayerSnapshot(layerId);
+                if (notifyLifecycle) {
+                    await this._notifySpaceEnter(layerId, this.context);
+                }
             } else {
                 // Once unloading starts, queued completions no longer have a
                 // live entity. Preserve every unsaved batch in memory before

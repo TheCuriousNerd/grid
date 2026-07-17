@@ -40,6 +40,9 @@ npm run test:components # Component/logic/visual/VFX/model suites
 npm run test:input      # Input controller
 npm run test:profiles   # Profile vault and signed chat
 npm run test:templates  # Object templates
+npm run test:modules    # Source module loading, reload rollback, hash pins
+npm run test:addons     # Self-contained server add-on discovery and routing
+npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
 npm run build           # Browser bundle in dist/, including PDF runtime assets
 npm run preview         # Preview dist/; run the backend separately for full features
 npm run build:mac       # macOS package in dist-electron/
@@ -107,9 +110,11 @@ src/
 
 electron/main.js                    Electron process and embedded HTTP server
 server/server.js                    Express storage/static API + WebSocket router
+server/addons.js                    Generic lazy server-addon discovery and WS routing
 server/p2p.js                       UDP discovery and inter-server mesh
 vite.config.js                      Build config and PDF runtime asset copying
 public/modules/hello-grid.js        Working external-module example
+public/modules/*/addon.json         Optional self-contained client/server add-on manifests
 scripts/smoke-test.mjs              Server/network smoke checks
 test/                               Focused Node test suites
 docs/                               Architecture and feature documentation

@@ -72,6 +72,44 @@ mod uninstall ext.hello-grid
 The complete executable example is
 [`public/modules/hello-grid.js`](../public/modules/hello-grid.js).
 
+### Self-contained server add-ons
+
+An optional external module may keep a server half, client half, tests, and
+documentation in one `public/modules/<slug>/` package. Grid core discovers only
+packages with a validated `addon.json`. A server entry activates on its first
+trusted exact-route WebSocket connection by default, so installing or enabling
+the client module at runtime needs no process restart or startup flag.
+
+```json
+{
+  "id": "ext.example",
+  "client": { "entry": "index.js" },
+  "server": {
+    "entry": "server/index.js",
+    "activation": "on-demand",
+    "websocketPath": "/api/addons/example"
+  }
+}
+```
+
+The server entry exports `createServerAddon(context)` and returns
+`handleUpgrade(request, socket, head)` plus an optional async `close()`. The
+route is forced to `/api/addons/<slug>`; entries cannot traverse outside their
+package. Grid checks loopback and a trusted local browser Origin before it
+imports on-demand code, single-flights concurrent activation, bounds waiting
+upgrades, and fails unknown or broken routes closed. The optional `eager`
+activation mode imports during Grid server startup; omit `activation` for the
+default `on-demand` behavior. Once activated, a server half stays live until
+Grid shuts down so renderer reloads do not destroy its sessions. The add-on
+still owns stronger origin checks, authentication, authorization, protocol
+limits, idle cleanup, and private state. `handleUpgrade` should hand a socket to
+the add-on's WebSocket server synchronously; if it returns a promise, Grid tracks
+that work through shutdown. The factory receives an `AbortSignal` and trusted
+server add-ons must honor it and make `close()` settle. Adding new server code to the modules
+directory requires a server restart so discovery can validate and pin its
+paths; activating an already discovered package does not. Ordinary client-only
+external modules need no `addon.json`.
+
 ### Scoped `grid` surface
 
 Modules currently receive:
