@@ -26,6 +26,7 @@ const FILE_DATA_POLICY_KEY = 'fileDataPolicy:v1';
 const FILE_TRANSFER_METRICS_KEY = 'fileTransferMetrics:v1';
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
+const MISSING_FILE_SEARCH_POLL_MS = 750;
 const MAX_CLEANUP_DAYS = 36500;
 const MAX_MODEL_PREVIEW_BYTES = 512 * MIB;
 const DIRECT_LOCAL_OPEN_URL_MIN_BYTES = 256 * MIB;
@@ -75,6 +76,12 @@ function safeNonNegativeInteger(value, fallback, max = Number.MAX_SAFE_INTEGER) 
     return Number.isFinite(number) && number >= 0
         ? Math.min(max, Math.floor(number))
         : fallback;
+}
+
+function optionalFileSize(value) {
+    if (value === null || value === undefined || value === '') return null;
+    const number = Number(value);
+    return Number.isSafeInteger(number) && number >= 0 ? number : null;
 }
 
 function cloneShareCapability(value) {
@@ -141,6 +148,7 @@ export class FileManager {
         this._destroyed = false;
         this._reloading = false;
         this._lifecycleAbort = new AbortController();
+        this._recoveryControllers = new Set();
     }
 
     async init() {
@@ -331,6 +339,8 @@ export class FileManager {
     destroy({ reloading = false } = {}) {
         this._destroyed = true;
         this._reloading = reloading === true;
+        for (const controller of this._recoveryControllers) controller.abort();
+        this._recoveryControllers.clear();
         if (this._reloading) {
             // The replacement manager will attach its own progress and commit
             // handlers to these same records. Do not abort a multi-hour local
@@ -1595,7 +1605,10 @@ export class FileManager {
         normalized.mimeType = typeof normalized.mimeType === 'string'
             ? normalized.mimeType
             : 'application/octet-stream';
-        normalized.size = finiteNonNegative(normalized.size, 0);
+        // Some legacy/plugin manifests know the content hash but predate a
+        // persisted byte count. Preserve that distinction so recovery can hash
+        // candidates of any size instead of treating the file as zero bytes.
+        normalized.size = optionalFileSize(normalized.size);
         return normalized;
     }
 
@@ -2378,6 +2391,21 @@ export class FileManager {
         } catch (error) {
             console.warn('[Files] Failed to sign file request:', error);
         }
+        const requestIsActive = this.transfers.get(requestId) === transfer &&
+            this.transfersByHash.get(hash) === transfer &&
+            transfer.recoveredByLocalSearch !== true;
+        if (!requestIsActive) {
+            // Recovery or cancellation can retire this transfer while the
+            // signed handshake is awaiting the network module. If the request
+            // did reach the provider, cancel it again now that ordering is
+            // known; never re-arm a retired transfer or its unavailable state.
+            if (sent) {
+                void this._sendSignedTransferMessage(transfer, {
+                    type: 'file-fetch-cancel', requestId: transfer.requestId
+                });
+            }
+            return { ok: false, reason: 'cancelled' };
+        }
         if (!sent) {
             this._failTransfer(requestId, 'provider is offline', transfer, { quiet: automatic });
             this._emit('transfer-unavailable', {
@@ -2740,7 +2768,7 @@ export class FileManager {
 
     _failTransfer(requestId, reason, transferOverride = null, options = {}) {
         const transfer = transferOverride || this.transfers.get(requestId);
-        if (!transfer) return;
+        if (!transfer || transfer.recoveredByLocalSearch === true) return;
         clearTimeout(transfer.timer);
         transfer.timer = null;
         transfer.controller?.abort?.();
@@ -3861,6 +3889,664 @@ export class FileManager {
         });
     }
 
+    // List every content hash the active profile still knows about but cannot
+    // currently read. Metadata comes from live entities, inventory, persisted
+    // spaces, templates, and saves; the backend catalog contributes broken
+    // reference records even when their last manifest is not currently loaded.
+    // Results are deliberately path-free and deduplicated by content hash.
+    async listMissingFiles() {
+        const storage = this.grid.modules.get('core.storage')?.api;
+        const [catalog, metadataByHash] = await Promise.all([
+            storage?.getBlobStats?.({ details: true }) || null,
+            this._collectLocalStorageMetadata(storage)
+        ]);
+        const statusByHash = new Map();
+        const mergeStatus = (entry, { referenceRecord = false } = {}) => {
+            if (!entry || !this._isValidHash(entry.hash)) return;
+            const normalized = {
+                hash: entry.hash,
+                size: optionalFileSize(entry.size),
+                storageKind: entry.storageKind || (referenceRecord ? 'reference' : 'copy'),
+                referenced: entry.referenced === true || referenceRecord,
+                available: entry.available !== false && entry.broken !== true &&
+                    entry.storageKind !== 'missing',
+                broken: entry.broken === true,
+                reason: typeof entry.reason === 'string' ? entry.reason : null
+            };
+            const current = statusByHash.get(entry.hash);
+            if (!current) {
+                statusByHash.set(entry.hash, normalized);
+                return;
+            }
+            // A verified managed copy wins over a stale reference. Otherwise
+            // preserve the more informative broken reference reason.
+            const preferred = normalized.available && !current.available
+                ? normalized
+                : (!normalized.available && current.available)
+                    ? current
+                    : (normalized.broken && !current.broken) ? normalized : current;
+            statusByHash.set(entry.hash, {
+                ...preferred,
+                referenced: current.referenced || normalized.referenced
+            });
+        };
+
+        for (const entry of catalog?.blobs || []) mergeStatus(entry);
+        for (const entry of catalog?.entries || []) mergeStatus(entry);
+        for (const entry of catalog?.references || []) {
+            mergeStatus(entry, { referenceRecord: true });
+        }
+
+        // Session-only bytes are authoritative even if a catalog refresh races
+        // their persistence. A private source File is likewise local while its
+        // owning manager record remains live.
+        for (const hash of this.blobsByHash.keys()) {
+            if (this._isValidHash(hash)) {
+                mergeStatus({ hash, available: true, storageKind: 'memory' });
+            }
+        }
+        for (const file of this.files.values()) {
+            if (file?.blob && this._isValidHash(file.hash)) {
+                mergeStatus({ hash: file.hash, size: file.blob.size,
+                    available: true, storageKind: 'memory' });
+            }
+        }
+
+        // A legacy/test backend may not expose a detailed catalog. Probe only
+        // in that fallback; the normal detailed route avoids one request per
+        // manifest.
+        if (!catalog && typeof storage?.getBlobStatus === 'function') {
+            await Promise.all([...metadataByHash.keys()].map(async (hash) => {
+                const status = await storage.getBlobStatus(hash);
+                if (status) mergeStatus({ hash, ...status }, {
+                    referenceRecord: status.referenced === true
+                });
+            }));
+        }
+
+        const currentSpaceCounts = new Map();
+        for (const manifest of this._collectCurrentSpaceFileManifests()) {
+            if (!this._isValidHash(manifest?.hash)) continue;
+            currentSpaceCounts.set(manifest.hash, (currentSpaceCounts.get(manifest.hash) || 0) + 1);
+        }
+
+        const missingByHash = new Map();
+        const addMissing = (hash, metadata = null, status = null) => {
+            if (!this._isValidHash(hash) || status?.available === true || missingByHash.has(hash)) return;
+            const aliases = Array.isArray(metadata?.aliases)
+                ? [...new Set(metadata.aliases.filter((value) =>
+                    typeof value === 'string' && value.trim()).map((value) => value.trim()))]
+                : [];
+            const name = typeof metadata?.name === 'string' && metadata.name.trim()
+                ? metadata.name.trim()
+                : `Missing file ${hash.slice(0, 8)}`;
+            if (!aliases.includes(name)) aliases.unshift(name);
+            // Backend storage status is authoritative when a broken reference
+            // still retains its original size. Older manifests may omit size;
+            // preserve that as null so recovery hashes candidates of any size.
+            const declaredSize = optionalFileSize(status?.size) ??
+                optionalFileSize(metadata?.size);
+            missingByHash.set(hash, {
+                hash,
+                name,
+                aliases: aliases.filter((alias) => alias !== name),
+                size: declaredSize,
+                mimeType: typeof metadata?.mimeType === 'string' && metadata.mimeType
+                    ? metadata.mimeType
+                    : 'application/octet-stream',
+                referenced: status?.referenced === true,
+                broken: status?.broken === true,
+                reason: status?.reason || (status?.referenced ? 'source-unavailable' : 'not-found'),
+                usageCount: Math.max(1, safeNonNegativeInteger(metadata?.usageCount, 1)),
+                inCurrentSpace: currentSpaceCounts.has(hash),
+                currentSpaceCount: currentSpaceCounts.get(hash) || 0
+            });
+        };
+
+        for (const [hash, metadata] of metadataByHash) {
+            addMissing(hash, metadata, statusByHash.get(hash) || null);
+        }
+        // Broken private references remain actionable even when the active
+        // profile no longer has a named manifest for that globally stored hash.
+        for (const [hash, status] of statusByHash) {
+            if (status.referenced && !status.available) {
+                addMissing(hash, metadataByHash.get(hash) || null, status);
+            }
+        }
+
+        return [...missingByHash.values()].sort((left, right) =>
+            left.name.localeCompare(right.name) || left.hash.localeCompare(right.hash));
+    }
+
+    _createRecoveryAbortScope(signal = null) {
+        const controller = new AbortController();
+        const sources = [signal, this._lifecycleAbort?.signal].filter(Boolean);
+        const abort = (event) => {
+            if (!controller.signal.aborted) controller.abort(event?.target?.reason);
+        };
+        for (const source of sources) {
+            if (source.aborted) abort({ target: source });
+            else source.addEventListener?.('abort', abort, { once: true });
+        }
+        if (this._destroyed) controller.abort();
+        this._recoveryControllers.add(controller);
+        return {
+            controller,
+            signal: controller.signal,
+            cleanup: () => {
+                for (const source of sources) source.removeEventListener?.('abort', abort);
+                this._recoveryControllers.delete(controller);
+            }
+        };
+    }
+
+    _throwIfRecoveryAborted(signal) {
+        if (signal?.aborted || this._destroyed) {
+            throw new DOMException('Missing file recovery aborted', 'AbortError');
+        }
+    }
+
+    _reportRecoveryProgress(callback, snapshot) {
+        if (typeof callback !== 'function') return;
+        try {
+            callback(snapshot);
+        } catch (error) {
+            console.warn('[Files] Missing-file progress listener failed:', error);
+        }
+    }
+
+    async _hashRecoveryFile(file, createSHA256, { signal = null, onProgress = null } = {}) {
+        this._throwIfRecoveryAborted(signal);
+        const hasher = await createSHA256();
+        hasher.init();
+        const size = Number(file?.size);
+        if (!Number.isSafeInteger(size) || size < 0 || typeof file?.slice !== 'function') {
+            throw new TypeError('Missing-file recovery requires browser File objects');
+        }
+        let loaded = 0;
+        while (loaded < size) {
+            this._throwIfRecoveryAborted(signal);
+            const end = Math.min(size, loaded + TRANSFER_CHUNK_BYTES);
+            const chunk = new Uint8Array(await file.slice(loaded, end).arrayBuffer());
+            this._throwIfRecoveryAborted(signal);
+            hasher.update(chunk);
+            loaded = end;
+            onProgress?.({ loaded, total: size });
+        }
+        this._throwIfRecoveryAborted(signal);
+        return hasher.digest('hex');
+    }
+
+    _retireTransferStateForRecoveredHash(hash) {
+        const transfer = this.transfersByHash.get(hash) || null;
+        const partial = this.persistedPartialsByHash.get(hash) || null;
+
+        if (transfer) {
+            clearTimeout(transfer.timer);
+            transfer.timer = null;
+            transfer.recoveredByLocalSearch = true;
+            transfer.state = 'available';
+            transfer.error = null;
+            transfer.updatedAt = Date.now();
+            transfer.controller?.abort?.();
+            if (this.transfers.get(transfer.requestId) === transfer) {
+                this.transfers.delete(transfer.requestId);
+            }
+            if (transfer.providerPeerId && transfer.requestId) {
+                void this._sendSignedTransferMessage(transfer, {
+                    type: 'file-fetch-cancel', requestId: transfer.requestId
+                });
+            }
+            void this._releaseDownloadReservation(hash);
+            this._compactTransferState(transfer);
+        }
+        this.transfersByHash.delete(hash);
+
+        for (const [fileId, queued] of this.autoDownloadQueue) {
+            if (queued?.hash === hash) this.autoDownloadQueue.delete(fileId);
+        }
+
+        this.persistedPartialsByHash.delete(hash);
+        const partialSession = transfer?.partialSession || partial?.session;
+        if (partialSession) {
+            const deletion = this.grid.modules.get('core.storage')?.api?.deletePartial?.(
+                hash, partialSession);
+            void Promise.resolve(deletion).catch((error) =>
+                console.warn('[Files] Could not discard a recovered file partial:', error));
+        }
+        void this._drainAutoDownloadQueue();
+    }
+
+    // Publish local availability for every view of one content hash. Recovery
+    // is receiver-local state: it must not spawn, persist, or rewrite a world
+    // entity merely to make its bytes usable again.
+    _markHashAvailable(hash, {
+        size = null,
+        storageKind = 'copy',
+        source = 'recovery'
+    } = {}) {
+        if (!this._isValidHash(hash)) return null;
+        // Local recovery is now the authoritative source for this hash. Retire
+        // stale history, durable partials, and live peer work before publishing
+        // availability so a late timeout/finalize callback cannot flip the
+        // recovered views back to unavailable.
+        this._retireTransferStateForRecoveredHash(hash);
+        const authoritativeSize = Number(size);
+        const hasSize = Number.isSafeInteger(authoritativeSize) && authoritativeSize >= 0;
+        const fileIds = new Set();
+        for (const [fileId, file] of this.files) {
+            if (file?.hash !== hash) continue;
+            fileIds.add(fileId);
+            file.storageKind = storageKind;
+            file.preparing = false;
+            if (hasSize) file.size = authoritativeSize;
+        }
+        for (const entity of this.grid.modules.get('core.entities')?.api?.getAll?.() || []) {
+            if (entity?.type !== 'core:file' || entity.data?.hash !== hash) continue;
+            fileIds.add(entity.id);
+            const existing = this.files.get(entity.id) || {};
+            this.files.set(entity.id, {
+                ...existing,
+                id: entity.id,
+                name: entity.data?.name || existing.name || 'file',
+                size: hasSize ? authoritativeSize : finiteNonNegative(
+                    entity.data?.size ?? existing.size, 0),
+                mimeType: entity.data?.mimeType || existing.mimeType || 'application/octet-stream',
+                hash,
+                owner: entity.data?.owner || existing.owner || null,
+                storageKind,
+                preparing: false
+            });
+            if (hasSize && entity.data) entity.data.size = authoritativeSize;
+            entity.updateVisualState?.('local');
+        }
+        const payload = {
+            hash,
+            size: hasSize ? authoritativeSize : null,
+            storageKind,
+            source,
+            state: 'available',
+            progress: 1,
+            fileId: fileIds.values().next().value || null,
+            fileIds: [...fileIds]
+        };
+        this._emit('missing-file-restored', payload);
+        // Existing viewers, autoplay, and component assets already refresh on
+        // transfer-complete. Recovery reaches the same content-available
+        // boundary even though no peer transfer was needed.
+        this._emit('transfer-complete', payload);
+        return payload;
+    }
+
+    // Browser fallback: a user explicitly selects files or a folder. Compare
+    // declared sizes before hashing, stream SHA-256 in bounded chunks, and only
+    // upload a candidate through the known-hash endpoint after an exact match.
+    async restoreMissingFiles(files, { onProgress = null, signal = null } = {}) {
+        const storage = this.grid.modules.get('core.storage')?.api;
+        if (typeof storage?.saveBlob !== 'function') {
+            throw new Error('Missing-file recovery storage is unavailable');
+        }
+        const scope = this._createRecoveryAbortScope(signal);
+        try {
+            const missing = await this.listMissingFiles();
+            this._throwIfRecoveryAborted(scope.signal);
+            const unresolved = new Map(missing.map((target) => [target.hash, target]));
+            const targetsBySize = new Map();
+            const targetsWithoutSize = new Set();
+            for (const target of missing) {
+                if (!Number.isSafeInteger(target.size) || target.size < 0) {
+                    targetsWithoutSize.add(target.hash);
+                    continue;
+                }
+                if (!targetsBySize.has(target.size)) targetsBySize.set(target.size, new Set());
+                targetsBySize.get(target.size).add(target.hash);
+            }
+
+            const selected = Array.from(files || []);
+            const matchedHashes = new Set();
+            const summary = {
+                state: 'scanning',
+                totalMissing: missing.length,
+                selectedFiles: selected.length,
+                scannedFiles: 0,
+                candidateFiles: 0,
+                hashedFiles: 0,
+                hashedBytes: 0,
+                matchedCount: 0,
+                restoredCount: 0,
+                restored: [],
+                recovered: [],
+                failed: []
+            };
+            this._reportRecoveryProgress(onProgress, { ...summary });
+            if (unresolved.size === 0 || selected.length === 0) {
+                summary.state = 'complete';
+                summary.remainingCount = unresolved.size;
+                this._emit('missing-files-restored', { ...summary });
+                this._reportRecoveryProgress(onProgress, { ...summary });
+                return summary;
+            }
+
+            const { createSHA256 } = await import('hash-wasm');
+            for (const file of selected) {
+                this._throwIfRecoveryAborted(scope.signal);
+                if (unresolved.size === 0) break;
+                summary.scannedFiles++;
+                const candidateHashes = targetsBySize.get(Number(file?.size));
+                const candidateTargets = new Set([
+                    ...(candidateHashes || []),
+                    ...targetsWithoutSize
+                ].filter((hash) => unresolved.has(hash)));
+                if (!candidateTargets?.size) {
+                    this._reportRecoveryProgress(onProgress, {
+                        ...summary,
+                        phase: 'scanning',
+                        currentFile: typeof file?.name === 'string' ? file.name : 'file'
+                    });
+                    continue;
+                }
+
+                summary.candidateFiles++;
+                const fileName = typeof file?.name === 'string' && file.name ? file.name : 'file';
+                const hash = await this._hashRecoveryFile(file, createSHA256, {
+                    signal: scope.signal,
+                    onProgress: ({ loaded, total }) => {
+                        this._reportRecoveryProgress(onProgress, {
+                            ...summary,
+                            phase: 'hashing',
+                            currentFile: fileName,
+                            loaded,
+                            total,
+                            currentFileBytes: loaded,
+                            currentFileSize: total,
+                            hashedBytes: summary.hashedBytes + loaded
+                        });
+                    }
+                });
+                summary.hashedFiles++;
+                summary.hashedBytes += Number(file.size) || 0;
+                if (!candidateTargets.has(hash) || !unresolved.has(hash)) continue;
+
+                matchedHashes.add(hash);
+                summary.matchedCount = matchedHashes.size;
+                const target = unresolved.get(hash);
+                const saved = await storage.saveBlob(hash, file, {
+                    origin: 'owned',
+                    spaceKey: this._getCurrentSpaceKey()
+                }, ({ loaded = 0, total = file.size } = {}) => {
+                    this._reportRecoveryProgress(onProgress, {
+                        ...summary,
+                        phase: 'restoring',
+                        currentFile: fileName,
+                        hash,
+                        loaded: finiteNonNegative(loaded, 0),
+                        total: finiteNonNegative(total, file.size),
+                        savedBytes: finiteNonNegative(loaded, 0),
+                        saveSize: finiteNonNegative(total, file.size)
+                    });
+                }, scope.signal);
+                this._throwIfRecoveryAborted(scope.signal);
+                const stored = saved === true || saved?.success === true || saved?.ok === true;
+                if (!stored) {
+                    const failure = {
+                        hash,
+                        name: target.name,
+                        error: saved?.error || 'Could not store the matched file'
+                    };
+                    const failedIndex = summary.failed.findIndex((entry) => entry.hash === hash);
+                    if (failedIndex >= 0) summary.failed[failedIndex] = failure;
+                    else summary.failed.push(failure);
+                    continue;
+                }
+
+                unresolved.delete(hash);
+                summary.failed = summary.failed.filter((entry) => entry.hash !== hash);
+                const restored = this._markHashAvailable(hash, {
+                    size: file.size,
+                    storageKind: 'copy',
+                    source: 'browser-recovery'
+                });
+                summary.restoredCount++;
+                const recovered = {
+                    hash,
+                    name: target.name,
+                    size: file.size,
+                    storageKind: 'copy',
+                    fileIds: restored?.fileIds || []
+                };
+                summary.restored.push(recovered);
+                summary.recovered.push(recovered);
+                this._reportRecoveryProgress(onProgress, {
+                    ...summary,
+                    phase: 'restored',
+                    currentFile: fileName,
+                    hash
+                });
+            }
+
+            summary.state = 'complete';
+            summary.remainingCount = unresolved.size;
+            summary.unresolved = [...unresolved.values()].map(({ hash, name, size, reason }) =>
+                ({ hash, name, size, reason }));
+            if (summary.restoredCount > 0) {
+                this._emit('storage-changed', {
+                    source: 'missing-file-recovery',
+                    restoredCount: summary.restoredCount,
+                    hashes: summary.restored.map((entry) => entry.hash)
+                });
+            }
+            this._emit('missing-files-restored', { ...summary });
+            this._reportRecoveryProgress(onProgress, { ...summary });
+            return summary;
+        } finally {
+            scope.cleanup();
+        }
+    }
+
+    _desktopMissingSearchSnapshot(status, jobId, totalTargets) {
+        const matches = Array.isArray(status?.matches)
+            ? status.matches.flatMap((match) => this._isValidHash(match?.hash)
+                ? [{
+                    hash: match.hash,
+                    size: Number.isSafeInteger(Number(match.size)) && Number(match.size) >= 0
+                        ? Number(match.size)
+                        : null,
+                    storageKind: match.storageKind === 'copy' ? 'copy' : 'reference'
+                }]
+                : [])
+            : [];
+        return {
+            jobId,
+            state: typeof status?.state === 'string' ? status.state : 'queued',
+            cancelled: status?.state === 'cancelled',
+            scannedFiles: safeNonNegativeInteger(status?.scannedFiles, 0),
+            scannedDirectories: safeNonNegativeInteger(status?.scannedDirectories, 0),
+            candidateFiles: safeNonNegativeInteger(status?.candidateFiles, 0),
+            hashedFiles: safeNonNegativeInteger(status?.hashedFiles, 0),
+            hashedBytes: safeNonNegativeInteger(status?.hashedBytes, 0),
+            totalTargets: safeNonNegativeInteger(status?.totalTargets, totalTargets),
+            matchedCount: safeNonNegativeInteger(status?.matchedCount, matches.length),
+            remainingCount: safeNonNegativeInteger(
+                status?.remainingCount, Math.max(0, totalTargets - matches.length)),
+            skippedEntries: safeNonNegativeInteger(status?.skippedEntries, 0),
+            matches,
+            error: typeof status?.error === 'string' ? status.error : null
+        };
+    }
+
+    async _finalizeDesktopMissingSearch(snapshot, {
+        signal = null,
+        ignoreAbort = false,
+        onProgress = null
+    } = {}) {
+        const restored = [];
+        for (const match of snapshot.matches) {
+            if (this._destroyed) break;
+            if (!ignoreAbort) this._throwIfRecoveryAborted(signal);
+            const local = await this.getLocalStorageStatus(match.hash);
+            if (this._destroyed) break;
+            if (!ignoreAbort) this._throwIfRecoveryAborted(signal);
+            if (local?.available !== true) continue;
+            const event = this._markHashAvailable(match.hash, {
+                size: Number.isSafeInteger(local.size) ? local.size : match.size,
+                storageKind: local.storageKind || match.storageKind,
+                source: 'desktop-recovery'
+            });
+            restored.push({
+                hash: match.hash,
+                size: Number.isSafeInteger(local.size) ? local.size : match.size,
+                storageKind: local.storageKind || match.storageKind,
+                fileIds: event?.fileIds || []
+            });
+        }
+        const result = {
+            ...snapshot,
+            restoredCount: restored.length,
+            restored,
+            recovered: restored
+        };
+        if (!this._destroyed && restored.length > 0) {
+            this._emit('storage-changed', {
+                source: 'missing-file-recovery',
+                restoredCount: restored.length,
+                hashes: restored.map((entry) => entry.hash)
+            });
+        }
+        if (!this._destroyed) {
+            this._emit('missing-files-restored', result);
+            this._reportRecoveryProgress(onProgress, result);
+        }
+        return result;
+    }
+
+    async _waitForMissingSearchPoll(delayMs, signal) {
+        this._throwIfRecoveryAborted(signal);
+        await new Promise((resolve, reject) => {
+            let timer;
+            const cleanup = () => signal?.removeEventListener?.('abort', abort);
+            const abort = () => {
+                clearTimeout(timer);
+                cleanup();
+                reject(new DOMException('Missing file search aborted', 'AbortError'));
+            };
+            timer = setTimeout(() => {
+                cleanup();
+                resolve();
+            }, delayMs);
+            signal?.addEventListener?.('abort', abort, { once: true });
+            if (signal?.aborted) abort();
+        });
+    }
+
+    // Desktop search keeps directory selection and native paths behind the
+    // storage/Electron boundary. FileManager supplies only immutable hash/size
+    // targets, polls path-free progress, and publishes matches after the
+    // backend has fingerprinted and registered their exact source files.
+    async searchMissingFilesOnDesktop(targets = null, {
+        onProgress = null,
+        signal = null
+    } = {}) {
+        const storage = this.grid.modules.get('core.storage')?.api;
+        if (typeof storage?.canSearchMissingFiles !== 'function' ||
+            storage.canSearchMissingFiles() !== true ||
+            typeof storage.startMissingFileSearch !== 'function' ||
+            typeof storage.getMissingFileSearch !== 'function' ||
+            typeof storage.cancelMissingFileSearch !== 'function') {
+            throw new Error('Searching this computer requires the Grid desktop app');
+        }
+        const sourceTargets = targets == null ? await this.listMissingFiles() : Array.from(targets || []);
+        const deduped = new Map();
+        for (const target of sourceTargets) {
+            const hash = target?.hash;
+            const size = optionalFileSize(target?.size);
+            if (!this._isValidHash(hash)) continue;
+            const existing = deduped.get(hash);
+            if (!existing || (existing.size === null && size !== null)) {
+                deduped.set(hash, { hash, size });
+            }
+        }
+        const searchTargets = [...deduped.values()];
+        if (searchTargets.length === 0) {
+            const complete = this._desktopMissingSearchSnapshot(
+                { state: 'complete', totalTargets: 0, remainingCount: 0 }, null, 0);
+            this._emit('missing-files-restored', complete);
+            this._reportRecoveryProgress(onProgress, complete);
+            return complete;
+        }
+
+        const scope = this._createRecoveryAbortScope(signal);
+        let jobId = null;
+        try {
+            const started = await storage.startMissingFileSearch(searchTargets);
+            jobId = started?.jobId || null;
+            this._throwIfRecoveryAborted(scope.signal);
+            if (started?.cancelled === true) {
+                const cancelled = this._desktopMissingSearchSnapshot(
+                    { state: 'cancelled', totalTargets: searchTargets.length },
+                    null,
+                    searchTargets.length);
+                this._emit('missing-files-restored', cancelled);
+                this._reportRecoveryProgress(onProgress, cancelled);
+                return cancelled;
+            }
+            if (typeof jobId !== 'string' || !jobId) {
+                throw new Error('Desktop missing-file search did not start');
+            }
+
+            let snapshot;
+            while (true) {
+                this._throwIfRecoveryAborted(scope.signal);
+                const status = await storage.getMissingFileSearch(jobId);
+                this._throwIfRecoveryAborted(scope.signal);
+                if (!status) throw new Error('Desktop missing-file search is unavailable');
+                snapshot = this._desktopMissingSearchSnapshot(
+                    status, jobId, searchTargets.length);
+                this._reportRecoveryProgress(onProgress, snapshot);
+                if (['complete', 'failed', 'cancelled'].includes(snapshot.state)) break;
+                await this._waitForMissingSearchPoll(MISSING_FILE_SEARCH_POLL_MS, scope.signal);
+            }
+            const result = await this._finalizeDesktopMissingSearch(snapshot, {
+                signal: scope.signal,
+                onProgress
+            });
+            if (snapshot.state === 'failed') {
+                const failure = new Error(snapshot.error || 'Desktop missing-file search failed');
+                failure.recoveryResult = result;
+                throw failure;
+            }
+            return result;
+        } catch (error) {
+            let cancellationResult = null;
+            if (jobId) {
+                try { cancellationResult = await storage.cancelMissingFileSearch(jobId); } catch {
+                    /* best effort */
+                }
+            }
+            // The backend commits already-hashed exact matches before resolving
+            // cancellation. Reconcile that terminal result even though the
+            // caller's signal is intentionally aborted, then preserve the
+            // ordinary AbortError contract for the caller.
+            if (scope.signal.aborted && cancellationResult &&
+                typeof cancellationResult === 'object' && !this._destroyed) {
+                try {
+                    const cancelled = this._desktopMissingSearchSnapshot(
+                        cancellationResult.status || cancellationResult,
+                        jobId,
+                        searchTargets.length);
+                    await this._finalizeDesktopMissingSearch(cancelled, {
+                        ignoreAbort: true,
+                        onProgress
+                    });
+                } catch (reconcileError) {
+                    console.warn('[Files] Could not reconcile cancelled file recovery:', reconcileError);
+                }
+            }
+            throw error;
+        } finally {
+            scope.cleanup();
+        }
+    }
+
     // Browse every complete local storage entry, including desktop references
     // whose bytes remain at their original path. The storage catalog is keyed
     // by hash and deliberately contains no private paths or user-facing names,
@@ -3954,22 +4640,26 @@ export class FileManager {
                 finiteNonNegative(value.lastModified, 0),
                 finiteNonNegative(value.createdAt, 0));
             const current = byHash.get(hash);
+            const size = optionalFileSize(value.size);
             if (!current) {
                 byHash.set(hash, {
                     name,
                     aliases: [name],
                     mimeType,
-                    size: finiteNonNegative(value.size, 0),
+                    size,
                     date,
-                    priority
+                    priority,
+                    usageCount: 1
                 });
                 return;
             }
+            current.usageCount = safeNonNegativeInteger(current.usageCount, 1) + 1;
             if (!current.aliases.includes(name)) current.aliases.push(name);
+            if (current.size === null && size !== null) current.size = size;
             if (priority < current.priority || (priority === current.priority && date > current.date)) {
                 current.name = name;
                 current.mimeType = mimeType || current.mimeType;
-                current.size = finiteNonNegative(value.size, current.size);
+                current.size = size ?? current.size;
                 current.date = date;
                 current.priority = priority;
             } else if (!current.mimeType && mimeType) {
@@ -3998,6 +4688,7 @@ export class FileManager {
         const manifestFiles = filenames.filter((name) =>
             name === 'space_state.json' || name === 'plaza_state.json' ||
             /^inventory_[A-Za-z0-9]*\.json$/.test(name) ||
+            /^object_templates_[A-Za-z0-9]*\.json$/.test(name) ||
             /^world_saves_[A-Za-z0-9]*\.json$/.test(name));
         const documents = await Promise.all(manifestFiles.map((name) =>
             storage.readFile(name).catch(() => null)));

@@ -17,7 +17,7 @@
         "test:widgets": "node --test test/widget-manager.test.mjs test/fps-counter.test.mjs",
         "test:windows": "node --test test/window-manager.test.mjs",
         "test:objects": "node --test test/objects-menu.test.mjs",
-        "test:files": "node --test test/file-manager.test.mjs",
+        "test:files": "node --test test/file-manager.test.mjs test/missing-files-window.test.mjs",
         "test:storage": "GRID_DISABLE_P2P=true node --test test/storage-large-files.test.mjs",
         "test:spaces": "node --test test/space-saves.test.mjs",
         "test:components": "node --test test/component-system.test.mjs test/component-update-order.test.mjs test/logic-components.test.mjs test/collider-walkable.test.mjs test/portal-spawn.test.mjs test/space-spawn-point.test.mjs test/space-users.test.mjs test/space-camera-effects.test.mjs test/scene-post-processing.test.mjs test/parent-attachment.test.mjs test/visual-components.test.mjs test/media-screen-component.test.mjs test/particle-effects.test.mjs test/material-surface-maps.test.mjs test/model-pipeline.test.mjs",

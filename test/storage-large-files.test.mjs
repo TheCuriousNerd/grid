@@ -164,6 +164,29 @@ async function waitForReferenceJob(base, jobId, timeoutMs = 10_000) {
     throw new Error(`Timed out waiting for reference job ${jobId}`);
 }
 
+async function waitForRecoveryJob(base, jobId, timeoutMs = 10_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        const status = await json(await fetch(`${base}/recovery/jobs/${jobId}`));
+        if (['complete', 'failed', 'cancelled'].includes(status.state)) return status;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`Timed out waiting for missing-file search ${jobId}`);
+}
+
+async function waitForRecoveryProgress(base, jobId, predicate, timeoutMs = 10_000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        const status = await json(await fetch(`${base}/recovery/jobs/${jobId}`));
+        if (predicate(status)) return status;
+        if (['complete', 'failed', 'cancelled'].includes(status.state)) {
+            throw new Error(`Missing-file search ${jobId} ended before expected progress`);
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    throw new Error(`Timed out waiting for missing-file search progress ${jobId}`);
+}
+
 async function createReference(started, base, sourcePath, options = {}) {
     const stat = await fs.stat(sourcePath);
     const prepared = started.createFileReferenceToken(sourcePath, {
@@ -271,6 +294,12 @@ test('the sandboxed Electron preload is self-contained', async () => {
     assert.match(main, /sandbox:\s*true/);
     assert.match(main, /contextIsolation:\s*true/);
     assert.match(main, /nodeIntegration:\s*false/);
+    assert.match(main, /did-start-navigation/);
+    assert.match(main, /render-process-gone/);
+    assert.match(main, /\.on\(['"]render-process-gone['"]/);
+    assert.doesNotMatch(main, /\.once\(['"]render-process-gone['"]/);
+    assert.match(main, /gridWindowGenerations/);
+    assert.match(main, /cancelMissingFileSearch/);
 });
 
 test('the production preload grants only direct drops in item order and exposes cancellation', async () => {
@@ -290,8 +319,11 @@ test('the production preload grants only direct drops in item order and exposes 
                     }
                 },
                 ipcRenderer: {
-                    async invoke(channel, grant) {
-                        calls.push({ channel, grant });
+                    async invoke(channel, payload) {
+                        calls.push({ channel, payload });
+                        if (channel === 'grid:start-missing-file-search') {
+                            return { cancelled: false, jobId: 'recovery-job-1' };
+                        }
                         return { token: `token-${calls.length}` };
                     }
                 },
@@ -371,8 +403,28 @@ test('the production preload grants only direct drops in item order and exposes 
         '00000000-0000-4000-8000-000000000001');
     assert.equal(second.referenceGrantId,
         '00000000-0000-4000-8000-000000000002');
-    assert.equal(calls[0].grant.sourcePath, '/volume-b/same.bin');
-    assert.equal(calls[1].grant.sourcePath, '/volume-a/same.bin');
+    assert.equal(calls[0].payload.sourcePath, '/volume-b/same.bin');
+    assert.equal(calls[1].payload.sourcePath, '/volume-a/same.bin');
+
+    const recovery = await exposed.startMissingFileSearch([{
+        hash: 'a'.repeat(64),
+        size: 123,
+        sourcePath: '/renderer/must/not/cross',
+        rootPath: '/renderer/must/not/cross'
+    }, {
+        hash: 'b'.repeat(64),
+        size: null,
+        sourcePath: '/renderer/also/must/not/cross'
+    }]);
+    assert.equal(recovery.cancelled, false);
+    assert.equal(recovery.jobId, 'recovery-job-1');
+    assert.equal(calls[2].channel, 'grid:start-missing-file-search');
+    assert.equal(JSON.stringify(calls[2].payload).includes('sourcePath'), false);
+    assert.equal(JSON.stringify(calls[2].payload).includes('rootPath'), false);
+    assert.equal(calls[2].payload.targets[0].hash, 'a'.repeat(64));
+    assert.equal(calls[2].payload.targets[0].size, 123);
+    assert.equal(calls[2].payload.targets[1].hash, 'b'.repeat(64));
+    assert.equal(calls[2].payload.targets[1].size, null);
 
     // Exercise the inline production factory's pending-capture cancellation,
     // not only the CommonJS test helper's copy of this security boundary.
@@ -828,6 +880,38 @@ test('rollback capabilities are generation-bound and adoption wins before rollba
     assert.equal(deletedReference.deletedReferences, 1);
     assert.equal((await fetch(`${base}/blob/${disposable.hash}`, { method: 'HEAD' })).status, 404);
     assert.deepEqual(await fs.readFile(disposableSource), disposableBytes);
+
+    // A failed recovery catalog replacement rolls back both the reference map
+    // and its generation fence, so the prior rollback capability remains valid.
+    const failedSource = path.join(sourceDir, 'failed-recovery-original.bin');
+    const failedBytes = Buffer.from('recovery catalog write must be transactional');
+    await fs.writeFile(failedSource, failedBytes);
+    const failedReference = await createReference(started, base, failedSource);
+    const failedSearchRoot = path.join(sourceDir, 'failed-recovery-search');
+    await fs.mkdir(failedSearchRoot);
+    await fs.rename(failedSource, path.join(failedSearchRoot, 'renamed.bin'));
+    const catalogPath = path.join(dataDir, 'blob_references.json');
+    const catalogBackup = path.join(dataDir, 'blob_references.test-backup.json');
+    await fs.rename(catalogPath, catalogBackup);
+    await fs.mkdir(catalogPath);
+    const failedRecovery = started.startMissingFileSearch(failedSearchRoot, [{
+        hash: failedReference.hash,
+        size: failedReference.size
+    }]);
+    const failedRecoveryStatus = await waitForRecoveryJob(base, failedRecovery.jobId);
+    assert.equal(failedRecoveryStatus.state, 'failed');
+    assert.equal(failedRecoveryStatus.error, 'storage-error');
+    assert.equal(failedRecoveryStatus.matchedCount, 0,
+        'an uncommitted match is never exposed as restored');
+    await fs.rm(catalogPath, { recursive: true });
+    await fs.rename(catalogBackup, catalogPath);
+    const rollbackAfterFailure = await rollback([{
+        hash: failedReference.hash,
+        rollbackToken: failedReference.rollbackToken
+    }]);
+    assert.equal(rollbackAfterFailure.deletedReferences, 1,
+        'failed catalog writes do not revoke the prior generation capability');
+    assert.equal((await fetch(`${base}/blob/${failedReference.hash}`, { method: 'HEAD' })).status, 404);
 });
 
 test('shared blob cleanup preserves every profile and fails closed on unreadable documents', async (t) => {
@@ -1112,6 +1196,267 @@ test('private local-file references avoid copies, fail closed, survive restart, 
     assert.equal((await fetch(`${base}/blob/${completed.hash}`, { method: 'HEAD' })).status, 404);
     const afterGcCatalog = JSON.parse(await fs.readFile(catalogPath, 'utf8'));
     assert.equal(afterGcCatalog.references[completed.hash], undefined);
+});
+
+test('native missing-file recovery recursively repairs references without exposing paths', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-recovery-storage-'));
+    const sourceDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-recovery-sources-'));
+    const searchRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-recovery-search-'));
+    let started = await startServer(32000 + (process.pid % 1000), dataDir);
+    let base = `http://127.0.0.1:${started.port}/api/storage`;
+    t.after(async () => {
+        await closeStartedServer(started);
+        await fs.rm(dataDir, { recursive: true, force: true });
+        await fs.rm(sourceDir, { recursive: true, force: true });
+        await fs.rm(searchRoot, { recursive: true, force: true });
+    });
+
+    const firstBytes = Buffer.from('first missing reference payload');
+    const secondBytes = Buffer.from('second payload with a different size');
+    const unknownSizeBytes = Buffer.from('legacy manifest without a stored byte count');
+    const firstSource = path.join(sourceDir, 'first-original.bin');
+    const secondSource = path.join(sourceDir, 'second-original.bin');
+    const unknownSizeSource = path.join(sourceDir, 'legacy-original.bin');
+    await fs.writeFile(firstSource, firstBytes);
+    await fs.writeFile(secondSource, secondBytes);
+    await fs.writeFile(unknownSizeSource, unknownSizeBytes);
+    const first = await createReference(started, base, firstSource, { spaceKey: 'recovery-space' });
+    const second = await createReference(started, base, secondSource, { spaceKey: 'recovery-space' });
+
+    const beforeCatalog = JSON.parse(
+        await fs.readFile(path.join(dataDir, 'blob_references.json'), 'utf8'));
+    const nested = path.join(searchRoot, 'nested', 'renamed');
+    await fs.mkdir(nested, { recursive: true });
+    const recoveredFirst = path.join(nested, 'unrelated-name-a.dat');
+    const recoveredSecond = path.join(searchRoot, 'unrelated-name-b.dat');
+    const recoveredUnknownSize = path.join(nested, 'legacy-renamed-without-size.dat');
+    await fs.rename(firstSource, recoveredFirst);
+    await fs.rename(secondSource, recoveredSecond);
+    await fs.rename(unknownSizeSource, recoveredUnknownSize);
+    await fs.writeFile(path.join(searchRoot, 'same-size-wrong-hash.dat'),
+        Buffer.alloc(firstBytes.length, 0x78));
+
+    assert.equal((await fetch(`${base}/blob/${first.hash}/status`).then((r) => r.json())).broken, true);
+    assert.equal((await fetch(`${base}/blob/${second.hash}/status`).then((r) => r.json())).broken, true);
+    const launched = started.startMissingFileSearch(searchRoot, [
+        { hash: first.hash, size: first.size },
+        { hash: second.hash, size: second.size },
+        { hash: first.hash, size: first.size },
+        { hash: sha256(unknownSizeBytes), size: null }
+    ]);
+    assert.match(launched.jobId, /^[0-9a-f-]{36}$/i);
+    const completed = await waitForRecoveryJob(base, launched.jobId);
+    assert.equal(completed.state, 'complete');
+    assert.equal(completed.totalTargets, 3);
+    assert.equal(completed.matchedCount, 3);
+    assert.equal(completed.remainingCount, 0);
+    assert.equal(completed.matches.length, completed.matchedCount);
+    assert.ok(completed.hashedFiles <= completed.candidateFiles);
+    assert.ok(completed.candidateFiles <= completed.scannedFiles);
+    assert.deepEqual(
+        completed.matches.map((match) => match.hash).sort(),
+        [first.hash, second.hash, sha256(unknownSizeBytes)].sort());
+    assert.ok(completed.matches.every((match) => match.storageKind === 'reference'));
+    assert.equal(completed.matches.find((match) =>
+        match.hash === sha256(unknownSizeBytes))?.size, unknownSizeBytes.length);
+
+    const publicJob = JSON.stringify({ launched, completed });
+    for (const privateValue of [
+        searchRoot,
+        recoveredFirst,
+        recoveredSecond,
+        recoveredUnknownSize,
+        'sourcePath',
+        'rootPath',
+        'fingerprint'
+    ]) {
+        assert.equal(publicJob.includes(privateValue), false, privateValue);
+    }
+    assert.equal((await fetch(`${base}/recovery/jobs`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rootPath: searchRoot, targets: [] })
+    })).status, 404);
+
+    assert.deepEqual(
+        Buffer.from(await (await fetch(`${base}/blob/${first.hash}`)).arrayBuffer()),
+        firstBytes);
+    assert.deepEqual(
+        Buffer.from(await (await fetch(`${base}/blob/${second.hash}`)).arrayBuffer()),
+        secondBytes);
+    assert.deepEqual(
+        Buffer.from(await (await fetch(
+            `${base}/blob/${sha256(unknownSizeBytes)}`)).arrayBuffer()),
+        unknownSizeBytes);
+    await assert.rejects(fs.access(path.join(dataDir, 'blobs', first.hash)), { code: 'ENOENT' });
+    await assert.rejects(fs.access(path.join(dataDir, 'blobs', second.hash)), { code: 'ENOENT' });
+
+    const afterCatalog = JSON.parse(
+        await fs.readFile(path.join(dataDir, 'blob_references.json'), 'utf8'));
+    for (const result of [first, second]) {
+        assert.equal(afterCatalog.references[result.hash].createdAt,
+            beforeCatalog.references[result.hash].createdAt);
+        assert.equal(afterCatalog.references[result.hash].spaceKey, 'recovery-space');
+    }
+    assert.equal(afterCatalog.references[sha256(unknownSizeBytes)].size,
+        unknownSizeBytes.length);
+
+    // A stale UI target cannot replace a reference that is healthy again.
+    const stale = started.startMissingFileSearch(searchRoot, [
+        { hash: first.hash, size: first.size }
+    ]);
+    const staleStatus = await waitForRecoveryJob(base, stale.jobId);
+    assert.equal(staleStatus.totalTargets, 0);
+    assert.equal(staleStatus.matchedCount, 0);
+    const afterStaleCatalog = JSON.parse(
+        await fs.readFile(path.join(dataDir, 'blob_references.json'), 'utf8'));
+    assert.equal(afterStaleCatalog.references[first.hash].sourcePath,
+        afterCatalog.references[first.hash].sourcePath);
+
+    await closeStartedServer(started);
+    started = null;
+    started = await startServer(33000 + (process.pid % 1000), dataDir);
+    base = `http://127.0.0.1:${started.port}/api/storage`;
+    assert.equal((await json(await fetch(`${base}/blob/${first.hash}/status`))).available, true);
+    assert.equal((await json(await fetch(`${base}/blob/${second.hash}/status`))).available, true);
+    assert.equal((await json(await fetch(
+        `${base}/blob/${sha256(unknownSizeBytes)}/status`))).available, true);
+});
+
+test('missing-file recovery validates scope, skips backend data, and cancels safely', async (t) => {
+    const container = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-recovery-safety-'));
+    const dataDir = path.join(container, 'grid-data');
+    const searchRoot = path.join(container, 'search');
+    await fs.mkdir(searchRoot, { recursive: true });
+    const started = await startServer(34000 + (process.pid % 1000), dataDir);
+    const base = `http://127.0.0.1:${started.port}/api/storage`;
+    t.after(async () => {
+        await closeStartedServer(started);
+        await fs.rm(container, { recursive: true, force: true });
+    });
+
+    const regularFile = path.join(searchRoot, 'regular-file.bin');
+    const regularBytes = Buffer.from('ordinary file');
+    await fs.writeFile(regularFile, regularBytes);
+    const validTarget = { hash: sha256(Buffer.from('not present')), size: 11 };
+    assert.throws(() => started.startMissingFileSearch('relative/path', [validTarget]),
+        /cannot be searched/i);
+    assert.throws(() => started.startMissingFileSearch(regularFile, [validTarget]),
+        /cannot be searched/i);
+    assert.throws(() => started.startMissingFileSearch(dataDir, [validTarget]),
+        /cannot be searched/i);
+    assert.throws(() => started.startMissingFileSearch(searchRoot, []), /at least one/i);
+    assert.throws(() => started.startMissingFileSearch(searchRoot, [{
+        hash: validTarget.hash.toUpperCase(),
+        size: validTarget.size
+    }]), /valid SHA-256/i);
+    assert.throws(() => started.startMissingFileSearch(searchRoot, [{
+        hash: validTarget.hash,
+        size: -1
+    }]), /valid SHA-256/i);
+    assert.throws(() => started.startMissingFileSearch(searchRoot, [{
+        hash: validTarget.hash,
+        size: String(validTarget.size)
+    }]), /valid SHA-256/i);
+    assert.throws(() => started.startMissingFileSearch(searchRoot, [
+        validTarget,
+        { hash: validTarget.hash, size: validTarget.size + 1 }
+    ]), /conflicting sizes/i);
+
+    if (process.platform !== 'win32') {
+        const symlinkRoot = path.join(container, 'search-link');
+        await fs.symlink(searchRoot, symlinkRoot, 'dir');
+        assert.throws(() => started.startMissingFileSearch(symlinkRoot, [validTarget]),
+            /cannot be searched/i);
+
+        // A parent directory swapped after hashing must not move a durable
+        // reference outside the folder grant at the final catalog commit.
+        const swapRoot = path.join(container, 'swap-root');
+        const movedRoot = path.join(container, 'swap-root-moved');
+        await fs.mkdir(swapRoot);
+        const swapBytes = Buffer.from('exact match staged before its parent is swapped');
+        await fs.writeFile(path.join(swapRoot, 'a-exact.bin'), swapBytes);
+        const slowSize = 512 * 1024 * 1024;
+        const slowHandle = await fs.open(path.join(swapRoot, 'z-slow.bin'), 'w');
+        await slowHandle.truncate(slowSize);
+        await slowHandle.close();
+        const swapped = started.startMissingFileSearch(swapRoot, [{
+            hash: sha256(swapBytes),
+            size: swapBytes.length
+        }, {
+            hash: 'd'.repeat(64),
+            size: slowSize
+        }]);
+        await waitForRecoveryProgress(base, swapped.jobId,
+            (status) => status.hashedFiles >= 1 && status.candidateFiles >= 2);
+        await fs.rename(swapRoot, movedRoot);
+        await fs.symlink(movedRoot, swapRoot, 'dir');
+        const cancelledSwap = await json(await fetch(
+            `${base}/recovery/jobs/${swapped.jobId}`, { method: 'DELETE' }));
+        assert.equal(cancelledSwap.status.state, 'cancelled');
+        assert.equal(cancelledSwap.status.matchedCount, 0);
+        assert.equal(cancelledSwap.status.remainingCount, 2);
+        assert.equal((await json(await fetch(
+            `${base}/blob/${sha256(swapBytes)}/status`))).available, false);
+    }
+
+    const wrongSize = started.startMissingFileSearch(searchRoot, [validTarget, validTarget]);
+    const wrongSizeStatus = await waitForRecoveryJob(base, wrongSize.jobId);
+    assert.equal(wrongSizeStatus.state, 'complete');
+    assert.equal(wrongSizeStatus.totalTargets, 1);
+    assert.equal(wrongSizeStatus.scannedFiles, 1);
+    assert.equal(wrongSizeStatus.candidateFiles, 0);
+    assert.equal(wrongSizeStatus.hashedFiles, 0);
+    assert.equal(wrongSizeStatus.hashedBytes, 0);
+
+    const sameSizeTarget = {
+        hash: sha256(Buffer.alloc(regularBytes.length, 0x7a)),
+        size: regularBytes.length
+    };
+    const wrongHash = started.startMissingFileSearch(searchRoot, [sameSizeTarget]);
+    const wrongHashStatus = await waitForRecoveryJob(base, wrongHash.jobId);
+    assert.equal(wrongHashStatus.candidateFiles, 1);
+    assert.equal(wrongHashStatus.hashedFiles, 1);
+    assert.equal(wrongHashStatus.matchedCount, 0);
+    assert.equal(wrongHashStatus.remainingCount, 1);
+
+    const knownUpgradeHash = sha256(regularBytes);
+    const knownUpgrade = started.startMissingFileSearch(searchRoot, [
+        { hash: knownUpgradeHash },
+        { hash: knownUpgradeHash, size: regularBytes.length }
+    ]);
+    const knownUpgradeStatus = await waitForRecoveryJob(base, knownUpgrade.jobId);
+    assert.equal(knownUpgradeStatus.totalTargets, 1);
+    assert.equal(knownUpgradeStatus.matchedCount, 1);
+    assert.equal(knownUpgradeStatus.matches[0].size, regularBytes.length);
+
+    const privateBytes = Buffer.from('only inside the backend data directory');
+    const privatePath = path.join(dataDir, 'private-match.bin');
+    await fs.writeFile(privatePath, privateBytes);
+    const privateTarget = { hash: sha256(privateBytes), size: privateBytes.length };
+    const skipsData = started.startMissingFileSearch(container, [privateTarget]);
+    const skipsDataStatus = await waitForRecoveryJob(base, skipsData.jobId);
+    assert.equal(skipsDataStatus.state, 'complete');
+    assert.equal(skipsDataStatus.matchedCount, 0);
+    assert.equal(skipsDataStatus.remainingCount, 1);
+    assert.ok(skipsDataStatus.skippedEntries >= 1);
+    assert.equal((await json(await fetch(
+        `${base}/blob/${privateTarget.hash}/status`))).available, false);
+
+    const cancelPath = path.join(searchRoot, 'cancelled-sparse.bin');
+    const cancelHandle = await fs.open(cancelPath, 'w');
+    await cancelHandle.truncate(512 * 1024 * 1024);
+    await cancelHandle.close();
+    const cancelTarget = { hash: 'f'.repeat(64), size: 512 * 1024 * 1024 };
+    const cancellable = started.startMissingFileSearch(searchRoot, [cancelTarget]);
+    assert.equal(started.cancelMissingFileSearch(cancellable.jobId), true);
+    const cancelled = await cancellable.done;
+    assert.equal(cancelled.state, 'cancelled');
+    assert.equal(cancelled.matchedCount, 0);
+    const cancelledJson = JSON.stringify(cancelled);
+    assert.equal(cancelledJson.includes(searchRoot), false);
+    assert.equal(cancelledJson.includes('sourcePath'), false);
+    assert.equal(cancelledJson.includes('fingerprint'), false);
 });
 
 test('a data directory has one live server owner and is reusable after close', async () => {

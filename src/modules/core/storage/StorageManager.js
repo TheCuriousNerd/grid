@@ -515,6 +515,52 @@ export class StorageManager {
         return null;
     }
 
+    canSearchMissingFiles() {
+        try {
+            return typeof globalThis.window?.gridDesktop?.startMissingFileSearch === 'function';
+        } catch {
+            return false;
+        }
+    }
+
+    // The desktop bridge opens the native directory picker and starts the scan
+    // inside the embedded backend. The selected path never reaches this method.
+    async startMissingFileSearch(targets) {
+        const start = globalThis.window?.gridDesktop?.startMissingFileSearch;
+        if (typeof start !== 'function') {
+            throw new Error('Missing-file search requires the Grid desktop app');
+        }
+        return await start(targets);
+    }
+
+    async getMissingFileSearch(jobId) {
+        if (typeof jobId !== 'string' || jobId.length < 1 || jobId.length > 128) return null;
+        try {
+            const response = await fetch(
+                `${this.apiBase}/recovery/jobs/${encodeURIComponent(jobId)}`);
+            if (!response.ok) return null;
+            return await response.json();
+        } catch (error) {
+            console.error('Missing-file search status error:', error);
+            return null;
+        }
+    }
+
+    async cancelMissingFileSearch(jobId) {
+        if (typeof jobId !== 'string' || jobId.length < 1 || jobId.length > 128) return false;
+        try {
+            const response = await fetch(
+                `${this.apiBase}/recovery/jobs/${encodeURIComponent(jobId)}`,
+                { method: 'DELETE' });
+            if (!response.ok) return false;
+            const result = await response.json();
+            return result?.status || true;
+        } catch (error) {
+            console.error('Missing-file search cancellation error:', error);
+            return false;
+        }
+    }
+
     async loadBlob(hash) {
         try {
             const response = await fetch(`${this.apiBase}/blob/${hash}`);
