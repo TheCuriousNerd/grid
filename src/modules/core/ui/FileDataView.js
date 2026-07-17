@@ -724,7 +724,7 @@ export function createFileDataView(grid, entityOrId) {
             onStatus(snapshot.error, true, { automatic: true });
         } else if (storageStatus.broken) {
             onStatus(
-                'The referenced original is missing or changed. Restore it at its original location before opening or sharing this file.',
+                'The referenced original is missing or changed. Use Cyberdeck → Data → Find missing files to reconnect an exact copy before opening or sharing it.',
                 true,
                 { automatic: true });
         } else if (!api) {
@@ -768,7 +768,25 @@ function createOverviewPane(grid) {
     const partial = metric('Partial files');
     const total = metric('Total on disk');
     storageGrid.append(owned, referenced, remote, partial, total);
-    storage.appendChild(storageGrid);
+    const recoveryActions = document.createElement('div');
+    recoveryActions.className = 'file-data-actions';
+    const findMissing = button(
+        'Find missing files…',
+        'Search a folder on this computer for exact matches to files Grid cannot currently open',
+        () => {
+            const opened = filesApi(grid)?.openMissingFileFinder?.();
+            if (!opened) {
+                grid.modules.get('core.ui')?.api?.showNotification?.(
+                    'The missing-file finder is still loading', 2500);
+            }
+        },
+        { primary: true }
+    );
+    recoveryActions.appendChild(findMissing);
+    const recoveryHint = document.createElement('div');
+    recoveryHint.className = 'file-data-message file-data-recovery-hint';
+    recoveryHint.textContent = 'Reconnect moved originals or restore other missing bytes from a folder you choose.';
+    storage.append(storageGrid, recoveryActions, recoveryHint);
 
     const space = document.createElement('section');
     space.className = 'file-data-section';
@@ -788,9 +806,11 @@ function createOverviewPane(grid) {
     startPolling(pane, async () => {
         const api = filesApi(grid);
         if (typeof api?.getDataUsageSnapshot !== 'function') {
+            findMissing.disabled = typeof api?.openMissingFileFinder !== 'function';
             status.textContent = 'Usage metrics will appear when the file service is ready.';
             return;
         }
+        findMissing.disabled = typeof api?.openMissingFileFinder !== 'function';
         const usage = normalizeUsage(await api.getDataUsageSnapshot() || {});
         if (!pane.isConnected) return;
         upload._value.textContent = formatRate(usage.uploadRate);

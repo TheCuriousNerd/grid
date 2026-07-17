@@ -238,6 +238,18 @@ async function waitForLegacyGrant(file, referencePath = null, grantId = null, ca
 }
 
 contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
+    async startMissingFileSearch(targets) {
+        if (Array.isArray(targets) && targets.length > 10_000) {
+            throw new Error('Too many missing files were supplied');
+        }
+        const pathFreeTargets = Array.isArray(targets)
+            ? targets.map((target) => ({ hash: target?.hash, size: target?.size }))
+            : targets;
+        return await ipcRenderer.invoke('grid:start-missing-file-search', {
+            targets: pathFreeTargets
+        });
+    },
+
     canReferenceFile(file, referencePath = null, captureKey = null) {
         return supportedPathFor(file) !== null ||
             droppedFiles.has(file, referencePath, captureKey);

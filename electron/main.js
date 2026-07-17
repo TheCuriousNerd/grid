@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain } from 'electron';
+import { app, BrowserWindow, dialog, ipcMain } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
@@ -18,20 +18,45 @@ console.log(`Data directory: ${dataDir} (dev local: ${isDevLocalData})`);
 
 let serverPort = 312;
 let createFileReferenceToken = null;
+let startMissingFileSearchJob = null;
+let cancelMissingFileSearchJob = null;
 const gridWindows = new Set();
 const gridWindowOrigins = new Map();
+const missingFileJobsByWindow = new Map();
+const gridWindowGenerations = new Map();
+
+const authorizedGridWindow = (event) => {
+    try {
+        const win = BrowserWindow.fromWebContents(event.sender);
+        const senderUrl = new URL(event.senderFrame?.url || '');
+        const trustedOrigin = senderUrl.protocol === 'http:' && senderUrl.hostname === 'localhost' &&
+            senderUrl.origin === gridWindowOrigins.get(win);
+        const isMainFrame = event.senderFrame && event.senderFrame === event.sender.mainFrame;
+        return win && gridWindows.has(win) && isMainFrame && trustedOrigin ? win : null;
+    } catch {
+        return null;
+    }
+};
+
+const cancelWindowMissingFileSearches = (win) => {
+    const jobs = missingFileJobsByWindow.get(win);
+    missingFileJobsByWindow.delete(win);
+    if (!jobs || typeof cancelMissingFileSearchJob !== 'function') return;
+    for (const jobId of jobs) {
+        try { cancelMissingFileSearchJob(jobId); } catch { /* best effort during teardown */ }
+    }
+};
+
+const retireWindowMissingFileSearches = (win) => {
+    gridWindowGenerations.set(win, (gridWindowGenerations.get(win) || 0) + 1);
+    cancelWindowMissingFileSearches(win);
+};
 
 // The renderer can ask the embedded backend to prepare an opaque capability,
 // but the absolute source path never crosses the local HTTP API. Only a
 // BrowserWindow created by this process may use the authority.
 ipcMain.handle('grid:prepare-file-reference', async (event, payload = {}) => {
-    const win = BrowserWindow.fromWebContents(event.sender);
-    let senderUrl = null;
-    try { senderUrl = new URL(event.senderFrame?.url || ''); } catch { /* unauthorized below */ }
-    const trustedOrigin = senderUrl?.protocol === 'http:' && senderUrl.hostname === 'localhost' &&
-        senderUrl.origin === gridWindowOrigins.get(win);
-    const isMainFrame = event.senderFrame && event.senderFrame === event.sender.mainFrame;
-    if (!win || !gridWindows.has(win) || !isMainFrame || !trustedOrigin) {
+    if (!authorizedGridWindow(event)) {
         throw new Error('File reference request is not authorized');
     }
     if (typeof createFileReferenceToken !== 'function') {
@@ -49,6 +74,56 @@ ipcMain.handle('grid:prepare-file-reference', async (event, payload = {}) => {
     }
 });
 
+// A selected directory is passed directly to the embedded backend authority.
+// Neither the renderer bridge nor localhost HTTP ever receives the path.
+ipcMain.handle('grid:start-missing-file-search', async (event, payload = {}) => {
+    const win = authorizedGridWindow(event);
+    if (!win) throw new Error('Missing-file search is not authorized');
+    const generation = gridWindowGenerations.get(win) || 0;
+    const ownerStillCurrent = () => !win.isDestroyed() &&
+        authorizedGridWindow(event) === win &&
+        gridWindowGenerations.get(win) === generation;
+    if (typeof startMissingFileSearchJob !== 'function') {
+        throw new Error('Missing-file search is unavailable');
+    }
+
+    let selection;
+    try {
+        selection = await dialog.showOpenDialog(win, {
+            title: 'Find missing Grid files',
+            buttonLabel: 'Search this folder',
+            properties: ['openDirectory']
+        });
+    } catch {
+        if (!ownerStillCurrent()) return { cancelled: true };
+        throw new Error('Could not open the folder picker');
+    }
+    // The native dialog is awaited. Revalidate its owning renderer before a
+    // selected path can start work, because it may have closed or crashed
+    // while the picker was open.
+    if (!ownerStillCurrent()) return { cancelled: true };
+    if (selection.canceled || selection.filePaths.length !== 1) return { cancelled: true };
+    try {
+        const started = startMissingFileSearchJob(selection.filePaths[0], payload.targets);
+        let jobs = missingFileJobsByWindow.get(win);
+        if (!jobs) {
+            jobs = new Set();
+            missingFileJobsByWindow.set(win, jobs);
+        }
+        jobs.add(started.jobId);
+        void Promise.resolve(started.done).finally(() => {
+            const current = missingFileJobsByWindow.get(win);
+            current?.delete(started.jobId);
+            if (current?.size === 0) missingFileJobsByWindow.delete(win);
+        });
+        return { cancelled: false, jobId: started.jobId };
+    } catch (error) {
+        // Backend validation errors are deliberately path-free. Do not serialize
+        // the native dialog result or a raw filesystem error back to the page.
+        throw new Error(error?.message || 'Could not search the selected folder');
+    }
+});
+
 app.whenReady().then(async () => {
     try {
         // The server also serves the built app (dist/) so the window loads
@@ -58,6 +133,8 @@ app.whenReady().then(async () => {
         const { port } = started;
         serverPort = port;
         createFileReferenceToken = started.createFileReferenceToken;
+        startMissingFileSearchJob = started.startMissingFileSearch;
+        cancelMissingFileSearchJob = started.cancelMissingFileSearch;
         console.log(`Background server started on port ${port}`);
     } catch (e) {
         console.error('Failed to start background server:', e);
@@ -90,9 +167,18 @@ const createWindow = () => {
         },
     });
     gridWindows.add(win);
+    gridWindowGenerations.set(win, 0);
+    win.webContents.on('did-start-navigation', (_event, _url, _isInPlace, isMainFrame) => {
+        if (isMainFrame) retireWindowMissingFileSearches(win);
+    });
+    win.webContents.on('render-process-gone', () => {
+        retireWindowMissingFileSearches(win);
+    });
     win.once('closed', () => {
+        retireWindowMissingFileSearches(win);
         gridWindows.delete(win);
         gridWindowOrigins.delete(win);
+        gridWindowGenerations.delete(win);
     });
 
     const queryInfo = `?serverPort=${serverPort}`;
