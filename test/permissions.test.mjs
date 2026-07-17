@@ -163,9 +163,55 @@ test('signed visit access is kept as session state without becoming a durable gr
     }), false, 'session Viewers cannot spawn without an explicit Editor grant');
     assert.equal(module.remotePermissions.size, 0, 'visibility access is not persisted as a grant');
 
+    module.remotePermissions.set(OWNER, { [LAYER]: PermissionLevel.ADMIN });
+    assert.equal(PermissionsModule.api.getLevel.call(
+        module, visitor, LAYER, { ownerPublicKey: OWNER }
+    ), PermissionLevel.VIEWER, 'the signed response overrides a stale durable grant');
+    assert.equal(PermissionsModule.api.can.call(module, 'entity:spawn', {
+        layerId: -2
+    }), false, 'a stale Admin grant cannot over-enable the active visit');
+
     module.remotePermissions.set(OWNER, { [LAYER]: PermissionLevel.NONE });
-    assert.equal(PermissionsModule.api.canVisitLayer.call(module, OWNER, LAYER), false,
-        'a durable explicit revoke overrides session visibility');
+    assert.equal(PermissionsModule.api.canVisitLayer.call(module, OWNER, LAYER), true,
+        'the signed response overrides a stale durable revoke');
+});
+
+test('cleared remote permission updates remove durable overrides and keep effective access', async () => {
+    let permissionUpdateHandler = null;
+    const saves = [];
+    const moduleMap = new Map();
+    const module = Object.create(PermissionsModule);
+    module.remotePermissions = new Map([[OWNER, { [LAYER]: PermissionLevel.NONE }]]);
+    module.remoteSessionPermissions = new Map([[OWNER, { [LAYER]: PermissionLevel.NONE }]]);
+    module.grid = { modules: {
+        get: (id) => moduleMap.get(id) || null,
+        emit() {}
+    } };
+    moduleMap.set('core.network', { api: {
+        on(event, handler) {
+            if (event === 'permission-update') permissionUpdateHandler = handler;
+        },
+        getPeerById: () => ({ publicKey: OWNER })
+    } });
+    moduleMap.set('core.storage', { api: {
+        saveFile: async (filename, value) => saves.push({ filename, value })
+    } });
+
+    module._setupNetworkListeners();
+    permissionUpdateHandler({
+        fromPeerId: 'owner-peer',
+        ownerPublicKey: OWNER,
+        layerId: LAYER,
+        level: PermissionLevel.VIEWER,
+        clear: true
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(module.remotePermissions.has(OWNER), false,
+        'Use default removes the stale persisted explicit rule');
+    assert.equal(module.remoteSessionPermissions.get(OWNER)[LAYER], PermissionLevel.VIEWER,
+        'the owner-computed default remains authoritative for this session');
+    assert.deepEqual(saves.at(-1)?.value, { owners: {} });
 });
 
 test('fresh profiles skip the optional remote-permissions read when no file exists', async () => {
