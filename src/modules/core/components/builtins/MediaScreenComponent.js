@@ -206,6 +206,8 @@ export class MediaScreenComponentRuntime {
                 depthWrite: backingOpacity >= 1
             })
         );
+        backing.visible = properties.showBezel !== false
+            && properties.enableTransparency !== true;
         backing.userData.entityId = this.object.id;
         backing.userData.componentId = component.id;
         root.add(backing);
@@ -526,14 +528,16 @@ export class MediaScreenComponentRuntime {
         texture.generateMipmaps = false;
         texture.needsUpdate = true;
         const properties = this.context.getComponent().properties || {};
+        const opacity = finiteNumber(properties.opacity, 1, 0, 1);
+        const transparent = properties.enableTransparency === true || opacity < 1;
         const material = new THREE.MeshBasicMaterial({
             map: texture,
             color: '#ffffff',
             side: properties.doubleSided === true ? THREE.DoubleSide : THREE.FrontSide,
-            transparent: finiteNumber(properties.opacity, 1, 0, 1) < 1,
-            opacity: finiteNumber(properties.opacity, 1, 0, 1),
+            transparent,
+            opacity,
             depthTest: true,
-            depthWrite: finiteNumber(properties.opacity, 1, 0, 1) >= 1
+            depthWrite: !transparent
         });
         const plane = new THREE.Mesh(new THREE.PlaneGeometry(1, 1), material);
         plane.position.z = 0.002;
@@ -1159,6 +1163,10 @@ export class MediaScreenComponentRuntime {
         const background = splitSerializedColor(properties.backgroundColor, '#05070a');
         const backingOpacity = opacity * background.alpha;
         if (this.backing?.material) {
+            // The authored background is the screen bezel. Alpha-aware media
+            // must not retain a full backing plane behind transparent pixels.
+            this.backing.visible = properties.showBezel !== false
+                && properties.enableTransparency !== true;
             this.backing.material.color.set(background.rgb);
             this.backing.material.side = properties.doubleSided === true
                 ? THREE.DoubleSide : THREE.FrontSide;
@@ -1168,9 +1176,10 @@ export class MediaScreenComponentRuntime {
             this.backing.material.needsUpdate = true;
         }
         if (this.contentMaterial) {
+            const transparent = properties.enableTransparency === true || opacity < 1;
             this.contentMaterial.opacity = opacity;
-            this.contentMaterial.transparent = opacity < 1;
-            this.contentMaterial.depthWrite = opacity >= 1;
+            this.contentMaterial.transparent = transparent;
+            this.contentMaterial.depthWrite = !transparent;
             this.contentMaterial.side = properties.doubleSided === true
                 ? THREE.DoubleSide : THREE.FrontSide;
             this.contentMaterial.needsUpdate = true;
@@ -1379,6 +1388,8 @@ export function createMediaScreenComponentDefinition() {
             fit: 'contain',
             backgroundColor: '#05070a',
             opacity: 1,
+            showBezel: true,
+            enableTransparency: false,
             doubleSided: false,
             replaceBaseVisual: false,
             offsetX: 0,
@@ -1430,6 +1441,16 @@ export function createMediaScreenComponentDefinition() {
             },
             backgroundColor: { type: 'color', label: 'Background color' },
             opacity: { type: 'number', label: 'Opacity', min: 0, max: 1, step: 0.05 },
+            showBezel: {
+                type: 'boolean', label: 'Show bezel',
+                visibleWhen: { property: 'sourceMode', equals: 'asset' },
+                description: 'Show the background frame behind and around the media.'
+            },
+            enableTransparency: {
+                type: 'boolean', label: 'Enable transparency',
+                visibleWhen: { property: 'sourceMode', equals: 'asset' },
+                description: 'Honor image and media alpha. The bezel is hidden so transparent pixels reveal the world.'
+            },
             doubleSided: { type: 'boolean', label: 'Double-sided' },
             replaceBaseVisual: {
                 type: 'boolean',
