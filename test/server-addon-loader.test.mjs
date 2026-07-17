@@ -123,6 +123,30 @@ test('add-on discovery uses packaged modules when staticDir is present', async (
     }
 });
 
+test('add-on discovery falls back to source modules when static modules are absent', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-addons-source-fallback-'));
+    const sourceModulesDir = path.join(root, 'source-modules');
+    const staticDir = path.join(root, 'dist');
+    try {
+        await fs.mkdir(staticDir, { recursive: true });
+        await writePackage(sourceModulesDir, 'source-only', {
+            id: 'ext.source-only',
+            client: { entry: 'index.js' }
+        });
+
+        assert.equal(
+            resolveAddonModulesDirectory({ staticDir, sourceModulesDir }),
+            sourceModulesDir
+        );
+        const discovery = discoverAddons({ staticDir, sourceModulesDir });
+        assert.equal(discovery.modulesDir, sourceModulesDir);
+        assert.deepEqual(discovery.addons.map((addon) => addon.slug), ['source-only']);
+        assert.deepEqual(discovery.addons.map((addon) => addon.manifest.id), ['ext.source-only']);
+    } finally {
+        await fs.rm(root, { recursive: true, force: true });
+    }
+});
+
 test('on-demand server entries import only after a trusted exact-route upgrade', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-addons-runtime-'));
     const modulesDir = path.join(root, 'modules');

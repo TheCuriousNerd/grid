@@ -118,8 +118,16 @@ const parseManifest = (manifestPath, slug, addonDir) => {
 };
 
 export function resolveAddonModulesDirectory({ staticDir = null, sourceModulesDir = null } = {}) {
-    if (staticDir) return path.resolve(staticDir, 'modules');
-    return path.resolve(sourceModulesDir || path.join(__dirname, '../public/modules'));
+    const sourceDir = path.resolve(sourceModulesDir || path.join(__dirname, '../public/modules'));
+    if (!staticDir) return sourceDir;
+
+    const staticModulesDir = path.resolve(staticDir, 'modules');
+    try {
+        if (fs.statSync(staticModulesDir).isDirectory()) return staticModulesDir;
+    } catch {
+        // A clean or incomplete build has no usable static modules directory.
+    }
+    return sourceDir;
 }
 
 export function discoverAddons({ staticDir = null, sourceModulesDir = null } = {}) {
