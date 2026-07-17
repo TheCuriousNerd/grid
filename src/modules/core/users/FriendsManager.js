@@ -231,8 +231,12 @@ export class FriendsManager {
     _handleFriendEvent(payload) {
         if (!payload?.event) return;
         const eventData = payload.event;
-        const sender = eventData.from || payload.from;
+        const sender = payload.senderPublicKey;
         if (!sender) return;
+        if (eventData.from && eventData.from !== sender) {
+            console.warn('[Friends] Ignoring event with a mismatched sender identity');
+            return;
+        }
 
         if (this.blockedUsers.has(sender)) {
             console.log('[Friends] Ignoring event from blocked user');
