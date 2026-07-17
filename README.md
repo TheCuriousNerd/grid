@@ -186,6 +186,9 @@ npm run test:components
 npm run test:input
 npm run test:profiles
 npm run test:templates
+npm run test:modules
+npm run test:addons
+npm run test:inventory
 ```
 
 Renderer/module changes should also be exercised in the app. For module work,

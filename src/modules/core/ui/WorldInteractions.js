@@ -1240,6 +1240,18 @@ export class WorldInteractions {
                     action: () => this.grid.modules.get('core.ui')?.api?.openCyberdeck?.('modules')
                 }
             );
+            // A module artifact is an inert, content-addressed source handle.
+            // Reviewers are supplied by external tooling through the module
+            // bus; this generic action never evaluates or installs the bytes.
+            if (entity.data?.artifact?.hash && entity.data?.integrity) {
+                items.push({
+                    label: 'Review Module Artifact',
+                    icon: '🔎',
+                    action: () => this.grid.modules.emit?.('module-artifact:review-requested', {
+                        entityId: entity.id
+                    })
+                });
+            }
             if (state === 'active' || state === 'disabled') {
                 items.push(
                     {
@@ -1259,7 +1271,7 @@ export class WorldInteractions {
         }
 
         const inventoryApi = this.grid.modules.get('core.inventory')?.api;
-        if (this._isFolderDroppable(entity) && inventoryApi?.captureEntities) {
+        if (this._isInventoryDroppable(entity) && inventoryApi?.captureEntities) {
             items.push({
                 label: 'Store in Inventory',
                 icon: '🎒',
@@ -1735,7 +1747,7 @@ export class WorldInteractions {
         ];
 
         const invApi = this.grid.modules.get('core.inventory')?.api;
-        const storable = targets.filter((t) => this._isFolderDroppable(t) &&
+        const storable = targets.filter((t) => this._isInventoryDroppable(t) &&
             (invApi?.canCaptureEntity?.(t) ?? true));
         if (storable.length && invApi?.captureEntities) {
             items.splice(items.length - 2, 0, {
@@ -1749,11 +1761,11 @@ export class WorldInteractions {
         ui.api.showContextMenu(screenX, screenY, items, { entityId: entity.id });
     }
 
-    // Move file/folder entities into the inventory (context menu path; the
+    // Move supported entities into the inventory (context menu path; the
     // drag path goes through _handleDomDrop → the inventory window).
     async _storeInInventory(entityList) {
         const inventory = this.grid.modules.get('core.inventory');
-        const ids = entityList.filter((e) => this._isFolderDroppable(e)).map((e) => e.id);
+        const ids = entityList.filter((e) => this._isInventoryDroppable(e)).map((e) => e.id);
         if (!ids.length || !inventory?.api?.captureEntities) return;
 
         const result = await inventory.api.captureEntities(ids);
@@ -5242,6 +5254,11 @@ export class WorldInteractions {
         // — storing or re-parenting them would create unopenable husks.
         if (entity.data?.generated) return false;
         return entity.type === 'core:file' || entity.type === 'core:directory';
+    }
+
+    _isInventoryDroppable(entity) {
+        return this._isFolderDroppable(entity) ||
+            (entity.type === 'core:module' && !!entity.data?.moduleId);
     }
 
     // Entities that DOM drop targets ([data-grid-entity-drop]) may accept:

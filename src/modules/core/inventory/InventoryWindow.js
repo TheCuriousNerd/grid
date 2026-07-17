@@ -331,7 +331,7 @@ export class InventoryWindow {
         root._invList = list;
         // WorldInteractions dispatches 'grid:entity-drop' here when a
         // carried world entity is released over the element.
-        list.dataset.gridEntityDrop = 'core:file core:directory';
+        list.dataset.gridEntityDrop = 'core:file core:directory core:module';
         list.addEventListener('grid:entity-drop', (e) => this._onEntityDrop(e, root));
 
         // Background interactions: click clears selection, right-click
@@ -817,7 +817,7 @@ export class InventoryWindow {
                 ? `No matches for “${state.query.trim()}”`
                 : state.path.length
                     ? 'This folder is empty'
-                    : 'Inventory is empty — drag files or folders in';
+                    : 'Inventory is empty — drag files, folders, or module chips in';
             list.appendChild(empty);
             return;
         }
@@ -912,7 +912,9 @@ export class InventoryWindow {
         } else {
             sub.textContent = meta.isDirectory
                 ? `${meta.children?.length || 0} item${(meta.children?.length || 0) === 1 ? '' : 's'}`
-                : this._formatSize(meta.size || 0);
+                : meta.itemType === 'module'
+                    ? `${meta.moduleType === 'core' ? 'core' : 'external'} module${meta.version ? ` · v${meta.version}` : ''}`
+                    : this._formatSize(meta.size || 0);
         }
 
         tile.append(icon, name, sub);
@@ -936,6 +938,8 @@ export class InventoryWindow {
                 state.path = [...itemPath, meta.cid];
                 state.selection.clear();
                 this._renderInto(root);
+            } else if (meta.itemType === 'module') {
+                this.grid.modules.get('core.ui')?.api?.openCyberdeck?.('modules');
             } else {
                 this.manager.openItem(meta);
             }
@@ -993,6 +997,7 @@ export class InventoryWindow {
 
     _iconFor(meta) {
         if (meta.isDirectory) return '📁';
+        if (meta.itemType === 'module') return '▣';
         const m = meta.mimeType || '';
         if (m.startsWith('image/')) return '🖼️';
         if (m.startsWith('video/')) return '🎬';
@@ -1112,14 +1117,14 @@ export class InventoryWindow {
     }
 
     // A world entity was released over this window (custom entity drag,
-    // relayed by WorldInteractions). Consume it if it's capturable
-    // files/folders; anything refused falls through to a normal world drop.
+    // relayed by WorldInteractions). Consume supported capturable entities;
+    // anything refused falls through to a normal world drop.
     _onEntityDrop(e, root) {
         const state = root._invState;
         const entities = this.grid.modules.get('core.entities');
         const droppable = (e.detail?.entityIds || []).filter((id) => {
             const type = entities?.api?.get?.(id)?.type;
-            return type === 'core:file' || type === 'core:directory';
+            return type === 'core:file' || type === 'core:directory' || type === 'core:module';
         });
         const accepted = droppable.filter((id) =>
             this.manager.canCaptureEntity(entities?.api?.get?.(id)));
@@ -1179,6 +1184,15 @@ export class InventoryWindow {
             items.push(
                 { header: 'Folder' },
                 { label: 'Open', icon: '📂', action: () => openFolder([...itemPath, meta.cid]) }
+            );
+        } else if (meta.itemType === 'module') {
+            items.push(
+                { header: 'Module Chip' },
+                {
+                    label: 'Open in Cyberdeck',
+                    icon: '🖥️',
+                    action: () => this.grid.modules.get('core.ui')?.api?.openCyberdeck?.('modules')
+                }
             );
         } else {
             items.push(

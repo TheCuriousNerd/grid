@@ -264,6 +264,75 @@ function createHarness(t) {
     };
 }
 
+test('Cyberdeck represents persisted source installs as pinned code rows', () => {
+    const cyberdeck = Object.create(CyberdeckWindow.prototype);
+    const integrity = `sha256-${'a'.repeat(64)}`;
+    const code = 'export default {};';
+    cyberdeck.grid = {
+        modules: {
+            list: () => [{
+                id: 'ext.pinned',
+                state: 'active',
+                manifest: { id: 'ext.pinned', type: 'user', source: 'inline' }
+            }],
+            get: (id) => id === 'core.storage' ? {
+                api: {
+                    get: () => [{
+                        id: 'ext.pinned', kind: 'code', code, integrity,
+                        artifact: { hash: 'b'.repeat(64) }
+                    }]
+                }
+            } : null
+        }
+    };
+
+    assert.deepEqual(cyberdeck._moduleRows(), [{
+        id: 'ext.pinned',
+        state: 'active',
+        manifest: { id: 'ext.pinned', type: 'user', source: 'inline' },
+        isCore: false,
+        installKind: 'code',
+        code,
+        integrity,
+        artifact: { hash: 'b'.repeat(64) },
+        source: `pinned:${integrity}`,
+        installed: true
+    }]);
+});
+
+test('Cyberdeck reloads pinned source through the integrity-aware code path', async (t) => {
+    const { cyberdeck, grid } = createHarness(t);
+    const integrity = `sha256-${'c'.repeat(64)}`;
+    const code = 'export default {};';
+    let resolveCall;
+    const called = new Promise((resolve) => { resolveCall = resolve; });
+    grid.modules.reloadFromCode = (source, options) => {
+        resolveCall({ source, options });
+        return Promise.resolve();
+    };
+    cyberdeck._moduleOp = async (fn) => fn();
+    const row = cyberdeck._buildModuleRow({
+        id: 'ext.pinned',
+        state: 'active',
+        manifest: { type: 'user' },
+        isCore: false,
+        installKind: 'code',
+        code,
+        integrity,
+        artifact: null,
+        source: `pinned:${integrity}`,
+        installed: true
+    });
+    const actions = row.children[2];
+
+    actions.children[1].onclick({ stopPropagation() {} });
+
+    assert.deepEqual(await called, {
+        source: code,
+        options: { id: 'ext.pinned', integrity, externalOnly: true }
+    });
+});
+
 test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open copy', (t) => {
     const harness = createHarness(t);
     const info = {

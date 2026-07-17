@@ -1,0 +1,14 @@
+{
+  "id": "ext.ai-dev",
+  "name": "AI Dev",
+  "version": "0.1.0",
+  "description": "Private in-space Codex development, review, and module sharing",
+  "client": {
+    "entry": "index.js"
+  },
+  "server": {
+    "entry": "server/index.js",
+    "activation": "on-demand",
+    "websocketPath": "/api/addons/ai-dev"
+  }
+}

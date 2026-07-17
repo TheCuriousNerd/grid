@@ -2,10 +2,14 @@ import * as THREE from 'three';
 import { CSS3DRenderer, CSS3DObject } from 'three/addons/renderers/CSS3DRenderer.js';
 import { WINDOW_WORLD_SCALE } from '../entities/default/WindowEntity.js';
 
+export const PRIVATE_WINDOW_ANCHOR_KIND = 'core:private-window';
+const PRIVATE_WINDOW_RECORDS_KEY = 'privateWindowPlacements:v1';
+
 /**
  * WindowManager - consistent floating windows for modules.
  *
- * ui.api.createWindow({ title, content, x, y, width, resizable }) returns a
+ * ui.api.createWindow({ title, content, x, y, width, resizable,
+ * privatePlacement }) returns a
  * handle. Every window gets the same chrome: a draggable title bar, focus
  * z-ordering, an optional native resize handle, minimize and close buttons,
  * and a cube-shaped toggle that places the window into 3D space as a
@@ -25,10 +29,11 @@ export class WindowManager {
         // options. Adoption passes the anchor entity in context so builders
         // with privacy boundaries can validate authoritative entity data
         // instead of trusting serializable params alone.
-        // A placed window stores its kind+params on the anchor entity, so
-        // the live window can be rebuilt from the entity alone — after a
-        // reload, or on another user's client.
+        // Public placements store kind+params on the anchor. Private
+        // placements instead keep reconstruction data in profile-scoped
+        // storage keyed by entity id; peers receive only a generic anchor.
         this.kinds = new Map();
+        this.privatePlacementRecords = new Map();
         this._placing = false; // suppress self-adoption during _toggle3D
 
         // CSS3D overlay (created lazily on first place-in-world)
@@ -59,10 +64,12 @@ export class WindowManager {
         this.grid.modules.on('entity:removed', ({ id, reason }) => {
             for (const win of this.windows) {
                 if (win.entityId !== id) continue;
-                // A world restore replaces the anchor from snapshot data. Do
-                // not retract an owned window to desktop just before the new
-                // anchor is spawned and adopted again.
-                if (reason?.startsWith?.('world-save')
+                // A layer unload or world replacement removes an anchor only
+                // from the current runtime. Discard the live surface and keep
+                // its owner-local reconstruction record so the persisted
+                // anchor can be adopted once when it is loaded again.
+                if (reason === 'layer-unload'
+                    || reason?.startsWith?.('world-save')
                     || reason?.startsWith?.('remote-world-save')
                     || reason?.startsWith?.('remote-layer-sync')) {
                     this._discard(win);
@@ -70,7 +77,10 @@ export class WindowManager {
                 }
                 // Your own retracted/deleted window returns to the desktop;
                 // an adopted view of someone else's window just goes away.
-                if (win.ownsEntity) this._restoreTo2D(win);
+                if (win.ownsEntity) {
+                    if (win.privatePlacement) this._forgetPrivatePlacement(id);
+                    this._restoreTo2D(win);
+                }
                 else this._discard(win);
             }
         });
@@ -142,7 +152,10 @@ export class WindowManager {
         // core.entities loads later, so this scan is a harmless no-op.)
         const entities = this.grid.modules.get('core.entities');
         for (const entity of entities?.api?.getAll?.() || []) {
-            if (entity.type === 'core:window' && entity.data?.kind === kind) {
+            const entityKind = entity.data?.private === true
+                ? this._getPrivatePlacement(entity.id)?.kind
+                : entity.data?.kind;
+            if (entity.type === 'core:window' && entityKind === kind) {
                 this._maybeAdopt(entity);
             }
         }
@@ -173,10 +186,25 @@ export class WindowManager {
             if (win.entityId === entity.id) return;
         }
 
-        const builder = this.kinds.get(entity.data?.kind);
+        // Private windows are an owner-only DOM surface. This check belongs
+        // here, before the kind builder is called, so every producer gets the
+        // same boundary and a foreign client cannot learn private content by
+        // registering (or retaining across hot reload) the same window kind.
+        // Use the authoritative entity owner rather than serializable params.
+        const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+        const ownsEntity = !!myKey && entity.data?.owner === myKey;
+        const privatePlacement = entity.data?.private === true;
+        if (privatePlacement && !ownsEntity) return;
+
+        const privateRecord = privatePlacement
+            ? this._getPrivatePlacement(entity.id)
+            : null;
+        const kind = privatePlacement ? privateRecord?.kind : entity.data?.kind;
+        const params = privatePlacement ? privateRecord?.params : entity.data?.params;
+        const builder = this.kinds.get(kind);
         if (!builder) return; // unknown content: placeholder panel stays
 
-        const options = builder(entity.data.params || {}, { entity, adopting: true });
+        const options = builder(params || {}, { entity, adopting: true });
         if (!options) {
             // Content prerequisites may spawn later in the same layer load
             // (e.g. the entity a properties window points at) — retry once.
@@ -191,13 +219,71 @@ export class WindowManager {
 
         const win = this.create({
             ...options,
-            kind: entity.data.kind,
-            params: entity.data.params
+            kind,
+            params,
+            privatePlacement
         });
 
-        const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
-        win.ownsEntity = !!myKey && entity.data.owner === myKey;
+        win.ownsEntity = ownsEntity;
         this._attachTo3D(win, entity);
+    }
+
+    _privatePlacementStorage() {
+        return this.grid.modules.get('core.storage')?.api || null;
+    }
+
+    _readPrivatePlacements() {
+        const stored = this._privatePlacementStorage()?.get?.(PRIVATE_WINDOW_RECORDS_KEY, {});
+        return stored && typeof stored === 'object' && !Array.isArray(stored) ? stored : {};
+    }
+
+    _getPrivatePlacement(entityId) {
+        if (!entityId) return null;
+        const cached = this.privatePlacementRecords.get(entityId);
+        if (cached) return cached;
+        const records = this._readPrivatePlacements();
+        if (!Object.hasOwn(records, entityId)) return null;
+        const record = records[entityId];
+        if (!record || typeof record.kind !== 'string' || !record.kind) return null;
+        const normalized = {
+            kind: record.kind,
+            params: record.params && typeof record.params === 'object' ? record.params : null
+        };
+        this.privatePlacementRecords.set(entityId, normalized);
+        return normalized;
+    }
+
+    _rememberPrivatePlacement(entityId, kind, params) {
+        if (!entityId || typeof kind !== 'string' || !kind) return false;
+        let record;
+        try {
+            record = {
+                kind,
+                params: params == null ? null : JSON.parse(JSON.stringify(params))
+            };
+        } catch {
+            return false;
+        }
+        const storage = this._privatePlacementStorage();
+        if (storage?.set) {
+            const records = this._readPrivatePlacements();
+            const next = { ...records, [entityId]: record };
+            if (storage.set(PRIVATE_WINDOW_RECORDS_KEY, next) === false) return false;
+        }
+        this.privatePlacementRecords.set(entityId, record);
+        return true;
+    }
+
+    _forgetPrivatePlacement(entityId) {
+        if (!entityId) return;
+        this.privatePlacementRecords.delete(entityId);
+        const storage = this._privatePlacementStorage();
+        if (!storage?.set) return;
+        const records = this._readPrivatePlacements();
+        if (!Object.hasOwn(records, entityId)) return;
+        const next = { ...records };
+        delete next[entityId];
+        storage.set(PRIVATE_WINDOW_RECORDS_KEY, next);
     }
 
     onUpdate() {
@@ -314,7 +400,8 @@ export class WindowManager {
     create({
         title = 'Window', content = null, x = 120, y = 120, width = 260,
         height = null, resizable = true, minWidth = 180, minHeight = 80,
-        kind = null, params = null, onDispose = null, refresh = null, setTab = null
+        kind = null, params = null, privatePlacement = false,
+        onDispose = null, refresh = null, setTab = null
     } = {}) {
         // Flex column so the body is the part that gives when the window is
         // resized smaller than its content — it scrolls instead of clipping.
@@ -335,7 +422,9 @@ export class WindowManager {
             `left:${Math.min(x, window.innerWidth - width - 20)}px;` +
             `top:${Math.min(y, window.innerHeight - 200)}px;z-index:${++this.zCounter};`;
 
-        // Title bar: title, place-in-world toggle, minimize, close
+        // Title bar: title, place-in-world toggle, optional privacy marker,
+        // minimize, close. The marker sits immediately beside the cube so the
+        // user can see the placement boundary before putting it in the world.
         const header = document.createElement('div');
         header.style.cssText =
             'display:flex;flex:0 0 auto;justify-content:space-between;align-items:center;gap:6px;' +
@@ -356,16 +445,32 @@ export class WindowManager {
             return btn;
         };
 
-        const toggle3dBtn = chromeBtn('Place in world (visible to others)');
+        const isPrivatePlacement = privatePlacement === true;
+        const desktopPlacementLabel = isPrivatePlacement
+            ? 'Place private window in world (contents visible only to you)'
+            : 'Place in world (visible to others)';
+        const toggle3dBtn = chromeBtn(desktopPlacementLabel);
         toggle3dBtn.innerHTML =
             '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">' +
             '<path d="M12 2 L21 7 V17 L12 22 L3 17 V7 Z"/><path d="M12 12 L21 7 M12 12 L3 7 M12 12 V22"/></svg>';
+        const privateIndicator = document.createElement('span');
+        const privateLabel = 'Private in world — only you can view this window';
+        privateIndicator.className = 'grid-window-private-indicator';
+        privateIndicator.title = privateLabel;
+        privateIndicator.setAttribute('role', 'img');
+        privateIndicator.setAttribute('aria-label', privateLabel);
+        privateIndicator.hidden = !isPrivatePlacement;
+        privateIndicator.style.cssText =
+            'display:inline-flex;align-items:center;color:#a78bfa;line-height:1;';
+        privateIndicator.innerHTML =
+            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+            '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11 V7 A4 4 0 0 1 16 7 V11"/></svg>';
         const minimizeBtn = chromeBtn('Minimize');
         minimizeBtn.textContent = '−';
         const closeBtn = chromeBtn('Close');
         closeBtn.textContent = '✕';
 
-        header.append(titleEl, toggle3dBtn, minimizeBtn, closeBtn);
+        header.append(titleEl, toggle3dBtn, privateIndicator, minimizeBtn, closeBtn);
         el.appendChild(header);
 
         // Body: caller content goes here. flex + min-height:0 lets it shrink
@@ -385,6 +490,7 @@ export class WindowManager {
 
         const win = {
             el, body, header, titleEl, title, resizable, kind, params,
+            privatePlacement: isPrivatePlacement,
             entityId: null,
             ownsEntity: false,
             cssObj: null,
@@ -433,6 +539,7 @@ export class WindowManager {
         minimizeBtn.addEventListener('click', () => win.minimize());
         toggle3dBtn.addEventListener('click', () => win.toggle3D());
         win.toggle3dBtn = toggle3dBtn;
+        win.privateIndicator = privateIndicator;
         win.minimizeBtn = minimizeBtn;
 
         // Focus on interaction
@@ -674,6 +781,7 @@ export class WindowManager {
                 // Retract the shared window entirely.
                 const entityId = win.entityId;
                 this._restoreTo2D(win);
+                if (win.privatePlacement) this._forgetPrivatePlacement(entityId);
                 this.grid.modules.get('core.entities')?.api?.remove?.(entityId);
             } else {
                 // Someone else's window: only close our live view; the
@@ -744,6 +852,7 @@ export class WindowManager {
         if (win.entityId) {
             if (win.ownsEntity) {
                 // Back to the desktop: removing the entity triggers _restoreTo2D.
+                if (win.privatePlacement) this._forgetPrivatePlacement(win.entityId);
                 this.grid.modules.get('core.entities')?.api?.remove?.(win.entityId);
             } else {
                 this._detach(win);
@@ -769,11 +878,15 @@ export class WindowManager {
             entity = await entities.api.spawn('core:window', {
                 position: { x: pos.x, y: Math.max(pos.y, 0.5), z: pos.z },
                 rotation: { x: 0, y: Math.atan2(camera.position.x - pos.x, camera.position.z - pos.z), z: 0 },
-                title: win.title,
+                // A private anchor is still a shared spatial object, so use a
+                // generic title in its serialized data. The owner keeps the
+                // real title solely in the live DOM view.
+                title: win.privatePlacement ? 'Private window' : win.title,
                 width: Math.round(rect.width),
                 height: Math.round(rect.height),
-                kind: win.kind,
-                params: win.params
+                kind: win.privatePlacement ? PRIVATE_WINDOW_ANCHOR_KIND : win.kind,
+                ...(win.privatePlacement ? {} : { params: win.params }),
+                private: win.privatePlacement === true
             });
         } finally {
             this._placing = false;
@@ -784,11 +897,21 @@ export class WindowManager {
             return;
         }
 
+        if (win.privatePlacement &&
+            !this._rememberPrivatePlacement(entity.id, win.kind, win.params)) {
+            this.grid.modules.get('core.entities')?.api?.remove?.(entity.id);
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                'Could not save private window placement', 2500
+            );
+            return;
+        }
+
         // The desktop window can be closed (or this manager can be destroyed
         // by a UI reload) while the anchor spawn is awaiting permission or a
         // frame boundary. Cancel that late result instead of attaching an
         // untracked element and persisting an orphan anchor.
         if (this._destroyed || !this.windows.has(win)) {
+            if (win.privatePlacement) this._forgetPrivatePlacement(entity.id);
             this.grid.modules.get('core.entities')?.api?.remove?.(entity.id);
             return;
         }
@@ -913,7 +1036,9 @@ export class WindowManager {
         win.el.style.resize = win.resizable ? 'both' : 'none';
         win.el.style.zIndex = `${++this.zCounter}`;
         win.toggle3dBtn.style.color = '#aaa';
-        win.toggle3dBtn.title = 'Place in world (visible to others)';
+        win.toggle3dBtn.title = win.privatePlacement
+            ? 'Place private window in world (contents visible only to you)'
+            : 'Place in world (visible to others)';
         win.toggle3dBtn.setAttribute('aria-label', win.toggle3dBtn.title);
         win.minimizeBtn.hidden = false;
     }

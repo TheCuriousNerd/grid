@@ -20,7 +20,9 @@ modules.getState(id);                  // 'loading' | 'active' | 'disabled' | 'e
 
 await modules.loadFromURL(url);        // dynamic import of an external module
 await modules.loadFromCode(code);      // same, from source text
+await modules.loadOrReloadFromCode(code, { id, integrity, externalOnly: true }); // reviewed author loop
 await modules.install(url);            // loadFromURL + persist across boots
+await modules.installFromCode(code, { id, integrity }); // persist exact hash-pinned bytes
 await modules.uninstall(id);           // unload + unpersist
 ```
 
@@ -348,6 +350,14 @@ Constraints:
   `installedModules`) and load automatically at boot, after all core
   modules. A broken external module is skipped with an error — it never
   breaks boot.
+- Reviewed source can be installed with `installFromCode`. Grid stores the
+  exact source plus a lowercase `sha256-<hex>` integrity pin in the current
+  profile. Boot verifies the pin before importing anything and skips changed
+  or malformed records. `loadOrReloadFromCode` uses the normal state-carrying,
+  rollback-aware reload path. `installFromCode` refuses source that claims a
+  core id or core module type; review tools should pass `externalOnly: true`
+  plus an explicit external `id` to transient load/reload methods for the same
+  pre-import boundary. The exported manifest id must match that reviewed id.
 
 A complete working example ships at `public/modules/hello-grid.js`
 (`mod install /modules/hello-grid.js` in dev) — it demonstrates the

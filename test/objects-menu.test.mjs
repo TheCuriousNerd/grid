@@ -42,6 +42,58 @@ import {
     SelectionBoxHelper
 } from '../src/modules/core/ui/SelectionBoxHelper.js';
 
+test('module chips with stable ids are eligible for inventory storage', () => {
+    const interactions = Object.create(WorldInteractions.prototype);
+    assert.equal(interactions._isInventoryDroppable({
+        type: 'core:module', data: { moduleId: 'ext.generated' }
+    }), true);
+    assert.equal(interactions._isInventoryDroppable({
+        type: 'core:module', data: {}
+    }), false);
+    assert.equal(interactions._isInventoryDroppable({
+        type: 'core:file', data: { generated: true }
+    }), false);
+});
+
+test('module artifact context action emits a provider-neutral review request', () => {
+    const entity = {
+        id: 'review-chip',
+        type: 'core:module',
+        data: {
+            moduleId: 'ext.generated',
+            integrity: `sha256-${'a'.repeat(64)}`,
+            artifact: { hash: 'b'.repeat(64) }
+        }
+    };
+    let menuItems = null;
+    const emitted = [];
+    const modules = new Map([
+        ['core.entities', { api: { get: (id) => id === entity.id ? entity : null } }],
+        ['core.ui', { api: { showContextMenu: (_x, _y, items) => { menuItems = items; } } }]
+    ]);
+    const interactions = new WorldInteractions({
+        modules: {
+            get: (id) => modules.get(id) || null,
+            getState: () => null,
+            emit: (event, payload) => emitted.push({ event, payload })
+        }
+    });
+
+    interactions._onEntityRightClick({
+        entityId: entity.id,
+        screenX: 10,
+        screenY: 20
+    });
+    const review = menuItems.find((item) => item.label === 'Review Module Artifact');
+    assert.ok(review);
+    review.action();
+
+    assert.deepEqual(emitted, [{
+        event: 'module-artifact:review-requested',
+        payload: { entityId: entity.id }
+    }]);
+});
+
 test('selection outlines use thick screen-space lines and follow object bounds', () => {
     const mesh = new THREE.Mesh(new THREE.BoxGeometry(2, 4, 6));
     mesh.position.set(5, 7, 11);

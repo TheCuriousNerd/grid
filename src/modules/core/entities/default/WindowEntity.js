@@ -10,13 +10,36 @@ export const WINDOW_WORLD_SCALE = 0.01;
  *
  * The user who placed the window sees the live DOM window (CSS3D overlay,
  * managed by WindowManager) anchored to this entity; everyone else sees
- * this panel with the window's title. data: { title, width, height } (px).
+ * this panel with the window's title. Private windows deliberately render as
+ * a blank plane with no title/content clues. data: { title, width, height,
+ * private } (px).
  */
 export class WindowEntity extends Entity {
     async onCreate() {
         const width = this.data.width || 260;
         const height = this.data.height || 180;
         const title = this.data.title || 'Window';
+
+        const geometry = new THREE.PlaneGeometry(
+            width * WINDOW_WORLD_SCALE,
+            height * WINDOW_WORLD_SCALE
+        );
+
+        if (this.data.private === true) {
+            // Do not create a canvas/texture at all: a foreign client sees a
+            // neutral blank spatial placeholder and cannot recover title or
+            // content hints from its material. The owner-side WindowManager
+            // replaces this mesh with the private live DOM view.
+            const material = new THREE.MeshBasicMaterial({
+                color: 0x14141e,
+                side: THREE.DoubleSide
+            });
+            this.mesh = new THREE.Mesh(geometry, material);
+            this.mesh.position.copy(this.position);
+            this.mesh.rotation.copy(this.rotation);
+            this.mesh.scale.copy(this.scale);
+            return;
+        }
 
         const canvas = document.createElement('canvas');
         canvas.width = 512;
@@ -40,10 +63,6 @@ export class WindowEntity extends Entity {
         ctx.fillText(title, 16, 2 + barHeight / 2);
 
         const texture = new THREE.CanvasTexture(canvas);
-        const geometry = new THREE.PlaneGeometry(
-            width * WINDOW_WORLD_SCALE,
-            height * WINDOW_WORLD_SCALE
-        );
         const material = new THREE.MeshBasicMaterial({
             map: texture,
             side: THREE.DoubleSide,
