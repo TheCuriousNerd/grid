@@ -111,16 +111,27 @@ test('media screen downsamples oversized still images before texture installatio
 
 test('media screen keeps animated image decoders mounted and uploads later GIF frames', async () => {
     const previousDocument = globalThis.document;
+    const previousImageDecoder = globalThis.ImageDecoder;
     const previousLoadAsync = THREE.TextureLoader.prototype.loadAsync;
     const body = new FakeElement('body');
     const image = new FakeElement('img');
     image.naturalWidth = 320;
     image.naturalHeight = 180;
+    const canvas = new FakeElement('canvas');
+    let drawCount = 0;
+    const canvasContext = {
+        canvas,
+        drawImage() { drawCount++; }
+    };
+    canvas.getContext = () => canvasContext;
     globalThis.document = {
         body,
-        createElement: (tagName) => new FakeElement(tagName)
+        createElement: (tagName) => tagName === 'canvas' ? canvas : new FakeElement(tagName)
     };
+    delete globalThis.ImageDecoder;
     const sourceTexture = new THREE.Texture(image);
+    let sourceDisposed = 0;
+    sourceTexture.dispose = () => { sourceDisposed++; };
     THREE.TextureLoader.prototype.loadAsync = async () => sourceTexture;
     const component = {
         id: 'animated-gif-screen',
@@ -141,12 +152,18 @@ test('media screen keeps animated image decoders mounted and uploads later GIF f
         await runtime._loadImage('blob:animated-gif', 1, { animated: true });
         assert.equal(runtime.animatedImage, true);
         assert.equal(runtime.needsUpdate, true);
+        assert.ok(runtime.texture instanceof THREE.CanvasTexture,
+            'animated frames use stable canvas dimensions for WebGL uploads');
+        assert.equal(runtime.texture.image, canvas);
+        assert.equal(sourceDisposed, 1);
+        assert.equal(drawCount, 1, 'the first decoded frame is copied into the canvas');
         assert.equal(image.parentNode, body,
             'the browser decoder source stays mounted while the screen is active');
         assert.equal(image.attributes.get('data-grid-animated-media-screen'), component.id);
 
         const version = runtime.texture.version;
         runtime.updateFrame(1 / 30);
+        assert.equal(drawCount, 2, 'later decoded frames are copied into the same canvas');
         assert.ok(runtime.texture.version > version,
             'the current decoded GIF frame is marked for a fresh GPU upload');
 
@@ -155,6 +172,96 @@ test('media screen keeps animated image decoders mounted and uploads later GIF f
     } finally {
         await runtime.destroy();
         THREE.TextureLoader.prototype.loadAsync = previousLoadAsync;
+        if (previousImageDecoder === undefined) delete globalThis.ImageDecoder;
+        else globalThis.ImageDecoder = previousImageDecoder;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    }
+});
+
+test('media screen decodes GIF frames into a stable canvas when ImageDecoder is available', async () => {
+    const previousDocument = globalThis.document;
+    const previousImageDecoder = globalThis.ImageDecoder;
+    const previousLoadAsync = THREE.TextureLoader.prototype.loadAsync;
+    const body = new FakeElement('body');
+    const image = new FakeElement('img');
+    image.naturalWidth = 320;
+    image.naturalHeight = 180;
+    const canvas = new FakeElement('canvas');
+    const drawnFrames = [];
+    const canvasContext = {
+        canvas,
+        drawImage(source) { drawnFrames.push(source.frameIndex ?? 'browser'); }
+    };
+    canvas.getContext = () => canvasContext;
+    globalThis.document = {
+        body,
+        createElement: (tagName) => tagName === 'canvas' ? canvas : new FakeElement(tagName)
+    };
+    const decoders = [];
+    globalThis.ImageDecoder = class {
+        constructor() {
+            this.closed = false;
+            this.tracks = {
+                ready: Promise.resolve(),
+                selectedTrack: { frameCount: 8, repetitionCount: Infinity }
+            };
+            decoders.push(this);
+        }
+        async decode({ frameIndex }) {
+            return {
+                image: {
+                    frameIndex,
+                    duration: 100_000,
+                    close() {}
+                }
+            };
+        }
+        close() { this.closed = true; }
+    };
+    THREE.TextureLoader.prototype.loadAsync = async () => new THREE.Texture(image);
+    const component = {
+        id: 'decoded-gif-screen',
+        properties: { ...createMediaScreenComponentDefinition().defaultProperties }
+    };
+    const object = { id: 'decoded-gif-host', mesh: new THREE.Group() };
+    const runtime = new MediaScreenComponentRuntime({
+        object,
+        getComponent: () => component,
+        setStatus() {},
+        grid: { modules: { get: () => null } },
+        releaseAsset() {}
+    });
+    runtime.root = new THREE.Group();
+    object.mesh.add(runtime.root);
+    runtime.generation = 1;
+    try {
+        await runtime._loadImage('blob:decoded-gif', 1, {
+            animated: true,
+            blob: new Blob(['GIF89a'], { type: 'image/gif' }),
+            mimeType: 'image/gif'
+        });
+        assert.ok(runtime.texture instanceof THREE.CanvasTexture);
+        assert.equal(runtime.animatedImageDecoder, decoders[0]);
+        assert.equal(runtime.animatedImageFrameCount, 8);
+        assert.equal(runtime.mountedAnimatedImage, null);
+        assert.equal(image.parentNode, null,
+            'explicitly decoded GIFs do not depend on a hidden DOM image advancing');
+        assert.deepEqual(drawnFrames, ['browser', 0]);
+
+        runtime.updateFrame(0.45);
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        assert.equal(runtime.animatedImageFrameIndex, 4,
+            'a dropped render interval skips to the matching decoded frame');
+        assert.deepEqual(drawnFrames, ['browser', 0, 4]);
+
+        await runtime.destroy();
+        assert.equal(decoders[0].closed, true);
+    } finally {
+        await runtime.destroy();
+        THREE.TextureLoader.prototype.loadAsync = previousLoadAsync;
+        if (previousImageDecoder === undefined) delete globalThis.ImageDecoder;
+        else globalThis.ImageDecoder = previousImageDecoder;
         if (previousDocument === undefined) delete globalThis.document;
         else globalThis.document = previousDocument;
     }
