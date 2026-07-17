@@ -27,6 +27,7 @@ import { createColliderWalkableComponentDefinition } from './builtins/ColliderWa
 import { createPortalSpawnComponentDefinition } from './builtins/PortalSpawnComponent.js';
 import { createSpaceSpawnPointComponentDefinition } from './builtins/SpaceSpawnPointComponent.js';
 import { createSpaceUsersComponentDefinition } from './builtins/SpaceUsersComponent.js';
+import { createSpaceCameraEffectsComponentDefinition } from './builtins/SpaceCameraEffectsComponent.js';
 import { createParentAttachmentComponentDefinition } from './builtins/ParentAttachmentComponent.js';
 import { createModelAnimationComponentDefinition } from './builtins/ModelAnimationComponent.js';
 import { createTextSignComponentDefinition } from './builtins/TextSignComponent.js';
@@ -57,6 +58,7 @@ const BUILTIN_DEFINITIONS = [
     createPortalSpawnComponentDefinition,
     createSpaceSpawnPointComponentDefinition,
     createSpaceUsersComponentDefinition,
+    createSpaceCameraEffectsComponentDefinition,
     createParentAttachmentComponentDefinition,
     createModelAnimationComponentDefinition,
     createTextSignComponentDefinition,
@@ -178,7 +180,7 @@ export default {
                 this.runtime?.suspendTypes(
                     [
                         'space-lighting', 'space-skybox', 'space-grid',
-                        'space-users', 'collider-walkable'
+                        'space-users', 'space-camera-effects', 'collider-walkable'
                     ],
                     'Scene environment is reloading'
                 );
@@ -205,7 +207,7 @@ export default {
             if (id === 'core.scene') {
                 this.runtime?.refreshTypes([
                     'space-lighting', 'space-skybox', 'space-grid',
-                    'space-users', 'collider-walkable'
+                    'space-users', 'space-camera-effects', 'collider-walkable'
                 ]);
             }
             if (id === 'core.files') {
