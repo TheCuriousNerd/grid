@@ -1,287 +1,240 @@
 # Grid
 
-A local-first 3D spatial environment where you navigate, place, and interact with apps, models, desktops, and files in space. Built for desktop (Electron) and browser, with WebXR planned.
+Grid is a local-first spatial creation and collaboration environment. It runs in
+Electron or a browser and combines a Three.js world, editable objects and files,
+creator components, managed 2D/3D UI, local profiles, and LAN multiplayer.
 
----
+Grid is under active development. The sections below describe what is in the
+current source; planned work is kept separate under [What is next?](#what-is-next).
 
-## What is Grid?
+## What works today
 
-Grid reimagines computing as a spatial experience. Instead of windows trapped on a flat screen, your applications, files, and tools exist in a navigable 3D space you control.
+- **Build spatial worlds** — spawn lit primitives, import common 3D formats,
+  arrange nested objects, lock movement, edit transforms and properties, and use
+  undo/redo for world changes.
+- **Author with components** — add models, lights, text, materials, media screens,
+  audio, particles, camera effects, triggers, timers, state machines, animation,
+  portals, spawn points, walkable colliders, and parent attachments without
+  creating a new entity type.
+- **Bring in local content** — drop or paste files into the world, browse local
+  folders, render images/PDFs/text/media/models, store files in a personal
+  inventory, and save configured objects as reusable templates.
+- **Manage spaces** — create personal layers, visit another user's layer, use the
+  shared Plaza, configure access, select a starting location/movement mode, and
+  create named world saves. Any user can make a save; only the space owner can
+  restore one when it replaces world objects.
+- **Collaborate over a LAN** — discover Grid servers, see colocated presence,
+  chat, call with spatial WebRTC audio, and transfer content-addressed files with
+  SHA-256 verification and re-seeding.
+- **Use isolated local profiles** — create a passwordless guest or a full profile,
+  encrypt the signing identity with a password, switch or lock profiles, and
+  export/import encrypted identity backups.
+- **Extend the runtime** — hot-load ES modules, register entity/component/window/
+  widget kinds, use owned hooks and lifecycle cleanup, and reload modules without
+  restarting the world.
 
-- **Place anything in space** — 3D models, files, primitives, and custom objects (apps and remote desktops planned)
-- **Connect with others** — Host your space or join others on your local network
-- **Extend everything** — The entire system is modular; swap out core components or add new ones
-- **Own your data** — Local-first architecture means your space lives on your machine
+## Tech stack
 
-```
-┌────────────────────────────────────────────────────────────────┐
-│                         Your Grid Space                        │
-│                                                                │
-│    ┌─────────┐      ┌─────────┐      ┌─────────┐               │
-│    │ Desktop │      │  3D     │      │  App    │               │
-│    │ (Linux) │      │ Model   │      │ (Web)   │               │
-│    └─────────┘      └─────────┘      └─────────┘               │
-│                                                                │
-│         ┌─────────┐            ┌─────────┐                     │
-│         │ Desktop │            │  Files  │                     │
-│         │ (Win)   │            │  .pdf   │                     │
-│         └─────────┘            └─────────┘                     │
-│                                                                │
-│    ◉ You        ◉ Friend 1        ◉ Friend 2                   │
-└────────────────────────────────────────────────────────────────┘
-```
+| Area | Technology |
+|---|---|
+| Runtime | Node.js 18+, native ES modules |
+| 3D | Three.js 0.160 |
+| Desktop | Electron 28 |
+| Build | Vite 5 |
+| Backend | Express 5 + `ws` |
+| Voice | WebRTC, spatial audio, voice activity detection |
+| LAN discovery | UDP broadcast and server mesh |
+| Identity | ECDSA signing; Argon2id/AES-256-GCM profile vaults |
 
----
+WebXR and RustDesk-powered remote desktops are not implemented yet.
 
-## Tech Stack
-
-| Component | Technology |
-|-----------|------------|
-| Runtime | Node.js |
-| 3D Engine | Three.js |
-| Desktop | Electron |
-| Build | Vite |
-| Backend | Express + WebSocket (ws) |
-| Voice | WebRTC (spatial audio, voice activity detection) |
-| LAN Discovery | UDP broadcast |
-| Identity | ECDSA keypairs (signed messages) |
-| XR *(planned)* | WebXR API |
-| Remote Desktop *(planned)* | RustDesk |
-
----
-
-## Getting Started
+## Getting started
 
 ### Prerequisites
 
-```bash
-node >= 18.0.0
-npm >= 9.0.0
+```text
+Node.js >= 18
+npm >= 9
 ```
 
-### Installation
+### Install
 
 ```bash
-git clone https://github.com/thecuriousnerd/grid.git
+git clone https://github.com/TheCuriousNerd/grid.git
 cd grid
 npm install
 ```
 
-### Running
+### Run
 
 ```bash
-# Canonical MVP run mode (desktop + local data in repo)
-npm run mvp
-
-# Desktop app (Electron, default data directory)
+# Electron development: Vite HMR + embedded backend
 npm run electron
 
-# Browser + local server (development only)
+# Browser development: backend + Vite
 npm run dev:full
 
-# Build for production
+# Packaged/static HTTP path with repo-local grid_data
 npm run build
-
-# Run smoke checks for core networking flows
-npm run smoke:test
+npm run mvp
 ```
 
-Custom network endpoint (browser/Electron query params):
+Useful lower-level commands:
 
-`?serverHost=<host>&serverPort=<port>&serverProtocol=ws|wss`
+```bash
+npm run dev          # Vite renderer only, http://localhost:5173
+npm run server       # Backend only, starts at port 312
+npm run preview      # Preview dist/; start the backend for full features
+npm run build:mac    # macOS package in dist-electron/
+npm run build:win    # 32-bit Windows portable build in dist-electron/
+```
 
----
+The backend tries port 312 and increments if it is occupied. Browser clients can
+override the endpoint with `serverHost`, `serverPort`, and `serverProtocol=ws|wss`
+query parameters. A `profile` query parameter isolates browser preferences for
+local multi-client testing.
+
+`npm run mvp` sets `DEV_LOCAL_DATA=true`, so it writes to this checkout's
+`grid_data/`. Do not commit that directory. Production Electron uses its normal
+application data directory.
+
+## Controls
+
+Bindings are editable in **Escape menu → Keybinds**. Defaults include:
+
+| Input | Action |
+|---|---|
+| W/A/S/D, Space, Z or Left Ctrl | Move |
+| Q/E, right-drag | Rotate / look |
+| Left Shift | Sprint |
+| M / O / I / C | Space Map / Objects / Inventory / Cyberdeck |
+| F / N / H / backquote | Friends / Network / Help / Console |
+| Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z | Undo / redo |
+| Ctrl/Cmd+D | Duplicate selection |
+| Shift while transforming | Snap |
 
 ## Architecture
 
-### Core Concepts
+`src/main.js` creates the `Engine`, which loads core modules in dependency order.
+Modules communicate through a manager-owned event bus and live API lookups. The
+renderer is exposed as `window.grid` for development and automation.
 
-| Concept | Description |
-|---------|-------------|
-| **Space / Layer** | A 3D environment containing objects. You have personal layers that can be shared, plus the communal plaza. |
-| **Object** | Anything placed in a space — models, files, primitives, avatars. Has identity, transform, metadata, and optional components. |
-| **Module** | A unit of functionality. Everything in Grid is a module, including core features. |
-| **Portal** | A connection point to another space (planned). |
+The core load order is:
 
-### Everything is a Module
-
-Grid follows a fully modular architecture. Core functionality like scene rendering, object management, and even the module manager itself are implemented as modules that can be replaced or extended.
-
-```
-┌─────────────────────────────────────────────────────────────┐
-│                      Grid Runtime                           │
-│  ┌────────────────────────────────────────────────────────┐ │
-│  │                  Module Manager                        │ │
-│  └────────────────────────────────────────────────────────┘ │
-│       │           │           │           │           │     │
-│  ┌────▼───┐  ┌────▼───┐  ┌────▼───┐  ┌────▼───┐  ┌────▼───┐ │
-│  │ Scene  │  │Objects │  │ Input  │  │Network │  │ Files  │ │
-│  │ Module │  │ Module │  │ Module │  │ Module │  │ Module │ │
-│  └────────┘  └────────┘  └────────┘  └────────┘  └────────┘ │
-│       ▲           ▲           ▲           ▲           ▲     │
-│       └───────────┴───────────┴───────────┴───────────┘     │
-│                    User & Third-Party Modules               │
-│  ┌────────┐  ┌────────┐  ┌────────┐  ┌────────┐             │
-│  │Physics │  │ Audio  │  │Widgets │  │  ...   │             │
-│  └────────┘  └────────┘  └────────┘  └────────┘             │
-└─────────────────────────────────────────────────────────────┘
+```text
+storage → crypto → console → users → input
+scene → audio → assets → ui
+network → chat → permissions → entities → spaces → presence
+files → components → inventory → voice
 ```
 
-Modules can:
-- Register new entity types
-- Expose APIs for other modules
-- Replace core modules with alternatives
-- Declare dependencies on other modules
+Important runtime boundaries:
 
-See [MODULE_SYSTEM.md](./docs/MODULE_SYSTEM.md) for the full specification.
+- Space/entity snapshots contain serializable state and file manifests, not
+  large file bytes. Bytes live in a content-addressed blob store.
+- Personal layers are owner-authoritative. The Plaza is P2P-persistent and merges
+  entity records with tombstones.
+- Electron serves both development and production over HTTP, not `file://`, so
+  Workers, blobs, PDF workers, WASM, and font assets keep working.
+- Electron renderer isolation is enabled (`sandbox`, `contextIsolation`, and a
+  narrow preload bridge; Node integration is disabled).
+- External runtime modules are trusted JavaScript today. The large capability
+  catalog in `docs/PERMISSIONS.md` is a design specification, not a module
+  sandbox that is currently enforced.
 
-### Local-First & Multiplayer
+### Repository map
 
-Your space is the source of truth. When connecting with others:
-
-1. **Discovery** — Local servers find each other via UDP broadcast on the LAN
-2. **Connection** — Peers exchange ECDSA-signed messages over WebSocket
-3. **Sync** — Owner-authoritative layer sync: visitors' edits are routed to the layer owner, permission-checked, applied, and rebroadcast. The communal plaza is P2P-persistent — every node records plaza deltas and nodes merge state (union-by-id with tombstones) on entry, so the plaza only goes down if all nodes go down.
-4. **Presence** — Real-time avatar positions, colocation-gated so you only see users in the same space
-5. **Files** — File objects sync as manifests (hash/size/mime/owner); bytes transfer in chunks with SHA-256 verification into a content-addressed blob store, and downloaders become re-seeders
-6. **Voice** — WebRTC voice calls with spatial audio and voice activity detection
-
-### Permissions
-
-Layers have per-user permission levels (owner/editor/viewer) with public/private visibility. Grants and revokes propagate over the network, persist across restarts, and are enforced owner-side — a revoke bounces the visitor back to the plaza, and owners can kick visitors without changing permissions. See [PERMISSIONS.md](./docs/PERMISSIONS.md).
-
-### Remote Desktops via RustDesk *(planned)*
-
-Grid will integrate with RustDesk to stream and control remote computers as objects in your space — each desktop object rendering the remote screen as a texture, forwarding input, and shareable with other users. Not yet implemented.
-
-### Platform Support
-
-```
-┌─────────────────────────────────────────┐
-│              Grid Core                  │
-├─────────────┬─────────────┬─────────────┤
-│   Electron  │   Browser   │    WebXR    │
-│  (primary)  │  (working)  │  (planned)  │
-└─────────────┴─────────────┴─────────────┘
+```text
+src/
+├── main.js                    Browser entry and Engine startup
+├── profiles/                  Profile picker and encrypted identity vaults
+├── core/                      Module manager, loader, contexts, hooks, semver
+└── modules/core/
+    ├── storage/ crypto/ users/ input/
+    ├── scene/ audio/ assets/ ui/
+    ├── network/ chat/ permissions/
+    ├── entities/ spaces/ presence/
+    └── files/ components/ inventory/ voice/ console/
+electron/                      Sandboxed desktop shell and preload bridge
+server/                        HTTP storage, WebSocket routing, P2P mesh
+public/                        Static assets and example external module
+scripts/                       Deterministic smoke test
+test/                          Focused Node test suites
+docs/                          Runtime references, specs, and roadmaps
 ```
 
----
+## Development and verification
 
-## Project Structure
+There is no single all-tests script. Use the checks that match the changed
+surface:
 
-```
-grid/
-├── src/
-│   ├── main.js             # Entry point - initializes Engine
-│   ├── core/               # Engine, ModuleManager (module loader + event bus)
-│   └── modules/core/       # Built-in core modules
-│       ├── scene/          # Three.js scene, camera, rendering
-│       ├── entities/       # Historical path for the object runtime and spawning
-│       ├── input/          # Keyboard, mouse, rebindable keybinds
-│       ├── network/        # WebSocket messaging, signed messages, room chat
-│       ├── spaces/         # Space/layer management, plaza sync, permissions
-│       ├── presence/       # Real-time presence, avatars
-│       ├── files/          # File/model objects, drag-drop, blob transfer
-│       ├── voice/          # WebRTC voice chat, spatial audio, VAD
-│       ├── chat/           # Direct messaging
-│       ├── permissions/    # Layer-based permission system
-│       ├── storage/        # Persistence, file operations
-│       ├── crypto/         # ECDSA key generation, signing
-│       ├── users/          # User profiles, crypto-based identity
-│       ├── ui/             # Menus, windows, network panel, notifications
-│       └── console/        # In-game console
-├── electron/               # Electron main process
-├── server/                 # Express + WebSocket backend, UDP peer discovery
-├── scripts/                # Smoke tests
-├── public/                 # Static assets
-└── docs/                   # Documentation
+```bash
+npm run build
+npm run smoke:test
+
+npm run test:console
+npm run test:minimap
+npm run test:widgets
+npm run test:windows
+npm run test:objects
+npm run test:files
+npm run test:storage
+npm run test:spaces
+npm run test:components
+npm run test:input
+npm run test:profiles
+npm run test:templates
 ```
 
----
-
-## Roadmap
-
-### Phase 1: Foundation ✅
-- [x] Core 3D navigation and camera controls (velocity smoothing, sprint, rebindable keybinds)
-- [x] Object system with placement and manipulation (spawn, move, clone, delete, right-click menus)
-- [x] Module loader and permission system
-- [x] File objects (drag files into space, paste from clipboard, image previews)
-- [x] Persistent spaces (save/load, per-layer state restored on restart)
-
-### Phase 2: Multiplayer ✅ *(mostly)*
-- [x] Local network discovery (UDP broadcast between servers)
-- [x] Peer connections with signed messages (WebSocket)
-- [x] Shared state sync (owner-authoritative layer sync; P2P-persistent plaza with tombstone merge)
-- [x] Multi-user presence and avatars (colocation-gated)
-- [x] Text chat (room chat + direct messages) and friends list
-- [x] Voice calls (WebRTC, spatial audio, voice activity detection)
-- [x] Shared file transfer (manifest-based, chunked, SHA-256 verified, content-addressed blob store with re-seeding)
-- [x] Layer permissions over the network (grant/revoke/kick, public/private visibility)
-- [ ] LAN discovery validated on separate physical machines
-- [ ] CRDT-based sync (current sync is owner-authoritative snapshots/deltas)
-
-### Phase 3: Desktop Integration
-- [ ] RustDesk integration for remote desktops
-- [ ] Multi-desktop management
-- [ ] Input forwarding (keyboard, mouse)
-- [ ] Clipboard sync between desktops
-- [ ] Screen sharing
-
-### Phase 4: Extensibility
-- [x] Module API (objects, UI, events, lifecycle hooks)
-- [x] Layer-based permission grants and enforcement
-- [ ] Full object/file-level permission policy model
-- [ ] In-space module sharing
-- [ ] Module registry/discovery
-
-### Phase 5: XR & Beyond
-- [x] 3D model import (.glb, .gltf, .obj, .stl, .ply, .fbx)
-- [x] Spatial audio (voice)
-- [ ] WebXR controller support
-- [ ] Hand tracking
-- [ ] Portal navigation between spaces
-- [ ] Online space federation
-
-### Hardening (post-MVP)
-- [ ] Electron security hardening (contextIsolation, preload bridge)
-- [ ] Bundle size/chunking performance pass
-- [ ] Multi-provider file reseeding/resume
-
-See [MVP_TASK_LIST.md](./docs/MVP_TASK_LIST.md) for the detailed MVP checklist — all P0 and P1 items are complete.
-
----
+Renderer/module changes should also be exercised in the app. For module work,
+reload the changed module twice and test reloads of its registry/dependencies;
+see [Module Hot Loading & Hooks](./docs/HOT_RELOAD.md).
 
 ## Documentation
 
-| Document | Description |
-|----------|-------------|
-| [PROFILES.md](./docs/PROFILES.md) | Local profile vaults, passwords, data locations, backups, and signed chat |
-| [OBJECT_COMPONENTS.md](./docs/OBJECT_COMPONENTS.md) | Extensible object and space components, triggers, behaviors, and script security |
-| [MODULE_SYSTEM.md](./docs/MODULE_SYSTEM.md) | Module architecture, dependencies, core replacement |
-| [PERMISSIONS.md](./docs/PERMISSIONS.md) | Complete permission reference (100+ permissions) |
-| [EXTENSION_API.md](./docs/EXTENSION_API.md) | API reference for module developers |
-| [MVP_TASK_LIST.md](./docs/MVP_TASK_LIST.md) | MVP scope and task checklist (source of truth for status) |
-| [SMOKE_TESTS.md](./docs/SMOKE_TESTS.md) | Quick validation flow for core MVP networking paths |
+The status column matters: some older long-form documents are design
+specifications and intentionally describe more than the current runtime.
 
----
+| Document | Status | Purpose |
+|---|---|---|
+| [Local Profiles and Data](./docs/PROFILES.md) | Current runtime | Profile vaults, guests, data boundaries, backups, migration, signed chat |
+| [Objects and Components](./docs/OBJECT_COMPONENTS.md) | Current runtime | Object/space components, editor, behaviors, templates, persistence |
+| [VFX and Shader Architecture](./docs/VFX_AND_SHADERS.md) | Current runtime | Particle, material-shader, and camera-effect contracts and safety boundaries |
+| [Widget System](./docs/WIDGET_SYSTEM.md) | Current runtime | Managed widgets, persistence, movement locking, hot reload |
+| [Module Hot Loading & Hooks](./docs/HOT_RELOAD.md) | Current runtime | Lifecycle, contexts, hooks, external modules, HMR |
+| [Console Commands](./docs/CONSOLE_COMMANDS.md) | Current runtime | Built-in commands and extension command registration |
+| [Smoke Tests](./docs/SMOKE_TESTS.md) | Current runtime | Fast server/WebSocket validation and targeted test map |
+| [Extension API](./docs/EXTENSION_API.md) | Mixed | Current runtime module surface first; historical planned API afterward |
+| [Module System](./docs/MODULE_SYSTEM.md) | Mixed specification | Implemented runtime status plus the broader architecture design |
+| [Permissions](./docs/PERMISSIONS.md) | Mixed specification | Current layer permission model plus planned module capability catalog |
+| [MVP Task List](./docs/MVP_TASK_LIST.md) | Status/history | MVP completion record, post-MVP work, remaining hardening |
+| [Component Power Roadmap](./docs/COMPONENT_ROADMAP.md) | Roadmap | Landed component tiers and remaining engine/VFX work |
+
+## What is next?
+
+Current high-value gaps include:
+
+- Validate UDP discovery on separate physical machines and harden Plaza merge
+  edge cases.
+- Deepen friends-only and object/file-level permission policies.
+- Add robust multi-provider transfer failover/resume and cross-network bridging.
+- Split large renderer chunks and continue performance/budget tooling for VFX.
+- Turn external modules into a permission-enforced distribution system; the
+  current runtime loader treats installed code as trusted.
+- Continue the explicit VFX/particle roadmap, including collision, events,
+  sub-emitters, mesh/ribbon renderers, and GPU scalability.
+- Add WebXR and remote-desktop integration.
+
+See [MVP Task List](./docs/MVP_TASK_LIST.md) and
+[Component Power Roadmap](./docs/COMPONENT_ROADMAP.md) for the detailed backlog.
 
 ## Contributing
 
-Contributions welcome. Please open an issue to discuss significant changes before submitting a PR.
-
-Areas where help is needed:
-- LAN discovery testing on real multi-machine networks
-- RustDesk protocol integration
-- WebXR testing and controller mappings
-- Electron security hardening
-- Documentation and examples
-
----
+Contributions are welcome. Please open an issue before a large architectural
+change. Preserve module hot-reload cleanup, owner-authoritative mutations,
+managed window/widget ownership, HTTP-served Electron, and content-addressed file
+boundaries when extending the system.
 
 ## License
 
-[TBD]
-
----
-
-*Grid: Your space. Your rules.*
+TBD

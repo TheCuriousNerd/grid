@@ -1,6 +1,10 @@
 # Grid MVP Task List
 
-This checklist is based on the current codebase state as of 2026-07-08. All P0 and P1 items are complete; see "Post-MVP Work Landed" for hardening work finished since.
+This checklist records the MVP completion state from 2026-07-08 and has been
+refreshed against the current source through 2026-07-17. All P0 and P1 items are
+complete; see "Post-MVP Work Landed" for the larger creator, profile, UI, and
+security systems added since. The P0/P1 done conditions are retained as project
+history rather than a complete description of today's product.
 
 ## MVP Target (recommended)
 
@@ -21,7 +25,9 @@ Ship a stable **desktop-first (Electron)**, local-first shared-space MVP where u
 - Layer sync should carry object manifests/state, not raw file payloads.
 - File entities should sync immediately as world objects using metadata (`id`, `hash`, `name`, `size`, `mimeType`, `owner`, and provider info or equivalent).
 - Binary file data should be fetched on demand from the authoritative peer or another current provider.
-- Downloaded file blobs may be cached locally by hash; multi-provider reseeding/resume can be post-MVP.
+- Downloaded file blobs may be cached locally by hash and become re-seedable.
+  Robust multi-provider failover/resume and cross-network bridging remain
+  post-MVP work.
 
 ## Current State Snapshot
 
@@ -35,13 +41,27 @@ Working foundation:
 - Owner-authoritative layer sync (visitor edits validated by the layer owner) and P2P-persistent plaza (delta recording + tombstone merge on entry)
 - File drag/drop entity spawning, clipboard paste, image previews, and manifest-based chunked file transfer with a content-addressed blob store (with GC)
 - 3D model file rendering (.glb, .gltf, .obj, .stl, .ply, .fbx) with Show-model toggle
+- Managed desktop/placed windows, screen widgets, minimap, object hierarchy,
+  inventory, and reusable object templates
+- Object and space components for models, media, audio, logic, interaction,
+  environment, particles, material shaders, and camera effects
+- Named world saves in Space Map, with owner-only destructive restore
+- Passwordless guest profiles and password-encrypted local identity vaults with
+  profile switching, locking, backup/import, and scoped preferences/documents
+- Sandboxed Electron renderer with context isolation, Node integration disabled,
+  and a narrow preload bridge for user-granted local-file references
 - Smoothed movement, rebindable keybinds, background liveness (engine keeps ticking while hidden/minimized)
 - Production build succeeds (`npm run build`)
-- Automated smoke checks for core networking routes (`npm run smoke:test`)
+- Automated smoke checks for core networking routes (`npm run smoke:test`) plus
+  focused Node suites for console, UI, files/storage, spaces, components, input,
+  profiles, and templates
 
 Main remaining gaps:
-- Bundle size/chunking and Electron security hardening remain open (`nodeIntegration: true`, `contextIsolation: false`)
+- Bundle size/chunking remains open; VFX also needs broader runtime budget and
+  scalability tooling
 - Permissions are layer-centric (owner-scoped levels, public/private visibility, revoke hard-lock, kick) but not yet a full object/file policy model
+- External modules run as trusted renderer JavaScript. The planned module
+  capability catalog is not an enforced sandbox or consent flow yet
 - Cross-server discovery on one machine needs a manually shared presence file; real-LAN UDP discovery is unverified on separate hardware
 - Plaza merge edge case: a node offline during a remove that later serves the only sync response can resurrect the removed entity (tombstone eventually propagates via any merge contact)
 
@@ -81,7 +101,11 @@ Done when:
 Done when:
 - The MVP explicitly names which objects are supported in shared layers (at minimum files and basic primitives; directories only if their interaction model is clear)
 - Each supported object has defined persistence, sync, and interaction behavior
-Supported set: primitives (`core:cube`, `core:sphere`, `core:pyramid`), files (`core:file`), directories (`core:directory`, display/expand only); avatars are transient presence objects and are never persisted or synced as layer content.
+Supported set at MVP completion: primitives (`core:cube`, `core:sphere`,
+`core:pyramid`), files (`core:file`), and directories (`core:directory`,
+display/expand only). The current source also registers cylinder, plane, capsule,
+torus, and managed window anchors. Avatars remain transient presence objects and
+are never persisted or synced as layer content.
 
 - [x] Validate shared object sync + persistence for the supported set
 Done when:
@@ -136,22 +160,44 @@ Done when:
 - [x] Clipboard paste into world (images and text spawn as file entities); file previews survive restarts, transfers, and layer round trips
 - [x] Movement polish (velocity smoothing, sprint, normalized diagonals) and rebindable keybinds with persistence and a MainMenu editor
 - [x] Background liveness: engine ticks via Web Worker while the tab is hidden; Electron disables background throttling
+- [x] Runtime module lifecycle: load/unload/reload, owner-scoped contexts and
+  hooks, dependency validation, state carry-over, update fault isolation, and
+  Vite HMR across all core modules
+- [x] Managed UI: reload-safe window kinds, 3D placed windows, persistent widgets,
+  minimap/FPS/network/social widgets, free dragging, and movement locking
+- [x] Personal inventory, local-file/folder ingest, reusable object templates,
+  nested object hierarchy, and component-aware persistence/undo flows
+- [x] Extensible object/space components, including creator logic, portals/spawn
+  points, media/audio, models/materials, particles, post-processing, and custom
+  shader consent boundaries
+- [x] Named world saves with overwrite/delete and owner-only destructive restore
+- [x] Local guest/full profiles with Argon2id/AES-GCM identity vaults, migration,
+  password rotation, encrypted identity backup/import, and profile isolation
+- [x] Electron renderer hardening: sandbox and context isolation enabled, Node
+  integration disabled, and disk-path authority constrained to a preload/IPC
+  capability flow
+- [x] Blob GC protects manifests across every local profile and fails closed when
+  a profile document cannot be read
 
 ## P2 (Post-MVP / Growth)
 
 - [ ] Real-LAN UDP discovery validation on separate physical hardware
 - [ ] Performance pass on bundle size/chunking (~1MB single chunk today)
-- [ ] Electron security hardening (`contextIsolation`, preload bridge, tighten node integration)
 - [ ] Deep permissions model completion (friends-only visibility checks, full policy matrix, object/file-level rules)
-- [ ] Multi-provider file reseeding/resume/cross-network bridging
+- [ ] Permission-enforced external-module installation, consent, isolation, and distribution
+- [ ] Multi-provider file failover/resume/cross-network bridging
 - [ ] Plaza merge hardening (close the offline-node tombstone resurrection edge case)
-- [ ] WebXR, richer extension/module system parity with docs
-- [ ] UI monolith cleanup (MainMenu.js ~930 lines) and boot log noise reduction
+- [ ] WebXR and remote-desktop integration
+- [ ] Remaining UI/runtime cleanup and boot log noise reduction
+- [ ] Advanced particle/VFX composition, collision/events, renderer types, and
+  GPU/LOD budget work tracked in `COMPONENT_ROADMAP.md`
 
 ## Recommended Execution Order
 
-All P0 and P1 items are complete; blob GC and module cleanup have landed. Next:
+All P0 and P1 items are complete, and the post-MVP creator/profile/security work
+above has landed. Next:
 
 1. Real-LAN discovery validation on separate hardware
-2. P2 Electron hardening and bundle chunking
-3. Expansion features (deep permissions, multi-provider files, WebXR)
+2. Bundle/VFX performance and Plaza merge hardening
+3. Deep permissions plus an enforceable external-module trust model
+4. Multi-provider transfer resilience, WebXR, and remote desktops

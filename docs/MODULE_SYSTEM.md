@@ -1,6 +1,36 @@
 # Grid Module System
 
-This document describes Grid's module architecture, including dependencies, core module replacement, and multiplayer permission handling.
+This document combines implemented module-runtime behavior with the broader
+architecture specification for dependencies, replacement, distribution, and
+multiplayer capability handling.
+
+## Document status
+
+Implemented today:
+
+- object/class module definitions and lifecycle hooks
+- explicit core load order and required dependency checks
+- semver range validation when a dependency declares a version
+- runtime load, unload, reload, enable, disable, install, and uninstall
+- owner-scoped event listeners, hooks, DOM listeners, timers, RAF, and disposers
+- reload state carry-over, rollback, and per-frame fault isolation
+- external modules loaded from URL or source code
+- `module:load` and `entity:spawn` filter hooks
+
+Still specification/roadmap material:
+
+- directory/ZIP packages driven by the full manifest shown below
+- optional dependency resolution, capability negotiation, conflicts, and API
+  compatibility mapping
+- automatic replacement/remapping of a core module
+- multiplayer module mismatch UX and placeholder distribution flows
+- permission-enforced or sandboxed third-party modules
+- the proposed `grid:testing` framework and debug facade
+
+For the concise implemented contract, use [HOT_RELOAD.md](./HOT_RELOAD.md) and
+the current section of [EXTENSION_API.md](./EXTENSION_API.md). External modules
+are trusted renderer JavaScript today; declaring planned permission strings does
+not isolate them.
 
 ## Table of Contents
 
@@ -261,26 +291,38 @@ com.example.physics ────────────────────
 
 ## Core Modules & Alternatives
 
-Grid's core functionality is implemented as modules. Users can disable or replace any core module.
+Grid's core functionality is implemented as modules. The manager can load,
+disable, unload, and reload them, but the automatic alternative-provider and API
+remapping flow described later in this section is not implemented.
 
 ### Core Module List
 
-| Module ID | Purpose | Replaceable? |
-|-----------|---------|--------------|
-| `core.module-manager` | Module loading, permissions | Requires restart |
-| `core.scene` | Three.js scene, rendering | Yes |
-| `core.entities` | Entity system | Yes |
-| `core.input` | Input handling | Yes |
-| `core.ui` | UI framework | Yes |
-| `core.storage` | Persistence | Yes |
-| `core.network` | P2P, WebRTC | Yes |
-| `core.spaces` | Space management | Yes |
-| `core.users` | User/presence | Yes |
-| `core.desktops` | RustDesk integration | Yes |
-| `core.assets` | Asset loading | Yes |
-| `core.audio` | Audio system | Yes |
+| Module ID | Purpose |
+|---|---|
+| `core.storage` | Browser/server documents and blob storage |
+| `core.crypto` | Signing identity and verification |
+| `core.console` | In-world console and command registry |
+| `core.users` | Local profile plus friends/blocking state |
+| `core.input` | Rebindable keyboard and pointer input |
+| `core.scene` | Three.js scenes, cameras, renderers, post-processing |
+| `core.audio` | Shared listener and global/spatial audio |
+| `core.assets` | Cached model/texture/audio/media loading |
+| `core.ui` | Managed windows, widgets, menus, and world interactions |
+| `core.network` | WebSocket client, peer state, room chat, diagnostics |
+| `core.chat` | Signed direct-message history |
+| `core.permissions` | Layer access and action levels |
+| `core.entities` | Entity type registry and active entities |
+| `core.spaces` | Layers, Plaza, parties, saves, persistence |
+| `core.presence` | Colocated avatars and presence updates |
+| `core.files` | File/directory entities, blobs, transfers, media |
+| `core.components` | Object/space component registry and runtime |
+| `core.inventory` | Personal file stash and object templates |
+| `core.voice` | WebRTC calls, VAD, and spatial voice |
 
 ### Providing Alternatives
+
+> **Specification:** the `provides` / `replaces` / `implements` flow below is a
+> proposed design, not current `ModuleManager` behavior.
 
 A module can declare that it provides functionality to replace a core module:
 
