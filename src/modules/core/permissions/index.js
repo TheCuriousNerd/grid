@@ -30,6 +30,12 @@ export default {
             this._sendPermissionUpdate(publicKey, layerId, 0); // 0 = NONE
         });
 
+        this.manager.on('permission-cleared', ({ publicKey, layerId }) => {
+            console.log(`[Permissions] Broadcasting permission clear to ${publicKey.slice(0, 8)}`);
+            const level = this.manager.getLevel(publicKey, layerId);
+            this._sendPermissionUpdate(publicKey, layerId, level, { clear: true });
+        });
+
         // Listen for permission updates from network
         this._setupNetworkListeners();
 
@@ -95,7 +101,7 @@ export default {
         }
     },
 
-    _sendPermissionUpdate(targetPublicKey, layerId, level) {
+    _sendPermissionUpdate(targetPublicKey, layerId, level, { clear = false } = {}) {
         const network = this.grid.modules.get('core.network');
         const users = this.grid.modules.get('core.users');
         const currentUser = users?.api?.getCurrentUser?.();
@@ -106,7 +112,8 @@ export default {
             type: 'permission-update',
             ownerPublicKey: currentUser.publicKey,
             layerId,
-            level
+            level,
+            clear
         });
     },
 
@@ -120,7 +127,7 @@ export default {
         // Listen for permission updates. The handler is kept so onUnload
         // can unhook it from the network module's emitter.
         this._onPermissionUpdate = (data) => {
-            const { ownerPublicKey, layerId, level } = data;
+            const { ownerPublicKey, layerId, level, clear = false } = data;
             if (!ownerPublicKey) return;
             console.log(`[Permissions] Received permission update from ${ownerPublicKey?.slice(0, 8)}: layer ${layerId}, level ${level}`);
 
@@ -134,12 +141,21 @@ export default {
                 return;
             }
 
-            // Store remote permission
+            // Store explicit grants/revokes durably. A clear removes the
+            // explicit override while retaining the owner's current effective
+            // level as signed-in-session authority.
             if (!this.remotePermissions.has(ownerPublicKey)) {
                 this.remotePermissions.set(ownerPublicKey, {});
             }
             const ownerPerms = this.remotePermissions.get(ownerPublicKey);
-            ownerPerms[layerId] = level;
+            if (clear) {
+                delete ownerPerms[layerId];
+                if (Object.keys(ownerPerms).length === 0) {
+                    this.remotePermissions.delete(ownerPublicKey);
+                }
+            } else {
+                ownerPerms[layerId] = level;
+            }
             this._setRemoteSessionAccess(ownerPublicKey, layerId, level);
             this._saveRemotePermissions();
             this.grid.modules.emit('permissions:changed', {
@@ -225,9 +241,9 @@ export default {
             if (currentUser && publicKey === currentUser.publicKey
                 && ownerPublicKey && ownerPublicKey !== currentUser.publicKey) {
                 // Our level on a remote owner's layer comes from grants they sent us.
-                const explicitLevel = this.remotePermissions.get(ownerPublicKey)?.[layerId];
-                if (explicitLevel !== undefined) return explicitLevel;
-                return this.remoteSessionPermissions.get(ownerPublicKey)?.[layerId] ?? 0;
+                const sessionLevel = this.remoteSessionPermissions.get(ownerPublicKey)?.[layerId];
+                if (sessionLevel !== undefined) return sessionLevel;
+                return this.remotePermissions.get(ownerPublicKey)?.[layerId] ?? 0;
             }
 
             return this.manager.getLevel(publicKey, layerId);
@@ -257,7 +273,12 @@ export default {
             console.log(`[Permissions] canVisitLayer called for owner ${ownerPublicKey?.slice(0, 8)}, layer ${layerId}`);
             console.log(`[Permissions] Remote permissions map:`, this.remotePermissions);
 
-            // Check remote permissions first (permissions granted to us by the owner)
+            // A request-bound signed layer response is newer authority than a
+            // persisted update that may have been missed while disconnected.
+            const sessionLevel = this.remoteSessionPermissions.get(ownerPublicKey)?.[layerId];
+            if (sessionLevel !== undefined) return sessionLevel > PermissionLevel.NONE;
+
+            // Otherwise use the last permission update received from the owner.
             if (this.remotePermissions.has(ownerPublicKey)) {
                 const ownerPerms = this.remotePermissions.get(ownerPublicKey);
                 console.log(`[Permissions] Found remote perms for owner:`, ownerPerms);
@@ -267,9 +288,6 @@ export default {
                     return level > PermissionLevel.NONE;
                 }
             }
-
-            const sessionLevel = this.remoteSessionPermissions.get(ownerPublicKey)?.[layerId];
-            if (sessionLevel !== undefined) return sessionLevel > PermissionLevel.NONE;
 
             const users = this.grid.modules.get('core.users');
             return users?.api?.getCurrentUser?.()?.publicKey === ownerPublicKey;
@@ -361,10 +379,10 @@ export default {
 
         if (targetsActiveVisit) {
             const remoteLayerId = context.targetLayer ?? 0;
-            const explicitLevel = this.remotePermissions.get(context.owner)?.[remoteLayerId];
-            const level = explicitLevel !== undefined
-                ? explicitLevel
-                : this.remoteSessionPermissions.get(context.owner)?.[remoteLayerId] ?? 0;
+            const sessionLevel = this.remoteSessionPermissions.get(context.owner)?.[remoteLayerId];
+            const level = sessionLevel !== undefined
+                ? sessionLevel
+                : this.remotePermissions.get(context.owner)?.[remoteLayerId] ?? 0;
             return this.manager.canUser(publicKey, action, {
                 ...options,
                 layerId: remoteLayerId,
