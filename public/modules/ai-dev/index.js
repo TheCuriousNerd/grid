@@ -16,11 +16,15 @@ export const manifest = {
     description: 'Private Codex presence and development thread inside Grid',
     dependencies: [
         'core.console', 'core.ui', 'core.entities', 'core.scene',
-        'core.spaces', 'core.storage', 'core.users', 'core.crypto'
+        'core.spaces', 'core.storage', 'core.users', 'core.crypto',
+        'core.components'
     ]
 };
 
 const WINDOW_KIND = 'ai-dev-agent';
+export const AI_DEV_LAUNCHER_COMPONENT_TYPE = 'ext.ai-dev:launcher';
+const AI_DEV_LAUNCHER_ACTION = 'open-window';
+const AI_DEV_LAUNCHER_PROMPT = 'Open DEV window';
 const SESSION_STORAGE_KEY = 'aiDevCapabilitySession:v1';
 const MAX_RENDERED_EVENTS = 250;
 const ALLOWED_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
@@ -31,6 +35,154 @@ const SPACE_TOOLS = new Set([
     'grid_observe_space', 'grid_move_self', 'grid_spawn_primitive',
     'grid_transform_entity', 'grid_rename_entity', 'grid_interact_entity'
 ]);
+
+function createComponentId() {
+    return globalThis.crypto?.randomUUID?.()
+        || `ai-dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+export function createAiDevLauncherComponentDefinition() {
+    return {
+        type: AI_DEV_LAUNCHER_COMPONENT_TYPE,
+        version: 1,
+        displayName: 'AI Dev Launcher',
+        description: 'Opens the private local AI Dev window from its DEV embodiment.',
+        category: 'Development',
+        targets: ['object'],
+        allowMultiple: false,
+        defaultProperties: {},
+        propertySchema: {},
+        actions: {
+            [AI_DEV_LAUNCHER_ACTION]: {
+                displayName: AI_DEV_LAUNCHER_PROMPT,
+                execute(_runtime, _args, context, source) {
+                    // The built-in interaction path also owns double-click.
+                    // This launcher is intentionally the explicit context-menu
+                    // affordance requested by the add-on instead.
+                    const interactionSource = source?.event?.source;
+                    if (interactionSource && interactionSource !== 'context-menu') return false;
+                    const owner = context?.grid?.modules?.get('core.users')?.api
+                        ?.getCurrentUser?.()?.publicKey;
+                    const object = context?.object;
+                    if (!owner || object?.data?.aiDevAgent !== true
+                        || object.data.owner !== owner) return false;
+                    // Resolve the module at invocation time so a component
+                    // runtime surviving dependency reloads never calls a stale
+                    // AI Dev definition.
+                    const liveModule = context.grid.modules.get(manifest.id);
+                    if (typeof liveModule?.open !== 'function') return false;
+                    liveModule.open();
+                    return true;
+                }
+            }
+        },
+        // Named component actions require a live runtime. No persistent or
+        // frame-driven state is needed for this launcher.
+        createRuntime: () => ({})
+    };
+}
+
+function createAiDevLauncherRecord(id) {
+    return {
+        id,
+        type: AI_DEV_LAUNCHER_COMPONENT_TYPE,
+        version: 1,
+        enabled: true,
+        properties: {}
+    };
+}
+
+function createAiDevLauncherTrigger(id, launcherId) {
+    return {
+        id,
+        type: 'trigger',
+        version: 1,
+        enabled: true,
+        properties: {
+            event: 'interact',
+            prompt: AI_DEV_LAUNCHER_PROMPT,
+            audience: 'owner',
+            actions: [{
+                type: 'invoke-component-action',
+                target: {
+                    kind: 'component',
+                    objectId: 'self',
+                    componentId: launcherId
+                },
+                actionName: AI_DEV_LAUNCHER_ACTION,
+                args: {}
+            }]
+        }
+    };
+}
+
+export function ensureAiDevEmbodimentComponents(entity, createId = createComponentId) {
+    if (!entity?.data) return false;
+    let changed = false;
+    if (!Array.isArray(entity.data.components)) {
+        entity.data.components = [];
+        changed = true;
+    }
+    const components = entity.data.components;
+    let launcher = components.find((component) =>
+        component?.type === AI_DEV_LAUNCHER_COMPONENT_TYPE);
+    if (!launcher) {
+        launcher = createAiDevLauncherRecord(createId());
+        components.push(launcher);
+        changed = true;
+    }
+    const trigger = components.find((component) =>
+        component?.type === 'trigger'
+        && component.enabled !== false
+        && (component.properties?.event || 'interact') === 'interact'
+        && component.properties?.actions?.some?.((action) =>
+            action?.type === 'invoke-component-action'
+            && action.target?.componentId === launcher.id
+            && action.actionName === AI_DEV_LAUNCHER_ACTION));
+    if (!trigger) {
+        components.push(createAiDevLauncherTrigger(createId(), launcher.id));
+        changed = true;
+    } else {
+        if (trigger.properties.prompt !== AI_DEV_LAUNCHER_PROMPT) {
+            trigger.properties.prompt = AI_DEV_LAUNCHER_PROMPT;
+            changed = true;
+        }
+        if (trigger.properties.audience !== 'owner') {
+            trigger.properties.audience = 'owner';
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+export function createAiDevEmbodimentComponents(createId = createComponentId) {
+    const entity = {
+        data: {
+            components: [{
+                id: createId(),
+                type: 'text-sign',
+                version: 1,
+                enabled: true,
+                properties: {
+                    text: 'Codex',
+                    fontSize: 92,
+                    color: '#dffbff',
+                    backgroundColor: '#07131c',
+                    backgroundOpacity: 0.78,
+                    alignment: 'center',
+                    billboard: true,
+                    width: 1.25,
+                    height: 0.38,
+                    offsetX: 0,
+                    offsetY: 1.1,
+                    offsetZ: 0
+                }
+            }]
+        }
+    };
+    ensureAiDevEmbodimentComponents(entity, createId);
+    return entity.data.components;
+}
 
 function makeElement(tag, className = '', style = '') {
     const element = document.createElement(tag);
@@ -435,6 +587,15 @@ const aiDev = {
         this.busy = false;
         this.disposed = false;
 
+        const componentDisposer = grid.modules.get('core.components')?.api
+            ?.registerDefinition?.(createAiDevLauncherComponentDefinition(), {
+                owner: grid.moduleId
+            });
+        if (typeof componentDisposer !== 'function') {
+            throw new Error('AI Dev could not register its launcher component');
+        }
+        ctx.use(componentDisposer);
+
         const ui = grid.modules.get('core.ui')?.api;
         const kindDisposer = ui?.registerWindowKind?.(WINDOW_KIND, (params, context) => {
             const owner = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
@@ -480,7 +641,7 @@ const aiDev = {
 
         ctx.use(() => this._closeSocket());
         void this._connect().catch(() => {});
-        ui?.showNotification?.('AI Dev loaded — run ai_dev to open Codex', 3500);
+        ui?.showNotification?.('AI Dev loaded — right-click the Codex capsule to open DEV', 4200);
     },
 
     async onReady() {
@@ -1215,6 +1376,10 @@ const aiDev = {
                 candidate.data?.aiDevAgent === true && candidate.data?.owner === owner);
         }
         if (entity) {
+            if (ensureAiDevEmbodimentComponents(entity)) {
+                this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity);
+                spaces?.commitEntityTransform?.(entity.id, { components: true });
+            }
             this.embodimentId = entity.id;
             this._setEmbodimentBusy(this.busy);
             return entity;
@@ -1237,26 +1402,7 @@ const aiDev = {
             mutationAccess: { mode: 'owner', users: [] },
             aiDevAgent: true,
             aiDevProvider: 'codex',
-            components: [{
-                id: crypto.randomUUID(),
-                type: 'text-sign',
-                version: 1,
-                enabled: true,
-                properties: {
-                    text: 'Codex',
-                    fontSize: 92,
-                    color: '#dffbff',
-                    backgroundColor: '#07131c',
-                    backgroundOpacity: 0.78,
-                    alignment: 'center',
-                    billboard: true,
-                    width: 1.25,
-                    height: 0.38,
-                    offsetX: 0,
-                    offsetY: 1.1,
-                    offsetZ: 0
-                }
-            }]
+            components: createAiDevEmbodimentComponents()
         });
         if (entity) this.embodimentId = entity.id;
         return entity;

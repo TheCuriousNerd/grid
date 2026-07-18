@@ -14,7 +14,10 @@ function isObject(value) {
  * an authored interact Trigger is self-sufficient. This keeps eligibility and
  * the displayed label consistent between the runtime and the inspector UI.
  */
-export function resolveObjectInteraction(components, registry) {
+export function resolveObjectInteraction(components, registry, {
+    ownerId = null,
+    currentUserId = null
+} = {}) {
     let interaction = null;
     let firstTrigger = null;
     let labelledTrigger = null;
@@ -26,6 +29,8 @@ export function resolveObjectInteraction(components, registry) {
         const prepared = registry.prepare(raw, 'object');
         if (!prepared.known || prepared.unsupportedVersion || prepared.errors.length) continue;
         const component = prepared.component;
+        if (component.type === 'trigger' && component.properties?.audience === 'owner'
+            && (!ownerId || !currentUserId || ownerId !== currentUserId)) continue;
         if (component.type === 'portal-spawn') {
             if (component.properties?.activateOnInteract !== false) portal ||= component;
             continue;
@@ -682,8 +687,16 @@ export class ComponentRuntimeManager {
         if (!host || host.target.kind !== target.kind || String(host.target.id) !== target.id) {
             return { delivered: false, pending: [] };
         }
+        let interactionOwnerId = null;
+        let currentUserId = null;
         if (eventName === 'interact' && target.kind === 'object') {
-            if (!resolveObjectInteraction(host.components, this.registry)) {
+            interactionOwnerId = host.object?.data?.owner || null;
+            currentUserId = this.grid.modules.get('core.users')?.api
+                ?.getCurrentUser?.()?.publicKey || null;
+            if (!resolveObjectInteraction(host.components, this.registry, {
+                ownerId: interactionOwnerId,
+                currentUserId
+            })) {
                 return { delivered: false, pending: [] };
             }
         }
@@ -702,6 +715,14 @@ export class ComponentRuntimeManager {
             const record = host.records.get(component?.id);
             if (!record) continue;
             if (!record.runtime || record.component.enabled === false) continue;
+            // A public Trigger may share an object with an owner-only one.
+            // The aggregate interaction gate above decides whether the event
+            // exists at all; apply audience again per runtime so a public
+            // sibling cannot carry a private action across the boundary.
+            if (eventName === 'interact' && component.type === 'trigger'
+                && component.properties?.audience === 'owner'
+                && (!interactionOwnerId || !currentUserId
+                    || interactionOwnerId !== currentUserId)) continue;
             const generation = record.generation;
             const runtime = record.runtime;
             const isCurrent = () => !record.destroyed && record.generation === generation &&
