@@ -462,27 +462,57 @@ test('managed windows expose refresh, tab, and live title hooks', (t) => {
     ], 'closed handles cannot rebuild detached content');
 });
 
-test('private placement shows an accessible privacy marker beside the 3D control', (t) => {
+test('managed windows expose an accessible desktop privacy toggle beside the 3D control', (t) => {
     const { manager } = createHarness(t);
-    const win = manager.create({
-        title: 'Private panel',
-        privatePlacement: true
-    });
+    const win = manager.create({ title: 'Panel' });
+
+    assert.equal(win.privatePlacement, false);
+    assert.equal(win.header.children[1], win.toggle3dBtn);
+    assert.equal(win.header.children[2], win.privacyBtn,
+        'the privacy toggle is immediately beside the 3D cube');
+    assert.equal(win.privacyBtn.tagName, 'BUTTON');
+    assert.equal(win.privacyBtn.hidden, false);
+    assert.equal(win.privacyBtn.disabled, false);
+    assert.equal(win.privacyBtn.getAttribute('aria-pressed'), 'false');
+    assert.equal(
+        win.privacyBtn.getAttribute('aria-label'),
+        'Visible in world — click to make private'
+    );
+    assert.equal(
+        win.toggle3dBtn.getAttribute('aria-label'),
+        'Place in world (visible to others)'
+    );
+
+    win.privacyBtn.dispatch('click');
 
     assert.equal(win.privatePlacement, true);
-    assert.equal(win.header.children[1], win.toggle3dBtn);
-    assert.equal(win.header.children[2], win.privateIndicator,
-        'the privacy marker is immediately beside the 3D cube');
-    assert.equal(win.privateIndicator.hidden, false);
-    assert.equal(win.privateIndicator.getAttribute('role'), 'img');
+    assert.equal(win.privacyBtn.getAttribute('aria-pressed'), 'true');
     assert.equal(
-        win.privateIndicator.getAttribute('aria-label'),
-        'Private in world — only you can view this window'
+        win.privacyBtn.getAttribute('aria-label'),
+        'Private in world — click to make visible to others'
     );
     assert.equal(
         win.toggle3dBtn.getAttribute('aria-label'),
         'Place private window in world (contents visible only to you)'
     );
+
+    let dragPrevented = 0;
+    win.header.dispatch('mousedown', {
+        target: win.privacyBtn,
+        preventDefault: () => { dragPrevented++; }
+    });
+    assert.equal(dragPrevented, 0, 'the privacy button is excluded from title-bar drag');
+
+    assert.equal(win.setPrivatePlacement(false), true);
+    assert.equal(win.privatePlacement, false);
+    assert.equal(win.privacyBtn.getAttribute('aria-pressed'), 'false');
+
+    const privateByDefault = manager.create({
+        title: 'Private panel',
+        privatePlacement: true
+    });
+    assert.equal(privateByDefault.privatePlacement, true);
+    assert.equal(privateByDefault.privacyBtn.getAttribute('aria-pressed'), 'true');
 });
 
 test('private placement serializes a generic anchor and its owner can retract it', async (t) => {
@@ -490,9 +520,9 @@ test('private placement serializes a generic anchor and its owner can retract it
     const win = manager.create({
         title: 'Private panel',
         kind: 'ext.private-panel',
-        params: { recordId: 'record-1' },
-        privatePlacement: true
+        params: { recordId: 'record-1' }
     });
+    win.privacyBtn.dispatch('click');
     win.el.getBoundingClientRect = () => ({ width: 420, height: 360 });
 
     const camera = new THREE.PerspectiveCamera();
@@ -556,6 +586,56 @@ test('private placement serializes a generic anchor and its owner can retract it
     await win.toggle3D();
     assert.deepEqual(removed, [anchor.id]);
     assert.equal(privateRecords[anchor.id], undefined);
+});
+
+test('kindless windows can use transient private placement without a reconstruction record', async (t) => {
+    const { grid, manager } = createHarness(t);
+    const win = manager.create({ title: 'Transient panel' });
+    win.setPrivatePlacement(true);
+    win.el.getBoundingClientRect = () => ({ width: 300, height: 180 });
+
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(0, 2, 5);
+    camera.lookAt(0, 1, 0);
+    camera.updateMatrixWorld(true);
+    const removed = [];
+    const anchor = {
+        id: 'transient-private-anchor',
+        data: { private: true },
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    grid.modules.get = (id) => {
+        if (id === 'core.scene') return { camera };
+        if (id === 'core.entities') {
+            return {
+                api: {
+                    spawn: async () => anchor,
+                    remove: (id) => { removed.push(id); return true; }
+                }
+            };
+        }
+        if (id === 'core.spaces') return { api: { getActiveEntityIds: () => null } };
+        return null;
+    };
+    let reconstructionWrites = 0;
+    manager._rememberPrivatePlacement = () => {
+        reconstructionWrites++;
+        return false;
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= { add() {}, remove() {} };
+    };
+
+    await win.toggle3D();
+
+    assert.equal(reconstructionWrites, 0);
+    assert.deepEqual(removed, []);
+    assert.equal(win.entityId, anchor.id);
+    assert.equal(win.privatePlacement, true);
+    assert.equal(win.privacyBtn.hidden, true);
 });
 
 test('deleting a private anchor clears its local reconstruction record', (t) => {
@@ -1082,7 +1162,7 @@ test('world-placed windows cannot create desktop minimize boxes', (t) => {
     assert.equal(manager.minimizedDock, null);
 });
 
-test('placing a window hides minimize until it returns to the desktop', (t) => {
+test('placing a window hides desktop-only chrome until it returns to the desktop', (t) => {
     const { manager } = createHarness(t);
     const win = manager.create({ title: 'Placed' });
     const entity = {
@@ -1100,11 +1180,19 @@ test('placing a window hides minimize until it returns to the desktop', (t) => {
 
     assert.equal(win.entityId, entity.id);
     assert.equal(entity.mesh.visible, false);
+    assert.equal(win.privacyBtn.hidden, true);
+    assert.equal(win.privacyBtn.disabled, true);
+    assert.equal(win.setPrivatePlacement(true), false);
+    assert.equal(win.privatePlacement, false);
     assert.equal(win.minimizeBtn.hidden, true);
     win.minimize();
     assert.equal(manager.minimizedDock, null);
 
     manager._restoreTo2D(win);
+    assert.equal(win.privacyBtn.hidden, false);
+    assert.equal(win.privacyBtn.disabled, false);
+    assert.equal(win.setPrivatePlacement(true), true);
+    assert.equal(win.privatePlacement, true);
     assert.equal(win.minimizeBtn.hidden, false);
     assert.equal(win.entityId, null);
 });

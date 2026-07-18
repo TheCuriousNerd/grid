@@ -90,7 +90,8 @@ function waitForAsyncWork(turns = 8) {
 
 function createRuntimeHarness(registry, {
     activeIds = null,
-    behaviorRegistry = { get: () => null }
+    behaviorRegistry = { get: () => null },
+    currentUserId = null
 } = {}) {
     const entities = new Map();
     const emitted = [];
@@ -105,6 +106,9 @@ function createRuntimeHarness(registry, {
                 }
                 if (id === 'core.spaces' && activeIds instanceof Set) {
                     return { api: { getActiveEntityIds: () => activeIds } };
+                }
+                if (id === 'core.users' && currentUserId) {
+                    return { api: { getCurrentUser: () => ({ publicKey: currentUserId }) } };
                 }
                 return null;
             },
@@ -1921,6 +1925,114 @@ test('interaction eligibility ignores disabled, invalid, and non-interact trigge
     });
     assert.equal(Object.prototype.hasOwnProperty.call(defaultTrigger.properties, 'prompt'), false,
         'legacy-compatible Trigger v1 does not serialize a label until one is authored');
+});
+
+test('owner-audience triggers resolve only for the object owner', () => {
+    const registry = new ComponentRegistry();
+    const definition = createTriggerComponentDefinition();
+    registry.register(definition);
+    assert.deepEqual(definition.propertySchema.audience.options, [
+        { value: 'everyone', label: 'Everyone' },
+        { value: 'owner', label: 'Object owner only' }
+    ]);
+    const components = [registry.create('trigger', {
+        event: 'interact',
+        prompt: 'Owner controls',
+        audience: 'owner',
+        actions: []
+    }, { id: 'owner-trigger', targetKind: 'object' })];
+
+    assert.equal(resolveObjectInteraction(components, registry), null,
+        'owner-only interactions fail closed without identity context');
+    assert.equal(resolveObjectInteraction(components, registry, {
+        ownerId: 'owner-key', currentUserId: 'peer-key'
+    }), null);
+    assert.equal(resolveObjectInteraction(components, registry, {
+        ownerId: 'owner-key', currentUserId: 'owner-key'
+    })?.label, 'Owner controls');
+
+    const object = { data: { owner: 'owner-key', components } };
+    const module = {
+        registry,
+        grid: {
+            modules: {
+                get(id) {
+                    if (id === 'core.entities') return { api: { get: () => object } };
+                    if (id === 'core.users') {
+                        return { api: { getCurrentUser: () => ({ publicKey: 'peer-key' }) } };
+                    }
+                    return null;
+                }
+            }
+        }
+    };
+    assert.equal(CoreComponents.api.getInteraction.call(module, 'owner-object'), null,
+        'the public component API applies the local identity filter');
+});
+
+test('a public interaction cannot dispatch an owner-only sibling trigger for a peer', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createTriggerComponentDefinition());
+    registry.register({
+        type: 'audience-collision-probe',
+        version: 1,
+        displayName: 'Audience Collision Probe',
+        targets: ['object'],
+        defaultProperties: { audience: 'owner' },
+        propertySchema: {
+            audience: { type: 'enum', options: ['owner', 'everyone'] }
+        },
+        createRuntime(context) {
+            return {
+                handleEvent(eventName) {
+                    if (eventName !== 'interact') return false;
+                    context.grid.modules.emit('audience-collision:interacted', {
+                        objectId: context.target.id
+                    });
+                    return true;
+                }
+            };
+        }
+    });
+    const harness = createRuntimeHarness(registry, { currentUserId: 'peer-key' });
+    const action = (id, message, audience) => registry.create('trigger', {
+        event: 'interact',
+        prompt: message,
+        audience,
+        actions: [{
+            id: `${id}-action`,
+            type: 'emit-message',
+            target: { kind: 'object', objectId: 'self' },
+            message
+        }]
+    }, { id, targetKind: 'object' });
+    const object = {
+        id: 'mixed-audience-object',
+        data: {
+            owner: 'owner-key',
+            components: [
+                action('public-trigger', 'public-action', 'everyone'),
+                action('owner-trigger', 'owner-action', 'owner'),
+                registry.create('audience-collision-probe', {}, {
+                    id: 'collision-probe', targetKind: 'object'
+                })
+            ]
+        }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    assert.equal(harness.runtime.dispatchObjectEvent(object.id, 'interact'), true);
+    await waitForAsyncWork();
+    assert.deepEqual(harness.emitted
+        .filter((entry) => entry.event === 'component:message')
+        .map((entry) => entry.payload.name), ['public-action']);
+    assert.deepEqual(harness.emitted.find((entry) =>
+        entry.event === 'audience-collision:interacted')?.payload, {
+        objectId: object.id
+    }, 'non-Trigger components retain their own audience property semantics');
+    harness.runtime.destroy();
 });
 
 test('reordering components changes subsequent event invocation order by stable ID', async () => {

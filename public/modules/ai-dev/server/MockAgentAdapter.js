@@ -89,6 +89,27 @@ export class MockAgentAdapter extends EventEmitter {
                 }
             });
 
+            if (String(prompt).includes('[grid-observe]')) {
+                const id = `mock-space-tool-${crypto.randomUUID()}`;
+                this.requests.set(String(id), {
+                    kind: 'space-tool',
+                    threadId,
+                    turnId
+                });
+                this.emit('server-request', {
+                    id,
+                    method: 'item/tool/call',
+                    params: {
+                        threadId,
+                        turnId,
+                        callId: `mock-call-${turnId}`,
+                        tool: 'grid_observe_space',
+                        arguments: {}
+                    }
+                });
+                return;
+            }
+
             if (String(prompt).includes('[approve-command]')) {
                 const id = `mock-approval-${crypto.randomUUID()}`;
                 this.requests.set(String(id), { kind: 'approval', threadId, turnId });
@@ -138,6 +159,21 @@ export class MockAgentAdapter extends EventEmitter {
         const request = this.requests.get(String(id));
         if (!request) return false;
         this.requests.delete(String(id));
+        if (request.kind === 'space-tool') {
+            this.emit('notification', {
+                method: 'item/agentMessage/delta',
+                params: {
+                    threadId: request.threadId,
+                    turnId: request.turnId,
+                    itemId: `mock-space-result-${request.turnId}`,
+                    delta: result?.success
+                        ? 'I observed the active Grid space.'
+                        : 'I could not observe the active Grid space.'
+                }
+            });
+            this._complete(request.threadId, request.turnId);
+            return true;
+        }
         this.emit('notification', {
             method: 'item/commandExecution/outputDelta',
             params: {

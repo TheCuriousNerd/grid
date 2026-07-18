@@ -24,6 +24,7 @@ import {
     getGoToPose,
     normalizeFileViewerTarget
 } from '../src/modules/core/ui/WorldInteractions.js';
+import CoreUI from '../src/modules/core/ui/index.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
@@ -4267,4 +4268,294 @@ test('default primitives render solid lit materials with opt-in wireframe', asyn
         entity.mesh.geometry.dispose();
         entity.mesh.material.dispose();
     }
+});
+
+function makeWorldActionEntity(id, data = {}) {
+    const entity = {
+        id,
+        type: data.type || 'core:cube',
+        data: {
+            name: data.name || id,
+            owner: data.owner || 'owner-key',
+            ...(data.entityData || {})
+        },
+        position: new THREE.Vector3(...(data.position || [1, 2, 3])),
+        rotation: new THREE.Euler(...(data.rotation || [0, 0, 0])),
+        scale: new THREE.Vector3(...(data.scale || [1, 1, 1])),
+        mesh: new THREE.Group(),
+        nameTag: { setName(name) { entity.nameTag.value = name; }, update() {} }
+    };
+    entity.mesh.position.copy(entity.position);
+    entity.mesh.rotation.copy(entity.rotation);
+    entity.mesh.scale.copy(entity.scale);
+    return entity;
+}
+
+test('generic world inspection is active-only, bounded, and omits arbitrary entity data', () => {
+    const first = makeWorldActionEntity('active-a', {
+        name: 'Private control surface',
+        entityData: {
+            private: true,
+            params: { capabilityToken: 'must-not-leak' },
+            components: [{ id: 'interaction', type: 'interaction' }],
+            mutationAccess: { mode: 'owner', users: [] }
+        }
+    });
+    const second = makeWorldActionEntity('active-b', { name: 'Second object' });
+    const inactive = makeWorldActionEntity('inactive-z', {
+        entityData: { secret: 'inactive-secret' }
+    });
+    const permissionCalls = [];
+    const modules = new Map([
+        ['core.entities', { api: {
+            get: (id) => [first, second, inactive].find((entity) => entity.id === id) || null,
+            getAll: () => [inactive, second, first]
+        } }],
+        ['core.spaces', { api: {
+            getActiveEntityIds: () => new Set([first.id, second.id]),
+            getActiveLayer: () => 7,
+            getContext: () => ({ type: 'visiting', owner: 'remote-owner', targetLayer: 7 })
+        } }],
+        ['core.permissions', { api: {
+            can: (action, options) => {
+                permissionCalls.push({ action, options });
+                return action === 'entity:modify';
+            }
+        } }],
+        ['core.components', { api: {
+            getInteraction: (id) => id === first.id
+                ? { properties: { prompt: 'Activate' } }
+                : null
+        } }]
+    ]);
+    const interactions = new WorldInteractions({
+        modules: { get: (id) => modules.get(id) || null }
+    });
+
+    const snapshot = interactions.inspectActiveWorld({ limit: 1 });
+
+    assert.deepEqual(snapshot.context, {
+        type: 'visiting', owner: 'remote-owner', targetLayer: 7
+    });
+    assert.equal(snapshot.activeLayer, 7);
+    assert.equal(snapshot.total, 2);
+    assert.equal(snapshot.truncated, true);
+    assert.equal(snapshot.entities.length, 1);
+    assert.deepEqual(snapshot.entities[0], {
+        id: 'active-a',
+        type: 'core:cube',
+        name: 'Private control surface',
+        position: { x: 1, y: 2, z: 3 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        visible: true,
+        owner: 'owner-key',
+        canModify: true,
+        canDelete: false,
+        canInteract: true,
+        interaction: { label: 'Activate' }
+    });
+    assert.equal(Object.hasOwn(snapshot.entities[0], 'data'), false);
+    assert.doesNotMatch(JSON.stringify(snapshot), /must-not-leak|inactive-secret/);
+    assert.ok(permissionCalls.some(({ action, options }) =>
+        action === 'entity:modify' && options.layerId === 7 &&
+        options.targetOwnerId === 'owner-key' &&
+        options.targetAccess?.mode === 'owner'));
+});
+
+test('generic transform is permission-aware, active-only, committed, and undoable', async () => {
+    const entity = makeWorldActionEntity('transform-target');
+    const activeIds = new Set([entity.id]);
+    const commits = [];
+    const permissionCalls = [];
+    let allowed = true;
+    const modules = new Map([
+        ['core.entities', { api: { get: (id) => id === entity.id ? entity : null } }],
+        ['core.spaces', { api: {
+            getActiveEntityIds: () => new Set(activeIds),
+            getActiveLayer: () => 11,
+            commitEntityTransform: (id, options) => commits.push({ id, options })
+        } }],
+        ['core.permissions', { api: {
+            can: (action, options) => {
+                permissionCalls.push({ action, options });
+                return allowed;
+            }
+        } }],
+        ['core.ui', { api: { showNotification() {} } }]
+    ]);
+    const interactions = new WorldInteractions({
+        modules: { get: (id) => modules.get(id) || null }
+    });
+
+    const summary = interactions.transformEntity(entity.id, {
+        position: { x: 4 },
+        rotation: { y: 1.25 },
+        scale: { z: 2 }
+    }, 'module transform');
+
+    assert.deepEqual(summary.position, { x: 4, y: 2, z: 3 });
+    assert.deepEqual(summary.rotation, { x: 0, y: 1.25, z: 0 });
+    assert.deepEqual(summary.scale, { x: 1, y: 1, z: 2 });
+    assert.deepEqual(entity.mesh.position.toArray(), [4, 2, 3]);
+    assert.equal(commits.length, 1);
+    assert.equal(interactions.history.undoStack.at(-1).label, 'module transform');
+    assert.ok(permissionCalls.some(({ action, options }) =>
+        action === 'entity:modify' && options.layerId === 11 &&
+        options.targetOwnerId === 'owner-key'));
+
+    await interactions.history.undo();
+    assert.deepEqual(entity.position.toArray(), [1, 2, 3]);
+    await interactions.history.redo();
+    assert.deepEqual(entity.position.toArray(), [4, 2, 3]);
+    assert.equal(commits.length, 3);
+
+    assert.equal(interactions.transformEntity(entity.id, { position: { x: Infinity } }), null);
+    assert.equal(interactions.transformEntity(entity.id, { position: { x: 8 }, extra: true }), null);
+    assert.equal(commits.length, 3, 'invalid patches never commit');
+
+    allowed = false;
+    assert.equal(interactions.transformEntity(entity.id, { position: { x: 8 } }), null);
+    assert.equal(entity.position.x, 4);
+    allowed = true;
+    activeIds.clear();
+    assert.equal(interactions.transformEntity(entity.id, { position: { x: 8 } }), null);
+    assert.equal(entity.position.x, 4);
+});
+
+test('generic rename and remove reuse permission, persistence, and undo history', async () => {
+    let entity = makeWorldActionEntity('mutable-target', {
+        name: 'Original',
+        entityData: { mutationAccess: { mode: 'specific', users: ['editor-key'] } }
+    });
+    const activeIds = new Set([entity.id]);
+    const commits = [];
+    const removals = [];
+    const permissionCalls = [];
+    let deleteAllowed = false;
+    const entitiesApi = {
+        get: (id) => entity?.id === id ? entity : null,
+        getAll: () => entity ? [entity] : [],
+        remove: (id) => {
+            if (entity?.id !== id) return;
+            removals.push(id);
+            entity = null;
+        },
+        spawn: async (type, data) => {
+            entity = makeWorldActionEntity(data.id, {
+                type,
+                name: data.name,
+                owner: data.owner,
+                position: [data.position.x, data.position.y, data.position.z],
+                rotation: [data.rotation.x, data.rotation.y, data.rotation.z],
+                scale: [data.scale.x, data.scale.y, data.scale.z],
+                entityData: data
+            });
+            return entity;
+        }
+    };
+    const modules = new Map([
+        ['core.entities', { api: entitiesApi }],
+        ['core.spaces', { api: {
+            getActiveEntityIds: () => new Set(activeIds),
+            getActiveLayer: () => 5,
+            commitEntityTransform: (id) => commits.push(id)
+        } }],
+        ['core.permissions', { api: {
+            can: (action, options) => {
+                permissionCalls.push({ action, options });
+                return action === 'entity:modify' || deleteAllowed;
+            }
+        } }],
+        ['core.ui', { api: { showNotification() {} } }]
+    ]);
+    const interactions = new WorldInteractions({
+        modules: { get: (id) => modules.get(id) || null }
+    });
+
+    const renamed = interactions.renameEntity(entity.id, 'Renamed', 'module rename');
+    assert.equal(renamed.name, 'Renamed');
+    assert.equal(entity.data.name, 'Renamed');
+    assert.equal(entity.nameTag.value, 'Renamed');
+    assert.equal(commits.length, 1);
+    assert.equal(interactions.history.undoStack.at(-1).label, 'module rename');
+    await interactions.history.undo();
+    assert.equal(entity.data.name, 'Original');
+    await interactions.history.redo();
+    assert.equal(entity.data.name, 'Renamed');
+
+    assert.equal(interactions.removeEntity(entity.id, 'module delete'), false);
+    assert.ok(entity, 'denied removal leaves the entity live');
+    deleteAllowed = true;
+    assert.equal(interactions.removeEntity(entity.id, 'module delete'), true);
+    assert.equal(entity, null);
+    assert.equal(removals.length, 1);
+    assert.equal(interactions.history.undoStack.at(-1).label, 'module delete');
+    assert.ok(permissionCalls.some(({ action, options }) =>
+        action === 'entity:delete' && options.layerId === 5 &&
+        options.targetOwnerId === 'owner-key' &&
+        options.targetAccess?.mode === 'specific'));
+
+    await interactions.history.undo();
+    assert.ok(entity, 'undo respawns the removed entity through the entity registry');
+    assert.equal(entity.data.name, 'Renamed');
+    await interactions.history.redo();
+    assert.equal(entity, null);
+});
+
+test('generic interaction dispatches only an existing interaction on an active entity', () => {
+    const entity = makeWorldActionEntity('interactive-target');
+    const activeIds = new Set([entity.id]);
+    const calls = [];
+    let interaction = { properties: { prompt: 'Ring bell' } };
+    const modules = new Map([
+        ['core.entities', { api: { get: (id) => id === entity.id ? entity : null } }],
+        ['core.spaces', { api: { getActiveEntityIds: () => new Set(activeIds) } }],
+        ['core.components', { api: {
+            getInteraction: () => interaction,
+            dispatchObjectEvent: (...args) => {
+                calls.push(args);
+                return true;
+            }
+        } }]
+    ]);
+    const interactions = new WorldInteractions({
+        modules: { get: (id) => modules.get(id) || null }
+    });
+
+    assert.equal(interactions.interactEntity(entity.id, 'external-module'), true);
+    assert.deepEqual(calls, [[entity.id, 'interact', { source: 'external-module' }]]);
+
+    activeIds.clear();
+    assert.equal(interactions.interactEntity(entity.id, 'external-module'), false);
+    activeIds.add(entity.id);
+    interaction = null;
+    assert.equal(interactions.interactEntity(entity.id, 'external-module'), false);
+    assert.equal(calls.length, 1);
+});
+
+test('core.ui exposes the generic world-action delegates', () => {
+    const calls = [];
+    const receiver = { worldInteractions: {
+        inspectActiveWorld: (...args) => { calls.push(['inspect', ...args]); return 'snapshot'; },
+        transformEntity: (...args) => { calls.push(['transform', ...args]); return 'transformed'; },
+        renameEntity: (...args) => { calls.push(['rename', ...args]); return 'renamed'; },
+        removeEntity: (...args) => { calls.push(['remove', ...args]); return true; },
+        interactEntity: (...args) => { calls.push(['interact', ...args]); return true; }
+    } };
+
+    assert.equal(CoreUI.api.inspectActiveWorld.call(receiver, { limit: 4 }), 'snapshot');
+    assert.equal(CoreUI.api.transformEntity.call(
+        receiver, 'entity-1', { position: { x: 1 } }, 'move'
+    ), 'transformed');
+    assert.equal(CoreUI.api.renameEntity.call(receiver, 'entity-1', 'Name', 'rename'), 'renamed');
+    assert.equal(CoreUI.api.removeEntity.call(receiver, 'entity-1', 'delete'), true);
+    assert.equal(CoreUI.api.interactEntity.call(receiver, 'entity-1', 'module'), true);
+    assert.deepEqual(calls, [
+        ['inspect', { limit: 4 }],
+        ['transform', 'entity-1', { position: { x: 1 } }, 'move'],
+        ['rename', 'entity-1', 'Name', 'rename'],
+        ['remove', 'entity-1', 'delete'],
+        ['interact', 'entity-1', 'module']
+    ]);
 });

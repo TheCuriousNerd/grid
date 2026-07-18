@@ -480,6 +480,183 @@ export class WorldInteractions {
         return permissions.api.can(action, { layerId, targetOwnerId, targetAccess });
     }
 
+    // --- Generic module-facing world actions ---
+    //
+    // These methods deliberately stay narrower than the raw entity registry.
+    // External modules can inspect and act on the world through the same
+    // active-layer, permission, history, persistence, and visitor-authority
+    // boundaries as Grid's own object UI without receiving arbitrary entity
+    // data or reaching into inactive layer snapshots.
+    _activeEntityIds() {
+        const ids = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+        if (ids instanceof Set) return ids;
+        return Array.isArray(ids) ? new Set(ids) : new Set();
+    }
+
+    _getActiveEntity(entityId) {
+        if (typeof entityId !== 'string' || !entityId) return null;
+        const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+        if (!entity || !this._activeEntityIds().has(entity.id)) return null;
+        return entity;
+    }
+
+    _worldActionLabel(value, fallback) {
+        if (typeof value !== 'string') return fallback;
+        return value.trim().slice(0, 80) || fallback;
+    }
+
+    _plainFiniteVector(value) {
+        const vector = {
+            x: value?.x,
+            y: value?.y,
+            z: value?.z
+        };
+        return Object.values(vector).every((part) =>
+            typeof part === 'number' && Number.isFinite(part)) ? vector : null;
+    }
+
+    _activeEntitySummary(entity) {
+        if (!entity || !this._activeEntityIds().has(entity.id)) return null;
+        const interaction = this._getInteraction(entity.id);
+        const interactionLabel = typeof interaction === 'string'
+            ? interaction
+            : interaction?.label || interaction?.prompt ||
+                interaction?.properties?.label || interaction?.properties?.prompt || null;
+        const owner = typeof entity.data?.owner === 'string'
+            ? entity.data.owner.slice(0, 4096)
+            : null;
+        const targetAccess = entity.data?.mutationAccess ?? null;
+        const name = entity.data?.name || entity.data?.title ||
+            String(entity.type || 'entity').split(':').pop() || 'entity';
+        return {
+            id: String(entity.id).slice(0, 512),
+            type: String(entity.type || 'unknown').slice(0, 256),
+            name: String(name).slice(0, 512),
+            position: this._plainFiniteVector(entity.position),
+            rotation: this._plainFiniteVector(entity.rotation),
+            scale: this._plainFiniteVector(entity.scale),
+            visible: entity.mesh?.visible !== false && entity.data?.visible !== false,
+            owner,
+            canModify: this._canLocally('entity:modify', owner, targetAccess),
+            canDelete: this._canLocally('entity:delete', owner, targetAccess),
+            canInteract: !!interaction,
+            interaction: interaction ? {
+                label: String(interactionLabel || 'Interact').slice(0, 512)
+            } : null
+        };
+    }
+
+    inspectActiveWorld(options = {}) {
+        const entitiesApi = this.grid.modules.get('core.entities')?.api;
+        const spacesApi = this.grid.modules.get('core.spaces')?.api;
+        const activeIds = this._activeEntityIds();
+        const requestedLimit = Number(options?.limit);
+        const limit = Number.isSafeInteger(requestedLimit)
+            ? Math.max(1, Math.min(500, requestedLimit))
+            : 100;
+        const active = Array.from(entitiesApi?.getAll?.() || [])
+            .filter((entity) => entity?.id && activeIds.has(entity.id))
+            .sort((left, right) => String(left.id).localeCompare(String(right.id)));
+        const rawContext = spacesApi?.getContext?.() || {};
+        const context = {
+            type: typeof rawContext.type === 'string'
+                ? rawContext.type.slice(0, 64)
+                : 'unknown',
+            owner: typeof rawContext.owner === 'string'
+                ? rawContext.owner.slice(0, 4096)
+                : null,
+            targetLayer: Number.isSafeInteger(rawContext.targetLayer)
+                ? rawContext.targetLayer
+                : null
+        };
+        const activeLayer = spacesApi?.getActiveLayer?.();
+        return {
+            context,
+            activeLayer: Number.isSafeInteger(activeLayer) ? activeLayer : null,
+            total: active.length,
+            truncated: active.length > limit,
+            entities: active.slice(0, limit)
+                .map((entity) => this._activeEntitySummary(entity))
+                .filter(Boolean)
+        };
+    }
+
+    _normalizeTransformPatch(patch) {
+        if (!patch || typeof patch !== 'object' || Array.isArray(patch)) return null;
+        if (Object.keys(patch).some((key) => !['position', 'rotation', 'scale'].includes(key))) {
+            return null;
+        }
+        const normalized = {};
+        for (const group of ['position', 'rotation', 'scale']) {
+            if (patch[group] === undefined) continue;
+            const value = patch[group];
+            if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+            const axes = Object.keys(value);
+            if (!axes.length || axes.some((axis) => !['x', 'y', 'z'].includes(axis))) return null;
+            normalized[group] = {};
+            for (const axis of axes) {
+                if (typeof value[axis] !== 'number' || !Number.isFinite(value[axis])) return null;
+                normalized[group][axis] = value[axis];
+            }
+        }
+        return Object.keys(normalized).length ? normalized : null;
+    }
+
+    transformEntity(entityId, patch, historyLabel = 'transform') {
+        const entity = this._getActiveEntity(entityId);
+        if (!entity || !this._canLocally(
+            'entity:modify', entity.data?.owner, entity.data?.mutationAccess
+        )) return null;
+        const normalized = this._normalizeTransformPatch(patch);
+        if (!normalized) return null;
+
+        const before = this._beginTransformEdit([entity]);
+        const next = this._plainTransform(entity);
+        for (const [group, axes] of Object.entries(normalized)) {
+            for (const [axis, value] of Object.entries(axes)) next[group][axis] = value;
+        }
+        this._applyPlainTransform(entity, next);
+        this._syncPreviewMesh(entity, next);
+        const after = this._finishTransformEdit(before);
+        this._recordTransformUndo(
+            this._worldActionLabel(historyLabel, 'transform'),
+            before,
+            after
+        );
+        return this._activeEntitySummary(entity);
+    }
+
+    renameEntity(entityId, name, historyLabel = 'rename') {
+        const entity = this._getActiveEntity(entityId);
+        if (!entity || !this._canLocally(
+            'entity:modify', entity.data?.owner, entity.data?.mutationAccess
+        ) || typeof name !== 'string') return null;
+        if (!this._renameEntity(
+            entity,
+            name,
+            this._worldActionLabel(historyLabel, 'rename')
+        )) return this._activeEntitySummary(entity);
+        return this._activeEntitySummary(entity);
+    }
+
+    removeEntity(entityId, historyLabel = 'delete') {
+        const entity = this._getActiveEntity(entityId);
+        if (!entity) return false;
+        return this._deleteEntities(
+            [entity],
+            this._worldActionLabel(historyLabel, 'delete')
+        ) === true;
+    }
+
+    interactEntity(entityId, source = 'module') {
+        const entity = this._getActiveEntity(entityId);
+        if (!entity || !this._getInteraction(entity.id)) return false;
+        const safeSource = typeof source === 'string'
+            ? source.trim().slice(0, 80) || 'module'
+            : 'module';
+        return this._dispatchObjectInteraction(entity.id, safeSource);
+    }
+
     // --- Global shortcuts ---
     _onGlobalKeyDown(event) {
         if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName || '')) return;
@@ -835,7 +1012,7 @@ export class WorldInteractions {
     _deleteEntities(list, label = 'delete') {
         const allowed = list.filter((e) => this._canLocally(
             'entity:delete', e.data?.owner, e.data?.mutationAccess));
-        if (!allowed.length) return;
+        if (!allowed.length) return false;
 
         // Expanded folders cascade-despawn their transient child entities
         // on destroy, which the undo snapshot wouldn't cover. Collapse them
@@ -851,7 +1028,7 @@ export class WorldInteractions {
         // Collapsing may have despawned entities that were also selected
         // (a folder's children) — snapshot only what still exists.
         const remaining = allowed.filter((e) => entities?.api?.get?.(e.id));
-        if (!remaining.length) return;
+        if (!remaining.length) return false;
 
         // Deleting an expanded folder's child means removing it from the
         // folder's metadata; the entity itself is just a transient view.
@@ -875,7 +1052,7 @@ export class WorldInteractions {
         const ids = snapshots.map((s) => s.id);
         this._removeByIds(ids);
 
-        if (!snapshots.length && !folderRemovals.length) return;
+        if (!snapshots.length && !folderRemovals.length) return false;
         const applyFolderRemovals = (restore) => {
             for (const { parentId, meta, index } of folderRemovals) {
                 const parent = entities?.api?.get?.(parentId);
@@ -896,6 +1073,7 @@ export class WorldInteractions {
                 applyFolderRemovals(false);
             }
         });
+        return true;
     }
 
     // --- Duplicate (Ctrl+D on the selection, or via Alt+drag) ---
@@ -1616,20 +1794,23 @@ export class WorldInteractions {
             if (meta) meta.name = name;
             parent._commitRoot?.();
         }
-        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id, {
+            propertyOverrides: { name }
+        });
     }
 
-    _renameEntity(entity, name) {
-        name = (name || '').trim();
+    _renameEntity(entity, name, historyLabel = 'rename') {
+        if (typeof name !== 'string') return false;
+        name = name.trim();
         const before = entity.data.name || '';
-        if (!name || name === before) return;
+        if (!name || name === before) return false;
 
         this._applyRename(entity, name);
 
         const entities = this.grid.modules.get('core.entities');
         const id = entity.id;
         this.history.push({
-            label: 'rename',
+            label: historyLabel,
             undo: () => {
                 const e = entities?.api?.get?.(id);
                 if (e) this._applyRename(e, before);
@@ -1639,6 +1820,7 @@ export class WorldInteractions {
                 if (e) this._applyRename(e, name);
             }
         });
+        return true;
     }
 
     _beginRename(entity, x, y) {

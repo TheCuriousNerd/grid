@@ -527,6 +527,10 @@ radio on/off”; no public editor field asks authors to understand the internal
 term “prompt.” The label appears in the object's context menu, and a
 double-click dispatches the same interaction event through GRID's existing
 hit-testing. Neither component installs a competing global pointer handler.
+An interact Trigger's **Available to** setting is serialized as
+`audience: "everyone" | "owner"`. Owner-only triggers are filtered before the
+context menu or double-click affordance is exposed, so synchronized private
+controls do not appear as inert actions for visitors.
 
 ### Trigger / Actions
 
@@ -552,6 +556,7 @@ A typical radio trigger is:
   "properties": {
     "event": "interact",
     "prompt": "Turn radio on/off",
+    "audience": "everyone",
     "actions": [
       {
         "id": "toggle-radio-audio",

@@ -1,99 +1,76 @@
-# AI Dev: Codex inside Grid
+# AI Dev: DEV inside Grid
 
-AI Dev is the first bundled custom external module. It gives Codex a visible
-presence in a Grid space, a private managed window, a sandboxed module-authoring
-workspace, and an explicit review/install/share path.
+AI Dev is a self-contained external add-on that gives Codex a visible presence
+and a clean, private conversation inside Grid. DEV can also inspect the active
+space, move its capsule, create primitives, transform or rename objects, and use
+interactions that already exist on an object.
 
-The entire add-on is one removable package:
+The whole feature lives in this removable folder:
 
-- `addon.json` declares the client entry and its on-demand server entry through
-  Grid's generic add-on loader.
-- `index.js` is an ordinary reloadable external module. It owns
-  the `ai_dev` command, private UI, Codex embodiment, review controls, and share
-  flow.
+- `addon.json` declares the client and on-demand server entries.
+- `index.js` is the reloadable external module. It owns the conversation,
+  Codex presence, and the narrowly allowlisted Grid action executor.
 - `server/index.js` owns the loopback-only capability channel, paired-profile
-  sessions, workspace boundaries, thread ownership, approval routing, and
-  bounded event replay.
-- `server/CodexAppServerAdapter.js` is the provider adapter. It uses the
-  Codex app-server JSONL protocol over stdio and its built-in ChatGPT OAuth
-  methods. OAuth tokens and raw RPC never enter the renderer.
-- `server/MockAgentAdapter.js` is a deterministic test fixture, and `test/`
-  contains the add-on's server/client tests. The mock is not
-  the production default.
+  sessions, thread ownership, approval routing, and bounded event replay.
+- `server/CodexAppServerAdapter.js` talks to `codex app-server --stdio`.
+  OAuth tokens and raw app-server RPC never enter the renderer.
+- `server/MockAgentAdapter.js` and `test/` are the add-on's deterministic test
+  fixture and complete add-on-specific test surface.
 
-Grid core contains only provider-neutral extension points: add-on discovery,
-private managed-window metadata, source-pinned module lifecycle, module-artifact
-context actions, Inventory round-tripping, and documented space lifecycle hooks.
+The few core changes are provider-neutral module APIs: generic lazy server
+add-ons, managed-window privacy, and permission-aware active-world actions.
 
-## Run it
+## Use it
 
-Start Grid normally. The AI Dev server entry stays dormant until the installed
-client makes its first trusted, loopback-only connection; no startup opt-in or
-activation environment variable is required.
+Start Grid normally. The server half remains dormant until the client module
+makes its first trusted loopback connection.
 
 ```bash
 npm run dev:full
+# or the Electron build
 npm run mvp
 ```
 
-The production adapter is `codex`; tests can select the mock explicitly with
-`GRID_AI_DEV_ADAPTER=mock`. If Codex is installed somewhere unusual, set
-`GRID_CODEX_BIN` to its executable. The adapter validates candidates before
-starting them and also checks the Codex macOS app bundle.
-
-### Packaged macOS app
-
-The add-on is copied into the macOS bundle and its server entry loads from
-`app.asar`. Build normally:
-
-```bash
-npm run build:mac
-```
-
-Quit any running Grid copy, install the DMG, and launch Grid normally from
-Finder. Install the client module once with the commands below. Its first local
-connection activates the bundled server half; opening the private window shows
-the profile-authorization button inside Grid. Neither Terminal nor a console
-pairing code is needed.
-
-Module mode needs no repository path. For repository mode, provide the exact
-checkout rather than `true`, because a packaged app has no reliable repository
-working directory:
-
-```bash
-GRID_AI_DEV_REPO="/absolute/path/to/grid" \
-"/Applications/grid.app/Contents/MacOS/grid"
-```
-
-If Codex is not installed at `/Applications/Codex.app`, also provide an
-absolute `GRID_CODEX_BIN`. The current Grid mac target is unsigned and
-unnotarized, so distributing it to another Mac may require the usual signing
-and Gatekeeper work independently of AI Dev.
-
-Install and open the external module from Grid's console:
+Install DEV once from Grid's console (backquote):
 
 ```text
 mod install /modules/ai-dev/index.js
-ai_dev
 ```
 
-Other useful forms are `ai_dev module`, `ai_dev repo`, and `ai_dev status`.
-On first use, sign the server challenge with the unlocked Grid profile and then
-select **Authorize profile** in the private AI Dev window. Receiving the
-authorization prompt never submits it automatically.
+The Codex capsule appears in the active space. Right-click it and choose
+**Open DEV window**. The console command `ai_dev` remains a keyboard-friendly
+shortcut; other forms are `ai_dev sandbox`, `ai_dev repo`, and `ai_dev status`.
 
-## Authentication
+On first use, select **Authorize profile** in the Codex window. If Codex is not
+already signed in, use **Sign in** and finish the returned ChatGPT OAuth flow.
+Then type normally. Enter sends; Shift+Enter adds a line. Transport events such
+as turn start/completion are not shown as messages. Commands and file activity
+stay in an optional collapsed Activity row.
 
-The host starts `codex app-server --stdio`, calls `account/read`, and, when
-needed, starts ChatGPT OAuth with `account/login/start`. Grid shows the returned
-secure login link. It never asks app-server for a token and never forwards
-account email, OAuth credentials, raw app-server events, or the app-server
-process environment to the renderer.
+Examples of things you can ask:
 
-## Two development modes
+- “Look around this space and tell me what you see.”
+- “Move over beside the blue cube.”
+- “Create a small green sphere in front of you and call it Beacon.”
+- “Move Beacon two meters up and make it twice as large.”
+- “Use the interaction on the control panel.”
+- “Build and test a self-contained Grid module for a clock.”
 
-Module workspace is the default. Each paired Grid profile gets a stable,
-server-owned directory under the hidden add-on state directory:
+DEV receives only a sanitized active-space view. It cannot use this bridge to
+run arbitrary renderer code, read private window contents, inspect inactive
+layers, access file bytes, or call arbitrary Grid methods.
+
+## Conversation options
+
+The main surface is intentionally just the thread. **Options** contains the
+less-frequent controls:
+
+- **Workspace** selects the isolated sandbox or the Grid repository.
+- **Model** and **Reasoning** choose supported Codex settings.
+- **Close current thread** releases the ephemeral app-server thread.
+
+The sandbox is the default. Each paired profile gets a stable server-owned
+directory under:
 
 ```text
 .addons/ai-dev/workspaces/<profile-key-hash>/
@@ -106,94 +83,102 @@ server-owned directory under the hidden add-on state directory:
     └── HOT_RELOAD.md
 ```
 
-AI Dev injects a process-local `grid_ai_dev_restricted` Codex permission profile;
-it does not modify the user's global Codex configuration. The profile exposes
-only that directory as a runtime read/write root, plus Codex's minimal platform
-runtime files, and keeps network access off. AI Dev checks that app-server
-materialized and allowed the profile before any thread starts. An older or
-policy-constrained Codex installation therefore fails closed instead of falling
-back to machine-wide reads.
+The injected `grid_ai_dev_restricted` permission profile exposes only that
+directory as a read/write workspace, plus Codex's minimal runtime files, with
+network access disabled. It does not alter the user's global Codex config. If
+the installed Codex cannot enforce this profile, AI Dev fails closed.
 
-The UI can list and read a bounded set of text/module files, and its Syntax test
-uses `node --input-type=module --check`; it does not execute the candidate.
+Repository mode is available only when `GRID_AI_DEV_REPO` identifies a real
+Grid checkout. Each repository thread requires a fresh profile-signed
+confirmation and still runs with network disabled:
 
-Grid repository mode is a separate, explicit selection, enabled only by
-`GRID_AI_DEV_REPO`. In source development, `true` selects the current checkout;
-for a packaged app, provide its exact absolute path. It appears only when the
-server can prove the selected directory is a Grid checkout. The user confirms
-each new repo thread with a one-time profile-signed challenge. It grants Codex
-the same restricted-read profile with that checkout as its sole runtime
-workspace root and network disabled. Command, file-change, and permission
-requests appear in the private Grid surface.
+```bash
+GRID_AI_DEV_REPO="/absolute/path/to/grid" npm run mvp
+```
 
-## Review, load, install, and share
+## In-space actions
 
-Candidate source is never evaluated merely because Codex wrote it, a peer sent
-it, or an Inventory item was placed back into the world.
+The adapter registers fixed Codex dynamic tools at thread start:
 
-1. **Review** reads the exact bytes into the private window.
-2. **Syntax test** validates those bytes and their SHA-256 integrity pin.
-3. **Load / reload** requires confirmation and uses the module manager's
-   rollback-aware source reload path for the current session.
-4. **Install** requires confirmation and persists the exact reviewed bytes plus
-   their `sha256-...` pin in the current profile.
-5. **Share chip** creates a normal content-addressed JavaScript file plus an
-   inert `core:module` chip that refers to it. A recipient with AI Dev can choose
-   **Review Shared Module**, download/verify the bytes, and then make their own
-   explicit load or install decision.
+- `grid_observe_space`
+- `grid_move_self`
+- `grid_spawn_primitive`
+- `grid_transform_entity`
+- `grid_rename_entity`
+- `grid_interact_entity`
 
-Module chips can move through Inventory. Inventory records are metadata only;
-capturing or placing one never calls a module loader.
+Tool calls return to the exact Grid window that starts the current turn; they
+are never broadcast to every tab or player. The client verifies that the active
+Grid public key still owns the capability session, validates and bounds every
+argument, then uses generic `core.ui` actions. Those actions enforce active
+layer membership and normal Grid permissions and reuse undo, persistence, and
+visitor-authority flows. A turn has a bounded action count and outstanding calls
+fail on timeout, interruption, disconnect, thread close, or add-on shutdown.
 
-## Privacy and ownership boundaries
+## Window privacy
 
-- `/api/addons/ai-dev` accepts upgrades only from loopback sockets with a trusted
-  localhost browser Origin. It is a separate WebSocket server and never joins
-  Grid's roster, broadcast fan-out, heartbeat, or P2P mesh.
-- A new profile must prove possession of its unlocked P-256 Grid identity and
-  then explicitly confirm authorization in its private AI Dev window. The
-  confirmation token is random, short-lived, bound to that socket, signer, and
-  profile id, and consumed on success. Only then does the host issue a random
-  session id and 256-bit secret. The
-  secret is stored through profile-scoped Grid storage and is never placed in a
-  world entity or managed-window params.
-- Deployments that deliberately want an out-of-band second factor can set
-  `GRID_AI_DEV_PAIRING_CODE` (at least eight characters). In that mode the
-  private window asks for the configured code instead of offering the local
-  confirmation button.
-- Threads, event replay, and approvals belong to exactly one capability
-  session. A second local Grid profile cannot read, interrupt, or approve them.
-- The AI Dev window uses `privatePlacement`. Its shared anchor contains only
-  generic public metadata; reconstruction kind/params stay in owner-local
-  profile storage. Other users render only a textureless
-  blank plane; they never build the DOM surface.
-- The visible `Codex` capsule is intentionally public presence. It rotates
-  while a turn is active, so collaborators can see that the agent is working,
-  but prompts, output, approvals, paths, and auth state are not synchronized.
+Window-placement privacy is a Grid feature, not an AI-specific panel. Every
+managed desktop window has a privacy button in its title bar. AI Dev starts
+private by default, but the same control works on other windows:
 
-External modules still run as trusted renderer JavaScript after the user loads
-or installs them. The review and integrity flow prevents accidental execution
-and detects changed bytes; it is not a fine-grained JavaScript capability
-sandbox.
+- Public placement shares the registered window kind and serializable params.
+- Private placement shares only a generic blank anchor; reconstruction details
+  remain in the owner's profile-scoped local storage.
+- Privacy cannot change while the window is placed. Retract it to the desktop,
+  toggle privacy, and place it again.
+
+Private placement protects the live DOM surface from peers; it is not encrypted
+at-rest secret storage. The visible DEV capsule is intentionally public
+presence and rotates while Codex is working.
+
+## Packaged macOS app
+
+The add-on and its tests/assets are copied into the macOS package. Build with:
+
+```bash
+npm run build:mac
+```
+
+Quit any running copy before installing the DMG. The packaged app locates Codex
+at `/Applications/Codex.app/Contents/Resources/codex`; set `GRID_CODEX_BIN` to
+an absolute executable path if it is installed elsewhere. The current macOS
+target is unsigned and unnotarized, so normal Gatekeeper/signing constraints
+remain separate from AI Dev.
+
+## Security boundaries
+
+- `/api/addons/ai-dev` accepts only loopback upgrades from a trusted localhost
+  browser Origin and never joins Grid's roster, P2P mesh, or broadcast fan-out.
+- A profile proves possession of its unlocked P-256 identity and then requires
+  an explicit, socket-bound local authorization confirmation.
+- The random session secret is stored through profile-scoped Grid storage and
+  is never placed in world data or window params.
+- Threads, replay, approvals, and Grid actions belong to one capability
+  session. Another profile cannot read, approve, interrupt, or execute them.
+- Command, file-change, and permission escalation still require the existing
+  approval flow. Sandbox mode cannot expand filesystem or network authority.
+
+External JavaScript modules remain trusted renderer code after a user installs
+them. The Codex sandbox and world-action allowlist do not turn installed module
+JavaScript into a fine-grained capability sandbox.
 
 ## Verification
 
-AI Dev's provider fixture and all of its add-on-specific client/server tests
-live under this package, so copying or removing the add-on carries its test
-surface with it:
+The add-on-specific tests stay with the add-on:
 
 ```bash
 GRID_DISABLE_P2P=true node --test public/modules/ai-dev/test/*.test.mjs
 npm run test:addons
 npm run test:modules
-npm run test:inventory
 npm run test:windows
 npm run test:objects
+npm run test:spaces
 npm run smoke:test
 npm run build
 ```
 
-For release validation, reload `ext.ai-dev` twice, then reload `core.ui`,
-`core.entities`, `core.files`, and `core.network`. With two isolated profiles,
-place the AI Dev window in 3D and confirm the owner gets the live surface while
-the peer gets only a blank plane and no AI Dev WebSocket events.
+For release validation, reload `ext.ai-dev` twice and reload `core.ui`,
+`core.entities`, `core.components`, `core.spaces`, and `core.network`. Exercise conversation
+formatting, an observe/create/transform/interact sequence, undo/redo,
+persistence, and two-profile privacy. In Electron, confirm the same flow on the
+packaged HTTP path.
