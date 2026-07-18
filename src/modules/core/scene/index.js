@@ -1330,7 +1330,7 @@ export default {
             if (mode !== 'first' && mode !== 'third') return this.cameraMode;
             if (mode === this.cameraMode) return mode;
             this._cameraModeTransition = null;
-            if (mode === 'third') this._enterThirdPerson();
+            if (mode === 'third') this._enterThirdPerson({ persistDistance: persist });
             else this._exitThirdPerson();
             if (persist) {
                 this.grid.modules.get('core.storage')?.api?.setUserSetting?.('cameraMode', mode);
@@ -1785,8 +1785,17 @@ export default {
         return quaternion.setFromEuler(euler);
     },
 
-    _enterThirdPerson() {
+    _enterThirdPerson({ persistDistance = true } = {}) {
         if (!this.camera) return false;
+        // Z=0 is the first-person transition origin. An explicit camera-mode
+        // toggle still needs to produce a visibly third-person view; wheel
+        // pull-back sets a distance above the handoff threshold before it
+        // reaches this method and therefore keeps its continuous zoom.
+        if (this.thirdPersonPositionOffset?.z <= THIRD_PERSON_FIRST_PERSON_DISTANCE) {
+            this.api.setThirdPersonPositionOffset({
+                z: DEFAULT_THIRD_PERSON_POSITION_OFFSET.z
+            }, { persist: persistDistance });
+        }
         const playerPosition = this.camera.position.clone();
         if (this.walkMode) playerPosition.y -= DEFAULT_WALK_EYE_HEIGHT;
 
