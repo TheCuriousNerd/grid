@@ -478,7 +478,7 @@ test('Cyberdeck exposes live XYZ third-person position and rotation offsets', (t
     assert.equal(positionX.value, '0');
     assert.equal(positionZ.value, '4');
     assert.equal(rotationY.value, '0');
-    assert.equal(positionZ.min, '0.5');
+    assert.equal(positionZ.min, '0');
     assert.equal(positionX.getAttribute('aria-label'), 'Third person position X offset');
     assert.equal(rotationY.getAttribute('aria-label'), 'Third person rotation Y offset');
 
@@ -699,4 +699,13 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
 
     avatar.setAwayState(false);
     assert.ok(Math.abs(avatar.ring.material.opacity - 0.9 * nextAlpha) < 1e-9);
+
+    avatar.setPresence({
+        position: { x: 4, y: 2, z: -3 },
+        rotation: { y: Math.PI / 3 }
+    }, { immediate: true });
+    assert.deepEqual(avatar.position.toArray(), [4, 2, -3]);
+    assert.deepEqual(avatar.targetPosition.toArray(), [4, 2, -3]);
+    assert.deepEqual(avatar.mesh.position.toArray(), [4, 2, -3]);
+    assert.equal(avatar.discGroup.rotation.y, Math.PI / 3);
 });

@@ -3,12 +3,14 @@ import test from 'node:test';
 import * as THREE from 'three';
 
 import SceneModule, {
+    CAMERA_MODE_TRANSITION_DURATION,
     DEFAULT_THIRD_PERSON_POSITION_OFFSET,
     DEFAULT_THIRD_PERSON_ROTATION_OFFSET,
     MAX_THIRD_PERSON_DISTANCE,
     MAX_THIRD_PERSON_POSITION_OFFSET,
     MAX_THIRD_PERSON_ROTATION_OFFSET,
     MIN_THIRD_PERSON_DISTANCE,
+    THIRD_PERSON_FIRST_PERSON_DISTANCE,
     normalizeThirdPersonPositionOffset,
     normalizeThirdPersonRotationOffset
 } from '../src/modules/core/scene/index.js';
@@ -18,6 +20,9 @@ const MODULE_METHODS = [
     '_enterThirdPerson',
     '_exitThirdPerson',
     '_syncThirdPersonCamera',
+    '_getCameraModeTransitionBlend',
+    '_beginCameraModeTransition',
+    '_updateCameraModeTransition',
     '_captureThirdPersonViewRotation',
     '_reconcileExternalThirdPersonCameraChange',
     '_getMovementPosition',
@@ -50,6 +55,7 @@ function createHarness({ walkMode = false, input = null } = {}) {
         thirdPersonPlayerQuaternion: null,
         _thirdPersonSyncedCameraPosition: null,
         _thirdPersonSyncedCameraQuaternion: null,
+        _cameraModeTransition: null,
         _thirdPersonVerticalWheelUntil: 0,
         walkMode,
         walkGrounded: walkMode,
@@ -103,6 +109,7 @@ test('third-person offset normalization clamps unsafe values and preserves defau
     });
     assert.deepEqual(normalizeThirdPersonPositionOffset({ z: 999 }).z,
         MAX_THIRD_PERSON_DISTANCE);
+    assert.equal(normalizeThirdPersonPositionOffset({ x: 2 }, { x: 0, y: 0, z: 0 }).z, 0);
     assert.deepEqual(normalizeThirdPersonRotationOffset({
         x: -999,
         y: 999,
@@ -172,6 +179,69 @@ test('wheel zoom and Ctrl-wheel height changes preserve the player anchor', () =
     assert.ok(scene.thirdPersonPlayerPosition.distanceTo(anchor) < 1e-9);
     assert.equal(prevented, 2);
     assert.equal(scene.persistScheduled, 2);
+});
+
+test('wheel zoom smoothly crosses between third and first person without changing FOV', () => {
+    const { scene, storageWrites } = createHarness();
+    scene.camera.fov = 103;
+    scene.camera.updateProjectionMatrix();
+    scene.api.setCameraMode('third', { persist: false });
+    scene.api.setThirdPersonPositionOffset({ z: 0.4 }, { persist: false });
+    const anchor = scene.thirdPersonPlayerPosition.clone();
+
+    assert.equal(scene.onCanvasWheel({
+        deltaY: -10,
+        deltaMode: 0,
+        ctrlKey: false,
+        defaultPrevented: false,
+        preventDefault() {}
+    }), true);
+    assert.equal(scene.cameraMode, 'third');
+    assert.equal(scene.thirdPersonPositionOffset.z, THIRD_PERSON_FIRST_PERSON_DISTANCE);
+    assert.equal(scene._cameraModeTransition?.mode, 'first');
+
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION / 2);
+    assert.equal(scene.cameraMode, 'third');
+    assert.equal(scene._getCameraModeTransitionBlend(), 0.5);
+    assert.ok(scene.camera.position.distanceTo(anchor) > 0);
+    assert.deepEqual(
+        scene.camera.position.toArray(),
+        anchor.clone().add(new THREE.Vector3(
+            0,
+            DEFAULT_THIRD_PERSON_POSITION_OFFSET.y / 2,
+            THIRD_PERSON_FIRST_PERSON_DISTANCE / 2
+        )).toArray()
+    );
+    assert.equal(scene.camera.fov, 103);
+
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION / 2);
+    assert.equal(scene.cameraMode, 'first');
+    assert.equal(scene.thirdPersonPositionOffset.z, 0);
+    assert.ok(scene.camera.position.distanceTo(anchor) < 1e-9);
+    assert.equal(scene.camera.fov, 103);
+    assert.deepEqual(storageWrites.at(-2), {
+        key: 'thirdPersonPositionOffset',
+        value: { x: 0, y: 1.7, z: 0 }
+    });
+    assert.deepEqual(storageWrites.at(-1), { key: 'cameraMode', value: 'first' });
+
+    assert.equal(scene.onCanvasWheel({
+        deltaY: 20,
+        deltaMode: 0,
+        ctrlKey: false,
+        defaultPrevented: false,
+        preventDefault() {}
+    }), true);
+    assert.equal(scene.cameraMode, 'third');
+    assert.equal(scene.thirdPersonPositionOffset.z, 0.5);
+    assert.ok(scene.camera.position.distanceTo(anchor) < 1e-9);
+
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION);
+    assert.equal(scene.cameraMode, 'third');
+    assert.ok(scene.camera.position.distanceTo(
+        anchor.clone().add(new THREE.Vector3(0, 1.7, 0.5))
+    ) < 1e-9);
+    assert.equal(scene.camera.fov, 103);
 });
 
 test('position and rotation settings move only the third-person camera and persist', () => {
