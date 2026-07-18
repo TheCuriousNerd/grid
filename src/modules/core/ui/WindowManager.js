@@ -4,6 +4,39 @@ import { WINDOW_WORLD_SCALE } from '../entities/default/WindowEntity.js';
 
 export const PRIVATE_WINDOW_ANCHOR_KIND = 'core:private-window';
 const PRIVATE_WINDOW_RECORDS_KEY = 'privateWindowPlacements:v1';
+const MIN_WINDOW_PLACEMENT_DISTANCE = 3.5;
+const WINDOW_PLACEMENT_MARGIN = 1.15;
+
+function placedWindowDistance(rect, camera) {
+    const width = Math.max(1, Number(rect?.width) || 260) * WINDOW_WORLD_SCALE;
+    const height = Math.max(1, Number(rect?.height) || 180) * WINDOW_WORLD_SCALE;
+    const halfWidth = width / 2;
+    const halfHeight = height / 2;
+    const fov = THREE.MathUtils.degToRad(
+        Number.isFinite(Number(camera?.fov)) ? Number(camera.fov) : 75
+    );
+    const tanHalfVertical = Math.max(0.01, Math.tan(fov / 2));
+    const aspect = Number(camera?.aspect) > 0
+        ? Number(camera.aspect)
+        : Math.max(0.01, window.innerWidth / Math.max(1, window.innerHeight));
+    const tanHalfHorizontal = tanHalfVertical * aspect;
+
+    // Placed windows stay upright, so a pitched camera sees the top or
+    // bottom edge closer than the center. Include that depth skew when
+    // choosing a distance, then leave a margin around the full panel so its
+    // title bar and resize handle both begin inside the viewport.
+    const direction = new THREE.Vector3();
+    camera.getWorldDirection(direction);
+    const verticalProjection = Math.sqrt(Math.max(0, 1 - direction.y ** 2));
+    const depthSkew = halfHeight * Math.abs(direction.y);
+    const verticalFit = depthSkew + halfHeight * verticalProjection / tanHalfVertical;
+    const horizontalFit = depthSkew + halfWidth / tanHalfHorizontal;
+
+    return Math.max(
+        MIN_WINDOW_PLACEMENT_DISTANCE,
+        Math.max(verticalFit, horizontalFit) * WINDOW_PLACEMENT_MARGIN
+    );
+}
 
 /**
  * WindowManager - consistent floating windows for modules.
@@ -606,6 +639,24 @@ export class WindowManager {
             window.addEventListener('mouseup', up);
         });
 
+        // The live CSS3D surface hides the anchor mesh, so a right-click on
+        // its title bar never reaches the WebGL raycaster. Forward that
+        // gesture through the same entity menu path as a visible mesh. Keep
+        // the body untouched because its content may own context menus of its
+        // own (the Objects hierarchy is one example).
+        header.addEventListener('contextmenu', (e) => {
+            const chromeButtons = [closeBtn, minimizeBtn, toggle3dBtn, privacyBtn];
+            if (!win.entityId || chromeButtons.some((btn) => btn.contains(e.target))) return;
+            e.preventDefault();
+            e.stopPropagation();
+            this.grid.modules.emit('entity:rightclicked', {
+                entityId: win.entityId,
+                screenX: e.clientX,
+                screenY: e.clientY,
+                source: 'placed-window'
+            });
+        });
+
         document.body.appendChild(el);
         this.windows.add(win);
         return win;
@@ -895,11 +946,15 @@ export class WindowManager {
 
         const rect = win.el.getBoundingClientRect();
 
-        // Spawn the anchor entity facing the user, a few meters out.
+        // Spawn the anchor entity facing the user. Tall windows (notably the
+        // Objects hierarchy) need more than the old fixed 3.5 m distance or
+        // their title bar starts outside the viewport and the window appears
+        // stuck immediately after placement.
         const camera = scene.camera;
         const dir = new THREE.Vector3();
         camera.getWorldDirection(dir);
-        const pos = camera.position.clone().addScaledVector(dir, 3.5);
+        const distance = placedWindowDistance(rect, camera);
+        const pos = camera.position.clone().addScaledVector(dir, distance);
 
         this._placing = true;
         let entity;
