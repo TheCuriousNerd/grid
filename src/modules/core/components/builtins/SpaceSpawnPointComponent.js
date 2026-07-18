@@ -22,14 +22,30 @@ export function spawnPointDestination(properties = {}) {
 export function captureSceneCameraSpawnPoint(scene) {
     const camera = scene?.camera;
     if (!camera?.position || !camera?.quaternion) return null;
+    // Spawn points are restored by writing directly to scene.camera. In first
+    // person that means the saved position must remain at eye height, even
+    // though getPlayerPose() returns a grounded body root in Walk Mode. Only
+    // third person needs to replace the offset camera with its player anchor.
+    const playerPose = scene?.api?.getCameraMode?.() === 'third'
+        ? scene.api.getPlayerPose?.()
+        : null;
+    const posePosition = playerPose?.position;
+    const positionSource = [posePosition?.x, posePosition?.y, posePosition?.z]
+        .every(Number.isFinite)
+        ? posePosition
+        : camera.position;
     const position = {
-        x: Number(camera.position.x),
-        y: Number(camera.position.y),
-        z: Number(camera.position.z)
+        x: Number(positionSource.x),
+        y: Number(positionSource.y),
+        z: Number(positionSource.z)
     };
     if (!Object.values(position).every(Number.isFinite)) return null;
-    const orientation = new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ');
-    const yaw = THREE.MathUtils.radToDeg(orientation.y);
+    const poseYaw = Number(playerPose?.rotation?.y);
+    const yaw = Number.isFinite(poseYaw)
+        ? THREE.MathUtils.radToDeg(poseYaw)
+        : THREE.MathUtils.radToDeg(
+            new THREE.Euler().setFromQuaternion(camera.quaternion, 'YXZ').y
+        );
     if (!Number.isFinite(yaw)) return null;
     return {
         ...position,

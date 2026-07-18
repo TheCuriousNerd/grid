@@ -23,12 +23,32 @@ test('space spawn point captures the current camera pose in serializable degrees
     const camera = new THREE.PerspectiveCamera();
     camera.position.set(12.5, 3.25, -8);
     camera.rotation.set(0.2, THREE.MathUtils.degToRad(135), 0, 'YXZ');
-    const captured = captureSceneCameraSpawnPoint({ camera });
+    const captured = captureSceneCameraSpawnPoint({
+        camera,
+        api: {
+            getCameraMode: () => 'first',
+            getPlayerPose: () => ({
+                position: { x: 12.5, y: 0, z: -8 },
+                rotation: { y: 0 }
+            })
+        }
+    });
     assert.deepEqual(
         { x: captured.x, y: captured.y, z: captured.z },
         { x: 12.5, y: 3.25, z: -8 }
     );
     assert.ok(Math.abs(captured.yaw - 135) < 1e-9);
+    const thirdPersonCaptured = captureSceneCameraSpawnPoint({
+        camera,
+        api: {
+            getCameraMode: () => 'third',
+            getPlayerPose: () => ({
+                position: { x: 2, y: 1, z: 4 },
+                rotation: { y: THREE.MathUtils.degToRad(-45) }
+            })
+        }
+    });
+    assert.deepEqual(thirdPersonCaptured, { x: 2, y: 1, z: 4, yaw: -45 });
     assert.equal(captureSceneCameraSpawnPoint({}), null);
 });
 

@@ -1,0 +1,255 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import * as THREE from 'three';
+
+import SceneModule, {
+    DEFAULT_THIRD_PERSON_POSITION_OFFSET,
+    DEFAULT_THIRD_PERSON_ROTATION_OFFSET,
+    MAX_THIRD_PERSON_DISTANCE,
+    MAX_THIRD_PERSON_POSITION_OFFSET,
+    MAX_THIRD_PERSON_ROTATION_OFFSET,
+    MIN_THIRD_PERSON_DISTANCE,
+    normalizeThirdPersonPositionOffset,
+    normalizeThirdPersonRotationOffset
+} from '../src/modules/core/scene/index.js';
+
+const MODULE_METHODS = [
+    '_thirdPersonOffsetQuaternion',
+    '_enterThirdPerson',
+    '_exitThirdPerson',
+    '_syncThirdPersonCamera',
+    '_captureThirdPersonViewRotation',
+    '_reconcileExternalThirdPersonCameraChange',
+    '_getMovementPosition',
+    '_emitThirdPersonOffsetsChanged',
+    '_updateWalkVertical',
+    'handleInput',
+    'onCanvasWheel'
+];
+
+function createHarness({ walkMode = false, input = null } = {}) {
+    const camera = new THREE.PerspectiveCamera();
+    camera.position.set(2, walkMode ? 1.7 : 3, 4);
+    camera.quaternion.identity();
+    camera.updateMatrixWorld(true);
+
+    const storageWrites = [];
+    const emitted = [];
+    const modules = new Map([
+        ['core.storage', { api: {
+            setUserSetting: (key, value) => storageWrites.push({ key, value })
+        } }]
+    ]);
+    if (input) modules.set('core.input', input);
+    const scene = {
+        camera,
+        cameraMode: 'first',
+        thirdPersonPositionOffset: { ...DEFAULT_THIRD_PERSON_POSITION_OFFSET },
+        thirdPersonRotationOffset: { ...DEFAULT_THIRD_PERSON_ROTATION_OFFSET },
+        thirdPersonPlayerPosition: null,
+        thirdPersonPlayerQuaternion: null,
+        _thirdPersonSyncedCameraPosition: null,
+        _thirdPersonSyncedCameraQuaternion: null,
+        _thirdPersonVerticalWheelUntil: 0,
+        walkMode,
+        walkGrounded: walkMode,
+        walkVerticalVelocity: 0,
+        walkColliders: new Map(),
+        velocity: new THREE.Vector3(),
+        moveSpeed: 6,
+        sprintMultiplier: 2.5,
+        rotateSpeed: 1.5,
+        lookSpeed: 0.005,
+        freeLookDelta: { x: 0, y: 0 },
+        _resetWalkTapGesture() {},
+        grid: { modules: {
+            get: (id) => modules.get(id) || null,
+            has: (id) => modules.has(id),
+            emit: (event, payload) => emitted.push({ event, payload })
+        } }
+    };
+    for (const method of MODULE_METHODS) scene[method] = SceneModule[method].bind(scene);
+    scene._scheduleThirdPersonPositionOffsetPersist = () => {
+        scene.persistScheduled = (scene.persistScheduled || 0) + 1;
+    };
+    scene.api = {
+        getCameraMode: SceneModule.api.getCameraMode.bind(scene),
+        setCameraMode: SceneModule.api.setCameraMode.bind(scene),
+        getThirdPersonOffsets: SceneModule.api.getThirdPersonOffsets.bind(scene),
+        setThirdPersonPositionOffset:
+            SceneModule.api.setThirdPersonPositionOffset.bind(scene),
+        setThirdPersonRotationOffset:
+            SceneModule.api.setThirdPersonRotationOffset.bind(scene),
+        resetThirdPersonOffsets: SceneModule.api.resetThirdPersonOffsets.bind(scene),
+        resetMovement: SceneModule.api.resetMovement.bind(scene),
+        getPlayerPose: SceneModule.api.getPlayerPose.bind(scene)
+    };
+    return { scene, storageWrites, emitted, modules };
+}
+
+test('third-person offset normalization clamps unsafe values and preserves defaults', () => {
+    assert.deepEqual(normalizeThirdPersonPositionOffset(),
+        DEFAULT_THIRD_PERSON_POSITION_OFFSET);
+    assert.deepEqual(normalizeThirdPersonRotationOffset(),
+        DEFAULT_THIRD_PERSON_ROTATION_OFFSET);
+    assert.deepEqual(normalizeThirdPersonPositionOffset({
+        x: -999,
+        y: 999,
+        z: 0
+    }), {
+        x: -MAX_THIRD_PERSON_POSITION_OFFSET,
+        y: MAX_THIRD_PERSON_POSITION_OFFSET,
+        z: MIN_THIRD_PERSON_DISTANCE
+    });
+    assert.deepEqual(normalizeThirdPersonPositionOffset({ z: 999 }).z,
+        MAX_THIRD_PERSON_DISTANCE);
+    assert.deepEqual(normalizeThirdPersonRotationOffset({
+        x: -999,
+        y: 999,
+        z: ''
+    }), {
+        x: -MAX_THIRD_PERSON_ROTATION_OFFSET,
+        y: MAX_THIRD_PERSON_ROTATION_OFFSET,
+        z: 0
+    });
+});
+
+test('entering third person anchors the avatar exactly at the current user position', () => {
+    const { scene } = createHarness();
+    const originalPosition = scene.camera.position.clone();
+    const originalQuaternion = scene.camera.quaternion.clone();
+
+    scene.api.setCameraMode('third', { persist: false });
+
+    assert.deepEqual(scene.api.getPlayerPose().position, {
+        x: originalPosition.x,
+        y: originalPosition.y,
+        z: originalPosition.z
+    });
+    assert.ok(scene.camera.position.distanceTo(
+        originalPosition.clone().add(new THREE.Vector3(0, 1.7, 4))
+    ) < 1e-9);
+    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(originalQuaternion)) < 1e-9);
+
+    scene.api.setCameraMode('first', { persist: false });
+    assert.ok(scene.camera.position.distanceTo(originalPosition) < 1e-9);
+    assert.equal(scene.thirdPersonPlayerPosition, null);
+});
+
+test('Walk Mode anchors the third-person avatar at the grounded body root', () => {
+    const { scene } = createHarness({ walkMode: true });
+
+    scene.api.setCameraMode('third', { persist: false });
+
+    assert.deepEqual(scene.api.getPlayerPose().position, { x: 2, y: 0, z: 4 });
+    assert.deepEqual(scene.camera.position.toArray(), [2, 1.7, 8]);
+});
+
+test('wheel zoom and Ctrl-wheel height changes preserve the player anchor', () => {
+    const { scene } = createHarness();
+    scene.api.setCameraMode('third', { persist: false });
+    const anchor = scene.thirdPersonPlayerPosition.clone();
+    let prevented = 0;
+
+    assert.equal(scene.onCanvasWheel({
+        deltaY: 100,
+        deltaMode: 0,
+        ctrlKey: false,
+        defaultPrevented: false,
+        preventDefault: () => { prevented++; }
+    }), true);
+    assert.equal(scene.thirdPersonPositionOffset.z, 5);
+    assert.ok(scene.thirdPersonPlayerPosition.distanceTo(anchor) < 1e-9);
+
+    assert.equal(scene.onCanvasWheel({
+        deltaY: -50,
+        deltaMode: 0,
+        ctrlKey: true,
+        defaultPrevented: false,
+        preventDefault: () => { prevented++; }
+    }), true);
+    assert.equal(scene.thirdPersonPositionOffset.y, 2.2);
+    assert.ok(scene.thirdPersonPlayerPosition.distanceTo(anchor) < 1e-9);
+    assert.equal(prevented, 2);
+    assert.equal(scene.persistScheduled, 2);
+});
+
+test('position and rotation settings move only the third-person camera and persist', () => {
+    const { scene, storageWrites, emitted } = createHarness();
+    scene.api.setCameraMode('third', { persist: false });
+    const anchor = scene.thirdPersonPlayerPosition.clone();
+
+    assert.deepEqual(scene.api.setThirdPersonPositionOffset({ x: 2, y: 3, z: 6 }), {
+        x: 2,
+        y: 3,
+        z: 6
+    });
+    assert.deepEqual(scene.api.setThirdPersonRotationOffset({ x: 10, y: 20, z: 30 }), {
+        x: 10,
+        y: 20,
+        z: 30
+    });
+
+    assert.ok(scene.thirdPersonPlayerPosition.distanceTo(anchor) < 1e-9);
+    assert.ok(scene.camera.position.distanceTo(
+        anchor.clone().add(new THREE.Vector3(2, 3, 6))
+    ) < 1e-9);
+    const expectedRotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+        THREE.MathUtils.degToRad(10),
+        THREE.MathUtils.degToRad(20),
+        THREE.MathUtils.degToRad(30),
+        'YXZ'
+    ));
+    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(expectedRotation)) < 1e-9);
+    assert.deepEqual(storageWrites.map(({ key }) => key), [
+        'thirdPersonPositionOffset',
+        'thirdPersonRotationOffset'
+    ]);
+    assert.equal(emitted.filter(
+        ({ event }) => event === 'camera:third-person-offsets-changed'
+    ).length, 2);
+});
+
+test('third-person movement translates the player anchor and camera together', () => {
+    const keys = {
+        forward: true,
+        backward: false,
+        left: false,
+        right: false,
+        up: false,
+        down: false,
+        sprint: false,
+        rotateLeft: false,
+        rotateRight: false
+    };
+    const input = {
+        getKeys: () => keys,
+        getMouseDelta: () => ({ x: 0, y: 0 })
+    };
+    const { scene } = createHarness({ input });
+    scene.api.setCameraMode('third', { persist: false });
+    const beforeAnchor = scene.thirdPersonPlayerPosition.clone();
+
+    scene.handleInput(0.1);
+
+    assert.ok(scene.thirdPersonPlayerPosition.z < beforeAnchor.z);
+    const relativeCamera = scene.camera.position.clone()
+        .sub(scene.thirdPersonPlayerPosition);
+    assert.ok(relativeCamera.distanceTo(new THREE.Vector3(0, 1.7, 4)) < 1e-9);
+    assert.deepEqual(scene.api.getPlayerPose().position, {
+        x: scene.thirdPersonPlayerPosition.x,
+        y: scene.thirdPersonPlayerPosition.y,
+        z: scene.thirdPersonPlayerPosition.z
+    });
+});
+
+test('legacy direct camera teleports become player teleports in third person', () => {
+    const { scene } = createHarness();
+    scene.api.setCameraMode('third', { persist: false });
+    scene.camera.position.set(10, 20, 30);
+
+    scene.api.resetMovement();
+
+    assert.deepEqual(scene.api.getPlayerPose().position, { x: 10, y: 20, z: 30 });
+    assert.deepEqual(scene.camera.position.toArray(), [10, 21.7, 34]);
+});
