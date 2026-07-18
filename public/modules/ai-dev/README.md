@@ -31,14 +31,15 @@ npm run dev:full
 npm run mvp
 ```
 
-Install and open DEV once from Grid's console (backquote):
+Install DEV once from Grid's console (backquote):
 
 ```text
 mod install /modules/ai-dev/index.js
-ai_dev
 ```
 
-Other forms are `ai_dev sandbox`, `ai_dev repo`, and `ai_dev status`.
+The Codex capsule appears in the active space. Right-click it and choose
+**Open DEV window**. The console command `ai_dev` remains a keyboard-friendly
+shortcut; other forms are `ai_dev sandbox`, `ai_dev repo`, and `ai_dev status`.
 
 On first use, select **Authorize profile** in the Codex window. If Codex is not
 already signed in, use **Sign in** and finish the returned ChatGPT OAuth flow.
@@ -177,7 +178,7 @@ npm run build
 ```
 
 For release validation, reload `ext.ai-dev` twice and reload `core.ui`,
-`core.entities`, `core.spaces`, and `core.network`. Exercise conversation
+`core.entities`, `core.components`, `core.spaces`, and `core.network`. Exercise conversation
 formatting, an observe/create/transform/interact sequence, undo/redo,
 persistence, and two-profile privacy. In Electron, confirm the same flow on the
 packaged HTTP path.

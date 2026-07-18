@@ -125,6 +125,7 @@ export function createTriggerComponentDefinition() {
         allowMultiple: true,
         defaultProperties: {
             event: 'interact',
+            audience: 'everyone',
             actions: []
         },
         propertySchema: {
@@ -143,6 +144,16 @@ export function createTriggerComponentDefinition() {
                 label: 'Interaction label',
                 placeholder: 'Turn radio on/off',
                 description: 'Text shown to people who can interact with this object. Blank uses “Interact”.',
+                visibleWhen: { property: 'event', equals: 'interact' }
+            },
+            audience: {
+                type: 'enum',
+                label: 'Available to',
+                description: 'Choose whether everyone or only the object owner can use this interaction.',
+                options: [
+                    { value: 'everyone', label: 'Everyone' },
+                    { value: 'owner', label: 'Object owner only' }
+                ],
                 visibleWhen: { property: 'event', equals: 'interact' }
             },
             actions: {
