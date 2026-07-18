@@ -127,6 +127,46 @@ Use `grid.modules.get('core.<name>')` at the moment an API is needed. Do not
 cache another module instance in a long-lived closure because dependencies can
 hot-swap.
 
+### Managed windows and active-world actions
+
+Use `core.ui` for module-owned windows and user-visible world changes. The
+generic action methods below stay inside the active layer, enforce the same
+permissions as Grid's object UI, and reuse its undo, persistence, and visiting
+space authority flows:
+
+```javascript
+const ui = grid.modules.get('core.ui')?.api;
+
+const world = ui.inspectActiveWorld({ limit: 100 });
+// Each entity summary contains only id/type/name, finite transforms,
+// visibility, interaction metadata, and canModify/canDelete flags.
+
+await ui.spawnEntityFromData('core:cube', {
+  position: { x: 0, y: 1, z: -3 },
+  color: '#33ccff',
+  name: 'Example cube'
+}, 'example create');
+
+ui.transformEntity(entityId, {
+  position: { x: 1, y: 2, z: 3 }
+}, 'example move');
+ui.renameEntity(entityId, 'Renamed object', 'example rename');
+ui.removeEntity(entityId, 'example delete');
+ui.interactEntity(entityId, grid.moduleId);
+```
+
+`inspectActiveWorld()` deliberately omits arbitrary `entity.data`, window
+params, file manifests/bytes, and inactive layers. `interactEntity()` only
+dispatches an interaction already authored for that active object; it does not
+create a general event or script-execution capability.
+
+Create DOM panels with `core.ui.api.createWindow()`, register a stable kind for
+reload/persistence reconstruction, and keep params serializable. Every managed
+desktop window has Grid's world-placement privacy toggle. A producer may set
+`privatePlacement: true` as its initial default, but the privacy control and
+serialization boundary belong to `WindowManager`, not the module. Placement
+privacy cannot change while a window is in 3D; retract it before toggling.
+
 ### Current lifecycle hooks
 
 - `onLoad(grid, ctx)`

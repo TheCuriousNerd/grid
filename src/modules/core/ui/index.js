@@ -90,6 +90,11 @@ export default {
         this.api.teleportTo = this.api.teleportTo.bind(this);
         this.api.spawnEntity = this.api.spawnEntity.bind(this);
         this.api.spawnEntityFromData = this.api.spawnEntityFromData.bind(this);
+        this.api.inspectActiveWorld = this.api.inspectActiveWorld.bind(this);
+        this.api.transformEntity = this.api.transformEntity.bind(this);
+        this.api.renameEntity = this.api.renameEntity.bind(this);
+        this.api.removeEntity = this.api.removeEntity.bind(this);
+        this.api.interactEntity = this.api.interactEntity.bind(this);
         this.api.createWindow = this.api.createWindow.bind(this);
         this.api.createWorldSurface = this.api.createWorldSurface.bind(this);
         this.api.registerWindowKind = this.api.registerWindowKind.bind(this);
@@ -335,6 +340,34 @@ export default {
         // through the same history path as ordinary world creation.
         spawnEntityFromData(type, data, historyLabel = 'spawn') {
             return this.worldInteractions.spawnEntityFromData(type, data, historyLabel);
+        },
+
+        // A sanitized snapshot of persistent entities in the active world.
+        // No arbitrary entity data, window params, file manifests, or inactive
+        // layer records cross this generic module-facing boundary.
+        inspectActiveWorld(options = {}) {
+            return this.worldInteractions.inspectActiveWorld(options);
+        },
+
+        // Permission-aware, undoable actions shared by external modules and
+        // Grid's own object UI. Visitor edits retain the existing optimistic
+        // request followed by owner-authoritative validation and rebroadcast.
+        transformEntity(entityId, patch, historyLabel = 'transform') {
+            return this.worldInteractions.transformEntity(entityId, patch, historyLabel);
+        },
+
+        renameEntity(entityId, name, historyLabel = 'rename') {
+            return this.worldInteractions.renameEntity(entityId, name, historyLabel);
+        },
+
+        removeEntity(entityId, historyLabel = 'delete') {
+            return this.worldInteractions.removeEntity(entityId, historyLabel);
+        },
+
+        // Dispatch only an interaction already authored for an active entity;
+        // this does not create a new event/action capability.
+        interactEntity(entityId, source = 'module') {
+            return this.worldInteractions.interactEntity(entityId, source);
         },
 
         // Create a managed floating window; see WindowManager.create.

@@ -2,8 +2,11 @@ import { WebSocketServer } from 'ws';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { spawn } from 'child_process';
-import { CodexAppServerAdapter, boundedText, minimalChildEnvironment } from './CodexAppServerAdapter.js';
+import {
+    CodexAppServerAdapter,
+    GRID_SPACE_DYNAMIC_TOOLS,
+    boundedText
+} from './CodexAppServerAdapter.js';
 import { MockAgentAdapter } from './MockAgentAdapter.js';
 
 const AGENT_PATH = '/api/addons/ai-dev';
@@ -12,17 +15,19 @@ const MAX_THREADS_PER_SESSION = 6;
 const MAX_EVENTS_PER_THREAD = 500;
 const MAX_EVENT_BYTES_PER_THREAD = 1024 * 1024;
 const MAX_PROMPT_CHARS = 64 * 1024;
-const MAX_WORKSPACE_FILE_BYTES = 1024 * 1024;
 const SESSION_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
 const DISCONNECT_GRACE_MS = 15_000;
 const APPROVAL_TIMEOUT_MS = 2 * 60 * 1000;
+const SPACE_TOOL_TIMEOUT_MS = 30_000;
+const MAX_SPACE_TOOL_ARGUMENT_BYTES = 16 * 1024;
+const MAX_SPACE_TOOL_RESULT_BYTES = 64 * 1024;
+const MAX_SPACE_TOOL_CALLS_PER_TURN = 40;
 const BOOTSTRAP_PURPOSE = 'grid-ai-dev-bootstrap-v1';
 const REPO_AUTH_PURPOSE = 'grid-ai-dev-repo-v1';
 const BOOTSTRAP_TTL_MS = 30_000;
 const PAIRING_TTL_MS = 10 * 60 * 1000;
 const MAX_BOOTSTRAP_ATTEMPTS = 4;
 
-const WORKSPACE_EXTENSIONS = new Set(['.js', '.mjs', '.json', '.md', '.css', '.txt']);
 const APPROVAL_METHODS = new Set([
     'item/commandExecution/requestApproval',
     'item/fileChange/requestApproval',
@@ -31,28 +36,30 @@ const APPROVAL_METHODS = new Set([
     'applyPatchApproval'
 ]);
 const USER_INPUT_METHOD = 'item/tool/requestUserInput';
+const SPACE_TOOL_METHOD = 'item/tool/call';
+const SPACE_TOOL_NAMES = new Set(GRID_SPACE_DYNAMIC_TOOLS.map((tool) => tool.name));
 
-const WORKSPACE_AGENTS = `# Grid external-module workspace
+const WORKSPACE_AGENTS = `# Grid AI Dev sandbox
 
-This directory is a dedicated, sandboxed workspace for Grid's ai_dev module.
+This directory is a dedicated coding sandbox for Grid's AI Dev.
 
-- Build native-ESM external Grid modules. The primary candidate is \`module.js\`.
+- Build, explain, and test self-contained Grid code. \`module.js\` is a starter, not a required workflow.
 - Read \`references/hello-grid.js\` and \`references/MODULE_SYSTEM.md\` before relying on an API.
 - Keep module state serializable and follow the hot-reload cleanup rules in the references.
 - Do not place secrets in module source, entity data, window params, or logs.
 - Do not install dependencies or access the network. External modules must be self-contained.
-- You may edit and syntax-check candidates here. Grid loads code only after the user reviews and explicitly approves it.
+- Use repository mode only when the user intentionally wants changes applied to the Grid checkout.
 `;
 
 const STARTER_MODULE = `/**
- * Grid external module workspace.
+ * Grid AI Dev sandbox starter.
  * Ask Codex to replace this starter with the module you want.
  */
 export const manifest = {
     id: 'ext.ai-dev-workspace',
     name: 'AI Dev Workspace Module',
     version: '0.1.0',
-    description: 'Generated in Grid and loaded only after review.'
+    description: 'Starter code for the sandboxed AI Dev workspace.'
 };
 
 export default {
@@ -70,7 +77,7 @@ export default {
 `;
 
 // Packaged Grid builds do not contain the repository's docs tree. Keep a
-// compact, executable reference set inside the add-on so module mode remains
+// compact, executable reference set inside the add-on so sandbox mode remains
 // useful when the macOS app is launched from Finder or /Applications.
 const WORKSPACE_HELLO_GRID = `export const manifest = {
     id: 'ext.hello-workspace',
@@ -131,8 +138,8 @@ Keep entity data and window params JSON-serializable. Register a stable managed
 window kind for anything that can be placed or restored. Shared anchors must
 never contain secrets, transcripts, filesystem paths, or capability tokens.
 
-Generated source is trusted renderer JavaScript only after the user reviews and
-explicitly loads or installs it. Do not fetch dependencies or embed credentials.
+Generated source is trusted renderer JavaScript, so execute it only through an
+explicit Grid install or load action. Do not fetch dependencies or embed credentials.
 `;
 
 const WORKSPACE_HOT_RELOAD = `# Grid hot-reload checklist
@@ -223,15 +230,6 @@ async function verifyBootstrapSignature(proof, expectedData) {
     } catch {
         return null;
     }
-}
-
-function hashSource(source) {
-    return crypto.createHash('sha256').update(source, 'utf8').digest('hex');
-}
-
-function safeName(value, fallback = 'module.js') {
-    const text = typeof value === 'string' ? value.trim() : '';
-    return text && text.length <= 160 ? text : fallback;
 }
 
 function boundedJson(value, limit = 64 * 1024) {
@@ -354,50 +352,6 @@ function looksLikeGridRepository(candidate) {
     }
 }
 
-function moduleSyntaxEnvironment(
-    source = process.env,
-    electronVersion = process.versions.electron
-) {
-    const env = minimalChildEnvironment(source);
-    // In a packaged app process.execPath points at Grid's Electron executable,
-    // not a standalone Node binary. This flag applies only to the syntax-check
-    // child and makes that executable honor Node's --check/stdin behavior.
-    if (electronVersion) env.ELECTRON_RUN_AS_NODE = '1';
-    return env;
-}
-
-function checkModuleSyntax(source) {
-    return new Promise((resolve) => {
-        let stdout = '';
-        let stderr = '';
-        let settled = false;
-        const child = spawn(process.execPath, ['--input-type=module', '--check'], {
-            shell: false,
-            stdio: ['pipe', 'pipe', 'pipe'],
-            env: moduleSyntaxEnvironment()
-        });
-        const finish = (result) => {
-            if (settled) return;
-            settled = true;
-            clearTimeout(timer);
-            resolve(result);
-        };
-        const timer = setTimeout(() => {
-            try { child.kill('SIGKILL'); } catch { /* already exited */ }
-            finish({ ok: false, output: 'Syntax check timed out' });
-        }, 5_000);
-        timer.unref?.();
-        child.stdout.on('data', (chunk) => { stdout += chunk.toString('utf8').slice(0, 32_768); });
-        child.stderr.on('data', (chunk) => { stderr += chunk.toString('utf8').slice(0, 32_768); });
-        child.once('error', (error) => finish({ ok: false, output: error.message }));
-        child.once('exit', (code) => finish({
-            ok: code === 0,
-            output: boundedText(stderr || stdout || (code === 0 ? 'Syntax is valid' : `Exited ${code}`), 32_768)
-        }));
-        child.stdin.end(source);
-    });
-}
-
 export class AgentHost {
     constructor({
         dataDir,
@@ -437,6 +391,7 @@ export class AgentHost {
         this.sessions = new Map();
         this.threads = new Map();
         this.pendingApprovals = new Map();
+        this.pendingSpaceTools = new Map();
         this.adapter = null;
         this.adapterReady = null;
         this.closed = false;
@@ -573,7 +528,19 @@ export class AgentHost {
             ws.aiPairingConfirmation = null;
             const session = ws.aiSession;
             if (!session) return;
+            this._failSpaceToolsForSocket(ws, 'The Grid window handling this action disconnected');
             session.sockets.delete(ws);
+            for (const threadId of session.threads) {
+                const thread = this.threads.get(threadId);
+                if (thread?.controllerSocket === ws) thread.controllerSocket = null;
+            }
+            if (session.sockets.size === 1) {
+                const replacement = session.sockets.values().next().value;
+                for (const threadId of session.threads) {
+                    const thread = this.threads.get(threadId);
+                    if (thread && !thread.controllerSocket) thread.controllerSocket = replacement;
+                }
+            }
             session.lastSeenAt = Date.now();
             if (session.sockets.size === 0) this._scheduleDisconnectedSession(session);
         });
@@ -707,11 +674,20 @@ export class AgentHost {
         session.sockets.add(ws);
         session.lastSeenAt = Date.now();
         ws.aiSession = session;
+        if (session.sockets.size === 1) {
+            for (const threadId of session.threads) {
+                const thread = this.threads.get(threadId);
+                if (thread && thread.controllerSocket?.readyState !== 1) {
+                    thread.controllerSocket = ws;
+                }
+            }
+        }
         this._send(ws, {
             type: 'session/ready',
             payload: {
                 sessionId: session.id,
                 ...(issuedSecret ? { sessionSecret: issuedSecret } : {}),
+                ownerPublicKey: session.ownerPublicKey,
                 adapter: this.adapterName,
                 repoAvailable: !!this.repoDir,
                 threads: [...session.threads].map((id) => {
@@ -771,7 +747,7 @@ export class AgentHost {
                 break;
             }
             case 'thread/start':
-                this._result(ws, message.requestId, true, await this._startThread(session, payload));
+                this._result(ws, message.requestId, true, await this._startThread(session, payload, ws));
                 break;
             case 'repo/authorization/challenge':
                 this._result(ws, message.requestId, true, this._issueRepoAuthorization(session));
@@ -780,7 +756,7 @@ export class AgentHost {
                 this._result(ws, message.requestId, true, await this._closeThread(session, payload));
                 break;
             case 'turn/start':
-                this._result(ws, message.requestId, true, await this._startTurn(session, payload));
+                this._result(ws, message.requestId, true, await this._startTurn(session, payload, ws));
                 break;
             case 'turn/interrupt':
                 this._result(ws, message.requestId, true, await this._interruptTurn(session, payload));
@@ -791,17 +767,8 @@ export class AgentHost {
             case 'user-input/respond':
                 this._result(ws, message.requestId, true, await this._respondUserInput(session, payload));
                 break;
-            case 'workspace/list':
-                this._result(ws, message.requestId, true, await this._listWorkspace(session));
-                break;
-            case 'workspace/read':
-                this._result(ws, message.requestId, true, await this._readWorkspaceFile(session, payload.path));
-                break;
-            case 'workspace/test':
-                this._result(ws, message.requestId, true, await this._testWorkspaceFile(session, payload.path));
-                break;
-            case 'module/check':
-                this._result(ws, message.requestId, true, await this._checkModuleSource(payload));
+            case 'space/tool/respond':
+                this._result(ws, message.requestId, true, await this._respondSpaceTool(session, ws, payload));
                 break;
             default:
                 throw new Error('Unsupported AI Dev request');
@@ -852,7 +819,7 @@ export class AgentHost {
         }
     }
 
-    async _startThread(session, payload) {
+    async _startThread(session, payload, controllerSocket = null) {
         if (session.threads.size + (session.pendingThreadStarts || 0) >= MAX_THREADS_PER_SESSION) {
             throw new Error('Close an AI Dev thread before starting another');
         }
@@ -882,6 +849,8 @@ export class AgentHost {
                 turnStarting: false,
                 completedTurnIds: new Set(),
                 completedUnknownTurnWhileStarting: false,
+                controllerSocket,
+                spaceToolCallsByTurn: new Map(),
                 events: [],
                 eventBytes: 0,
                 createdAt: Date.now()
@@ -906,6 +875,7 @@ export class AgentHost {
             await adapter.interruptTurn(thread.id, thread.activeTurnId);
         }
         this._clearThreadApprovals(thread.id, 'cancel');
+        this._clearThreadSpaceTools(thread.id, 'The Grid thread was closed');
         const adapter = await this._getAdapter();
         await adapter.closeThread?.(thread.id);
         session.threads.delete(thread.id);
@@ -913,7 +883,7 @@ export class AgentHost {
         return { threadId: thread.id, closed: true };
     }
 
-    async _startTurn(session, payload) {
+    async _startTurn(session, payload, controllerSocket = null) {
         const thread = this._ownedThread(session, payload.threadId);
         if (thread.activeTurnId || thread.turnStarting) {
             throw new Error('That thread already has an active turn');
@@ -921,6 +891,11 @@ export class AgentHost {
         const prompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
         if (!prompt) throw new Error('Enter a prompt for Codex');
         if (prompt.length > MAX_PROMPT_CHARS) throw new Error('Prompt is too large');
+        // The Grid window that starts a turn owns its world-action callbacks.
+        // This safely recovers a thread after its original window disconnects,
+        // even when other same-profile windows remain connected, without ever
+        // broadcasting a tool request across tabs.
+        if (controllerSocket) thread.controllerSocket = controllerSocket;
         this._appendEvent(thread, { kind: 'user-message', text: prompt });
         thread.turnStarting = true;
         thread.completedUnknownTurnWhileStarting = false;
@@ -953,6 +928,7 @@ export class AgentHost {
         const thread = this._ownedThread(session, payload.threadId);
         const turnId = payload.turnId || thread.activeTurnId;
         if (!turnId) throw new Error('No active turn to stop');
+        this._clearThreadSpaceTools(thread.id, 'The user stopped the Codex turn');
         const adapter = await this._getAdapter();
         return await adapter.interruptTurn(thread.id, turnId);
     }
@@ -1024,6 +1000,34 @@ export class AgentHost {
         return { resolved: true };
     }
 
+    async _respondSpaceTool(session, ws, payload) {
+        const pending = this.pendingSpaceTools.get(payload.requestId);
+        if (!pending || pending.sessionId !== session.id || pending.controllerSocket !== ws) {
+            throw new Error('That Grid space action is no longer available');
+        }
+        this.pendingSpaceTools.delete(pending.publicId);
+        clearTimeout(pending.timer);
+        const success = payload.success === true;
+        const safeResult = success
+            ? boundedJson(payload.result ?? {}, MAX_SPACE_TOOL_RESULT_BYTES)
+            : {
+                error: boundedText(
+                    typeof payload.error === 'string' ? payload.error : 'Grid could not complete the action',
+                    4_000
+                )
+            };
+        this._respondSpaceToolUpstream(pending.upstreamId, success, safeResult);
+        if (success) {
+            this._appendEvent(this.threads.get(pending.threadId), {
+                kind: 'space-action',
+                turnId: pending.turnId,
+                tool: pending.tool,
+                summary: boundedText(payload.summary || `Used ${pending.tool}`, 500)
+            });
+        }
+        return { resolved: true };
+    }
+
     _ownedThread(session, threadId) {
         const thread = this.threads.get(threadId);
         if (!thread || thread.sessionId !== session.id) throw new Error('AI Dev thread not found');
@@ -1042,10 +1046,42 @@ export class AgentHost {
         const writeOnce = (filename, value) => {
             if (!fs.existsSync(filename)) fs.writeFileSync(filename, value, { mode: 0o600 });
         };
-        writeOnce(path.join(workspace, 'AGENTS.md'), WORKSPACE_AGENTS);
-        writeOnce(path.join(workspace, 'module.js'), STARTER_MODULE);
-        writeOnce(path.join(workspace, 'README.md'),
-            '# Grid AI Dev workspace\n\nReview and syntax-check `module.js` in Grid before loading it.\n');
+        const migrateGuidance = (filename, replacements) => {
+            if (!fs.existsSync(filename)) return;
+            const current = fs.readFileSync(filename, 'utf8');
+            const next = replacements.reduce(
+                (value, [before, after]) => value.replace(before, after),
+                current
+            );
+            if (next !== current) fs.writeFileSync(filename, next, { mode: 0o600 });
+        };
+        const agentsPath = path.join(workspace, 'AGENTS.md');
+        const modulePath = path.join(workspace, 'module.js');
+        const readmePath = path.join(workspace, 'README.md');
+        const workspaceReadme = '# Grid AI Dev sandbox\n\n' +
+            'Ask Codex to inspect, edit, and test files here. Use repository mode only when you intentionally want changes applied to the Grid checkout.\n';
+        writeOnce(agentsPath, WORKSPACE_AGENTS);
+        writeOnce(modulePath, STARTER_MODULE);
+        writeOnce(readmePath, workspaceReadme);
+        // Migrate only the exact guidance phrases shipped by older AI Dev
+        // builds. User-authored workspace content remains untouched.
+        migrateGuidance(agentsPath, [
+            ['# Grid external-module workspace', '# Grid AI Dev sandbox'],
+            ["This directory is a dedicated, sandboxed workspace for Grid's ai_dev module.",
+                "This directory is a dedicated coding sandbox for Grid's AI Dev."],
+            ['- Build native-ESM external Grid modules. The primary candidate is `module.js`.',
+                '- Build, explain, and test self-contained Grid code. `module.js` is a starter, not a required workflow.'],
+            ['- You may edit and syntax-check candidates here. Grid loads code only after the user reviews and explicitly approves it.',
+                '- Use repository mode only when the user intentionally wants changes applied to the Grid checkout.']
+        ]);
+        migrateGuidance(modulePath, [[
+            "description: 'Generated in Grid and loaded only after review.'",
+            "description: 'Starter code for the sandboxed AI Dev workspace.'"
+        ]]);
+        migrateGuidance(readmePath, [[
+            '# Grid AI Dev workspace\n\nReview and syntax-check `module.js` in Grid before loading it.\n',
+            workspaceReadme
+        ]]);
         if (this.repoDir) {
             const referenceFiles = [
                 ['public/modules/hello-grid.js', 'hello-grid.js'],
@@ -1073,113 +1109,6 @@ export class AgentHost {
         return session.workspace;
     }
 
-    _resolveWorkspacePath(session, relativePath) {
-        const workspace = this._ensureWorkspace(session);
-        if (typeof relativePath !== 'string' || !relativePath || relativePath.includes('\0')) {
-            throw new Error('Choose a workspace file');
-        }
-        const extension = path.extname(relativePath).toLowerCase();
-        if (!WORKSPACE_EXTENSIONS.has(extension)) throw new Error('That file type cannot be reviewed here');
-        const resolved = path.resolve(workspace, relativePath);
-        if (resolved !== workspace && !resolved.startsWith(`${workspace}${path.sep}`)) {
-            throw new Error('Workspace path is outside the module sandbox');
-        }
-
-        // The lexical prefix check above rejects ../ traversal, while this
-        // canonical check rejects symlinks (including an intermediate
-        // directory symlink) that resolve outside the dedicated workspace.
-        // Review endpoints only operate on existing files, so fail closed if
-        // the canonical target cannot be resolved.
-        let canonical;
-        try {
-            canonical = fs.realpathSync(resolved);
-        } catch (error) {
-            if (error?.code === 'ENOENT') throw new Error('Workspace file does not exist');
-            throw error;
-        }
-        if (canonical !== workspace && !canonical.startsWith(`${workspace}${path.sep}`)) {
-            throw new Error('Workspace path resolves outside the module sandbox');
-        }
-        if (fs.lstatSync(resolved).isSymbolicLink()) {
-            throw new Error('Workspace symbolic links cannot be reviewed');
-        }
-        return { workspace, resolved: canonical, relative: path.relative(workspace, resolved) };
-    }
-
-    async _listWorkspace(session) {
-        const workspace = this._ensureWorkspace(session);
-        const files = [];
-        const queue = [{ directory: workspace, depth: 0 }];
-        let visitedEntries = 0;
-        while (queue.length && files.length < 200 && visitedEntries < 2_000) {
-            const { directory, depth } = queue.shift();
-            let entries;
-            try { entries = fs.readdirSync(directory, { withFileTypes: true }); } catch { continue; }
-            for (const entry of entries) {
-                if (++visitedEntries > 2_000 || files.length >= 200) break;
-                if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
-                const absolute = path.join(directory, entry.name);
-                // Never follow workspace symlinks during discovery.
-                if (entry.isSymbolicLink()) continue;
-                if (entry.isDirectory()) {
-                    if (depth < 16) queue.push({ directory: absolute, depth: depth + 1 });
-                    continue;
-                }
-                if (!entry.isFile() || !WORKSPACE_EXTENSIONS.has(path.extname(entry.name).toLowerCase())) {
-                    continue;
-                }
-                try {
-                    const canonical = fs.realpathSync(absolute);
-                    if (!canonical.startsWith(`${workspace}${path.sep}`)) continue;
-                    const stat = fs.statSync(canonical);
-                    files.push({
-                        path: path.relative(workspace, canonical),
-                        size: stat.size,
-                        modifiedAt: stat.mtimeMs
-                    });
-                } catch { /* file changed during the bounded scan */ }
-            }
-        }
-        files.sort((a, b) => a.path.localeCompare(b.path));
-        return { files, truncated: queue.length > 0 || visitedEntries >= 2_000 };
-    }
-
-    async _readWorkspaceFile(session, relativePath) {
-        const { resolved, relative } = this._resolveWorkspacePath(session, relativePath);
-        const stat = fs.statSync(resolved);
-        if (!stat.isFile()) throw new Error('Workspace item is not a file');
-        if (stat.size > MAX_WORKSPACE_FILE_BYTES) throw new Error('Workspace file is too large to review');
-        const source = fs.readFileSync(resolved, 'utf8');
-        return {
-            path: relative,
-            name: safeName(path.basename(relative)),
-            source,
-            integrity: `sha256-${hashSource(source)}`,
-            size: Buffer.byteLength(source, 'utf8')
-        };
-    }
-
-    async _testWorkspaceFile(session, relativePath) {
-        const reviewed = await this._readWorkspaceFile(session, relativePath);
-        if (!['.js', '.mjs'].includes(path.extname(reviewed.path).toLowerCase())) {
-            throw new Error('Only JavaScript modules can be syntax checked');
-        }
-        return { ...await checkModuleSyntax(reviewed.source), path: reviewed.path, integrity: reviewed.integrity };
-    }
-
-    async _checkModuleSource(payload) {
-        const source = typeof payload?.source === 'string' ? payload.source : '';
-        const size = Buffer.byteLength(source, 'utf8');
-        if (!source || size > MAX_WORKSPACE_FILE_BYTES) {
-            throw new Error('Module source is empty or exceeds the 1 MiB review limit');
-        }
-        const integrity = `sha256-${hashSource(source)}`;
-        if (payload.integrity && payload.integrity !== integrity) {
-            throw new Error('Module source does not match its advertised integrity');
-        }
-        return { ...await checkModuleSyntax(source), integrity, size };
-    }
-
     _onAdapterNotification({ method, params }) {
         if (method.startsWith('account/')) {
             for (const session of this.sessions.values()) void this._pushStatus(session);
@@ -1193,6 +1122,8 @@ export class AgentHost {
         if (event.kind === 'turn-completed' && (!event.turnId || thread.activeTurnId === event.turnId)) {
             thread.activeTurnId = null;
             this._clearThreadApprovals(thread.id, 'cancel');
+            this._clearThreadSpaceTools(thread.id, 'The Codex turn ended before Grid completed the action');
+            if (event.turnId) thread.spaceToolCallsByTurn?.delete(event.turnId);
         }
         if (event.kind === 'turn-completed') {
             if (event.turnId) {
@@ -1208,6 +1139,10 @@ export class AgentHost {
     }
 
     _onAdapterRequest(request) {
+        if (request.method === SPACE_TOOL_METHOD) {
+            this._queueSpaceToolRequest(request);
+            return;
+        }
         if (!APPROVAL_METHODS.has(request.method) && request.method !== USER_INPUT_METHOD) {
             this.adapter?.respond(request.id, null, {
                 code: -32601,
@@ -1241,7 +1176,7 @@ export class AgentHost {
                 turnId: request.params?.turnId || null,
                 itemId: request.params?.itemId || null,
                 approvalType: request.method.includes('file') ? 'file-change' : 'permissions',
-                reason: 'Module mode cannot expand filesystem, execution, or network authority.'
+                reason: 'Sandbox mode cannot expand filesystem, execution, or network authority.'
             });
             return;
         }
@@ -1305,6 +1240,103 @@ export class AgentHost {
             ]
         };
         this._appendEvent(thread, approval);
+    }
+
+    _queueSpaceToolRequest(request) {
+        const threadId = request.params?.threadId;
+        const thread = this.threads.get(threadId);
+        const session = thread && this.sessions.get(thread.sessionId);
+        if (!thread || !session) {
+            this._respondSpaceToolUpstream(request.id, false, {
+                error: 'The owning Grid thread is no longer available'
+            });
+            return;
+        }
+        const namespace = typeof request.params?.namespace === 'string'
+            ? request.params.namespace
+            : '';
+        const rawTool = typeof request.params?.tool === 'string' ? request.params.tool : '';
+        const tool = SPACE_TOOL_NAMES.has(rawTool)
+            ? rawTool
+            : namespace && SPACE_TOOL_NAMES.has(`${namespace}_${rawTool}`)
+                ? `${namespace}_${rawTool}`
+                : '';
+        if (!tool) {
+            this._respondSpaceToolUpstream(request.id, false, {
+                error: 'Grid rejected an unsupported space action'
+            });
+            return;
+        }
+        const args = request.params?.arguments;
+        let argumentBytes = Infinity;
+        try { argumentBytes = Buffer.byteLength(JSON.stringify(args), 'utf8'); } catch { /* invalid */ }
+        if (!args || typeof args !== 'object' || Array.isArray(args) ||
+            argumentBytes > MAX_SPACE_TOOL_ARGUMENT_BYTES) {
+            this._respondSpaceToolUpstream(request.id, false, {
+                error: 'Grid rejected invalid or oversized space-action arguments'
+            });
+            return;
+        }
+        const controllerSocket = thread.controllerSocket;
+        if (!controllerSocket || controllerSocket.readyState !== 1 ||
+            controllerSocket.aiSession !== session || !session.sockets.has(controllerSocket)) {
+            this._respondSpaceToolUpstream(request.id, false, {
+                error: 'Open the owning DEV window before asking Codex to act in Grid'
+            });
+            return;
+        }
+        const turnId = request.params?.turnId || thread.activeTurnId || 'unknown';
+        const used = thread.spaceToolCallsByTurn?.get(turnId) || 0;
+        if (used >= MAX_SPACE_TOOL_CALLS_PER_TURN) {
+            this._respondSpaceToolUpstream(request.id, false, {
+                error: 'Grid stopped this turn after too many world actions'
+            });
+            return;
+        }
+        if (!thread.spaceToolCallsByTurn) thread.spaceToolCallsByTurn = new Map();
+        thread.spaceToolCallsByTurn.set(turnId, used + 1);
+
+        const publicId = crypto.randomUUID();
+        const pending = {
+            publicId,
+            upstreamId: request.id,
+            sessionId: session.id,
+            threadId: thread.id,
+            turnId,
+            tool,
+            controllerSocket,
+            timer: null
+        };
+        pending.timer = setTimeout(() => {
+            if (!this.pendingSpaceTools.has(publicId)) return;
+            this.pendingSpaceTools.delete(publicId);
+            this._respondSpaceToolUpstream(request.id, false, {
+                error: 'Grid timed out while completing the space action'
+            });
+        }, SPACE_TOOL_TIMEOUT_MS);
+        pending.timer.unref?.();
+        this.pendingSpaceTools.set(publicId, pending);
+        this._send(controllerSocket, {
+            type: 'space/tool/request',
+            payload: {
+                requestId: publicId,
+                threadId: thread.id,
+                turnId,
+                tool,
+                arguments: args
+            }
+        });
+    }
+
+    _respondSpaceToolUpstream(upstreamId, success, value) {
+        const safeValue = boundedJson(value, MAX_SPACE_TOOL_RESULT_BYTES) || {};
+        this.adapter?.respond(upstreamId, {
+            contentItems: [{
+                type: 'inputText',
+                text: JSON.stringify(safeValue)
+            }],
+            success: success === true
+        });
     }
 
     _queueUserInputRequest(request, thread, session) {
@@ -1372,6 +1404,9 @@ export class AgentHost {
     }
 
     _onAdapterError(error) {
+        for (const threadId of this.threads.keys()) {
+            this._clearThreadSpaceTools(threadId, 'Codex stopped before Grid completed the action');
+        }
         const message = {
             type: 'agent/error',
             payload: { message: boundedText(error?.message || 'Codex stopped unexpectedly', 2_000) }
@@ -1412,6 +1447,24 @@ export class AgentHost {
         }
     }
 
+    _clearThreadSpaceTools(threadId, reason = 'The Grid space action was cancelled') {
+        for (const pending of [...this.pendingSpaceTools.values()]) {
+            if (pending.threadId !== threadId) continue;
+            this.pendingSpaceTools.delete(pending.publicId);
+            clearTimeout(pending.timer);
+            this._respondSpaceToolUpstream(pending.upstreamId, false, { error: reason });
+        }
+    }
+
+    _failSpaceToolsForSocket(ws, reason) {
+        for (const pending of [...this.pendingSpaceTools.values()]) {
+            if (pending.controllerSocket !== ws) continue;
+            this.pendingSpaceTools.delete(pending.publicId);
+            clearTimeout(pending.timer);
+            this._respondSpaceToolUpstream(pending.upstreamId, false, { error: reason });
+        }
+    }
+
     _scheduleDisconnectedSession(session) {
         clearTimeout(session.disconnectTimer);
         session.disconnectTimer = setTimeout(() => {
@@ -1422,6 +1475,7 @@ export class AgentHost {
                     void this.adapter?.interruptTurn?.(thread.id, thread.activeTurnId).catch(() => {});
                 }
                 this._clearThreadApprovals(threadId, 'cancel');
+                this._clearThreadSpaceTools(threadId, 'The owning DEV window disconnected');
             }
         }, DISCONNECT_GRACE_MS);
         session.disconnectTimer.unref?.();
@@ -1448,6 +1502,7 @@ export class AgentHost {
         clearTimeout(session.disconnectTimer);
         for (const threadId of session.threads) {
             this._clearThreadApprovals(threadId, 'cancel');
+            this._clearThreadSpaceTools(threadId, 'The Grid session ended');
             this.threads.delete(threadId);
             void this.adapter?.closeThread?.(threadId).catch(() => {});
         }
@@ -1489,6 +1544,13 @@ export class AgentHost {
             }, 'cancel');
         }
         this.pendingApprovals.clear();
+        for (const pending of [...this.pendingSpaceTools.values()]) {
+            clearTimeout(pending.timer);
+            this._respondSpaceToolUpstream(pending.upstreamId, false, {
+                error: 'Grid is shutting down'
+            });
+        }
+        this.pendingSpaceTools.clear();
         for (const session of this.sessions.values()) {
             clearTimeout(session.disconnectTimer);
             for (const ws of session.sockets) {
@@ -1572,4 +1634,8 @@ export async function createServerAddon({
     };
 }
 
-export { AGENT_PATH, normalizeNotification, checkModuleSyntax, moduleSyntaxEnvironment };
+export {
+    AGENT_PATH,
+    SPACE_TOOL_METHOD,
+    normalizeNotification
+};

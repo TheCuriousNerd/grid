@@ -422,9 +422,10 @@ export class WindowManager {
             `left:${Math.min(x, window.innerWidth - width - 20)}px;` +
             `top:${Math.min(y, window.innerHeight - 200)}px;z-index:${++this.zCounter};`;
 
-        // Title bar: title, place-in-world toggle, optional privacy marker,
-        // minimize, close. The marker sits immediately beside the cube so the
-        // user can see the placement boundary before putting it in the world.
+        // Title bar: title, place-in-world toggle, privacy toggle, minimize,
+        // close. Privacy is managed here rather than by individual window
+        // producers so every restorable window gets the same world-placement
+        // boundary and accessible control.
         const header = document.createElement('div');
         header.style.cssText =
             'display:flex;flex:0 0 auto;justify-content:space-between;align-items:center;gap:6px;' +
@@ -441,36 +442,31 @@ export class WindowManager {
             btn.style.cssText =
                 'background:none;border:none;color:#aaa;cursor:pointer;font-size:14px;padding:0 2px;line-height:1;';
             btn.addEventListener('mouseenter', () => { btn.style.color = '#fff'; });
-            btn.addEventListener('mouseleave', () => { btn.style.color = win.entityId && btn === toggle3dBtn ? '#4af' : '#aaa'; });
+            btn.addEventListener('mouseleave', () => {
+                btn.style.color = win.entityId && btn === toggle3dBtn
+                    ? '#4af'
+                    : win.privatePlacement && btn === privacyBtn
+                        ? '#a78bfa'
+                        : '#aaa';
+            });
             return btn;
         };
 
         const isPrivatePlacement = privatePlacement === true;
-        const desktopPlacementLabel = isPrivatePlacement
-            ? 'Place private window in world (contents visible only to you)'
-            : 'Place in world (visible to others)';
-        const toggle3dBtn = chromeBtn(desktopPlacementLabel);
+        const toggle3dBtn = chromeBtn('Place in world (visible to others)');
         toggle3dBtn.innerHTML =
             '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">' +
             '<path d="M12 2 L21 7 V17 L12 22 L3 17 V7 Z"/><path d="M12 12 L21 7 M12 12 L3 7 M12 12 V22"/></svg>';
-        const privateIndicator = document.createElement('span');
-        const privateLabel = 'Private in world — only you can view this window';
-        privateIndicator.className = 'grid-window-private-indicator';
-        privateIndicator.title = privateLabel;
-        privateIndicator.setAttribute('role', 'img');
-        privateIndicator.setAttribute('aria-label', privateLabel);
-        privateIndicator.hidden = !isPrivatePlacement;
-        privateIndicator.style.cssText =
-            'display:inline-flex;align-items:center;color:#a78bfa;line-height:1;';
-        privateIndicator.innerHTML =
-            '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
-            '<rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11 V7 A4 4 0 0 1 16 7 V11"/></svg>';
+        const privacyBtn = chromeBtn('Make world placement private');
+        privacyBtn.className = 'grid-window-privacy-toggle';
+        privacyBtn.hidden = false;
+        privacyBtn.disabled = false;
         const minimizeBtn = chromeBtn('Minimize');
         minimizeBtn.textContent = '−';
         const closeBtn = chromeBtn('Close');
         closeBtn.textContent = '✕';
 
-        header.append(titleEl, toggle3dBtn, privateIndicator, minimizeBtn, closeBtn);
+        header.append(titleEl, toggle3dBtn, privacyBtn, minimizeBtn, closeBtn);
         el.appendChild(header);
 
         // Body: caller content goes here. flex + min-height:0 lets it shrink
@@ -532,15 +528,48 @@ export class WindowManager {
             close: () => this._close(win),
             minimize: () => this._minimize(win),
             restore: () => this._restoreMinimized(win),
+            setPrivatePlacement: (value) => {
+                if (!this.windows.has(win) || win.entityId) return false;
+                win.privatePlacement = value === true;
+                syncPrivacyChrome();
+                return true;
+            },
             toggle3D: () => this._toggle3D(win)
+        };
+
+        const syncPrivacyChrome = () => {
+            const isPrivate = win.privatePlacement === true;
+            const privacyLabel = isPrivate
+                ? 'Private in world — click to make visible to others'
+                : 'Visible in world — click to make private';
+            privacyBtn.title = privacyLabel;
+            privacyBtn.setAttribute('aria-label', privacyLabel);
+            privacyBtn.setAttribute('aria-pressed', String(isPrivate));
+            privacyBtn.style.color = isPrivate ? '#a78bfa' : '#aaa';
+            privacyBtn.innerHTML = isPrivate
+                ? '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11 V7 A4 4 0 0 1 16 7 V11"/></svg>'
+                : '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11 V7 A4 4 0 0 1 16 7"/></svg>';
+            if (!win.entityId) {
+                toggle3dBtn.title = isPrivate
+                    ? 'Place private window in world (contents visible only to you)'
+                    : 'Place in world (visible to others)';
+                toggle3dBtn.setAttribute('aria-label', toggle3dBtn.title);
+            }
         };
 
         closeBtn.addEventListener('click', () => win.close());
         minimizeBtn.addEventListener('click', () => win.minimize());
         toggle3dBtn.addEventListener('click', () => win.toggle3D());
+        privacyBtn.addEventListener('click', () => {
+            win.setPrivatePlacement(!win.privatePlacement);
+        });
         win.toggle3dBtn = toggle3dBtn;
-        win.privateIndicator = privateIndicator;
+        win.privacyBtn = privacyBtn;
+        // Backward-compatible handle for code that inspected the original
+        // static marker introduced with private placements.
+        win.privateIndicator = privacyBtn;
         win.minimizeBtn = minimizeBtn;
+        syncPrivacyChrome();
 
         // Focus on interaction
         el.addEventListener('mousedown', () => {
@@ -550,7 +579,7 @@ export class WindowManager {
         // Title-bar drag: moves the window in 2D; in 3D mode it hands the
         // anchor entity to the normal entity-drag tools instead.
         header.addEventListener('mousedown', (e) => {
-            const chromeButtons = [closeBtn, minimizeBtn, toggle3dBtn];
+            const chromeButtons = [closeBtn, minimizeBtn, toggle3dBtn, privacyBtn];
             if (e.button !== 0 || chromeButtons.some((btn) => btn.contains(e.target))) return;
             e.preventDefault();
 
@@ -897,7 +926,11 @@ export class WindowManager {
             return;
         }
 
-        if (win.privatePlacement &&
+        // Stable kinds retain owner-local reconstruction data across reloads.
+        // A kindless window is already transient when placed publicly; allow
+        // the same session-only behavior privately rather than presenting a
+        // generic privacy control that fails when clicked.
+        if (win.privatePlacement && win.kind &&
             !this._rememberPrivatePlacement(entity.id, win.kind, win.params)) {
             this.grid.modules.get('core.entities')?.api?.remove?.(entity.id);
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
@@ -942,6 +975,8 @@ export class WindowManager {
         win.toggle3dBtn.style.color = '#4af';
         win.toggle3dBtn.title = win.ownsEntity ? 'Bring back to desktop' : 'Close this view (placeholder stays)';
         win.toggle3dBtn.setAttribute('aria-label', win.toggle3dBtn.title);
+        win.privacyBtn.hidden = true;
+        win.privacyBtn.disabled = true;
         win.minimizeBtn.hidden = true;
 
         win.cssObj = new CSS3DObject(win.el);
@@ -1040,6 +1075,8 @@ export class WindowManager {
             ? 'Place private window in world (contents visible only to you)'
             : 'Place in world (visible to others)';
         win.toggle3dBtn.setAttribute('aria-label', win.toggle3dBtn.title);
+        win.privacyBtn.hidden = false;
+        win.privacyBtn.disabled = false;
         win.minimizeBtn.hidden = false;
     }
 }

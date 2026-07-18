@@ -1900,6 +1900,10 @@ export class SpaceManager {
 
         if (propertyOverrides && typeof propertyOverrides === 'object') {
             for (const [key, value] of Object.entries(propertyOverrides)) {
+                if (key === 'name') {
+                    if (typeof value === 'string') patch.name = value.trim().slice(0, 1024);
+                    continue;
+                }
                 if (value !== undefined) patch[key] = value;
             }
         }
@@ -1911,6 +1915,16 @@ export class SpaceManager {
         if (!entity?.data || !properties) return false;
 
         let applied = false;
+        if (Object.prototype.hasOwnProperty.call(properties, 'name')
+            && typeof properties.name === 'string') {
+            const name = properties.name.trim().slice(0, 1024);
+            entity.data.name = name;
+            entity.nameTag?.setName?.(name);
+            if (entity.type === 'core:file') {
+                this.grid.modules.get('core.files')?.api?.renameFile?.(entity.id, name);
+            }
+            applied = true;
+        }
         if (Object.prototype.hasOwnProperty.call(properties, 'components')
             && Array.isArray(properties.components)) {
             entity.data.components = this._cloneComponentRecords(properties.components, []);

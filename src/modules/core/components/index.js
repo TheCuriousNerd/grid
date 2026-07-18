@@ -694,7 +694,12 @@ export default {
 
         getInteraction(objectId) {
             const object = this.grid.modules.get('core.entities')?.api?.get?.(objectId);
-            return resolveObjectInteraction(object?.data?.components, this.registry);
+            const currentUserId = this.grid.modules.get('core.users')?.api
+                ?.getCurrentUser?.()?.publicKey || null;
+            return resolveObjectInteraction(object?.data?.components, this.registry, {
+                ownerId: object?.data?.owner || null,
+                currentUserId
+            });
         },
 
         getResizePolicy(objectId, componentId = null) {

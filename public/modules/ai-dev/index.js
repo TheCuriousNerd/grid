@@ -13,18 +13,176 @@ export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
     version: '0.1.0',
-    description: 'Private Codex presence, development workspace, review, and module sharing',
+    description: 'Private Codex presence and development thread inside Grid',
     dependencies: [
         'core.console', 'core.ui', 'core.entities', 'core.scene',
-        'core.spaces', 'core.files', 'core.components', 'core.storage',
-        'core.users', 'core.crypto'
+        'core.spaces', 'core.storage', 'core.users', 'core.crypto',
+        'core.components'
     ]
 };
 
 const WINDOW_KIND = 'ai-dev-agent';
+export const AI_DEV_LAUNCHER_COMPONENT_TYPE = 'ext.ai-dev:launcher';
+const AI_DEV_LAUNCHER_ACTION = 'open-window';
+const AI_DEV_LAUNCHER_PROMPT = 'Open DEV window';
 const SESSION_STORAGE_KEY = 'aiDevCapabilitySession:v1';
 const MAX_RENDERED_EVENTS = 250;
 const ALLOWED_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
+const SPACE_PRIMITIVES = new Set([
+    'cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus'
+]);
+const SPACE_TOOLS = new Set([
+    'grid_observe_space', 'grid_move_self', 'grid_spawn_primitive',
+    'grid_transform_entity', 'grid_rename_entity', 'grid_interact_entity'
+]);
+
+function createComponentId() {
+    return globalThis.crypto?.randomUUID?.()
+        || `ai-dev-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+export function createAiDevLauncherComponentDefinition() {
+    return {
+        type: AI_DEV_LAUNCHER_COMPONENT_TYPE,
+        version: 1,
+        displayName: 'AI Dev Launcher',
+        description: 'Opens the private local AI Dev window from its DEV embodiment.',
+        category: 'Development',
+        targets: ['object'],
+        allowMultiple: false,
+        defaultProperties: {},
+        propertySchema: {},
+        actions: {
+            [AI_DEV_LAUNCHER_ACTION]: {
+                displayName: AI_DEV_LAUNCHER_PROMPT,
+                execute(_runtime, _args, context, source) {
+                    // The built-in interaction path also owns double-click.
+                    // This launcher is intentionally the explicit context-menu
+                    // affordance requested by the add-on instead.
+                    const interactionSource = source?.event?.source;
+                    if (interactionSource && interactionSource !== 'context-menu') return false;
+                    const owner = context?.grid?.modules?.get('core.users')?.api
+                        ?.getCurrentUser?.()?.publicKey;
+                    const object = context?.object;
+                    if (!owner || object?.data?.aiDevAgent !== true
+                        || object.data.owner !== owner) return false;
+                    // Resolve the module at invocation time so a component
+                    // runtime surviving dependency reloads never calls a stale
+                    // AI Dev definition.
+                    const liveModule = context.grid.modules.get(manifest.id);
+                    if (typeof liveModule?.open !== 'function') return false;
+                    liveModule.open();
+                    return true;
+                }
+            }
+        },
+        // Named component actions require a live runtime. No persistent or
+        // frame-driven state is needed for this launcher.
+        createRuntime: () => ({})
+    };
+}
+
+function createAiDevLauncherRecord(id) {
+    return {
+        id,
+        type: AI_DEV_LAUNCHER_COMPONENT_TYPE,
+        version: 1,
+        enabled: true,
+        properties: {}
+    };
+}
+
+function createAiDevLauncherTrigger(id, launcherId) {
+    return {
+        id,
+        type: 'trigger',
+        version: 1,
+        enabled: true,
+        properties: {
+            event: 'interact',
+            prompt: AI_DEV_LAUNCHER_PROMPT,
+            audience: 'owner',
+            actions: [{
+                type: 'invoke-component-action',
+                target: {
+                    kind: 'component',
+                    objectId: 'self',
+                    componentId: launcherId
+                },
+                actionName: AI_DEV_LAUNCHER_ACTION,
+                args: {}
+            }]
+        }
+    };
+}
+
+export function ensureAiDevEmbodimentComponents(entity, createId = createComponentId) {
+    if (!entity?.data) return false;
+    let changed = false;
+    if (!Array.isArray(entity.data.components)) {
+        entity.data.components = [];
+        changed = true;
+    }
+    const components = entity.data.components;
+    let launcher = components.find((component) =>
+        component?.type === AI_DEV_LAUNCHER_COMPONENT_TYPE);
+    if (!launcher) {
+        launcher = createAiDevLauncherRecord(createId());
+        components.push(launcher);
+        changed = true;
+    }
+    const trigger = components.find((component) =>
+        component?.type === 'trigger'
+        && component.enabled !== false
+        && (component.properties?.event || 'interact') === 'interact'
+        && component.properties?.actions?.some?.((action) =>
+            action?.type === 'invoke-component-action'
+            && action.target?.componentId === launcher.id
+            && action.actionName === AI_DEV_LAUNCHER_ACTION));
+    if (!trigger) {
+        components.push(createAiDevLauncherTrigger(createId(), launcher.id));
+        changed = true;
+    } else {
+        if (trigger.properties.prompt !== AI_DEV_LAUNCHER_PROMPT) {
+            trigger.properties.prompt = AI_DEV_LAUNCHER_PROMPT;
+            changed = true;
+        }
+        if (trigger.properties.audience !== 'owner') {
+            trigger.properties.audience = 'owner';
+            changed = true;
+        }
+    }
+    return changed;
+}
+
+export function createAiDevEmbodimentComponents(createId = createComponentId) {
+    const entity = {
+        data: {
+            components: [{
+                id: createId(),
+                type: 'text-sign',
+                version: 1,
+                enabled: true,
+                properties: {
+                    text: 'Codex',
+                    fontSize: 92,
+                    color: '#dffbff',
+                    backgroundColor: '#07131c',
+                    backgroundOpacity: 0.78,
+                    alignment: 'center',
+                    billboard: true,
+                    width: 1.25,
+                    height: 0.38,
+                    offsetX: 0,
+                    offsetY: 1.1,
+                    offsetZ: 0
+                }
+            }]
+        }
+    };
+    ensureAiDevEmbodimentComponents(entity, createId);
+    return entity.data.components;
+}
 
 function makeElement(tag, className = '', style = '') {
     const element = document.createElement(tag);
@@ -52,13 +210,16 @@ function setButtonEnabled(element, enabled) {
     element.style.cursor = enabled ? 'pointer' : 'not-allowed';
 }
 
-function shortIntegrity(value) {
-    if (typeof value !== 'string') return '';
-    return value.length > 28 ? `${value.slice(0, 20)}…${value.slice(-8)}` : value;
+function finiteVector(value, { min = -10_000, max = 10_000 } = {}) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+    const result = { x: value.x, y: value.y, z: value.z };
+    return Object.values(result).every((part) =>
+        typeof part === 'number' && Number.isFinite(part) && part >= min && part <= max
+    ) ? result : null;
 }
 
-function safeClone(value) {
-    try { return JSON.parse(JSON.stringify(value)); } catch { return null; }
+function vectorFromEntity(value) {
+    return finiteVector(value) || { x: 0, y: 1, z: 0 };
 }
 
 export function resolveAgentWebSocketURL(locationLike = window.location) {
@@ -77,35 +238,6 @@ export function resolveAgentWebSocketURL(locationLike = window.location) {
     // Deliberately ignore serverHost/network preferences. This authority is
     // local-only even when the normal Grid world connects to another host.
     return `${protocol}//localhost:${port}/api/addons/ai-dev`;
-}
-
-export function parseReviewedManifestId(source) {
-    if (typeof source !== 'string') return null;
-    const manifest = source.match(/export\s+const\s+manifest\s*=\s*\{([\s\S]{0,6000}?)\}\s*;?/m);
-    const id = manifest?.[1]?.match(/(?:^|[,\n])\s*id\s*:\s*['"]([^'"\r\n]{1,160})['"]/m)?.[1];
-    return id && /^(?!core\.)[a-z0-9][a-z0-9._-]*$/i.test(id) ? id : null;
-}
-
-function eventTitle(event) {
-    switch (event.kind) {
-        case 'user-message': return 'You';
-        case 'assistant-delta': return 'Codex';
-        case 'command-output': return 'Command output';
-        case 'item-started': return event.item?.type === 'commandExecution' ? 'Running command' : 'Working';
-        case 'item-completed': return 'Completed item';
-        case 'diff-updated': return 'Current diff';
-        case 'patch-updated': return 'File changes';
-        case 'approval-requested': return 'Approval needed';
-        case 'approval-resolved': return 'Approval resolved';
-        case 'approval-expired': return 'Approval expired';
-        case 'approval-denied-policy': return 'Blocked by module sandbox';
-        case 'user-input-requested': return 'Codex has a question';
-        case 'user-input-resolved': return 'Question answered';
-        case 'user-input-expired': return 'Question expired';
-        case 'turn-started': return 'Turn started';
-        case 'turn-completed': return 'Turn completed';
-        default: return 'Activity';
-    }
 }
 
 function eventText(event) {
@@ -162,28 +294,259 @@ function eventText(event) {
     }
 }
 
-// App-server message/output notifications are deltas, often only a few words
-// each. Keep the transport history lossless, but present adjacent chunks for
-// one item as a single transcript card so a normal answer does not become
-// hundreds of tiny cards (or push its own beginning out of the render cap).
-export function coalesceTranscriptEvents(events = []) {
-    const coalesced = [];
+function activityEntry(activity, id, label, text, { append = false } = {}) {
+    if (!text) return;
+    let entry = activity.entries.find((candidate) => candidate.id === id);
+    if (!entry) {
+        entry = { id, label, text: '' };
+        activity.entries.push(entry);
+    }
+    entry.label = label || entry.label;
+    entry.text = append ? `${entry.text}${text}` : text;
+}
+
+// Keep the app-server event stream lossless in memory, but project it into a
+// conversation before rendering. Lifecycle notifications drive state and
+// activity notifications live behind one disclosure instead of masquerading as
+// messages from Codex.
+export function projectTranscriptEvents(events = []) {
+    const resolvedApprovals = new Set();
+    const resolvedQuestions = new Set();
     for (const event of events) {
-        const previous = coalesced[coalesced.length - 1];
-        const isDelta = event?.kind === 'assistant-delta' || event?.kind === 'command-output';
-        if (isDelta && previous?.kind === event.kind &&
-            previous.threadId === event.threadId && previous.turnId === event.turnId &&
-            previous.itemId === event.itemId) {
-            coalesced[coalesced.length - 1] = {
-                ...previous,
-                ...event,
-                delta: `${previous.delta || ''}${event.delta || ''}`
-            };
-        } else {
-            coalesced.push(event);
+        if (event?.kind === 'approval-resolved' || event?.kind === 'approval-expired') {
+            resolvedApprovals.add(event.requestId);
+        }
+        if (event?.kind === 'user-input-resolved' || event?.kind === 'user-input-expired') {
+            resolvedQuestions.add(event.requestId);
         }
     }
-    return coalesced;
+
+    const items = [];
+    const assistantItems = new Map();
+    const activityItems = new Map();
+    const ensureActivity = (event) => {
+        const key = `${event.threadId || ''}:${event.turnId || 'thread'}`;
+        let activity = activityItems.get(key);
+        if (!activity) {
+            activity = { type: 'activity', key, turnId: event.turnId || null, entries: [] };
+            activityItems.set(key, activity);
+            items.push(activity);
+        }
+        return activity;
+    };
+
+    for (const event of events) {
+        if (!event?.kind) continue;
+        if (event.kind === 'user-message') {
+            items.push({ type: 'message', role: 'user', text: event.text || '', event });
+            continue;
+        }
+        if (event.kind === 'assistant-delta') {
+            const key = `${event.threadId || ''}:${event.turnId || ''}:${event.itemId || 'message'}`;
+            let item = assistantItems.get(key);
+            if (!item) {
+                item = { type: 'message', role: 'assistant', text: '', event };
+                assistantItems.set(key, item);
+                items.push(item);
+            }
+            item.text += event.delta || '';
+            continue;
+        }
+        if (event.kind === 'approval-requested') {
+            if (!resolvedApprovals.has(event.requestId)) items.push({ type: 'approval', event });
+            continue;
+        }
+        if (event.kind === 'user-input-requested') {
+            if (!resolvedQuestions.has(event.requestId)) items.push({ type: 'question', event });
+            continue;
+        }
+        if (event.kind === 'approval-denied-policy') {
+            items.push({ type: 'error', text: eventText(event), event });
+            continue;
+        }
+        if (event.kind === 'turn-completed') {
+            if (event.error || ['error', 'failed'].includes(String(event.status || '').toLowerCase())) {
+                items.push({
+                    type: 'error',
+                    text: event.error || `Codex stopped with status: ${event.status}`,
+                    event
+                });
+            }
+            continue;
+        }
+        if (event.kind === 'command-output') {
+            const activity = ensureActivity(event);
+            activityEntry(
+                activity,
+                `output:${event.itemId || 'command'}`,
+                'Command output',
+                event.delta || '',
+                { append: true }
+            );
+            continue;
+        }
+        if (event.kind === 'item-started') {
+            const type = event.item?.type;
+            if (type === 'agentMessage' || type === 'reasoning') continue;
+            const text = eventText(event);
+            if (text) {
+                activityEntry(
+                    ensureActivity(event),
+                    `item:${event.item?.id || event.itemId || items.length}`,
+                    type === 'commandExecution' ? 'Command' : 'Working',
+                    text
+                );
+            }
+            continue;
+        }
+        if (event.kind === 'diff-updated') {
+            activityEntry(ensureActivity(event), 'diff', 'Current diff', event.diff || '');
+            continue;
+        }
+        if (event.kind === 'patch-updated') {
+            activityEntry(
+                ensureActivity(event),
+                `patch:${event.itemId || 'files'}`,
+                'File changes',
+                eventText(event)
+            );
+            continue;
+        }
+        if (event.kind === 'space-action') {
+            activityEntry(
+                ensureActivity(event),
+                `space:${event.sequence || event.tool || items.length}`,
+                'Grid action',
+                event.summary || event.tool || 'Updated the active Grid space'
+            );
+        }
+        // thread/turn lifecycle, item completion, and resolved/expired request
+        // events intentionally do not create transcript items.
+    }
+
+    return items.filter((item) =>
+        (item.type !== 'activity' || item.entries.length > 0) &&
+        (item.type !== 'message' || item.role !== 'assistant' || item.text.length > 0)
+    );
+}
+
+export function parseMessageBlocks(value = '') {
+    const lines = String(value).replace(/\r\n?/g, '\n').split('\n');
+    const blocks = [];
+    let paragraph = [];
+    let list = null;
+    let code = null;
+
+    const flushParagraph = () => {
+        if (!paragraph.length) return;
+        blocks.push({ type: 'paragraph', text: paragraph.join('\n') });
+        paragraph = [];
+    };
+    const flushList = () => {
+        if (!list) return;
+        blocks.push(list);
+        list = null;
+    };
+    const flushCode = () => {
+        if (!code) return;
+        blocks.push({ ...code, text: code.lines.join('\n') });
+        code = null;
+    };
+
+    for (const line of lines) {
+        const fence = line.match(/^\s*```\s*([^`]*)$/);
+        if (fence) {
+            if (code) flushCode();
+            else {
+                flushParagraph();
+                flushList();
+                code = { type: 'code', language: fence[1].trim(), lines: [] };
+            }
+            continue;
+        }
+        if (code) {
+            code.lines.push(line);
+            continue;
+        }
+
+        const unordered = line.match(/^\s*[-*+]\s+(.+)$/);
+        const ordered = line.match(/^\s*\d+[.)]\s+(.+)$/);
+        if (unordered || ordered) {
+            flushParagraph();
+            const type = ordered ? 'ordered-list' : 'unordered-list';
+            if (!list || list.type !== type) flushList();
+            if (!list) list = { type, items: [] };
+            list.items.push((ordered || unordered)[1]);
+            continue;
+        }
+        if (!line.trim()) {
+            flushParagraph();
+            flushList();
+            continue;
+        }
+        flushList();
+        paragraph.push(line);
+    }
+    flushParagraph();
+    flushList();
+    flushCode();
+    return blocks;
+}
+
+function appendInlineFormatting(container, value) {
+    const text = String(value || '');
+    const token = /(`[^`\n]+`|\*\*[^*\n]+\*\*)/g;
+    let offset = 0;
+    for (const match of text.matchAll(token)) {
+        if (match.index > offset) container.append(document.createTextNode(text.slice(offset, match.index)));
+        const raw = match[0];
+        const element = document.createElement(raw.startsWith('`') ? 'code' : 'strong');
+        element.textContent = raw.startsWith('`') ? raw.slice(1, -1) : raw.slice(2, -2);
+        if (raw.startsWith('`')) {
+            element.style.cssText = 'padding:1px 4px;border-radius:4px;background:#262b39;color:#dbe7ff;font:0.92em ui-monospace,monospace;';
+        }
+        container.append(element);
+        offset = match.index + raw.length;
+    }
+    if (offset < text.length) container.append(document.createTextNode(text.slice(offset)));
+}
+
+function appendRichText(container, value) {
+    container.replaceChildren();
+    for (const block of parseMessageBlocks(value)) {
+        if (block.type === 'code') {
+            const pre = makeElement(
+                'pre',
+                '',
+                'margin:8px 0;padding:9px 10px;overflow:auto;white-space:pre;word-break:normal;' +
+                'border:1px solid #303647;border-radius:7px;background:#0b0e15;color:#d7deeb;font:11px/1.5 ui-monospace,monospace;'
+            );
+            const code = document.createElement('code');
+            code.textContent = block.text;
+            if (block.language) code.dataset.language = block.language;
+            pre.append(code);
+            container.append(pre);
+            continue;
+        }
+        if (block.type === 'unordered-list' || block.type === 'ordered-list') {
+            const list = document.createElement(block.type === 'ordered-list' ? 'ol' : 'ul');
+            list.style.cssText = 'margin:6px 0;padding-left:22px;';
+            for (const item of block.items) {
+                const entry = document.createElement('li');
+                appendInlineFormatting(entry, item);
+                list.append(entry);
+            }
+            container.append(list);
+            continue;
+        }
+        const paragraphElement = makeElement('div', '', 'margin:0 0 7px;white-space:pre-wrap;');
+        const paragraphLines = block.text.split('\n');
+        paragraphLines.forEach((line, index) => {
+            if (index) paragraphElement.append(document.createElement('br'));
+            appendInlineFormatting(paragraphElement, line);
+        });
+        container.append(paragraphElement);
+    }
 }
 
 const aiDev = {
@@ -205,6 +568,8 @@ const aiDev = {
         this.pairingConfirmationToken = '';
         this.pairingCode = '';
         this.connectCredentialsSent = false;
+        this.sessionOwnerKey = null;
+        this.spaceToolInFlight = new Set();
         this.views = new Set();
         this.status = {
             connected: false,
@@ -217,11 +582,19 @@ const aiDev = {
         this.threads = new Map();
         this.currentThreadId = null;
         this.events = new Map();
-        this.review = null;
         this.loginInfo = null;
         this.embodimentId = ctx.previousState?.embodimentId || null;
         this.busy = false;
         this.disposed = false;
+
+        const componentDisposer = grid.modules.get('core.components')?.api
+            ?.registerDefinition?.(createAiDevLauncherComponentDefinition(), {
+                owner: grid.moduleId
+            });
+        if (typeof componentDisposer !== 'function') {
+            throw new Error('AI Dev could not register its launcher component');
+        }
+        ctx.use(componentDisposer);
 
         const ui = grid.modules.get('core.ui')?.api;
         const kindDisposer = ui?.registerWindowKind?.(WINDOW_KIND, (params, context) => {
@@ -255,8 +628,8 @@ const aiDev = {
             'Open the private Codex development surface',
             {
                 owner: grid.moduleId,
-                usage: 'ai_dev [open|module|repo|status]',
-                examples: ['ai_dev', 'ai_dev module', 'ai_dev repo', 'ai_dev status'],
+                usage: 'ai_dev [open|sandbox|repo|status]',
+                examples: ['ai_dev', 'ai_dev sandbox', 'ai_dev repo', 'ai_dev status'],
                 category: 'Development'
             }
         );
@@ -265,13 +638,10 @@ const aiDev = {
         grid.modules.on('entity:removed', ({ id }) => {
             if (id === this.embodimentId) this.embodimentId = null;
         });
-        grid.modules.on('module-artifact:review-requested', ({ entityId }) => {
-            void this.reviewSharedModule(entityId);
-        });
 
         ctx.use(() => this._closeSocket());
         void this._connect().catch(() => {});
-        ui?.showNotification?.('AI Dev loaded — run ai_dev to open Codex', 3500);
+        ui?.showNotification?.('AI Dev loaded — right-click the Codex capsule to open DEV', 4200);
     },
 
     async onReady() {
@@ -330,11 +700,11 @@ const aiDev = {
     _buildWindowOptions(params = {}) {
         const view = this._buildView(params.initialMode || 'module');
         return {
-            title: 'AI Dev · Codex',
+            title: 'Codex',
             content: view.root,
-            width: 780,
-            height: 640,
-            minWidth: 560,
+            width: 720,
+            height: 620,
+            minWidth: 480,
             minHeight: 420,
             resizable: true,
             privatePlacement: true,
@@ -346,37 +716,59 @@ const aiDev = {
         const root = makeElement(
             'div',
             'ai-dev-root',
-            'height:100%;min-height:390px;display:flex;flex-direction:column;gap:8px;' +
-            'color:#e8eaf2;font:12px/1.45 system-ui;background:#11131c;'
+            'height:100%;min-height:390px;display:flex;flex-direction:column;gap:8px;padding:2px;' +
+            'color:#e8eaf2;font:13px/1.5 system-ui;background:#11131c;'
         );
-        const top = makeElement('div', '', 'display:flex;align-items:center;gap:7px;flex-wrap:wrap;');
+        const top = makeElement('div', '', 'display:flex;align-items:center;gap:7px;min-height:32px;');
         const status = makeElement(
             'span',
             '',
-            'border:1px solid #34394b;border-radius:999px;padding:4px 8px;color:#aeb6cc;'
+            'border:1px solid #34394b;border-radius:999px;padding:4px 8px;color:#aeb6cc;white-space:nowrap;'
         );
-        const mode = makeElement('select', '', 'background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:5px;');
-        mode.append(new Option('Module workspace', 'module'), new Option('Grid repository', 'repo'));
-        mode.value = initialMode === 'repo' ? 'repo' : 'module';
-        const model = makeElement('select', '', 'max-width:180px;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:5px;');
-        model.append(new Option('Default model', ''));
-        const effort = makeElement('select', '', 'background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:5px;');
-        for (const value of ALLOWED_EFFORTS) effort.append(new Option(value, value));
-        effort.value = 'high';
-        const newThread = button('New thread', 'Start a separate Codex thread in the selected sandbox');
-        const threadSelect = makeElement('select', '', 'max-width:180px;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:5px;');
-        threadSelect.append(new Option('No thread', ''));
-        const closeThread = button('Close thread', 'Archive the selected Codex thread');
+        const threadSelect = makeElement('select', '', 'min-width:0;max-width:220px;background:#171b27;color:#eef;border:1px solid #34394b;border-radius:7px;padding:5px 7px;');
+        threadSelect.append(new Option('New conversation', ''));
+        const newThread = button('+ New', 'Start a new Codex thread');
         const login = button('Sign in', 'Authenticate Codex using ChatGPT OAuth');
-        const stop = button('Stop', 'Interrupt the active Codex turn');
-        top.append(status, mode, model, effort, newThread, threadSelect, closeThread, login, stop);
 
-        const privacy = makeElement(
+        const settings = makeElement('details', '', 'position:relative;margin-left:auto;');
+        const settingsSummary = makeElement(
+            'summary',
+            '',
+            'list-style:none;cursor:pointer;border:1px solid #34394b;border-radius:7px;padding:5px 8px;' +
+            'background:#171b27;color:#cbd3e4;user-select:none;white-space:nowrap;'
+        );
+        settingsSummary.textContent = 'Options';
+        const settingsPanel = makeElement(
             'div',
             '',
-            'padding:6px 8px;border:1px solid #353047;background:#1c1828;border-radius:6px;color:#c8b6ff;'
+            'position:absolute;right:0;top:34px;z-index:20;width:235px;display:flex;flex-direction:column;gap:8px;' +
+            'padding:10px;border:1px solid #3a4052;border-radius:9px;background:#171b27;box-shadow:0 10px 30px #0009;'
         );
-        privacy.textContent = '🔒 Private surface: other users see a blank plane. Module mode can write only its isolated workspace; repo mode can edit this checkout.';
+        const mode = makeElement('select', '', 'width:100%;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
+        mode.append(new Option('Sandbox', 'module'), new Option('Grid repository', 'repo'));
+        mode.value = initialMode === 'repo' ? 'repo' : 'module';
+        const model = makeElement('select', '', 'width:100%;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
+        model.append(new Option('Default model', ''));
+        const effort = makeElement('select', '', 'width:100%;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
+        for (const value of ALLOWED_EFFORTS) effort.append(new Option(value, value));
+        effort.value = 'high';
+        const closeThread = button('Close current thread', 'Archive the selected Codex thread');
+        const stop = button('Stop', 'Interrupt the active Codex turn');
+        const optionRow = (labelText, control) => {
+            const label = makeElement('label', '', 'display:flex;flex-direction:column;gap:3px;color:#9fa8bf;font-size:11px;');
+            const caption = document.createElement('span');
+            caption.textContent = labelText;
+            label.append(caption, control);
+            return label;
+        };
+        settingsPanel.append(
+            optionRow('Workspace', mode),
+            optionRow('Model', model),
+            optionRow('Reasoning', effort),
+            closeThread
+        );
+        settings.append(settingsSummary, settingsPanel);
+        top.append(status, threadSelect, newThread, login, settings);
 
         const pairingInfo = makeElement(
             'div',
@@ -392,57 +784,41 @@ const aiDev = {
         const pair = button('Authorize profile');
         pairingInfo.append(pairingLabel, pairingInput, pair);
 
-        const body = makeElement('div', '', 'display:grid;grid-template-columns:minmax(0,1fr) 260px;gap:8px;min-height:0;flex:1;');
-        const conversation = makeElement('div', '', 'display:flex;flex-direction:column;min-width:0;min-height:0;border:1px solid #292e3d;border-radius:8px;overflow:hidden;');
-        const transcript = makeElement('div', '', 'min-height:0;flex:1;overflow:auto;padding:9px;background:#0d0f16;');
-        const promptRow = makeElement('div', '', 'display:flex;gap:6px;padding:7px;border-top:1px solid #292e3d;background:#171a25;');
-        const prompt = makeElement('textarea', '', 'flex:1;min-height:58px;max-height:140px;resize:vertical;background:#0d0f16;color:#f3f4f8;border:1px solid #363c4f;border-radius:6px;padding:7px;font:12px/1.4 ui-monospace,monospace;');
-        prompt.placeholder = 'Ask Codex to build, change, test, or inspect…';
+        const conversation = makeElement('div', '', 'display:flex;flex-direction:column;min-width:0;min-height:0;flex:1;border:1px solid #292e3d;border-radius:10px;overflow:hidden;background:#0d0f16;');
+        const transcript = makeElement('div', '', 'min-height:0;flex:1;overflow:auto;padding:18px 20px;background:#0d0f16;');
+        transcript.setAttribute('aria-live', 'polite');
+        const busyIndicator = makeElement('div', '', 'display:none;align-items:center;gap:7px;padding:5px 20px 9px;color:#8f9bb2;font-size:12px;');
+        busyIndicator.textContent = '● Codex is working…';
+        const promptRow = makeElement('div', '', 'display:flex;align-items:flex-end;gap:7px;padding:9px;border-top:1px solid #292e3d;background:#151924;');
+        const prompt = makeElement('textarea', '', 'flex:1;min-height:42px;max-height:150px;resize:none;overflow:auto;background:#0d0f16;color:#f3f4f8;border:1px solid #3a4154;border-radius:9px;padding:10px 11px;font:13px/1.45 system-ui;');
+        prompt.rows = 1;
+        prompt.placeholder = 'Message Codex…';
         const send = button('Send', 'Start a Codex turn');
-        promptRow.append(prompt, send);
-        conversation.append(transcript, promptRow);
-
-        const workspace = makeElement('div', '', 'display:flex;flex-direction:column;gap:6px;min-width:0;min-height:0;border:1px solid #292e3d;border-radius:8px;padding:8px;background:#151823;');
-        const workspaceTitle = makeElement('strong');
-        workspaceTitle.textContent = 'Module review';
-        const fileSelect = makeElement('select', '', 'width:100%;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:5px;');
-        fileSelect.append(new Option('module.js', 'module.js'));
-        const fileActions = makeElement('div', '', 'display:flex;gap:5px;flex-wrap:wrap;');
-        const refreshFiles = button('Refresh');
-        const reviewFile = button('Review');
-        const testFile = button('Syntax test');
-        fileActions.append(refreshFiles, reviewFile, testFile);
-        const reviewMeta = makeElement('div', '', 'min-height:34px;color:#9fa8bf;word-break:break-all;');
-        const source = makeElement('pre', '', 'margin:0;min-height:100px;flex:1;overflow:auto;white-space:pre-wrap;word-break:break-word;background:#0c0e14;border:1px solid #292e3d;border-radius:6px;padding:7px;color:#cbd5e1;font:10px/1.35 ui-monospace,monospace;');
-        source.textContent = 'Select Review to inspect module.js. Nothing is evaluated automatically.';
-        const applyActions = makeElement('div', '', 'display:grid;grid-template-columns:1fr 1fr;gap:5px;');
-        const load = button('Load / reload', 'Run the reviewed source for this session');
-        const install = button('Install', 'Run and persist the exact hash-pinned reviewed source');
-        const share = button('Share chip', 'Create a transferable source artifact and an inert module chip');
-        const clear = button('Clear review');
-        applyActions.append(load, install, share, clear);
-        const warning = makeElement('small', '', 'color:#e9b86b;');
-        warning.textContent = 'Loading executes reviewed JavaScript in Grid. Sharing never executes it for recipients.';
-        workspace.append(workspaceTitle, fileSelect, fileActions, reviewMeta, source, applyActions, warning);
-        body.append(conversation, workspace);
+        stop.style.borderColor = '#6a3c45';
+        stop.style.color = '#ffb7bf';
+        promptRow.append(prompt, send, stop);
+        conversation.append(transcript, busyIndicator, promptRow);
 
         const loginInfo = makeElement('div', '', 'display:none;padding:7px;border:1px solid #384568;border-radius:6px;background:#172036;');
-        root.append(top, privacy, pairingInfo, loginInfo, body);
+        root.append(top, pairingInfo, loginInfo, conversation);
 
         const view = {
             root, status, mode, model, effort, newThread, threadSelect, closeThread, login, stop,
-            transcript, prompt, send, fileSelect, refreshFiles, reviewFile,
-            testFile, reviewMeta, source, load, install, share, clear, loginInfo,
+            transcript, busyIndicator, prompt, send, loginInfo,
             pairingInfo, pairingLabel, pairingInput, pair
         };
         this.views.add(view);
 
         send.onclick = () => void this._sendPrompt(view);
         prompt.onkeydown = (event) => {
-            if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) {
+            if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
                 event.preventDefault();
                 void this._sendPrompt(view);
             }
+        };
+        prompt.oninput = () => {
+            prompt.style.height = 'auto';
+            prompt.style.height = `${Math.min(prompt.scrollHeight, 150)}px`;
         };
         newThread.onclick = () => void this._createThread(view);
         threadSelect.onchange = () => {
@@ -454,16 +830,6 @@ const aiDev = {
         login.onclick = () => void this._startLogin();
         mode.onchange = () => this._renderView(view);
         model.onchange = () => this._syncEffortOptions(view);
-        refreshFiles.onclick = () => void this._refreshWorkspaceFiles();
-        reviewFile.onclick = () => void this._reviewWorkspaceFile(fileSelect.value);
-        testFile.onclick = () => void this._syntaxTestReview();
-        load.onclick = () => void this._applyReview(false);
-        install.onclick = () => void this._applyReview(true);
-        share.onclick = () => void this._shareReview();
-        clear.onclick = () => {
-            this.review = null;
-            this._renderAll();
-        };
         pair.onclick = () => {
             if (this.pairingMode === 'code') {
                 this.pairingCode = pairingInput.value.trim();
@@ -474,7 +840,6 @@ const aiDev = {
         this._renderView(view);
         void this._connect().then(() => {
             void this._loadModels();
-            void this._refreshWorkspaceFiles();
         }).catch(() => {});
         return view;
     },
@@ -519,6 +884,7 @@ const aiDev = {
             this.pairingConfirmationToken = '';
             this.pairingCode = '';
             this.connectCredentialsSent = false;
+            this.sessionOwnerKey = null;
             const rejection = new Error(event.reason || 'AI Dev connection closed');
             this.connectReject?.(rejection);
             this.connectPromise = null;
@@ -553,6 +919,8 @@ const aiDev = {
         this.pairingMode = null;
         this.pairingConfirmationToken = '';
         this.pairingCode = '';
+        this.sessionOwnerKey = null;
+        this.spaceToolInFlight?.clear?.();
         if (socket) {
             socket.onclose = null;
             socket.onerror = null;
@@ -619,6 +987,11 @@ const aiDev = {
                     this._renderAll();
                 });
             }
+            // Pairing-required is delivered immediately before its fresh
+            // socket-bound challenge. The first render therefore sees no
+            // challenge and disables Authorize; render again when the
+            // challenge arrives so the explicit confirmation is clickable.
+            this._renderAll();
             return;
         }
         if (message.type === 'session/pairing-required') {
@@ -655,6 +1028,9 @@ const aiDev = {
         if (message.type === 'session/ready') {
             this.socketReady = true;
             this.reconnectAttempt = 0;
+            this.sessionOwnerKey = typeof message.payload?.ownerPublicKey === 'string'
+                ? message.payload.ownerPublicKey
+                : null;
             this.pairingRequired = false;
             this.pairingMode = null;
             this.pairingConfirmationToken = '';
@@ -712,11 +1088,161 @@ const aiDev = {
             this._renderAll();
             return;
         }
+        if (message.type === 'space/tool/request') {
+            await this._handleSpaceToolRequest(message.payload || {});
+            return;
+        }
         if (message.type === 'agent/error') {
             this.status = { ...this.status, unavailable: true, message: message.payload?.message || 'Codex stopped' };
             this._setEmbodimentBusy(false);
             this._renderAll();
         }
+    },
+
+    async _handleSpaceToolRequest(payload) {
+        const requestId = typeof payload.requestId === 'string' ? payload.requestId : '';
+        if (!requestId || this.spaceToolInFlight.has(requestId)) return;
+        this.spaceToolInFlight.add(requestId);
+        try {
+            const action = await this._executeSpaceTool(payload.tool, payload.arguments || {});
+            await this._request('space/tool/respond', {
+                requestId,
+                success: true,
+                result: action.result,
+                summary: action.summary
+            });
+        } catch (error) {
+            await this._request('space/tool/respond', {
+                requestId,
+                success: false,
+                error: error?.message || 'Grid could not complete that space action'
+            }).catch(() => {});
+        } finally {
+            this.spaceToolInFlight.delete(requestId);
+        }
+    },
+
+    async _executeSpaceTool(tool, args = {}) {
+        if (!SPACE_TOOLS.has(tool)) throw new Error('Unsupported Grid space action');
+        if (!args || typeof args !== 'object' || Array.isArray(args)) {
+            throw new Error('Invalid Grid space-action arguments');
+        }
+        const currentOwner = this.grid.modules.get('core.users')?.api
+            ?.getCurrentUser?.()?.publicKey || null;
+        if (!currentOwner || !this.sessionOwnerKey || currentOwner !== this.sessionOwnerKey) {
+            throw new Error('The active Grid profile no longer owns this DEV session');
+        }
+        const ui = this.grid.modules.get('core.ui')?.api;
+        if (!ui) throw new Error('Grid world actions are unavailable');
+
+        if (tool === 'grid_observe_space') {
+            const world = ui.inspectActiveWorld?.({ limit: 100 });
+            if (!world) throw new Error('The active Grid space could not be inspected');
+            const self = this.embodimentId &&
+                world.entities?.find?.((entity) => entity.id === this.embodimentId);
+            return {
+                result: { ...world, selfEntityId: self?.id || null },
+                summary: `Observed ${world.total || 0} active Grid ${world.total === 1 ? 'object' : 'objects'}`
+            };
+        }
+
+        if (tool === 'grid_move_self') {
+            const self = await this._ensureEmbodiment();
+            if (!self) throw new Error('DEV is not present in this Grid space');
+            const position = args.position === undefined ? null : finiteVector(args.position);
+            const offset = args.offset === undefined
+                ? null
+                : finiteVector(args.offset, { min: -50, max: 50 });
+            if ((!position && !offset) || (position && offset)) {
+                throw new Error('Choose either an absolute DEV position or a relative offset');
+            }
+            const current = vectorFromEntity(self.position);
+            const target = position || {
+                x: current.x + offset.x,
+                y: current.y + offset.y,
+                z: current.z + offset.z
+            };
+            if (!finiteVector(target)) throw new Error('DEV cannot move outside Grid world bounds');
+            const result = ui.transformEntity?.(self.id, { position: target }, 'move DEV');
+            if (!result) throw new Error('Grid did not allow DEV to move there');
+            return {
+                result: { entity: result },
+                summary: `Moved DEV to ${target.x.toFixed(2)}, ${target.y.toFixed(2)}, ${target.z.toFixed(2)}`
+            };
+        }
+
+        if (tool === 'grid_spawn_primitive') {
+            const primitive = typeof args.primitive === 'string'
+                ? args.primitive.toLowerCase()
+                : '';
+            if (!SPACE_PRIMITIVES.has(primitive)) throw new Error('Unsupported Grid primitive');
+            const self = this.embodimentId &&
+                this.grid.modules.get('core.entities')?.api?.get?.(this.embodimentId);
+            const selfPosition = self ? vectorFromEntity(self.position) : { x: 0, y: 1, z: 0 };
+            const position = args.position === undefined
+                ? { x: selfPosition.x + 1.5, y: selfPosition.y, z: selfPosition.z }
+                : finiteVector(args.position);
+            const scale = args.scale === undefined
+                ? { x: 1, y: 1, z: 1 }
+                : finiteVector(args.scale, { min: 0.05, max: 50 });
+            if (!position || !scale) throw new Error('Invalid primitive position or scale');
+            const name = typeof args.name === 'string' ? args.name.trim().slice(0, 120) : '';
+            const color = typeof args.color === 'string' && /^#[0-9a-f]{6}$/i.test(args.color)
+                ? args.color
+                : '#18c7ff';
+            const entity = await ui.spawnEntityFromData?.(`core:${primitive}`, {
+                position,
+                scale,
+                color,
+                ...(name ? { name } : {})
+            }, 'DEV create');
+            if (!entity) throw new Error('Grid did not allow that object to be created');
+            return {
+                result: {
+                    entityId: entity.id,
+                    type: entity.type,
+                    name: entity.data?.name || name || primitive,
+                    position: vectorFromEntity(entity.position)
+                },
+                summary: `Created ${name || `a ${primitive}`}`
+            };
+        }
+
+        const entityId = typeof args.entityId === 'string'
+            ? args.entityId.trim().slice(0, 160)
+            : '';
+        if (!entityId) throw new Error('Choose an active Grid object');
+
+        if (tool === 'grid_transform_entity') {
+            const patch = {};
+            if (args.position !== undefined) patch.position = finiteVector(args.position);
+            if (args.rotation !== undefined) {
+                patch.rotation = finiteVector(args.rotation, { min: -1_000, max: 1_000 });
+            }
+            if (args.scale !== undefined) patch.scale = finiteVector(args.scale, { min: 0.05, max: 50 });
+            if (!Object.keys(patch).length || Object.values(patch).some((value) => !value)) {
+                throw new Error('Invalid object transform');
+            }
+            const result = ui.transformEntity?.(entityId, patch, 'DEV transform');
+            if (!result) throw new Error('Grid did not allow that object to be transformed');
+            return { result: { entity: result }, summary: `Transformed ${result.name || entityId}` };
+        }
+
+        if (tool === 'grid_rename_entity') {
+            const name = typeof args.name === 'string' ? args.name.trim().slice(0, 120) : '';
+            if (!name) throw new Error('Enter a name for the Grid object');
+            const result = ui.renameEntity?.(entityId, name, 'DEV rename');
+            if (!result) throw new Error('Grid did not allow that object to be renamed');
+            return { result: { entity: result }, summary: `Renamed the object to ${name}` };
+        }
+
+        if (tool === 'grid_interact_entity') {
+            const interacted = await ui.interactEntity?.(entityId, 'ai-dev');
+            if (!interacted) throw new Error('That active Grid object has no available interaction');
+            return { result: { entityId, interacted: true }, summary: 'Interacted with the Grid object' };
+        }
+
+        throw new Error('Unsupported Grid space action');
     },
 
     async _request(type, payload = {}) {
@@ -770,7 +1296,6 @@ const aiDev = {
             this.currentThreadId = result.threadId;
             if (!this.events.has(result.threadId)) this.events.set(result.threadId, []);
             this._renderAll();
-            if (mode === 'module') void this._refreshWorkspaceFiles();
             return result;
         } catch (error) {
             this._notify(error.message);
@@ -803,6 +1328,7 @@ const aiDev = {
         }
         if (!thread) return;
         view.prompt.value = '';
+        view.prompt.style.height = 'auto';
         this._setEmbodimentBusy(true);
         this._renderAll();
         try {
@@ -837,273 +1363,6 @@ const aiDev = {
         }
     },
 
-    async _refreshWorkspaceFiles() {
-        try {
-            const result = await this._request('workspace/list');
-            this.workspaceFiles = (result.files || []).filter((file) => /\.m?js$/i.test(file.path));
-            this._renderAll();
-        } catch (error) {
-            this._notify(error.message);
-        }
-    },
-
-    async _reviewWorkspaceFile(relativePath) {
-        try {
-            const result = await this._request('workspace/read', { path: relativePath || 'module.js' });
-            this.review = {
-                origin: 'workspace',
-                path: result.path,
-                name: result.name,
-                source: result.source,
-                integrity: result.integrity,
-                moduleId: parseReviewedManifestId(result.source),
-                testOk: false,
-                testOutput: 'Not syntax checked yet'
-            };
-            this._renderAll();
-        } catch (error) {
-            this._notify(error.message);
-        }
-    },
-
-    async _syntaxTestReview() {
-        if (!this.review?.source) {
-            this._notify('Review a module source first');
-            return;
-        }
-        try {
-            const result = await this._request('module/check', {
-                source: this.review.source,
-                integrity: this.review.integrity
-            });
-            this.review.testOk = result.ok === true;
-            this.review.testOutput = result.output;
-            this.review.integrity = result.integrity;
-            this._renderAll();
-            this._notify(result.ok ? 'Module syntax is valid' : 'Module syntax check failed');
-        } catch (error) {
-            this.review.testOk = false;
-            this.review.testOutput = error.message;
-            this._renderAll();
-            this._notify(error.message);
-        }
-    },
-
-    async _applyReview(persist) {
-        const review = this.review;
-        if (!review?.source) {
-            this._notify('Review a module source first');
-            return;
-        }
-        if (!review.testOk) {
-            this._notify('Run the syntax test before loading reviewed code');
-            return;
-        }
-        if (!review.moduleId) {
-            this._notify('The reviewed source needs an exported non-core manifest id');
-            return;
-        }
-        if (review.moduleId === this.grid.moduleId) {
-            this._notify('AI Dev cannot replace itself from its active review window');
-            return;
-        }
-        const action = persist ? 'install and persist' : 'load for this session';
-        if (!window.confirm(
-            `This will ${action} ${review.moduleId}. JavaScript can act with your Grid module permissions. Continue?`
-        )) return;
-        try {
-            if (persist) {
-                await this.grid.modules.installFromCode(review.source, {
-                    id: review.moduleId,
-                    integrity: review.integrity,
-                    artifact: {
-                        origin: review.origin,
-                        name: review.name,
-                        integrity: review.integrity
-                    }
-                });
-            } else {
-                await this.grid.modules.loadOrReloadFromCode(review.source, {
-                    id: review.moduleId,
-                    integrity: review.integrity,
-                    externalOnly: true
-                });
-            }
-            this._notify(`${review.moduleId} ${persist ? 'installed' : 'loaded'}`);
-            this._renderAll();
-        } catch (error) {
-            this._notify(`${persist ? 'Install' : 'Load'} failed: ${error.message}`);
-        }
-    },
-
-    async _shareReview() {
-        const review = this.review;
-        if (!review?.source || !review.testOk || !review.moduleId) {
-            this._notify('Review a module with an exported id and pass its syntax test before sharing');
-            return;
-        }
-        try {
-            const files = this.grid.modules.get('core.files');
-            const entities = this.grid.modules.get('core.entities');
-            const scene = this.grid.modules.get('core.scene');
-            if (!files?.api?.spawnFileEntity || !entities?.api?.spawn || !scene?.camera) {
-                throw new Error('Grid file sharing is unavailable');
-            }
-            const direction = scene.camera.getWorldDirection(new window.THREE.Vector3());
-            const center = scene.camera.position.clone().addScaledVector(direction, 3);
-            center.y = Math.max(0.7, center.y);
-            const filename = `${review.moduleId.replace(/[^a-z0-9._-]+/gi, '-')}.grid-module.js`;
-            const file = new File([review.source], filename, { type: 'text/javascript', lastModified: Date.now() });
-            const fileEntity = await files.api.spawnFileEntity(file, {
-                x: center.x - 0.7, y: center.y, z: center.z
-            });
-            if (!fileEntity) throw new Error('Could not create the shared source artifact');
-            const prepared = await this._waitForPreparedFile(fileEntity.id, 30_000);
-            const artifact = {
-                fileId: prepared.id,
-                hash: prepared.data.hash,
-                name: prepared.data.name,
-                size: prepared.data.size,
-                mimeType: prepared.data.mimeType,
-                lastModified: prepared.data.lastModified,
-                owner: prepared.data.owner,
-                shareCapability: safeClone(prepared.data.shareCapability)
-            };
-            const chip = await entities.api.spawn('core:module', {
-                position: { x: center.x + 0.7, y: center.y, z: center.z },
-                moduleId: review.moduleId,
-                name: review.moduleId,
-                moduleType: 'user',
-                version: this.grid.modules.manifests.get(review.moduleId)?.version || null,
-                source: `grid-artifact:${artifact.hash}`,
-                integrity: review.integrity,
-                artifact,
-                movementLocked: false
-            });
-            if (!chip) throw new Error('Could not create the module chip');
-            this._notify(`Shared ${review.moduleId} as a source file and inert review chip`);
-        } catch (error) {
-            this._notify(`Share failed: ${error.message}`);
-        }
-    },
-
-    _waitForPreparedFile(fileId, timeoutMs) {
-        return new Promise((resolve, reject) => {
-            let settled = false;
-            const cleanup = () => {
-                this.ctx.clearTimer(timer);
-                this.ctx.clearTimer(pollTimer);
-                this.ctx.signal.removeEventListener('abort', onAbort);
-            };
-            const finish = (error, entity = null) => {
-                if (settled) return;
-                settled = true;
-                cleanup();
-                if (error) reject(error);
-                else resolve(entity);
-            };
-            const poll = () => {
-                const entity = this.grid.modules.get('core.entities')?.api?.get?.(fileId);
-                if (entity?.data?.hash && !entity.data.preparing) {
-                    finish(null, entity);
-                    return;
-                }
-                if (!settled) pollTimer = this.ctx.setTimeout(poll, 100);
-            };
-            const onAbort = () => finish(new Error('AI Dev unloaded while sharing'));
-            const timer = this.ctx.setTimeout(
-                () => finish(new Error('Preparing the shared source timed out')),
-                timeoutMs
-            );
-            let pollTimer = this.ctx.setTimeout(poll, 0);
-            this.ctx.signal.addEventListener('abort', onAbort, { once: true });
-        });
-    },
-
-    async _ensureSharedArtifactBlob(artifact, timeoutMs = 30_000) {
-        if (!artifact || !/^[a-f0-9]{64}$/.test(artifact.hash || '')) {
-            throw new Error('The shared module artifact has an invalid SHA-256 hash');
-        }
-        const currentFiles = () => this.grid.modules.get('core.files')?.api;
-        let blob = await currentFiles()?.ensureBlob?.(null, artifact);
-        if (blob) return blob;
-
-        const transferFileId = artifact.fileId || `module-artifact-${artifact.hash}`;
-        const transfer = await currentFiles()?.requestTransfer?.(
-            transferFileId,
-            artifact.owner || null,
-            { manifest: artifact, userInitiated: true }
-        );
-        if (!transfer?.ok) {
-            throw new Error(`The module source could not be requested (${transfer?.reason || 'unavailable'})`);
-        }
-
-        const startedAt = Date.now();
-        while (!this.ctx.signal.aborted && Date.now() - startedAt < timeoutMs) {
-            if (await currentFiles()?.hasBlobFor?.(artifact.hash)) {
-                blob = await currentFiles()?.ensureBlob?.(null, artifact);
-                if (blob) return blob;
-            }
-            await this._contextDelay(100);
-        }
-        if (this.ctx.signal.aborted) throw new Error('AI Dev unloaded while downloading the module source');
-        throw new Error('Downloading the shared module source timed out');
-    },
-
-    _contextDelay(ms) {
-        return new Promise((resolve, reject) => {
-            const signal = this.ctx.signal;
-            if (signal.aborted) {
-                reject(new Error('AI Dev unloaded while downloading the module source'));
-                return;
-            }
-            let settled = false;
-            let timer = 0;
-            const finish = (error = null) => {
-                if (settled) return;
-                settled = true;
-                this.ctx.clearTimer(timer);
-                signal.removeEventListener('abort', onAbort);
-                if (error) reject(error);
-                else resolve();
-            };
-            const onAbort = () => finish(
-                new Error('AI Dev unloaded while downloading the module source')
-            );
-            signal.addEventListener('abort', onAbort, { once: true });
-            timer = this.ctx.setTimeout(() => finish(), ms);
-        });
-    },
-
-    async reviewSharedModule(entityId) {
-        this.open();
-        try {
-            const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
-            const artifact = entity?.data?.artifact;
-            const integrity = entity?.data?.integrity;
-            if (entity?.type !== 'core:module' || !artifact?.hash || !integrity) {
-                throw new Error('This chip does not contain a reviewable shared artifact');
-            }
-            const blob = await this._ensureSharedArtifactBlob(artifact);
-            if (blob.size > 1024 * 1024) throw new Error('Shared module exceeds the 1 MiB review limit');
-            const source = await blob.text();
-            this.review = {
-                origin: 'shared-chip',
-                entityId,
-                name: artifact.name || `${entity.data.moduleId}.js`,
-                source,
-                integrity,
-                moduleId: parseReviewedManifestId(source),
-                testOk: false,
-                testOutput: 'Hash and syntax have not been verified yet'
-            };
-            this._renderAll();
-            this._notify('Shared source downloaded for review; it has not been executed');
-        } catch (error) {
-            this._notify(error.message);
-        }
-    },
-
     async _ensureEmbodiment() {
         if (this.disposed) return null;
         const spaces = this.grid.modules.get('core.spaces')?.api;
@@ -1117,6 +1376,10 @@ const aiDev = {
                 candidate.data?.aiDevAgent === true && candidate.data?.owner === owner);
         }
         if (entity) {
+            if (ensureAiDevEmbodimentComponents(entity)) {
+                this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity);
+                spaces?.commitEntityTransform?.(entity.id, { components: true });
+            }
             this.embodimentId = entity.id;
             this._setEmbodimentBusy(this.busy);
             return entity;
@@ -1139,26 +1402,7 @@ const aiDev = {
             mutationAccess: { mode: 'owner', users: [] },
             aiDevAgent: true,
             aiDevProvider: 'codex',
-            components: [{
-                id: crypto.randomUUID(),
-                type: 'text-sign',
-                version: 1,
-                enabled: true,
-                properties: {
-                    text: 'Codex',
-                    fontSize: 92,
-                    color: '#dffbff',
-                    backgroundColor: '#07131c',
-                    backgroundOpacity: 0.78,
-                    alignment: 'center',
-                    billboard: true,
-                    width: 1.25,
-                    height: 0.38,
-                    offsetX: 0,
-                    offsetY: 1.1,
-                    offsetZ: 0
-                }
-            }]
+            components: createAiDevEmbodimentComponents()
         });
         if (entity) this.embodimentId = entity.id;
         return entity;
@@ -1257,14 +1501,17 @@ const aiDev = {
 
         setButtonEnabled(view.send, connected && authenticated && !this.busy);
         setButtonEnabled(view.stop, connected && this.busy);
+        view.send.style.display = this.busy ? 'none' : '';
+        view.stop.style.display = this.busy ? '' : 'none';
+        view.busyIndicator.style.display = this.busy ? 'flex' : 'none';
         setButtonEnabled(view.newThread, connected && authenticated);
         const selectedThread = view.threadSelect.value || this.currentThreadId || '';
-        view.threadSelect.replaceChildren(new Option('No thread', ''));
+        view.threadSelect.replaceChildren(new Option('New conversation', ''));
         let threadNumber = 0;
         for (const [threadId, thread] of this.threads) {
             threadNumber += 1;
             view.threadSelect.append(new Option(
-                `Thread ${threadNumber} · ${thread.mode || 'module'}`,
+                `Thread ${threadNumber}`,
                 threadId
             ));
         }
@@ -1277,38 +1524,84 @@ const aiDev = {
         setButtonEnabled(view.closeThread, connected && !!this.currentThreadId && !this.busy);
         view.prompt.disabled = !connected || !authenticated || this.busy;
 
-        const nearBottom = view.transcript.scrollHeight - view.transcript.scrollTop - view.transcript.clientHeight < 70;
+        const nearBottom = view.transcript.scrollHeight - view.transcript.scrollTop - view.transcript.clientHeight < 90;
         view.transcript.replaceChildren();
-        const events = coalesceTranscriptEvents(
+        const items = projectTranscriptEvents(
             this.events.get(this.currentThreadId) || []
         ).slice(-MAX_RENDERED_EVENTS);
-        const resolvedApprovals = new Set(events
-            .filter((event) => event.kind === 'approval-resolved' || event.kind === 'approval-expired')
-            .map((event) => event.requestId));
-        const resolvedQuestions = new Set(events
-            .filter((event) => event.kind === 'user-input-resolved' || event.kind === 'user-input-expired')
-            .map((event) => event.requestId));
-        if (!events.length) {
-            const empty = makeElement('div', '', 'padding:20px;color:#7f899f;text-align:center;');
+        if (!items.length) {
+            const empty = makeElement('div', '', 'padding:36px 20px;color:#7f899f;text-align:center;');
             empty.textContent = authenticated
-                ? 'Start a thread and ask Codex to build something in Grid.'
+                ? 'What should we make in Grid?'
                 : 'Connect and sign in to Codex. OAuth stays in the local app-server.';
             view.transcript.append(empty);
         }
-        for (const event of events) {
+        for (const item of items) {
+            if (item.type === 'message') {
+                const mine = item.role === 'user';
+                const row = makeElement('div', '', `display:flex;margin:0 0 14px;justify-content:${mine ? 'flex-end' : 'flex-start'};`);
+                const bubble = makeElement(
+                    'div',
+                    '',
+                    `max-width:${mine ? '82%' : '92%'};padding:${mine ? '9px 11px' : '5px 2px'};border-radius:12px;` +
+                    (mine
+                        ? 'border:1px solid #31527b;background:#18314d;color:#f0f5ff;'
+                        : 'color:#e5eaf3;')
+                );
+                const label = makeElement('div', '', `margin-bottom:4px;color:${mine ? '#a9c9ee' : '#89d3ef'};font-size:11px;font-weight:650;`);
+                label.textContent = mine ? 'You' : 'Codex';
+                const content = makeElement('div', '', 'word-break:break-word;font:13px/1.58 system-ui;');
+                appendRichText(content, item.text);
+                bubble.append(label, content);
+                row.append(bubble);
+                view.transcript.append(row);
+                continue;
+            }
+
+            if (item.type === 'activity') {
+                const details = makeElement('details', '', 'margin:0 0 13px;color:#9aa6bc;font-size:11px;');
+                const summary = makeElement('summary', '', 'cursor:pointer;user-select:none;color:#8f9bb2;');
+                summary.textContent = `Activity · ${item.entries.length} ${item.entries.length === 1 ? 'step' : 'steps'}`;
+                const activityBody = makeElement('div', '', 'margin:6px 0 0 10px;padding-left:9px;border-left:1px solid #2f3544;');
+                for (const entry of item.entries) {
+                    const entryWrap = makeElement('div', '', 'margin:0 0 7px;');
+                    const entryLabel = makeElement('div', '', 'margin-bottom:2px;color:#aeb8ca;font-weight:650;');
+                    entryLabel.textContent = entry.label;
+                    const output = makeElement('pre', '', 'margin:0;max-height:220px;overflow:auto;white-space:pre-wrap;word-break:break-word;color:#9fa9bb;font:10px/1.45 ui-monospace,monospace;');
+                    output.textContent = entry.text;
+                    entryWrap.append(entryLabel, output);
+                    activityBody.append(entryWrap);
+                }
+                details.append(summary, activityBody);
+                view.transcript.append(details);
+                continue;
+            }
+
+            if (item.type === 'error') {
+                const notice = makeElement('div', '', 'margin:0 0 13px;padding:9px 11px;border:1px solid #6b3943;border-radius:8px;background:#29171c;color:#ffb9c0;');
+                const title = makeElement('strong', '', 'display:block;margin-bottom:3px;');
+                title.textContent = 'Codex stopped';
+                const content = document.createElement('div');
+                appendRichText(content, item.text);
+                notice.append(title, content);
+                view.transcript.append(notice);
+                continue;
+            }
+
+            const event = item.event;
             const card = makeElement(
                 'div',
                 '',
-                `margin:0 0 7px;padding:7px;border-radius:6px;border:1px solid ${event.kind === 'approval-requested' ? '#7b5b25' : '#252a38'};` +
-                `background:${event.kind === 'user-message' ? '#17263a' : event.kind === 'approval-requested' ? '#2b2112' : '#141720'};`
+                `margin:0 0 13px;padding:10px 11px;border-radius:9px;border:1px solid ${item.type === 'approval' ? '#7b5b25' : '#3d4f70'};` +
+                `background:${item.type === 'approval' ? '#2b2112' : '#172036'};`
             );
-            const title = makeElement('strong', '', 'display:block;color:#aab6d0;margin-bottom:3px;');
-            title.textContent = eventTitle(event);
-            const text = makeElement('pre', '', 'margin:0;white-space:pre-wrap;word-break:break-word;color:#e0e5ee;font:11px/1.4 ui-monospace,monospace;');
-            text.textContent = eventText(event);
-            card.append(title, text);
-            if (event.kind === 'approval-requested' && !resolvedApprovals.has(event.requestId)) {
-                const actions = makeElement('div', '', 'display:flex;gap:5px;margin-top:6px;');
+            const title = makeElement('strong', '', 'display:block;color:#dce5f5;margin-bottom:5px;');
+            title.textContent = item.type === 'approval' ? 'Approval needed' : 'Codex has a question';
+            const content = makeElement('div', '', 'color:#dce2ed;word-break:break-word;');
+            appendRichText(content, eventText(event));
+            card.append(title, content);
+            if (item.type === 'approval') {
+                const actions = makeElement('div', '', 'display:flex;gap:5px;flex-wrap:wrap;margin-top:8px;');
                 const once = button('Allow once');
                 const session = button('Allow for session');
                 const deny = button('Decline');
@@ -1326,9 +1619,9 @@ const aiDev = {
                 if (available.includes('cancel')) actions.append(cancel);
                 card.append(actions);
             }
-            if (event.kind === 'user-input-requested' && !resolvedQuestions.has(event.requestId)) {
+            if (item.type === 'question') {
                 const fields = [];
-                const form = makeElement('div', '', 'display:flex;flex-direction:column;gap:6px;margin-top:7px;');
+                const form = makeElement('div', '', 'display:flex;flex-direction:column;gap:7px;margin-top:8px;');
                 for (const question of event.questions || []) {
                     const label = makeElement('label', '', 'display:flex;flex-direction:column;gap:3px;color:#cbd5e1;');
                     const caption = makeElement('span');
@@ -1364,26 +1657,6 @@ const aiDev = {
             view.transcript.append(card);
         }
         if (nearBottom) view.transcript.scrollTop = view.transcript.scrollHeight;
-
-        const selectedPath = view.fileSelect.value;
-        view.fileSelect.replaceChildren();
-        const files = this.workspaceFiles?.length
-            ? this.workspaceFiles
-            : [{ path: 'module.js', size: 0 }];
-        for (const file of files) view.fileSelect.append(new Option(file.path, file.path));
-        if ([...view.fileSelect.options].some((option) => option.value === selectedPath)) {
-            view.fileSelect.value = selectedPath;
-        }
-
-        const review = this.review;
-        view.source.textContent = review?.source || 'Select Review to inspect module.js. Nothing is evaluated automatically.';
-        view.reviewMeta.textContent = review
-            ? `${review.moduleId || 'missing exported manifest id'} · ${shortIntegrity(review.integrity)} · ${review.testOk ? 'syntax valid' : review.testOutput || 'not tested'}`
-            : 'No reviewed source';
-        setButtonEnabled(view.testFile, !!review?.source && connected);
-        setButtonEnabled(view.load, !!review?.source && review.testOk && !!review.moduleId);
-        setButtonEnabled(view.install, !!review?.source && review.testOk && !!review.moduleId);
-        setButtonEnabled(view.share, !!review?.source && review.testOk && !!review.moduleId);
 
         if (this.loginInfo?.authUrl || this.loginInfo?.verificationUrl) {
             view.loginInfo.style.display = 'block';

@@ -2347,6 +2347,42 @@ test('property overrides sync implicit defaults without changing local entity da
     });
 });
 
+test('rename property overrides are sanitized and applied through authoritative move deltas', async () => {
+    const harness = createHarness();
+    const cube = makeEntity('rename-cube', 'core:cube', { name: 'Original' });
+    let nameTagValue = null;
+    cube.nameTag = { setName: (name) => { nameTagValue = name; } };
+    harness.addEntity(cube);
+
+    let outgoing = null;
+    harness.manager._broadcastEntityDelta = (action, payload) => {
+        outgoing = { action, payload: clone(payload) };
+    };
+    harness.manager.commitEntityTransform(cube.id, {
+        propertyOverrides: { name: '  Renamed by module  ' }
+    });
+
+    assert.equal(outgoing.action, 'move');
+    assert.deepEqual(outgoing.payload.properties, { name: 'Renamed by module' });
+    assert.equal(cube.data.name, 'Original', 'an outgoing override does not mutate local data');
+
+    await harness.manager._applyDeltaLive({
+        action: 'move',
+        entityId: cube.id,
+        properties: { name: 'Authoritative name' }
+    }, PERSONAL_LAYER);
+    assert.equal(cube.data.name, 'Authoritative name');
+    assert.equal(nameTagValue, 'Authoritative name');
+
+    await harness.manager._applyDeltaLive({
+        action: 'move',
+        entityId: cube.id,
+        properties: { name: '   ' }
+    }, PERSONAL_LAYER);
+    assert.equal(cube.data.name, '', 'an empty-name undo converges on remote peers');
+    assert.equal(nameTagValue, '');
+});
+
 test('video autoplay property patches persist and only reapply on transitions', async () => {
     const harness = createHarness();
     const video = makeEntity('autoplay-video', 'core:file', {
