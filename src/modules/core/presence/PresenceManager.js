@@ -238,12 +238,16 @@ export class PresenceManager {
     update() {
         if (!this.localPresence) return;
 
-        // Third-person self avatar glides after the player pose every frame
-        // (setPresence interpolates toward the target).
+        // The local third-person avatar is part of the camera/player rig, so
+        // apply its pose immediately. Remote avatars still interpolate their
+        // network updates in AvatarEntity.
         if (this.selfAvatar) {
             const pose = this.grid.modules.get('core.scene')?.api?.getPlayerPose?.();
             if (pose) {
-                this.selfAvatar.setPresence({ position: pose.position, rotation: pose.rotation });
+                this.selfAvatar.setPresence(
+                    { position: pose.position, rotation: pose.rotation },
+                    { immediate: true }
+                );
             }
         }
 

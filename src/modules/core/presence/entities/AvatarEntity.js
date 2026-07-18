@@ -290,7 +290,7 @@ export class AvatarEntity extends Entity {
         this.qualityIndicator.userData.metrics = metrics;
     }
 
-    setPresence(presence) {
+    setPresence(presence, { immediate = false } = {}) {
         // Presence broadcasts carry name/color on every tick; apply live
         // profile edits (both no-ops when unchanged).
         if (presence.name) this.setName(presence.name);
@@ -315,9 +315,18 @@ export class AvatarEntity extends Entity {
                 this.velocity.subVectors(this.targetPosition, this.previousTargetPosition);
                 this.velocity.divideScalar(timeDelta);
             }
+            if (immediate) {
+                this.position.copy(this.targetPosition);
+                this.previousTargetPosition.copy(this.targetPosition);
+                this.velocity.set(0, 0, 0);
+                this.mesh?.position.copy(this.position);
+            }
         }
         if (presence.rotation !== undefined) {
             this.targetRotation = presence.rotation.y || 0;
+            if (immediate && this.discGroup) {
+                this.discGroup.rotation.y = this.targetRotation;
+            }
         }
         if (presence.speaking !== undefined) {
             this.speaking = presence.speaking;
