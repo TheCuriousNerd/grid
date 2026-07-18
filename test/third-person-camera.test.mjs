@@ -152,6 +152,23 @@ test('Walk Mode anchors the third-person avatar at the grounded body root', () =
     assert.deepEqual(scene.camera.position.toArray(), [2, 1.7, 8]);
 });
 
+test('explicit third-person entry restores a visible distance from a zero transition origin', () => {
+    const { scene, storageWrites } = createHarness({ walkMode: true });
+    scene.api.setThirdPersonPositionOffset({ z: 0 }, { persist: false });
+
+    scene.api.setCameraMode('third');
+
+    assert.equal(scene.thirdPersonPositionOffset.z, DEFAULT_THIRD_PERSON_POSITION_OFFSET.z);
+    assert.deepEqual(scene.camera.position.toArray(), [2, 1.7, 8]);
+    assert.deepEqual(storageWrites, [
+        {
+            key: 'thirdPersonPositionOffset',
+            value: { ...DEFAULT_THIRD_PERSON_POSITION_OFFSET }
+        },
+        { key: 'cameraMode', value: 'third' }
+    ]);
+});
+
 test('wheel zoom and Ctrl-wheel height changes preserve the player anchor', () => {
     const { scene } = createHarness();
     scene.api.setCameraMode('third', { persist: false });
