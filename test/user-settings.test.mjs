@@ -54,6 +54,9 @@ test('getUserSettings upgrades missing defaults without replacing saved or unkno
     const settings = await fixture.manager.getUserSettings();
 
     assert.equal(settings.cameraFov, 92);
+    assert.equal(settings.cameraMode, 'first');
+    assert.deepEqual(settings.thirdPersonPositionOffset, { x: 0, y: 1.7, z: 4 });
+    assert.deepEqual(settings.thirdPersonRotationOffset, { x: 0, y: 0, z: 0 });
     assert.equal(settings.walkMode, false);
     assert.equal(settings.spawnImagesAndPdfsFlat, false);
     assert.equal(settings.allowCustomShaders, false);

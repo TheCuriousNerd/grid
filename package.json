@@ -22,6 +22,7 @@
         "test:spaces": "node --test test/space-saves.test.mjs test/permissions.test.mjs",
         "test:components": "node --test test/component-system.test.mjs test/component-update-order.test.mjs test/logic-components.test.mjs test/collider-walkable.test.mjs test/portal-spawn.test.mjs test/space-spawn-point.test.mjs test/space-users.test.mjs test/space-camera-effects.test.mjs test/scene-post-processing.test.mjs test/parent-attachment.test.mjs test/visual-components.test.mjs test/media-screen-component.test.mjs test/particle-effects.test.mjs test/material-surface-maps.test.mjs test/model-pipeline.test.mjs",
         "test:input": "node --test test/input-controller.test.mjs",
+        "test:camera": "node --test test/camera-fov.test.mjs test/third-person-camera.test.mjs",
         "test:profiles": "node --test test/profile-manager.test.mjs test/signed-chat.test.mjs",
         "test:templates": "node --test test/object-templates.test.mjs",
         "test:modules": "node --test test/module-manager.test.mjs",

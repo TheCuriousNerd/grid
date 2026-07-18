@@ -29,6 +29,14 @@ test('space spawn point captures the current camera pose in serializable degrees
         { x: 12.5, y: 3.25, z: -8 }
     );
     assert.ok(Math.abs(captured.yaw - 135) < 1e-9);
+    const thirdPersonCaptured = captureSceneCameraSpawnPoint({
+        camera,
+        api: { getPlayerPose: () => ({
+            position: { x: 2, y: 1, z: 4 },
+            rotation: { y: THREE.MathUtils.degToRad(-45) }
+        }) }
+    });
+    assert.deepEqual(thirdPersonCaptured, { x: 2, y: 1, z: 4, yaw: -45 });
     assert.equal(captureSceneCameraSpawnPoint({}), null);
 });
 
