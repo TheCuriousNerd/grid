@@ -1,4 +1,56 @@
 import { HELP_PAGES, getHelpPage } from './HelpContent.js';
+import { isHelpPageId } from './HelpRegistry.js';
+
+const MAX_HELP_TABS = 12;
+const MAX_HELP_HISTORY = 64;
+
+export function normalizeHelpWindowState(params = {}) {
+    const validId = (id) => id === 'home' || isHelpPageId(id);
+    const tabs = (Array.isArray(params?.tabs) ? params.tabs : [])
+        .slice(0, MAX_HELP_TABS)
+        .map((tab) => {
+            const source = Array.isArray(tab?.history) ? tab.history : [tab?.pageId];
+            const hasExplicitPos = tab?.pos !== null
+                && tab?.pos !== ''
+                && Number.isFinite(Number(tab?.pos));
+            const requestedPos = hasExplicitPos ? Math.trunc(Number(tab.pos)) : source.length - 1;
+            const sourcePos = Math.min(Math.max(0, requestedPos), Math.max(0, source.length - 1));
+
+            // Placed-window params can originate from a peer. Inspect only a
+            // small neighborhood around the current entry before filtering so
+            // a huge or sparse history cannot force unbounded renderer work.
+            const inspectStart = Math.max(0, sourcePos - (MAX_HELP_HISTORY - 1));
+            const inspectEnd = Math.min(source.length, sourcePos + MAX_HELP_HISTORY);
+            let entries = [];
+            for (let index = inspectStart; index < inspectEnd; index += 1) {
+                if (validId(source[index])) entries.push({ id: source[index], index });
+            }
+            if (!entries.length) return { history: ['home'], pos: 0 };
+
+            // Translate the persisted source index through invalid entries.
+            // If the current entry is invalid, use the nearest valid back
+            // entry, or the first forward entry when no back entry exists.
+            let pos = 0;
+            for (let index = 0; index < entries.length; index += 1) {
+                if (entries[index].index > sourcePos) break;
+                pos = index;
+            }
+
+            if (entries.length > MAX_HELP_HISTORY) {
+                const preferredStart = Math.max(0, pos - Math.floor((MAX_HELP_HISTORY - 1) / 2));
+                const start = Math.min(preferredStart, entries.length - MAX_HELP_HISTORY);
+                entries = entries.slice(start, start + MAX_HELP_HISTORY);
+                pos -= start;
+            }
+            return { history: entries.map((entry) => entry.id), pos };
+        });
+    if (!tabs.length) tabs.push({ history: ['home'], pos: 0 });
+
+    return {
+        tabs,
+        active: Math.min(Math.max(0, Math.trunc(Number(params?.active)) || 0), tabs.length - 1)
+    };
+}
 
 /**
  * HelpMenu - a window (H key, rebindable as 'toggleHelp') with in-app
@@ -14,9 +66,12 @@ import { HELP_PAGES, getHelpPage } from './HelpContent.js';
  * rebuilt after reload or adopted by peers.
  */
 export class HelpMenu {
-    constructor(grid, windowManager) {
+    constructor(grid, windowManager, helpRegistry = null) {
         this.grid = grid;
         this.windowManager = windowManager;
+        this.helpRegistry = helpRegistry;
+        this.roots = new Set();
+        this._pageTextCache = new WeakMap();
     }
 
     init() {
@@ -29,7 +84,15 @@ export class HelpMenu {
             input.api.on('toggleHelp', this._toggleHandler);
         }
 
-        this.windowManager?.registerKind?.('help', (params) => this._buildOptions(params));
+        this._disposeKind = this.windowManager?.registerKind?.(
+            'help',
+            (params) => this._buildOptions(params)
+        );
+
+        this._pagesChangedHandler = () => {
+            for (const root of this.roots) this._sync(root);
+        };
+        this.grid.modules.on?.('help:pages-changed', this._pagesChangedHandler);
     }
 
     destroy() {
@@ -38,6 +101,14 @@ export class HelpMenu {
             input.api.off('toggleHelp', this._toggleHandler);
             this._toggleHandler = null;
         }
+        if (this._pagesChangedHandler) {
+            this.grid.modules.off?.('help:pages-changed', this._pagesChangedHandler);
+            this._pagesChangedHandler = null;
+        }
+        this._disposeKind?.();
+        this._disposeKind = null;
+        for (const root of this.roots) this._disposePageView(root);
+        this.roots.clear();
         document.getElementById('help-menu-styles')?.remove();
     }
 
@@ -55,43 +126,86 @@ export class HelpMenu {
         const params = {};
         this.windowManager.create({
             ...this._buildOptions(params),
-            x: Math.max(20, Math.round(window.innerWidth / 2 - 290)),
+            x: Math.max(20, Math.round(window.innerWidth / 2 - 310)),
             y: 70,
             kind: 'help',
             params
         });
     }
 
+    openPage(pageId, { newTab = false } = {}) {
+        if (pageId !== 'home' && (!isHelpPageId(pageId) || !this._getPage(pageId))) return false;
+
+        const desktopWin = [...this.windowManager.windows].find(
+            (win) => win.kind === 'help' && !win.entityId
+        );
+        if (desktopWin) {
+            if (desktopWin.minimized) desktopWin.activate();
+            const root = desktopWin.body?.querySelector?.('.help-body');
+            if (root?._help) {
+                return newTab
+                    ? this._openTab(root, pageId)
+                    : this._navigate(root, pageId);
+            }
+        }
+
+        const params = {
+            tabs: [{ pageId, history: [pageId], pos: 0 }],
+            active: 0
+        };
+        this.windowManager.create({
+            ...this._buildOptions(params),
+            x: Math.max(20, Math.round(window.innerWidth / 2 - 310)),
+            y: 70,
+            kind: 'help',
+            params
+        });
+        return true;
+    }
+
+    _getPage(pageId) {
+        return this.helpRegistry?.getPage(pageId) || getHelpPage(pageId);
+    }
+
+    _listPages() {
+        return this.helpRegistry?.listPages() || HELP_PAGES;
+    }
+
     // Window-kind builder: returns create() options with the help browser.
     _buildOptions(params = {}) {
+        const paramsRef = params && typeof params === 'object' && !Array.isArray(params)
+            ? params
+            : {};
         const root = document.createElement('div');
         root.className = 'help-body';
 
         // Each tab is { history: [pageId, ...], pos } — its own back/forward
         // stack. Accepts the older { pageId } param shape from persisted
         // windows as a single-entry history.
-        const validId = (id) => id === 'home' || !!getHelpPage(id);
-        const tabs = (Array.isArray(params?.tabs) ? params.tabs : []).map((t) => {
-            const history = (Array.isArray(t?.history) ? t.history : [t?.pageId]).filter(validId);
-            if (!history.length) history.push('home');
-            const pos = Math.min(Math.max(0, t?.pos ?? history.length - 1), history.length - 1);
-            return { history, pos };
-        });
-        if (!tabs.length) tabs.push({ history: ['home'], pos: 0 });
+        const state = normalizeHelpWindowState(paramsRef);
 
         root._help = {
-            tabs,
-            active: Math.min(Math.max(0, params?.active ?? 0), tabs.length - 1),
+            ...state,
             query: ''
         };
         // Kept in sync with the tab state so a window placed into the world
         // (or reloaded from persistence) reopens on the same pages.
-        root._paramsRef = params;
+        root._paramsRef = paramsRef;
+        this.roots.add(root);
 
         this._buildFrame(root);
         this._sync(root);
 
-        return { title: 'Help', content: root, width: 580, height: 540 };
+        return {
+            title: 'Help',
+            content: root,
+            width: 620,
+            height: 580,
+            onDispose: () => {
+                this._disposePageView(root);
+                this.roots.delete(root);
+            }
+        };
     }
 
     // Static frame: toolbar (home + search), tab strip, page area.
@@ -151,6 +265,9 @@ export class HelpMenu {
 
         const page = document.createElement('div');
         page.className = 'help-page';
+        const handleLink = (event) => this._handlePageLink(root, event);
+        page.addEventListener('click', handleLink);
+        page.addEventListener('auxclick', handleLink);
 
         // Mouse back/forward buttons navigate the active tab, like a browser.
         root.addEventListener('mouseup', (e) => {
@@ -194,14 +311,17 @@ export class HelpMenu {
 
     // Navigating drops any forward entries, like a browser.
     _navigate(root, pageId) {
+        if (pageId !== 'home' && !isHelpPageId(pageId)) return false;
         const tab = root._help.tabs[root._help.active];
         if (tab.history[tab.pos] !== pageId) {
             tab.history = tab.history.slice(0, tab.pos + 1);
             tab.history.push(pageId);
+            if (tab.history.length > MAX_HELP_HISTORY) tab.history.shift();
             tab.pos = tab.history.length - 1;
         }
         this._clearQuery(root);
         this._sync(root);
+        return true;
     }
 
     _back(root) {
@@ -221,10 +341,19 @@ export class HelpMenu {
     }
 
     _openTab(root, pageId) {
+        if (pageId !== 'home' && !isHelpPageId(pageId)) return false;
+        if (root._help.tabs.length >= MAX_HELP_TABS) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                `Help supports up to ${MAX_HELP_TABS} open tabs`,
+                2500
+            );
+            return false;
+        }
         root._help.tabs.push({ history: [pageId], pos: 0 });
         root._help.active = root._help.tabs.length - 1;
         this._clearQuery(root);
         this._sync(root);
+        return true;
     }
 
     _closeTab(root, index) {
@@ -285,8 +414,44 @@ export class HelpMenu {
 
     _pageTitle(pageId) {
         if (pageId === 'home') return 'Home';
-        const page = getHelpPage(pageId);
-        return page ? `${page.icon} ${page.title}` : pageId;
+        const page = this._getPage(pageId);
+        return page ? `${page.icon} ${page.title}` : `Unavailable: ${pageId}`;
+    }
+
+    _helpLinkTarget(target) {
+        const link = target?.closest?.('a, [data-help-page]');
+        if (!link) return null;
+
+        const explicit = link.getAttribute?.('data-help-page') || link.dataset?.helpPage;
+        if (explicit) return isHelpPageId(explicit) || explicit === 'home' ? explicit : null;
+
+        const href = link.getAttribute?.('href') || '';
+        if (!href.startsWith('#help/')) return null;
+        try {
+            const pageId = decodeURIComponent(href.slice('#help/'.length));
+            return isHelpPageId(pageId) || pageId === 'home' ? pageId : null;
+        } catch {
+            return null;
+        }
+    }
+
+    _handlePageLink(root, event) {
+        if (event.type === 'auxclick' && event.button !== 1) return false;
+        if (event.type === 'click' && event.button !== 0) return false;
+
+        const pageId = this._helpLinkTarget(event.target);
+        if (!pageId) return false;
+
+        event.preventDefault?.();
+        event.stopPropagation?.();
+        const openInNewTab = event.button === 1
+            || event.metaKey
+            || event.ctrlKey
+            || event.shiftKey
+            || event.target?.closest?.('a')?.target === '_blank';
+        return openInNewTab
+            ? this._openTab(root, pageId)
+            : this._navigate(root, pageId);
     }
 
     // --- Page rendering ---
@@ -294,6 +459,7 @@ export class HelpMenu {
     _renderPage(root) {
         const { page } = root._els;
         const state = root._help;
+        this._disposePageView(root);
         page.innerHTML = '';
         page.scrollTop = 0;
 
@@ -310,9 +476,9 @@ export class HelpMenu {
             return;
         }
 
-        const pageDef = getHelpPage(pageId);
+        const pageDef = this._getPage(pageId);
         if (!pageDef) {
-            page.innerHTML = '<div class="help-empty">Page not found</div>';
+            this._renderUnavailable(root, pageId);
             return;
         }
 
@@ -324,14 +490,136 @@ export class HelpMenu {
         heading.textContent = `${pageDef.icon} ${pageDef.title}`;
         article.appendChild(heading);
 
+        const meta = document.createElement('div');
+        meta.className = 'help-page-meta';
+        meta.textContent = pageDef.owner && pageDef.owner !== 'core.ui'
+            ? `${pageDef.section} · Provided by ${pageDef.owner}`
+            : pageDef.section;
+        article.appendChild(meta);
+
         if (pageDef.build) {
-            article.appendChild(pageDef.build(this.grid));
+            this._renderBuiltPage(root, article, pageDef);
         } else {
             const bodyEl = document.createElement('div');
             bodyEl.innerHTML = pageDef.html;
             article.appendChild(bodyEl);
         }
+        this._renderRelated(article, pageDef);
         page.appendChild(article);
+    }
+
+    _renderBuiltPage(root, article, pageDef) {
+        const controller = new AbortController();
+        let dispose = null;
+        root._pageView = {
+            controller,
+            dispose: () => dispose?.()
+        };
+
+        let building = true;
+        const navigate = (pageId, options = {}) => {
+            const run = () => options.newTab
+                ? this._openTab(root, pageId)
+                : this._navigate(root, pageId);
+            // A builder may prepare an initial destination, but re-entering the
+            // renderer before that builder returns would append stale content.
+            if (building) {
+                queueMicrotask(() => {
+                    if (!controller.signal.aborted) run();
+                });
+                return true;
+            }
+            return run();
+        };
+
+        const context = Object.freeze({
+            pageId: pageDef.id,
+            signal: controller.signal,
+            navigate,
+            openTab: (pageId) => navigate(pageId, { newTab: true }),
+            createLink: (pageId, label = pageId) => {
+                const link = document.createElement('a');
+                link.href = `#help/${encodeURIComponent(pageId)}`;
+                link.textContent = label;
+                return link;
+            }
+        });
+
+        try {
+            const result = pageDef.build(context);
+            building = false;
+            if (typeof result?.dispose === 'function') dispose = result.dispose;
+            if (result?.then) {
+                // Observe an accidentally async builder so a later rejection
+                // cannot escape as an unhandled renderer error. The page still
+                // fails immediately because its DOM must be available now.
+                void Promise.resolve(result).catch(() => {});
+                throw new TypeError('Help page builders must return synchronously');
+            }
+            const content = result?.content || result;
+            if (!content?.nodeType) {
+                throw new TypeError('Help page builders must return a DOM node or { content, dispose }');
+            }
+            article.appendChild(content);
+        } catch (error) {
+            this._disposePageView(root);
+            console.error(`[Help] Could not render page '${pageDef.id}':`, error);
+            const failure = document.createElement('div');
+            failure.className = 'help-page-error';
+            failure.textContent = `This page could not be rendered: ${error?.message || error}`;
+            article.appendChild(failure);
+        } finally {
+            building = false;
+        }
+    }
+
+    _disposePageView(root) {
+        if (!root?._pageView) return;
+        const view = root._pageView;
+        root._pageView = null;
+        view.controller?.abort?.();
+        try {
+            view.dispose?.();
+        } catch (error) {
+            console.error('[Help] Error disposing page view:', error);
+        }
+    }
+
+    _renderUnavailable(root, pageId) {
+        const empty = document.createElement('div');
+        empty.className = 'help-empty';
+
+        const title = document.createElement('strong');
+        title.textContent = 'Page unavailable';
+        const detail = document.createElement('p');
+        detail.textContent = pageId
+            ? `“${pageId}” is not registered. Its module may be unloaded or not installed.`
+            : 'This Help page is not registered.';
+        const home = document.createElement('a');
+        home.href = '#help/home';
+        home.textContent = 'Return to Help home';
+        empty.append(title, detail, home);
+        root._els.page.appendChild(empty);
+    }
+
+    _renderRelated(article, pageDef) {
+        const relatedPages = (pageDef.related || [])
+            .map((id) => this._getPage(id))
+            .filter(Boolean);
+        if (!relatedPages.length) return;
+
+        const section = document.createElement('nav');
+        section.className = 'help-related';
+        const heading = document.createElement('h3');
+        heading.textContent = 'Related topics';
+        section.appendChild(heading);
+        for (const related of relatedPages) {
+            const link = document.createElement('a');
+            link.href = `#help/${encodeURIComponent(related.id)}`;
+            link.textContent = `${related.icon} ${related.title}`;
+            section.appendChild(link);
+        }
+        article.appendChild(section);
     }
 
     _renderHome(root) {
@@ -341,51 +629,77 @@ export class HelpMenu {
         hero.className = 'help-hero';
         hero.innerHTML = `
             <h2>Welcome to Grid</h2>
-            <p>A local-first 3D spatial computing environment. Pick a topic below, use the search box,
-            or open extra tabs with <strong>+</strong> to keep several pages handy.</p>
+            <p>Grid's built-in manual and module documentation live together here. Pick a topic,
+            follow links between pages, search the whole manual, or use <strong>+</strong> to keep
+            several pages handy.</p>
         `;
         page.appendChild(hero);
 
-        const topics = document.createElement('div');
-        topics.className = 'help-topic-grid';
-        for (const p of HELP_PAGES) {
-            const card = document.createElement('button');
-            card.className = 'help-topic-card';
-            card.title = 'Open · middle-click for a new tab';
-
-            const icon = document.createElement('span');
-            icon.className = 'help-topic-icon';
-            icon.textContent = p.icon;
-            const name = document.createElement('span');
-            name.className = 'help-topic-name';
-            name.textContent = p.title;
-            const blurb = document.createElement('span');
-            blurb.className = 'help-topic-blurb';
-            blurb.textContent = p.blurb;
-
-            card.append(icon, name, blurb);
-            card.onclick = () => this._navigate(root, p.id);
-            card.onauxclick = (e) => {
-                if (e.button === 1) this._openTab(root, p.id);
-            };
-            topics.appendChild(card);
+        const groups = new Map();
+        for (const pageDef of this._listPages()) {
+            if (pageDef.listed === false) continue;
+            if (!groups.has(pageDef.section)) groups.set(pageDef.section, []);
+            groups.get(pageDef.section).push(pageDef);
         }
-        page.appendChild(topics);
+
+        for (const [sectionName, pages] of groups) {
+            const section = document.createElement('section');
+            section.className = 'help-topic-section';
+            const heading = document.createElement('h3');
+            heading.textContent = sectionName;
+            const topics = document.createElement('div');
+            topics.className = 'help-topic-grid';
+
+            for (const pageDef of pages) {
+                const card = document.createElement('button');
+                card.className = 'help-topic-card';
+                card.title = 'Open · middle-click for a new tab';
+
+                const icon = document.createElement('span');
+                icon.className = 'help-topic-icon';
+                icon.textContent = pageDef.icon;
+                const name = document.createElement('span');
+                name.className = 'help-topic-name';
+                name.textContent = pageDef.title;
+                const blurb = document.createElement('span');
+                blurb.className = 'help-topic-blurb';
+                blurb.textContent = pageDef.blurb;
+
+                card.append(icon, name, blurb);
+                if (pageDef.owner && pageDef.owner !== 'core.ui') {
+                    const owner = document.createElement('span');
+                    owner.className = 'help-topic-owner';
+                    owner.textContent = pageDef.owner;
+                    card.appendChild(owner);
+                }
+                card.onclick = () => this._navigate(root, pageDef.id);
+                card.onauxclick = (event) => {
+                    if (event.button === 1) this._openTab(root, pageDef.id);
+                };
+                topics.appendChild(card);
+            }
+            section.append(heading, topics);
+            page.appendChild(section);
+        }
     }
 
     // --- Search ---
 
     _pageText(pageDef) {
-        if (pageDef._text == null) {
-            if (pageDef.html) {
+        if (!this._pageTextCache.has(pageDef)) {
+            let text;
+            if (pageDef.searchText) {
+                text = pageDef.searchText.replace(/\s+/g, ' ').trim();
+            } else if (pageDef.html) {
                 const tmp = document.createElement('div');
                 tmp.innerHTML = pageDef.html;
-                pageDef._text = tmp.textContent.replace(/\s+/g, ' ').trim();
+                text = tmp.textContent.replace(/\s+/g, ' ').trim();
             } else {
-                pageDef._text = (pageDef.searchText || pageDef.blurb || '').replace(/\s+/g, ' ').trim();
+                text = (pageDef.blurb || '').replace(/\s+/g, ' ').trim();
             }
+            this._pageTextCache.set(pageDef, text);
         }
-        return pageDef._text;
+        return this._pageTextCache.get(pageDef);
     }
 
     _search(query) {
@@ -393,7 +707,7 @@ export class HelpMenu {
         if (!q) return [];
 
         const results = [];
-        for (const pageDef of HELP_PAGES) {
+        for (const pageDef of this._listPages()) {
             const text = this._pageText(pageDef);
             const inTitle = pageDef.title.toLowerCase().includes(q);
             const inKeywords = (pageDef.keywords || []).some((k) => k.includes(q));
@@ -407,7 +721,11 @@ export class HelpMenu {
                 text
             });
         }
-        return results.sort((a, b) => a.score - b.score);
+        return results.sort((a, b) =>
+            a.score - b.score
+            || a.page.order - b.page.order
+            || a.page.title.localeCompare(b.page.title)
+        );
     }
 
     _renderSearchResults(root, query) {
@@ -631,6 +949,14 @@ export class HelpMenu {
                 color: rgba(255,255,255,0.6);
                 line-height: 1.5;
             }
+            .help-topic-section { margin-top: 14px; }
+            .help-topic-section > h3 {
+                margin: 0 0 7px;
+                color: rgba(255,255,255,0.45);
+                font-size: 10px;
+                letter-spacing: 1.1px;
+                text-transform: uppercase;
+            }
             .help-topic-grid {
                 display: grid;
                 grid-template-columns: repeat(auto-fill, minmax(160px, 1fr));
@@ -664,12 +990,27 @@ export class HelpMenu {
                 color: rgba(255,255,255,0.5);
                 line-height: 1.4;
             }
+            .help-topic-owner {
+                align-self: flex-start;
+                margin-top: 3px;
+                padding: 2px 5px;
+                border-radius: 4px;
+                background: rgba(99,102,241,0.16);
+                color: #c7d2fe;
+                font-size: 9px;
+                line-height: 1.2;
+            }
 
             /* Article */
             .help-page-title {
-                margin: 2px 0 10px 0;
+                margin: 2px 0 2px 0;
                 font-size: 17px;
                 color: #fff;
+            }
+            .help-page-meta {
+                margin-bottom: 12px;
+                color: rgba(255,255,255,0.38);
+                font-size: 10px;
             }
             .help-article {
                 font-size: 13px;
@@ -710,6 +1051,13 @@ export class HelpMenu {
             }
             .help-article strong { color: #fff; }
             .help-article em { color: #c7d2fe; font-style: normal; }
+            .help-article a, .help-empty a {
+                color: #a5b4fc;
+                text-decoration: underline;
+                text-underline-offset: 2px;
+                cursor: pointer;
+            }
+            .help-article a:hover, .help-empty a:hover { color: #fff; }
             .help-note {
                 background: rgba(99,102,241,0.1);
                 border-left: 3px solid rgba(99,102,241,0.6);
@@ -730,6 +1078,34 @@ export class HelpMenu {
                 vertical-align: top;
             }
             .help-keys-cell { white-space: nowrap; width: 1%; }
+            .help-related {
+                display: flex;
+                flex-wrap: wrap;
+                gap: 6px;
+                margin-top: 18px;
+                padding-top: 10px;
+                border-top: 1px solid rgba(255,255,255,0.08);
+            }
+            .help-related h3 {
+                flex: 0 0 100%;
+                margin: 0;
+            }
+            .help-related a {
+                display: inline-flex;
+                padding: 4px 7px;
+                border: 1px solid rgba(99,102,241,0.25);
+                border-radius: 5px;
+                background: rgba(99,102,241,0.1);
+                font-size: 11px;
+                text-decoration: none;
+            }
+            .help-page-error {
+                padding: 10px;
+                border-left: 3px solid #ef4444;
+                border-radius: 0 6px 6px 0;
+                background: rgba(239,68,68,0.1);
+                color: #fecaca;
+            }
 
             /* Search results */
             .help-search-header {
@@ -789,6 +1165,12 @@ export class HelpMenu {
                 text-align: center;
                 padding: 20px;
             }
+            .help-empty strong {
+                display: block;
+                color: rgba(255,255,255,0.8);
+                font-size: 14px;
+            }
+            .help-empty p { margin: 8px 0 12px; }
         `;
         document.head.appendChild(style);
     }

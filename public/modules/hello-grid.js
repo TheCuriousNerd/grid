@@ -14,8 +14,8 @@ export const manifest = {
     id: 'ext.hello-grid',
     name: 'Hello Grid',
     version: '1.0.0',
-    description: 'Demo module: spawns a spinning cube ring, hooks entity spawns',
-    dependencies: ['core.entities', 'core.scene'],
+    description: 'Demo module: spawns a spinning cube ring, hooks entities, and adds Help pages',
+    dependencies: ['core.entities', 'core.scene', 'core.ui'],
 };
 
 export default {
@@ -23,7 +23,29 @@ export default {
         this.grid = grid;
         this.spawnedIds = new Set();
 
-        grid.modules.get('core.ui')?.api?.showNotification?.('Hello Grid module loaded!', 3000);
+        const ui = grid.modules.get('core.ui')?.api;
+        ui?.showNotification?.('Hello Grid module loaded!', 3000);
+
+        // Help is an owner-aware registry, just like other extension points.
+        // Static HTML may link to any registered page with #help/<page-id>.
+        // Track the disposer so the page disappears on reload/uninstall.
+        ctx.use(ui?.registerHelpPage?.({
+            id: `${grid.moduleId}:manual`,
+            icon: '👋',
+            title: 'Hello Grid Module',
+            blurb: 'Use the sample module and its spinning cube command.',
+            section: 'Extensions',
+            order: 1000,
+            keywords: ['hello', 'sample', 'cube ring', 'module'],
+            related: ['extensions', 'objects', 'console'],
+            html: `
+                <p>This page was registered by <code>ext.hello-grid</code>. Run
+                <code>hello</code> in the Console to spawn six cubes in a ring.</p>
+                <p>The ring uses ordinary <a href="#help/objects">world objects</a>, while the command and
+                page follow the <a href="#help/extensions">module lifecycle</a>. Reload or uninstall the
+                module to see its owned objects and documentation clean up together.</p>
+            `
+        }, { owner: grid.moduleId }));
 
         // A hook: keep every spawned entity above the ground plane. Other
         // modules' spawns pass through here — return a modified data

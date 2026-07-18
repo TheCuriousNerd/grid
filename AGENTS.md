@@ -32,6 +32,7 @@ npm run test:console    # Console manager lifecycle
 npm run test:minimap    # Minimap and Space Map
 npm run test:widgets    # Widget manager and FPS widget
 npm run test:windows    # Managed windows
+npm run test:help       # Help registry, module pages, and wiki navigation
 npm run test:objects    # Objects menu/world editing paths
 npm run test:files      # File manager
 npm run test:storage    # Large files, Electron references, blob GC
@@ -160,7 +161,7 @@ Every new or changed module must survive its own reload and reloads of its depen
 7. Shared registries must tag registrations by owner, purge unloaded owners,
    and carry foreign registrations across their own reload. Entity types,
    component/behavior definitions, commands, keybindings, network listeners,
-   window kinds, and widget kinds already use this pattern.
+   window kinds, widget kinds, and Help pages already use this pattern.
 8. Never make an irreversible global patch. Store and restore the original value on unload.
 
 The manager serializes lifecycle work at frame boundaries, rolls back failed reloads, validates manifest dependencies, and disables a module after five consecutive `onUpdate` failures. Lifecycle events include `module:loaded`, `module:before-unload`, `module:unloaded`, `module:reloaded`, `module:enabled`, `module:disabled`, `module:error`, and `modules:ready`.
@@ -242,6 +243,14 @@ Preserve these CSS3D invariants introduced with the in-space viewer work:
 
 `WorldInteractions` owns object selection, box selection, move/rotate/free-transform, snapping, copy/paste transforms, align/distribute, duplicate, undo/redo, properties, context menus, and file opening. Extend the existing interaction state machines instead of adding competing global input handlers.
 
+The Help window is a registry-backed manual. External modules register stable,
+owner-namespaced pages with `core.ui.api.registerHelpPage(page, {
+owner: grid.moduleId })`, pass the disposer to `ctx.use()`, and link between
+pages with `#help/<page-id>`. Page builders receive a narrow navigation/view
+context rather than core.ui's scoped grid and must return fresh DOM. Foreign
+pages survive a core.ui reload, disappear on owner unload, and may remain in a
+Help tab history as an unavailable page until their module returns.
+
 ## Files, Media, Models, and PDF
 
 File entities synchronize metadata manifests; bytes are keyed by SHA-256, stored locally, transferred in chunks, verified, and re-seeded by downloaders. Never embed large file bytes in entity snapshots.
@@ -306,6 +315,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Entity/world interaction | Spawn, persist/reload, select/raycast, transform, undo/redo, delete/restore |
 | Managed window | Desktop drag/resize/scroll, place in 3D, wheel, resize, retract, persistence reload |
 | Managed widget | `npm run test:widgets`; dock/free drag, movement lock, persistence, UI reload |
+| Help/manual page | `npm run test:help`; links/history/search, owner unload, UI reload, placed-window restore |
 | Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, cleanup |
 | Components/templates/VFX | `npm run test:components` and/or `npm run test:templates`; edit, persist/reload, duplicate, sync, cleanup |
 | PDF or Electron loading | `npm run build`; packaged/static HTTP path; real image-bearing PDF and fallback |

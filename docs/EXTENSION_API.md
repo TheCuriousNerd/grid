@@ -167,6 +167,59 @@ desktop window has Grid's world-placement privacy toggle. A producer may set
 serialization boundary belong to `WindowManager`, not the module. Placement
 privacy cannot change while a window is in 3D; retract it before toggling.
 
+### Help manual pages
+
+External modules can add searchable pages to the built-in Help manual. Use a
+stable, owner-namespaced id, pass the module owner, and give the returned
+disposer to `ctx.use()`:
+
+```javascript
+const ui = grid.modules.get('core.ui')?.api;
+const pageId = `${grid.moduleId}:manual`;
+
+ctx.use(ui.registerHelpPage({
+  id: pageId,
+  icon: '🌦️',
+  title: 'Weather Module',
+  blurb: 'Read forecasts and place weather displays.',
+  section: 'Extensions',
+  order: 1000,
+  keywords: ['weather', 'forecast'],
+  related: ['objects', 'widgets'],
+  html: `
+    <p>Weather displays behave like other
+      <a href="#help/objects">world objects</a>.
+    </p>
+  `
+}, { owner: grid.moduleId }));
+
+ui.openHelpPage(pageId);             // current Help tab, or a new Help window
+ui.openHelpPage(pageId, { newTab: true });
+```
+
+`registerHelpPage()` accepts exactly one of `html` or `build`. Common metadata is
+`icon`, `blurb`, `section`, `order`, `keywords`, `related`, and `listed`;
+`listed: false` keeps a linked subpage off the Home index while leaving it
+searchable. Normal links to `#help/<page-id>` navigate inside Help. Middle-click,
+Cmd/Ctrl-click, Shift-click, or `target="_blank"` opens another Help tab. Links
+may target a temporarily missing module page; Help preserves that id and makes
+the page available again if its owner is reinstalled.
+
+A `build` function must synchronously return a fresh DOM node or
+`{ content, dispose }`. It receives only a narrow
+`{ pageId, signal, navigate, openTab, createLink }` context, not `core.ui`'s
+scoped `grid`; close over your own module-scoped `grid` when needed. Supply
+`searchText` because Help never executes builders to populate its search index.
+Abort work when `signal` fires, and use `dispose` for listeners or resources tied
+to that rendered view.
+
+Page HTML is trusted, unsanitized renderer markup. External modules already run
+as trusted renderer JavaScript, but page authors must still put user, file, or
+network text into DOM with `textContent` rather than interpolating it into
+`html`. Definitions are runtime-only; placed Help windows persist only bounded
+page-id histories. Foreign pages survive a `core.ui` reload and are purged when
+their owner unloads.
+
 ### Current lifecycle hooks
 
 - `onLoad(grid, ctx)`
