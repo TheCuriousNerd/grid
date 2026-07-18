@@ -292,6 +292,89 @@ test('a locked placed-window title bar reaches the entity drag funnel without st
     interactions.destroy();
 });
 
+test('a placed-window title bar forwards right click to the entity context menu', (t) => {
+    const { document, grid, manager } = createHarness(t);
+    const win = manager.create({
+        title: 'Placed panel',
+        content: document.createElement('div')
+    });
+    win.entityId = 'placed-window-anchor';
+    let payload = null;
+    grid.modules.on('entity:rightclicked', (event) => { payload = event; });
+    let prevented = 0;
+    let stopped = 0;
+
+    win.header.dispatch('contextmenu', {
+        clientX: 180,
+        clientY: 95,
+        target: win.titleEl,
+        preventDefault: () => { prevented++; },
+        stopPropagation: () => { stopped++; }
+    });
+
+    assert.equal(prevented, 1);
+    assert.equal(stopped, 1);
+    assert.deepEqual(payload, {
+        entityId: 'placed-window-anchor',
+        screenX: 180,
+        screenY: 95,
+        source: 'placed-window'
+    });
+});
+
+test('placing a tall window keeps its title bar framed in the camera view', async (t) => {
+    const { grid, manager } = createHarness(t);
+    const win = manager.create({ title: 'Objects' });
+    win.el.getBoundingClientRect = () => ({ width: 680, height: 700 });
+
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9);
+    camera.position.set(0, 2, 5);
+    camera.lookAt(0, 2, 0);
+    camera.updateMatrixWorld(true);
+    let spawnedData = null;
+    const anchor = {
+        id: 'tall-window-anchor',
+        data: {},
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    grid.modules.get = (id) => {
+        if (id === 'core.scene') return { camera };
+        if (id === 'core.entities') {
+            return {
+                api: {
+                    spawn: async (_type, data) => {
+                        spawnedData = data;
+                        anchor.position.set(data.position.x, data.position.y, data.position.z);
+                        return anchor;
+                    }
+                }
+            };
+        }
+        if (id === 'core.spaces') return { api: { getActiveEntityIds: () => null } };
+        return null;
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= { add() {}, remove() {} };
+    };
+
+    await win.toggle3D();
+
+    const distance = camera.position.distanceTo(new THREE.Vector3(
+        spawnedData.position.x,
+        spawnedData.position.y,
+        spawnedData.position.z
+    ));
+    const halfVisibleHeight = distance * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+    assert.ok(distance > 3.5, 'a tall window is placed farther away than the fixed legacy distance');
+    assert.ok(
+        halfVisibleHeight > spawnedData.height * WINDOW_WORLD_SCALE / 2,
+        'the full window height begins inside the vertical camera frustum'
+    );
+});
+
 test('managed world surfaces follow Three.js anchors and clean up idempotently', (t) => {
     const { document, manager } = createHarness(t);
     // CSS3DRenderer itself needs a full browser DOM. The surface contract is
