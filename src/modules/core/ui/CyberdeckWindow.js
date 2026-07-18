@@ -7,7 +7,13 @@ import {
 import {
     DEFAULT_CAMERA_FOV,
     MIN_CAMERA_FOV,
-    MAX_CAMERA_FOV
+    MAX_CAMERA_FOV,
+    DEFAULT_THIRD_PERSON_POSITION_OFFSET,
+    DEFAULT_THIRD_PERSON_ROTATION_OFFSET,
+    MIN_THIRD_PERSON_DISTANCE,
+    MAX_THIRD_PERSON_DISTANCE,
+    MAX_THIRD_PERSON_POSITION_OFFSET,
+    MAX_THIRD_PERSON_ROTATION_OFFSET
 } from '../scene/index.js';
 
 export const MODULE_MIME = 'application/x-grid-module';
@@ -110,6 +116,10 @@ export class CyberdeckWindow {
         for (const event of ['camera:mode-changed', 'camera:fov-changed']) {
             this.grid.modules.on(event, () => this._refreshAll());
         }
+        this.grid.modules.on(
+            'camera:third-person-offsets-changed',
+            (offsets) => this._syncThirdPersonOffsetControls(offsets)
+        );
         // Walk Mode has a focused in-place sync so every desktop/placed copy
         // updates even when another control in that window currently has focus
         // (the general refresh deliberately skips roots with active inputs).
@@ -1036,10 +1046,13 @@ export class CyberdeckWindow {
         fovLine.append(fovSlider, resetFov);
         fovControls.append(fovHeader, fovLine);
         camRow.appendChild(fovControls);
+        camRow.appendChild(this._buildThirdPersonOffsetControls(sceneApi));
 
         const camHint = document.createElement('div');
         camHint.className = 'cyb-hint';
-        camHint.textContent = 'Third person shows your own avatar disc ahead of the camera. ' +
+        camHint.textContent = 'Third person keeps your avatar at your player position. Scroll over ' +
+            'the world to move the camera closer or farther away; hold Ctrl while scrolling to ' +
+            'raise or lower it. ' +
             'Walk Mode adds gravity: press your Jump/Fly Up key once to jump, or double-press ' +
             'it to switch between Walk and Fly (Space by default). FOV changes how wide the ' +
             'world appears.';
@@ -1047,6 +1060,122 @@ export class CyberdeckWindow {
         form.appendChild(camRow);
 
         pane.appendChild(form);
+    }
+
+    _buildThirdPersonOffsetControls(
+        sceneApi = this.grid.modules.get('core.scene')?.api
+    ) {
+        const offsets = sceneApi?.getThirdPersonOffsets?.() || {
+            position: DEFAULT_THIRD_PERSON_POSITION_OFFSET,
+            rotation: DEFAULT_THIRD_PERSON_ROTATION_OFFSET
+        };
+        const section = document.createElement('div');
+        section.className = 'cyb-third-person-offsets';
+
+        const header = document.createElement('div');
+        header.className = 'cyb-third-person-offset-header';
+        const title = document.createElement('span');
+        title.className = 'cyb-fov-label';
+        title.textContent = 'Third-person camera offsets';
+        const reset = document.createElement('button');
+        reset.type = 'button';
+        reset.className = 'cyb-btn cyb-btn-small';
+        reset.textContent = '↺ Reset';
+        reset.title = 'Reset third-person position and rotation offsets';
+        reset.disabled = typeof sceneApi?.resetThirdPersonOffsets !== 'function';
+        reset.onclick = () => this.grid.modules.get('core.scene')?.api
+            ?.resetThirdPersonOffsets?.();
+        header.append(title, reset);
+        section.appendChild(header);
+
+        const buildGroup = (group, label, values) => {
+            const wrapper = document.createElement('div');
+            wrapper.className = 'cyb-third-person-offset-group';
+            const groupLabel = document.createElement('span');
+            groupLabel.className = 'cyb-third-person-offset-label';
+            groupLabel.textContent = label;
+            wrapper.appendChild(groupLabel);
+
+            const grid = document.createElement('div');
+            grid.className = 'cyb-third-person-offset-grid';
+            for (const axis of ['x', 'y', 'z']) {
+                const field = document.createElement('label');
+                field.className = 'cyb-third-person-axis';
+                const axisLabel = document.createElement('span');
+                axisLabel.textContent = axis.toUpperCase();
+                const input = document.createElement('input');
+                input.type = 'number';
+                input.className = 'cyb-input cyb-third-person-offset-input';
+                input.dataset.offsetGroup = group;
+                input.dataset.offsetAxis = axis;
+                input.value = String(values?.[axis] ?? 0);
+                input.step = group === 'position' ? '0.1' : '1';
+                input.min = String(group === 'position' && axis === 'z'
+                    ? MIN_THIRD_PERSON_DISTANCE
+                    : group === 'position'
+                        ? -MAX_THIRD_PERSON_POSITION_OFFSET
+                        : -MAX_THIRD_PERSON_ROTATION_OFFSET);
+                input.max = String(group === 'position' && axis === 'z'
+                    ? MAX_THIRD_PERSON_DISTANCE
+                    : group === 'position'
+                        ? MAX_THIRD_PERSON_POSITION_OFFSET
+                        : MAX_THIRD_PERSON_ROTATION_OFFSET);
+                input.setAttribute(
+                    'aria-label',
+                    `Third person ${group} ${axis.toUpperCase()} offset`
+                );
+
+                let lastPersistedValue = input.value;
+                const apply = (persist) => {
+                    if (input.value.trim() === '') return;
+                    if (persist && input.value === lastPersistedValue) return;
+                    const numeric = Number(input.value);
+                    if (!Number.isFinite(numeric)) return;
+                    const liveApi = this.grid.modules.get('core.scene')?.api;
+                    const current = liveApi?.getThirdPersonOffsets?.()?.[group]
+                        || values
+                        || {};
+                    const next = { ...current, [axis]: numeric };
+                    const result = group === 'position'
+                        ? liveApi?.setThirdPersonPositionOffset?.(next, { persist })
+                        : liveApi?.setThirdPersonRotationOffset?.(next, { persist });
+                    if (result) {
+                        input.value = String(result[axis]);
+                        if (persist) lastPersistedValue = input.value;
+                    }
+                };
+                input.addEventListener('input', () => apply(false));
+                input.addEventListener('change', () => apply(true));
+                input.addEventListener('blur', () => apply(true));
+                input.addEventListener('keydown', (event) => {
+                    event.stopPropagation();
+                    if (event.key === 'Enter') input.blur();
+                });
+                field.append(axisLabel, input);
+                grid.appendChild(field);
+            }
+            wrapper.appendChild(grid);
+            return wrapper;
+        };
+
+        section.append(
+            buildGroup('position', 'Position', offsets.position),
+            buildGroup('rotation', 'Rotation (degrees)', offsets.rotation)
+        );
+        return section;
+    }
+
+    _syncThirdPersonOffsetControls(offsets = undefined) {
+        const current = offsets || this.grid.modules.get('core.scene')?.api
+            ?.getThirdPersonOffsets?.();
+        if (!current) return;
+        for (const input of document.querySelectorAll?.('.cyb-third-person-offset-input') || []) {
+            if (document.activeElement === input) continue;
+            const group = input.dataset?.offsetGroup;
+            const axis = input.dataset?.offsetAxis;
+            const value = current?.[group]?.[axis];
+            if (Number.isFinite(value)) input.value = String(value);
+        }
     }
 
     _setWalkModeButtonState(
@@ -1782,6 +1911,53 @@ export class CyberdeckWindow {
                 cursor: pointer;
             }
             .cyb-fov-slider:disabled { opacity: 0.4; cursor: default; }
+
+            .cyb-third-person-offsets {
+                display: flex;
+                flex-direction: column;
+                gap: 8px;
+                margin-top: 7px;
+                padding-top: 8px;
+                border-top: 1px solid rgba(255,255,255,0.08);
+            }
+            .cyb-third-person-offset-header {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 10px;
+            }
+            .cyb-third-person-offset-group {
+                display: flex;
+                flex-direction: column;
+                gap: 4px;
+            }
+            .cyb-third-person-offset-label {
+                color: rgba(255,255,255,0.48);
+                font-size: 10px;
+                letter-spacing: 0.05em;
+                text-transform: uppercase;
+            }
+            .cyb-third-person-offset-grid {
+                display: grid;
+                grid-template-columns: repeat(3, minmax(0, 1fr));
+                gap: 6px;
+            }
+            .cyb-third-person-axis {
+                display: grid;
+                grid-template-columns: auto minmax(0, 1fr);
+                align-items: center;
+                gap: 5px;
+                color: rgba(255,255,255,0.42);
+                font-size: 10px;
+            }
+            .cyb-third-person-offset-input {
+                min-width: 0;
+                width: 100%;
+                box-sizing: border-box;
+                padding: 4px 5px;
+                text-align: right;
+                font-variant-numeric: tabular-nums;
+            }
 
             .cyb-hint {
                 margin-top: 10px;

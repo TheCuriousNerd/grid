@@ -713,30 +713,21 @@ test('Walk jump uses capped gravity and only the same rapid Up key toggles fligh
     }), 'ignored');
 });
 
-test('Walk player pose is a grounded body root while Fly pose keeps legacy pitch offset', () => {
+test('player pose uses a grounded first-person root and the stable third-person anchor', () => {
     const walk = createWalkHarness({ walkMode: true });
     walk.scene.camera.position.set(2, DEFAULT_WALK_EYE_HEIGHT, 3);
     assert.deepEqual(walk.scene.api.getPlayerPose().position, { x: 2, y: 0, z: 3 });
 
-    walk.scene.camera.position.y += 1;
     walk.scene.cameraMode = 'third';
-    walk.scene.camera.rotation.x = Math.PI / 4;
-    walk.scene.camera.updateMatrixWorld(true);
-    const walkPose = walk.scene.api.getPlayerPose().position;
-    assert.ok(Math.abs(walkPose.y - 1) < 1e-9);
-    assert.ok(Math.abs(Math.hypot(walkPose.x - 2, walkPose.z - 3) - 4) < 1e-9,
-        'third-person Walk offset is normalized on the XZ plane');
+    walk.scene.thirdPersonPlayerPosition = new THREE.Vector3(2, 1, 3);
+    walk.scene.thirdPersonPlayerQuaternion = new THREE.Quaternion();
+    assert.deepEqual(walk.scene.api.getPlayerPose().position, { x: 2, y: 1, z: 3 });
 
     const fly = createWalkHarness({ walkMode: false, y: 5 });
     fly.scene.cameraMode = 'third';
-    fly.scene.camera.rotation.x = Math.PI / 4;
-    fly.scene.camera.updateMatrixWorld(true);
-    const fullDirection = new THREE.Vector3();
-    fly.scene.camera.getWorldDirection(fullDirection);
-    const expected = fly.scene.camera.position.clone().addScaledVector(fullDirection, 4);
-    const flyPose = fly.scene.api.getPlayerPose().position;
-    assert.ok(new THREE.Vector3(flyPose.x, flyPose.y, flyPose.z).distanceTo(expected) < 1e-9,
-        'Fly Mode preserves the existing pitch-sensitive presence pose');
+    fly.scene.thirdPersonPlayerPosition = new THREE.Vector3(-4, 6, 8);
+    fly.scene.thirdPersonPlayerQuaternion = new THREE.Quaternion();
+    assert.deepEqual(fly.scene.api.getPlayerPose().position, { x: -4, y: 6, z: 8 });
 });
 
 test('Walk reload state preserves a jump launched at exact eye height', () => {

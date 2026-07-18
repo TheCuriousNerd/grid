@@ -191,7 +191,13 @@ export const HELP_PAGES = [
             </ul>
             <h3>Camera view</h3>
             <p>Press <kbd>C</kbd> and open <strong>Avatar</strong> to switch between first- and third-person
-            view, adjust the camera's field of view from 30° to 120°, or reset it to 75°.</p>
+            view, edit the third-person camera's XYZ position and rotation offsets, adjust the camera's
+            field of view from 30° to 120°, or reset it to 75°.</p>
+            <ul>
+                <li><strong>Scroll over the world</strong> — move the third-person camera closer to or farther
+                    from your avatar.</li>
+                <li><kbd>CTRL</kbd> + <strong>scroll</strong> — raise or lower the third-person camera.</li>
+            </ul>
             <p class="help-note">All of these keys can be changed — see the “Custom Keybindings” page.</p>
         `
     },
@@ -249,7 +255,8 @@ export const HELP_PAGES = [
                 <li><strong>Profile</strong> — edit your display name and bio, inspect your public identity,
                     upgrade a passwordless guest, change your password, or export an encrypted profile backup.</li>
                 <li><strong>Avatar</strong> — choose your avatar color, switch first- or third-person camera,
-                    toggle Walk/Fly Mode, and adjust the camera field of view.</li>
+                    tune third-person position/rotation offsets, toggle Walk/Fly Mode, and adjust the camera
+                    field of view.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
                     uninstall external modules. Drag a module row into the world to make a module chip, and drag the
                     chip back onto this tab to reclaim it.</li>
