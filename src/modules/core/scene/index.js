@@ -24,7 +24,9 @@ export const DEFAULT_THIRD_PERSON_ROTATION_OFFSET = Object.freeze({
     y: 0,
     z: 0
 });
-export const MIN_THIRD_PERSON_DISTANCE = 0.5;
+export const MIN_THIRD_PERSON_DISTANCE = 0;
+export const THIRD_PERSON_FIRST_PERSON_DISTANCE = 0.3;
+export const CAMERA_MODE_TRANSITION_DURATION = 0.2;
 export const MAX_THIRD_PERSON_DISTANCE = 50;
 export const MAX_THIRD_PERSON_POSITION_OFFSET = 50;
 export const MAX_THIRD_PERSON_ROTATION_OFFSET = 180;
@@ -824,7 +826,9 @@ export function normalizeThirdPersonPositionOffset(
         ),
         z: normalizeThirdPersonAxis(
             source.z,
-            Number(safeFallback.z) || DEFAULT_THIRD_PERSON_POSITION_OFFSET.z,
+            Number.isFinite(Number(safeFallback.z))
+                ? Number(safeFallback.z)
+                : DEFAULT_THIRD_PERSON_POSITION_OFFSET.z,
             MIN_THIRD_PERSON_DISTANCE,
             MAX_THIRD_PERSON_DISTANCE
         )
@@ -1089,6 +1093,7 @@ export default {
         this.thirdPersonPlayerQuaternion = null;
         this._thirdPersonSyncedCameraPosition = null;
         this._thirdPersonSyncedCameraQuaternion = null;
+        this._cameraModeTransition = null;
         this._thirdPersonOffsetPersistTimer = null;
         this._thirdPersonVerticalWheelUntil = 0;
         this._thirdPersonOffsetEuler = new THREE.Euler(0, 0, 0, 'YXZ');
@@ -1096,6 +1101,7 @@ export default {
         this._thirdPersonOffsetQuaternionValue = new THREE.Quaternion();
         this._thirdPersonYawQuaternion = new THREE.Quaternion();
         this._thirdPersonCameraOffset = new THREE.Vector3();
+        this._thirdPersonFirstPersonOffset = new THREE.Vector3();
         this._thirdPersonWorldUp = new THREE.Vector3(0, 1, 0);
 
         if (this.cameraMode === 'third') {
@@ -1160,6 +1166,7 @@ export default {
         grid.modules.on('settings:changed', ({ key, value }) => {
             if (key === 'doubleClickMouseLook') this.doubleClickMouseLook = value !== false;
             if (key === 'walkMode') this.api.setWalkMode(value === true, { persist: false });
+            if (key === 'cameraFov') this.api.setCameraFov(value, { persist: false });
             if (key === 'cameraMode') this.api.setCameraMode(value, { persist: false });
             if (key === 'thirdPersonPositionOffset') {
                 this.api.setThirdPersonPositionOffset(value, { persist: false });
@@ -1322,7 +1329,8 @@ export default {
         setCameraMode(mode, { persist = true } = {}) {
             if (mode !== 'first' && mode !== 'third') return this.cameraMode;
             if (mode === this.cameraMode) return mode;
-            if (mode === 'third') this._enterThirdPerson();
+            this._cameraModeTransition = null;
+            if (mode === 'third') this._enterThirdPerson({ persistDistance: persist });
             else this._exitThirdPerson();
             if (persist) {
                 this.grid.modules.get('core.storage')?.api?.setUserSetting?.('cameraMode', mode);
@@ -1777,8 +1785,17 @@ export default {
         return quaternion.setFromEuler(euler);
     },
 
-    _enterThirdPerson() {
+    _enterThirdPerson({ persistDistance = true } = {}) {
         if (!this.camera) return false;
+        // Z=0 is the first-person transition origin. An explicit camera-mode
+        // toggle still needs to produce a visibly third-person view; wheel
+        // pull-back sets a distance above the handoff threshold before it
+        // reaches this method and therefore keeps its continuous zoom.
+        if (this.thirdPersonPositionOffset?.z <= THIRD_PERSON_FIRST_PERSON_DISTANCE) {
+            this.api.setThirdPersonPositionOffset({
+                z: DEFAULT_THIRD_PERSON_POSITION_OFFSET.z
+            }, { persist: persistDistance });
+        }
         const playerPosition = this.camera.position.clone();
         if (this.walkMode) playerPosition.y -= DEFAULT_WALK_EYE_HEIGHT;
 
@@ -1835,6 +1852,22 @@ export default {
             .set(offset.x, 0, offset.z)
             .applyQuaternion(yaw);
         cameraOffset.y = offset.y;
+
+        // Wheel transitions blend the camera rig itself rather than lerping a
+        // stale world-space position. The camera therefore stays attached to
+        // a moving player throughout the first/third-person handoff. FOV is
+        // intentionally untouched: both modes use the configured perspective
+        // projection while only the rig offset changes.
+        const thirdPersonBlend = this._getCameraModeTransitionBlend?.() ?? 1;
+        if (thirdPersonBlend < 1) {
+            const firstPersonOffset = (this._thirdPersonFirstPersonOffset
+                || new THREE.Vector3()).set(
+                0,
+                this.walkMode ? DEFAULT_WALK_EYE_HEIGHT : 0,
+                0
+            );
+            cameraOffset.lerp(firstPersonOffset, 1 - thirdPersonBlend);
+        }
         this.camera.position.copy(this.thirdPersonPlayerPosition).add(cameraOffset);
         this.camera.quaternion.copy(this.thirdPersonPlayerQuaternion)
             .multiply(this._thirdPersonOffsetQuaternion())
@@ -1848,6 +1881,64 @@ export default {
         }
         this._thirdPersonSyncedCameraPosition.copy(this.camera.position);
         this._thirdPersonSyncedCameraQuaternion.copy(this.camera.quaternion);
+        return true;
+    },
+
+    _getCameraModeTransitionBlend() {
+        const transition = this._cameraModeTransition;
+        if (!transition) return this.cameraMode === 'third' ? 1 : 0;
+        const progress = THREE.MathUtils.clamp(
+            transition.elapsed / transition.duration,
+            0,
+            1
+        );
+        const eased = progress * progress * (3 - 2 * progress);
+        return THREE.MathUtils.lerp(transition.fromBlend, transition.toBlend, eased);
+    },
+
+    _beginCameraModeTransition(mode) {
+        if (mode !== 'first' && mode !== 'third') return false;
+        const fromBlend = this._getCameraModeTransitionBlend();
+        const toBlend = mode === 'third' ? 1 : 0;
+
+        if (mode === 'third' && this.cameraMode !== 'third') {
+            this.api.setCameraMode('third');
+        } else if (mode === 'first' && this.cameraMode !== 'third') {
+            return false;
+        }
+
+        this._cameraModeTransition = {
+            mode,
+            elapsed: 0,
+            duration: CAMERA_MODE_TRANSITION_DURATION,
+            fromBlend,
+            toBlend
+        };
+        this._syncThirdPersonCamera();
+        return true;
+    },
+
+    _updateCameraModeTransition(deltaTime) {
+        const transition = this._cameraModeTransition;
+        if (!transition) return false;
+        transition.elapsed = Math.min(
+            transition.duration,
+            transition.elapsed + Math.max(0, Number(deltaTime) || 0)
+        );
+        this._syncThirdPersonCamera();
+        if (transition.elapsed < transition.duration) return true;
+
+        const targetMode = transition.mode;
+        this._cameraModeTransition = null;
+        if (targetMode === 'first') {
+            // Zero is a valid stored distance. It gives the reverse wheel
+            // gesture a continuous first-person origin when it pulls back
+            // into third person again.
+            this.api.setThirdPersonPositionOffset({ z: 0 });
+            this.api.setCameraMode('first');
+        } else {
+            this._syncThirdPersonCamera();
+        }
         return true;
     },
 
@@ -1920,7 +2011,7 @@ export default {
     },
 
     onCanvasWheel(event) {
-        if (this.cameraMode !== 'third' || event?.defaultPrevented) return false;
+        if (event?.defaultPrevented) return false;
         if (this.grid.modules.get('core.ui')?.worldInteractions?.dragState) return false;
 
         const rawDelta = Number(event?.deltaY);
@@ -1933,14 +2024,41 @@ export default {
         const delta = THREE.MathUtils.clamp(rawDelta * modeScale, -240, 240);
         const next = { ...this.thirdPersonPositionOffset };
         if (event.ctrlKey) {
+            if (this.cameraMode !== 'third') return false;
             // Wheel-up raises the camera; wheel-down lowers it.
             next.y -= delta * 0.01;
             const now = globalThis.performance?.now?.() ?? Date.now();
             this._thirdPersonVerticalWheelUntil = now + 200;
             if (this.velocity) this.velocity.y = 0;
         } else {
-            // Wheel-up moves toward the avatar; wheel-down pulls back.
-            next.z += delta * 0.01;
+            if (this.cameraMode === 'first') {
+                // A pull-back gesture starts at the first-person origin and
+                // crosses the handoff boundary into a visible third-person
+                // distance. Wheel-in while already first person is a no-op.
+                if (delta <= 0) return false;
+                next.z = THIRD_PERSON_FIRST_PERSON_DISTANCE + delta * 0.01;
+                this.api.setThirdPersonPositionOffset(next, { persist: false });
+                this._beginCameraModeTransition('third');
+                event.preventDefault?.();
+                this._scheduleThirdPersonPositionOffsetPersist();
+                return true;
+            }
+
+            // Wheel-up moves toward the avatar; wheel-down pulls back. At the
+            // handoff boundary, finish the remaining distance as a smooth rig
+            // blend and then enter first person with a stored Z of zero.
+            const requestedDistance = next.z + delta * 0.01;
+            if (requestedDistance <= THIRD_PERSON_FIRST_PERSON_DISTANCE + 1e-9) {
+                next.z = THIRD_PERSON_FIRST_PERSON_DISTANCE;
+                if (this._cameraModeTransition?.mode !== 'first') {
+                    this._beginCameraModeTransition('first');
+                }
+            } else {
+                next.z = requestedDistance;
+                if (this._cameraModeTransition?.mode === 'first') {
+                    this._beginCameraModeTransition('third');
+                }
+            }
         }
 
         event.preventDefault?.();
@@ -1962,6 +2080,7 @@ export default {
     },
 
     onUpdate(deltaTime) {
+        this._updateCameraModeTransition?.(deltaTime);
         this.handleInput(deltaTime);
         this.updateHover();
 

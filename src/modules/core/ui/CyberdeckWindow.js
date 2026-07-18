@@ -1051,11 +1051,12 @@ export class CyberdeckWindow {
         const camHint = document.createElement('div');
         camHint.className = 'cyb-hint';
         camHint.textContent = 'Third person keeps your avatar at your player position. Scroll over ' +
-            'the world to move the camera closer or farther away; hold Ctrl while scrolling to ' +
-            'raise or lower it. ' +
+            'the world to move the camera closer or farther away, including smooth first-person ' +
+            'handoffs at the near limit; scroll back to pull out into third person. Hold Ctrl while ' +
+            'scrolling to raise or lower it. ' +
             'Walk Mode adds gravity: press your Jump/Fly Up key once to jump, or double-press ' +
             'it to switch between Walk and Fly (Space by default). FOV changes how wide the ' +
-            'world appears.';
+            'world appears in both camera modes.';
         camRow.appendChild(camHint);
         form.appendChild(camRow);
 
