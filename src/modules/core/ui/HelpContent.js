@@ -195,7 +195,8 @@ const BUILT_IN_HELP_PAGES = [
             field of view from 30° to 120°, or reset it to 75°.</p>
             <ul>
                 <li><strong>Scroll over the world</strong> — move the third-person camera closer to or farther
-                    from your avatar.</li>
+                    from your avatar. Scrolling all the way in smoothly enters first person; scrolling out
+                    again returns to third person.</li>
                 <li><kbd>CTRL</kbd> + <strong>scroll</strong> — raise or lower the third-person camera.</li>
             </ul>
             <p class="help-note">All of these keys can be changed — see the “Custom Keybindings” page.</p>
