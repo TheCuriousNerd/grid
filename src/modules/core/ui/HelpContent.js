@@ -1,10 +1,9 @@
 /**
- * HelpContent - page registry for the Help window (H key).
+ * HelpContent - built-in page catalog for the Help window (H key).
  *
- * Each page: { id, icon, title, blurb, keywords, html } where html is a
- * static markup string, or { build(grid), searchText } for pages that render
- * live data (e.g. the current keybindings). Search indexes the title,
- * keywords, and page text.
+ * HelpRegistry adds ownership and external-module pages at runtime. Each
+ * built-in page uses static html or build(grid) for live data, plus section,
+ * order, keywords, and related page ids for the manual index and search.
  */
 
 export function formatKeyName(keyCode) {
@@ -120,7 +119,7 @@ function buildControlsPage(grid) {
     return el;
 }
 
-export const HELP_PAGES = [
+const BUILT_IN_HELP_PAGES = [
     {
         id: 'getting-started',
         icon: '🚀',
@@ -147,7 +146,8 @@ export const HELP_PAGES = [
                 <li><strong>Bring in files</strong> — drag files or folders from your computer straight into
                     the 3D space, or press <kbd>I</kbd> to reuse a file from Inventory → Local Files.</li>
             </ul>
-            <p class="help-note">Everything runs locally on your machine first — your data stays with you.</p>
+            <p class="help-note">Grid stores your profile and worlds locally first. Content you place in a
+            shared space can synchronize to its owner and visitors; see Sharing, Access &amp; Privacy for the boundary.</p>
         `
     },
     {
@@ -218,9 +218,11 @@ export const HELP_PAGES = [
                     along the bottom of the screen. Click its title in the dock to restore it.</li>
                 <li><strong>Close</strong> — click <strong>✕</strong> in the title bar.</li>
                 <li><strong>Place into the world</strong> — click the <strong>cube icon</strong> in the title
-                    bar. The window becomes an object in 3D space that other users in the space can see.
-                    Drag its title bar to move it around the world; click the cube again (or ✕) to bring
-                    it back to your desktop.</li>
+                    bar. A public placement shares its stable kind and serializable params: peers with that kind's
+                    builder reconstruct the view, while others see a titled placeholder. Use the privacy control
+                    before placement to keep reconstruction details local; peers then see only a generic blank
+                    anchor. Retract a placed window before changing that choice. Drag its title bar to move it
+                    around the world, then click the cube again (or ✕) to bring it back to your desktop.</li>
             </ul>
             <p>Placed windows keep their scrolling and resize handle. They cannot be minimized until they
             are brought back to the desktop.</p>
@@ -238,6 +240,33 @@ export const HELP_PAGES = [
                 <tr><td class="help-keys-cell"><kbd>N</kbd></td><td>Network panel</td></tr>
                 <tr><td class="help-keys-cell"><kbd>\`</kbd></td><td>Console</td></tr>
             </table>
+        `
+    },
+    {
+        id: 'widgets',
+        icon: '🧩',
+        title: 'Widgets & Screen Layout',
+        blurb: 'Arrange persistent screen-space tools without turning them into windows.',
+        keywords: ['widget', 'screen', 'layout', 'dock', 'drag', 'lock', 'minimap', 'fps',
+            'friends', 'party', 'network status', 'settings', 'visibility', 'collapse'],
+        html: `
+            <p><strong>Widgets</strong> are persistent screen-space tools such as the minimap, FPS counter,
+            friends list, party HUD, and network status. They stay out of the 3D world while keeping useful
+            status and actions close at hand.</p>
+            <h3>Arrange widgets</h3>
+            <ul>
+                <li><strong>Drag the header</strong> to undock a widget and place it freely on screen.</li>
+                <li><strong>Right-click</strong> a draggable widget to lock or unlock its movement.</li>
+                <li>Open <strong><kbd>ESC</kbd> → Settings → Widgets</strong> to show or hide configurable
+                    widgets and dock them at the top or bottom, aligned left, center, or right.</li>
+                <li>Use a widget's own header controls to collapse or dismiss it when those actions are available.</li>
+            </ul>
+            <h3>Saved per profile</h3>
+            <p>Visibility, collapse state, dock, free position, and movement lock are saved for the active
+            profile. Hiding or removing a live widget does not erase that saved layout, so recreating the same
+            widget restores its position.</p>
+            <p class="help-note">Widgets are not managed windows: they cannot be resized or placed into the
+            3D world. Use a window when content needs those behaviors.</p>
         `
     },
     {
@@ -580,6 +609,87 @@ export const HELP_PAGES = [
         `
     },
     {
+        id: 'profiles-security',
+        icon: '🔐',
+        title: 'Profiles, Passwords & Recovery',
+        blurb: 'Understand local identities, password scope, locking, and encrypted backups.',
+        keywords: ['profile', 'identity', 'password', 'guest', 'full profile', 'security', 'vault',
+            'backup', 'import', 'recovery', 'lock', 'switch', 'argon2', 'encryption'],
+        html: `
+            <p>Grid profiles are identities stored on this machine, not hosted accounts. A
+            <strong>full profile</strong> must be unlocked before Grid starts its world and network. A
+            <strong>guest</strong> reopens without a password and can later be upgraded without changing its
+            identity, worlds, messages, inventory, or preferences.</p>
+            <h3>Profile actions</h3>
+            <ul>
+                <li>Use the <kbd>ESC</kbd> menu to <strong>create</strong>, <strong>switch</strong>, or
+                    <strong>lock</strong> profiles.</li>
+                <li>Use <strong>Cyberdeck → Profile → Security &amp; recovery</strong> to upgrade a guest,
+                    change a password, or export an encrypted identity backup.</li>
+                <li>Import a backup from the profile picker before Grid starts.</li>
+            </ul>
+            <h3>What the password protects</h3>
+            <p>The password derives a key that encrypts and authenticates the profile's private signing key.
+            It does <strong>not</strong> encrypt worlds, messages, inventory records, preferences, cached
+            metadata, or stored file bytes. Use operating-system disk encryption when the whole data directory
+            needs protection.</p>
+            <h3>Backups and recovery</h3>
+            <p>An encrypted backup restores the identity and public profile only; it does not contain worlds,
+            messages, inventory, or file bytes. Grid cannot reset a forgotten local password, so keep the backup
+            and its password separately. Guests must be upgraded before they can export an encrypted backup.</p>
+        `
+    },
+    {
+        id: 'sharing-privacy',
+        icon: '🛡️',
+        title: 'Sharing, Access & Privacy',
+        blurb: 'Know who may enter or edit, and where access controls stop.',
+        keywords: ['share', 'sharing', 'access', 'permission', 'privacy', 'layer', 'viewer', 'editor',
+            'admin', 'blocked', 'friends', 'public', 'private', 'owner', 'confidentiality', 'file bytes'],
+        html: `
+            <h3>Layer access</h3>
+            <p>Each personal layer has a default entry policy: <strong>Private</strong>,
+            <strong>Friends</strong>, or <strong>Public</strong>. Explicit rules for a public identity can grant
+            Viewer, Editor, or Admin access, block entry, or fall back to that default. Tightening access can
+            return an active visitor to the Plaza.</p>
+            <h3>Object access</h3>
+            <p>An object's <strong>Properties → Access</strong> setting controls who may edit or delete it.
+            The object owner or layer owner controls that rule, and the layer owner always keeps moderation
+            authority. Editing an object still requires enough access to its layer.</p>
+            <h3>Access is not encryption</h3>
+            <p>These controls govern entry and mutation, not confidentiality. They do not hide object metadata,
+            create a file-download policy, or recall file bytes that already synchronized to another device.
+            An owner-only object is therefore not encrypted private storage.</p>
+            <p class="help-note">Share only content that is appropriate for the people allowed into the layer.
+            Use your profile password and operating-system protections for local identity and disk security.</p>
+        `
+    },
+    {
+        id: 'network',
+        icon: '🛰️',
+        title: 'Network, Peers & Diagnostics',
+        blurb: 'Inspect the backend connection, nearby peers, latency, and diagnostics.',
+        keywords: ['network', 'websocket', 'connection', 'peer', 'discoverable', 'latency', 'jitter',
+            'packet loss', 'ping', 'diagnostics', 'retry', 'recent connections', 'server', 'status'],
+        html: `
+            <p>After profile unlock, Grid connects to its configured backend for shared world state, chat,
+            presence, file transfer coordination, and signaling. Press <kbd>N</kbd> to inspect connection health,
+            nearby peers, and recent connections.</p>
+            <h3>Network panel</h3>
+            <ul>
+                <li>Review connection state, latency, jitter, packet loss, and reconnect status.</li>
+                <li>Ping a peer, enter one of their available layers, or retry a failed connection.</li>
+                <li>Open diagnostics to inspect and export the current session's metrics and event log.</li>
+            </ul>
+            <h3>Discoverability is not offline mode</h3>
+            <p><strong>Discoverable</strong> controls whether the server advertises you and includes ordinary
+            peers in the roster. Turning it off does not disconnect the backend. The Network status widget offers
+            the same retry and diagnostics shortcuts at a glance.</p>
+            <p class="help-note">Voice media uses direct WebRTC connections where possible. Ordinary world,
+            presence, and chat traffic uses WebSocket routing and may cross the server mesh.</p>
+        `
+    },
+    {
         id: 'social',
         icon: '💬',
         title: 'Chat, Friends & Presence',
@@ -696,9 +806,12 @@ export const HELP_PAGES = [
                 <li>Custom <strong>entities</strong> let extensions add new kinds of objects to the world.</li>
                 <li>Extensions can register custom object/space <strong>components</strong> and trusted behavior
                     types that appear in the built-in component editor.</li>
-                <li>Extensions declare capability-based <strong>permissions</strong> in a manifest, so users
-                    always know what an extension can do.</li>
+                <li>Extensions can add their own searchable pages to this manual and link them to built-in or
+                    other module pages.</li>
             </ul>
+            <p class="help-note">Installed external modules currently run as trusted renderer JavaScript.
+            Manifest permission strings are not prompted for or enforced by a sandbox, so review module source
+            before installing it.</p>
             <h3>Managing live modules</h3>
             <p>Open <strong>Cyberdeck → Modules</strong> to inspect state, enable/disable, reload, install, or
             uninstall external modules. Developers can also use <code>mod list</code>, <code>mod install</code>,
@@ -710,7 +823,7 @@ export const HELP_PAGES = [
             <h3>Documentation</h3>
             <p>Full guides live in the <code>docs/</code> folder of the Grid repository:</p>
             <ul>
-                <li><code>MODULE_SYSTEM.md</code> — the complete module specification</li>
+                <li><code>MODULE_SYSTEM.md</code> — the larger module specification, including aspirational sections</li>
                 <li><code>HOT_RELOAD.md</code> — the implemented reload lifecycle and cleanup rules</li>
                 <li><code>EXTENSION_API.md</code> — building and sharing extensions</li>
                 <li><code>PERMISSIONS.md</code> — the full permission reference</li>
@@ -726,8 +839,10 @@ export const HELP_PAGES = [
         keywords: ['about', 'version', 'tech', 'stack', 'privacy', 'local', 'identity', 'crypto', 'security'],
         html: `
             <h3>Local-first</h3>
-            <p>Grid runs on your machine and stores your data locally. A lightweight local server handles
-            file storage; networking with other users is opt-in.</p>
+            <p>Grid runs on your machine and stores your data locally first. A lightweight local server handles
+            file storage and Grid connects to its configured backend after profile unlock. Discoverability controls
+            ordinary peer-roster visibility, while layer access controls visits. Shared-space state and requested
+            files can synchronize to peers.</p>
             <h3>Identity</h3>
             <p>Each local profile owns a cryptographic keypair generated on your device. A full profile encrypts
             its private key with your password. A guest keeps the same kind of identity and local data but opens
@@ -743,6 +858,94 @@ export const HELP_PAGES = [
         `
     }
 ];
+
+const HELP_PAGE_METADATA = {
+    'getting-started': {
+        section: 'Start Here', order: 10,
+        related: ['controls', 'spaces', 'objects', 'files']
+    },
+    controls: {
+        section: 'Start Here', order: 20,
+        related: ['movement', 'keybindings', 'windows']
+    },
+    movement: {
+        section: 'Start Here', order: 30,
+        related: ['controls', 'cyberdeck']
+    },
+    windows: {
+        section: 'Create & Organize', order: 100,
+        related: ['widgets', 'objects']
+    },
+    widgets: {
+        section: 'Create & Organize', order: 110,
+        related: ['windows', 'network', 'spaces']
+    },
+    spaces: {
+        section: 'Create & Organize', order: 120,
+        related: ['sharing-privacy', 'objects', 'components']
+    },
+    objects: {
+        section: 'Create & Organize', order: 130,
+        related: ['components', 'sharing-privacy', 'inventory']
+    },
+    components: {
+        section: 'Create & Organize', order: 140,
+        related: ['objects', 'extensions', 'spaces']
+    },
+    files: {
+        section: 'Create & Organize', order: 150,
+        related: ['inventory', 'sharing-privacy']
+    },
+    inventory: {
+        section: 'Create & Organize', order: 160,
+        related: ['files', 'spaces']
+    },
+    'profiles-security': {
+        section: 'Connect & Protect', order: 200,
+        related: ['cyberdeck', 'about', 'social']
+    },
+    'sharing-privacy': {
+        section: 'Connect & Protect', order: 210,
+        related: ['spaces', 'objects', 'files']
+    },
+    network: {
+        section: 'Connect & Protect', order: 220,
+        related: ['social', 'voice', 'widgets']
+    },
+    social: {
+        section: 'Connect & Protect', order: 230,
+        related: ['network', 'voice', 'profiles-security']
+    },
+    voice: {
+        section: 'Connect & Protect', order: 240,
+        related: ['network', 'social']
+    },
+    cyberdeck: {
+        section: 'Customize & Build', order: 300,
+        related: ['profiles-security', 'movement', 'extensions']
+    },
+    keybindings: {
+        section: 'Customize & Build', order: 310,
+        related: ['controls', 'cyberdeck']
+    },
+    console: {
+        section: 'Customize & Build', order: 320,
+        related: ['extensions', 'network']
+    },
+    extensions: {
+        section: 'Customize & Build', order: 330,
+        related: ['console', 'widgets', 'components']
+    },
+    about: {
+        section: 'About', order: 400,
+        related: ['profiles-security', 'network']
+    }
+};
+
+export const HELP_PAGES = Object.freeze(BUILT_IN_HELP_PAGES.map((page) => Object.freeze({
+    ...page,
+    ...HELP_PAGE_METADATA[page.id]
+})));
 
 export function getHelpPage(id) {
     return HELP_PAGES.find((p) => p.id === id) || null;

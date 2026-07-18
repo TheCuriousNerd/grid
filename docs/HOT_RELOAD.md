@@ -316,6 +316,10 @@ Hook points wired into the core today:
   `ctx.use()`).
 - **Console commands** (`console.api.registerCommand(name, cb, help, { owner })`):
   same first-wins rule, purged on owner unload.
+- **Help pages** (`ui.api.registerHelpPage(page, { owner })`): stable page ids,
+  builders, and static markup are owner-tagged, foreign pages survive a
+  `core.ui` reload, and an old disposer cannot remove a newer replacement. Use
+  a namespaced id and feed the returned disposer to `ctx.use()`.
 - **Key bindings**: rebinding a key that maps to a different action logs a
   warning instead of silently hijacking it.
 

@@ -10,6 +10,7 @@ import { Minimap } from './Minimap.js';
 import { FPSCounter } from './FPSCounter.js';
 import { ObjectsMenu } from './ObjectsMenu.js';
 import { HelpMenu } from './HelpMenu.js';
+import { HelpRegistry } from './HelpRegistry.js';
 import { CyberdeckWindow } from './CyberdeckWindow.js';
 import { FriendsList } from './FriendsList.js';
 import { PartyHUD } from './PartyHUD.js';
@@ -39,6 +40,11 @@ export default {
         // survive, but their DOM is always rebuilt under the fresh ui root.
         this.widgetManager.init(ctx?.previousState?.widgetState);
 
+        this.helpRegistry = new HelpRegistry(grid);
+        // Foreign module pages survive a core.ui swap; built-ins are always
+        // recreated so no stale core builder closes over the old module.
+        this.helpRegistry.init(ctx?.previousState?.helpPages);
+
         this.minimap = new Minimap(grid, this.widgetManager);
         this.minimap.init();
 
@@ -60,7 +66,7 @@ export default {
         this.objectsMenu = new ObjectsMenu(grid, this.windowManager);
         this.objectsMenu.init();
 
-        this.helpMenu = new HelpMenu(grid, this.windowManager);
+        this.helpMenu = new HelpMenu(grid, this.windowManager, this.helpRegistry);
         this.helpMenu.init();
 
         this.cyberdeck = new CyberdeckWindow(grid, this.windowManager);
@@ -99,6 +105,9 @@ export default {
         this.api.createWorldSurface = this.api.createWorldSurface.bind(this);
         this.api.registerWindowKind = this.api.registerWindowKind.bind(this);
         this.api.registerWidgetKind = this.api.registerWidgetKind.bind(this);
+        this.api.registerHelpPage = this.api.registerHelpPage.bind(this);
+        this.api.listHelpPages = this.api.listHelpPages.bind(this);
+        this.api.openHelpPage = this.api.openHelpPage.bind(this);
         this.api.unregisterWidgetKind = this.api.unregisterWidgetKind.bind(this);
         this.api.createWidget = this.api.createWidget.bind(this);
         this.api.getWidget = this.api.getWidget.bind(this);
@@ -261,11 +270,14 @@ export default {
         const widgetState = reloading && this.widgetManager
             ? this.widgetManager.captureState()
             : null;
+        const helpPages = reloading && this.helpRegistry
+            ? this.helpRegistry.captureState()
+            : null;
 
         // Reverse creation order; each destroy is isolated so one broken
         // component can't leave the rest of the UI half-alive.
         const components = [
-            this.partyHUD, this.friendsList, this.cyberdeck, this.helpMenu,
+            this.partyHUD, this.friendsList, this.cyberdeck, this.helpMenu, this.helpRegistry,
             this.objectsMenu,
             this.worldInteractions, this.chatPanel, this.contextMenu,
             this.spaceMap, this.fpsCounter, this.minimap, this.widgetManager, this.windowManager,
@@ -278,12 +290,12 @@ export default {
                 console.error('[UI] Error destroying component:', e);
             }
         }
-        this.partyHUD = this.friendsList = this.cyberdeck = this.helpMenu = this.objectsMenu = null;
+        this.partyHUD = this.friendsList = this.cyberdeck = this.helpMenu = this.helpRegistry = this.objectsMenu = null;
         this.worldInteractions = this.chatPanel = this.contextMenu = null;
         this.spaceMap = this.fpsCounter = this.minimap = this.widgetManager = this.windowManager = null;
         this.mainMenu = this.manager = null;
 
-        if (windowKinds || widgetState) return { windowKinds, widgetState };
+        if (windowKinds || widgetState || helpPages) return { windowKinds, widgetState, helpPages };
     },
 
     api: {
@@ -393,6 +405,20 @@ export default {
         // { owner: grid.moduleId } so it is purged on a real module unload.
         registerWidgetKind(kind, builder, options) {
             return this.widgetManager.registerKind(kind, builder, options);
+        },
+
+        // Register a searchable manual page. External callers must provide
+        // { owner: grid.moduleId } and track the returned disposer with ctx.use.
+        registerHelpPage(page, options) {
+            return this.helpRegistry.registerPage(page, options);
+        },
+
+        listHelpPages() {
+            return this.helpRegistry.listSummaries();
+        },
+
+        openHelpPage(pageId, options) {
+            return this.helpMenu.openPage(pageId, options);
         },
 
         unregisterWidgetKind(kind) {
