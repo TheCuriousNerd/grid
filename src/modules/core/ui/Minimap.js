@@ -18,6 +18,13 @@ function finiteXZ(point) {
     return Number.isFinite(point?.x) && Number.isFinite(point?.z);
 }
 
+export function resolveMinimapCenter(scene) {
+    const playerPosition = scene?.api?.getPlayerPose?.()?.position;
+    const source = finiteXZ(playerPosition) ? playerPosition : scene?.camera?.position;
+    if (!finiteXZ(source)) return null;
+    return { x: Number(source.x), z: Number(source.z) };
+}
+
 /**
  * Convert a world X/Z position into a north-up minimap point. World -Z is
  * north, so increasing Z moves down the canvas.
@@ -197,13 +204,13 @@ export class Minimap {
     _draw() {
         const scene = this.grid.modules.get('core.scene');
         const camera = scene?.camera;
-        if (!camera?.position || !finiteXZ(camera.position)) return;
+        const center = resolveMinimapCenter(scene);
+        if (!camera?.position || !center) return;
 
         const size = this._resizeCanvas();
         if (!(size > 0)) return;
 
         const ctx = this.context;
-        const center = { x: Number(camera.position.x), z: Number(camera.position.z) };
         const midpoint = size / 2;
 
         ctx.clearRect(0, 0, size, size);

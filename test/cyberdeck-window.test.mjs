@@ -147,6 +147,10 @@ class FakeElement {
 
     focus() {}
 
+    blur() {
+        this.dispatch('blur');
+    }
+
     reset() {
         for (const child of this.querySelectorAll('input')) child.value = '';
     }
@@ -194,6 +198,11 @@ function createHarness(t) {
     let walkMode = false;
     let originalToggleCalls = 0;
     let replacementToggleCalls = 0;
+    let thirdPersonOffsets = {
+        position: { x: 0, y: 1.7, z: 4 },
+        rotation: { x: 0, y: 0, z: 0 }
+    };
+    const thirdPersonOffsetCalls = [];
 
     const grid = {
         modules: {
@@ -222,6 +231,39 @@ function createHarness(t) {
         setCameraMode() {},
         getCameraFov: () => 75,
         setCameraFov: (value) => Number(value),
+        getThirdPersonOffsets: () => structuredClone(thirdPersonOffsets),
+        setThirdPersonPositionOffset(value, options = {}) {
+            thirdPersonOffsets.position = { ...thirdPersonOffsets.position, ...value };
+            thirdPersonOffsetCalls.push({
+                group: 'position',
+                value: { ...thirdPersonOffsets.position },
+                options
+            });
+            grid.modules.emit('camera:third-person-offsets-changed',
+                structuredClone(thirdPersonOffsets));
+            return { ...thirdPersonOffsets.position };
+        },
+        setThirdPersonRotationOffset(value, options = {}) {
+            thirdPersonOffsets.rotation = { ...thirdPersonOffsets.rotation, ...value };
+            thirdPersonOffsetCalls.push({
+                group: 'rotation',
+                value: { ...thirdPersonOffsets.rotation },
+                options
+            });
+            grid.modules.emit('camera:third-person-offsets-changed',
+                structuredClone(thirdPersonOffsets));
+            return { ...thirdPersonOffsets.rotation };
+        },
+        resetThirdPersonOffsets() {
+            thirdPersonOffsets = {
+                position: { x: 0, y: 1.7, z: 4 },
+                rotation: { x: 0, y: 0, z: 0 }
+            };
+            thirdPersonOffsetCalls.push({ group: 'reset' });
+            grid.modules.emit('camera:third-person-offsets-changed',
+                structuredClone(thirdPersonOffsets));
+            return structuredClone(thirdPersonOffsets);
+        },
         getWalkMode: () => walkMode,
         setWalkMode(enabled) {
             walkMode = enabled === true;
@@ -260,6 +302,9 @@ function createHarness(t) {
         },
         counts() {
             return { originalToggleCalls, replacementToggleCalls };
+        },
+        getThirdPersonOffsetCalls() {
+            return structuredClone(thirdPersonOffsetCalls);
         }
     };
 }
@@ -402,6 +447,91 @@ test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open co
         assert.match(button.textContent, /Walk Mode: Off/);
         assert.doesNotMatch(button.className, /\bactive\b/);
     }
+});
+
+test('Cyberdeck exposes live XYZ third-person position and rotation offsets', (t) => {
+    const harness = createHarness(t);
+    const info = {
+        isSelf: true,
+        key: 'local-user',
+        name: 'Local User',
+        profile: {
+            publicKey: 'local-user',
+            name: 'Local User',
+            color: '#6366f1'
+        }
+    };
+    const pane = harness.document.createElement('div');
+    harness.document.body.appendChild(pane);
+    harness.cyberdeck._renderAvatarPane(pane, info);
+
+    const inputs = pane.querySelectorAll('.cyb-third-person-offset-input');
+    assert.equal(inputs.length, 6);
+    const positionX = inputs.find((input) =>
+        input.dataset.offsetGroup === 'position' && input.dataset.offsetAxis === 'x');
+    const positionZ = inputs.find((input) =>
+        input.dataset.offsetGroup === 'position' && input.dataset.offsetAxis === 'z');
+    const rotationX = inputs.find((input) =>
+        input.dataset.offsetGroup === 'rotation' && input.dataset.offsetAxis === 'x');
+    const rotationY = inputs.find((input) =>
+        input.dataset.offsetGroup === 'rotation' && input.dataset.offsetAxis === 'y');
+    assert.equal(positionX.value, '0');
+    assert.equal(positionZ.value, '4');
+    assert.equal(rotationY.value, '0');
+    assert.equal(positionZ.min, '0.5');
+    assert.equal(positionX.getAttribute('aria-label'), 'Third person position X offset');
+    assert.equal(rotationY.getAttribute('aria-label'), 'Third person rotation Y offset');
+
+    positionX.value = '2.5';
+    positionX.dispatch('input');
+    positionX.dispatch('change');
+    rotationY.value = '-15';
+    rotationY.dispatch('change');
+    rotationX.value = '18';
+    rotationX.dispatch('input');
+    rotationX.dispatch('keydown', { key: 'Enter' });
+    assert.deepEqual(harness.getThirdPersonOffsetCalls().slice(0, 3), [
+        {
+            group: 'position',
+            value: { x: 2.5, y: 1.7, z: 4 },
+            options: { persist: false }
+        },
+        {
+            group: 'position',
+            value: { x: 2.5, y: 1.7, z: 4 },
+            options: { persist: true }
+        },
+        {
+            group: 'rotation',
+            value: { x: 0, y: -15, z: 0 },
+            options: { persist: true }
+        }
+    ]);
+    assert.deepEqual(harness.getThirdPersonOffsetCalls().slice(3, 5), [
+        {
+            group: 'rotation',
+            value: { x: 18, y: -15, z: 0 },
+            options: { persist: false }
+        },
+        {
+            group: 'rotation',
+            value: { x: 18, y: -15, z: 0 },
+            options: { persist: true }
+        }
+    ], 'Enter persists a previewed offset through the input blur boundary');
+
+    harness.grid.modules.emit('camera:third-person-offsets-changed', {
+        position: { x: 8, y: 9, z: 10 },
+        rotation: { x: 11, y: 12, z: 13 }
+    });
+    assert.equal(positionX.value, '8');
+    assert.equal(positionZ.value, '10');
+    assert.equal(rotationY.value, '12');
+
+    pane.querySelector('.cyb-third-person-offset-header').querySelector('button').onclick();
+    assert.equal(harness.getThirdPersonOffsetCalls().at(-1).group, 'reset');
+    assert.equal(positionZ.value, '4');
+    assert.equal(rotationY.value, '0');
 });
 
 test('Cyberdeck avatar picker previews alpha live and persists only at gesture boundaries', (t) => {

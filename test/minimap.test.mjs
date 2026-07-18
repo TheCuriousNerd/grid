@@ -12,7 +12,8 @@ import {
     MINIMAP_WIDGET_KIND,
     Minimap,
     normalizeMinimapHeading,
-    projectWorldToMinimap
+    projectWorldToMinimap,
+    resolveMinimapCenter
 } from '../src/modules/core/ui/Minimap.js';
 import { getLayerSpawnPoint, SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
 import { WORLD_SAVE_DRAG_MIME } from '../src/modules/core/spaces/WorldSaveFile.js';
@@ -189,6 +190,13 @@ test('world X/Z projection is north-up and clips to the circular range', () => {
     assert.deepEqual(normalizeMinimapHeading({ x: 0, z: -4 }), { x: 0, y: -1 });
     assert.deepEqual(normalizeMinimapHeading({ x: 3, z: 4 }), { x: 0.6, y: 0.8 });
     assert.deepEqual(normalizeMinimapHeading({ x: 0, z: 0 }), { x: 0, y: -1 });
+    assert.deepEqual(resolveMinimapCenter({
+        camera: { position: { x: 50, z: 60 } },
+        api: { getPlayerPose: () => ({ position: { x: 10, y: 2, z: 20 } }) }
+    }), { x: 10, z: 20 }, 'third person stays centered on the player, not its camera');
+    assert.deepEqual(resolveMinimapCenter({
+        camera: { position: { x: 50, z: 60 } }
+    }), { x: 50, z: 60 });
 });
 
 test('marker collection follows active-layer and transient visibility rules', () => {
