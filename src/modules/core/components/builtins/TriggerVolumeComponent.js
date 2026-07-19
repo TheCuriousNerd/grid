@@ -22,6 +22,7 @@ export class TriggerVolumeComponentRuntime {
         this.inside = false;
         this.activeInside = false;
         this.lastEnterAt = -Infinity;
+        this.lastStayAt = -Infinity;
         this.localPlayerPoint = new THREE.Vector3();
         this.inverseRotation = new THREE.Quaternion();
         this.volumeGizmo = null;
@@ -39,6 +40,7 @@ export class TriggerVolumeComponentRuntime {
         this.inside = false;
         this.activeInside = false;
         this.lastEnterAt = -Infinity;
+        this.lastStayAt = -Infinity;
         this._updateVolumeGizmo();
         this.context.setStatus('ready', 'Waiting for the local player');
     }
@@ -49,7 +51,8 @@ export class TriggerVolumeComponentRuntime {
         const component = this.context.getComponent();
         const properties = component?.properties || {};
         const root = this.context.object?.mesh;
-        if (this.destroyed || properties.showVolume !== true || !root?.add) return;
+        if (this.destroyed || (properties.showVolume !== true
+            && this.context.isEditorFocused?.() !== true) || !root?.add) return;
         this.volumeGizmo = properties.shape === 'sphere'
             ? createWireSphereGizmo({
                 radius: Math.max(0.01, finite(properties.radius, 2)),
@@ -146,8 +149,16 @@ export class TriggerVolumeComponentRuntime {
             if (this.elapsed - this.lastEnterAt >= cooldown) {
                 this.activeInside = true;
                 this.lastEnterAt = this.elapsed;
+                this.lastStayAt = this.elapsed;
                 this._dispatch('enter', properties);
                 this.context.setStatus('ready', 'Local player is inside');
+            }
+        } else if (geometricallyInside && this.activeInside) {
+            const interval = Math.max(0.05, finite(properties.stayInterval, 1));
+            if (this.elapsed - this.lastStayAt >= interval) {
+                const elapsedInside = this.elapsed - this.lastEnterAt;
+                this.lastStayAt = this.elapsed;
+                this._dispatch('stay', properties, { elapsedInside });
             }
         } else if (!geometricallyInside && this.inside) {
             this.inside = false;
@@ -157,6 +168,10 @@ export class TriggerVolumeComponentRuntime {
             }
             this.context.setStatus('ready', 'Waiting for the local player');
         }
+    }
+
+    setEditorFocused() {
+        this._updateVolumeGizmo();
     }
 
     destroy() {
@@ -173,7 +188,7 @@ export function createTriggerVolumeComponentDefinition() {
         type: 'trigger-volume',
         version: 1,
         displayName: 'Trigger Volume',
-        description: 'Emits local-player enter and exit events from invisible box or sphere bounds.',
+        description: 'Emits local-player enter, repeating stay, and exit events from invisible box or sphere bounds.',
         category: 'Interaction',
         targets: ['object'],
         allowMultiple: true,
@@ -188,7 +203,8 @@ export function createTriggerVolumeComponentDefinition() {
             radius: 2,
             showVolume: false,
             movementMode: 'any',
-            cooldown: 0
+            cooldown: 0,
+            stayInterval: 1
         },
         propertySchema: {
             shape: {
@@ -230,6 +246,10 @@ export function createTriggerVolumeComponentDefinition() {
             cooldown: {
                 type: 'number', label: 'Re-entry cooldown (seconds)', min: 0, max: 86400, step: 0.1,
                 description: 'After an entry, suppresses another entry until this time has elapsed.'
+            },
+            stayInterval: {
+                type: 'number', label: 'Stay repeat interval (seconds)', min: 0.05, max: 86400, step: 0.05,
+                description: 'While the local player remains inside, emits a stay event at this interval.'
             }
         },
         createRuntime: (context) => new TriggerVolumeComponentRuntime(context)

@@ -588,19 +588,23 @@ actions are checked against the target definition. Their invocation trace is
 bounded to 32 entries and rejects cycles, so a Timer cannot recursively fire
 itself forever.
 
-Triggers can listen for `enter` and `exit` in addition to interaction and
-messages. Those events are produced by Trigger Volume for the local player.
+Triggers can listen for `enter`, repeating `stay`, and `exit` in addition to
+interaction and messages. Those events are produced by Trigger Volume for the
+local player. A target-free `wait` action pauses the current ordered action
+list for up to 24 hours. Waits are lifecycle-owned: editing, stopping, or
+removing the source component aborts the delay before a stale next action runs.
 
 ## Creator component pack
 
 ### Trigger Volume
 
 `trigger-volume` adds invisible box or sphere bounds around an object. It
-dispatches local-player `enter` and `exit` events to components on that object,
-supports local offsets, can filter for Walk Mode or Fly Mode, and has a
-re-entry cooldown. Authors can temporarily show a non-pickable wireframe volume
-while positioning it. Occupancy and cooldown clocks are transient per client;
-only the authored bounds and visibility preference persist.
+dispatches local-player `enter`, interval-driven `stay`, and `exit` events to
+components on that object, supports local offsets, can filter for Walk Mode or
+Fly Mode, and has a re-entry cooldown. Authors can temporarily show a
+non-pickable wireframe volume while positioning it. Occupancy, cooldown, and
+stay clocks are transient per client; only the authored bounds, interval, and
+visibility preference persist.
 
 ### Timer / Sequence
 
@@ -612,8 +616,11 @@ and action execution preserves authored order.
 
 ### State Machine
 
-`state-machine` provides JSON-authored named states, initial variables,
-conditional transitions, and state-enter/state-exit/transition action lists.
+`state-machine` provides named states, initial variables, conditional
+transitions, and state-enter/state-exit/transition action lists through a
+form-based editor. State renames update initial/from/to references atomically;
+variable renames update transition conditions. The serialized format remains
+plain versioned JSON for compatibility, but authors no longer edit raw JSON.
 It can react directly to interaction, enter/exit, and named message events.
 Callable actions set or toggle state, reset, set a variable, or fire a named
 transition. Current state and variables are deliberately transient local
@@ -622,7 +629,9 @@ runtime state; the authored machine definition persists and synchronizes.
 ### Transform Animator
 
 `transform-animator` interpolates an object's position, Euler rotation, and
-scale from its authored base to a relative or absolute target. It supports
+scale from its authored base through an optional ordered waypoint path. Each
+waypoint has position, rotation, scale, duration, and easing; an empty path
+retains the compatible single relative/absolute target. It supports
 linear/ease-in/ease-out/ease-in-out timing, looping, ping-pong, autoplay, and
 `play`, `pause`, `reverse`, `reset`, and `finish` actions. Per-frame animation
 does not create persistence or network churn. Deliberate reset and finish
@@ -631,6 +640,9 @@ stay local so a relative autoplay animation cannot accumulate its offset after
 every reload. Generic space persistence also reads the animator's authored
 baseline rather than its current presentation frame, preserving the original
 position, Euler rotation, and non-uniform XYZ scale across crashes and restarts.
+At a non-looping endpoint and each loop/ping-pong endpoint, it runs the authored
+`onComplete` action list, emits `component:transform-animation-complete`, and
+sends the chainable `transform-animation-complete` component message.
 
 ### Collider / Walkable Surface
 
@@ -905,12 +917,17 @@ implementations with:
 - `onUpdate`, only when `needsUpdate: true` is explicitly declared
 
 Create/start, interaction, message, destroy, and opted-in update routing are in
-place. Trigger Volume now produces local-player enter/exit events; attaching a
-behavior alone does not synthesize occupancy events.
+place. Core ships five trusted, configurable starter behaviors: **Spin**,
+**Hover / Bob**, **Look At**, **Patrol**, and **Follow Player**. Trigger Volume
+produces local-player enter/stay/exit events; attaching a behavior alone does
+not synthesize occupancy events.
 
 Behavior implementations receive a constrained API instead of the raw engine:
 
 - read their object, attached components, and configured properties
+- read another active object by stable ID and the local player pose
+- apply a presentation-only transform to their own object; persistence keeps
+  the authored transform and teardown restores it when no later edit superseded it
 - invoke supported actions on components attached to the same host
 - update schema-declared component properties
 - emit named events/messages
@@ -961,6 +978,17 @@ the system clipboard when browser permission allows it. Paste accepts only an
 installed component type compatible with the target and current edit
 permissions; it prepares referenced assets, enforces `allowMultiple`, creates
 fresh component/action IDs, remaps self-references, and preserves enabled state.
+
+Every editable field with a declared default has a local **Reset** control.
+Slider scrubbing applies a debounced live runtime preview and records one undo
+entry when the scrub completes. Add, paste, remove, reorder, enable, and property
+changes also share the ordinary 100-entry world undo/redo history. Asset slots
+accept compatible drags from Inventory or local Grid storage, and object
+reference fields can enter a one-click world picker instead of requiring an ID.
+Expanding a light, audio/trigger volume, collider, or particle component card
+temporarily focuses its non-pickable gizmo; closing or collapsing the focused
+card removes that editor-only visualization unless its explicit visibility
+toggle remains enabled.
 
 All component color controls pair the native color well with alpha controls.
 Opaque values retain the compact `#RRGGBB` form and translucent values serialize
@@ -1193,7 +1221,7 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   and revision model; the current editor deliberately exposes Plaza components
   as read-only.
 - Trigger Volume currently represents only the local player. Multiplayer
-  enter/exit and object/object overlap remain future event producers.
+  enter/stay/exit and object/object overlap remain future event producers.
 - State Machine variables/current state, Timer clocks, animation progress,
   particle state, media playback position, and web activation consent are
   transient per client. Persisting selected runtime state needs explicit

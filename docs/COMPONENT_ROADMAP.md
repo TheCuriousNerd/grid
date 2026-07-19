@@ -28,9 +28,11 @@ Tier 2 is the infrastructure the later tiers consume.
 
 **Status:** Tiers 1-4 landed 2026-07-16 (Tier 1+2: PR #68; Tier 3+4:
 PR #70), the bounded shader/camera-effects Tier 5 landed in PR #85 on
-2026-07-17, and Tier 7's compatibility-first rename landed in PR #101. Checked
-items are implemented in the current source. Unchecked items are the remaining
-roadmap; they must not be inferred from a similarly named control.
+2026-07-17, Tier 7's compatibility-first rename landed in PR #101, Tier 6
+logic/editor power landed 2026-07-19, and Tier 7 detached multi-object Prefabs
+landed in PR #104. Checked items are implemented in the current source. Unchecked
+items are the remaining roadmap; they must not be inferred from a similarly named
+control.
 The current runtime contracts and ownership model are documented in
 `docs/VFX_AND_SHADERS.md`.
 
@@ -208,18 +210,18 @@ The official Unity and Epic comparison sources are linked in
 
 ## Tier 6 — Logic & editor power
 
-- [ ] Starter behavior pack: spin, hover/bob, look-at, patrol, follow-player
-      (registry + capability API already built, ships empty)
-- [ ] `wait` action type in trigger action lists (turns them into sequencing tools)
-- [ ] Trigger volume `stay` event + repeat interval
-- [ ] TransformAnimator: multi-waypoint paths + completion event
-- [ ] Form-based State Machine editor (replace raw JSON textareas)
-- [ ] Undo for component edits (UndoHistory exists; ComponentEditor bypasses it)
-- [ ] Live preview while scrubbing sliders (commit on `input` with debounce)
+- [x] Starter behavior pack: spin, hover/bob, look-at, patrol, follow-player
+      through the trusted behavior registry and narrow transform/player-query capabilities
+- [x] `wait` action type in trigger action lists (turns them into sequencing tools)
+- [x] Trigger volume `stay` event + repeat interval
+- [x] TransformAnimator: multi-waypoint paths + completion event
+- [x] Form-based State Machine editor (replace raw JSON textareas)
+- [x] Undo for component edits through the shared `UndoHistory`
+- [x] Live preview while scrubbing sliders (commit on `input` with debounce)
 - [x] Copy/paste components through a versioned in-app/system clipboard format
-- [ ] Per-field reset-to-default
-- [ ] Drag-and-drop into asset slots; click-to-pick object references
-- [ ] Selection-driven gizmo visibility (show light/volume gizmos when selected)
+- [x] Per-field reset-to-default
+- [x] Drag-and-drop into asset slots; click-to-pick object references
+- [x] Selection-driven gizmo visibility (expanded component cards focus their light/volume helpers)
 
 ## Tier 7 — Prefabs & persistent hierarchy
 

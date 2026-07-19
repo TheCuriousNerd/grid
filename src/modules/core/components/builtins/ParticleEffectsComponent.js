@@ -577,8 +577,9 @@ export class ParticleEffectsComponentRuntime {
         this.directionGizmo = null;
         this.volumeGizmo = null;
         if (!this.object?.mesh?.add || this.destroyed || !config) return;
+        const editorFocused = this.context.isEditorFocused?.() === true;
         const offset = new THREE.Vector3(config.offset.x, config.offset.y, config.offset.z);
-        if (config.showGizmo) {
+        if (config.showGizmo || editorFocused) {
             // Every shape is oriented by the authored direction; the spread
             // cone is only meaningful for shapes that travel along it.
             this.directionGizmo = createDirectionGizmo({
@@ -595,7 +596,7 @@ export class ParticleEffectsComponentRuntime {
             this.directionGizmo.position.copy(offset);
             this.object.mesh.add(this.directionGizmo);
         }
-        if (config.showVolume) {
+        if (config.showVolume || editorFocused) {
             if (config.shape === 'box') {
                 this.volumeGizmo = createWireBoxGizmo({
                     width: config.boxSize.x,
@@ -635,6 +636,10 @@ export class ParticleEffectsComponentRuntime {
             this.volumeGizmo.position.copy(offset);
             this.object.mesh.add(this.volumeGizmo);
         }
+    }
+
+    setEditorFocused() {
+        this._updateGizmos();
     }
 
     _resetRandom(seed = DEFAULT_PARTICLE_SEED) {

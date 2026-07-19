@@ -314,12 +314,14 @@ export class WorldInteractions {
         this.selection = new Map(); // entityId -> { entity, helper }
         this.transformClipboard = null; // { position, rotation, scale } plain objects
         this.freeTransform = null; // { entity, controls, hud }
+        this.entityPick = null; // { resolve, excludeIds }
         this._renamePopup = null;
         this.history = new UndoHistory(grid);
 
         this._onFreeTransformKeyDown = this._onFreeTransformKeyDown.bind(this);
         this._onFreeTransformKeyUp = this._onFreeTransformKeyUp.bind(this);
         this._onGlobalKeyDown = this._onGlobalKeyDown.bind(this);
+        this._onEntityPickKeyDown = this._onEntityPickKeyDown.bind(this);
 
         this._onMoveMouseMove = this._onMoveMouseMove.bind(this);
         this._onMoveClick = this._onMoveClick.bind(this);
@@ -422,6 +424,7 @@ export class WorldInteractions {
             () => this._cancelDrag(),
             () => this._cancelRotate(),
             () => this._endBoxSelect(),
+            () => this._finishEntityPick(null),
             () => this._clearDropTargetHighlight?.(),
             () => this._clearSelection(),
             () => this._renamePopup?.close?.(),
@@ -445,6 +448,7 @@ export class WorldInteractions {
         this._cancelDrag();
         this._cancelRotate();
         this._endBoxSelect();
+        this._finishEntityPick(null);
         this._clearSelection();
         this.grid.modules.get('core.ui')?.api?.hideContextMenu?.();
         this._renamePopup?.close?.();
@@ -5015,6 +5019,35 @@ export class WorldInteractions {
     }
 
     // --- Move mode (context menu): click sets x/z, then mouse sets height ---
+    pickEntity({ excludeIds = [] } = {}) {
+        this._finishEntityPick(null);
+        return new Promise((resolve) => {
+            this.entityPick = {
+                resolve,
+                excludeIds: new Set((excludeIds || []).map(String))
+            };
+            window.addEventListener('keydown', this._onEntityPickKeyDown, true);
+            this._showModeChip('Pick an object in the world · Esc to cancel');
+        });
+    }
+
+    _finishEntityPick(entityId = null) {
+        const picker = this.entityPick;
+        if (!picker) return false;
+        this.entityPick = null;
+        window.removeEventListener('keydown', this._onEntityPickKeyDown, true);
+        this._hideModeChip();
+        picker.resolve(entityId);
+        return true;
+    }
+
+    _onEntityPickKeyDown(event) {
+        if (!this.entityPick || event.key !== 'Escape') return;
+        event.preventDefault();
+        event.stopPropagation();
+        this._finishEntityPick(null);
+    }
+
     _beginMove(entity) {
         this._cancelMove();
 
@@ -5098,6 +5131,12 @@ export class WorldInteractions {
 
     // --- Drag mode: left-click-hold carries the entity at a fixed distance ---
     async _onEntityMouseDown({ entityId, object, point, screenX, screenY, alt }) {
+        if (this.entityPick) {
+            if (!this.entityPick.excludeIds.has(String(entityId))) {
+                this._finishEntityPick(String(entityId));
+            }
+            return;
+        }
         if (this.moveState || this.dragState || this.rotateState || this._gizmoBusy()) return;
 
         let entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
@@ -5979,6 +6018,10 @@ export class WorldInteractions {
 
     // --- Box selection: left-drag on empty space selects entities ---
     _onWorldMouseDown({ screenX, screenY, shift = false }) {
+        if (this.entityPick) {
+            this._finishEntityPick(null);
+            return;
+        }
         if (this.moveState || this.dragState || this.boxState || this.rotateState || this._gizmoBusy()) return;
 
         this.boxState = {

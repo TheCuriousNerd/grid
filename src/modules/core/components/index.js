@@ -38,6 +38,7 @@ import {
     createResizableComponentDefinition,
     resolveObjectResizePolicy
 } from './builtins/ResizableComponent.js';
+import { STARTER_BEHAVIORS } from './builtins/StarterBehaviors.js';
 
 const BUILTIN_DEFINITIONS = [
     createModelComponentDefinition,
@@ -101,6 +102,12 @@ export default {
                 replace: true
             });
         }
+        for (const definition of STARTER_BEHAVIORS) {
+            this.behaviors.register(definition, {
+                owner: grid.moduleId,
+                replace: true
+            });
+        }
 
         for (const key of Object.keys(this.api)) {
             if (typeof this.api[key] === 'function') this.api[key] = this.api[key].bind(this);
@@ -129,6 +136,9 @@ export default {
         for (const event of ['context:changed', 'space:components-changed', 'world:replaced']) {
             grid.modules.on(event, syncTargets);
         }
+        grid.modules.on('component:editor-focus', ({ target, componentId } = {}) => {
+            this.runtime?.setEditorFocus(target, componentId);
+        });
         const enterActiveSpace = (reason, payload = {}) => {
             syncTargets();
             const spaces = this.grid.modules.get('core.spaces');
@@ -420,8 +430,10 @@ export default {
             return this.registry.list(targetKind);
         },
 
-        listBehaviors() {
-            return this.behaviors.list();
+        listBehaviors(targetKind = null) {
+            return this.behaviors.list().filter((definition) =>
+                !targetKind || !Array.isArray(definition.targets)
+                || definition.targets.includes(targetKind));
         },
 
         getComponents(rawTarget) {
@@ -434,6 +446,27 @@ export default {
             const components = this.grid.modules.get('core.spaces')?.api
                 ?.getSpaceComponents?.(Number(target.id));
             return cloneJSON(Array.isArray(components) ? components : [], []);
+        },
+
+        restoreComponentsSnapshot(rawTarget, snapshot) {
+            const resolved = this._resolveMutableTarget(rawTarget);
+            if (!resolved || !Array.isArray(snapshot)) return false;
+            const next = cloneJSON(snapshot, null);
+            if (!Array.isArray(next)) return false;
+            const ids = new Set();
+            for (const component of next) {
+                if (!component || typeof component !== 'object' || Array.isArray(component)
+                    || typeof component.id !== 'string' || !component.id || ids.has(component.id)) {
+                    return false;
+                }
+                ids.add(component.id);
+                const prepared = this.registry.prepare(component, resolved.target.kind);
+                if (prepared.known && (prepared.unsupportedVersion || prepared.errors.length)) return false;
+            }
+            resolved.components.splice(0, resolved.components.length, ...next);
+            this.runtime.reconcileTarget(resolved.target);
+            this._commitTarget(resolved.target);
+            return true;
         },
 
         async addComponent(rawTarget, type, initialProperties = {}) {

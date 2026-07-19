@@ -94,6 +94,8 @@ export default {
         this.api.openCyberdeck = this.api.openCyberdeck.bind(this);
         this.api.goToEntity = this.api.goToEntity.bind(this);
         this.api.teleportTo = this.api.teleportTo.bind(this);
+        this.api.registerUndo = this.api.registerUndo.bind(this);
+        this.api.pickEntity = this.api.pickEntity.bind(this);
         this.api.spawnEntity = this.api.spawnEntity.bind(this);
         this.api.spawnEntityFromData = this.api.spawnEntityFromData.bind(this);
         this.api.spawnEntityGraphFromData = this.api.spawnEntityGraphFromData.bind(this);
@@ -344,6 +346,19 @@ export default {
         },
 
         // Permission-aware, undoable spawn path shared by UI and console.
+        registerUndo(entry) {
+            if (!entry || typeof entry.undo !== 'function' || typeof entry.redo !== 'function') {
+                return false;
+            }
+            if (typeof this.worldInteractions?.history?.push !== 'function') return false;
+            this.worldInteractions.history.push(entry);
+            return true;
+        },
+
+        pickEntity(options = {}) {
+            return this.worldInteractions.pickEntity(options);
+        },
+
         spawnEntity(type, position) {
             return this.worldInteractions.spawnEntity(type, position);
         },
