@@ -166,7 +166,8 @@ export class LightComponentRuntime {
     _updateGizmo(component = this.context.getComponent()) {
         disposeComponentGizmo(this.gizmo);
         this.gizmo = null;
-        if (this.destroyed || component?.properties?.showGizmo !== true || !this.object?.mesh?.add) {
+        if (this.destroyed || (component?.properties?.showGizmo !== true
+            && this.context.isEditorFocused?.() !== true) || !this.object?.mesh?.add) {
             return;
         }
         const properties = component.properties || {};
@@ -227,6 +228,10 @@ export class LightComponentRuntime {
 
     updateFrame() {
         this._syncGizmoWorldTransform();
+    }
+
+    setEditorFocused() {
+        this._updateGizmo();
     }
 
     _removeLight() {

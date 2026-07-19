@@ -3,6 +3,7 @@ import {
     clearEntityPersistenceTransform,
     setEntityPersistenceTransform
 } from '../../entities/Entity.js';
+import { validateComponentActions } from './TriggerComponent.js';
 
 const EASING = {
     linear: (t) => t,
@@ -84,8 +85,12 @@ export class TransformAnimatorComponentRuntime {
         this.direction = 1;
         this.base = null;
         this.target = null;
+        this.segments = [];
+        this.totalDuration = 1;
         this.restoreTransform = null;
         this.lastAppliedTransform = null;
+        this.completionGeneration = 0;
+        this.completionController = null;
     }
 
     start() {
@@ -96,28 +101,32 @@ export class TransformAnimatorComponentRuntime {
         this.base = captureAuthoredTransform(object);
         this.restoreTransform = cloneTransform(this.base);
         this._setPersistenceTransform(this.base);
-        this._buildTarget(this.context.getComponent().properties || {});
+        this._buildPath(this.context.getComponent().properties || {});
         this.playing = this.context.getComponent().properties.autoplay === true;
         this._setStatus();
     }
 
-    _buildTarget(properties) {
+    _resolveTarget(properties, waypoint = null) {
         const relative = properties.transformMode !== 'absolute';
+        const source = waypoint && typeof waypoint === 'object' ? waypoint : properties;
+        const authoredPosition = source.position || {};
+        const authoredRotation = source.rotation || {};
+        const authoredScale = source.scale || {};
         const position = new THREE.Vector3(
-            finite(properties.positionX, 0),
-            finite(properties.positionY, 0),
-            finite(properties.positionZ, 0)
+            finite(authoredPosition.x ?? source.positionX, 0),
+            finite(authoredPosition.y ?? source.positionY, 0),
+            finite(authoredPosition.z ?? source.positionZ, 0)
         );
         const rotation = new THREE.Euler(
-            THREE.MathUtils.degToRad(finite(properties.rotationX, 0)),
-            THREE.MathUtils.degToRad(finite(properties.rotationY, 0)),
-            THREE.MathUtils.degToRad(finite(properties.rotationZ, 0)),
+            THREE.MathUtils.degToRad(finite(authoredRotation.x ?? source.rotationX, 0)),
+            THREE.MathUtils.degToRad(finite(authoredRotation.y ?? source.rotationY, 0)),
+            THREE.MathUtils.degToRad(finite(authoredRotation.z ?? source.rotationZ, 0)),
             this.base.rotation.order
         );
         const scale = new THREE.Vector3(
-            finite(properties.scaleX, 1),
-            finite(properties.scaleY, 1),
-            finite(properties.scaleZ, 1)
+            finite(authoredScale.x ?? source.scaleX, 1),
+            finite(authoredScale.y ?? source.scaleY, 1),
+            finite(authoredScale.z ?? source.scaleZ, 1)
         );
         if (relative) {
             position.add(this.base.position);
@@ -126,7 +135,29 @@ export class TransformAnimatorComponentRuntime {
             rotation.z += this.base.rotation.z;
             scale.multiply(this.base.scale);
         }
-        this.target = { position, rotation, scale };
+        return { position, rotation, scale };
+    }
+
+    _buildPath(properties) {
+        const authored = Array.isArray(properties.waypoints) && properties.waypoints.length
+            ? properties.waypoints
+            : [null];
+        let from = cloneTransform(this.base);
+        this.segments = authored.slice(0, 64).map((waypoint) => {
+            const to = this._resolveTarget(properties, waypoint);
+            const duration = Math.max(0.01, finite(waypoint?.duration, properties.duration ?? 1));
+            const easingName = EASING[waypoint?.easing] ? waypoint.easing : properties.easing;
+            const segment = {
+                from,
+                to,
+                duration,
+                easing: EASING[easingName] || EASING.linear
+            };
+            from = cloneTransform(to);
+            return segment;
+        });
+        this.totalDuration = this.segments.reduce((total, segment) => total + segment.duration, 0) || 1;
+        this.target = cloneTransform(this.segments.at(-1)?.to || this.base);
     }
 
     _applyTransform(transform) {
@@ -168,18 +199,29 @@ export class TransformAnimatorComponentRuntime {
     }
 
     _applyProgress(progress) {
-        const properties = this.context.getComponent().properties || {};
-        const easing = EASING[properties.easing] || EASING.linear;
-        const amount = easing(THREE.MathUtils.clamp(progress, 0, 1));
+        const bounded = THREE.MathUtils.clamp(progress, 0, 1);
+        let elapsed = bounded * this.totalDuration;
+        let segment = this.segments.at(-1);
+        for (const candidate of this.segments) {
+            segment = candidate;
+            if (elapsed <= candidate.duration) break;
+            elapsed -= candidate.duration;
+        }
+        if (!segment) return;
+        const amount = segment.easing(THREE.MathUtils.clamp(
+            segment.duration > 0 ? elapsed / segment.duration : 1,
+            0,
+            1
+        ));
         const transform = {
-            position: this.base.position.clone().lerp(this.target.position, amount),
+            position: segment.from.position.clone().lerp(segment.to.position, amount),
             rotation: new THREE.Euler(
-                THREE.MathUtils.lerp(this.base.rotation.x, this.target.rotation.x, amount),
-                THREE.MathUtils.lerp(this.base.rotation.y, this.target.rotation.y, amount),
-                THREE.MathUtils.lerp(this.base.rotation.z, this.target.rotation.z, amount),
+                THREE.MathUtils.lerp(segment.from.rotation.x, segment.to.rotation.x, amount),
+                THREE.MathUtils.lerp(segment.from.rotation.y, segment.to.rotation.y, amount),
+                THREE.MathUtils.lerp(segment.from.rotation.z, segment.to.rotation.z, amount),
                 this.base.rotation.order
             ),
-            scale: this.base.scale.clone().lerp(this.target.scale, amount)
+            scale: segment.from.scale.clone().lerp(segment.to.scale, amount)
         };
         this._applyTransform(transform);
     }
@@ -247,7 +289,40 @@ export class TransformAnimatorComponentRuntime {
         this._writeAuthoredTransform(this.restoreTransform);
         this._commit();
         this._setStatus('Finished');
+        this._emitCompletion('finish');
         return true;
+    }
+
+    async _emitCompletion(reason = 'endpoint') {
+        const generation = ++this.completionGeneration;
+        this.completionController?.abort();
+        const controller = new AbortController();
+        this.completionController = controller;
+        const component = this.context.getComponent();
+        const payload = {
+            reason,
+            direction: this.direction < 0 ? 'reverse' : 'forward',
+            componentId: component?.id || null
+        };
+        this.context.grid.modules.emit('component:transform-animation-complete', {
+            target: { ...this.context.target },
+            ...payload
+        });
+        for (const action of component?.properties?.onComplete || []) {
+            if (this.destroyed || generation !== this.completionGeneration) return;
+            await this.context.manager.executeTriggerAction(this.context.host, action, {
+                type: 'transform-animation-complete',
+                transformAnimatorComponentId: component.id,
+                _actionSignal: controller.signal,
+                ...payload
+            });
+        }
+        if (this.destroyed || generation !== this.completionGeneration) return;
+        this.context.manager.emitMessage(this.context.target, 'transform-animation-complete', payload, {
+            objectId: this.context.target.id,
+            componentId: component?.id || null
+        });
+        if (this.completionController === controller) this.completionController = null;
     }
 
     _completeEndpoint() {
@@ -259,12 +334,13 @@ export class TransformAnimatorComponentRuntime {
         // base and drift by the authored offset again. Explicit reset/finish
         // actions remain the deliberate persistence boundaries.
         this._setStatus('Finished');
+        void this._emitCompletion('endpoint');
     }
 
     updateFrame(deltaTime) {
         if (!this.playing || this.destroyed) return;
         const properties = this.context.getComponent().properties || {};
-        const duration = Math.max(0.01, finite(properties.duration, 1));
+        const duration = Math.max(0.01, this.totalDuration);
         let next = this.progress + this.direction * Math.max(0, finite(deltaTime, 0)) / duration;
         const loop = properties.loop === true;
         if (!loop && (next >= 1 || next <= 0)) {
@@ -273,6 +349,7 @@ export class TransformAnimatorComponentRuntime {
             return;
         }
         if (loop) {
+            const crossedEndpoint = next >= 1 || next <= 0;
             if (properties.pingPong === true) {
                 // Convert progress and direction into a monotonically
                 // increasing two-unit phase. This handles either endpoint and
@@ -285,6 +362,7 @@ export class TransformAnimatorComponentRuntime {
             } else {
                 next = ((next % 1) + 1) % 1;
             }
+            if (crossedEndpoint) void this._emitCompletion('loop');
         }
         this.progress = THREE.MathUtils.clamp(next, 0, 1);
         this._applyProgress(this.progress);
@@ -292,6 +370,9 @@ export class TransformAnimatorComponentRuntime {
     }
 
     update(nextComponent) {
+        this.completionGeneration++;
+        this.completionController?.abort();
+        this.completionController = null;
         const continuePlaying = this.playing || nextComponent.properties.autoplay === true;
         const object = this.context.object;
         const stillOwnsTransform = transformMatchesObject(this.lastAppliedTransform, object);
@@ -308,7 +389,7 @@ export class TransformAnimatorComponentRuntime {
         this._applyTransform(nextBase);
         this.progress = 0;
         this.direction = 1;
-        this._buildTarget(nextComponent.properties || {});
+        this._buildPath(nextComponent.properties || {});
         this.playing = continuePlaying;
         this._applyProgress(0);
         this._setStatus();
@@ -329,7 +410,7 @@ export class TransformAnimatorComponentRuntime {
         this.progress = 0;
         this.direction = 1;
         this._writeAuthoredTransform(nextBase);
-        this._buildTarget(this.context.getComponent().properties || {});
+        this._buildPath(this.context.getComponent().properties || {});
         this.lastAppliedTransform = captureTransform(object);
         this._setStatus();
         return true;
@@ -339,6 +420,9 @@ export class TransformAnimatorComponentRuntime {
         if (this.destroyed) return;
         this.destroyed = true;
         this.playing = false;
+        this.completionGeneration++;
+        this.completionController?.abort();
+        this.completionController = null;
         // Restore only while the object still has the exact transform last
         // written by this runtime. A later move/rotate/scale from the editor or
         // another component is authoritative and must survive component
@@ -384,7 +468,9 @@ export function createTransformAnimatorComponentDefinition() {
             easing: 'ease-in-out',
             loop: false,
             pingPong: false,
-            autoplay: false
+            autoplay: false,
+            waypoints: [],
+            onComplete: []
         },
         propertySchema: {
             transformMode: {
@@ -416,7 +502,15 @@ export function createTransformAnimatorComponentDefinition() {
                 type: 'boolean', label: 'Ping-pong',
                 visibleWhen: { property: 'loop', equals: true }
             },
-            autoplay: { type: 'boolean', label: 'Play automatically' }
+            autoplay: { type: 'boolean', label: 'Play automatically' },
+            waypoints: {
+                type: 'array', editor: 'waypoints', label: 'Waypoint path',
+                description: 'Optional ordered targets. When empty, the single target fields above are used.'
+            },
+            onComplete: {
+                type: 'actions', label: 'On path complete',
+                description: 'Runs at a non-looping endpoint and at each loop or ping-pong endpoint.'
+            }
         },
         actions: {
             play: action('Play animation', 'play'),
@@ -424,6 +518,43 @@ export function createTransformAnimatorComponentDefinition() {
             reverse: action('Reverse animation', 'reverse'),
             reset: action('Reset to base transform', 'reset'),
             finish: action('Finish at the current endpoint', 'finish')
+        },
+        validate(component) {
+            const waypoints = component.properties?.waypoints || [];
+            const errors = validateComponentActions(
+                component.properties?.onComplete || [],
+                'properties.onComplete'
+            );
+            if (!Array.isArray(waypoints) || waypoints.length > 64) {
+                errors.push({
+                    path: 'properties.waypoints',
+                    message: 'Waypoint path must contain at most 64 entries'
+                });
+                return errors;
+            }
+            for (const [index, waypoint] of waypoints.entries()) {
+                const path = `properties.waypoints.${index}`;
+                if (!waypoint || typeof waypoint !== 'object' || Array.isArray(waypoint)) {
+                    errors.push({ path, message: `Waypoint ${index + 1} must be an object` });
+                    continue;
+                }
+                for (const [key, fallback] of [['position', 0], ['rotation', 0], ['scale', 1]]) {
+                    const vector = waypoint[key];
+                    if (!vector || !['x', 'y', 'z'].every((axis) => Number.isFinite(vector[axis]))) {
+                        errors.push({ path: `${path}.${key}`, message: `Waypoint ${index + 1} ${key} must be a finite vector` });
+                    } else if (fallback === 1 && ['x', 'y', 'z'].some((axis) => vector[axis] <= 0)) {
+                        errors.push({ path: `${path}.${key}`, message: `Waypoint ${index + 1} scale must stay above zero` });
+                    }
+                }
+                if (waypoint.duration !== undefined &&
+                    (!Number.isFinite(waypoint.duration) || waypoint.duration < 0.01 || waypoint.duration > 86400)) {
+                    errors.push({ path: `${path}.duration`, message: `Waypoint ${index + 1} duration is out of range` });
+                }
+                if (waypoint.easing !== undefined && !EASING[waypoint.easing]) {
+                    errors.push({ path: `${path}.easing`, message: `Waypoint ${index + 1} easing is unsupported` });
+                }
+            }
+            return errors;
         },
         createRuntime: (context) => new TransformAnimatorComponentRuntime(context)
     };
