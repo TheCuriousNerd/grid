@@ -390,6 +390,9 @@ test('multi-object Prefab placement remaps the complete graph before one atomic 
         components: [{
             id: 'root-audio', type: 'audio-source', version: 1, enabled: true,
             properties: { asset: { hash: HASH_A } }
+        }, {
+            id: 'root-sign', type: 'text-sign', version: 1, enabled: true,
+            properties: { text: 'node-1' }
         }]
     });
     const child = hierarchyEntity('child-object', 'Button', {
@@ -443,8 +446,13 @@ test('multi-object Prefab placement remaps the complete graph before one atomic 
     const manager = new PrefabManager(grid);
     await manager.init();
     const prefab = await manager.createFromEntity(root);
-    // The definition can disappear after capture. Definition-local IDs and
-    // declared external-reference paths still make placement deterministic.
+    assert.equal(prefab.nodes[0].data.components[1].properties.text, 'node-1');
+    assert.ok(prefab.internalReferences.some((reference) =>
+        reference.nodeId === 'node-2'
+        && reference.targetNodeId === 'node-1'
+        && reference.path.at(-1) === 'internalObject'));
+    // The definition can disappear after capture. Recorded internal and
+    // external reference paths still make placement deterministic.
     modules.set('core.components', { api: { listDefinitions: () => [] } });
 
     const firstRoot = await manager.instantiate(prefab.id, { x: 10, y: 2, z: 3 });
@@ -453,6 +461,8 @@ test('multi-object Prefab placement remaps the complete graph before one atomic 
     const first = calls.graphs[0].records;
     assert.equal(firstRoot.id, first[0].data.id);
     assert.deepEqual(first[0].data.position, { x: 10, y: 2, z: 3 });
+    assert.equal(first[0].data.components[1].properties.text, 'node-1',
+        'ordinary component strings that equal a local node ID remain unchanged');
     assert.equal(first[1].data.components[0].properties.parentObjectId, first[0].data.id);
     const rootComponentId = first[0].data.components[0].id;
     const actions = first[1].data.components[1].properties.actions;

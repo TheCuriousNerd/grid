@@ -993,8 +993,9 @@ aliases so installed modules and rollback builds remain compatible.
 Saving a supported object captures its active, eligible Parent / Attachment
 subtree. A version-2 definition contains one root and a parent-first list of
 definition-local nodes, local transforms (including an exact matrix fallback for
-shear), component records, asset dependencies, declared external references, and
-derived preview metadata. The selected root is detached from any source parent;
+shear), component records, asset dependencies, recorded internal-reference paths,
+declared external references, and derived preview metadata. The selected root is
+detached from any source parent;
 cross-layer or unsupported descendants are not silently adopted and are listed
 as exclusions on the Prefab card. Attachment cycles are rejected. A single object
 without hierarchy exclusions may retain the version-1 definition shape.
@@ -1014,7 +1015,9 @@ component, and action IDs; remaps internal object/component references; and then
 spawns the parent-first graph. Component runtimes are deferred until every object
 exists. A failed child spawn removes everything already created. Placement and
 its whole-graph removal/restore use one undo/redo entry. Definitions and placement
-are bounded to 256 objects.
+are bounded to 256 objects. Recorded paths provide the fallback for references
+whose component definition is temporarily unavailable; ordinary strings are never
+treated as references merely because they equal a definition-local node ID.
 
 External references remain stable IDs in the definition and are surfaced on the
 Prefab card. `instantiatePrefab(id, position, options)` accepts an
