@@ -2061,10 +2061,10 @@ export class SpaceManager {
     commitEntityTransform(entityId, options = {}) {
         const entitiesModule = this.grid.modules.get('core.entities');
         const entity = entitiesModule?.api?.get?.(entityId);
-        if (!entity) return;
+        if (!entity) return false;
 
         const tracked = this.layerEntities.get(this.activeLayer);
-        if (!tracked?.has(entityId)) return;
+        if (!tracked?.has(entityId)) return false;
 
         // Presentation components can keep a stable authored transform for
         // persistence while animating the live object. Give the owner a chance
@@ -2097,6 +2097,7 @@ export class SpaceManager {
         } else {
             this._broadcastEntityDelta('move', payload);
         }
+        return true;
     }
 
     // --- Live entity sync ---

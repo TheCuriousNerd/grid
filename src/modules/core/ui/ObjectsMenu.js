@@ -1988,7 +1988,7 @@ export class ObjectsMenu {
             committedByComponent = true;
             current = findParentAttachment(entity);
             if (desired.enabled === false && current) {
-                if (!components.setComponentEnabled(
+                if (!await components.setComponentEnabled(
                     { kind: 'object', id: entity.id }, current.id, false
                 )) return false;
             }
@@ -2007,7 +2007,7 @@ export class ObjectsMenu {
             }
             const enabled = desired.enabled !== false;
             if ((current.enabled !== false) !== enabled) {
-                if (!components.setComponentEnabled(
+                if (!await components.setComponentEnabled(
                     { kind: 'object', id: entity.id }, current.id, enabled
                 )) return false;
                 committedByComponent = true;

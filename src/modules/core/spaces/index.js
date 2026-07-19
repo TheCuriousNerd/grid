@@ -490,7 +490,7 @@ export default {
 
         // Persist + sync an entity transform changed locally (move tool)
         commitEntityTransform(entityId, options = {}) {
-            this.manager.commitEntityTransform(entityId, options);
+            return this.manager.commitEntityTransform(entityId, options);
         },
 
         // Reconcile authored object visibility with current layer/context visibility.

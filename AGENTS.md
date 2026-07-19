@@ -38,6 +38,7 @@ npm run test:files      # File manager
 npm run test:storage    # Large files, Electron references, blob GC
 npm run test:spaces     # World saves, space persistence, layer access policies
 npm run test:components # Component/logic/visual/VFX/model suites
+npm run test:physics    # Spatial queries, fixed physics, controllers, component adapters
 npm run test:input      # Input controller
 npm run test:profiles   # Profile vault and signed chat
 npm run test:prefabs    # Prefabs and legacy Object Template compatibility
@@ -106,6 +107,7 @@ src/
     ├── presence/                   Avatars and colocated presence
     ├── files/                      File entities, blobs, transfer, media controls
     ├── components/                 Object/space component registry and runtime
+    ├── physics/                    Spatial queries, fixed-step bodies, controllers
     ├── inventory/                  Per-user file/folder stash window, world drag in/out
     ├── voice/                      WebRTC voice, VAD, spatial audio
     └── console/                    In-world console and module commands
@@ -135,8 +137,8 @@ High-change UI files deserve special attention:
 Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
 `crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`,
 `ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`,
-`presence`), creator/content systems (`files`, `components`, `inventory`), voice,
-then installed external modules. Do not reorder it casually.
+`presence`), creator/content systems (`files`, `components`, `physics`,
+`inventory`), voice, then installed external modules. Do not reorder it casually.
 
 Supported lifecycle hooks are:
 
