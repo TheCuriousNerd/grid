@@ -1437,7 +1437,9 @@ export class WorldInteractions {
             if (state === 'active' || state === 'disabled') {
                 items.push(
                     {
-                        label: state === 'active' ? 'Disable Module' : 'Enable Module',
+                        // Runtime-only pause — the Cyberdeck's Modules tab is
+                        // the surface for persistent disables.
+                        label: state === 'active' ? 'Pause Module (until restart)' : 'Resume Module',
                         icon: state === 'active' ? '⏸️' : '▶️',
                         action: () => this.grid.modules.setEnabled?.(moduleId, state !== 'active')
                     },

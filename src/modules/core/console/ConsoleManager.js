@@ -1,7 +1,9 @@
+import { ESSENTIAL_MODULES } from '../../../core/ModuleManager.js';
+
 const CONSOLE_WINDOW_KIND = 'developer-console';
 const CONSOLE_STYLE_ID = 'developer-console-styles';
 const DEFAULT_TAB_TITLE_PATTERN = /^Console\s+([1-9]\d*)$/;
-const MOD_USAGE = 'mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id>';
+const MOD_USAGE = 'mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id> | order | sort | safemode';
 
 const LEVELS = Object.freeze({
     log: { label: 'Logs', badge: 'LOG', color: '#d7dce5' },
@@ -1220,17 +1222,18 @@ export class ConsoleManager {
             const targetCommands = new Set([
                 'install', 'uninstall', 'load', 'unload', 'reload', 'enable', 'disable'
             ]);
+            const zeroArgCommands = new Set(['list', 'order', 'sort', 'safemode']);
             if (!sub) {
                 say(`Usage: ${MOD_USAGE}`, '#67d8ef', 'info');
                 return;
             }
-            if (sub !== 'list' && !targetCommands.has(sub)) {
+            if (!zeroArgCommands.has(sub) && !targetCommands.has(sub)) {
                 say(`Unknown mod subcommand: '${rawSub}'.`, '#ff7272', 'error');
                 say(`Usage: ${MOD_USAGE}`, '#67d8ef', 'info');
                 return;
             }
-            if (sub === 'list' && rest.length) {
-                say('Usage: mod list', '#ff7272', 'error');
+            if (zeroArgCommands.has(sub) && rest.length) {
+                say(`Usage: mod ${sub}`, '#ff7272', 'error');
                 return;
             }
             if (targetCommands.has(sub) && (rest.length !== 1 || !String(target || '').trim())) {
@@ -1269,13 +1272,77 @@ export class ConsoleManager {
                         say(`Reloaded ${target}`, '#5ee6a8');
                         break;
                     case 'enable':
-                        await modules.setEnabled(target, true);
+                        // Clears the persisted disable flag; also loads an
+                        // installed module whose boot load was skipped.
+                        await modules.enableInstalled(target);
                         say(`Enabled ${target}`, '#5ee6a8');
                         break;
                     case 'disable':
-                        await modules.setEnabled(target, false);
-                        say(`Disabled ${target}`, '#5ee6a8');
+                        if (ESSENTIAL_MODULES.includes(target)) {
+                            // A persisted disable of an essential module could
+                            // strand the user; pause it for this session only.
+                            await modules.setEnabled(target, false);
+                            say(`Paused ${target} until restart (essential core module; not persisted)`, '#ffbd66', 'warn');
+                        } else {
+                            await modules.setEnabled(target, false, { persist: true });
+                            // Core modules must load in engine order; the
+                            // disable pauses them after boot instead.
+                            say(target.startsWith('core.')
+                                ? `Disabled ${target} — it will load paused at the next launch`
+                                : `Disabled ${target} — it will be skipped at the next launch`, '#5ee6a8');
+                        }
                         break;
+                    case 'order': {
+                        const installed = modules.getInstalled();
+                        if (!installed.length) {
+                            say('No installed modules', '#ffbd66');
+                            break;
+                        }
+                        const violations = modules.checkInstalledOrder();
+                        const disabledIds = new Set(modules.getDisabledIds());
+                        installed.forEach((entry, index) => {
+                            const marks = violations.filter((violation) => violation.id === entry.id);
+                            const flag = disabledIds.has(entry.id) ? ' [disabled]' : '';
+                            say(`  ${index + 1}. ${entry.id}${flag}`, marks.length ? '#ffbd66' : '#5ee6a8');
+                            for (const violation of marks) {
+                                say(`     ⚠ ${violation.message}`, '#ffbd66', 'warn');
+                            }
+                        });
+                        say('External load order applies at the next launch.', '#67d8ef', 'info');
+                        break;
+                    }
+                    case 'sort': {
+                        const result = modules.autoSortInstalled();
+                        if (!result.order.length) {
+                            say('No installed modules to sort', '#ffbd66');
+                            break;
+                        }
+                        say(result.changed
+                            ? `Load order updated (applies at the next launch): ${result.order.join(' -> ')}`
+                            : 'Load order already satisfies every constraint', '#5ee6a8');
+                        for (const warning of result.warnings) {
+                            say(`  ⚠ ${warning.message}`, '#ffbd66', 'warn');
+                        }
+                        break;
+                    }
+                    case 'safemode': {
+                        const result = await modules.enterSafeMode();
+                        if (result.alreadyRunning) {
+                            say('Safe mode is already in progress', '#ffbd66', 'warn');
+                            break;
+                        }
+                        say(`Safe mode: ${result.disabledPersisted.length} installed module(s) disabled for the next launch`, '#5ee6a8');
+                        if (result.unloaded.length) {
+                            say(`  unloaded now: ${result.unloaded.join(', ')}`, '#5ee6a8');
+                        }
+                        if (result.reenabled.length) {
+                            say(`  re-enabled core: ${result.reenabled.join(', ')}`, '#5ee6a8');
+                        }
+                        for (const failure of result.failures) {
+                            say(`  ${failure.id}: ${failure.error?.message || failure.error}`, '#ff7272', 'error');
+                        }
+                        break;
+                    }
                 }
             } catch (e) {
                 say(`mod ${sub}: ${e.message}`, '#ff7272', 'error');
@@ -1288,7 +1355,10 @@ export class ConsoleManager {
                 'mod list (alias: mod ls)',
                 'mod remove ext.hello-grid',
                 'mod reload core.ui',
-                'module disable core.presence'
+                'module disable core.presence',
+                'mod order (load order + warnings)',
+                'mod sort (auto-sort load order)',
+                'mod safemode (core modules only)'
             ],
             category: 'Modules'
         });

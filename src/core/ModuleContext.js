@@ -178,7 +178,14 @@ export class ScopedModules {
     loadModule(id, def, manifest) { return this._manager.loadModule(id, def, manifest); }
     unloadModule(id, options) { return this._manager.unloadModule(id, options); }
     reloadModule(id, def, manifest) { return this._manager.reloadModule(id, def, manifest); }
-    setEnabled(id, enabled) { return this._manager.setEnabled(id, enabled); }
+    setEnabled(id, enabled, options) { return this._manager.setEnabled(id, enabled, options); }
+    enableInstalled(id) { return this._manager.enableInstalled(id); }
+    enterSafeMode() { return this._manager.enterSafeMode(); }
+    getInstalled() { return this._manager.getInstalled(); }
+    getDisabledIds() { return this._manager.getDisabledIds(); }
+    setInstalledOrder(ids) { return this._manager.setInstalledOrder(ids); }
+    checkInstalledOrder() { return this._manager.checkInstalledOrder(); }
+    autoSortInstalled(options) { return this._manager.autoSortInstalled(options); }
     install(url) { return this._manager.install(url); }
     installFromCode(code, options) { return this._manager.installFromCode(code, options); }
     uninstall(id) { return this._manager.uninstall(id); }
