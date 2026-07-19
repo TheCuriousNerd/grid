@@ -1,4 +1,5 @@
 export const SUPPORTED_TRIGGER_ACTIONS = new Set([
+    'wait',
     'play-audio',
     'pause-audio',
     'stop-audio',
@@ -34,6 +35,16 @@ export function validateComponentActions(actions, pathPrefix = 'properties.actio
         }
         if (!SUPPORTED_TRIGGER_ACTIONS.has(action.type)) {
             errors.push({ path: `${path}.type`, message: `Action ${index + 1} has an unsupported operation` });
+        }
+        if (action.type === 'wait') {
+            const seconds = Number(action.seconds);
+            if (!Number.isFinite(seconds) || seconds < 0 || seconds > 86400) {
+                errors.push({
+                    path: `${path}.seconds`,
+                    message: `Action ${index + 1} wait must be between 0 and 86400 seconds`
+                });
+            }
+            continue;
         }
         if (!isRecord(action.target)) {
             errors.push({ path: `${path}.target`, message: `Action ${index + 1} requires a target` });
@@ -76,6 +87,7 @@ export class TriggerComponentRuntime {
         this.context = context;
         this.destroyed = false;
         this.sequenceGeneration = 0;
+        this.sequenceControllers = new Set();
     }
 
     async handleEvent(eventName, event) {
@@ -83,18 +95,30 @@ export class TriggerComponentRuntime {
         const component = this.context.getComponent();
         if ((component.properties.event || 'interact') !== eventName) return false;
         const generation = this.sequenceGeneration;
-        for (const action of component.properties.actions || []) {
-            if (this.destroyed || generation !== this.sequenceGeneration) return false;
-            // Preserve authored order. An asynchronous play or property action
-            // completes before the next operation observes its result.
-            await this.context.manager.executeTriggerAction(
-                this.context.host,
-                action,
-                { ...event, componentId: component.id }
-            );
-            if (this.destroyed || generation !== this.sequenceGeneration) return false;
+        const controller = new AbortController();
+        this.sequenceControllers.add(controller);
+        try {
+            for (const action of component.properties.actions || []) {
+                if (this.destroyed || generation !== this.sequenceGeneration) return false;
+                // Preserve authored order. An asynchronous play, wait, or
+                // property action completes before the next operation observes
+                // its result.
+                await this.context.manager.executeTriggerAction(
+                    this.context.host,
+                    action,
+                    { ...event, componentId: component.id, _actionSignal: controller.signal }
+                );
+                if (this.destroyed || generation !== this.sequenceGeneration) return false;
+            }
+            return true;
+        } finally {
+            this.sequenceControllers.delete(controller);
         }
-        return true;
+    }
+
+    _cancelSequences() {
+        for (const controller of this.sequenceControllers) controller.abort();
+        this.sequenceControllers.clear();
     }
 
     update() {
@@ -102,11 +126,13 @@ export class TriggerComponentRuntime {
         // already being awaited may finish, but no stale authored action runs
         // against the replacement configuration afterward.
         this.sequenceGeneration++;
+        this._cancelSequences();
     }
 
     destroy() {
         this.destroyed = true;
         this.sequenceGeneration++;
+        this._cancelSequences();
     }
 }
 
@@ -136,6 +162,7 @@ export function createTriggerComponentDefinition() {
                     { value: 'interact', label: 'Object is interacted with' },
                     { value: 'message', label: 'Message received' },
                     { value: 'enter', label: 'Local player enters a Trigger Volume' },
+                    { value: 'stay', label: 'Local player stays in a Trigger Volume' },
                     { value: 'exit', label: 'Local player exits a Trigger Volume' }
                 ]
             },

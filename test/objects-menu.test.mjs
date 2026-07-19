@@ -37,6 +37,8 @@ import {
 } from '../src/modules/core/ui/ComponentEditor.js';
 import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
 import { createSpaceSpawnPointComponentDefinition } from '../src/modules/core/components/builtins/SpaceSpawnPointComponent.js';
+import { createStateMachineComponentDefinition } from '../src/modules/core/components/builtins/StateMachineComponent.js';
+import { createBehaviorComponentDefinition } from '../src/modules/core/components/builtins/BehaviorComponent.js';
 import { resolveAttachmentWorldMatrix } from '../src/modules/core/components/builtins/ParentAttachmentComponent.js';
 import {
     SELECTION_BOX_LINE_WIDTH,
@@ -1490,11 +1492,20 @@ test('component editors start every window appearance with all sections collapse
     expandButtons[0].focus();
     expandButtons[0].dispatch('click');
     assert.deepEqual([...firstAppearance.expanded], ['first-trigger']);
+    assert.deepEqual(harness.emitted.at(-1), {
+        event: 'component:editor-focus',
+        payload: {
+            target: { kind: 'object', id: 'component-host' },
+            componentId: 'first-trigger'
+        }
+    });
     assert.equal(firstAppearance.root.querySelectorAll('.ce-card-body').length, 1);
     const expandedButton = firstAppearance.root.querySelectorAll('.ce-expand')[0];
     assert.equal(harness.document.activeElement, expandedButton);
     assert.equal(expandedButton.getAttribute('aria-label'), 'Collapse component');
     firstAppearance.destroy();
+    assert.equal(harness.emitted.at(-1).payload.componentId, null,
+        'closing the inspector clears focus-driven component gizmos');
 
     const nextAppearance = openEditor();
     assert.deepEqual([...nextAppearance.expanded], []);
@@ -1692,6 +1703,9 @@ test('component range-number and direction controls keep linked authored values'
     rangeControl.children[0].value = '125';
     rangeControl.children[0].dispatch('input');
     assert.equal(rangeControl.children[1].value, '125');
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.deepEqual(changes.at(-1), { key: 'size', value: 125 },
+        'range input debounces a live component preview before pointer release');
     rangeControl.children[0].dispatch('change');
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(changes.at(-1), { key: 'size', value: 125 });
@@ -1753,6 +1767,203 @@ test('component range-number and direction controls keep linked authored values'
     fallbackPitch.dispatch('input');
     assert.notEqual(previewArrow.style.transform, upwardProjection,
         'the isometric preview distinguishes positive and negative elevation');
+    editor.destroy();
+});
+
+test('State Machine uses form controls instead of raw JSON authoring', async (t) => {
+    const harness = createHarness(t);
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(text, value) {
+        const option = harness.document.createElement('option');
+        option.textContent = text;
+        option.value = String(value);
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+    harness.document.createDocumentFragment = () => harness.document.createElement('fragment');
+    const definition = createStateMachineComponentDefinition();
+    const component = {
+        id: 'machine-ui',
+        type: 'state-machine',
+        version: 1,
+        enabled: true,
+        properties: structuredClone(definition.defaultProperties)
+    };
+    const api = {
+        listDefinitions: () => [definition],
+        getComponents: () => [structuredClone(component)],
+        validateComponent: () => ({ valid: true, errors: [] }),
+        getComponentStatus: () => ({ state: 'ready' }),
+        async setComponentProperties(_target, _componentId, updates) {
+            Object.assign(component.properties, structuredClone(updates));
+            return true;
+        }
+    };
+    harness.modulesById.set('core.components', { api });
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'object', id: 'machine-host' },
+        targetKind: 'object'
+    });
+    harness.document.body.appendChild(editor.build());
+    editor.root.querySelector('.ce-expand').dispatch('click');
+
+    const form = editor.root.querySelector('.ce-state-machine');
+    assert.ok(form);
+    assert.equal(form.querySelectorAll('.ce-textarea').length, 0,
+        'state, variable, and transition structure is no longer edited as JSON textareas');
+    const buttons = form.querySelectorAll('button');
+    assert.ok(buttons.some((button) => button.textContent === '+ Add State'));
+    assert.ok(buttons.some((button) => button.textContent === '+ Add Variable'));
+    assert.ok(buttons.some((button) => button.textContent === '+ Add Transition'));
+
+    buttons.find((button) => button.textContent === '+ Add State').dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(component.properties.states.map((state) => state.name), ['off', 'on', 'state-3']);
+    editor.destroy();
+});
+
+test('Behavior component schema keeps its property named properties editable', (t) => {
+    const harness = createHarness(t);
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(text, value) {
+        const option = harness.document.createElement('option');
+        option.textContent = text;
+        option.value = String(value);
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+    harness.document.createDocumentFragment = () => harness.document.createElement('fragment');
+    const definition = createBehaviorComponentDefinition();
+    const component = {
+        id: 'behavior-ui',
+        type: 'behavior',
+        version: 1,
+        enabled: true,
+        properties: structuredClone(definition.defaultProperties)
+    };
+    harness.modulesById.set('core.components', { api: {
+        listDefinitions: () => [definition],
+        listBehaviors: () => [{
+            type: 'spin',
+            displayName: 'Spin',
+            propertySchema: { speed: { type: 'number', label: 'Speed' } },
+            defaultProperties: { speed: 45 }
+        }],
+        getComponents: () => [structuredClone(component)],
+        validateComponent: () => ({ valid: true, errors: [] }),
+        getComponentStatus: () => ({ state: 'ready' })
+    } });
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'object', id: 'behavior-host' },
+        targetKind: 'object'
+    });
+    harness.document.body.appendChild(editor.build());
+    editor.root.querySelector('.ce-expand').dispatch('click');
+
+    const fields = editor.root.querySelectorAll('.ce-field');
+    assert.equal(fields.length, 3);
+    assert.equal(editor.root.querySelectorAll('.ce-select').length, 1);
+    editor.destroy();
+});
+
+test('component fields reset defaults, accept asset drops, pick world objects, and register undo', async (t) => {
+    const harness = createHarness(t);
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(text, value) {
+        const option = harness.document.createElement('option');
+        option.textContent = text;
+        option.value = String(value);
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+    const changes = [];
+    const undoEntries = [];
+    const component = {
+        id: 'tier-six-editor',
+        type: 'tier-six-probe',
+        version: 1,
+        enabled: true,
+        properties: { amount: 8, asset: null, target: null }
+    };
+    const definition = {
+        type: 'tier-six-probe',
+        version: 1,
+        displayName: 'Tier Six Probe',
+        targets: ['object'],
+        allowMultiple: false,
+        defaultProperties: { amount: 5, asset: null, target: null },
+        propertySchema: {
+            amount: { type: 'number', label: 'Amount' },
+            asset: { type: 'asset', assetKind: 'image', label: 'Image' },
+            target: { type: 'objectRef', label: 'Target' }
+        }
+    };
+    const componentApi = {
+        listDefinitions: () => [definition],
+        getComponents: () => [structuredClone(component)],
+        async setComponentProperty(_target, _componentId, key, value) {
+            changes.push({ key, value: structuredClone(value) });
+            component.properties[key] = structuredClone(value);
+            return true;
+        },
+        restoreComponentsSnapshot(_target, snapshot) {
+            Object.assign(component, structuredClone(snapshot[0]));
+            return true;
+        }
+    };
+    harness.modulesById.set('core.components', { api: componentApi });
+    harness.modulesById.set('core.ui', { api: {
+        pickEntity: async () => 'picked-object',
+        registerUndo(entry) {
+            undoEntries.push(entry);
+            return true;
+        },
+        showNotification() {}
+    } });
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'object', id: 'tier-six-host' },
+        targetKind: 'object'
+    });
+
+    const amountField = editor._buildField(
+        component, definition, 'amount', definition.propertySchema.amount, [component]);
+    amountField.querySelector('.ce-field-reset').dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(changes.at(-1), { key: 'amount', value: 5 });
+    assert.equal(undoEntries.length, 1);
+    await undoEntries[0].undo();
+    assert.equal(component.properties.amount, 8);
+
+    const asset = editor._buildAssetControl(
+        component, 'asset', definition.propertySchema.asset, null);
+    const file = {
+        hash: 'a'.repeat(64),
+        name: 'poster.png',
+        mimeType: 'image/png',
+        size: 42
+    };
+    asset.dispatch('drop', { dataTransfer: {
+        types: ['application/x-grid-local-file'],
+        getData(type) {
+            return type === 'application/x-grid-local-file' ? JSON.stringify({ file }) : '';
+        }
+    } });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(changes.at(-1).value.hash, file.hash);
+
+    const objectRef = editor._buildObjectRefControl(null, (value) => changes.push({ key: 'target', value }));
+    objectRef.querySelector('button').dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(changes.at(-1), { key: 'target', value: 'picked-object' });
     editor.destroy();
 });
 
@@ -4589,12 +4800,18 @@ test('generic interaction dispatches only an existing interaction on an active e
 test('core.ui exposes the generic world-action delegates', () => {
     const calls = [];
     const receiver = { worldInteractions: {
+        history: { push: (...args) => { calls.push(['history', ...args]); } },
+        pickEntity: (...args) => { calls.push(['pick', ...args]); return 'picked'; },
         inspectActiveWorld: (...args) => { calls.push(['inspect', ...args]); return 'snapshot'; },
         transformEntity: (...args) => { calls.push(['transform', ...args]); return 'transformed'; },
         renameEntity: (...args) => { calls.push(['rename', ...args]); return 'renamed'; },
         removeEntity: (...args) => { calls.push(['remove', ...args]); return true; },
         interactEntity: (...args) => { calls.push(['interact', ...args]); return true; }
     } };
+
+    const undo = { label: 'edit', undo() {}, redo() {} };
+    assert.equal(CoreUI.api.registerUndo.call(receiver, undo), true);
+    assert.equal(CoreUI.api.pickEntity.call(receiver, { excludeIds: ['self'] }), 'picked');
 
     assert.equal(CoreUI.api.inspectActiveWorld.call(receiver, { limit: 4 }), 'snapshot');
     assert.equal(CoreUI.api.transformEntity.call(
@@ -4604,6 +4821,8 @@ test('core.ui exposes the generic world-action delegates', () => {
     assert.equal(CoreUI.api.removeEntity.call(receiver, 'entity-1', 'delete'), true);
     assert.equal(CoreUI.api.interactEntity.call(receiver, 'entity-1', 'module'), true);
     assert.deepEqual(calls, [
+        ['history', undo],
+        ['pick', { excludeIds: ['self'] }],
         ['inspect', { limit: 4 }],
         ['transform', 'entity-1', { position: { x: 1 } }, 'move'],
         ['rename', 'entity-1', 'Name', 'rename'],

@@ -35,15 +35,24 @@ export class StateMachineComponentRuntime {
         this.transitionDraining = false;
         this.transitionTask = null;
         this.activeTransitionToken = null;
+        this.activeTransitionController = null;
         this.transitionTokenSequence = 0;
     }
 
     async start() {
         this._configure(this.context.getComponent());
         if (this.context.getComponent().properties.runInitialActions) {
-            await this._runActions(this.states.get(this.currentState)?.onEnter, {
-                type: 'state-initialized'
-            });
+            const controller = new AbortController();
+            this.activeTransitionController = controller;
+            try {
+                await this._runActions(this.states.get(this.currentState)?.onEnter, {
+                    type: 'state-initialized'
+                }, null, controller.signal);
+            } finally {
+                if (this.activeTransitionController === controller) {
+                    this.activeTransitionController = null;
+                }
+            }
         }
         this._setStatus();
     }
@@ -72,21 +81,23 @@ export class StateMachineComponentRuntime {
             : 'No states configured');
     }
 
-    async _runActions(actions, source = null, transitionToken = null) {
+    async _runActions(actions, source = null, transitionToken = null, actionSignal = null) {
         const inheritedTrace = traceFrom(source);
         const trace = transitionToken && !inheritedTrace.includes(transitionToken)
             ? [...inheritedTrace, transitionToken]
             : inheritedTrace;
         for (const action of actions || []) {
-            if (this.destroyed) return false;
+            if (this.destroyed || actionSignal?.aborted) return false;
             await this.context.manager.executeTriggerAction(this.context.host, action, {
                 type: 'state-machine',
                 stateMachineComponentId: this.context.getComponent().id,
                 state: this.currentState,
-                _componentActionTrace: trace
+                _componentActionTrace: trace,
+                _actionSignal: actionSignal
             });
+            if (actionSignal?.aborted) return false;
         }
-        return !this.destroyed;
+        return !this.destroyed && !actionSignal?.aborted;
     }
 
     _conditionPasses(condition) {
@@ -138,13 +149,18 @@ export class StateMachineComponentRuntime {
             while (!this.destroyed && this.transitionQueue.length) {
                 const entry = this.transitionQueue.shift();
                 const token = `@state-transition\n${this.context.getComponent().id}\n${++this.transitionTokenSequence}`;
+                const controller = new AbortController();
                 this.activeTransitionToken = token;
+                this.activeTransitionController = controller;
                 try {
-                    entry.resolve(await entry.operation(token));
+                    entry.resolve(await entry.operation(token, controller.signal));
                 } catch (error) {
                     entry.reject(error);
                 } finally {
                     if (this.activeTransitionToken === token) this.activeTransitionToken = null;
+                    if (this.activeTransitionController === controller) {
+                        this.activeTransitionController = null;
+                    }
                 }
             }
             if (this.destroyed) {
@@ -162,19 +178,19 @@ export class StateMachineComponentRuntime {
     async _applyState(args = {}, source = null, {
         force = false,
         transitionActions = [],
-        transitionToken = null
+        transitionToken = null,
+        actionSignal = null
     } = {}) {
         const nextName = normalizeName(typeof args === 'string' ? args : args.state);
         if (this.destroyed || !this.states.has(nextName)) return false;
         if (!force && nextName === this.currentState) return false;
         const previousName = this.currentState;
         const previous = this.states.get(previousName);
-        await this._runActions(previous?.onExit, source, transitionToken);
-        if (this.destroyed) return false;
+        if (!await this._runActions(previous?.onExit, source, transitionToken, actionSignal)) return false;
         this.currentState = nextName;
-        await this._runActions(transitionActions, source, transitionToken);
-        await this._runActions(this.states.get(nextName)?.onEnter, source, transitionToken);
-        if (this.destroyed) return false;
+        if (!await this._runActions(transitionActions, source, transitionToken, actionSignal)) return false;
+        if (!await this._runActions(
+            this.states.get(nextName)?.onEnter, source, transitionToken, actionSignal)) return false;
         this._setStatus();
         this.context.grid.modules.emit('component:state-changed', {
             target: { ...this.context.target },
@@ -187,29 +203,31 @@ export class StateMachineComponentRuntime {
     }
 
     setState(args = {}, source = null, options = {}) {
-        return this._enqueueTransition((transitionToken) => this._applyState(args, source, {
+        return this._enqueueTransition((transitionToken, actionSignal) => this._applyState(args, source, {
             ...options,
-            transitionToken
+            transitionToken,
+            actionSignal
         }), source);
     }
 
     toggle(args = {}, source = null) {
-        return this._enqueueTransition((transitionToken) => {
+        return this._enqueueTransition((transitionToken, actionSignal) => {
             const first = normalizeName(args.first) || this.stateOrder[0];
             const second = normalizeName(args.second) || this.stateOrder[1];
             if (!first || !second || !this.states.has(first) || !this.states.has(second)) return false;
             return this._applyState({
                 state: this.currentState === first ? second : first
-            }, source, { transitionToken });
+            }, source, { transitionToken, actionSignal });
         }, source);
     }
 
     reset(_args = {}, source = null) {
-        return this._enqueueTransition((transitionToken) => {
+        return this._enqueueTransition((transitionToken, actionSignal) => {
             this.variables = cloneJSON(this.initialVariables, {});
             return this._applyState({ state: this.initialState }, source, {
                 force: true,
-                transitionToken
+                transitionToken,
+                actionSignal
             });
         }, source);
     }
@@ -230,7 +248,7 @@ export class StateMachineComponentRuntime {
     trigger(args = {}, source = null) {
         const eventName = normalizeName(typeof args === 'string' ? args : args.event || args.name);
         if (this.destroyed || !eventName) return false;
-        return this._enqueueTransition((transitionToken) => {
+        return this._enqueueTransition((transitionToken, actionSignal) => {
             const transition = this.transitions.find((candidate) => {
                 if (normalizeName(candidate.event) !== eventName) return false;
                 const authoredFrom = candidate.from ?? '*';
@@ -243,7 +261,8 @@ export class StateMachineComponentRuntime {
             if (!transition) return false;
             return this._applyState({ state: transition.to }, source, {
                 transitionActions: transition.actions || [],
-                transitionToken
+                transitionToken,
+                actionSignal
             });
         }, source);
     }
@@ -256,12 +275,16 @@ export class StateMachineComponentRuntime {
     }
 
     update(nextComponent) {
-        return this._enqueueTransition(async (transitionToken) => {
+        // Configuration is authoritative over an in-flight authored sequence.
+        // In particular, release lifecycle-owned waits before queueing the
+        // replacement configuration behind the current transition.
+        this.activeTransitionController?.abort();
+        return this._enqueueTransition(async (transitionToken, actionSignal) => {
             this._configure(nextComponent);
             if (nextComponent.properties.runInitialActions) {
                 await this._runActions(this.states.get(this.currentState)?.onEnter, {
                     type: 'state-initialized'
-                }, transitionToken);
+                }, transitionToken, actionSignal);
             }
             this._setStatus();
             return true;
@@ -274,6 +297,8 @@ export class StateMachineComponentRuntime {
         this.transitions = [];
         this.variables = {};
         this.activeTransitionToken = null;
+        this.activeTransitionController?.abort();
+        this.activeTransitionController = null;
         for (const entry of this.transitionQueue.splice(0)) entry.resolve(false);
     }
 }
@@ -371,22 +396,21 @@ export function createStateMachineComponentDefinition() {
         },
         propertySchema: {
             initialState: {
-                type: 'string', label: 'Initial state', placeholder: 'off'
+                type: 'string', label: 'Initial state', editor: 'hidden'
             },
             runInitialActions: {
                 type: 'boolean', label: 'Run initial state actions',
                 description: 'Runs the initial state onEnter actions when the component starts or reloads.'
             },
             states: {
-                type: 'array', editor: 'json', label: 'States (JSON)',
-                description: 'Each state has a unique name and optional onEnter/onExit action arrays.'
+                type: 'array', editor: 'state-machine', label: 'State machine',
+                description: 'Create states, variables, transitions, conditions, and ordered actions.'
             },
             variables: {
-                type: 'object', editor: 'json', label: 'Initial variables (JSON)'
+                type: 'object', editor: 'hidden', label: 'Initial variables'
             },
             transitions: {
-                type: 'array', editor: 'json', label: 'Transitions (JSON)',
-                description: 'Use event, from, to, optional conditions, and optional ordered actions.'
+                type: 'array', editor: 'hidden', label: 'Transitions'
             }
         },
         actions: {

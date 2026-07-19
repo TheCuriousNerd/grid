@@ -664,6 +664,9 @@ test('core components registers space environment types and rebuilds dependency-
     ]) {
         assert.ok(module.registry.get(type), `${type} is registered as a core component`);
     }
+    assert.deepEqual(module.api.listBehaviors('object').map((behavior) => behavior.type), [
+        'follow-player', 'hover-bob', 'look-at', 'patrol', 'spin'
+    ]);
 
     const lifecycle = [];
     const spaceEntries = [];

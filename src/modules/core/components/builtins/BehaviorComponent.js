@@ -37,6 +37,13 @@ export class BehaviorComponentRuntime {
             this.context.setStatus('unknown', `Behavior '${behaviorType}' is not installed`);
             return;
         }
+        if (Array.isArray(definition.targets) && !definition.targets.includes(this.context.target.kind)) {
+            this.context.setStatus(
+                'unsupported',
+                `${definition.displayName || behaviorType} cannot run on this target`
+            );
+            return;
+        }
 
         this.behavior = definition;
         this.needsUpdate = definition.needsUpdate === true;
@@ -63,6 +70,7 @@ export class BehaviorComponentRuntime {
         this.behavior = null;
         this.needsUpdate = false;
         await previous?.onDestroy?.(this.api);
+        this.api.releaseObjectTransform?.();
         if (!this.destroyed) await this.start();
     }
 
@@ -72,6 +80,7 @@ export class BehaviorComponentRuntime {
         this.behavior = null;
         this.needsUpdate = false;
         await behavior?.onDestroy?.(this.api);
+        this.api.releaseObjectTransform?.();
     }
 }
 
@@ -102,7 +111,11 @@ export function createBehaviorComponentDefinition() {
                 label: 'Script asset',
                 description: 'Preserved for future sandbox support; not executed in this release.'
             },
-            properties: { type: 'object', label: 'Configured properties', editor: 'hidden' },
+            properties: {
+                type: 'object',
+                label: 'Behavior settings',
+                editor: 'behavior-properties'
+            },
             persistentState: { type: 'object', label: 'Persistent state', editor: 'hidden' }
         },
         createRuntime: (context) => new BehaviorComponentRuntime(context)
