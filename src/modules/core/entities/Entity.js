@@ -26,30 +26,51 @@ function persistenceVector(value, fallback) {
 
 export function setEntityPersistenceTransform(entity, owner, transform) {
     if (!entity || !owner || !transform) return false;
+    const current = entity[PERSISTENCE_TRANSFORM_OVERRIDE];
+    if (current) {
+        if (!(current.owners instanceof Set)) {
+            current.owners = new Set(current.owner ? [current.owner] : []);
+            delete current.owner;
+        }
+        const alreadyOwned = current.owners.has(owner);
+        current.owners.add(owner);
+        // A second presentation writer often starts after an earlier writer
+        // has already changed the live transform. Preserve the first authored
+        // base in that case. An existing owner may still replace the base when
+        // it deliberately adopts a later editor/world transform.
+        if (!alreadyOwned) return true;
+    }
     const fallback = {
         position: entity.position,
         rotation: entity.rotation,
         scale: entity.scale
     };
+    const value = {
+        owners: current?.owners || new Set([owner]),
+        transform: {
+            position: persistenceVector(transform.position, fallback.position),
+            rotation: persistenceVector(transform.rotation, fallback.rotation),
+            scale: persistenceVector(transform.scale, fallback.scale)
+        }
+    };
     Object.defineProperty(entity, PERSISTENCE_TRANSFORM_OVERRIDE, {
         configurable: true,
         writable: true,
-        value: {
-            owner,
-            transform: {
-                position: persistenceVector(transform.position, fallback.position),
-                rotation: persistenceVector(transform.rotation, fallback.rotation),
-                scale: persistenceVector(transform.scale, fallback.scale)
-            }
-        }
+        value
     });
     return true;
 }
 
 export function clearEntityPersistenceTransform(entity, owner) {
     const current = entity?.[PERSISTENCE_TRANSFORM_OVERRIDE];
-    if (!current || current.owner !== owner) return false;
-    delete entity[PERSISTENCE_TRANSFORM_OVERRIDE];
+    if (!current) return false;
+    if (!(current.owners instanceof Set)) {
+        if (current.owner !== owner) return false;
+        delete entity[PERSISTENCE_TRANSFORM_OVERRIDE];
+        return true;
+    }
+    if (!current.owners.delete(owner)) return false;
+    if (current.owners.size === 0) delete entity[PERSISTENCE_TRANSFORM_OVERRIDE];
     return true;
 }
 
@@ -58,9 +79,17 @@ export function getEntityPersistenceTransform(entity) {
 }
 
 export function reconcileEntityPersistenceTransform(entity) {
-    const owner = entity?.[PERSISTENCE_TRANSFORM_OVERRIDE]?.owner;
-    if (typeof owner?.reconcilePersistenceTransform !== 'function') return false;
-    return owner.reconcilePersistenceTransform() === true;
+    const current = entity?.[PERSISTENCE_TRANSFORM_OVERRIDE];
+    if (!current) return false;
+    const owners = current.owners instanceof Set
+        ? [...current.owners]
+        : current.owner ? [current.owner] : [];
+    let reconciled = false;
+    for (const owner of owners) {
+        if (typeof owner?.reconcilePersistenceTransform !== 'function') continue;
+        reconciled = owner.reconcilePersistenceTransform() === true || reconciled;
+    }
+    return reconciled;
 }
 
 function parentAttachmentOwnsMeshTransform(entity) {
