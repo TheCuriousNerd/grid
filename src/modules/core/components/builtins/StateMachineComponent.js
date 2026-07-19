@@ -87,7 +87,7 @@ export class StateMachineComponentRuntime {
             ? [...inheritedTrace, transitionToken]
             : inheritedTrace;
         for (const action of actions || []) {
-            if (this.destroyed) return false;
+            if (this.destroyed || actionSignal?.aborted) return false;
             await this.context.manager.executeTriggerAction(this.context.host, action, {
                 type: 'state-machine',
                 stateMachineComponentId: this.context.getComponent().id,
@@ -95,8 +95,9 @@ export class StateMachineComponentRuntime {
                 _componentActionTrace: trace,
                 _actionSignal: actionSignal
             });
+            if (actionSignal?.aborted) return false;
         }
-        return !this.destroyed;
+        return !this.destroyed && !actionSignal?.aborted;
     }
 
     _conditionPasses(condition) {
@@ -185,12 +186,11 @@ export class StateMachineComponentRuntime {
         if (!force && nextName === this.currentState) return false;
         const previousName = this.currentState;
         const previous = this.states.get(previousName);
-        await this._runActions(previous?.onExit, source, transitionToken, actionSignal);
-        if (this.destroyed) return false;
+        if (!await this._runActions(previous?.onExit, source, transitionToken, actionSignal)) return false;
         this.currentState = nextName;
-        await this._runActions(transitionActions, source, transitionToken, actionSignal);
-        await this._runActions(this.states.get(nextName)?.onEnter, source, transitionToken, actionSignal);
-        if (this.destroyed) return false;
+        if (!await this._runActions(transitionActions, source, transitionToken, actionSignal)) return false;
+        if (!await this._runActions(
+            this.states.get(nextName)?.onEnter, source, transitionToken, actionSignal)) return false;
         this._setStatus();
         this.context.grid.modules.emit('component:state-changed', {
             target: { ...this.context.target },
@@ -275,6 +275,10 @@ export class StateMachineComponentRuntime {
     }
 
     update(nextComponent) {
+        // Configuration is authoritative over an in-flight authored sequence.
+        // In particular, release lifecycle-owned waits before queueing the
+        // replacement configuration behind the current transition.
+        this.activeTransitionController?.abort();
         return this._enqueueTransition(async (transitionToken, actionSignal) => {
             this._configure(nextComponent);
             if (nextComponent.properties.runInitialActions) {
