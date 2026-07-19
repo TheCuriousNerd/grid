@@ -1012,3 +1012,58 @@ test('the boot-time stamp refresh merges into fresh storage instead of clobberin
     assert.deepEqual(stored[0].dependencies, ['core.ui'],
         'the stamp itself was refreshed');
 });
+
+test('a vetoed enable restores the disable flag', async () => {
+    const code = 'export default {};';
+    const integrity = await computeCodeIntegrity(code);
+    const { manager, getStored } = managerWithStorage(
+        [{ id: 'ext.vetoed', kind: 'code', code, integrity }],
+        ['ext.vetoed']
+    );
+    manager._prepareCode = async () => ({
+        id: 'ext.vetoed', def: {}, integrity,
+        manifest: { id: 'ext.vetoed', type: 'user', source: 'inline' }
+    });
+    // A module:load hook veto makes loadModule resolve null, not throw.
+    manager.hooks.register('module:load', () => null, { owner: 'test' });
+
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    try {
+        await assert.rejects(manager.enableInstalled('ext.vetoed'), /vetoed/);
+    } finally {
+        console.warn = originalWarn;
+    }
+    assert.deepEqual(getStored('disabledModules'), ['ext.vetoed'],
+        'the user\'s disabled state survives a vetoed enable');
+    assert.equal(manager.has('ext.vetoed'), false);
+});
+
+test('safe mode never writes core ids into the disable list', async () => {
+    const { manager, getStored } = managerWithStorage([
+        // Legacy/hand-edited record with a core id: flagging it would pause
+        // the REAL core module at every future boot.
+        { id: 'core.legacy', url: '/modules/legacy.js' },
+        { id: 'ext.plugin', url: '/modules/plugin.js' }
+    ]);
+    const result = await manager.enterSafeMode();
+    assert.deepEqual(result.disabledPersisted, ['ext.plugin']);
+    assert.deepEqual(getStored('disabledModules'), ['ext.plugin']);
+});
+
+test('applyPersistedDisabled ignores essential ids from a corrupt list', async () => {
+    const { manager } = managerWithStorage([], ['core.ui', 'ext.paused']);
+    await manager.loadModule('core.ui', {});
+    await manager.loadModule('ext.paused', {});
+
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    try {
+        await manager.applyPersistedDisabled();
+    } finally {
+        console.warn = originalWarn;
+    }
+    assert.equal(manager.getState('core.ui'), 'active',
+        'an essential module is never paused from persisted state');
+    assert.equal(manager.getState('ext.paused'), 'disabled');
+});
