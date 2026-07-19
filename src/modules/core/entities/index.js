@@ -313,7 +313,7 @@ export default {
             return getSpawnFacingRotation(camera, position, options);
         },
 
-        async spawn(type, data = {}) {
+        async spawn(type, data = {}, options = {}) {
             if (!this.types.has(type)) {
                 console.error(`Unknown entity type: ${type}`);
                 return null;
@@ -324,6 +324,13 @@ export default {
             data = await this.grid.hooks.filter('entity:spawn', data, type);
             if (data === null) {
                 console.log(`[Entities] Spawn of '${type}' vetoed by an entity:spawn hook`);
+                return null;
+            }
+            if (options.requiredId && data?.id !== options.requiredId) {
+                console.warn(
+                    `[Entities] Atomic spawn of '${type}' required id '${options.requiredId}', ` +
+                    `but a hook supplied '${data?.id || 'none'}'`
+                );
                 return null;
             }
 
@@ -363,6 +370,9 @@ export default {
             // Create instance
             // We pass 'this.grid' which is the ModuleManager (or wrapper)
             const entity = new EntityClass(id, type, data, this.grid);
+            if (options.deferComponentRuntime === true) {
+                entity._deferComponentRuntime = true;
+            }
 
             await entity.onCreate();
             entity.applyStoredAppearance?.();
@@ -391,8 +401,15 @@ export default {
             // Component runtimes are owned by core.components and attach only
             // after the object is fully created, raycast-tagged, and present in
             // the scene. The event below remains a reload-safe fallback.
-            this.grid.modules.get('core.components')?.api?.attachObject?.(entity);
-            this.grid.modules.emit('entity:spawned', { id, type, entity });
+            if (options.deferComponentRuntime !== true) {
+                this.grid.modules.get('core.components')?.api?.attachObject?.(entity);
+            }
+            this.grid.modules.emit('entity:spawned', {
+                id,
+                type,
+                entity,
+                componentRuntimeDeferred: options.deferComponentRuntime === true
+            });
             return entity;
         },
 

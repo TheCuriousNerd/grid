@@ -28,9 +28,11 @@ Tier 2 is the infrastructure the later tiers consume.
 
 **Status:** Tiers 1-4 landed 2026-07-16 (Tier 1+2: PR #68; Tier 3+4:
 PR #70), the bounded shader/camera-effects Tier 5 landed in PR #85 on
-2026-07-17, and Tier 6 logic/editor power landed 2026-07-19. The checked items
-below are implemented. Unchecked items are the remaining roadmap; they must not
-be inferred from a similarly named control.
+2026-07-17, Tier 7's compatibility-first rename landed in PR #101, Tier 6
+logic/editor power landed 2026-07-19, and Tier 7 detached multi-object Prefabs
+landed in PR #104. Checked items are implemented in the current source. Unchecked
+items are the remaining roadmap; they must not be inferred from a similarly named
+control.
 The current runtime contracts and ownership model are documented in
 `docs/VFX_AND_SHADERS.md`.
 
@@ -289,20 +291,20 @@ Acceptance criteria:
 
 ### Phase B — Detached multi-object Prefabs
 
-- [ ] Introduce a versioned Prefab definition containing one root plus an ordered
+- [x] Introduce a versioned Prefab definition containing one root plus an ordered
       set of locally identified object records, parent relationships, local
       transforms, component records, asset dependencies, and declared external
       references
-- [ ] Capture a selected Parent / Attachment subtree without turning arbitrary
+- [x] Capture a selected Parent / Attachment subtree without turning arbitrary
       cross-layer attachments into ownership; reject cycles and make excluded or
       cross-layer objects explicit before saving
-- [ ] Instantiate the complete graph atomically, assigning fresh world,
+- [x] Instantiate the complete graph atomically, assigning fresh world,
       component, and action IDs and remapping every internal object/component
       reference before any runtime starts
-- [ ] Keep unresolved external references explicit, inspectable, and policy
+- [x] Keep unresolved external references explicit, inspectable, and policy
       driven (preserve, clear, or resolve at placement) instead of guessing by
       object name
-- [ ] Add preview metadata only as derived/cacheable data; it must not become a
+- [x] Add preview metadata only as derived/cacheable data; it must not become a
       required source of truth for placement
 
 Acceptance criteria:

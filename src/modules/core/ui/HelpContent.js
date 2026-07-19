@@ -585,10 +585,14 @@ const BUILT_IN_HELP_PAGES = [
             <h3>Prefabs</h3>
             <p>Right-click a supported world object and choose <strong>Save as Prefab</strong>. The
             <strong>Prefabs</strong> tab keeps its appearance, scale, rotation, components, drag-lock state,
-            and locally available assets without tying it to the original space. Double-click a Prefab or
-            press <strong>Place</strong> to create a fresh, undoable object in front of you. Prefab cards warn
-            when actions still target another object's stable ID. Today each placement is a detached copy;
-            the saved card is a <strong>Prefab Definition</strong> and the placed object is a
+            locally available assets, and eligible Parent / Attachment descendants without tying them to the
+            original space. Double-click a Prefab or press <strong>Place</strong> to create the whole hierarchy
+            in front of you as one undoable operation. Every object, component, and action gets a fresh ID,
+            while links inside the saved hierarchy follow the new copies. Prefab cards show the object count,
+            warn about excluded descendants, and flag links that still target an outside object's stable ID.
+            Outside links are preserved by default and may be unresolved in another space.</p>
+            <p>Today each placement is a detached copy; the saved card is a
+            <strong>Prefab Definition</strong> and the placed hierarchy is a
             <strong>Detached Prefab Instance</strong>. Future <strong>Linked Prefab Instances</strong> will
             track definition revisions: an <strong>Override</strong> differs locally, <strong>Apply</strong>
             writes selected overrides to the definition, <strong>Revert</strong> restores definition values,
