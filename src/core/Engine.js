@@ -1,4 +1,4 @@
-import { ModuleManager } from './ModuleManager.js';
+import { ModuleManager, isSafeBoot } from './ModuleManager.js';
 import CoreScene from '../modules/core/scene/index.js';
 import CoreInput from '../modules/core/input/index.js';
 import CoreEntities from '../modules/core/entities/index.js';
@@ -131,8 +131,24 @@ export class Engine {
         // any core module; a broken one is skipped, never breaking boot.
         // Entity types are registered by their owning modules during
         // onLoad, so everything is available before the space loads.
-        await this.modules.loadInstalled();
+        //
+        // `?safeMode=1` skips them for this session only (and ignores
+        // persisted disables below) — the escape hatch for when a broken
+        // module or saved state makes the normal UI unreachable. It
+        // mutates nothing; the Cyberdeck/console safe-mode action is the
+        // persistent form.
+        const safeBoot = typeof location !== 'undefined' && isSafeBoot(location.search);
+        if (safeBoot) {
+            console.warn('[Engine] Safe boot: skipping installed modules and persisted disables');
+        } else {
+            await this.modules.loadInstalled();
+        }
         await this.modules.ready();
+        // After ready() so a persistently disabled module goes through the
+        // same lifecycle as a runtime disable (load, ready, pause).
+        if (!safeBoot) {
+            await this.modules.applyPersistedDisabled();
+        }
 
         // Load startup space based on preference
         if (spacesModule && spacesModule.api) {
@@ -173,6 +189,11 @@ export class Engine {
             }
 
             ui.api.showNotification('System Initialized', 3000);
+
+            if (safeBoot) {
+                ui.api.showNotification(
+                    'Safe boot: installed modules and saved disables were skipped this session', 8000);
+            }
         }
 
         // Start Loop

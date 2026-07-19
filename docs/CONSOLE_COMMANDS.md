@@ -13,7 +13,32 @@ completes top-level command names.
 | `clear` (`cls`) | Clear the active console tab. |
 | `echo [text...]` | Print text to the console. |
 | `reload` (`refresh`) | Reload the full page. |
-| `mod ...` (`module`, `modules`) | List, install, uninstall, load, unload, reload, enable, or disable runtime modules. `mod ls` aliases `mod list`; `mod remove` aliases `mod uninstall`. |
+| `mod ...` (`module`, `modules`) | Manage runtime modules — see [Modules](#modules) below. `mod ls` aliases `mod list`; `mod remove` aliases `mod uninstall`. |
+
+## Modules
+
+`mod` (aliases `module`, `modules`) supports:
+
+- `mod list`, `mod install <url>`, and `mod uninstall <id>`
+- `mod load <url>`, `mod unload <id>`, and `mod reload <id>`
+- `mod enable <id>` and `mod disable <id>`
+- `mod order`, `mod sort`, and `mod safemode`
+
+`mod disable` persists: the id is recorded under the `disabledModules` storage
+key and the module is skipped at the next launch (a disabled external is never
+evaluated; a disabled core module loads, then pauses after startup). Essential
+core modules (`core.storage`, `core.crypto`, `core.console`, `core.users`,
+`core.input`, `core.scene`, `core.ui`) cannot be disabled persistently, so
+`mod disable` falls back to pausing them until restart. `mod enable` clears the
+persisted flag and also loads an installed module whose boot load was skipped.
+
+`mod order` prints the persisted external load order with warnings for
+orderings that will misbehave at the next launch; `mod sort` applies a stable
+dependency-aware auto-sort. Both affect the next launch, not the running
+session. `mod safemode` persists a core-only state first (every installed
+external flagged disabled), then unloads external modules and re-enables any
+paused core modules — the next boot comes up core-only even if the page dies
+mid-way.
 
 ## Navigation and discovery
 

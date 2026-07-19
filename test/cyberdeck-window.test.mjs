@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 
-import { CyberdeckWindow } from '../src/modules/core/ui/CyberdeckWindow.js';
+import { CyberdeckWindow, MODULE_MIME } from '../src/modules/core/ui/CyberdeckWindow.js';
 import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
 
@@ -28,6 +28,33 @@ test('module chip drag-outs spawn three metres in front of the camera', () => {
     assert.deepEqual(cyberdeck._dropPosition(9999, -9999), cyberdeck._dropPosition(0, 0));
 });
 
+class FakeClassList {
+    constructor(element) {
+        this.element = element;
+    }
+
+    _classes() {
+        return this.element.className.split(/\s+/).filter(Boolean);
+    }
+
+    add(...names) {
+        const classes = this._classes();
+        for (const name of names) {
+            if (!classes.includes(name)) classes.push(name);
+        }
+        this.element.className = classes.join(' ');
+    }
+
+    remove(...names) {
+        this.element.className = this._classes()
+            .filter((name) => !names.includes(name)).join(' ');
+    }
+
+    contains(name) {
+        return this._classes().includes(name);
+    }
+}
+
 class FakeElement {
     constructor(tagName, document) {
         this.tagName = tagName.toUpperCase();
@@ -39,6 +66,7 @@ class FakeElement {
         this.style = {};
         this.dataset = {};
         this.className = '';
+        this.classList = new FakeClassList(this);
         this.id = '';
         this.textContent = '';
         this.value = '';
@@ -76,11 +104,29 @@ class FakeElement {
     }
 
     matches(selector) {
+        return selector.split(',').some((part) => this._matchesOne(part.trim()));
+    }
+
+    _matchesOne(selector) {
         if (selector.startsWith('.')) {
             return this.className.split(/\s+/).includes(selector.slice(1));
         }
         if (selector.startsWith('#')) return this.id === selector.slice(1);
         return this.tagName === selector.toUpperCase();
+    }
+
+    closest(selector) {
+        let node = this;
+        while (node instanceof FakeElement) {
+            if (node.matches(selector)) return node;
+            node = node.parentNode;
+        }
+        return null;
+    }
+
+    getBoundingClientRect() {
+        return this._rect
+            || { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0, x: 0, y: 0 };
     }
 
     querySelector(selector) {
@@ -222,7 +268,24 @@ function createHarness(t) {
             },
             list() {
                 return [];
+            },
+            getInstalled() {
+                return [];
+            },
+            getDisabledIds() {
+                return [];
             }
+        }
+    };
+
+    // _refreshAll debounces through grid.ctx.setTimeout. Capture callbacks so
+    // tests run refreshes deterministically (or not at all) instead of leaking
+    // real 50ms timers past the fake document's lifetime.
+    const scheduledRefreshes = [];
+    grid.ctx = {
+        setTimeout(fn) {
+            scheduledRefreshes.push(fn);
+            return scheduledRefreshes.length;
         }
     };
 
@@ -297,6 +360,7 @@ function createHarness(t) {
         cyberdeck,
         document,
         grid,
+        scheduledRefreshes,
         replaceSceneApi() {
             activeSceneApi = makeSceneApi(() => { replacementToggleCalls++; });
         },
@@ -320,14 +384,11 @@ test('Cyberdeck represents persisted source installs as pinned code rows', () =>
                 state: 'active',
                 manifest: { id: 'ext.pinned', type: 'user', source: 'inline' }
             }],
-            get: (id) => id === 'core.storage' ? {
-                api: {
-                    get: () => [{
-                        id: 'ext.pinned', kind: 'code', code, integrity,
-                        artifact: { hash: 'b'.repeat(64) }
-                    }]
-                }
-            } : null
+            getInstalled: () => [{
+                id: 'ext.pinned', kind: 'code', code, integrity,
+                artifact: { hash: 'b'.repeat(64) }
+            }],
+            getDisabledIds: () => []
         }
     };
 
@@ -341,7 +402,9 @@ test('Cyberdeck represents persisted source installs as pinned code rows', () =>
         integrity,
         artifact: { hash: 'b'.repeat(64) },
         source: `pinned:${integrity}`,
-        installed: true
+        installed: true,
+        orderIndex: 0,
+        disabledPersistent: false
     }]);
 });
 
@@ -376,6 +439,318 @@ test('Cyberdeck reloads pinned source through the integrity-aware code path', as
         source: code,
         options: { id: 'ext.pinned', integrity, externalOnly: true }
     });
+});
+
+// --- Modules pane: sections, drag lifecycle, reorder, safe mode ---
+
+function makeModuleDataTransfer() {
+    return {
+        types: [MODULE_MIME],
+        effectAllowed: '',
+        dropEffect: '',
+        payloads: new Map(),
+        setData(type, value) {
+            this.payloads.set(type, value);
+        }
+    };
+}
+
+function renderModulesPane(harness) {
+    const pane = harness.document.createElement('div');
+    harness.document.body.appendChild(pane);
+    harness.cyberdeck._renderModulesPane(pane);
+    return pane;
+}
+
+function moduleRowByName(pane, id) {
+    return pane.querySelectorAll('.cyb-mod-row')
+        .find((row) => row.querySelector('.cyb-mod-name').textContent === id) || null;
+}
+
+test('Cyberdeck modules pane splits rows into Core, External load-order, and Disabled sections', (t) => {
+    const harness = createHarness(t);
+    harness.grid.modules.list = () => [
+        { id: 'core.scene', state: 'active', manifest: { id: 'core.scene', type: 'core' } },
+        { id: 'core.chat', state: 'disabled', manifest: { id: 'core.chat', type: 'core' } },
+        { id: 'ext.active', state: 'active', manifest: { id: 'ext.active', type: 'user' } },
+        { id: 'ext.flagged', state: 'active', manifest: { id: 'ext.flagged', type: 'user' } },
+        { id: 'ext.parked', state: 'disabled', manifest: { id: 'ext.parked', type: 'user' } }
+    ];
+    harness.grid.modules.getInstalled = () => [
+        { id: 'ext.active', url: '/modules/active.js' },
+        { id: 'ext.flagged', url: '/modules/flagged.js' },
+        { id: 'ext.skipped', url: '/modules/skipped.js' },
+        { id: 'ext.dormant', url: '/modules/dormant.js' },
+        { id: 'ext.parked', url: '/modules/parked.js' }
+    ];
+    harness.grid.modules.getDisabledIds = () => ['ext.flagged', 'ext.skipped', 'ext.parked'];
+
+    const pane = renderModulesPane(harness);
+
+    const idsIn = (selector) => pane.querySelector(selector)
+        .querySelectorAll('.cyb-mod-row')
+        .map((row) => row.querySelector('.cyb-mod-name').textContent);
+    assert.deepEqual(idsIn('.cyb-mod-core'), ['core.scene'],
+        'active core modules land in the Core section');
+    assert.deepEqual(idsIn('.cyb-mod-externals'), ['ext.active', 'ext.flagged', 'ext.dormant'],
+        'enabled externals follow the installed order; a running persist-disabled module stays here');
+    assert.deepEqual(idsIn('.cyb-mod-disabled'), ['core.chat', 'ext.parked', 'ext.skipped'],
+        'paused, persist-disabled, and disabled-not-loaded rows land under Disabled');
+
+    const subFor = (id) => moduleRowByName(pane, id).querySelector('.cyb-mod-sub').textContent;
+    assert.equal(subFor('core.chat'), 'paused (this session only)');
+    assert.equal(subFor('ext.parked'), 'disabled — skipped at next launch');
+    assert.equal(subFor('ext.skipped'), 'disabled — not loaded');
+    assert.equal(subFor('ext.flagged'), 'active');
+
+    // An ACTIVE module flagged for launch-time disable is marked in place
+    // instead of appearing as a running module under Disabled.
+    const flaggedBadges = moduleRowByName(pane, 'ext.flagged')
+        .querySelectorAll('.cyb-mod-badge-warn')
+        .map((badge) => badge.textContent);
+    assert.deepEqual(flaggedBadges, ['off at launch']);
+    assert.deepEqual(
+        moduleRowByName(pane, 'ext.active').querySelectorAll('.cyb-mod-badge-warn'), [],
+        'a plain active external carries no off-at-launch badge');
+
+    assert.equal(pane.querySelectorAll('.cyb-mod-warnbar').length, 0,
+        'no warn bar without load-order violations');
+    assert.ok(pane.querySelector('.cyb-mod-disabled').listeners.has('drop'),
+        'the Disabled section is wired as a drop target');
+    assert.ok(pane.querySelector('.cyb-mod-externals').listeners.has('drop'),
+        'the enabled-externals section is wired as a drop target');
+});
+
+test('Cyberdeck module rows drag-to-disable through the Disabled section, essentials excepted', (t) => {
+    const harness = createHarness(t);
+    const setEnabledCalls = [];
+    harness.grid.modules.setEnabled = async (...args) => {
+        setEnabledCalls.push(args);
+    };
+    harness.grid.modules.getInstalled = () => [{ id: 'ext.plugin', url: '/modules/plugin.js' }];
+
+    const row = harness.cyberdeck._buildModuleRow({
+        id: 'ext.plugin', state: 'active', manifest: { type: 'user', version: '1.0.0' },
+        isCore: false, installKind: 'url', code: null, integrity: null, artifact: null,
+        source: '/modules/plugin.js', installed: true,
+        orderIndex: 0, disabledPersistent: false
+    }, { section: 'external', orderable: true });
+
+    const dataTransfer = makeModuleDataTransfer();
+    row.dispatch('dragstart', { dataTransfer });
+
+    assert.deepEqual(harness.cyberdeck._modDrag, {
+        id: 'ext.plugin',
+        isCore: false,
+        isEssential: false,
+        fromDisabled: false,
+        orderable: true,
+        installed: true,
+        // The source element rides along so a refresh can detect a drag
+        // whose source was destroyed (dragend never fires for those).
+        sourceEl: row
+    });
+    assert.equal(dataTransfer.effectAllowed, 'copyMove');
+    assert.deepEqual(JSON.parse(dataTransfer.payloads.get(MODULE_MIME)), {
+        moduleId: 'ext.plugin',
+        moduleType: 'user',
+        source: '/modules/plugin.js',
+        version: '1.0.0',
+        integrity: null,
+        artifact: null
+    });
+    assert.ok(row.classList.contains('cyb-mod-drag-source'));
+
+    const section = harness.document.createElement('div');
+    harness.cyberdeck._makeDisabledDropTarget(section);
+    let prevented = 0;
+    section.dispatch('drop', {
+        dataTransfer,
+        preventDefault: () => { prevented++; },
+        stopPropagation() {}
+    });
+    assert.equal(prevented, 1);
+    assert.deepEqual(setEnabledCalls, [['ext.plugin', false, { persist: true }]],
+        'the drop persists the disable so the module is skipped at the next launch');
+
+    // An essential module never disables persistently: the Disabled section
+    // refuses the drop entirely (no preventDefault, no setEnabled).
+    const essentialRow = harness.cyberdeck._buildModuleRow({
+        id: 'core.storage', state: 'active', manifest: { type: 'core' },
+        isCore: true, installKind: null, code: null, integrity: null, artifact: null,
+        source: null, installed: false, orderIndex: null, disabledPersistent: false
+    }, { section: 'core' });
+    const essentialTransfer = makeModuleDataTransfer();
+    essentialRow.dispatch('dragstart', { dataTransfer: essentialTransfer });
+    assert.equal(harness.cyberdeck._modDrag.isEssential, true);
+
+    let essentialPrevented = 0;
+    section.dispatch('drop', {
+        dataTransfer: essentialTransfer,
+        preventDefault: () => { essentialPrevented++; },
+        stopPropagation() {}
+    });
+    assert.equal(essentialPrevented, 0, 'the essential drop is not accepted');
+    assert.equal(setEnabledCalls.length, 1, 'no disable was issued for the essential module');
+});
+
+test('Cyberdeck reorders the installed load order by drop midpoint and keyboard handle', (t) => {
+    const harness = createHarness(t);
+    const orderCalls = [];
+    harness.grid.modules.getInstalled = () => [
+        { id: 'ext.a', url: '/modules/a.js' },
+        { id: 'ext.b', url: '/modules/b.js' },
+        { id: 'ext.c', url: '/modules/c.js' }
+    ];
+    harness.grid.modules.setInstalledOrder = (ids) => {
+        orderCalls.push(ids);
+    };
+
+    harness.cyberdeck._moveInstalledNextTo('ext.c', 'ext.a', false);
+    assert.deepEqual(orderCalls, [['ext.c', 'ext.a', 'ext.b']],
+        'dropping above the target inserts before it');
+    harness.cyberdeck._moveInstalledNextTo('ext.a', 'ext.c', true);
+    assert.deepEqual(orderCalls.at(-1), ['ext.b', 'ext.c', 'ext.a'],
+        'dropping below the target inserts after it');
+
+    // The keyboard path moves against the VISIBLE orderable sequence
+    // (options.orderableIds), not raw installed indices — the installed
+    // array may contain hidden disabled entries between visible rows.
+    const orderableIds = ['ext.a', 'ext.b', 'ext.c'];
+    const row = harness.cyberdeck._buildModuleRow({
+        id: 'ext.b', state: 'active', manifest: { type: 'user' },
+        isCore: false, installKind: 'url', code: null, integrity: null, artifact: null,
+        source: '/modules/b.js', installed: true,
+        orderIndex: 1, disabledPersistent: false
+    }, { section: 'external', orderable: true, orderableIds });
+    const handle = row.querySelector('.cyb-mod-handle');
+    assert.equal(handle.textContent, '⠿');
+
+    handle.dispatch('keydown', { key: 'ArrowUp', preventDefault() {}, stopPropagation() {} });
+    assert.deepEqual(orderCalls.at(-1), ['ext.b', 'ext.a', 'ext.c'],
+        'ArrowUp on the handle moves the row before its visible predecessor');
+    assert.deepEqual(harness.cyberdeck._focusHandle, { id: 'ext.b', root: null },
+        'the re-render is told to restore keyboard focus to this handle');
+
+    const callsBefore = orderCalls.length;
+    const firstRow = harness.cyberdeck._buildModuleRow({
+        id: 'ext.a', state: 'active', manifest: { type: 'user' },
+        isCore: false, installKind: 'url', code: null, integrity: null, artifact: null,
+        source: '/modules/a.js', installed: true,
+        orderIndex: 0, disabledPersistent: false
+    }, { section: 'external', orderable: true, orderableIds });
+    firstRow.querySelector('.cyb-mod-handle')
+        .dispatch('keydown', { key: 'ArrowUp', preventDefault() {}, stopPropagation() {} });
+    assert.equal(orderCalls.length, callsBefore, 'ArrowUp on the first row is a no-op');
+});
+
+test('Cyberdeck defers refreshes while a module drag is in flight and flushes on dragend', (t) => {
+    const harness = createHarness(t);
+    let renders = 0;
+    harness.cyberdeck._render = () => { renders++; };
+    const root = harness.document.createElement('div');
+    root.className = 'cyb-root';
+    harness.document.body.appendChild(root);
+
+    harness.cyberdeck._modDrag = { id: 'ext.plugin', orderable: true };
+    harness.cyberdeck._refreshAll();
+    assert.equal(harness.scheduledRefreshes.length, 1);
+
+    harness.scheduledRefreshes[0]();
+    assert.equal(renders, 0, 'no re-render mid-drag — it would destroy the drag source');
+    assert.equal(harness.cyberdeck._refreshDeferred, true);
+
+    for (const listener of harness.document.listeners.get('dragend')) listener({});
+    assert.equal(harness.cyberdeck._modDrag, null);
+    assert.equal(harness.cyberdeck._refreshDeferred, false);
+    assert.equal(harness.scheduledRefreshes.length, 2, 'dragend queues the deferred refresh');
+
+    harness.scheduledRefreshes[1]();
+    assert.equal(renders, 1, 'the deferred refresh re-renders once the drag is over');
+});
+
+test('Cyberdeck safe mode requires an explicit confirm before entering', async (t) => {
+    const harness = createHarness(t);
+    const menus = [];
+    const notifications = [];
+    const baseGet = harness.grid.modules.get;
+    harness.grid.modules.get = (id) => id === 'core.ui'
+        ? {
+            api: {
+                showContextMenu: (x, y, items) => { menus.push({ x, y, items }); },
+                showNotification: (text, duration) => { notifications.push({ text, duration }); }
+            }
+        }
+        : baseGet(id);
+    let safeModeCalls = 0;
+    harness.grid.modules.enterSafeMode = async () => {
+        safeModeCalls++;
+        return { unloaded: [], disabledPersisted: [], reenabled: [], failures: [] };
+    };
+    harness.grid.modules.list = () => [
+        { id: 'core.scene', state: 'active', manifest: { type: 'core' } },
+        { id: 'ext.plugin', state: 'active', manifest: { type: 'user' } }
+    ];
+    harness.grid.modules.getInstalled = () => [{ id: 'ext.plugin', url: '/modules/plugin.js' }];
+
+    const pane = renderModulesPane(harness);
+    const [safeBtn] = pane.querySelector('.cyb-mod-toolbar').children;
+    assert.equal(safeBtn.textContent, '🛟 Safe mode');
+
+    safeBtn.onclick();
+    assert.equal(safeModeCalls, 0, 'clicking the toolbar button only opens the confirm menu');
+    assert.equal(menus.length, 1);
+    assert.equal(menus[0].items.length, 1);
+    assert.equal(menus[0].items[0].icon, '⚠️');
+    assert.equal(menus[0].items[0].label,
+        'Safe mode: disable all 1 external module, run core only');
+
+    await menus[0].items[0].action();
+    assert.equal(safeModeCalls, 1);
+    assert.deepEqual(notifications.at(-1), {
+        text: 'Safe mode: 0 unloaded, 0 skipped at next launch, 0 core re-enabled',
+        duration: 5000
+    });
+});
+
+test('Cyberdeck surfaces load-order violations as row badges and a pane warn bar', (t) => {
+    const harness = createHarness(t);
+    const message = 'ext.consumer loads before its dependency ext.provider';
+    harness.grid.modules.list = () => [
+        { id: 'ext.consumer', state: 'active', manifest: { type: 'user' } },
+        { id: 'ext.provider', state: 'active', manifest: { type: 'user' } }
+    ];
+    harness.grid.modules.getInstalled = () => [
+        { id: 'ext.consumer', url: '/modules/consumer.js' },
+        { id: 'ext.provider', url: '/modules/provider.js' }
+    ];
+    harness.grid.modules.checkInstalledOrder = () => [
+        { id: 'ext.consumer', kind: 'dependency', message }
+    ];
+
+    const pane = renderModulesPane(harness);
+
+    const warnbar = pane.querySelector('.cyb-mod-warnbar');
+    assert.ok(warnbar, 'the pane renders a warn bar');
+    assert.equal(warnbar.textContent,
+        '⚠ 1 load-order issue — Auto-sort fixes ordering problems');
+    assert.equal(warnbar.title, message);
+
+    const sortBtn = pane.querySelector('.cyb-mod-toolbar').children[1];
+    assert.match(sortBtn.className, /\bcyb-btn-warn\b/,
+        'a fixable violation highlights the Auto-sort button');
+
+    const badge = moduleRowByName(pane, 'ext.consumer')
+        .querySelectorAll('.cyb-mod-badge')
+        .find((el) => el.textContent === '⚠ order');
+    assert.ok(badge, 'the violating row carries an order badge');
+    assert.match(badge.className, /\bcyb-mod-badge-warn\b/,
+        'an ordering violation warns; only a missing dependency escalates to error');
+    assert.equal(badge.title, message);
+    assert.equal(moduleRowByName(pane, 'ext.provider')
+        .querySelectorAll('.cyb-mod-badge')
+        .filter((el) => el.textContent === '⚠ order').length, 0,
+    'clean rows carry no order badge');
 });
 
 test('Cyberdeck Walk Mode uses the live scene API and synchronizes every open copy', (t) => {

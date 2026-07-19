@@ -15,6 +15,8 @@ await modules.loadModule(id, def, manifest); // load a definition object
 await modules.unloadModule(id);        // full teardown (refuses if depended on)
 await modules.reloadModule(id);        // hot swap, preserving returned state
 await modules.setEnabled(id, false);   // pause onUpdate without unloading
+await modules.setEnabled(id, false, { persist: true }); // ...and skip it at the next launch
+await modules.enableInstalled(id);     // clear the disable flag; loads a skipped install
 modules.list();                        // [{ id, state, manifest }]
 modules.getState(id);                  // 'loading' | 'active' | 'disabled' | 'error'
 
@@ -24,6 +26,12 @@ await modules.loadOrReloadFromCode(code, { id, integrity, externalOnly: true });
 await modules.install(url);            // loadFromURL + persist across boots
 await modules.installFromCode(code, { id, integrity }); // persist exact hash-pinned bytes
 await modules.uninstall(id);           // unload + unpersist
+
+modules.getInstalled();                // install records, in boot load order
+modules.setInstalledOrder(ids);        // persist an explicit external load order
+modules.autoSortInstalled();           // stable dependency-aware sort -> { order, changed, warnings }
+modules.checkInstalledOrder();         // ordering violations, for warnings
+await modules.enterSafeMode();         // persist a core-only state, then unload externals
 ```
 
 From the in-game console (backquote key):
@@ -37,15 +45,20 @@ mod install /modules/hello-grid.js
 mod unload ext.hello-grid
 mod reload core.scene
 mod disable core.presence
+mod order
+mod sort
+mod safemode
 ```
 
 ### Lifecycle events
 
 The manager emits on the module event bus: `module:loaded`,
 `module:before-unload`, `module:unloaded`, `module:reloaded`,
-`module:enabled`, `module:disabled`, `module:error`, and `modules:ready`.
-Registry-owning modules use these to purge a dead module's contributions
-(entity types, console commands).
+`module:enabled`, `module:disabled`, `module:error`, `modules:ready`,
+`modules:order-changed` (the persisted external load order changed), and
+`modules:safe-mode` (safe mode ran; carries what was disabled, unloaded,
+and re-enabled). Registry-owning modules use these to purge a dead
+module's contributions (entity types, console commands).
 
 ### Safety properties
 
@@ -65,6 +78,64 @@ Registry-owning modules use these to purge a dead module's contributions
   by a `module:load` hook), the previous definition is restored.
 - **Failed loads are torn down**: if `onLoad` throws, everything the
   module registered up to that point is cleaned up.
+- **Persistent disables never evaluate skipped code**: `setEnabled(id,
+  false, { persist: true })` records the id under the `disabledModules`
+  storage key — written *before* the runtime flip, so a failed write
+  changes nothing. At the next boot a disabled external is skipped without
+  its source ever being evaluated; a disabled core module still loads
+  (core order is required) and is paused through the normal disable
+  lifecycle after `ready()`. Auto-disable after update errors is
+  deliberately non-persistent — a transient fault should not follow the
+  user across restarts.
+- **Essential modules cannot be persist-disabled**: `core.storage`,
+  `core.crypto`, `core.console`, `core.users`, `core.input`, `core.scene`,
+  and `core.ui` (the exported `ESSENTIAL_MODULES`) refuse
+  `{ persist: true }` — a persisted disable of any of them could strand
+  the user with no storage, input, console, or Cyberdeck to undo it. A
+  plain session-only disable still works; a restart recovers.
+- **Disabled dependencies skip their dependents**: an installed module
+  whose stamped hard dependency is a disabled **external** (or itself
+  skipped) is not loaded either — attempting it would only produce a
+  misleading hard error. Each such skip emits `module:error` with phase
+  `dependency-disabled`. A disabled *core* dependency does not block
+  anyone: core modules still load (paused), so their dependents load
+  normally — `checkInstalledOrder` flags that case as a
+  `disabled-dependency` warning instead.
+- **Reinstalling clears the disable flag**: `install()`/`installFromCode()`
+  prune the id from `disabledModules` on success — an explicit install is
+  an explicit enable. A failed `enableInstalled()` restores the flag it
+  cleared, so a broken module never silently re-enters the boot retry loop.
+- **URL modules cannot claim core identity**: `install()`/`loadFromURL()`
+  reject a `core.*` id or a module-authored `manifest.type` of `'core'`
+  before anything runs (matching the existing source-install gate), and
+  safe mode decides core-ness from the id namespace, never the manifest.
+
+### Safe mode
+
+The one-click reset for "a module broke my world": the **Safe mode**
+button in the Cyberdeck Modules pane, or `mod safemode` in the console,
+calls `modules.enterSafeMode()`. A call while a run is already in flight
+returns `{ alreadyRunning: true }` immediately instead of the in-flight
+promise (awaiting it from a lifecycle hook the run is driving would
+deadlock), and loads that were already in flight when safe mode started
+(a slow `install`/`enableInstalled` fetch) notice on resume and cancel
+themselves rather than escaping the reset. It persists the clean state
+FIRST —
+every installed external flagged disabled, no core module disabled — then
+unloads all loaded non-core modules (reverse load order, each unload
+guarded) and re-enables any paused core modules. Persist-first is the
+load-bearing guarantee: kill the page at any point after that single
+write and the next boot still comes up core-only. The result reports what
+was disabled, unloaded, and re-enabled; a module that refuses to unload
+emits `module:error` with phase `safe-mode` without blocking the rest.
+
+When even that is unreachable (a broken module or saved state takes down
+the UI before you can click anything), boot with **`?safeMode=1`** in the
+URL. For that session only, the engine skips `loadInstalled()` *and*
+`applyPersistedDisabled()` — no installed module loads, no saved disable
+applies, and nothing is mutated. A plain reload without the parameter
+returns to normal behavior; the Cyberdeck/console action above is the
+persistent form.
 
 ## The module context (`ctx`)
 
@@ -352,8 +423,24 @@ Constraints:
   else arrives via `onLoad(grid, ctx)`.
 - Modules installed with `mod install <url>` are persisted (storage key
   `installedModules`) and load automatically at boot, after all core
-  modules. A broken external module is skipped with an error — it never
-  breaks boot.
+  modules, in array order — the `installedModules` array *is* the
+  external boot load order. A broken external module is skipped with an
+  error — it never breaks boot — and a persistently disabled one is
+  skipped without ever being evaluated.
+- Installing stamps the record with the manifest's `dependencies` and
+  `loadAfter` ids and auto-sorts the whole list — stably: entries the
+  constraint graph doesn't touch keep their relative order — so a module
+  lands after anything it declares it must follow. There is one record
+  per module id (a reinstall replaces in place), and stamps are refreshed
+  at boot and after a reload, so a drifted manifest cannot go stale.
+- Manual reordering — dragging rows (or focusing the ⠿ handle and using
+  Arrow Up/Down) in the Cyberdeck Modules pane, or
+  `modules.setInstalledOrder(ids)` — applies at the next launch, as does
+  `mod sort` / `modules.autoSortInstalled()`. `mod order` /
+  `modules.checkInstalledOrder()` warn about orderings that will
+  misbehave before they bite; circular constraints are warned about and
+  left in place. Core load order is not part of any of this — it stays
+  fixed in `Engine.js`.
 - Reviewed source can be installed with `installFromCode`. Grid stores the
   exact source plus a lowercase `sha256-<hex>` integrity pin in the current
   profile. Boot verifies the pin before importing anything and skips changed

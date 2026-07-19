@@ -12,6 +12,13 @@ Implemented today:
 - explicit core load order and required dependency checks
 - semver range validation when a dependency declares a version
 - runtime load, unload, reload, enable, disable, install, and uninstall
+- persistent enable/disable (storage key `disabledModules`), with essential
+  core modules protected from a persisted disable
+- safe mode: the persist-first core-only reset (Cyberdeck button,
+  `mod safemode`) plus the session-only `?safeMode=1` boot parameter
+- user-controllable load order for installed external modules, with a stable
+  dependency auto-sort over manifest `dependencies` and `loadAfter`
+- the `loadAfter` manifest ordering hint
 - owner-scoped event listeners, hooks, DOM listeners, timers, RAF, and disposers
 - reload state carry-over, rollback, and per-frame fault isolation
 - external modules loaded from URL or source code
@@ -94,6 +101,10 @@ Complete manifest with all options:
     "com.example.physics": "^2.1.0"
   },
   
+  "loadAfter": [
+    "com.example.other-module"
+  ],
+  
   "optionalDependencies": {
     "core.audio": "^1.0.0",
     "com.example.analytics": "^1.0.0"
@@ -173,6 +184,12 @@ Complete manifest with all options:
   }
 }
 ```
+
+> **Implemented:** `loadAfter` is a soft ordering hint for installed external
+> modules — an array of module ids this module prefers to load after. Unlike
+> `dependencies` it is never enforced at load time; it only steers the
+> persisted load order (the auto-sort and the `mod order` warnings). See
+> [Load Order](#load-order).
 
 ---
 
@@ -286,6 +303,18 @@ core.storage ────────────────┘                
                                                   ├──► my-module
 com.example.physics ──────────────────────────────┘
 ```
+
+> **Implemented** for installed external modules: the persisted install list
+> is the boot load order, and the manager keeps it dependency-ordered with a
+> stable topological sort over each record's stamped manifest `dependencies`
+> and `loadAfter` ids — run at install time and on demand via `mod sort` /
+> `autoSortInstalled()`, with manual control via the Cyberdeck Modules pane or
+> `setInstalledOrder()`. Circular constraints keep their current order and are
+> reported as warnings. Core module order is not part of this — it remains
+> fixed and explicit in `Engine.js`. Everything else in this Dependencies
+> section beyond what the Document status lists as implemented (resolving and
+> installing missing dependencies, optional/peer dependency handling) remains
+> roadmap.
 
 ---
 

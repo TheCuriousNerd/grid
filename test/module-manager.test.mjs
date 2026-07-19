@@ -4,6 +4,7 @@ import test from 'node:test';
 
 import {
     computeCodeIntegrity,
+    ESSENTIAL_MODULES,
     ModuleManager
 } from '../src/core/ModuleManager.js';
 
@@ -11,19 +12,38 @@ if (!globalThis.crypto) {
     Object.defineProperty(globalThis, 'crypto', { value: webcrypto });
 }
 
-function managerWithStorage(installed = []) {
-    let stored = installed;
+function managerWithStorage(installed = [], disabled = []) {
+    const store = new Map([
+        ['installedModules', installed],
+        ['disabledModules', disabled]
+    ]);
+    const writes = []; // every attempted set(), including failed ones
+    const failWrites = new Set(); // keys whose set() reports failure
     const manager = new ModuleManager({ profileManager: null });
     manager.modules.set('core.storage', {
         api: {
-            get: (key, fallback) => key === 'installedModules' ? stored : fallback,
+            get: (key, fallback) => store.has(key) ? store.get(key) : fallback,
             set: (key, value) => {
-                assert.equal(key, 'installedModules');
-                stored = value;
+                writes.push({ key, value });
+                if (failWrites.has(key)) return false;
+                store.set(key, value);
             }
         }
     });
-    return { manager, getStored: () => stored };
+    return {
+        manager,
+        getStored: (key = 'installedModules') => store.get(key),
+        writes,
+        failWrites
+    };
+}
+
+function disabledWrites(writes) {
+    return writes.filter((write) => write.key === 'disabledModules');
+}
+
+function installedWrites(writes) {
+    return writes.filter((write) => write.key === 'installedModules');
 }
 
 test('source module integrity uses deterministic SHA-256 pins', async () => {
@@ -270,4 +290,780 @@ test('loadInstalled supports pinned source records and legacy URL records', asyn
         },
         { kind: 'url', url: '/modules/legacy.js', options: { id: 'ext.legacy' } }
     ]);
+});
+
+test('setEnabled with persist writes disabledModules before the runtime flip', async () => {
+    const { manager, getStored, writes } = managerWithStorage();
+    let flaggedAtDisable;
+    await manager.loadModule('ext.togglable', {
+        onDisable: () => { flaggedAtDisable = [...getStored('disabledModules')]; }
+    });
+
+    await manager.setEnabled('ext.togglable', false, { persist: true });
+    assert.equal(manager.getState('ext.togglable'), 'disabled');
+    assert.deepEqual(getStored('disabledModules'), ['ext.togglable']);
+    assert.deepEqual(flaggedAtDisable, ['ext.togglable'],
+        'the flag is persisted before the module is paused');
+
+    await manager.setEnabled('ext.togglable', true, { persist: true });
+    assert.equal(manager.getState('ext.togglable'), 'active');
+    assert.deepEqual(getStored('disabledModules'), []);
+
+    // The plain runtime toggle (the auto-disable path) never touches storage.
+    const persistedWrites = disabledWrites(writes).length;
+    await manager.setEnabled('ext.togglable', false);
+    await manager.setEnabled('ext.togglable', true);
+    assert.equal(manager.getState('ext.togglable'), 'active');
+    assert.equal(disabledWrites(writes).length, persistedWrites);
+});
+
+test('setEnabled persist failure leaves the module running', async () => {
+    const { manager, getStored, failWrites } = managerWithStorage();
+    await manager.loadModule('ext.solid', {});
+    failWrites.add('disabledModules');
+
+    await assert.rejects(
+        manager.setEnabled('ext.solid', false, { persist: true }),
+        /disable list/
+    );
+    assert.equal(manager.getState('ext.solid'), 'active');
+    assert.deepEqual(getStored('disabledModules'), []);
+});
+
+test('essential modules refuse persistent disable but allow a runtime pause', async () => {
+    const { manager, getStored, writes } = managerWithStorage();
+    await manager.loadModule('core.input', {});
+
+    for (const id of ESSENTIAL_MODULES) {
+        await assert.rejects(
+            manager.setEnabled(id, false, { persist: true }),
+            /essential/
+        );
+    }
+    assert.equal(disabledWrites(writes).length, 0);
+    assert.deepEqual(getStored('disabledModules'), []);
+    assert.equal(manager.getState('core.input'), 'active');
+
+    await manager.setEnabled('core.input', false);
+    assert.equal(manager.getState('core.input'), 'disabled');
+    assert.equal(disabledWrites(writes).length, 0);
+});
+
+test('setEnabled with persist flags installed modules that are not loaded', async () => {
+    const { manager, getStored } = managerWithStorage([
+        { id: 'ext.offline', url: '/modules/offline.js' }
+    ]);
+    const events = [];
+    manager.on('module:disabled', (event) => events.push(['disabled', event]));
+    manager.on('module:enabled', (event) => events.push(['enabled', event]));
+
+    await manager.setEnabled('ext.offline', false, { persist: true });
+    assert.deepEqual(getStored('disabledModules'), ['ext.offline']);
+    assert.deepEqual(events, [['disabled', { id: 'ext.offline', persisted: true }]]);
+
+    await manager.setEnabled('ext.offline', true, { persist: true });
+    assert.deepEqual(getStored('disabledModules'), []);
+    assert.deepEqual(events[1], ['enabled', { id: 'ext.offline', persisted: true }]);
+
+    await assert.rejects(
+        manager.setEnabled('ext.unknown', false, { persist: true }),
+        /not loaded or installed/
+    );
+    await assert.rejects(
+        manager.setEnabled('ext.offline', false),
+        /not loaded/
+    );
+});
+
+test('loadInstalled skips disabled modules and their dependents without evaluating them', async () => {
+    const { manager } = managerWithStorage([
+        { id: 'ext.base', url: '/modules/base.js' },
+        { id: 'ext.mid', url: '/modules/mid.js', dependencies: ['ext.base'] },
+        { id: 'ext.leaf', url: '/modules/leaf.js', dependencies: { 'ext.mid': '^1.0.0' } },
+        { id: 'ext.free', url: '/modules/free.js' }
+    ], ['ext.base']);
+    const loads = [];
+    manager.loadFromURL = async (url, options) => {
+        loads.push(options.id);
+        return {};
+    };
+    const errors = [];
+    manager.on('module:error', (event) => errors.push(event));
+
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    try {
+        await manager.loadInstalled();
+    } finally {
+        console.warn = originalWarn;
+    }
+
+    assert.deepEqual(loads, ['ext.free'],
+        'only the unconstrained module is evaluated');
+    assert.deepEqual(errors.map((event) => [event.id, event.phase]), [
+        ['ext.mid', 'dependency-disabled'],
+        ['ext.leaf', 'dependency-disabled']
+    ]);
+    assert.match(errors[0].error.message, /'ext\.base'/);
+    assert.match(errors[1].error.message, /'ext\.mid'/,
+        'a transitively skipped module names the module that blocked it');
+});
+
+test('loadInstalled re-stamps drifted ordering metadata in one batched write', async () => {
+    const { manager, getStored, writes } = managerWithStorage([
+        { id: 'ext.base', url: '/modules/base.js' },
+        { id: 'ext.mid', url: '/modules/mid.js' }
+    ]);
+    const manifests = {
+        'ext.base': {},
+        'ext.mid': { dependencies: ['ext.base'], loadAfter: ['ext.base'] }
+    };
+    manager.loadFromURL = (url, options) =>
+        manager.loadModule(options.id, {}, manifests[options.id]);
+
+    await manager.loadInstalled();
+
+    assert.equal(installedWrites(writes).length, 1,
+        'both re-stamps land in a single storage write');
+    assert.deepEqual(getStored(), [
+        { id: 'ext.base', url: '/modules/base.js' },
+        {
+            id: 'ext.mid', url: '/modules/mid.js',
+            dependencies: ['ext.base'], loadAfter: ['ext.base']
+        }
+    ]);
+
+    // Records that already match the live manifest produce no write at all.
+    const second = managerWithStorage([
+        { id: 'ext.solo', url: '/modules/solo.js', loadAfter: ['ext.base'] }
+    ]);
+    second.manager.loadFromURL = (url, options) =>
+        second.manager.loadModule(options.id, {}, { loadAfter: ['ext.base'] });
+    await second.manager.loadInstalled();
+    assert.equal(installedWrites(second.writes).length, 0);
+});
+
+test('applyPersistedDisabled pauses loaded modules and ignores unknown ids', async () => {
+    const { manager, getStored } = managerWithStorage([], ['ext.loaded', 'ext.ghost']);
+    const calls = [];
+    await manager.loadModule('ext.loaded', { onDisable: () => calls.push('disable') });
+
+    await manager.applyPersistedDisabled();
+
+    assert.equal(manager.getState('ext.loaded'), 'disabled');
+    assert.deepEqual(calls, ['disable']);
+    assert.deepEqual(getStored('disabledModules'), ['ext.loaded', 'ext.ghost'],
+        'applying the flags never rewrites them');
+});
+
+test('enableInstalled re-enables a loaded module and clears its flag', async () => {
+    const { manager, getStored } = managerWithStorage();
+    await manager.loadModule('ext.paused', {});
+    await manager.setEnabled('ext.paused', false, { persist: true });
+    assert.deepEqual(getStored('disabledModules'), ['ext.paused']);
+
+    await manager.enableInstalled('ext.paused');
+
+    assert.equal(manager.getState('ext.paused'), 'active');
+    assert.deepEqual(getStored('disabledModules'), []);
+
+    await assert.rejects(manager.enableInstalled('ext.nope'), /not loaded or installed/);
+});
+
+test('enableInstalled loads a flagged install after verifying its pin', async () => {
+    const code = 'export default {};';
+    const integrity = await computeCodeIntegrity(code);
+    const { manager, getStored } = managerWithStorage([
+        { id: 'ext.pinned', kind: 'code', code, integrity }
+    ], ['ext.pinned']);
+    const calls = [];
+    manager.loadOrReloadFromCode = async (source, options) => {
+        calls.push(options);
+        return {};
+    };
+
+    await manager.enableInstalled('ext.pinned');
+
+    assert.deepEqual(getStored('disabledModules'), []);
+    assert.deepEqual(calls, [{ id: 'ext.pinned', integrity, externalOnly: true }]);
+
+    const tampered = managerWithStorage([
+        { id: 'ext.bad', kind: 'code', code, integrity: `sha256-${'0'.repeat(64)}` }
+    ], ['ext.bad']);
+    tampered.manager.loadOrReloadFromCode = async () => {
+        throw new Error('must not import tampered source');
+    };
+    await assert.rejects(
+        tampered.manager.enableInstalled('ext.bad'),
+        /integrity mismatch/
+    );
+});
+
+test('enterSafeMode persists first, isolates unload failures, and re-enables core modules', async () => {
+    const { manager, getStored, writes } = managerWithStorage([
+        { id: 'ext.one', url: '/modules/one.js' },
+        { id: 'ext.throwy', url: '/modules/throwy.js' },
+        { id: 'ext.stuck', url: '/modules/stuck.js' }
+    ]);
+    await manager.loadModule('core.demo', {});
+    await manager.setEnabled('core.demo', false);
+    await manager.loadModule('ext.one', {});
+    await manager.loadModule('ext.throwy', {
+        onUnload: () => { throw new Error('unload failure'); }
+    });
+    let releaseStuck;
+    await manager.loadModule('ext.stuck', {
+        onUnload: () => new Promise((resolve) => { releaseStuck = resolve; })
+    });
+    // An unload already in flight makes safe mode's own unload attempt
+    // throw, exercising the failures path without aborting the sweep.
+    const pendingUnload = manager.unloadModule('ext.stuck', { force: true });
+
+    const originalError = console.error;
+    console.error = () => {};
+    let result;
+    try {
+        result = await manager.enterSafeMode();
+    } finally {
+        console.error = originalError;
+    }
+
+    assert.deepEqual(result.disabledPersisted, ['ext.one', 'ext.throwy', 'ext.stuck']);
+    assert.deepEqual(getStored('disabledModules'), ['ext.one', 'ext.throwy', 'ext.stuck'],
+        'the clean state is persisted despite the failed unload');
+    assert.equal(disabledWrites(writes).length, 1);
+    // A throwing onUnload is contained inside unloadModule (teardown
+    // continues), so the module still counts as unloaded; only an unload
+    // the manager refuses outright lands in failures.
+    assert.deepEqual(result.unloaded, ['ext.throwy', 'ext.one'],
+        'non-core modules unload in reverse load order');
+    assert.deepEqual(result.failures.map((failure) => failure.id), ['ext.stuck']);
+    assert.match(result.failures[0].error.message, /already unloading/);
+    assert.deepEqual(result.reenabled, ['core.demo']);
+    assert.equal(manager.getState('core.demo'), 'active');
+    assert.equal(manager.has('ext.one'), false);
+    assert.equal(manager.has('ext.throwy'), false);
+
+    releaseStuck();
+    await pendingUnload;
+    assert.equal(manager.has('ext.stuck'), false);
+});
+
+test('enterSafeMode aborts before unloading when the persist write fails', async () => {
+    const { manager, failWrites } = managerWithStorage([
+        { id: 'ext.solo', url: '/modules/solo.js' }
+    ]);
+    await manager.loadModule('ext.solo', {});
+    failWrites.add('disabledModules');
+
+    await assert.rejects(manager.enterSafeMode(), /persist safe mode/i);
+    assert.equal(manager.getState('ext.solo'), 'active');
+    assert.equal(manager.has('ext.solo'), true);
+
+    // The in-flight guard is released after a failure, so a retry works.
+    failWrites.delete('disabledModules');
+    const result = await manager.enterSafeMode();
+    assert.deepEqual(result.unloaded, ['ext.solo']);
+    assert.equal(manager.has('ext.solo'), false);
+});
+
+test('concurrent enterSafeMode calls share one run', async () => {
+    const { manager, writes } = managerWithStorage([
+        { id: 'ext.slow', url: '/modules/slow.js' }
+    ]);
+    await manager.loadModule('ext.slow', {
+        onUnload: async () => { await Promise.resolve(); }
+    });
+
+    const first = manager.enterSafeMode();
+    const second = manager.enterSafeMode();
+    const [resultA, resultB] = await Promise.all([first, second]);
+
+    // The second caller must NOT receive the in-flight promise (a module's
+    // onUnload awaiting it would deadlock the run driving that very hook);
+    // it gets an immediate "already running" summary instead.
+    assert.equal(resultB.alreadyRunning, true, 'the second caller is told a run is in progress');
+    assert.deepEqual(resultB.unloaded, []);
+    assert.equal(disabledWrites(writes).length, 1, 'safe mode only ran once');
+    assert.deepEqual(resultA.unloaded, ['ext.slow']);
+    assert.equal(resultA.alreadyRunning, undefined);
+});
+
+test('installFromCode stamps ordering metadata and auto-sorts the installed list', async () => {
+    const code = 'export default {};';
+    const integrity = await computeCodeIntegrity(code);
+    const { manager, getStored } = managerWithStorage([
+        {
+            id: 'ext.plugin', kind: 'code', code: 'old code',
+            integrity: `sha256-${'3'.repeat(64)}`
+        },
+        { id: 'ext.base', url: '/modules/base.js' }
+    ]);
+    await manager.loadModule('ext.base', {});
+    manager._prepareCode = async () => ({
+        id: 'ext.plugin',
+        def: {},
+        integrity,
+        manifest: {
+            id: 'ext.plugin', type: 'user', source: 'inline',
+            dependencies: { 'ext.base': '*' },
+            loadAfter: ['ext.zeta']
+        }
+    });
+
+    await manager.installFromCode(code, { id: 'ext.plugin' });
+
+    // The record was replaced in place (one record per id), stamped with
+    // the manifest's ordering metadata, and the sort moved it after the
+    // installed module it depends on.
+    assert.deepEqual(getStored(), [
+        { id: 'ext.base', url: '/modules/base.js' },
+        {
+            id: 'ext.plugin',
+            kind: 'code',
+            code,
+            integrity,
+            dependencies: { 'ext.base': '*' },
+            loadAfter: ['ext.zeta']
+        }
+    ]);
+    assert.equal(manager.getState('ext.plugin'), 'active');
+});
+
+test('autoSortInstalled performs a stable topological sort and persists it', () => {
+    const { manager, getStored, writes } = managerWithStorage([
+        { id: 'ext.c', url: '/c.js', dependencies: { 'ext.a': '^1.0.0' } },
+        { id: 'ext.a', url: '/a.js' },
+        { id: 'ext.d', url: '/d.js', loadAfter: ['ext.b'] },
+        { id: 'ext.b', url: '/b.js' },
+        { id: 'ext.free', url: '/free.js' }
+    ]);
+    const events = [];
+    manager.on('modules:order-changed', (event) => events.push(event));
+
+    const result = manager.autoSortInstalled();
+
+    const expected = ['ext.a', 'ext.c', 'ext.b', 'ext.d', 'ext.free'];
+    assert.deepEqual(result.order, expected);
+    assert.equal(result.changed, true);
+    assert.deepEqual(result.warnings, []);
+    assert.deepEqual(getStored().map((entry) => entry.id), expected);
+    assert.deepEqual(events, [{ order: expected }]);
+
+    const repeat = manager.autoSortInstalled();
+    assert.equal(repeat.changed, false);
+    assert.equal(events.length, 1, 'an unchanged sort emits no event');
+    assert.equal(installedWrites(writes).length, 1, 'an unchanged sort writes nothing');
+});
+
+test('autoSortInstalled dryRun computes the order without persisting', () => {
+    const { manager, getStored, writes } = managerWithStorage([
+        { id: 'ext.late', url: '/late.js', dependencies: ['ext.early'] },
+        { id: 'ext.early', url: '/early.js' }
+    ]);
+    const events = [];
+    manager.on('modules:order-changed', (event) => events.push(event));
+
+    const result = manager.autoSortInstalled({ dryRun: true });
+
+    assert.deepEqual(result.order, ['ext.early', 'ext.late']);
+    assert.equal(result.changed, true);
+    assert.deepEqual(getStored().map((entry) => entry.id), ['ext.late', 'ext.early']);
+    assert.equal(writes.length, 0);
+    assert.equal(events.length, 0);
+});
+
+test('autoSortInstalled keeps the current order for cycles and duplicate ids', () => {
+    const cyclic = managerWithStorage([
+        { id: 'ext.x', url: '/x.js', dependencies: ['ext.y'] },
+        { id: 'ext.y', url: '/y.js', loadAfter: ['ext.x'] }
+    ]);
+    const cycleResult = cyclic.manager.autoSortInstalled();
+    assert.equal(cycleResult.changed, false);
+    assert.deepEqual(cycleResult.order, ['ext.x', 'ext.y']);
+    assert.equal(cycleResult.warnings.length, 1);
+    assert.equal(cycleResult.warnings[0].kind, 'cycle');
+    assert.deepEqual(cycleResult.warnings[0].ids, ['ext.x', 'ext.y']);
+    assert.equal(cyclic.writes.length, 0);
+
+    const duped = managerWithStorage([
+        { id: 'ext.dup', url: '/first.js' },
+        { id: 'ext.dup', url: '/second.js' }
+    ]);
+    const dupResult = duped.manager.autoSortInstalled();
+    assert.equal(dupResult.changed, false);
+    assert.equal(dupResult.warnings.length, 1);
+    assert.equal(dupResult.warnings[0].kind, 'duplicate-ids');
+    assert.equal(duped.writes.length, 0);
+    assert.deepEqual(duped.getStored().map((entry) => entry.url),
+        ['/first.js', '/second.js']);
+});
+
+test('setInstalledOrder validates the permutation and persists it', () => {
+    const { manager, getStored, writes } = managerWithStorage([
+        { id: 'ext.a', url: '/a.js' },
+        { id: 'ext.b', url: '/b.js' },
+        { id: 'ext.c', url: '/c.js' }
+    ]);
+    const events = [];
+    manager.on('modules:order-changed', (event) => events.push(event));
+
+    assert.throws(() => manager.setInstalledOrder('nope'), TypeError);
+    assert.throws(() => manager.setInstalledOrder(['ext.a', 'ext.b']), /exactly once/);
+    assert.throws(
+        () => manager.setInstalledOrder(['ext.a', 'ext.b', 'ext.c', 'ext.z']),
+        /exactly once/
+    );
+    assert.throws(
+        () => manager.setInstalledOrder(['ext.a', 'ext.a', 'ext.b']),
+        /exactly once/
+    );
+    assert.equal(writes.length, 0, 'rejected orders write nothing');
+
+    const result = manager.setInstalledOrder(['ext.c', 'ext.a', 'ext.b']);
+    assert.deepEqual(result, { order: ['ext.c', 'ext.a', 'ext.b'], changed: true });
+    assert.deepEqual(getStored().map((entry) => entry.id), ['ext.c', 'ext.a', 'ext.b']);
+    assert.deepEqual(events, [{ order: ['ext.c', 'ext.a', 'ext.b'] }]);
+
+    const unchanged = manager.setInstalledOrder(['ext.c', 'ext.a', 'ext.b']);
+    assert.deepEqual(unchanged, { order: ['ext.c', 'ext.a', 'ext.b'], changed: false });
+    assert.equal(writes.length, 1, 'an unchanged order writes nothing');
+    assert.equal(events.length, 1);
+});
+
+test('checkInstalledOrder reports ordering, disabled and missing dependency issues', () => {
+    const { manager } = managerWithStorage([
+        { id: 'ext.off', url: '/off.js' },
+        { id: 'ext.needs-off', url: '/needs-off.js', dependencies: ['ext.off'] },
+        { id: 'ext.early', url: '/early.js', dependencies: { 'ext.late': '^1.0.0' } },
+        { id: 'ext.late', url: '/late.js' },
+        { id: 'ext.eager', url: '/eager.js', loadAfter: ['ext.tail'] },
+        { id: 'ext.tail', url: '/tail.js' },
+        { id: 'ext.wants-ghost', url: '/ghost.js', dependencies: ['ext.ghost'] },
+        { id: 'ext.uses-core', url: '/uses-core.js', dependencies: ['core.scene'] },
+        { id: 'ext.uses-live', url: '/uses-live.js', dependencies: ['ext.livedep'] }
+    ], ['ext.off']);
+    manager.modules.set('ext.livedep', {});
+
+    const violations = manager.checkInstalledOrder();
+
+    assert.deepEqual(
+        violations.map(({ id, kind, target }) => ({ id, kind, target })),
+        [
+            { id: 'ext.needs-off', kind: 'disabled-dependency', target: 'ext.off' },
+            { id: 'ext.early', kind: 'dependency', target: 'ext.late' },
+            { id: 'ext.eager', kind: 'loadAfter', target: 'ext.tail' },
+            { id: 'ext.wants-ghost', kind: 'missing-dependency', target: 'ext.ghost' }
+        ],
+        'core.* and loaded dependencies produce no violations'
+    );
+});
+
+test('uninstall removes the record and prunes the persisted disable flag', async () => {
+    const { manager, getStored } = managerWithStorage([
+        { id: 'ext.gone', url: '/gone.js' },
+        { id: 'ext.keep', url: '/keep.js' }
+    ], ['ext.gone', 'ext.other']);
+
+    await manager.uninstall('ext.gone');
+
+    assert.deepEqual(getStored().map((entry) => entry.id), ['ext.keep']);
+    assert.deepEqual(getStored('disabledModules'), ['ext.other']);
+});
+
+test('auto-disable after repeated update errors never persists', async () => {
+    const { manager, getStored, writes } = managerWithStorage();
+    const errors = [];
+    manager.on('module:error', (event) => errors.push(event));
+    await manager.loadModule('ext.flaky', {
+        onUpdate: () => { throw new Error('frame failure'); }
+    });
+
+    const originalError = console.error;
+    console.error = () => {};
+    try {
+        for (let frame = 0; frame < 4; frame += 1) manager.update(0.016);
+        assert.equal(manager.getState('ext.flaky'), 'active',
+            'four consecutive errors are tolerated');
+        manager.update(0.016);
+        await manager._drain; // the disable is deferred to the frame boundary
+    } finally {
+        console.error = originalError;
+    }
+
+    assert.equal(manager.getState('ext.flaky'), 'disabled');
+    assert.deepEqual(errors.map((event) => [event.id, event.phase]),
+        [['ext.flaky', 'update']]);
+    assert.equal(disabledWrites(writes).length, 0,
+        'auto-disable stays runtime-only');
+    assert.deepEqual(getStored('disabledModules'), []);
+});
+
+// --- Regressions from the adversarial review ---
+
+test('isSafeBoot parses the session-only boot switch', async () => {
+    const { isSafeBoot } = await import('../src/core/ModuleManager.js');
+    assert.equal(isSafeBoot('?safeMode=1'), true);
+    assert.equal(isSafeBoot('?safeMode'), true, 'bare presence enables it');
+    assert.equal(isSafeBoot('?profile=x&safeMode=1'), true);
+    assert.equal(isSafeBoot('?safeMode=0'), false);
+    assert.equal(isSafeBoot('?profile=x'), false);
+    assert.equal(isSafeBoot(''), false);
+    assert.equal(isSafeBoot(undefined), false);
+});
+
+test('URL modules cannot claim a core id or core type', async () => {
+    const { manager } = managerWithStorage();
+    assert.throws(() => manager._assertExternalManifest('core.evil', {}),
+        /masquerade as core/);
+    assert.throws(() => manager._assertExternalManifest('ext.sneaky', { type: 'core' }),
+        /masquerade as core/);
+    manager._assertExternalManifest('ext.honest', { type: 'user' }); // no throw
+});
+
+test('safe mode sweeps by id namespace, not the module-authored manifest type', async () => {
+    const { manager } = managerWithStorage();
+    // A hostile external claiming type 'core' must not dodge the unload.
+    await manager.loadModule('ext.spoof', {}, { type: 'core' });
+    const result = await manager.enterSafeMode();
+    assert.deepEqual(result.unloaded, ['ext.spoof']);
+    assert.equal(manager.has('ext.spoof'), false);
+});
+
+test('an enable in flight when safe mode runs neutralizes itself', async () => {
+    const code = 'export default {};';
+    const integrity = await computeCodeIntegrity(code);
+    const { manager } = managerWithStorage(
+        [{ id: 'ext.slowmod', kind: 'code', code, integrity }],
+        ['ext.slowmod']
+    );
+    manager._prepareCode = async () => ({
+        id: 'ext.slowmod', def: {}, integrity,
+        manifest: { id: 'ext.slowmod', type: 'user', source: 'inline' }
+    });
+    let release;
+    const gate = new Promise((resolve) => { release = resolve; });
+    const original = manager.loadOrReloadFromCode.bind(manager);
+    manager.loadOrReloadFromCode = async (...args) => {
+        await gate;
+        return original(...args);
+    };
+
+    const enabling = manager.enableInstalled('ext.slowmod');
+    await Promise.resolve(); // let enableInstalled clear the flag and block
+    await manager.enterSafeMode();
+    release();
+
+    await assert.rejects(enabling, /Safe mode was activated/);
+    assert.equal(manager.has('ext.slowmod'), false,
+        'the late load was unloaded again');
+    assert.ok(manager.getDisabledIds().includes('ext.slowmod'),
+        'the module stays disabled');
+});
+
+test('a failed enableInstalled restores the disable flag', async () => {
+    const { manager, getStored } = managerWithStorage(
+        [{ id: 'ext.broken', kind: 'code', code: 'x', integrity: `sha256-${'0'.repeat(64)}` }],
+        ['ext.broken']
+    );
+    const originalError = console.error;
+    console.error = () => {};
+    try {
+        await assert.rejects(manager.enableInstalled('ext.broken'), /integrity/);
+    } finally {
+        console.error = originalError;
+    }
+    assert.deepEqual(getStored('disabledModules'), ['ext.broken'],
+        'the flag that stopped the boot retry loop is back');
+});
+
+test('_recordInstall dedups by id and by url, stamps, sorts, and clears the disable flag', async () => {
+    const { manager, getStored, failWrites } = managerWithStorage(
+        [{ id: 'ext.old', url: '/modules/a.js' }],
+        ['ext.new']
+    );
+    manager._recordInstall('ext.new', { url: '/modules/b.js' },
+        { dependencies: ['ext.old'] });
+    assert.deepEqual(getStored(), [
+        { id: 'ext.old', url: '/modules/a.js' },
+        { id: 'ext.new', url: '/modules/b.js', dependencies: ['ext.old'] }
+    ], 'stamped and sorted after its dependency');
+    assert.deepEqual(getStored('disabledModules'), [],
+        'an explicit install is an explicit enable');
+
+    // An id rename served from a known URL replaces the old record — one
+    // file must never evaluate twice at boot.
+    manager._recordInstall('ext.renamed', { url: '/modules/b.js' }, {});
+    assert.deepEqual(getStored().map((entry) => entry.id), ['ext.old', 'ext.renamed']);
+
+    failWrites.add('installedModules');
+    assert.throws(() => manager._recordInstall('ext.other', { url: '/modules/c.js' }, {}),
+        /could not be persisted/);
+});
+
+test('installFromCode clears a stale disable flag for the reinstalled id', async () => {
+    const code = 'export default {};';
+    const integrity = await computeCodeIntegrity(code);
+    const { manager, getStored } = managerWithStorage([], ['ext.plugin']);
+    manager._prepareCode = async () => ({
+        id: 'ext.plugin', def: {}, integrity,
+        manifest: { id: 'ext.plugin', type: 'user', source: 'inline' }
+    });
+    await manager.installFromCode(code, { id: 'ext.plugin' });
+    assert.deepEqual(getStored('disabledModules'), []);
+    assert.equal(manager.getState('ext.plugin'), 'active');
+});
+
+test('persist-flag changes without a runtime transition still emit events', async () => {
+    const { manager, getStored } = managerWithStorage(
+        [{ id: 'ext.flagged', url: '/modules/flagged.js' }]);
+    await manager.loadModule('ext.flagged', {});
+    await manager.setEnabled('ext.flagged', false); // runtime pause (e.g. auto-disable)
+
+    const events = [];
+    manager.on('module:disabled', (data) => events.push(['disabled', data]));
+    manager.on('module:enabled', (data) => events.push(['enabled', data]));
+
+    // Already DISABLED: no transition, but the flag moved — the UI must
+    // hear it or the row keeps claiming "paused (this session only)".
+    await manager.setEnabled('ext.flagged', false, { persist: true });
+    assert.deepEqual(events, [['disabled', { id: 'ext.flagged', persisted: true }]]);
+    assert.deepEqual(getStored('disabledModules'), ['ext.flagged']);
+    assert.equal(manager.getState('ext.flagged'), 'disabled');
+
+    // Symmetrically: ACTIVE with a flag; clearing it emits module:enabled.
+    await manager.setEnabled('ext.flagged', true); // runtime resume, flag intact
+    events.length = 0;
+    await manager.setEnabled('ext.flagged', true, { persist: true });
+    assert.deepEqual(events, [['enabled', { id: 'ext.flagged', persisted: true }]]);
+    assert.deepEqual(getStored('disabledModules'), []);
+});
+
+test('a disabled core dependency does not block its dependents at boot', async () => {
+    const code = 'export default {};';
+    const integrity = await computeCodeIntegrity(code);
+    const { manager } = managerWithStorage(
+        [{
+            id: 'ext.social', kind: 'code', code, integrity,
+            dependencies: ['core.presence']
+        }],
+        ['core.presence']
+    );
+    // core.presence is loaded (disabled core modules still load, paused).
+    await manager.loadModule('core.presence', {});
+    manager._prepareCode = async () => ({
+        id: 'ext.social', def: {}, integrity,
+        manifest: { id: 'ext.social', type: 'user', source: 'inline' }
+    });
+    const errors = [];
+    manager.on('module:error', (data) => errors.push(data.phase));
+
+    await manager.loadInstalled();
+    assert.equal(manager.getState('ext.social'), 'active',
+        'the dependent loads normally');
+    assert.deepEqual(errors, []);
+});
+
+test('checkInstalledOrder warns about disabled core dependencies', async () => {
+    const { manager } = managerWithStorage(
+        [{ id: 'ext.social', url: '/modules/social.js', dependencies: ['core.presence'] }],
+        ['core.presence']
+    );
+    const violations = manager.checkInstalledOrder();
+    assert.equal(violations.length, 1);
+    assert.equal(violations[0].kind, 'disabled-dependency');
+    assert.match(violations[0].message, /paused/);
+});
+
+test('the boot-time stamp refresh merges into fresh storage instead of clobbering it', async () => {
+    const code = 'export default {};';
+    const integrity = await computeCodeIntegrity(code);
+    const { manager, getStored } = managerWithStorage([
+        // Pre-feature record with no stamp: the boot refresh will stamp it.
+        { id: 'ext.installer', kind: 'code', code, integrity }
+    ]);
+    // The stub manifest hard-depends on core.ui; satisfy the load check.
+    manager.modules.set('core.ui', {});
+    manager._prepareCode = async () => ({
+        id: 'ext.installer',
+        def: {
+            // Simulates a module that installs a companion during its own
+            // onLoad — a write that lands between the boot snapshot and the
+            // end-of-boot stamp refresh.
+            onLoad(grid) {
+                const storage = grid.modules.get('core.storage');
+                const current = storage.api.get('installedModules', []);
+                storage.api.set('installedModules',
+                    [...current, { id: 'ext.companion', url: '/modules/companion.js' }]);
+            }
+        },
+        integrity,
+        manifest: {
+            id: 'ext.installer', type: 'user', source: 'inline',
+            dependencies: ['core.ui']
+        }
+    });
+
+    await manager.loadInstalled();
+
+    const stored = getStored();
+    assert.deepEqual(stored.map((entry) => entry.id), ['ext.installer', 'ext.companion'],
+        'the record installed mid-boot survives the stamp refresh');
+    assert.deepEqual(stored[0].dependencies, ['core.ui'],
+        'the stamp itself was refreshed');
+});
+
+test('a vetoed enable restores the disable flag', async () => {
+    const code = 'export default {};';
+    const integrity = await computeCodeIntegrity(code);
+    const { manager, getStored } = managerWithStorage(
+        [{ id: 'ext.vetoed', kind: 'code', code, integrity }],
+        ['ext.vetoed']
+    );
+    manager._prepareCode = async () => ({
+        id: 'ext.vetoed', def: {}, integrity,
+        manifest: { id: 'ext.vetoed', type: 'user', source: 'inline' }
+    });
+    // A module:load hook veto makes loadModule resolve null, not throw.
+    manager.hooks.register('module:load', () => null, { owner: 'test' });
+
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    try {
+        await assert.rejects(manager.enableInstalled('ext.vetoed'), /vetoed/);
+    } finally {
+        console.warn = originalWarn;
+    }
+    assert.deepEqual(getStored('disabledModules'), ['ext.vetoed'],
+        'the user\'s disabled state survives a vetoed enable');
+    assert.equal(manager.has('ext.vetoed'), false);
+});
+
+test('safe mode never writes core ids into the disable list', async () => {
+    const { manager, getStored } = managerWithStorage([
+        // Legacy/hand-edited record with a core id: flagging it would pause
+        // the REAL core module at every future boot.
+        { id: 'core.legacy', url: '/modules/legacy.js' },
+        { id: 'ext.plugin', url: '/modules/plugin.js' }
+    ]);
+    const result = await manager.enterSafeMode();
+    assert.deepEqual(result.disabledPersisted, ['ext.plugin']);
+    assert.deepEqual(getStored('disabledModules'), ['ext.plugin']);
+});
+
+test('applyPersistedDisabled ignores essential ids from a corrupt list', async () => {
+    const { manager } = managerWithStorage([], ['core.ui', 'ext.paused']);
+    await manager.loadModule('core.ui', {});
+    await manager.loadModule('ext.paused', {});
+
+    const originalWarn = console.warn;
+    console.warn = () => {};
+    try {
+        await manager.applyPersistedDisabled();
+    } finally {
+        console.warn = originalWarn;
+    }
+    assert.equal(manager.getState('core.ui'), 'active',
+        'an essential module is never paused from persisted state');
+    assert.equal(manager.getState('ext.paused'), 'disabled');
 });
