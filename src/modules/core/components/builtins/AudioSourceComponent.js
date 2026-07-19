@@ -139,7 +139,7 @@ export class AudioSourceComponentRuntime {
         this.volumeGizmo = null;
         const properties = component?.properties || {};
         if (this.destroyed
-            || properties.showVolume !== true
+            || (properties.showVolume !== true && this.context.isEditorFocused?.() !== true)
             || properties.spatial === false
             || this.context.target?.kind !== 'object'
             || !this.context.object?.mesh?.add) return;
@@ -177,6 +177,10 @@ export class AudioSourceComponentRuntime {
 
     updateFrame() {
         this._syncVolumeGizmoWorldTransform();
+    }
+
+    setEditorFocused() {
+        this._updateVolumeGizmo();
     }
 
     async play() {

@@ -33,6 +33,8 @@ export class BehaviorRegistry {
             definition: {
                 displayName: type,
                 description: '',
+                targets: ['object', 'space'],
+                defaultProperties: {},
                 propertySchema: {},
                 needsUpdate: false,
                 ...definition,

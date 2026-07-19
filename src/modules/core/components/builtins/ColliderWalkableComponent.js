@@ -279,7 +279,8 @@ export class ColliderWalkableComponentRuntime {
     }
 
     _updateGizmo(collider, component = this.context.getComponent()) {
-        const showGizmo = component?.properties?.showGizmo === true;
+        const showGizmo = component?.properties?.showGizmo === true
+            || this.context.isEditorFocused?.() === true;
         const geometrySnapshot = JSON.stringify({
             showGizmo,
             shape: collider.shape,
@@ -303,6 +304,11 @@ export class ColliderWalkableComponentRuntime {
         syncComponentGizmoWorldTransform(this.colliderGizmo, this.object.mesh, {
             position: this.gizmoPosition
         });
+    }
+
+    setEditorFocused() {
+        this.lastGizmoSnapshot = null;
+        this._sync(true);
     }
 
     destroy() {

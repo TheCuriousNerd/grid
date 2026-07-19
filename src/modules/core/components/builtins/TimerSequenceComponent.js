@@ -22,6 +22,7 @@ export class TimerSequenceComponentRuntime {
         this.fireQueue = [];
         this.fireDraining = false;
         this.fireTask = null;
+        this.fireControllers = new Set();
     }
 
     start() {
@@ -65,6 +66,8 @@ export class TimerSequenceComponentRuntime {
         this.sequenceGeneration++;
         this.running = false;
         this._clearTimer();
+        for (const controller of this.fireControllers) controller.abort();
+        this.fireControllers.clear();
         this._cancelQueuedFires();
         this._setStatus('Stopped');
         return changed;
@@ -101,14 +104,21 @@ export class TimerSequenceComponentRuntime {
         const actions = component.properties.actions || [];
         const runIndex = this.runCount + 1;
         const trace = traceFrom(source);
-        for (const action of actions) {
-            if (this.destroyed || generation !== this.sequenceGeneration) return false;
-            await this.context.manager.executeTriggerAction(this.context.host, action, {
-                type: 'timer',
-                timerComponentId: component.id,
-                runIndex,
-                _componentActionTrace: trace
-            });
+        const controller = new AbortController();
+        this.fireControllers.add(controller);
+        try {
+            for (const action of actions) {
+                if (this.destroyed || generation !== this.sequenceGeneration) return false;
+                await this.context.manager.executeTriggerAction(this.context.host, action, {
+                    type: 'timer',
+                    timerComponentId: component.id,
+                    runIndex,
+                    _componentActionTrace: trace,
+                    _actionSignal: controller.signal
+                });
+            }
+        } finally {
+            this.fireControllers.delete(controller);
         }
         if (this.destroyed || generation !== this.sequenceGeneration) return false;
         this.runCount = runIndex;
@@ -188,6 +198,8 @@ export class TimerSequenceComponentRuntime {
         this.sequenceGeneration++;
         this.running = false;
         this._clearTimer();
+        for (const controller of this.fireControllers) controller.abort();
+        this.fireControllers.clear();
         this._cancelQueuedFires();
     }
 }

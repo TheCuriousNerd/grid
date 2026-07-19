@@ -1,4 +1,8 @@
 import { cloneJSON, createStableId } from './ComponentRegistry.js';
+import {
+    clearEntityPersistenceTransform,
+    setEntityPersistenceTransform
+} from '../entities/Entity.js';
 
 function targetKey(target) {
     return `${target.kind}:${target.id}`;
@@ -96,6 +100,7 @@ export class ComponentRuntimeManager {
         this.grid = grid;
         this.registry = registry;
         this.behaviorRegistry = behaviorRegistry;
+        this.editorFocus = null;
         this.module = module;
         this.hosts = new Map();
         this.componentIndex = new Map();
@@ -441,6 +446,10 @@ export class ComponentRuntimeManager {
             object: record.host.object,
             component: record.component,
             definition: record.definition,
+            isEditorFocused() {
+                return manager.editorFocus?.key === record.host.key
+                    && manager.editorFocus?.componentId === record.component.id;
+            },
             getComponent() {
                 return isCurrent() ? record.component : originalComponent;
             },
@@ -591,6 +600,24 @@ export class ComponentRuntimeManager {
                     this.updating.delete(record);
                 }
             }
+        }
+    }
+
+    setEditorFocus(target = null, componentId = null) {
+        const previous = this.editorFocus;
+        const next = target?.kind && target?.id !== undefined && componentId
+            ? { key: targetKey({ kind: target.kind, id: String(target.id) }), componentId: String(componentId) }
+            : null;
+        this.editorFocus = next;
+        const notify = (focus, focused) => {
+            if (!focus) return;
+            const record = this.componentIndex.get(focus.componentId);
+            if (record?.host?.key !== focus.key) return;
+            try { record.runtime?.setEditorFocused?.(focused); } catch { /* visual helper only */ }
+        };
+        if (previous?.key !== next?.key || previous?.componentId !== next?.componentId) {
+            notify(previous, false);
+            notify(next, true);
         }
     }
 
@@ -747,6 +774,26 @@ export class ComponentRuntimeManager {
 
     executeTriggerAction(sourceHost, action, event = {}) {
         if (!isObject(action) || typeof action.type !== 'string') return false;
+        if (action.type === 'wait') {
+            const seconds = Number(action.seconds);
+            if (!Number.isFinite(seconds) || seconds < 0 || seconds > 86400) return false;
+            const signal = event?._actionSignal;
+            if (signal?.aborted) return false;
+            return new Promise((resolve) => {
+                let settled = false;
+                const finish = (result) => {
+                    if (settled) return;
+                    settled = true;
+                    clearTimeout(timer);
+                    signal?.removeEventListener?.('abort', onAbort);
+                    resolve(result);
+                };
+                const onAbort = () => finish(false);
+                const timer = setTimeout(() => finish(true), seconds * 1000);
+                timer?.unref?.();
+                signal?.addEventListener?.('abort', onAbort, { once: true });
+            });
+        }
         const target = isObject(action.target) ? action.target : {};
         const selfTarget = target.objectId === 'self' || !target.objectId;
         const objectId = selfTarget
@@ -880,26 +927,102 @@ export class ComponentRuntimeManager {
     createBehaviorAPI(record) {
         const manager = this;
         const runtimeState = {};
+        let presentationBase = null;
+        let lastPresentation = null;
         const generation = record.generation;
         const isCurrent = () => !record.destroyed && record.generation === generation;
+        const transformSnapshot = (object) => object ? {
+            position: {
+                x: Number(object.position?.x) || 0,
+                y: Number(object.position?.y) || 0,
+                z: Number(object.position?.z) || 0
+            },
+            rotation: {
+                x: Number(object.rotation?.x) || 0,
+                y: Number(object.rotation?.y) || 0,
+                z: Number(object.rotation?.z) || 0
+            },
+            scale: {
+                x: Number.isFinite(Number(object.scale?.x)) ? Number(object.scale.x) : 1,
+                y: Number.isFinite(Number(object.scale?.y)) ? Number(object.scale.y) : 1,
+                z: Number.isFinite(Number(object.scale?.z)) ? Number(object.scale.z) : 1
+            }
+        } : null;
+        const transformMatches = (object, snapshot, epsilon = 1e-9) => {
+            if (!object || !snapshot) return false;
+            return ['position', 'rotation', 'scale'].every((channel) =>
+                ['x', 'y', 'z'].every((axis) =>
+                    Math.abs(Number(object[channel]?.[axis]) - Number(snapshot[channel]?.[axis])) <= epsilon));
+        };
+        const applyVector = (target, source, { positive = false } = {}) => {
+            if (!target || !source || typeof source !== 'object') return;
+            for (const axis of ['x', 'y', 'z']) {
+                const numeric = Number(source[axis]);
+                if (!Number.isFinite(numeric) || positive && numeric <= 0) continue;
+                target[axis] = numeric;
+            }
+        };
         const readComponent = (componentId) => {
             if (!isCurrent()) return null;
             const target = manager.componentIndex.get(componentId);
             return target?.host === record.host ? cloneJSON(target.component, null) : null;
         };
         return Object.freeze({
-            getObject() {
+            getObject(objectId = record.host.target.id) {
                 if (!isCurrent()) return null;
-                const object = record.host.object;
+                if (record.host.target.kind !== 'object') return null;
+                const object = String(objectId) === String(record.host.target.id)
+                    ? record.host.object
+                    : manager.grid.modules.get('core.entities')?.api?.get?.(String(objectId));
                 if (!object) return null;
+                const transform = transformSnapshot(object);
                 return cloneJSON({
                     id: object.id,
                     name: object.data?.name || '',
                     metadata: object.data?.metadata || {},
-                    position: object.position,
-                    rotation: object.rotation,
-                    scale: object.scale
+                    ...transform
                 }, null);
+            },
+            getPlayerPose() {
+                if (!isCurrent()) return null;
+                return cloneJSON(manager.grid.modules.get('core.scene')?.api?.getPlayerPose?.(), null);
+            },
+            setObjectTransform(patch = {}) {
+                if (!isCurrent() || record.host.target.kind !== 'object') return false;
+                const object = record.host.object;
+                if (!object?.position || !object?.rotation || !object?.scale) return false;
+                if (!presentationBase) {
+                    presentationBase = transformSnapshot(object);
+                    setEntityPersistenceTransform(object, record, presentationBase);
+                }
+                applyVector(object.position, patch.position);
+                applyVector(object.rotation, patch.rotation);
+                applyVector(object.scale, patch.scale, { positive: true });
+                if (object.mesh) {
+                    object.mesh.position?.copy?.(object.position);
+                    object.mesh.rotation?.copy?.(object.rotation);
+                    object.mesh.scale?.copy?.(object.scale);
+                }
+                lastPresentation = transformSnapshot(object);
+                return true;
+            },
+            releaseObjectTransform({ restore = true } = {}) {
+                const object = record.host.object;
+                if (!presentationBase || !object) return false;
+                if (restore && transformMatches(object, lastPresentation)) {
+                    applyVector(object.position, presentationBase.position);
+                    applyVector(object.rotation, presentationBase.rotation);
+                    applyVector(object.scale, presentationBase.scale, { positive: true });
+                    if (object.mesh) {
+                        object.mesh.position?.copy?.(object.position);
+                        object.mesh.rotation?.copy?.(object.rotation);
+                        object.mesh.scale?.copy?.(object.scale);
+                    }
+                }
+                clearEntityPersistenceTransform(object, record);
+                presentationBase = null;
+                lastPresentation = null;
+                return true;
             },
             getComponents() {
                 if (!isCurrent()) return [];
