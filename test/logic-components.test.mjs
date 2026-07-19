@@ -588,6 +588,66 @@ test('State Machine queues a chained trigger authored by the entered state', asy
     harness.runtime.destroy();
 });
 
+test('State Machine configuration updates abort an active wait and its stale action tail', async () => {
+    const registry = new ComponentRegistry();
+    const operations = [];
+    registerReceiver(registry, operations);
+    registry.register(createStateMachineComponentDefinition());
+    const harness = createHarness(registry);
+    const object = {
+        id: 'updated-state-object',
+        data: { components: [
+            registry.create('logic-receiver', {}, {
+                id: 'updated-state-receiver', targetKind: 'object'
+            }),
+            registry.create('state-machine', {
+                initialState: 'idle',
+                states: [
+                    { name: 'idle', onEnter: [], onExit: [] },
+                    {
+                        name: 'waiting',
+                        onEnter: [
+                            { id: 'long-state-wait', type: 'wait', seconds: 60 },
+                            action('updated-state-receiver', 'record', { stale: true })
+                        ],
+                        onExit: []
+                    }
+                ],
+                variables: {},
+                transitions: [{
+                    event: 'go', from: 'idle', to: 'waiting', conditions: [], actions: []
+                }]
+            }, { id: 'updated-state-machine', targetKind: 'object' })
+        ] }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    const transition = harness.runtime.invokeComponentAction(
+        'updated-state-machine', 'trigger', { event: 'go' });
+    await waitForAsyncWork(1);
+    assert.equal(harness.runtime.getRecord('updated-state-machine').runtime.currentState, 'waiting');
+
+    assert.equal(harness.runtime.module.api.setComponentProperty(
+        { kind: 'object', id: object.id },
+        'updated-state-machine',
+        'states',
+        [
+            { name: 'idle', onEnter: [], onExit: [] },
+            { name: 'waiting', onEnter: [], onExit: [] }
+        ]
+    ), true);
+    assert.equal(await transition, false, 'the active transition settles as soon as its wait is aborted');
+    await waitForAsyncWork();
+
+    const record = harness.runtime.getRecord('updated-state-machine');
+    assert.equal(record.runtime.currentState, 'idle');
+    assert.equal(record.status.state, 'ready');
+    assert.deepEqual(operations, [], 'actions after the cancelled wait never run');
+    harness.runtime.destroy();
+});
+
 test('State Machine serializes overlapping transitions and normalizes authored names at runtime', async () => {
     const registry = new ComponentRegistry();
     const operations = [];
@@ -981,6 +1041,62 @@ test('starter Spin behavior uses the narrow transform capability and restores au
     harness.runtime.detachObject(object.id);
     await waitForAsyncWork();
     assert.equal(object.rotation.y, 0);
+    harness.runtime.destroy();
+});
+
+test('multiple presentation behaviors share one authored persistence base', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createBehaviorComponentDefinition());
+    const behaviors = new BehaviorRegistry();
+    for (const definition of STARTER_BEHAVIORS) {
+        behaviors.register(definition, { owner: 'core.components' });
+    }
+    const harness = createHarness(registry, behaviors);
+    const mesh = new THREE.Object3D();
+    const object = {
+        id: 'combined-behavior-object',
+        position: mesh.position.clone(),
+        rotation: mesh.rotation.clone(),
+        scale: mesh.scale.clone(),
+        mesh,
+        data: { components: [
+            registry.create('behavior', {
+                behaviorType: 'spin',
+                properties: { axis: 'y', degreesPerSecond: 90 }
+            }, { id: 'combined-spin', targetKind: 'object' }),
+            registry.create('behavior', {
+                behaviorType: 'hover-bob',
+                properties: {
+                    axis: 'y', amplitude: 2, cyclesPerSecond: 0.25, phaseDegrees: 0
+                }
+            }, { id: 'combined-hover', targetKind: 'object' })
+        ] }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    harness.runtime.update(1);
+    assert.ok(Math.abs(object.rotation.y - Math.PI / 2) < 1e-9);
+    assert.equal(object.position.y, 2);
+    const spaces = new SpaceManager(harness.grid);
+    let snapshot = spaces._serializeEntity(object).data;
+    assert.deepEqual(snapshot.position, { x: 0, y: 0, z: 0 });
+    assert.deepEqual(snapshot.rotation, { x: 0, y: 0, z: 0 },
+        'a later presentation writer does not replace the shared authored base');
+
+    object.data.components.splice(1, 1);
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    harness.runtime.update(0.5);
+    snapshot = spaces._serializeEntity(object).data;
+    assert.deepEqual(snapshot.rotation, { x: 0, y: 0, z: 0 },
+        'removing one writer keeps the base owned by the remaining writer');
+
+    harness.runtime.detachObject(object.id);
+    await waitForAsyncWork();
+    assert.deepEqual(object.position.toArray(), [0, 0, 0]);
+    assert.deepEqual([object.rotation.x, object.rotation.y, object.rotation.z], [0, 0, 0]);
     harness.runtime.destroy();
 });
 

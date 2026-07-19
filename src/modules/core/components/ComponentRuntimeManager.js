@@ -1,6 +1,7 @@
 import { cloneJSON, createStableId } from './ComponentRegistry.js';
 import {
     clearEntityPersistenceTransform,
+    getEntityPersistenceTransform,
     setEntityPersistenceTransform
 } from '../entities/Entity.js';
 
@@ -992,7 +993,7 @@ export class ComponentRuntimeManager {
                 const object = record.host.object;
                 if (!object?.position || !object?.rotation || !object?.scale) return false;
                 if (!presentationBase) {
-                    presentationBase = transformSnapshot(object);
+                    presentationBase = transformSnapshot(getEntityPersistenceTransform(object));
                     setEntityPersistenceTransform(object, record, presentationBase);
                 }
                 applyVector(object.position, patch.position);
