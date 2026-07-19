@@ -97,11 +97,22 @@ export class ObjectTemplatePane {
         const kind = document.createElement('div');
         kind.className = 'ginv-sub';
         const externalCount = template.externalTargets?.length || 0;
+        const objectCount = Number(template.preview?.objectCount) || 1;
+        const excludedCount = template.excludedObjects?.length || 0;
         kind.textContent = template.type.replace(/^core:/, '') +
-            (externalCount ? ` · ${externalCount} external link${externalCount === 1 ? '' : 's'}` : '');
-        if (externalCount) {
+            (objectCount > 1 ? ` · ${objectCount} objects` : '') +
+            (externalCount ? ` · ${externalCount} external link${externalCount === 1 ? '' : 's'}` : '') +
+            (excludedCount ? ` · ${excludedCount} excluded` : '');
+        if (externalCount || excludedCount) {
             kind.style.color = '#fbbf24';
-            kind.title = 'External object targets are preserved and may be unresolved in another space';
+            kind.title = [
+                externalCount
+                    ? 'External object targets are preserved and may be unresolved in another space'
+                    : '',
+                excludedCount
+                    ? template.excludedObjects.map((item) => item.reason).join('; ')
+                    : ''
+            ].filter(Boolean).join('. ');
         }
         const place = document.createElement('button');
         place.type = 'button';

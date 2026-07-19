@@ -72,6 +72,9 @@ export default {
         this.templateManager?.destroy?.();
         const prefabs = this.templateManager?.prefabs ||
             this.templateManager?.templates || [];
+        const rollbackTemplates = prefabs.some((prefab) => prefab?.version === 2)
+            ? this.templateManager?.listLegacyProjections?.() || []
+            : prefabs;
         const state = reloading && this.manager
             ? {
                 items: this.manager.items,
@@ -79,7 +82,7 @@ export default {
                 prefabs,
                 // Older module definitions only know this state key. Keeping
                 // it also makes a failed reload safe to roll back.
-                templates: prefabs
+                templates: rollbackTemplates
             }
             : null;
         this.window = null;
@@ -152,8 +155,10 @@ export default {
             return await this.templateManager?.createFromEntity(entity, name);
         },
 
-        async instantiatePrefab(prefabId, position = null) {
-            return await this.templateManager?.instantiate(prefabId, position);
+        async instantiatePrefab(prefabId, position = null, options = undefined) {
+            return options === undefined
+                ? await this.templateManager?.instantiate(prefabId, position)
+                : await this.templateManager?.instantiate(prefabId, position, options);
         },
 
         listPrefabs() {
@@ -176,8 +181,8 @@ export default {
             return await this.api.createPrefab(entityId, name);
         },
 
-        async instantiateObjectTemplate(templateId, position = null) {
-            return await this.api.instantiatePrefab(templateId, position);
+        async instantiateObjectTemplate(templateId, position = null, options = undefined) {
+            return await this.api.instantiatePrefab(templateId, position, options);
         },
 
         listObjectTemplates() {

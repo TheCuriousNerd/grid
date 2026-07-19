@@ -992,6 +992,40 @@ export class WorldInteractions {
         }
     }
 
+    async _respawnGraphSnapshots(snapshots) {
+        const entities = this.grid.modules.get('core.entities');
+        if (snapshots.some((snapshot) => entities?.api?.get?.(snapshot.id))) {
+            throw new Error('Cannot restore the Prefab because one of its object IDs is already in use');
+        }
+        const spawned = [];
+        try {
+            for (const snapshot of snapshots) {
+                const entity = await entities?.api?.spawn?.(
+                    snapshot.type,
+                    JSON.parse(JSON.stringify(snapshot.data)),
+                    { requiredId: snapshot.id, deferComponentRuntime: true }
+                );
+                if (!entity) throw new Error(`Could not restore '${snapshot.type}'`);
+                if (snapshot.children && typeof entity.setChildren === 'function') {
+                    entity.setChildren(JSON.parse(JSON.stringify(snapshot.children)));
+                }
+                spawned.push(entity);
+            }
+        } catch (error) {
+            for (const entity of [...spawned].reverse()) {
+                delete entity._deferComponentRuntime;
+                entities?.api?.remove?.(entity.id, { reason: 'prefab-redo-rollback' });
+            }
+            throw error;
+        }
+        const components = this.grid.modules.get('core.components')?.api;
+        for (const entity of spawned) {
+            delete entity._deferComponentRuntime;
+            components?.attachObject?.(entity);
+        }
+        return spawned;
+    }
+
     _removeByIds(ids) {
         const entities = this.grid.modules.get('core.entities');
         for (const id of ids) entities?.api?.remove?.(id);
@@ -1005,6 +1039,16 @@ export class WorldInteractions {
             label,
             undo: () => this._removeByIds(ids),
             redo: () => this._respawnSnapshots(snapshots)
+        });
+    }
+
+    _pushGraphSpawnUndo(label, spawned) {
+        const snapshots = spawned.map((entity) => this._serializeEntity(entity));
+        const ids = snapshots.map((snapshot) => snapshot.id);
+        this.history.push({
+            label,
+            undo: () => this._removeByIds(ids),
+            redo: () => this._respawnGraphSnapshots(snapshots)
         });
     }
 
@@ -1765,6 +1809,59 @@ export class WorldInteractions {
         }
         this._pushSpawnUndo(historyLabel, [entity]);
         return entity;
+    }
+
+    async spawnEntityGraphFromData(records, historyLabel = 'spawn graph') {
+        if (!this._canLocally('entity:spawn')) {
+            throw new Error('You do not have permission to spawn entities here');
+        }
+        if (!Array.isArray(records) || !records.length || records.length > 256) {
+            throw new Error('Prefab graphs must contain between 1 and 256 objects');
+        }
+        const entities = this.grid.modules.get('core.entities');
+        const types = new Set(entities?.api?.getTypes?.() || []);
+        const ids = new Set();
+        for (const record of records) {
+            const id = record?.data?.id;
+            const position = record?.data?.position;
+            if (typeof record?.type !== 'string' || !types.has(record.type)) {
+                throw new Error(`The object type '${record?.type || 'unknown'}' is not installed`);
+            }
+            if (typeof id !== 'string' || !id || ids.has(id) || entities?.api?.get?.(id)) {
+                throw new Error('Prefab graph contains a duplicate or unavailable object ID');
+            }
+            if (![position?.x, position?.y, position?.z]
+                .every((value) => typeof value === 'number' && Number.isFinite(value))) {
+                throw new Error('Prefab graph contains an invalid object position');
+            }
+            ids.add(id);
+        }
+
+        const spawned = [];
+        try {
+            for (const record of records) {
+                const entity = await entities.api.spawn(record.type, record.data, {
+                    requiredId: record.data.id,
+                    deferComponentRuntime: true
+                });
+                if (!entity) throw new Error(`Could not create '${record.type}'`);
+                spawned.push(entity);
+            }
+        } catch (error) {
+            for (const entity of [...spawned].reverse()) {
+                delete entity._deferComponentRuntime;
+                entities?.api?.remove?.(entity.id, { reason: 'prefab-placement-rollback' });
+            }
+            throw new Error(`Could not place Prefab atomically: ${error?.message || error}`);
+        }
+
+        const components = this.grid.modules.get('core.components')?.api;
+        for (const entity of spawned) {
+            delete entity._deferComponentRuntime;
+            components?.attachObject?.(entity);
+        }
+        this._pushGraphSpawnUndo(historyLabel, spawned);
+        return spawned;
     }
 
     async _clone(entity) {

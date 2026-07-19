@@ -19,8 +19,8 @@ GRID spaces are assembled from a small set of public concepts:
   are data only in the current release and are not executed.
 - A **Trigger/action** connects an event to one or more operations without code.
 - A **Prefab** is reusable configured content stored in the personal Inventory.
-  In the current release, the historical Object Template implementation captures
-  one object as a detached copy; it does not yet create a source-linked instance.
+  It captures one object or an active Parent / Attachment subtree as a detached
+  copy; it does not yet create a source-linked instance.
 
 This model is deliberately direct and event-driven. It extends GRID's existing
 object lifecycle, renderer, asset store, editor, persistence, and multiplayer
@@ -984,20 +984,43 @@ community replication model, which is not a safe authority model for ambient,
 policy, or behavior configuration. Trusted components shipped in the static
 Plaza definition may run, but peers cannot replace that list.
 
-## Prefabs (current detached single-object implementation)
+## Prefabs (current detached object-graph implementation)
 
-**Prefab** is the product term for this feature going forward. The current
-version-1 implementation is still backed by the historical Object Template
-storage and APIs, so compatibility-facing filenames, record fields, events, and
-extension methods may retain `template` names during the migration.
+**Prefab** is the product term for this feature going forward. The implementation
+is still backed by the historical Object Template filename, events, and API
+aliases so installed modules and rollback builds remain compatible.
 
-Saving a supported object as a Prefab currently captures its type, authored
-appearance, rotation, scale, components, and content-addressed asset manifests
-without copying world identity or position. The personal Inventory library can
-search, rename, delete, and place the saved definition repeatedly. Each placement
-receives fresh object, component, and action IDs, with `self` component references
-remapped through the same cloning path as ordinary duplication. Placement
-participates in normal spawn permissions and undo/redo.
+Saving a supported object captures its active, eligible Parent / Attachment
+subtree. A version-2 definition contains one root and a parent-first list of
+definition-local nodes, local transforms (including an exact matrix fallback for
+shear), component records, asset dependencies, declared external references, and
+derived preview metadata. The selected root is detached from any source parent;
+cross-layer or unsupported descendants are not silently adopted and are listed
+as exclusions on the Prefab card. Attachment cycles are rejected. A single object
+without hierarchy exclusions may retain the version-1 definition shape.
+
+The durable file remains `object_templates_<profile-key>.json`. When a library
+contains a version-2 graph, it adds `prefabsVersion: 2` and a `prefabs` array while
+continuing to write the top-level version-1 `templates` array as a root-only
+compatibility projection. A rollback build can therefore read, rename, remove,
+or place the root object. On return to a newer build, a newer compatibility edit
+or deletion wins rather than resurrecting stale rich data. Hot-reload state uses
+the same rich/preferred plus root-only/legacy split.
+
+The personal Inventory can search, rename, delete, and place a definition
+repeatedly. Placement preflights all types, assets, permissions, positions, and
+IDs; prepares destination-space asset capabilities; assigns fresh world,
+component, and action IDs; remaps internal object/component references; and then
+spawns the parent-first graph. Component runtimes are deferred until every object
+exists. A failed child spawn removes everything already created. Placement and
+its whole-graph removal/restore use one undo/redo entry. Definitions and placement
+are bounded to 256 objects.
+
+External references remain stable IDs in the definition and are surfaced on the
+Prefab card. `instantiatePrefab(id, position, options)` accepts an
+`externalPolicy` of `preserve` (default), `clear`, or `resolve`, plus an
+`externalResolutions` map from saved IDs to destination IDs. This is explicit
+reference policy; Grid never guesses by object name.
 
 These placements are **detached copies**, not linked Prefab instances. Editing a
 placed object does not update its saved Prefab, and editing or renaming the saved
@@ -1017,15 +1040,12 @@ Prefab terminology used by the roadmap:
   **Revert** restores selected values from the definition; **Unpack** removes the
   source link while preserving the placed object graph exactly.
 
-Prefab assets must be available locally before capture. Stored hashes join the
-inventory's blob-GC keep set, and placement rebinds locally held assets to the
-destination space rather than reusing stale share capabilities. A current
-single-object Prefab preserves explicit external object targets and labels them
-in the library; placement warns when those targets do not exist in the active
-space. Multi-object hierarchy capture first needs local node IDs and atomic
-internal-reference remapping; linked instances additionally need source revisions
-and explicit override semantics. Those phases are specified in
-`docs/COMPONENT_ROADMAP.md`.
+Prefab assets must be available locally before capture. Every node's stored hashes
+join the inventory's blob-GC keep set, and placement rebinds locally held assets
+to the destination space rather than reusing stale share capabilities. Preserved
+external targets warn when they do not exist in the active space. Linked instances
+still need source revisions and explicit override semantics; those phases are
+specified in `docs/COMPONENT_ROADMAP.md`.
 
 ## Persistence, assets, and multiplayer
 
@@ -1159,11 +1179,10 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   not move persistence records across layers. Rotated box colliders use a
   conservative world AABB; Walk Mode does not attempt mesh collision, slopes,
   or rigid-body physics.
-- Current Prefabs are version-1, detached, single-object Object Template records.
-  Multi-object hierarchy capture, atomic internal-reference remapping, linked
-  instances, overrides, Apply/Revert/Unpack, nesting, variants, and preview
-  thumbnails remain roadmap work; the user-facing rename alone does not add
-  those semantics.
+- Current Prefabs are detached object graphs. Linked instances, definition
+  revisions, overrides, Apply/Revert/Unpack, nested Prefabs, variants, and preview
+  thumbnails remain roadmap work; multi-object placement does not add those
+  source-instance semantics.
 - Interaction, trigger execution, audio transport state, and named behavior
   messages are local runtime events; only persistent configuration is currently
   synchronized.

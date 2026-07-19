@@ -3706,6 +3706,96 @@ test('batch duplication remaps copied attachments to the copied parent', async (
     assert.deepEqual(commits, ['child-copy', 'parent-copy']);
 });
 
+test('Prefab graph placement rolls back failed children and uses one undo entry', async () => {
+    const live = new Map();
+    const attached = [];
+    const removed = [];
+    const spawnOptions = [];
+    let failSphere = true;
+    const makeEntity = (type, data) => ({
+        id: data.id,
+        type,
+        data,
+        position: new THREE.Vector3(data.position.x, data.position.y, data.position.z),
+        rotation: new THREE.Euler(
+            data.rotation?.x || 0,
+            data.rotation?.y || 0,
+            data.rotation?.z || 0
+        ),
+        scale: new THREE.Vector3(
+            data.scale?.x ?? 1,
+            data.scale?.y ?? 1,
+            data.scale?.z ?? 1
+        )
+    });
+    const entities = {
+        getTypes: () => ['core:cube', 'core:sphere'],
+        get: (id) => live.get(id) || null,
+        async spawn(type, data, options) {
+            spawnOptions.push({ type, options: { ...options } });
+            if (type === 'core:sphere' && failSphere) return null;
+            const entity = makeEntity(type, structuredClone(data));
+            if (options?.deferComponentRuntime) entity._deferComponentRuntime = true;
+            live.set(entity.id, entity);
+            return entity;
+        },
+        remove(id) {
+            if (live.delete(id)) removed.push(id);
+        }
+    };
+    const modules = new Map([
+        ['core.entities', { api: entities }],
+        ['core.components', { api: { attachObject: (entity) => attached.push(entity.id) } }],
+        ['core.ui', { api: { showNotification() {} } }]
+    ]);
+    const interactions = new WorldInteractions({
+        modules: {
+            get: (id) => modules.get(id) || null,
+            emit() {}
+        }
+    });
+    const records = [{
+        type: 'core:cube',
+        data: { id: 'prefab-root', position: { x: 1, y: 2, z: 3 }, components: [] }
+    }, {
+        type: 'core:sphere',
+        data: { id: 'prefab-child', position: { x: 2, y: 2, z: 3 }, components: [] }
+    }];
+
+    await assert.rejects(
+        interactions.spawnEntityGraphFromData(records, 'place prefab'),
+        /Could not place Prefab atomically/
+    );
+    assert.deepEqual([...live.keys()], []);
+    assert.deepEqual(removed, ['prefab-root']);
+    assert.deepEqual(attached, []);
+    assert.equal(interactions.history.undoStack.length, 0);
+    assert.ok(spawnOptions.every(({ options }) =>
+        options.deferComponentRuntime === true && typeof options.requiredId === 'string'));
+
+    modules.set('core.permissions', { api: { can: () => false } });
+    await assert.rejects(
+        interactions.spawnEntityGraphFromData(records, 'place prefab'),
+        /do not have permission/
+    );
+    assert.deepEqual([...live.keys()], []);
+    modules.delete('core.permissions');
+
+    failSphere = false;
+    const spawned = await interactions.spawnEntityGraphFromData(records, 'place prefab');
+    assert.deepEqual(spawned.map((entity) => entity.id), ['prefab-root', 'prefab-child']);
+    assert.deepEqual(attached, ['prefab-root', 'prefab-child']);
+    assert.equal(interactions.history.undoStack.length, 1);
+
+    await interactions.history.undo();
+    assert.deepEqual([...live.keys()], []);
+    await interactions.history.redo();
+    assert.deepEqual([...live.keys()], ['prefab-root', 'prefab-child']);
+    assert.deepEqual(attached, [
+        'prefab-root', 'prefab-child', 'prefab-root', 'prefab-child'
+    ]);
+});
+
 test('GIF speed and image bezel properties persist standalone and in folders', (t) => {
     const harness = createHarness(t);
     const previousOption = globalThis.Option;

@@ -1,4 +1,9 @@
 import * as THREE from 'three';
+import {
+    attachmentPropertiesForLocalMatrix,
+    getParentAttachmentComponent,
+    resolveAttachmentWorldMatrix
+} from '../components/builtins/ParentAttachmentComponent.js';
 
 // The durable version-1 store deliberately keeps its historical filename and
 // `templates` payload key so existing profile libraries and blob-GC scans stay
@@ -6,6 +11,7 @@ import * as THREE from 'three';
 // compatibility name until a versioned migration exists.
 export const PREFAB_STORE_VERSION = 1;
 export const OBJECT_TEMPLATE_STORE_VERSION = PREFAB_STORE_VERSION;
+export const PREFAB_DEFINITION_VERSION = 2;
 
 const HASH_PATTERN = /^[a-f0-9]{64}$/;
 const UNSUPPORTED_TEMPLATE_TYPES = new Set([
@@ -13,6 +19,11 @@ const UNSUPPORTED_TEMPLATE_TYPES = new Set([
     'core:window',
     'core:module'
 ]);
+const WORLD_IDENTITY_FIELDS = [
+    'id', 'owner', 'position', 'rotation', 'scale', 'transient', 'parentDir',
+    'childId', 'generated', 'state', 'transferState', 'available', 'layerId',
+    'spaceId', 'targetLayer', 'preparing'
+];
 
 function cloneJSON(value, fallback = null) {
     try {
@@ -30,6 +41,188 @@ function freshId(prefix = 'template') {
 function finiteNumber(value, fallback) {
     const number = Number(value);
     return Number.isFinite(number) ? number : fallback;
+}
+
+function isPlainObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function vectorRecord(value, fallback) {
+    return {
+        x: finiteNumber(value?.x, fallback.x),
+        y: finiteNumber(value?.y, fallback.y),
+        z: finiteNumber(value?.z, fallback.z)
+    };
+}
+
+function matrixTransform(matrix, { origin = false } = {}) {
+    const position = new THREE.Vector3();
+    const quaternion = new THREE.Quaternion();
+    const scale = new THREE.Vector3();
+    matrix.decompose(position, quaternion, scale);
+    const rotation = new THREE.Euler().setFromQuaternion(quaternion, 'XYZ');
+    return {
+        position: origin ? { x: 0, y: 0, z: 0 } : vectorRecord(position, { x: 0, y: 0, z: 0 }),
+        rotation: vectorRecord(rotation, { x: 0, y: 0, z: 0 }),
+        scale: vectorRecord(scale, { x: 1, y: 1, z: 1 }),
+        matrix: origin ? undefined : [...matrix.elements]
+    };
+}
+
+function transformMatrix(transform, positionOverride = null) {
+    if (!positionOverride && Array.isArray(transform?.matrix)
+        && transform.matrix.length === 16 && transform.matrix.every(Number.isFinite)) {
+        return new THREE.Matrix4().fromArray(transform.matrix);
+    }
+    const position = positionOverride || transform?.position;
+    return new THREE.Matrix4().compose(
+        new THREE.Vector3(
+            finiteNumber(position?.x, 0),
+            finiteNumber(position?.y, 0),
+            finiteNumber(position?.z, 0)
+        ),
+        new THREE.Quaternion().setFromEuler(new THREE.Euler(
+            finiteNumber(transform?.rotation?.x, 0),
+            finiteNumber(transform?.rotation?.y, 0),
+            finiteNumber(transform?.rotation?.z, 0)
+        )),
+        new THREE.Vector3(
+            finiteNumber(transform?.scale?.x, 1),
+            finiteNumber(transform?.scale?.y, 1),
+            finiteNumber(transform?.scale?.z, 1)
+        )
+    );
+}
+
+function sanitizeEntityData(entity, { includeTransform = true } = {}) {
+    const data = cloneJSON(entity?.data || {}, {});
+    for (const key of WORLD_IDENTITY_FIELDS) delete data[key];
+    stripStaleCapabilities(data);
+    if (includeTransform) {
+        data.rotation = vectorRecord(entity?.rotation, { x: 0, y: 0, z: 0 });
+        data.scale = vectorRecord(entity?.scale, { x: 1, y: 1, z: 1 });
+    }
+    return data;
+}
+
+function normalizeTransform(raw, { root = false } = {}) {
+    if (!isPlainObject(raw)) return null;
+    const transform = {
+        position: vectorRecord(raw.position, { x: 0, y: 0, z: 0 }),
+        rotation: vectorRecord(raw.rotation, { x: 0, y: 0, z: 0 }),
+        scale: vectorRecord(raw.scale, { x: 1, y: 1, z: 1 })
+    };
+    if (root) transform.position = { x: 0, y: 0, z: 0 };
+    if (Array.isArray(raw.matrix) && raw.matrix.length === 16 && raw.matrix.every(Number.isFinite)) {
+        transform.matrix = [...raw.matrix];
+    }
+    return transform;
+}
+
+function referenceFieldNames(componentsApi) {
+    const names = new Map();
+    for (const definition of componentsApi?.listDefinitions?.('object') || []) {
+        const fields = new Set();
+        for (const [key, schema] of Object.entries(definition?.propertySchema || {})) {
+            if (schema?.type === 'objectRef') fields.add(key);
+        }
+        if (fields.size) names.set(definition.type, fields);
+    }
+    return names;
+}
+
+function rewriteObjectReferences(value, resolve, {
+    path = [],
+    directKeys = new Set(['objectId', 'parentObjectId', 'targetObjectId'])
+} = {}) {
+    if (Array.isArray(value)) {
+        for (let index = 0; index < value.length; index++) {
+            rewriteObjectReferences(value[index], resolve, { path: [...path, index], directKeys });
+        }
+        return value;
+    }
+    if (!isPlainObject(value)) return value;
+    for (const [key, child] of Object.entries(value)) {
+        const childPath = [...path, key];
+        if (directKeys.has(key) && typeof child === 'string' && child && child !== 'self') {
+            value[key] = resolve(child, childPath);
+            continue;
+        }
+        rewriteObjectReferences(child, resolve, { path: childPath, directKeys });
+    }
+    return value;
+}
+
+function rewriteSchemaObjectReferences(components, fieldsByType, resolve, pathPrefix = []) {
+    if (!Array.isArray(components)) return;
+    for (let index = 0; index < components.length; index++) {
+        const component = components[index];
+        const fields = fieldsByType.get(component?.type);
+        if (!fields || !isPlainObject(component?.properties)) continue;
+        for (const key of fields) {
+            const value = component.properties[key];
+            if (typeof value === 'string' && value && value !== 'self') {
+                component.properties[key] = resolve(value, [
+                    ...pathPrefix, index, 'properties', key
+                ]);
+            }
+        }
+    }
+}
+
+function regenerateActionIds(value) {
+    const visit = (candidate, parentKey = null) => {
+        if (Array.isArray(candidate)) {
+            for (const child of candidate) {
+                if (['actions', 'onEnter', 'onExit'].includes(parentKey)
+                    && isPlainObject(child) && typeof child.type === 'string'
+                    && isPlainObject(child.target)) {
+                    child.id = freshId('action');
+                }
+                visit(child, null);
+            }
+            return;
+        }
+        if (!isPlainObject(candidate)) return;
+        for (const [key, child] of Object.entries(candidate)) visit(child, key);
+    };
+    visit(value);
+}
+
+function rewriteExactStringValues(value, replacements) {
+    if (Array.isArray(value)) {
+        for (let index = 0; index < value.length; index++) {
+            if (typeof value[index] === 'string' && replacements.has(value[index])) {
+                value[index] = replacements.get(value[index]);
+            } else {
+                rewriteExactStringValues(value[index], replacements);
+            }
+        }
+        return value;
+    }
+    if (!isPlainObject(value)) return value;
+    for (const [key, child] of Object.entries(value)) {
+        if (typeof child === 'string' && replacements.has(child)) {
+            value[key] = replacements.get(child);
+        } else {
+            rewriteExactStringValues(child, replacements);
+        }
+    }
+    return value;
+}
+
+function setValueAtPath(root, path, value) {
+    if (!Array.isArray(path) || !path.length) return false;
+    let cursor = root;
+    for (let index = 0; index < path.length - 1; index++) {
+        const key = path[index];
+        if (!cursor || typeof cursor !== 'object' || !(key in cursor)) return false;
+        cursor = cursor[key];
+    }
+    const key = path.at(-1);
+    if (!cursor || typeof cursor !== 'object' || !(key in cursor)) return false;
+    cursor[key] = value;
+    return true;
 }
 
 function stripStaleCapabilities(value, seen = new WeakSet()) {
@@ -95,23 +288,7 @@ export function captureObjectTemplate(entity, {
     }
     const externalTargets = findExternalTemplateTargets(entity.data?.components);
 
-    const data = cloneJSON(entity.data || {}, {});
-    for (const key of [
-        'id', 'owner', 'position', 'rotation', 'scale', 'transient', 'parentDir',
-        'childId', 'generated', 'state', 'transferState', 'available', 'layerId',
-        'spaceId', 'targetLayer', 'preparing'
-    ]) delete data[key];
-    stripStaleCapabilities(data);
-    data.rotation = {
-        x: Number(entity.rotation?.x) || 0,
-        y: Number(entity.rotation?.y) || 0,
-        z: Number(entity.rotation?.z) || 0
-    };
-    data.scale = {
-        x: finiteNumber(entity.scale?.x, 1),
-        y: finiteNumber(entity.scale?.y, 1),
-        z: finiteNumber(entity.scale?.z, 1)
-    };
+    const data = sanitizeEntityData(entity);
 
     const fallbackName = data.name || entity.type.split(':').at(-1) || 'Object';
     return {
@@ -153,6 +330,163 @@ export function normalizeObjectTemplate(raw) {
 
 export const normalizePrefab = normalizeObjectTemplate;
 
+export function normalizePrefabDefinition(raw) {
+    if (!raw || raw.version !== PREFAB_DEFINITION_VERSION
+        || typeof raw.id !== 'string' || !raw.id
+        || typeof raw.rootNodeId !== 'string' || !raw.rootNodeId
+        || !Array.isArray(raw.nodes) || !raw.nodes.length || raw.nodes.length > 256) return null;
+
+    const nodes = [];
+    const ids = new Set();
+    for (const candidate of raw.nodes) {
+        if (!isPlainObject(candidate) || typeof candidate.id !== 'string' || !candidate.id
+            || ids.has(candidate.id) || typeof candidate.type !== 'string' || !candidate.type
+            || !isPlainObject(candidate.data)) return null;
+        const parentNodeId = candidate.parentNodeId === null || candidate.parentNodeId === undefined
+            ? null
+            : String(candidate.parentNodeId);
+        const transform = normalizeTransform(candidate.transform, {
+            root: candidate.id === raw.rootNodeId
+        });
+        if (!transform) return null;
+        const data = cloneJSON(candidate.data, null);
+        if (!data) return null;
+        for (const key of WORLD_IDENTITY_FIELDS) delete data[key];
+        if (candidate.id === raw.rootNodeId && Array.isArray(data.components)) {
+            data.components = data.components.filter((component) =>
+                component?.type !== 'parent-attachment');
+        }
+        stripStaleCapabilities(data);
+        nodes.push({
+            id: candidate.id,
+            type: candidate.type,
+            parentNodeId,
+            transform,
+            data
+        });
+        ids.add(candidate.id);
+    }
+    if (!ids.has(raw.rootNodeId)) return null;
+    let rootCount = 0;
+    const orderedIds = new Set();
+    for (const node of nodes) {
+        if (node.parentNodeId === null) rootCount++;
+        else if (!ids.has(node.parentNodeId) || node.parentNodeId === node.id
+            || !orderedIds.has(node.parentNodeId)) return null;
+        let cursor = node;
+        const chain = new Set();
+        while (cursor?.parentNodeId) {
+            if (chain.has(cursor.id)) return null;
+            chain.add(cursor.id);
+            cursor = nodes.find((candidate) => candidate.id === cursor.parentNodeId);
+        }
+        orderedIds.add(node.id);
+    }
+    if (rootCount !== 1 || nodes.find((node) => node.id === raw.rootNodeId)?.parentNodeId !== null) {
+        return null;
+    }
+
+    const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now();
+    const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : createdAt;
+    const root = nodes.find((node) => node.id === raw.rootNodeId);
+    const normalizedReferences = Array.isArray(raw.externalReferences)
+        ? raw.externalReferences.filter((reference) =>
+            isPlainObject(reference) && typeof reference.objectId === 'string'
+            && reference.objectId && reference.objectId !== 'self')
+            .map((reference) => ({
+                objectId: reference.objectId,
+                nodeId: ids.has(reference.nodeId) ? reference.nodeId : raw.rootNodeId,
+                path: Array.isArray(reference.path) ? cloneJSON(reference.path, []) : [],
+                policy: ['preserve', 'clear', 'resolve'].includes(reference.policy)
+                    ? reference.policy
+                    : 'preserve'
+            }))
+        : [];
+    const externalReferences = [...new Map(normalizedReferences.map((reference) => [
+        `${reference.nodeId}:${reference.objectId}:${JSON.stringify(reference.path)}`,
+        reference
+    ])).values()];
+    const externalTargets = [...new Set([
+        ...(Array.isArray(raw.externalTargets) ? raw.externalTargets : []),
+        ...externalReferences.map((reference) => reference.objectId)
+    ].filter((value) => typeof value === 'string' && value && value !== 'self'))];
+    return {
+        version: PREFAB_DEFINITION_VERSION,
+        id: raw.id,
+        name: String(raw.name || root.data.name || root.type.split(':').at(-1) || 'Object')
+            .trim().slice(0, 160) || 'Untitled Object',
+        type: root.type,
+        createdAt,
+        updatedAt,
+        rootNodeId: raw.rootNodeId,
+        nodes,
+        externalReferences,
+        externalTargets,
+        excludedObjects: Array.isArray(raw.excludedObjects)
+            ? raw.excludedObjects.filter((item) => isPlainObject(item)
+                && typeof item.objectId === 'string' && item.objectId)
+                .map((item) => ({
+                    objectId: item.objectId,
+                    reason: String(item.reason || 'Excluded from capture')
+                }))
+            : [],
+        preview: {
+            rootType: root.type,
+            objectCount: nodes.length
+        }
+    };
+}
+
+function legacyProjection(definition) {
+    if (definition?.version !== PREFAB_DEFINITION_VERSION) {
+        return normalizeObjectTemplate(definition);
+    }
+    const root = definition.nodes.find((node) => node.id === definition.rootNodeId);
+    if (!root) return null;
+    const data = cloneJSON(root.data, {});
+    data.rotation = cloneJSON(root.transform.rotation, { x: 0, y: 0, z: 0 });
+    data.scale = cloneJSON(root.transform.scale, { x: 1, y: 1, z: 1 });
+    // Version-1 clients can only place one detached object. The compatibility
+    // projection deliberately omits an attachment from the captured root so a
+    // rollback build never links it back to the source world.
+    if (Array.isArray(data.components)) {
+        data.components = data.components.filter((component) => component?.type !== 'parent-attachment');
+        const localNodeIds = new Set(definition.nodes.map((node) => node.id));
+        const clearLocalNodeIds = (value) => {
+            if (Array.isArray(value)) {
+                for (let index = 0; index < value.length; index++) {
+                    if (typeof value[index] === 'string' && localNodeIds.has(value[index])) {
+                        value[index] = '';
+                    } else {
+                        clearLocalNodeIds(value[index]);
+                    }
+                }
+                return;
+            }
+            if (!isPlainObject(value)) return;
+            for (const [key, child] of Object.entries(value)) {
+                if (typeof child === 'string' && localNodeIds.has(child)) value[key] = '';
+                else clearLocalNodeIds(child);
+            }
+        };
+        clearLocalNodeIds(data.components);
+    }
+    return normalizeObjectTemplate({
+        version: 1,
+        id: definition.id,
+        name: definition.name,
+        type: root.type,
+        createdAt: definition.createdAt,
+        updatedAt: definition.updatedAt,
+        externalTargets: definition.externalTargets,
+        data
+    });
+}
+
+function normalizeAnyPrefab(raw) {
+    return normalizePrefabDefinition(raw) || normalizeObjectTemplate(raw);
+}
+
 export class ObjectTemplateManager {
     constructor(grid) {
         this.grid = grid;
@@ -173,7 +507,7 @@ export class ObjectTemplateManager {
             : previousState?.templates;
         if (Array.isArray(carriedPrefabs)) {
             this.templates = carriedPrefabs
-                .map(normalizeObjectTemplate)
+                .map(normalizeAnyPrefab)
                 .filter(Boolean);
             this.loaded = true;
             return;
@@ -181,7 +515,22 @@ export class ObjectTemplateManager {
         const stored = await this.grid.modules.get('core.storage')?.api
             ?.readFile?.(this._storeFilename());
         if (stored?.version === OBJECT_TEMPLATE_STORE_VERSION && Array.isArray(stored.templates)) {
-            this.templates = stored.templates.map(normalizeObjectTemplate).filter(Boolean);
+            const legacy = stored.templates.map(normalizeObjectTemplate).filter(Boolean);
+            const richById = new Map(
+                (stored.prefabsVersion === PREFAB_DEFINITION_VERSION && Array.isArray(stored.prefabs)
+                    ? stored.prefabs
+                    : [])
+                    .map(normalizeAnyPrefab)
+                    .filter(Boolean)
+                    .map((prefab) => [prefab.id, prefab])
+            );
+            // Iterate the compatibility list so deletes made by a rollback
+            // build remain authoritative. A newer legacy edit similarly wins
+            // over the rich payload instead of resurrecting stale graph data.
+            this.templates = legacy.map((record) => {
+                const rich = richById.get(record.id);
+                return rich && rich.updatedAt >= record.updatedAt ? rich : record;
+            });
         }
         this.loaded = true;
         console.log(`[Prefabs] Loaded ${this.templates.length} Prefab(s)`);
@@ -199,11 +548,20 @@ export class ObjectTemplateManager {
 
     async _save() {
         const snapshot = cloneJSON(this.templates, []);
+        const hasRichDefinitions = snapshot.some((prefab) =>
+            prefab?.version === PREFAB_DEFINITION_VERSION);
+        const payload = {
+            version: OBJECT_TEMPLATE_STORE_VERSION,
+            templates: hasRichDefinitions
+                ? snapshot.map(legacyProjection).filter(Boolean)
+                : snapshot
+        };
+        if (hasRichDefinitions) {
+            payload.prefabsVersion = PREFAB_DEFINITION_VERSION;
+            payload.prefabs = snapshot;
+        }
         this._saving = this._saving.then(() =>
-            this.grid.modules.get('core.storage')?.api?.saveFile?.(this._storeFilename(), {
-                version: OBJECT_TEMPLATE_STORE_VERSION,
-                templates: snapshot
-            })
+            this.grid.modules.get('core.storage')?.api?.saveFile?.(this._storeFilename(), payload)
         ).catch((error) => console.warn('[Prefabs] Save failed:', error));
         await this._saving;
     }
@@ -220,6 +578,10 @@ export class ObjectTemplateManager {
         return this.templates.map((template) => cloneJSON(template));
     }
 
+    listLegacyProjections() {
+        return this.templates.map(legacyProjection).filter(Boolean);
+    }
+
     get(id) {
         return this.templates.find((template) => template.id === id) || null;
     }
@@ -229,10 +591,10 @@ export class ObjectTemplateManager {
     }
 
     async createFromEntity(entity, name = null) {
-        const template = captureObjectTemplate(entity, { name });
+        const template = this._captureDefinition(entity, name);
         const files = this.grid.modules.get('core.files')?.api;
         const missing = [];
-        for (const hash of collectTemplateHashes(template.data)) {
+        for (const hash of collectTemplateHashes(template)) {
             if (!await files?.hasBlobFor?.(hash)) missing.push(hash);
         }
         if (missing.length) {
@@ -243,6 +605,160 @@ export class ObjectTemplateManager {
         this.templates.unshift(template);
         await this._changed();
         return cloneJSON(template);
+    }
+
+    _captureDefinition(rootEntity, name = null) {
+        if (!canCreateObjectTemplate(rootEntity)) {
+            throw new Error('This object type cannot be saved as a Prefab');
+        }
+        const entitiesApi = this.grid.modules.get('core.entities')?.api;
+        const spacesApi = this.grid.modules.get('core.spaces')?.api;
+        const componentsApi = this.grid.modules.get('core.components')?.api;
+        const activeIds = spacesApi?.getActiveEntityIds?.();
+        const all = entitiesApi?.getAll?.() || [rootEntity];
+        const childrenByParent = new Map();
+        for (const candidate of all) {
+            const attachment = getParentAttachmentComponent(candidate);
+            const parentId = String(attachment?.properties?.parentObjectId || '').trim();
+            if (!parentId) continue;
+            if (!childrenByParent.has(parentId)) childrenByParent.set(parentId, []);
+            childrenByParent.get(parentId).push(candidate);
+        }
+        for (const children of childrenByParent.values()) {
+            children.sort((left, right) => String(left.id).localeCompare(String(right.id)));
+        }
+
+        const included = [];
+        const parentByObjectId = new Map([[rootEntity.id, null]]);
+        const excludedObjects = [];
+        const excludedIds = new Set();
+        const excludeBranch = (entity, reason) => {
+            const id = String(entity.id);
+            if (excludedIds.has(id)) return;
+            excludedIds.add(id);
+            excludedObjects.push({ objectId: id, reason });
+            for (const child of childrenByParent.get(id) || []) {
+                excludeBranch(child, `Ancestor '${id}' was excluded from the Prefab`);
+            }
+        };
+        const visiting = new Set();
+        const visited = new Set();
+        const walk = (entity) => {
+            const id = String(entity.id);
+            if (visiting.has(id)) throw new Error(`Cannot save a Prefab from attachment cycle '${id}'`);
+            if (visited.has(id)) return;
+            visiting.add(id);
+            visited.add(id);
+            included.push(entity);
+            if (included.length > 256) {
+                throw new Error('A Prefab can contain at most 256 objects');
+            }
+            for (const child of childrenByParent.get(id) || []) {
+                const childId = String(child.id);
+                if (visiting.has(childId)) {
+                    throw new Error(`Cannot save a Prefab from attachment cycle '${childId}'`);
+                }
+                if (activeIds instanceof Set && !activeIds.has(childId)) {
+                    excludeBranch(child, 'Attached object is outside the active layer');
+                    continue;
+                }
+                if (!canCreateObjectTemplate(child)) {
+                    excludeBranch(
+                        child,
+                        `Attached ${child.type || 'object'} cannot be stored in a Prefab`
+                    );
+                    continue;
+                }
+                parentByObjectId.set(childId, id);
+                walk(child);
+            }
+            visiting.delete(id);
+        };
+        walk(rootEntity);
+
+        const rootAttachment = getParentAttachmentComponent(rootEntity);
+        const rootParentId = String(rootAttachment?.properties?.parentObjectId || '').trim();
+        if (rootParentId) {
+            if (!excludedIds.has(rootParentId)) {
+                excludedIds.add(rootParentId);
+                excludedObjects.push({
+                    objectId: rootParentId,
+                    reason: 'The selected root is detached from its source parent'
+                });
+            }
+        }
+        if (included.length === 1 && !excludedObjects.length) {
+            return captureObjectTemplate(rootEntity, { name });
+        }
+
+        const nodeIdByObjectId = new Map(included.map((entity, index) => [
+            String(entity.id), `node-${index + 1}`
+        ]));
+        const nodeIds = new Set(nodeIdByObjectId.values());
+        const fieldsByType = referenceFieldNames(componentsApi);
+        const worldMatrixByObjectId = new Map();
+        const externalReferences = [];
+        const nodes = [];
+        for (const entity of included) {
+            const objectId = String(entity.id);
+            const parentObjectId = parentByObjectId.get(objectId);
+            const worldResult = resolveAttachmentWorldMatrix(entity, entitiesApi, {});
+            if (worldResult.error && parentObjectId) {
+                throw new Error(`Cannot capture '${entity.data?.name || objectId}': ${worldResult.error}`);
+            }
+            const worldMatrix = worldResult.matrix;
+            worldMatrixByObjectId.set(objectId, worldMatrix);
+            const localMatrix = parentObjectId
+                ? worldMatrixByObjectId.get(parentObjectId).clone().invert().multiply(worldMatrix)
+                : worldMatrix;
+            const nodeId = nodeIdByObjectId.get(objectId);
+            const data = sanitizeEntityData(entity, { includeTransform: false });
+            if (nodeId === 'node-1' && Array.isArray(data.components)) {
+                data.components = data.components.filter((component) =>
+                    component?.type !== 'parent-attachment');
+            }
+            const resolveReference = (targetId, path) => {
+                const localId = nodeIdByObjectId.get(targetId);
+                if (localId) return localId;
+                if (nodeIds.has(targetId)) return targetId;
+                externalReferences.push({
+                    objectId: targetId,
+                    nodeId,
+                    path: ['nodes', nodeId, 'data', ...path],
+                    policy: 'preserve'
+                });
+                return targetId;
+            };
+            rewriteObjectReferences(data.components, resolveReference, { path: ['components'] });
+            rewriteSchemaObjectReferences(
+                data.components,
+                fieldsByType,
+                resolveReference,
+                ['components']
+            );
+            nodes.push({
+                id: nodeId,
+                type: entity.type,
+                parentNodeId: parentObjectId ? nodeIdByObjectId.get(parentObjectId) : null,
+                transform: matrixTransform(localMatrix, { origin: !parentObjectId }),
+                data
+            });
+        }
+        const now = Date.now();
+        const fallbackName = rootEntity.data?.name
+            || rootEntity.type.split(':').at(-1) || 'Object';
+        return normalizePrefabDefinition({
+            version: PREFAB_DEFINITION_VERSION,
+            id: freshId('prefab'),
+            name: String(name || fallbackName).trim().slice(0, 160) || 'Untitled Object',
+            type: rootEntity.type,
+            createdAt: now,
+            updatedAt: now,
+            rootNodeId: 'node-1',
+            nodes,
+            externalReferences,
+            excludedObjects
+        });
     }
 
     async rename(id, name) {
@@ -264,13 +780,16 @@ export class ObjectTemplateManager {
     }
 
     collectHashes(into = new Set()) {
-        for (const template of this.templates) collectTemplateHashes(template.data, into);
+        for (const template of this.templates) collectTemplateHashes(template, into);
         return into;
     }
 
-    async instantiate(id, position = null) {
+    async instantiate(id, position = null, options = {}) {
         const template = this.get(id);
         if (!template) throw new Error('That Prefab is no longer available');
+        if (template.version === PREFAB_DEFINITION_VERSION) {
+            return await this._instantiateDefinition(template, position, options);
+        }
         const entities = this.grid.modules.get('core.entities')?.api;
         if (!(entities?.getTypes?.() || []).includes(template.type)) {
             throw new Error(`The object type '${template.type}' is not installed`);
@@ -297,6 +816,168 @@ export class ObjectTemplateManager {
         if (entity) this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id);
         this._notifyExternalTargets(template, entity);
         return entity;
+    }
+
+    async _instantiateDefinition(definition, position = null, options = {}) {
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const installedTypes = new Set(entities?.getTypes?.() || []);
+        const missingTypes = [...new Set(definition.nodes
+            .map((node) => node.type)
+            .filter((type) => !installedTypes.has(type)))];
+        if (missingTypes.length) {
+            throw new Error(`The object type '${missingTypes[0]}' is not installed`);
+        }
+        const files = this.grid.modules.get('core.files')?.api;
+        const missingHashes = [];
+        for (const hash of collectTemplateHashes(definition)) {
+            if (!await files?.hasBlobFor?.(hash)) missingHashes.push(hash);
+        }
+        if (missingHashes.length) {
+            throw new Error(
+                `This Prefab is missing ${missingHashes.length} referenced asset` +
+                `${missingHashes.length === 1 ? '' : 's'}`
+            );
+        }
+
+        const externalPolicy = ['preserve', 'clear', 'resolve'].includes(options.externalPolicy)
+            ? options.externalPolicy
+            : 'preserve';
+        const resolutions = isPlainObject(options.externalResolutions)
+            ? options.externalResolutions
+            : {};
+        const worldIdByNodeId = new Map(definition.nodes.map((node) => [
+            node.id, freshId('entity')
+        ]));
+        const componentIdByNodeId = new Map();
+        for (const node of definition.nodes) {
+            const byOld = new Map();
+            const byIndex = [];
+            for (const component of node.data?.components || []) {
+                if (!isPlainObject(component)) {
+                    byIndex.push(null);
+                    continue;
+                }
+                const nextId = freshId('component');
+                byIndex.push(nextId);
+                if (typeof component?.id === 'string' && component.id) {
+                    if (!byOld.has(component.id)) byOld.set(component.id, nextId);
+                }
+            }
+            componentIdByNodeId.set(node.id, { byOld, byIndex });
+        }
+        const fieldsByType = referenceFieldNames(
+            this.grid.modules.get('core.components')?.api
+        );
+        const worldMatrixByNodeId = new Map();
+        const records = [];
+        for (const node of definition.nodes) {
+            const data = cloneJSON(node.data, {});
+            stripStaleCapabilities(data);
+            const components = Array.isArray(data.components) ? data.components : [];
+            const componentIds = componentIdByNodeId.get(node.id);
+            for (let index = 0; index < components.length; index++) {
+                const component = components[index];
+                const nextId = componentIds.byIndex[index];
+                if (nextId) component.id = nextId;
+                regenerateActionIds(component?.properties);
+            }
+
+            const remapComponentReferences = (value) => {
+                if (Array.isArray(value)) {
+                    for (const child of value) remapComponentReferences(child);
+                    return;
+                }
+                if (!isPlainObject(value)) return;
+                if (typeof value.componentId === 'string' && value.componentId) {
+                    const targetNodeId = typeof value.objectId === 'string'
+                        && worldIdByNodeId.has(value.objectId)
+                        ? value.objectId
+                        : (!value.objectId || value.objectId === 'self') ? node.id : null;
+                    const nextComponentId = targetNodeId
+                        ? componentIdByNodeId.get(targetNodeId)?.byOld.get(value.componentId)
+                        : null;
+                    if (nextComponentId) value.componentId = nextComponentId;
+                }
+                for (const child of Object.values(value)) remapComponentReferences(child);
+            };
+            remapComponentReferences(components);
+            const resolveReference = (targetId) => {
+                if (worldIdByNodeId.has(targetId)) return worldIdByNodeId.get(targetId);
+                if (Object.prototype.hasOwnProperty.call(resolutions, targetId)) {
+                    return String(resolutions[targetId] || '');
+                }
+                return externalPolicy === 'clear' ? '' : targetId;
+            };
+            rewriteObjectReferences(components, resolveReference, { path: ['components'] });
+            rewriteSchemaObjectReferences(components, fieldsByType, resolveReference, ['components']);
+            // Definition-local node IDs are reserved values. Replacing exact
+            // matches keeps internal object references working even when the
+            // component definition that originally declared an objectRef is
+            // temporarily unavailable at placement time.
+            rewriteExactStringValues(components, worldIdByNodeId);
+            for (const reference of definition.externalReferences) {
+                if (reference.nodeId !== node.id) continue;
+                const dataIndex = reference.path.indexOf('data');
+                if (dataIndex < 0) continue;
+                const target = Object.prototype.hasOwnProperty.call(
+                    resolutions, reference.objectId
+                )
+                    ? String(resolutions[reference.objectId] || '')
+                    : externalPolicy === 'clear' ? '' : reference.objectId;
+                setValueAtPath(data, reference.path.slice(dataIndex + 1), target);
+            }
+            data.components = components;
+
+            const parentWorld = node.parentNodeId
+                ? worldMatrixByNodeId.get(node.parentNodeId)
+                : null;
+            const localMatrix = transformMatrix(node.transform);
+            const worldMatrix = parentWorld
+                ? parentWorld.clone().multiply(localMatrix)
+                : transformMatrix(node.transform, position || this._positionInFront());
+            worldMatrixByNodeId.set(node.id, worldMatrix);
+            const worldTransform = matrixTransform(worldMatrix);
+            data.id = worldIdByNodeId.get(node.id);
+            delete data.owner;
+            data.position = worldTransform.position;
+            data.rotation = worldTransform.rotation;
+            data.scale = worldTransform.scale;
+            if (node.parentNodeId) {
+                const attachment = components.find((component) =>
+                    component?.type === 'parent-attachment');
+                if (!attachment) {
+                    throw new Error(`Prefab node '${node.id}' is missing its Parent / Attachment component`);
+                }
+                const attachmentResult = attachmentPropertiesForLocalMatrix(
+                    worldIdByNodeId.get(node.parentNodeId),
+                    localMatrix,
+                    attachment.properties
+                );
+                if (attachmentResult.error) throw new Error(attachmentResult.error);
+                attachment.properties = attachmentResult.properties;
+            }
+            const prepared = await files?.prepareManifestForCurrentSpace?.(data) || data;
+            records.push({ type: node.type, data: prepared, nodeId: node.id });
+        }
+
+        const ui = this.grid.modules.get('core.ui')?.api;
+        if (!ui?.spawnEntityGraphFromData) {
+            throw new Error('This Grid build cannot place multi-object Prefabs');
+        }
+        const spawned = await ui.spawnEntityGraphFromData(records, 'place prefab');
+        const rootIndex = definition.nodes.findIndex((node) => node.id === definition.rootNodeId);
+        const root = spawned?.[rootIndex] || null;
+        if (externalPolicy !== 'clear') {
+            const effectiveTargets = definition.externalTargets.map((targetId) =>
+                Object.prototype.hasOwnProperty.call(resolutions, targetId)
+                    ? String(resolutions[targetId] || '')
+                    : targetId).filter(Boolean);
+            this._notifyExternalTargets({
+                ...definition,
+                externalTargets: effectiveTargets
+            }, root);
+        }
+        return root;
     }
 
     _notifyExternalTargets(template, entity) {
