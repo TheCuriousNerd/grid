@@ -31,7 +31,7 @@ export class ObjectTemplatePane {
         const search = document.createElement('input');
         search.type = 'search';
         search.className = 'ginv-search';
-        search.placeholder = 'Search templates…';
+        search.placeholder = 'Search Prefabs…';
         search.addEventListener('input', () => {
             pane._templateState.query = search.value;
             this.render(pane);
@@ -64,16 +64,17 @@ export class ObjectTemplatePane {
             .filter((template) => !query || [template.name, template.type]
                 .some((value) => String(value || '').toLocaleLowerCase().includes(query)))
             .sort((left, right) => (right.updatedAt || 0) - (left.updatedAt || 0));
+        const total = this.manager.prefabs?.length ?? this.manager.templates?.length ?? templates.length;
         summary.textContent = query
-            ? `${templates.length} of ${this.manager.templates.length} templates`
-            : `${templates.length} template${templates.length === 1 ? '' : 's'} · Right-click an object to save it`;
+            ? `${templates.length} of ${total} Prefabs`
+            : `${templates.length} Prefab${templates.length === 1 ? '' : 's'} · Right-click an object to save it`;
         list.replaceChildren();
         if (!templates.length) {
             const empty = document.createElement('div');
             empty.className = 'ginv-empty';
             empty.textContent = query
-                ? `No templates match “${pane._templateState.query.trim()}”`
-                : 'No object templates yet. Right-click an object and choose Save as Template.';
+                ? `No Prefabs match “${pane._templateState.query.trim()}”`
+                : 'No Prefabs yet. Right-click an object and choose Save as Prefab.';
             list.appendChild(empty);
             return;
         }
@@ -138,12 +139,12 @@ export class ObjectTemplatePane {
                     { label: 'Rename', icon: '✏️', action: () => this._beginRename(card, template) },
                     { separator: true },
                     {
-                        label: 'Delete Template',
+                        label: 'Delete Prefab',
                         icon: '🗑',
                         action: () => this._delete(template)
                     }
                 ],
-                { templateId: template.id }
+                { prefabId: template.id, templateId: template.id }
             );
         });
         return card;
@@ -160,7 +161,7 @@ export class ObjectTemplatePane {
             );
         } catch (error) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                error?.message || 'Could not place object template', 3500);
+                error?.message || 'Could not place Prefab', 3500);
         } finally {
             this.placements.delete(template.id);
         }
@@ -192,7 +193,11 @@ export class ObjectTemplatePane {
     }
 
     async _delete(template) {
-        if (!window.confirm(`Delete the template “${template.name}”?`)) return;
+        if (!window.confirm(`Delete the Prefab “${template.name}”?`)) return;
         await this.manager.remove(template.id);
     }
 }
+
+// Preferred name for new code; ObjectTemplatePane remains the compatibility
+// export while the persisted tab/CSS identifiers stay unchanged in version 1.
+export const PrefabPane = ObjectTemplatePane;

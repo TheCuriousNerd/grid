@@ -20,7 +20,7 @@ current source; planned work is kept separate under [What is next?](#what-is-nex
   creating a new entity type.
 - **Bring in local content** — drop or paste files into the world, browse local
   folders, render images/PDFs/text/media/models, store files in a personal
-  inventory, and save configured objects as reusable templates.
+  inventory, and save configured objects as reusable Prefabs.
 - **Manage spaces** — create personal layers, visit another user's layer, use the
   shared Plaza, configure layer entry and per-object edit/delete access, select a
   starting location/movement mode, and create named world saves. Any user can
@@ -185,7 +185,7 @@ npm run test:spaces
 npm run test:components
 npm run test:input
 npm run test:profiles
-npm run test:templates
+npm run test:prefabs
 npm run test:modules
 npm run test:addons
 npm run test:inventory
@@ -203,7 +203,7 @@ specifications and intentionally describe more than the current runtime.
 | Document | Status | Purpose |
 |---|---|---|
 | [Local Profiles and Data](./docs/PROFILES.md) | Current runtime | Profile vaults, guests, data boundaries, backups, migration, signed chat |
-| [Objects and Components](./docs/OBJECT_COMPONENTS.md) | Current runtime | Object/space components, editor, behaviors, templates, persistence |
+| [Objects and Components](./docs/OBJECT_COMPONENTS.md) | Current runtime | Object/space components, editor, behaviors, Prefabs, persistence |
 | [VFX and Shader Architecture](./docs/VFX_AND_SHADERS.md) | Current runtime | Particle, material-shader, and camera-effect contracts and safety boundaries |
 | [Widget System](./docs/WIDGET_SYSTEM.md) | Current runtime | Managed widgets, persistence, movement locking, hot reload |
 | [Module Hot Loading & Hooks](./docs/HOT_RELOAD.md) | Current runtime | Lifecycle, contexts, hooks, external modules, HMR |

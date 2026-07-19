@@ -36,7 +36,9 @@ command.
 | `npm run test:components` | Component runtime, logic, visual/VFX, models |
 | `npm run test:input` | Bindings and input controller |
 | `npm run test:profiles` | Profile vaults, migration, signed chat |
-| `npm run test:templates` | Reusable object templates |
+| `npm run test:prefabs` | Reusable Prefabs and legacy Object Template compatibility |
+
+`npm run test:templates` remains a compatibility alias for existing automation.
 
 Some focused files are not currently included in a package script. Check
 `test/*.test.mjs` when changing camera/FOV, media controls, file-type support,

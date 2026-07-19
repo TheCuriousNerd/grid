@@ -3,7 +3,7 @@ import {
     WORLD_SAVE_DRAG_MIME,
     worldSaveDescriptorToFile
 } from '../spaces/WorldSaveFile.js';
-import { ObjectTemplatePane } from './ObjectTemplatePane.js';
+import { PrefabPane } from './ObjectTemplatePane.js';
 
 export const INVENTORY_MIME = 'application/x-grid-inventory';
 export const LOCAL_FILE_MIME = 'application/x-grid-local-file';
@@ -73,7 +73,7 @@ export class InventoryWindow {
         this.manager = manager;
         this.templateManager = templateManager;
         this.templatePane = templateManager
-            ? new ObjectTemplatePane(grid, templateManager)
+            ? new PrefabPane(grid, templateManager)
             : null;
     }
 
@@ -95,7 +95,7 @@ export class InventoryWindow {
 
         // Module bus registrations are auto-removed when this module unloads.
         this.grid.modules.on('inventory:changed', () => this._refreshAll());
-        this.grid.modules.on('templates:changed', () => this.templatePane?.refreshAll());
+        this.grid.modules.on('prefabs:changed', () => this.templatePane?.refreshAll());
         const refreshLocalSpaceState = () => this._scheduleLocalSpaceRefresh();
         for (const event of [
             'entity:spawned',
@@ -308,7 +308,7 @@ export class InventoryWindow {
         const inventoryTab = this._makeTabButton('Inventory', 'inventory', root);
         const localTab = this._makeTabButton('Local Files', 'local', root);
         const templateTab = this.templatePane
-            ? this._makeTabButton('Templates', 'templates', root)
+            ? this._makeTabButton('Prefabs', 'templates', root)
             : null;
         tabs.append(inventoryTab, localTab);
         if (templateTab) tabs.appendChild(templateTab);
@@ -375,6 +375,9 @@ export class InventoryWindow {
     }
 
     _setTab(root, tab) {
+        // Accept the product term from new callers while retaining `templates`
+        // as the version-1 persisted tab key for rollback compatibility.
+        if (tab === 'prefabs') tab = 'templates';
         const state = root._invState;
         if (!state || !['inventory', 'local', 'templates'].includes(tab)) return;
         if (tab === 'templates' && !root._templatePane) tab = 'inventory';

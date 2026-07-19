@@ -529,6 +529,10 @@ test('disposing object Properties releases the active component editor', (t) => 
 
 test('the empty-world spawn menu groups primitive shapes into a submenu', (t) => {
     const harness = createHarness(t);
+    let prefabLibraryOpens = 0;
+    harness.modulesById.set('core.inventory', {
+        api: { openPrefabs: () => { prefabLibraryOpens++; } }
+    });
     const interactions = new WorldInteractions(harness.grid, harness.windowManager);
     const point = { x: 1, y: 2, z: 3 };
     const spawnCalls = [];
@@ -543,8 +547,10 @@ test('the empty-world spawn menu groups primitive shapes into a submenu', (t) =>
     assert.equal(context.point, point);
     assert.deepEqual(
         items.filter((item) => item.label).map((item) => item.label),
-        ['Shapes', 'New Folder', 'Paste From Clipboard', 'Object Templates…']
+        ['Shapes', 'New Folder', 'Paste From Clipboard', 'Prefabs…']
     );
+    items.find((item) => item.label === 'Prefabs…').action();
+    assert.equal(prefabLibraryOpens, 1);
 
     const shapes = items.find((item) => item.label === 'Shapes');
     assert.deepEqual(
@@ -560,6 +566,52 @@ test('the empty-world spawn menu groups primitive shapes into a submenu', (t) =>
         .find((item) => item.label === 'Shapes');
     assert.equal(deniedShapes.disabled, true);
     assert.ok(deniedShapes.submenu.every((item) => item.disabled));
+});
+
+test('supported objects expose the preferred Save as Prefab action', async (t) => {
+    const object = makeEntity('prefab-source', 'core:cube', { name: 'Radio' });
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    const staleCalls = [];
+    const liveCalls = [];
+    harness.modulesById.set('core.inventory', {
+        api: {
+            canCreatePrefab: (candidate) => candidate === object,
+            createPrefab: async (id) => {
+                staleCalls.push(id);
+                return { id: 'prefab-1', name: 'Radio' };
+            }
+        }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    interactions._onEntityRightClick({
+        entityId: object.id,
+        screenX: 20,
+        screenY: 30,
+        source: 'world'
+    });
+    const save = harness.contextMenus.at(-1).items.find((item) =>
+        item.label === 'Save as Prefab');
+    assert.ok(save);
+    assert.equal(save.disabled, false);
+
+    // An open menu can span a module reload. The action must resolve the live
+    // API instead of invoking the definition that supplied its disabled state.
+    harness.modulesById.set('core.inventory', {
+        api: {
+            createPrefab: async (id) => {
+                liveCalls.push(id);
+                return { id: 'prefab-2', name: 'Radio' };
+            }
+        }
+    });
+    await save.action();
+    assert.deepEqual(staleCalls, []);
+    assert.deepEqual(liveCalls, [object.id]);
 });
 
 test('Properties windows stay pinned per object and reuse only the same object', (t) => {

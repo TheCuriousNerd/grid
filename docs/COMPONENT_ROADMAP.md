@@ -219,3 +219,435 @@ The official Unity and Epic comparison sources are linked in
 - [ ] Per-field reset-to-default
 - [ ] Drag-and-drop into asset slots; click-to-pick object references
 - [ ] Selection-driven gizmo visibility (show light/volume gizmos when selected)
+
+## Tier 7 — Prefabs & persistent hierarchy
+
+**Product terminology:** **Prefab** is the user-facing term going forward.
+**Object Template** remains a compatibility name for the current implementation
+until its storage, events, and extension API have additive Prefab replacements.
+Renaming the feature must not silently promise linked-instance behavior that has
+not landed yet.
+
+### Current compatibility baseline
+
+`ObjectTemplateManager` currently stores version-1, per-profile files named
+`object_templates_<profile-key>.json` with a top-level `templates` array. Capture
+copies one supported object's serializable data, authored rotation/scale,
+components, and asset manifests while stripping world identity and position.
+Placement creates a detached copy through the ordinary undoable spawn path,
+assigns fresh object/component/action IDs, and remaps component/action references
+within the copied object's `self` target. Explicit references to other world
+objects remain external and produce a warning when unresolved.
+
+Parent / Attachment already provides a visible, editable hierarchy, but its
+objects remain independently persisted records. It is transform propagation,
+not ownership, a prefab boundary, or a nested scene graph. The first Prefab
+phases must preserve those two existing contracts before adding links or
+ownership semantics.
+
+### Phase A — Compatibility-first product rename
+
+- [x] Rename user-facing **Templates**, **Save as Template**, and **Object
+      Templates…** surfaces to **Prefabs**, **Save as Prefab**, and **Prefabs…**
+- [x] Add Prefab-named inventory API methods and events as additive aliases;
+      retain existing Template methods/events for installed modules under the
+      compatibility contract below
+- [x] Continue reading the version-1 `object_templates_*.json` shape and preserve
+      its asset-GC keep-set behavior; do not rename or destructively rewrite the
+      store until a versioned migration and rollback path exist
+- [x] Define **Prefab Definition**, **Detached Prefab Instance**, **Linked Prefab
+      Instance**, **Override**, **Apply**, **Revert**, and **Unpack** in the Help
+      and architecture docs
+
+Phase A compatibility contract:
+
+| Preferred name | Legacy compatibility name |
+|---|---|
+| `PrefabManager`, `PrefabPane`, `PREFAB_STORE_VERSION` | `ObjectTemplateManager`, `ObjectTemplatePane`, `OBJECT_TEMPLATE_STORE_VERSION` |
+| `openPrefabs`, `createPrefab`, `instantiatePrefab` | `openTemplates`, `createObjectTemplate`, `instantiateObjectTemplate` |
+| `listPrefabs`, `renamePrefab`, `removePrefab`, `canCreatePrefab` | `listObjectTemplates`, `renameObjectTemplate`, `removeObjectTemplate`, `canCreateObjectTemplate` |
+| `prefabs:changed` | `templates:changed` |
+
+Both change events fire once per successful mutation and address the same live
+library. The version-1 filename, top-level `templates` payload, and placed-window
+`templates` tab parameter remain the write format so rollback builds can still
+read new changes. Legacy names have no scheduled removal date. Retiring any of
+them requires an explicit breaking-release notice plus versioned, rollback-safe
+store and placed-window migrations.
+
+Acceptance criteria:
+
+- Existing version-1 libraries load without user action or data loss, including
+  component assets and explicit external-target warnings.
+- Placing a renamed Prefab produces the same fresh IDs, self-reference remapping,
+  permissions, asset rebinding, and single undo entry as placing the old Template.
+- Legacy API calls and the legacy change event remain functional and covered by
+  tests while new Prefab-named calls receive equivalent results.
+- A library written by the compatibility release remains readable after a
+  module reload and application restart.
+
+### Phase B — Detached multi-object Prefabs
+
+- [ ] Introduce a versioned Prefab definition containing one root plus an ordered
+      set of locally identified object records, parent relationships, local
+      transforms, component records, asset dependencies, and declared external
+      references
+- [ ] Capture a selected Parent / Attachment subtree without turning arbitrary
+      cross-layer attachments into ownership; reject cycles and make excluded or
+      cross-layer objects explicit before saving
+- [ ] Instantiate the complete graph atomically, assigning fresh world,
+      component, and action IDs and remapping every internal object/component
+      reference before any runtime starts
+- [ ] Keep unresolved external references explicit, inspectable, and policy
+      driven (preserve, clear, or resolve at placement) instead of guessing by
+      object name
+- [ ] Add preview metadata only as derived/cacheable data; it must not become a
+      required source of truth for placement
+
+Acceptance criteria:
+
+- A nested object tree survives capture, placement, space persistence, world-save
+  restore, duplication, and a core inventory/UI reload with its world transforms
+  and authored component order intact.
+- Two placements share no world/component/action IDs, while all references that
+  were internal to the captured tree point to the corresponding new placement.
+- Missing assets, permissions, types, or a failed child spawn leave no partial
+  tree; successful placement and removal each participate in one undo/redo unit.
+- Every referenced content hash remains protected by blob GC, and destination
+  space capabilities are freshly bound instead of copied from the source.
+
+### Phase C — Linked Prefab instances and overrides
+
+- [ ] Formalize the existing definition ID as a persistent source identity, add
+      definition revisions, and give each placed graph an instance ID plus a
+      stable definition-node-to-world-object mapping
+- [ ] Store instance overrides as intentional, property-granular patches rather
+      than opaque expanded copies; identify structural additions/removals
+      separately
+- [ ] Implement **Apply**, **Revert**, and **Unpack**, with permission checks,
+      conflict diagnostics, and complete undo/redo transactions
+- [ ] Reconcile a definition revision into live and persisted instances without
+      overwriting local overrides, losing unknown component records, or reviving
+      intentionally removed children
+- [ ] Define multiplayer authority for definition edits and instance reconciliation
+      before sharing linked updates between users
+
+Acceptance criteria:
+
+- Editing a definition updates unoverridden fields on its instances while local
+  overrides remain unchanged and visibly attributable.
+- Revert restores the selected value or subtree from the definition; Apply writes
+  the intended override back as a new authorized definition revision; Unpack
+  removes the source link while preserving the current graph exactly.
+- Offline/reconnect, module hot reload, save/restore, and two-profile replication
+  converge on one definition revision without duplicate objects or lost overrides.
+- Older clients or missing component definitions preserve opaque records and fail
+  visibly instead of flattening or deleting unsupported content.
+
+### Phase D — Nested Prefabs and variants
+
+- [ ] Allow definitions to contain linked child Prefabs with stable mount points
+      and explicit transform/reference boundaries
+- [ ] Add Prefab Variants as a base-definition reference plus validated overrides,
+      not a second full copy
+- [ ] Detect direct and indirect definition cycles, bound nesting depth and total
+      instantiated objects, and report the exact dependency path
+- [ ] Add dependency inspection, instance provenance, and safe rebase tooling for
+      deleted/replaced nested definitions
+
+Acceptance criteria:
+
+- Nested definitions and variants preserve their separate provenance and override
+  layers through placement, reload, duplication, Apply/Revert, and Unpack.
+- Cycles, missing bases, over-budget graphs, and incompatible revisions cannot
+  partially instantiate or corrupt the saved definition.
+- A definition update touches only dependent instances and exposes bounded timing,
+  object-count, and reconciliation diagnostics.
+
+### Prefab verification matrix
+
+`npm run test:prefabs` is the preferred regression suite and includes paired
+Prefab/Object-Template compatibility assertions. Until compatibility aliases are
+retired, `npm run test:templates` remains an alias for existing automation.
+Multi-object and linked work additionally requires focused hierarchy/reference
+tests, `npm run test:components`, `npm run test:spaces`, and `npm run build`.
+Exercise capture/place/undo/redo, definition edit, Apply/Revert/Unpack,
+save/restore, inventory and UI reload, missing types/assets, blob GC, and at least
+two isolated profiles before declaring a linked-instance phase complete.
+
+## Broader engine-parity program (future)
+
+The remaining work is larger than adding more built-in component names. Grid
+already has versioned component definitions, owner-aware registration, guarded
+async runtimes, content-addressed assets, permission-gated persistent edits,
+hot reload, and a useful creator pack. The tiers below turn those foundations
+into reusable engine services. They describe an implementation order, not a
+claim that Grid will match every Unity, Godot, or Unreal subsystem.
+
+Each tier distinguishes the current foundation from planned work. A later tier
+may prototype against local-only state, but it must not advertise multiplayer,
+deterministic, or safe untrusted-code support until the prerequisite contract is
+complete.
+
+## Tier 8 — Transactional component data & recursive schemas
+
+**Current foundation:** component records are versioned and preserve unknown
+types. `setComponentProperties()` validates a multi-field candidate before
+committing it, but add/remove/reorder/enable and broader object edits remain
+separate commits. Structured fields exist, while nested object/array schemas and
+reference traversal are still largely component-specific.
+
+- [ ] Add one transaction/command boundary for property batches, component
+      add/remove/reorder/enable, and related object changes, with validation,
+      runtime reconciliation, persistence/sync, and undo/redo committed once
+- [ ] Roll back the whole transaction on permission, asset preparation,
+      validation, runtime setup, or destination-write failure; never expose a
+      partially mutated live record
+- [ ] Add recursive `struct`, typed list/map, optional/union, and conditional
+      schema nodes whose defaults, validation, migration, editor controls, and
+      read-only rendering share one canonical traversal
+- [ ] Formalize typed target/reference values with target kind, scope, required
+      versus optional policy, and missing/external state instead of scattering
+      string-ID conventions through individual components
+- [ ] Reuse the recursive visitor for clipboard, Prefab remapping, asset-GC
+      discovery, duplication, unknown-field preservation, and diagnostics
+- [ ] Add revision-aware patches so concurrent or stale editors fail with an
+      inspectable conflict instead of silently replacing newer configuration
+
+Acceptance and ordering: this tier should land before detached multi-object
+Prefab capture or a general visual scripting editor. One undo must restore the
+entire pre-transaction graph, one persistence/network commit must represent the
+accepted result, and a rejected edit must leave serialized data, runtime state,
+asset leases, and peer-visible state unchanged.
+
+## Tier 9 — Lifecycle scheduling, budgets & profiling
+
+**Current foundation:** runtimes have `start`, configuration `update`, event
+handling, optional `updateFrame`, editor state, and deterministic destruction.
+Numeric priorities provide a small amount of frame ordering, and generation
+guards plus owner cleanup make hot reload robust. There is no general phase
+graph, sleep policy, per-type budget, or creator-facing component profiler.
+
+- [ ] Replace ad-hoc numeric ordering with declared phases (fixed simulation,
+      variable update, late transform, pre-render, render-adjacent, and events)
+      plus dependency edges, stable tie-breaking, and actionable cycle errors
+- [ ] Add explicit fixed-step clocks, bounded catch-up, pause/time-scale policy,
+      and documented interpolation boundaries shared by physics, animation, AI,
+      and deterministic VFX
+- [ ] Make runtimes dirty/event driven by default, with visibility/distance
+      sleep, update-rate scaling, and deliberate wake reasons rather than
+      unconditional polling
+- [ ] Enforce per-instance, per-type, per-space, and global CPU/GPU/event budgets
+      with bounded queues and graceful throttling or disablement
+- [ ] Expose a profiler for phase/type/instance timings, update counts, runtime
+      status, asset leases, particle/draw budgets, event queues, and network cost
+- [ ] Add lifecycle conformance tests for reload, dependency suspension,
+      disable/enable, async cancellation, target deletion, and budget exhaustion
+
+Acceptance and ordering: land the phase/budget contract before multiplying the
+number of physics, animation, navigation, or script-driven frame runtimes. Equal
+inputs must produce stable phase order; a runaway instance must be attributable
+and containable; two reloads must not duplicate work; and disabled, sleeping, or
+deleted components must consume no continuing runtime budget.
+
+## Tier 10 — Spatial queries & physics foundation
+
+**Current foundation:** selection and several components use Three.js raycasts;
+Collider / Walkable Surface supports simple local-player blocking and trigger
+volumes sample coarse bounds. Rotated boxes use conservative world AABBs. There
+is no shared query scene, collision-layer contract, rigid-body solver, or mesh/
+capsule character collision.
+
+- [ ] Introduce one scene-query service for ray, segment, sphere, capsule, and
+      box casts plus overlap tests, with collision layers/masks, trigger policy,
+      stable hit ordering, ownership metadata, and allocation-bounded results
+- [ ] Separate reusable collider shapes from Walk Mode, supporting box, sphere,
+      capsule, convex, and deliberately bounded static mesh shapes with live
+      transform and enable/disable reconciliation
+- [ ] Add a fixed-step physics world with static, kinematic, and dynamic rigid
+      bodies; explicit mass/material/gravity/locking controls; sleeping; and
+      bounded collision/trigger event queues
+- [ ] Build the character controller on the same capsule/query contracts,
+      including slopes, steps, grounding, moving platforms, and teleport reset
+- [ ] Add joints/constraints only after body identity, lifecycle, scale rules,
+      serialization, and solver budgets are stable
+- [ ] Define deterministic expectations and a browser/Electron backend strategy;
+      do not imply cross-engine or cross-device bitwise determinism without proof
+
+Acceptance and ordering: queries come before rigid bodies and are also consumed
+by navigation, creator behaviors, VFX collision, audio occlusion, and perception.
+Spawn/delete/reload must create and remove query/physics proxies exactly once;
+casts must respect active layers and permissions; fixed-step stress tests must
+remain bounded; and object persistence must store configuration, never opaque
+solver internals.
+
+## Tier 11 — Safe creator behaviors & scripting substrate
+
+**Current foundation:** trusted installed modules can register native behavior
+definitions and the Behavior component has a narrow capability API. Uploaded
+script assets remain inert, and the starter native behavior pack in Tier 6 is
+still pending. Grid does not currently provide a sandbox equivalent to C#,
+GDScript, Blueprints, or Unreal gameplay modules.
+
+- [ ] Ship the Tier 6 native starter behaviors first to exercise the capability
+      API and establish expected event, query, transform, and action semantics
+- [ ] Define a versioned creator-runtime ABI made only of cloneable commands,
+      events, queries, timers, deterministic random sources, and scoped storage;
+      provide no raw DOM, engine object, filesystem, credential, or network access
+- [ ] Execute untrusted behavior code in an isolated worker/realm with explicit
+      grants, content-hash identity, cancellation, memory/time/event quotas, and
+      a kill path that cannot strand mutations or asset references
+- [ ] Route all writes through Tier 8 transactions and all world inspection
+      through narrow services such as Tier 10 queries, with per-operation
+      permission checks rather than ambient authority
+- [ ] Add compile/runtime diagnostics, source locations, logs, debugger pause,
+      state inspection, compatible version pinning, and reload/state-migration
+      rules without exposing other users' private data
+- [ ] Treat a visual graph as another frontend for the same bounded ABI, not a
+      privileged execution path; validate cycles and cap graph/event recursion
+
+Acceptance and ordering: native behaviors may grow before sandboxed scripts,
+but arbitrary user code stays inert until isolation and budgets are demonstrably
+enforced. A malicious or infinite script must not freeze rendering, escape its
+grants, persist an unauthorized edit, or survive unload; missing/incompatible
+code must preserve its authored record and fail visibly.
+
+## Tier 12 — Multiplayer runtime authority & replication
+
+**Current foundation:** persistent component configuration follows existing
+object/layer permissions and sync paths. Plaza component editing is deliberately
+read-only, while trigger execution, timers/state machines, animation progress,
+audio transport, behaviors, and most other runtime events are local per client.
+
+- [ ] Declare per-field and per-runtime replication modes: authored
+      configuration, owner-authored command, authoritative state, transient
+      event, predicted presentation, or explicitly local-only
+- [ ] Define authority acquisition/transfer, stable simulation identity,
+      monotonic revisions/ticks, validation, rejection, and signed provenance
+      for shared component and Prefab-definition mutations
+- [ ] Add ordered snapshot/delta/event transport with late-join baselines,
+      interest management, deduplication, rate/size budgets, and opaque record
+      preservation for clients missing a definition
+- [ ] Add interpolation and, only where valuable, client prediction plus
+      reconciliation; never turn every frame into a persisted property patch
+- [ ] Specify authority and reconnect behavior for physics bodies, AI agents,
+      timelines, state machines, media/audio clocks, particles, and linked
+      Prefab reconciliation before enabling each shared runtime
+- [ ] Surface latency, authority owner, revision, rejected commands, divergence,
+      and bandwidth in runtime diagnostics and the profiler
+
+Acceptance and ordering: define this contract before calling any new simulation
+or cinematic feature multiplayer-ready. Two isolated profiles plus reconnect and
+late join must converge without duplicate events or objects; rejected optimistic
+work must roll back coherently; ownership transfer must not run two authorities;
+and replication must stay within declared bandwidth/event budgets.
+
+## Tier 13 — Camera components, animation & timelines
+
+**Current foundation:** `core.scene` owns one local navigation camera; spawn
+points and portals reposition it, and Space Camera Effects adds one color pass.
+Model Animation plays imported clips and Transform Animator handles a bounded
+single-object motion. There are no persisted camera objects, generic property
+tracks, sequencer assets, camera cuts, or editor scrubbing across systems.
+
+- [ ] Add Camera components with perspective/orthographic projection, clipping,
+      clear/culling settings, priority, enabled state, preview, and an explicit
+      local-user activation/consent policy
+- [ ] Add camera switching and blends through a camera director rather than
+      letting components replace scene globals; preserve navigation ownership
+      and safe fallback when a camera disappears
+- [ ] Introduce versioned animation clips with typed tracks targeting transforms
+      and schema-addressed component properties, interpolation/tangents, events,
+      layers/blending, masks, and deterministic clock selection
+- [ ] Build a timeline/sequencer asset over those clips for camera cuts, object
+      and component tracks, model animation, audio, actions, markers, nesting,
+      solo/mute, and bounded evaluation
+- [ ] Add keyframing, record, scrub, preview/restore, and runtime diagnostics;
+      scrubbing must be a reversible editor preview rather than a persistence or
+      network write on every pointer movement
+- [ ] Keep animation source assets, authored timeline state, transient playback
+      state, and optional replicated clock state separate and versioned
+
+Acceptance and ordering: camera and animation share Tier 9 clocks and Tier 8
+typed property paths; networked playback waits for Tier 12 semantics. Saving,
+reload, reverse/loop, seeking, and missing-target recovery must be deterministic;
+closing preview restores the exact authored state; and deleting the active camera
+must return control without trapping the user.
+
+## Tier 14 — Navigation & engine-native AI
+
+**Current foundation:** Grid has Walkable surfaces, trigger volumes, state
+machines, timers, attachments, and a future patrol/follow behavior plan. It has
+no shared navigation mesh, path-query API, navigation agent/obstacle components,
+perception service, behavior tree, or authoritative AI scheduler.
+
+- [ ] Build versioned, content-addressed navigation data from explicit collider/
+      walkable inputs, with async cancellable builds, agent radius/height/slope/
+      step profiles, validation, and visible debug overlays
+- [ ] Add path and nearest-point queries, off-mesh links, area types/costs,
+      dynamic obstacles, partial-path diagnostics, and bounded cache invalidation
+- [ ] Add Navigation Agent and Obstacle components with acceleration, stopping,
+      avoidance quality tiers, stuck detection, and sleep/update-rate budgets
+- [ ] Provide engine-native perception queries (distance, view cone, occlusion,
+      trigger/message input) on Tier 10 services, never unrestricted scene access
+- [ ] Add inspectable blackboards and behavior-tree/state-graph assets whose
+      actions use the same safe capability ABI as creator behaviors
+- [ ] Define server/owner authority, path-result lifetime, and presentation
+      interpolation before claiming shared AI behavior
+
+Acceptance and ordering: navigation consumes stable colliders/queries and the
+runtime budget system; shared agents additionally depend on Tier 12. Rebuilding
+or unloading geometry must not leave stale paths, over-budget crowds must degrade
+predictably, saved navigation inputs must rebuild without machine-specific state,
+and two authorities must never drive one shared agent.
+
+## Tier 15 — Audio, rendering & world-UI component families
+
+**Current foundation:** Audio Source provides ambient or positional asset
+playback; the renderer has lights, models, materials, skybox/grid, particles,
+media/text surfaces, and one camera-effects pass. Managed DOM windows are mature,
+but they are not a general component-authored world UI/layout/event system.
+
+### Audio family
+
+- [ ] Add mixer buses, sends, snapshots, priorities/voice limits, metering,
+      filters, reverb zones, listener policy, fades/scheduling, and sample-accurate
+      clock hooks where the browser backend supports them
+- [ ] Add query-based occlusion/obstruction and bounded environmental zones,
+      with clear local accessibility controls and graceful non-spatial fallback
+
+### Rendering family
+
+- [ ] Add first-class mesh renderer/material-slot, LOD group, decal, reflection/
+      light probe, richer light, render-layer, and visibility/occlusion components
+      over shared renderer budgets and asset/material ownership rules
+- [ ] Complete ordered post-processing, shader-asset, per-material-slot, and VFX
+      work listed above without letting individual components replace shared
+      renderer state or bypass GPU-cost policy
+
+### World-UI family
+
+- [ ] Define a component-owned UI document/layout model with canvas/panel, text,
+      image, button, input, scroll, anchors, focus/navigation, localization, and
+      accessible event semantics; reuse managed-window/input services where they
+      fit instead of creating a second global UI stack
+- [ ] Separate trusted local DOM surfaces from replicated authored UI data and
+      sandboxed behavior events; remote web content must retain the existing
+      framing, consent, and compositor limitations
+
+Acceptance and ordering: add these as small vertical slices after shared schema,
+transactions, scheduling, queries, and profiler contracts are available. Every
+family must survive save/restore and dependency reload, dispose GPU/audio/DOM
+resources exactly once, expose realistic budgets and fallbacks, remain usable
+with accessibility/performance overrides, and document which behavior is local,
+authored/persistent, or actually replicated.
+
+## Cross-tier release rule
+
+A checked box in these tiers should identify a tested runtime contract, not only
+an inspector control. Each vertical slice needs focused unit coverage, component
+and persistence tests, two consecutive module reloads, `npm run build`, and a
+real UI exercise. Physics, authority, untrusted scripting, or multiplayer claims
+also require adversarial/budget tests and at least two isolated profiles. Partial
+delivery should be named as such; no tier by itself constitutes full engine
+parity.
