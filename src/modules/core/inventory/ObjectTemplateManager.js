@@ -189,28 +189,6 @@ function regenerateActionIds(value) {
     visit(value);
 }
 
-function rewriteExactStringValues(value, replacements) {
-    if (Array.isArray(value)) {
-        for (let index = 0; index < value.length; index++) {
-            if (typeof value[index] === 'string' && replacements.has(value[index])) {
-                value[index] = replacements.get(value[index]);
-            } else {
-                rewriteExactStringValues(value[index], replacements);
-            }
-        }
-        return value;
-    }
-    if (!isPlainObject(value)) return value;
-    for (const [key, child] of Object.entries(value)) {
-        if (typeof child === 'string' && replacements.has(child)) {
-            value[key] = replacements.get(child);
-        } else {
-            rewriteExactStringValues(child, replacements);
-        }
-    }
-    return value;
-}
-
 function setValueAtPath(root, path, value) {
     if (!Array.isArray(path) || !path.length) return false;
     let cursor = root;
@@ -389,6 +367,20 @@ export function normalizePrefabDefinition(raw) {
     const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now();
     const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : createdAt;
     const root = nodes.find((node) => node.id === raw.rootNodeId);
+    const normalizedInternalReferences = Array.isArray(raw.internalReferences)
+        ? raw.internalReferences.filter((reference) =>
+            isPlainObject(reference) && ids.has(reference.nodeId)
+            && ids.has(reference.targetNodeId))
+            .map((reference) => ({
+                nodeId: reference.nodeId,
+                targetNodeId: reference.targetNodeId,
+                path: Array.isArray(reference.path) ? cloneJSON(reference.path, []) : []
+            }))
+        : [];
+    const internalReferences = [...new Map(normalizedInternalReferences.map((reference) => [
+        `${reference.nodeId}:${reference.targetNodeId}:${JSON.stringify(reference.path)}`,
+        reference
+    ])).values()];
     const normalizedReferences = Array.isArray(raw.externalReferences)
         ? raw.externalReferences.filter((reference) =>
             isPlainObject(reference) && typeof reference.objectId === 'string'
@@ -420,6 +412,7 @@ export function normalizePrefabDefinition(raw) {
         updatedAt,
         rootNodeId: raw.rootNodeId,
         nodes,
+        internalReferences,
         externalReferences,
         externalTargets,
         excludedObjects: Array.isArray(raw.excludedObjects)
@@ -451,25 +444,16 @@ function legacyProjection(definition) {
     // rollback build never links it back to the source world.
     if (Array.isArray(data.components)) {
         data.components = data.components.filter((component) => component?.type !== 'parent-attachment');
-        const localNodeIds = new Set(definition.nodes.map((node) => node.id));
-        const clearLocalNodeIds = (value) => {
-            if (Array.isArray(value)) {
-                for (let index = 0; index < value.length; index++) {
-                    if (typeof value[index] === 'string' && localNodeIds.has(value[index])) {
-                        value[index] = '';
-                    } else {
-                        clearLocalNodeIds(value[index]);
-                    }
-                }
-                return;
-            }
-            if (!isPlainObject(value)) return;
-            for (const [key, child] of Object.entries(value)) {
-                if (typeof child === 'string' && localNodeIds.has(child)) value[key] = '';
-                else clearLocalNodeIds(child);
-            }
-        };
-        clearLocalNodeIds(data.components);
+        for (const reference of definition.internalReferences || []) {
+            if (reference.nodeId !== root.id) continue;
+            const dataIndex = reference.path.indexOf('data');
+            if (dataIndex < 0) continue;
+            setValueAtPath(
+                data,
+                reference.path.slice(dataIndex + 1),
+                reference.targetNodeId === root.id ? 'self' : ''
+            );
+        }
     }
     return normalizeObjectTemplate({
         version: 1,
@@ -697,6 +681,7 @@ export class ObjectTemplateManager {
         const nodeIds = new Set(nodeIdByObjectId.values());
         const fieldsByType = referenceFieldNames(componentsApi);
         const worldMatrixByObjectId = new Map();
+        const internalReferences = [];
         const externalReferences = [];
         const nodes = [];
         for (const entity of included) {
@@ -718,9 +703,16 @@ export class ObjectTemplateManager {
                     component?.type !== 'parent-attachment');
             }
             const resolveReference = (targetId, path) => {
-                const localId = nodeIdByObjectId.get(targetId);
-                if (localId) return localId;
-                if (nodeIds.has(targetId)) return targetId;
+                const targetNodeId = nodeIdByObjectId.get(targetId)
+                    || (nodeIds.has(targetId) ? targetId : null);
+                if (targetNodeId) {
+                    internalReferences.push({
+                        nodeId,
+                        targetNodeId,
+                        path: ['nodes', nodeId, 'data', ...path]
+                    });
+                    return targetNodeId;
+                }
                 externalReferences.push({
                     objectId: targetId,
                     nodeId,
@@ -756,6 +748,7 @@ export class ObjectTemplateManager {
             updatedAt: now,
             rootNodeId: 'node-1',
             nodes,
+            internalReferences,
             externalReferences,
             excludedObjects
         });
@@ -910,11 +903,16 @@ export class ObjectTemplateManager {
             };
             rewriteObjectReferences(components, resolveReference, { path: ['components'] });
             rewriteSchemaObjectReferences(components, fieldsByType, resolveReference, ['components']);
-            // Definition-local node IDs are reserved values. Replacing exact
-            // matches keeps internal object references working even when the
-            // component definition that originally declared an objectRef is
-            // temporarily unavailable at placement time.
-            rewriteExactStringValues(components, worldIdByNodeId);
+            // Recorded paths keep references from temporarily unavailable
+            // component definitions deterministic without rewriting ordinary
+            // user-authored strings that happen to equal a local node ID.
+            for (const reference of definition.internalReferences || []) {
+                if (reference.nodeId !== node.id) continue;
+                const dataIndex = reference.path.indexOf('data');
+                const targetId = worldIdByNodeId.get(reference.targetNodeId);
+                if (dataIndex < 0 || !targetId) continue;
+                setValueAtPath(data, reference.path.slice(dataIndex + 1), targetId);
+            }
             for (const reference of definition.externalReferences) {
                 if (reference.nodeId !== node.id) continue;
                 const dataIndex = reference.path.indexOf('data');
