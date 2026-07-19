@@ -7,7 +7,8 @@ import sceneModule, {
     computeWalkCeilingY,
     computeWalkGroundY,
     normalizeWalkCollider,
-    resolveWalkHorizontalMovement
+    resolveWalkHorizontalMovement,
+    walkColliderPhysicsDescriptor
 } from '../src/modules/core/scene/index.js';
 import {
     ColliderWalkableComponentRuntime,
@@ -36,6 +37,84 @@ test('walk collider normalization and ground queries preserve the y=0 fallback',
     assert.equal(computeWalkGroundY([sphere], -1, 0), 1);
     assert.equal(computeWalkGroundY([box], 2, 3, 1.9), 0,
         'a surface above the falling player is not treated as ground');
+});
+
+test('legacy walk colliders adapt to bounded shared-query descriptors', () => {
+    const solid = walkColliderPhysicsDescriptor({
+        shape: 'box',
+        center: { x: 1, y: 2, z: 3 },
+        halfSize: { x: 4, y: 5, z: 6 },
+        solid: true,
+        walkable: false,
+        objectId: 'wall'
+    }, 'legacy:wall');
+    assert.deepEqual(solid, {
+        id: 'legacy:wall',
+        shape: { type: 'box', halfExtents: { x: 4, y: 5, z: 6 } },
+        position: { x: 1, y: 2, z: 3 },
+        enabled: true,
+        trigger: false,
+        layers: 1,
+        mask: 0xffff,
+        configurationManaged: true,
+        metadata: {
+            objectId: 'wall',
+            spatialKind: 'legacy-walk-collider',
+            solid: true,
+            walkable: false,
+            oneWayWalkable: false
+        }
+    });
+    assert.equal(walkColliderPhysicsDescriptor({ solid: false, walkable: false }, 'ignored'), null);
+    assert.equal(walkColliderPhysicsDescriptor({ solid: false, walkable: true }, 'platform')
+        .metadata.oneWayWalkable, true);
+});
+
+test('walk physics bridge rolls back a partial mirror before falling back', () => {
+    const registered = new Set();
+    let registrationCount = 0;
+    const api = {
+        getRegistryToken: () => 'physics-generation',
+        registerProxy(_owner, descriptor) {
+            registrationCount++;
+            if (registrationCount === 2) throw new Error('proxy budget exhausted');
+            registered.add(descriptor.id);
+            return descriptor.id;
+        },
+        updateProxy: () => false,
+        unregisterProxy(_owner, id) { return registered.delete(id); },
+        createController() {}
+    };
+    const scene = {
+        grid: { modules: { get: (id) => id === 'core.physics' ? { api } : null } },
+        walkColliders: new Map([
+            ['one', normalizeWalkCollider({ solid: true })],
+            ['two', normalizeWalkCollider({ solid: true })]
+        ]),
+        _walkPhysicsOwnerToken: Symbol('walk-proxies'),
+        _walkPhysicsColliderIds: new Map(),
+        _walkPhysicsRegisteredProxyIds: new Set(),
+        _walkPhysicsColliderSequence: 0,
+        _walkPhysicsApi: null,
+        _walkPhysicsRegistryToken: null,
+        _getWalkPhysicsApi: sceneModule._getWalkPhysicsApi,
+        _walkPhysicsProxyId: sceneModule._walkPhysicsProxyId,
+        _writeWalkPhysicsCollider: sceneModule._writeWalkPhysicsCollider,
+        _rebindWalkPhysicsBridge: sceneModule._rebindWalkPhysicsBridge
+    };
+
+    const originalWarn = console.warn;
+    const warnings = [];
+    console.warn = (...args) => warnings.push(args);
+    try {
+        assert.equal(sceneModule._ensureWalkPhysicsBridge.call(scene), null);
+    } finally {
+        console.warn = originalWarn;
+    }
+    assert.equal(warnings.length, 1);
+    assert.equal(registered.size, 0, 'the first proxy is removed when a later registration fails');
+    assert.equal(scene._walkPhysicsApi, null);
+    assert.equal(scene._walkPhysicsRegistryToken, null);
 });
 
 test('walk horizontal resolution blocks walls, slides on the free axis, and steps onto low tops', () => {

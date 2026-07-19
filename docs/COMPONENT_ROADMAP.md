@@ -378,14 +378,14 @@ Exercise capture/place/undo/redo, definition edit, Apply/Revert/Unpack,
 save/restore, inventory and UI reload, missing types/assets, blob GC, and at least
 two isolated profiles before declaring a linked-instance phase complete.
 
-## Broader engine-parity program (future)
+## Broader engine-parity program
 
-The remaining work is larger than adding more built-in component names. Grid
-already has versioned component definitions, owner-aware registration, guarded
-async runtimes, content-addressed assets, permission-gated persistent edits,
-hot reload, and a useful creator pack. The tiers below turn those foundations
-into reusable engine services. They describe an implementation order, not a
-claim that Grid will match every Unity, Godot, or Unreal subsystem.
+The program is larger than adding more built-in component names. Grid has
+versioned component definitions, owner-aware registration, guarded async
+runtimes, content-addressed assets, permission-gated persistent edits, hot
+reload, and a useful creator pack. The tiers below record completed foundations
+and the implementation order for what remains; they are not a claim that Grid
+will match every Unity, Godot, or Unreal subsystem.
 
 Each tier distinguishes the current foundation from planned work. A later tier
 may prototype against local-only state, but it must not advertise multiplayer,
@@ -394,88 +394,120 @@ complete.
 
 ## Tier 8 — Transactional component data & recursive schemas
 
-**Current foundation:** component records are versioned and preserve unknown
-types. `setComponentProperties()` validates a multi-field candidate before
-committing it, but add/remove/reorder/enable and broader object edits remain
-separate commits. Structured fields exist, while nested object/array schemas and
-reference traversal are still largely component-specific.
+**Implemented foundation:** component authoring now uses content-derived
+revisions and an owner-neutral transaction coordinator. The coordinator stages
+component operations and the supported related object patch, validates the
+complete candidate, reconciles runtimes, and performs one destination commit.
+The editor records that accepted graph as one undo command. Recursive schemas,
+typed references, and their shared visitor are used by the registry, editor,
+duplication/Prefab remapping, runtime asset discovery, and diagnostics.
 
-- [ ] Add one transaction/command boundary for property batches, component
+- [x] Add one transaction/command boundary for property batches, component
       add/remove/reorder/enable, and related object changes, with validation,
       runtime reconciliation, persistence/sync, and undo/redo committed once
-- [ ] Roll back the whole transaction on permission, asset preparation,
+- [x] Roll back the whole transaction on permission, asset preparation,
       validation, runtime setup, or destination-write failure; never expose a
       partially mutated live record
-- [ ] Add recursive `struct`, typed list/map, optional/union, and conditional
+- [x] Add recursive `struct`, typed list/map, optional/union, and conditional
       schema nodes whose defaults, validation, migration, editor controls, and
       read-only rendering share one canonical traversal
-- [ ] Formalize typed target/reference values with target kind, scope, required
+- [x] Formalize typed target/reference values with target kind, scope, required
       versus optional policy, and missing/external state instead of scattering
       string-ID conventions through individual components
-- [ ] Reuse the recursive visitor for clipboard, Prefab remapping, asset-GC
+- [x] Reuse the recursive visitor for clipboard, Prefab remapping, asset-GC
       discovery, duplication, unknown-field preservation, and diagnostics
-- [ ] Add revision-aware patches so concurrent or stale editors fail with an
+- [x] Add revision-aware patches so concurrent or stale editors fail with an
       inspectable conflict instead of silently replacing newer configuration
 
-Acceptance and ordering: this tier should land before detached multi-object
-Prefab capture or a general visual scripting editor. One undo must restore the
-entire pre-transaction graph, one persistence/network commit must represent the
-accepted result, and a rejected edit must leave serialized data, runtime state,
+Async transactions await changed runtime setup before committing. Any setup
+failure restores the authored graph and reconciles the prior runtimes; component
+definitions may also stage resources with `prepareTransaction`. As elsewhere in
+the module lifecycle, a runtime still must make `destroy()` release everything
+it acquired—Grid cannot reverse an undeclared external side effect.
+
+Acceptance and ordering: this boundary is now in place before source-linked
+Prefab graphs or a general visual scripting editor. One undo restores the
+entire pre-transaction graph, one persistence/network commit represents the
+accepted result, and a rejected edit leaves serialized data, runtime state,
 asset leases, and peer-visible state unchanged.
 
 ## Tier 9 — Lifecycle scheduling, budgets & profiling
 
-**Current foundation:** runtimes have `start`, configuration `update`, event
-handling, optional `updateFrame`, editor state, and deterministic destruction.
-Numeric priorities provide a small amount of frame ordering, and generation
-guards plus owner cleanup make hot reload robust. There is no general phase
-graph, sleep policy, per-type budget, or creator-facing component profiler.
+**Implemented foundation:** component runtimes may declare work in fixed,
+update, late-transform, pre-render, render-adjacent, and event phases. The scene
+render call is the seam between pre-render and render-adjacent. Stable dependency
+ordering, a bounded fixed clock, dirty/sleep policies, hierarchical accounting,
+and profiler snapshots are shared by built-in and external runtime tasks. Legacy
+numeric priorities are mapped onto phases for compatibility. Legacy runtime
+events remain immediate; only runtimes that explicitly declare an events task
+use the bounded scheduler queue. Component-slot simulation precedes the
+engine-owned post-update render seam. Pause freezes simulation and queued-event
+delivery while zero-delta render presentation remains available; async tasks do
+not overlap unless they explicitly opt in.
 
-- [ ] Replace ad-hoc numeric ordering with declared phases (fixed simulation,
+- [x] Replace ad-hoc numeric ordering with declared phases (fixed simulation,
       variable update, late transform, pre-render, render-adjacent, and events)
       plus dependency edges, stable tie-breaking, and actionable cycle errors
-- [ ] Add explicit fixed-step clocks, bounded catch-up, pause/time-scale policy,
+- [x] Add explicit fixed-step clocks, bounded catch-up, pause/time-scale policy,
       and documented interpolation boundaries shared by physics, animation, AI,
       and deterministic VFX
-- [ ] Make runtimes dirty/event driven by default, with visibility/distance
+- [x] Make runtimes dirty/event driven by default, with visibility/distance
       sleep, update-rate scaling, and deliberate wake reasons rather than
       unconditional polling
-- [ ] Enforce per-instance, per-type, per-space, and global CPU/GPU/event budgets
+- [x] Enforce per-instance, per-type, per-space, and global CPU/GPU/event budgets
       with bounded queues and graceful throttling or disablement
-- [ ] Expose a profiler for phase/type/instance timings, update counts, runtime
+- [x] Expose a profiler for phase/type/instance timings, update counts, runtime
       status, asset leases, particle/draw budgets, event queues, and network cost
-- [ ] Add lifecycle conformance tests for reload, dependency suspension,
+- [x] Add lifecycle conformance tests for reload, dependency suspension,
       disable/enable, async cancellation, target deletion, and budget exhaustion
 
-Acceptance and ordering: land the phase/budget contract before multiplying the
-number of physics, animation, navigation, or script-driven frame runtimes. Equal
-inputs must produce stable phase order; a runaway instance must be attributable
-and containable; two reloads must not duplicate work; and disabled, sleeping, or
-deleted components must consume no continuing runtime budget.
+CPU time is measured around task entrypoints. GPU, particle, draw, and network
+figures are declared or reported accounting units, not browser GPU timestamps or
+packet capture. They make limits and attribution enforceable at the component
+contract without claiming hardware-level measurement. Scheduler-specific tests
+cover phase order, clocks, sleep/wake, budgets, replacement, and teardown; the
+existing component lifecycle suites retain dependency suspension,
+disable/enable, async-cancellation, and deletion coverage.
+
+Acceptance and ordering: the phase/budget contract is now in place before the
+runtime grows more physics, animation, navigation, or script-driven frame work.
+Equal inputs produce stable phase order; a runaway instance is attributable and
+containable; two reloads do not duplicate work; and disabled, sleeping, or
+deleted components consume no continuing runtime budget.
 
 ## Tier 10 — Spatial queries & physics foundation
 
-**Current foundation:** selection and several components use Three.js raycasts;
-Collider / Walkable Surface supports simple local-player blocking and trigger
-volumes sample coarse bounds. Rotated boxes use conservative world AABBs. There
-is no shared query scene, collision-layer contract, rigid-body solver, or mesh/
-capsule character collision.
+**Implemented CPU foundation:** `core.physics` owns a bounded spatial-query scene,
+a fixed-step rigid-body world, capsule character controllers, and the component
+adapters that keep their transient proxies synchronized with authored objects.
+The implementation favors stable ordering, explicit budgets, and cleanup over a
+large solver feature set.
 
-- [ ] Introduce one scene-query service for ray, segment, sphere, capsule, and
+- [x] Introduce one scene-query service for ray, segment, sphere, capsule, and
       box casts plus overlap tests, with collision layers/masks, trigger policy,
       stable hit ordering, ownership metadata, and allocation-bounded results
-- [ ] Separate reusable collider shapes from Walk Mode, supporting box, sphere,
+- [x] Separate reusable collider shapes from Walk Mode, supporting box, sphere,
       capsule, convex, and deliberately bounded static mesh shapes with live
       transform and enable/disable reconciliation
-- [ ] Add a fixed-step physics world with static, kinematic, and dynamic rigid
+- [x] Add a fixed-step physics world with static, kinematic, and dynamic rigid
       bodies; explicit mass/material/gravity/locking controls; sleeping; and
       bounded collision/trigger event queues
-- [ ] Build the character controller on the same capsule/query contracts,
+- [x] Build the character controller on the same capsule/query contracts,
       including slopes, steps, grounding, moving platforms, and teleport reset
-- [ ] Add joints/constraints only after body identity, lifecycle, scale rules,
+- [x] Add joints/constraints only after body identity, lifecycle, scale rules,
       serialization, and solver budgets are stable
-- [ ] Define deterministic expectations and a browser/Electron backend strategy;
+- [x] Define deterministic expectations and a browser/Electron backend strategy;
       do not imply cross-engine or cross-device bitwise determinism without proof
+
+This is a deliberately small CPU implementation, not a full game-physics
+backend. It has no BVH, continuous collision detection, full contact manifolds,
+soft bodies, or native/WASM backend. Triangle meshes are static-only, sweep and
+contact results are bounded approximations, and the basic joint solver is not a
+production constraint engine. Stable ordering is expected within one supported
+JavaScript runtime for equal inputs; Grid makes no cross-browser, cross-device,
+or bitwise determinism claim. Simulation authority is local, and persistence
+stores authored configuration only—not velocities, contact caches, queues, or
+other solver state. See [PHYSICS.md](./PHYSICS.md).
 
 Acceptance and ordering: queries come before rigid bodies and are also consumed
 by navigation, creator behaviors, VFX collision, audio occlusion, and perception.

@@ -1,11 +1,13 @@
-import { isSerializedColor } from '../../../core/color.js';
 import {
-    GRADIENT_MAX_STOPS,
-    isValidCurve,
-    isValidGradient
-} from './PropertyValues.js';
-
-const OBJECT_REF_MAX_LENGTH = 128;
+    applyComponentSchemaDefaults,
+    cloneComponentSchemaValue,
+    collectComponentSchemaAssets,
+    collectComponentSchemaDiagnostics,
+    createComponentPropertySchema,
+    mapComponentSchemaReferences,
+    normalizeComponentSchema,
+    validateComponentSchema
+} from './ComponentSchema.js';
 
 const COMPONENT_ID_FALLBACK_PREFIX = 'component';
 
@@ -79,6 +81,16 @@ export class ComponentRegistry {
             return null;
         }
 
+        const propertySchema = Object.fromEntries(Object.entries(definition.propertySchema || {})
+            .map(([key, schema]) => [key, normalizeComponentSchema(schema)]));
+        const propertyTreeSchema = createComponentPropertySchema(
+            propertySchema,
+            definition.defaultProperties || {}
+        );
+        const defaultProperties = applyComponentSchemaDefaults(
+            propertyTreeSchema,
+            cloneJSON(definition.defaultProperties || {}, {})
+        );
         const normalized = {
             category: 'General',
             displayName: type,
@@ -90,8 +102,9 @@ export class ComponentRegistry {
             ...definition,
             type,
             targets,
-            defaultProperties: cloneJSON(definition.defaultProperties || {}, {}),
-            propertySchema: definition.propertySchema || {},
+            defaultProperties,
+            propertySchema,
+            propertyTreeSchema,
             actions: definition.actions || {}
         };
         const entry = { definition: normalized, owner };
@@ -148,10 +161,10 @@ export class ComponentRegistry {
             type,
             version: definition.version,
             enabled: options.enabled !== false,
-            properties: {
-                ...cloneJSON(definition.defaultProperties, {}),
-                ...cloneJSON(properties, {})
-            }
+            properties: applyComponentSchemaDefaults(
+                definition.propertyTreeSchema,
+                cloneJSON(properties, {})
+            )
         };
         const result = this.prepare(component, options.targetKind || null);
         if (result.errors.length) {
@@ -298,10 +311,10 @@ export class ComponentRegistry {
             type: definition.type,
             version: definition.version,
             enabled: component.enabled !== false,
-            properties: {
-                ...cloneJSON(definition.defaultProperties, {}),
-                ...(isPlainObject(component.properties) ? component.properties : {})
-            }
+            properties: applyComponentSchemaDefaults(
+                definition.propertyTreeSchema,
+                isPlainObject(component.properties) ? component.properties : {}
+            )
         };
 
         const errors = [
@@ -394,109 +407,56 @@ export class ComponentRegistry {
 
     _validateProperties(properties, schema) {
         if (!isPlainObject(properties)) return [];
-        const errors = [];
-        for (const [key, field] of Object.entries(schema || {})) {
-            const value = properties[key];
-            const path = `properties.${key}`;
-            if ((value === undefined || value === null || value === '') && field.required) {
-                errors.push({ path, message: `${field.label || key} is required` });
-                continue;
-            }
-            if (value === undefined || value === null) continue;
+        return validateComponentSchema(
+            createComponentPropertySchema(schema || {}, {}),
+            properties,
+            { path: 'properties' }
+        );
+    }
 
-            if (field.type === 'string' && typeof value !== 'string') {
-                errors.push({ path, message: `${field.label || key} must be text` });
-            } else if (field.type === 'color' && !isSerializedColor(value)) {
-                errors.push({
-                    path,
-                    message: `${field.label || key} must be a six- or eight-digit hex color`
-                });
-            } else if (field.type === 'number' || field.type === 'integer') {
-                if (typeof value !== 'number' || !Number.isFinite(value)) {
-                    errors.push({
-                        path,
-                        message: field.type === 'integer'
-                            ? `${field.label || key} must be an integer`
-                            : `${field.label || key} must be a finite number`
-                    });
-                } else if (field.type === 'integer' && !Number.isSafeInteger(value)) {
-                    errors.push({ path, message: `${field.label || key} must be an integer` });
-                } else {
-                    if (Number.isFinite(field.min) && value < field.min) {
-                        errors.push({ path, message: `${field.label || key} must be at least ${field.min}` });
-                    }
-                    if (Number.isFinite(field.max) && value > field.max) {
-                        errors.push({ path, message: `${field.label || key} must be at most ${field.max}` });
-                    }
-                }
-            } else if (field.type === 'boolean' && typeof value !== 'boolean') {
-                errors.push({ path, message: `${field.label || key} must be true or false` });
-            } else if (field.type === 'enum') {
-                const values = (field.options || []).map((option) =>
-                    isPlainObject(option) ? option.value : option);
-                if (!values.includes(value)) {
-                    errors.push({ path, message: `${field.label || key} has an unsupported value` });
-                }
-            } else if (field.type === 'asset') {
-                if (!isPlainObject(value) || !/^[a-f0-9]{64}$/i.test(value.hash || '')) {
-                    errors.push({ path, message: `${field.label || key} must reference a content-addressed asset` });
-                }
-            } else if (field.type === 'actions' && !Array.isArray(value)) {
-                errors.push({ path, message: `${field.label || key} must be an action list` });
-            } else if (field.type === 'vector2' || field.type === 'vector3') {
-                const axes = field.type === 'vector3' ? ['x', 'y', 'z'] : ['x', 'y'];
-                if (!isPlainObject(value) || !axes.every((axis) => Number.isFinite(value[axis]))) {
-                    errors.push({
-                        path,
-                        message: `${field.label || key} must be a vector with finite ${axes.join('/').toUpperCase()} axes`
-                    });
-                } else {
-                    if (Number.isFinite(field.min) && axes.some((axis) => value[axis] < field.min)) {
-                        errors.push({ path, message: `${field.label || key} axes must be at least ${field.min}` });
-                    }
-                    if (Number.isFinite(field.max) && axes.some((axis) => value[axis] > field.max)) {
-                        errors.push({ path, message: `${field.label || key} axes must be at most ${field.max}` });
-                    }
-                }
-            } else if (field.type === 'curve') {
-                if (!isValidCurve(value, { minValue: field.minValue, maxValue: field.maxValue })) {
-                    errors.push({
-                        path,
-                        message: `${field.label || key} must be an ascending list of curve keys with finite values`
-                    });
-                }
-            } else if (field.type === 'gradient') {
-                if (!isValidGradient(value) || value.length > GRADIENT_MAX_STOPS) {
-                    errors.push({
-                        path,
-                        message: `${field.label || key} must be 1-${GRADIENT_MAX_STOPS} ascending stops with hex colors`
-                    });
-                }
-            } else if (field.type === 'objectRef') {
-                if (typeof value !== 'string' || !value || value.length > OBJECT_REF_MAX_LENGTH) {
-                    errors.push({ path, message: `${field.label || key} must reference an object by stable ID` });
-                }
-            } else if (field.type === 'componentRef') {
-                const validObjectId = value?.objectId === undefined ||
-                    (typeof value.objectId === 'string' && value.objectId &&
-                        value.objectId.length <= OBJECT_REF_MAX_LENGTH);
-                const validComponentId = typeof value?.componentId === 'string' &&
-                    value.componentId && value.componentId.length <= OBJECT_REF_MAX_LENGTH;
-                if (!isPlainObject(value) || !validObjectId || !validComponentId) {
-                    errors.push({
-                        path,
-                        message: `${field.label || key} must reference a component by stable ID`
-                    });
-                }
-            } else if (field.type === 'behavior' && typeof value !== 'string') {
-                errors.push({ path, message: `${field.label || key} must name a behavior type` });
-            } else if (field.type === 'object' && !isPlainObject(value)) {
-                errors.push({ path, message: `${field.label || key} must be an object` });
-            } else if (field.type === 'array' && !Array.isArray(value)) {
-                errors.push({ path, message: `${field.label || key} must be a list` });
-            }
+    collectAssets(component, { includeUnknown = true } = {}) {
+        const definition = this.get(component?.type);
+        if (!definition) return [];
+        return collectComponentSchemaAssets(
+            definition.propertyTreeSchema,
+            component?.properties || {},
+            { path: 'properties', includeUnknown }
+        );
+    }
+
+    mapReferences(component, mapper, options = {}) {
+        const definition = this.get(component?.type);
+        if (!definition || typeof mapper !== 'function') return cloneJSON(component, component);
+        const next = cloneJSON(component, component);
+        next.properties = mapComponentSchemaReferences(
+            definition.propertyTreeSchema,
+            next.properties || {},
+            mapper,
+            { ...options, path: 'properties' }
+        );
+        return next;
+    }
+
+    cloneProperties(component) {
+        const definition = this.get(component?.type);
+        if (!definition) return cloneJSON(component?.properties, {});
+        return cloneComponentSchemaValue(
+            definition.propertyTreeSchema,
+            component?.properties || {},
+            { path: 'properties' }
+        );
+    }
+
+    diagnostics(component, options = {}) {
+        const definition = this.get(component?.type);
+        if (!definition) {
+            return { errors: [], references: [], assets: [], unknownPaths: ['properties'] };
         }
-        return errors;
+        return collectComponentSchemaDiagnostics(
+            definition.propertyTreeSchema,
+            component?.properties || {},
+            { ...options, path: 'properties' }
+        );
     }
 }
 
@@ -505,7 +465,7 @@ export class ComponentRegistry {
  * per-instance identities, so copies receive fresh IDs while trigger targets
  * that point at another component on `self` are remapped consistently.
  */
-export function cloneComponentInstances(components, idFactory = createStableId) {
+export function cloneComponentInstances(components, idFactory = createStableId, registry = null) {
     if (!Array.isArray(components)) return [];
     const clones = cloneJSON(components, []);
     const idMap = new Map();
@@ -560,5 +520,21 @@ export function cloneComponentInstances(components, idFactory = createStableId) 
         }
         return value;
     };
-    return remap(clones);
+    remap(clones);
+    if (registry?.mapReferences) {
+        for (let index = 0; index < clones.length; index++) {
+            clones[index] = registry.mapReferences(clones[index], (reference, event) => {
+                if (reference.kind !== 'component' || reference.scope !== 'self'
+                    || !idMap.has(reference.componentId)) return undefined;
+                const nextId = idMap.get(reference.componentId);
+                if (typeof event.value === 'string') return nextId;
+                return {
+                    ...event.value,
+                    componentId: nextId,
+                    ...(event.value?.state === 'missing' ? { state: 'resolved' } : {})
+                };
+            });
+        }
+    }
+    return clones;
 }

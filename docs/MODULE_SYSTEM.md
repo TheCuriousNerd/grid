@@ -23,6 +23,10 @@ Implemented today:
 - reload state carry-over, rollback, and per-frame fault isolation
 - external modules loaded from URL or source code
 - `module:load` and `entity:spawn` filter hooks
+- `core.components` transactional authoring, phased runtime scheduler, budgets,
+  and profiler API
+- `core.physics` bounded CPU scene queries, local fixed-step bodies/joints, and
+  capsule controllers
 
 Still specification/roadmap material:
 
@@ -345,8 +349,31 @@ remapping flow described later in this section is not implemented.
 | `core.presence` | Colocated avatars and presence updates |
 | `core.files` | File/directory entities, blobs, transfers, media |
 | `core.components` | Object/space component registry and runtime |
+| `core.physics` | Spatial queries, local rigid bodies/joints, character controllers |
 | `core.inventory` | Personal file stash and Prefabs |
 | `core.voice` | WebRTC calls, VAD, and spatial voice |
+
+### Current component and physics services
+
+`core.components` now provides the transactional component-authoring boundary
+and the shared runtime scheduler. External component definitions may declare
+fixed/update/late-transform/pre-render/render-adjacent/event work, dependency
+edges, dirty/sleep/rate policy, non-overlapping async work, and accounting
+estimates. Simulation phases run at the component module's update slot and the
+engine completes render phases after all module updates. Standalone registrations
+are owner tagged, survive a components reload, and are removed with their owner.
+See
+[OBJECT_COMPONENTS.md](./OBJECT_COMPONENTS.md).
+
+`core.physics` is a concrete core module, not merely the replacement example
+used below. Its public mutable-resource methods take a caller-owned token and
+manage bounded query proxies, local static/kinematic/dynamic bodies, simple
+joints, and capsule controllers. The API also exposes casts, overlaps, bounded
+event drains, state, and profiler/configuration snapshots. Its transient
+simulation is local authority; only authored component configuration is
+persisted or synchronized. It is the same bounded JavaScript CPU backend in the
+browser and Electron, with no cross-device bitwise determinism claim. See
+[PHYSICS.md](./PHYSICS.md).
 
 ### Providing Alternatives
 
@@ -418,23 +445,30 @@ A module can declare that it provides functionality to replace a core module:
 When a module replaces a core module, it must implement the same API:
 
 ```javascript
-// core.physics API contract
+// Proposed replacement compatibility contract. This is illustrative rather
+// than the complete current core.physics API; see PHYSICS.md.
 interface PhysicsAPI {
-  createBody(options: BodyOptions): Body;
-  removeBody(body: Body): void;
-  raycast(origin: Vec3, direction: Vec3): RaycastHit[];
-  setGravity(gravity: Vec3): void;
-  step(deltaTime: number): void;
+  registerProxy(ownerToken: object, descriptor: ProxyDescriptor): string;
+  unregisterProxyOwner(ownerToken: object): number;
+  raycast(options: RaycastOptions, out?: RaycastHit[]): RaycastHit[];
+  createBody(ownerToken: object, configuration: BodyConfiguration): string;
+  updateBody(ownerToken: object, id: string, patch: object): boolean;
+  removeBody(ownerToken: object, id: string): boolean;
+  getBodyState(id: string): BodyState | null;
+  getStats(): PhysicsStats;
 }
 
 // better-physics must implement all of these
 export default {
   api: {
-    createBody(options) { /* custom implementation */ },
-    removeBody(body) { /* ... */ },
-    raycast(origin, direction) { /* ... */ },
-    setGravity(gravity) { /* ... */ },
-    step(deltaTime) { /* ... */ },
+    registerProxy(ownerToken, descriptor) { /* custom implementation */ },
+    unregisterProxyOwner(ownerToken) { /* ... */ },
+    raycast(options, out) { /* ... */ },
+    createBody(ownerToken, configuration) { /* ... */ },
+    updateBody(ownerToken, id, patch) { /* ... */ },
+    removeBody(ownerToken, id) { /* ... */ },
+    getBodyState(id) { /* ... */ },
+    getStats() { /* ... */ },
     
     // Can also add extra methods
     createSoftBody(options) { /* extension */ }
@@ -678,18 +712,26 @@ export default {
 ### Calling Other Module APIs
 
 ```javascript
-// Requires 'modules:api:call' permission
-async onLoad(grid) {
-  // Get module reference
+async onLoad(grid, ctx) {
   const physics = grid.modules.get('core.physics');
-  
-  // Call exposed API
-  const body = physics.api.createBody({ mass: 1 });
-  
-  // Listen to module events
-  grid.modules.on('core.physics:collision', (event) => {
-    console.log('Collision detected:', event);
+  const ownerToken = {};
+  const proxyId = physics.api.registerProxy(ownerToken, {
+    id: `${grid.moduleId}:sensor`,
+    shape: { type: 'sphere', radius: 1 },
+    position: { x: 0, y: 1, z: 0 },
+    trigger: true,
+    layers: 1,
+    mask: 0xffff
   });
+  ctx.use(() => physics.api.unregisterProxy(ownerToken, proxyId));
+
+  const hits = physics.api.raycast({
+    origin: { x: 0, y: 1, z: 5 },
+    direction: { x: 0, y: 0, z: -1 },
+    maxDistance: 10,
+    triggers: 'include',
+    maxResults: 8
+  }, []);
 }
 ```
 
@@ -998,7 +1040,18 @@ async spawnWithPhysics(position) {
   // Physics is optional
   if (grid.modules.has('core.physics')) {
     const physics = grid.modules.get('core.physics');
-    physics.api.createBody(entity, { mass: 1 });
+    this.physicsOwner ||= {};
+    physics.api.createBody(this.physicsOwner, {
+      id: entity.id,
+      type: 'dynamic',
+      position,
+      mass: 1,
+      colliders: [{
+        id: 'shape',
+        shape: { type: 'box', halfExtents: { x: 0.5, y: 0.5, z: 0.5 } }
+      }]
+    });
+    // onUnload must call unregisterBodyOwner(this.physicsOwner).
   } else {
     // Fallback: no physics, just static object
     console.log('Physics not available, spawning static entity');

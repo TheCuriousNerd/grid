@@ -901,6 +901,28 @@ export class ObjectTemplateManager {
                 }
                 return externalPolicy === 'clear' ? '' : targetId;
             };
+            const componentApi = this.grid.modules.get('core.components')?.api;
+            if (typeof componentApi?.mapComponentReferences === 'function') {
+                for (let index = 0; index < components.length; index++) {
+                    components[index] = componentApi.mapComponentReferences(
+                        components[index],
+                        (reference, event) => {
+                            if (!['object', 'component'].includes(reference.kind)
+                                || !reference.objectId) return undefined;
+                            const mappedObjectId = resolveReference(reference.objectId);
+                            if (mappedObjectId === reference.objectId) return undefined;
+                            if (typeof event.value === 'string') return mappedObjectId || null;
+                            const mapped = {
+                                ...event.value,
+                                state: mappedObjectId ? 'resolved' : 'missing'
+                            };
+                            if (mappedObjectId) mapped.objectId = mappedObjectId;
+                            else delete mapped.objectId;
+                            return mapped;
+                        }
+                    );
+                }
+            }
             rewriteObjectReferences(components, resolveReference, { path: ['components'] });
             rewriteSchemaObjectReferences(components, fieldsByType, resolveReference, ['components']);
             // Recorded paths keep references from temporarily unavailable
