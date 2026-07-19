@@ -25,6 +25,7 @@
         "test:input": "node --test test/input-controller.test.mjs",
         "test:camera": "node --test test/camera-fov.test.mjs test/third-person-camera.test.mjs",
         "test:profiles": "node --test test/profile-manager.test.mjs test/signed-chat.test.mjs",
+        "test:prefabs": "node --test test/object-templates.test.mjs",
         "test:templates": "node --test test/object-templates.test.mjs",
         "test:modules": "node --test test/module-manager.test.mjs",
         "test:addons": "GRID_DISABLE_P2P=true node --test test/server-addon-loader.test.mjs",

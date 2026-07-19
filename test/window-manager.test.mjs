@@ -52,6 +52,12 @@ class FakeElement {
         return node;
     }
 
+    replaceChildren(...nodes) {
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
+        this.append(...nodes);
+    }
+
     removeChild(node) {
         const index = this.children.indexOf(node);
         if (index >= 0) this.children.splice(index, 1);
@@ -888,6 +894,50 @@ test('existing-window entry points restore minimized desktop windows', (t) => {
         assert.equal(manager.windows.has(win), true, `${kind} should remain open`);
         win.close();
     }
+});
+
+test('legacy inventory template tabs restore as the user-facing Prefabs tab', (t) => {
+    const previousDocument = globalThis.document;
+    const document = new FakeDocument();
+    globalThis.document = document;
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const manager = {
+        prefs: { sortBy: 'name', sortDir: 'asc', view: 'grid' },
+        nearestValidPath: (path) => path,
+        searchItems: () => [],
+        resolveFolder: () => ({ children: [] }),
+        listPath: () => [],
+        setPref() {}
+    };
+    const prefabManager = {
+        templates: [],
+        get prefabs() { return this.templates; },
+        list: () => []
+    };
+    const grid = { modules: { get: () => null } };
+    const inventory = new InventoryWindow(grid, manager, prefabManager);
+    inventory._renderLocalFiles = () => {};
+    inventory._renderInto = () => {};
+
+    const root = inventory._buildContent('templates');
+    const tabs = Object.values(root._invTabs);
+    assert.deepEqual(tabs.map((tab) => tab.textContent), [
+        'Inventory',
+        'Local Files',
+        'Prefabs'
+    ]);
+    assert.equal(root._invState.activeTab, 'templates');
+    assert.equal(root._templatePane.hidden, false);
+    assert.equal(root._invTabs.templates.getAttribute('aria-selected'), 'true');
+
+    const canonicalRoot = inventory._buildContent('prefabs');
+    assert.equal(canonicalRoot._invState.activeTab, 'templates');
+    assert.equal(canonicalRoot._templatePane.hidden, false);
+    assert.equal(canonicalRoot._invTabs.templates.getAttribute('aria-selected'), 'true');
 });
 
 test('inventory local-file tags distinguish references from managed copies', () => {
