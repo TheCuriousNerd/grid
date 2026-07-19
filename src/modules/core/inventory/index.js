@@ -1,6 +1,6 @@
 import { InventoryManager } from './InventoryManager.js';
 import { InventoryWindow } from './InventoryWindow.js';
-import { ObjectTemplateManager } from './ObjectTemplateManager.js';
+import { PrefabManager } from './ObjectTemplateManager.js';
 
 /**
  * core.inventory - a per-user stash of files, folders, and module chips, browsed in a
@@ -14,7 +14,7 @@ export default {
 
         this.manager = new InventoryManager(grid);
         await this.manager.init(ctx?.previousState);
-        this.templateManager = new ObjectTemplateManager(grid);
+        this.templateManager = new PrefabManager(grid);
         await this.templateManager.init(ctx?.previousState);
 
         this.window = new InventoryWindow(grid, this.manager, this.templateManager);
@@ -46,24 +46,40 @@ export default {
         this.api.getItems = this.api.getItems.bind(this);
         this.api.search = this.api.search.bind(this);
         this.api.canCaptureEntity = this.api.canCaptureEntity.bind(this);
-        this.api.openTemplates = this.api.openTemplates.bind(this);
-        this.api.createObjectTemplate = this.api.createObjectTemplate.bind(this);
-        this.api.instantiateObjectTemplate = this.api.instantiateObjectTemplate.bind(this);
-        this.api.listObjectTemplates = this.api.listObjectTemplates.bind(this);
-        this.api.renameObjectTemplate = this.api.renameObjectTemplate.bind(this);
-        this.api.removeObjectTemplate = this.api.removeObjectTemplate.bind(this);
-        this.api.canCreateObjectTemplate = this.api.canCreateObjectTemplate.bind(this);
+        for (const method of [
+            'openPrefabs',
+            'createPrefab',
+            'instantiatePrefab',
+            'listPrefabs',
+            'renamePrefab',
+            'removePrefab',
+            'canCreatePrefab',
+            // Compatibility aliases for modules built against the original
+            // Object Template vocabulary.
+            'openTemplates',
+            'createObjectTemplate',
+            'instantiateObjectTemplate',
+            'listObjectTemplates',
+            'renameObjectTemplate',
+            'removeObjectTemplate',
+            'canCreateObjectTemplate'
+        ]) this.api[method] = this.api[method].bind(this);
     },
 
     onUnload(grid, { reloading } = {}) {
         this.window?.destroy?.();
         this.manager?.destroy?.();
         this.templateManager?.destroy?.();
+        const prefabs = this.templateManager?.prefabs ||
+            this.templateManager?.templates || [];
         const state = reloading && this.manager
             ? {
                 items: this.manager.items,
                 prefs: this.manager.prefs,
-                templates: this.templateManager?.templates || []
+                prefabs,
+                // Older module definitions only know this state key. Keeping
+                // it also makes a failed reload safe to roll back.
+                templates: prefabs
             }
             : null;
         this.window = null;
@@ -82,8 +98,14 @@ export default {
             this.window?.open();
         },
 
-        openTemplates() {
+        openPrefabs() {
+            // Persist the version-1 tab key so a rollback to older builds can
+            // still restore placed Inventory windows on the same pane.
             this.window?.open('templates');
+        },
+
+        openTemplates() {
+            return this.api.openPrefabs();
         },
 
         // Move supported world entities into the inventory. Returns
@@ -124,30 +146,54 @@ export default {
             return this.manager?.canCaptureEntity(entity) ?? false;
         },
 
-        async createObjectTemplate(entityId, name = null) {
+        async createPrefab(entityId, name = null) {
             const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
             if (!entity) throw new Error('That object is no longer available');
             return await this.templateManager?.createFromEntity(entity, name);
         },
 
-        async instantiateObjectTemplate(templateId, position = null) {
-            return await this.templateManager?.instantiate(templateId, position);
+        async instantiatePrefab(prefabId, position = null) {
+            return await this.templateManager?.instantiate(prefabId, position);
         },
 
-        listObjectTemplates() {
+        listPrefabs() {
             return this.templateManager?.list() || [];
         },
 
+        async renamePrefab(prefabId, name) {
+            return await this.templateManager?.rename(prefabId, name);
+        },
+
+        async removePrefab(prefabId) {
+            return await this.templateManager?.remove(prefabId);
+        },
+
+        canCreatePrefab(entity) {
+            return this.templateManager?.canCapture(entity) ?? false;
+        },
+
+        async createObjectTemplate(entityId, name = null) {
+            return await this.api.createPrefab(entityId, name);
+        },
+
+        async instantiateObjectTemplate(templateId, position = null) {
+            return await this.api.instantiatePrefab(templateId, position);
+        },
+
+        listObjectTemplates() {
+            return this.api.listPrefabs();
+        },
+
         async renameObjectTemplate(templateId, name) {
-            return await this.templateManager?.rename(templateId, name);
+            return await this.api.renamePrefab(templateId, name);
         },
 
         async removeObjectTemplate(templateId) {
-            return await this.templateManager?.remove(templateId);
+            return await this.api.removePrefab(templateId);
         },
 
         canCreateObjectTemplate(entity) {
-            return this.templateManager?.canCapture(entity) ?? false;
+            return this.api.canCreatePrefab(entity);
         }
     }
 };

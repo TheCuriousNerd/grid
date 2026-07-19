@@ -18,8 +18,9 @@ GRID spaces are assembled from a small set of public concepts:
 - A **Script asset** is reusable code referenced by a behavior. Script assets
   are data only in the current release and are not executed.
 - A **Trigger/action** connects an event to one or more operations without code.
-- An **Object template** is a reusable configured object and component
-  collection stored in the personal Inventory template library.
+- A **Prefab** is reusable configured content stored in the personal Inventory.
+  In the current release, the historical Object Template implementation captures
+  one object as a detached copy; it does not yet create a source-linked instance.
 
 This model is deliberately direct and event-driven. It extends GRID's existing
 object lifecycle, renderer, asset store, editor, persistence, and multiplayer
@@ -360,9 +361,10 @@ space, while deliberate Move and Transform tools remain available as a recovery
 path. In a mixed selection, locked objects stay anchored while unlocked objects
 the user may modify continue to move.
 
-The lock is serialized with the object, duplicated and captured by object
-templates, synchronized through the multiplayer property patch, and preserved
-when files or folders move through expanded-folder metadata or the inventory.
+The lock is serialized with the object, duplicated and captured by the current
+single-object Prefab snapshot, synchronized through the multiplayer property
+patch, and preserved when files or folders move through expanded-folder
+metadata or the inventory.
 
 ### Resizable
 
@@ -982,24 +984,48 @@ community replication model, which is not a safe authority model for ambient,
 policy, or behavior configuration. Trusted components shipped in the static
 Plaza definition may run, but peers cannot replace that list.
 
-## Object templates
+## Prefabs (current detached single-object implementation)
 
-Right-clicking a supported object and choosing **Save as Template** captures its
-type, authored appearance, rotation, scale, components, and content-addressed
-asset manifests without copying world identity or position. Templates live in
-the personal **Inventory → Templates** tab, where they can be searched,
-renamed, deleted, and placed repeatedly. Each placement receives fresh object,
-component, and action IDs, with `self` component references remapped through the
-same cloning path as ordinary duplication. Placement participates in normal
-spawn permissions and undo/redo.
+**Prefab** is the product term for this feature going forward. The current
+version-1 implementation is still backed by the historical Object Template
+storage and APIs, so compatibility-facing filenames, record fields, events, and
+extension methods may retain `template` names during the migration.
 
-Template assets must be available locally before capture. Stored hashes join
-the inventory's blob-GC keep set, and placement rebinds locally held assets to
-the destination space rather than reusing stale share capabilities. A
-single-object template preserves explicit external object targets and labels
-them in the library; placement warns when those targets do not exist in the
-active space. Multi-object capture and automatic external-target remapping can
-extend this record later.
+Saving a supported object as a Prefab currently captures its type, authored
+appearance, rotation, scale, components, and content-addressed asset manifests
+without copying world identity or position. The personal Inventory library can
+search, rename, delete, and place the saved definition repeatedly. Each placement
+receives fresh object, component, and action IDs, with `self` component references
+remapped through the same cloning path as ordinary duplication. Placement
+participates in normal spawn permissions and undo/redo.
+
+These placements are **detached copies**, not linked Prefab instances. Editing a
+placed object does not update its saved Prefab, and editing or renaming the saved
+Prefab does not reconcile objects that were already placed. The public terminology
+change therefore does not imply Apply, Revert, overrides, variants, or inheritance
+until those source-instance contracts are implemented.
+
+Prefab terminology used by the roadmap:
+
+- A **Prefab Definition** is the reusable saved source record in the personal
+  Inventory library.
+- A **Detached Prefab Instance** is today's independently persisted placement;
+  it retains no source/revision link after spawning.
+- A future **Linked Prefab Instance** retains its definition identity and revision.
+- An **Override** is an intentional instance-level difference from that definition.
+- **Apply** writes selected overrides back as a new definition revision;
+  **Revert** restores selected values from the definition; **Unpack** removes the
+  source link while preserving the placed object graph exactly.
+
+Prefab assets must be available locally before capture. Stored hashes join the
+inventory's blob-GC keep set, and placement rebinds locally held assets to the
+destination space rather than reusing stale share capabilities. A current
+single-object Prefab preserves explicit external object targets and labels them
+in the library; placement warns when those targets do not exist in the active
+space. Multi-object hierarchy capture first needs local node IDs and atomic
+internal-reference remapping; linked instances additionally need source revisions
+and explicit override semantics. Those phases are specified in
+`docs/COMPONENT_ROADMAP.md`.
 
 ## Persistence, assets, and multiplayer
 
@@ -1116,23 +1142,28 @@ Trusted behavior types use `components.api.registerBehavior(definition,
 
 ## Current limitations and next steps
 
-- Space Lighting intentionally controls only the hemisphere fill and
-  directional key. Object Light does not yet expose shadow-map controls; those
-  need a renderer-wide shadow performance policy.
-- Space Skybox supports browser-decodable equirectangular images, animated
-  images, and videos. HDR/EXR, six-face cubemaps, reflections, and image-based
-  lighting need a shared texture/PMREM lease.
+- Space Lighting intentionally controls only the hemisphere fill and directional
+  key. Object Light exposes point, spot, and directional lights plus bounded
+  shadow-map size and bias controls, but area lights, cookies, temperature/IES,
+  volumetrics, light layers/probes, cascades, and renderer-wide budgets remain.
+- Space Skybox supports browser-decodable still/animated equirectangular images,
+  video, HDR/EXR, and still-image PMREM reflections/IBL. Six-face cubemaps,
+  rotation/intensity controls, animated/video environment lighting, procedural
+  atmosphere, and blending remain future work.
 - Grid & Floor repeats one ordinary image evenly on both axes. Independent U/V
   scale, UV offset, texture rotation, and an infinite camera-following grid can
   extend its schema later.
 - Script assets remain inert until GRID has a capability-based sandbox.
-- Parent / Attachment is visual transform propagation, not an ownership graph:
-  the Objects hierarchy manages its components but does not move persistence
-  records across layers. Rotated box colliders use a conservative world AABB;
-  Walk Mode does not attempt mesh collision, slopes, or rigid-body physics.
-- Templates currently capture one object at a time. Multi-object templates,
-  hierarchy capture, preview thumbnails, and external-target remapping remain
-  future extensions.
+- Parent / Attachment is visual transform propagation, not an ownership or
+  Prefab-instance graph: the Objects hierarchy manages its components but does
+  not move persistence records across layers. Rotated box colliders use a
+  conservative world AABB; Walk Mode does not attempt mesh collision, slopes,
+  or rigid-body physics.
+- Current Prefabs are version-1, detached, single-object Object Template records.
+  Multi-object hierarchy capture, atomic internal-reference remapping, linked
+  instances, overrides, Apply/Revert/Unpack, nesting, variants, and preview
+  thumbnails remain roadmap work; the user-facing rename alone does not add
+  those semantics.
 - Interaction, trigger execution, audio transport state, and named behavior
   messages are local runtime events; only persistent configuration is currently
   synchronized.

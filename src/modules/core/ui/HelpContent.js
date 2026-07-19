@@ -355,7 +355,7 @@ const BUILT_IN_HELP_PAGES = [
         keywords: ['object', 'entity', 'spawn', 'cube', 'create', 'delete', 'context menu', 'select',
             'box select', 'marquee', 'multi-select', 'hierarchy', 'go to', 'transform', 'gizmo', 'snap',
             'undo', 'redo', 'duplicate', 'align', 'distribute', 'properties', 'tag', 'search', 'sort',
-            'lock', 'movement lock', 'drag lock', 'template', 'spinner', 'rotate', 'rotation speed',
+            'lock', 'movement lock', 'drag lock', 'prefab', 'template', 'spinner', 'rotate', 'rotation speed',
             'access', 'permission', 'owner', 'collaborator'],
         html: `
             <p>Everything placed in a space — cubes, files, folders, avatars, placed windows — is an
@@ -541,7 +541,8 @@ const BUILT_IN_HELP_PAGES = [
         title: 'Inventory',
         blurb: 'Your personal file stash — carry files and folders between spaces.',
         keywords: ['inventory', 'stash', 'bag', 'backpack', 'storage', 'store', 'items', 'copy',
-            'alt', 'alt drag', 'duplicate', 'search', 'sort', 'organize', 'template', 'save as template'],
+            'alt', 'alt drag', 'duplicate', 'search', 'sort', 'organize', 'prefab',
+            'save as prefab', 'template', 'save as template'],
         html: `
             <p>The <strong>Inventory</strong> (<kbd>I</kbd>) is your personal stash of files and folders.
             It belongs to your identity, not to any space — store something in one layer, fly to another
@@ -560,7 +561,7 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Drag a tile out</strong> of the window and drop it anywhere in the 3D space —
                     the item appears in front of you and leaves the inventory.</li>
                 <li>Hold <kbd>ALT</kbd> while dropping to place a <strong>copy</strong> and keep the item
-                    stored — handy for reusable templates.</li>
+                    stored — handy for reusable copies.</li>
                 <li>Prefer copying as the default? Turn on <strong>“Copy items on drag out”</strong> in
                     Settings (<kbd>ESC</kbd>) — then a normal drag places a copy and <kbd>ALT</kbd>-drag
                     moves the item out.</li>
@@ -581,12 +582,18 @@ const BUILT_IN_HELP_PAGES = [
             action <strong>Open in Space</strong>, and also offers <strong>Open External</strong> or
             <strong>Save to Disk</strong>. Use the viewer's cube control if you later want it in 3D. Missing or
             changed referenced originals remain listed but cannot be opened or dragged.</p>
-            <h3>Object templates</h3>
-            <p>Right-click a supported world object and choose <strong>Save as Template</strong>. The
-            <strong>Templates</strong> tab keeps its appearance, scale, rotation, components, drag-lock state,
-            and locally available assets without tying it to the original space. Double-click a template or
-            press <strong>Place</strong> to create a fresh, undoable object in front of you. Template cards warn
-            when actions still target another object's stable ID.</p>
+            <h3>Prefabs</h3>
+            <p>Right-click a supported world object and choose <strong>Save as Prefab</strong>. The
+            <strong>Prefabs</strong> tab keeps its appearance, scale, rotation, components, drag-lock state,
+            and locally available assets without tying it to the original space. Double-click a Prefab or
+            press <strong>Place</strong> to create a fresh, undoable object in front of you. Prefab cards warn
+            when actions still target another object's stable ID. Today each placement is a detached copy;
+            the saved card is a <strong>Prefab Definition</strong> and the placed object is a
+            <strong>Detached Prefab Instance</strong>. Future <strong>Linked Prefab Instances</strong> will
+            track definition revisions: an <strong>Override</strong> differs locally, <strong>Apply</strong>
+            writes selected overrides to the definition, <strong>Revert</strong> restores definition values,
+            and <strong>Unpack</strong> keeps the placed content while removing its source link. Those linked
+            workflows are roadmap work.</p>
             <h3>Alt means “copy” everywhere</h3>
             <ul>
                 <li>Hold <kbd>ALT</kbd> and drag any <strong>world object</strong> to pull off a duplicate

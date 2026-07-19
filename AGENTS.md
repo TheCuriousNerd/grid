@@ -40,7 +40,8 @@ npm run test:spaces     # World saves, space persistence, layer access policies
 npm run test:components # Component/logic/visual/VFX/model suites
 npm run test:input      # Input controller
 npm run test:profiles   # Profile vault and signed chat
-npm run test:templates  # Object templates
+npm run test:prefabs    # Prefabs and legacy Object Template compatibility
+npm run test:templates  # Compatibility alias for existing automation
 npm run test:modules    # Source module loading, reload rollback, hash pins
 npm run test:addons     # Self-contained server add-on discovery and routing
 npm run test:inventory  # Inventory, module chips, Cyberdeck surfaces
@@ -317,7 +318,7 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Managed widget | `npm run test:widgets`; dock/free drag, movement lock, persistence, UI reload |
 | Help/manual page | `npm run test:help`; links/history/search, owner unload, UI reload, placed-window restore |
 | Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, cleanup |
-| Components/templates/VFX | `npm run test:components` and/or `npm run test:templates`; edit, persist/reload, duplicate, sync, cleanup |
+| Components/Prefabs/VFX | `npm run test:components` and/or `npm run test:prefabs`; edit, persist/reload, duplicate, sync, cleanup |
 | PDF or Electron loading | `npm run build`; packaged/static HTTP path; real image-bearing PDF and fallback |
 | Multiplayer/permissions | At least two isolated profiles; owner and visitor behavior; reconnect/reload |
 | Profiles/identity/chat signing | Create, wrong-password rejection, unlock, switch/lock, password change, backup/import, legacy migration, and signed-message reload |
@@ -329,7 +330,7 @@ The automated smoke suite covers server boot, peer discovery, room broadcast, di
 - PR #23 added runtime hot loading, module contexts, hook ownership, dependency checks, HMR, state carry-over, and fault isolation. New code must follow the hot-reload rules above.
 - PR #24 added the in-space PDF/text viewer, HTTP-served packaged app, bundled PDF runtime assets, placed-window scrolling, and placed-window resize. Do not regress the HTTP origin or CSS3D/window input workarounds.
 - PRs #19-#22 expanded transform history, media playback, Help navigation, and general window scrolling. New interactions should participate in undo/redo, and new panels should use `WindowManager`.
-- PRs #49-#73 added the component runtime, object templates/hierarchy, richer
+- PRs #49-#73 added the component runtime, Prefabs (originally Object Templates)/hierarchy, richer
   media/model/environment/logic components, creator controls, and space/user
   components. Preserve component IDs/versions, asset manifests, owner-aware
   registries, permission-aware commits, and reload-safe runtime reconciliation.

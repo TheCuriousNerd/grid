@@ -203,6 +203,9 @@ test('Help search indexes registered module pages and removes them without stale
         searchText: 'Forecasts for rain and wind'
     }, { owner: 'ext.weather' });
 
+    assert.ok(menu._search('prefab').some((result) => result.page.id === 'inventory'));
+    assert.ok(menu._search('template').some((result) => result.page.id === 'inventory'),
+        'legacy terminology remains searchable during the compatibility window');
     assert.deepEqual(menu._search('forecast').map((result) => result.page.id), [
         'ext.weather:manual'
     ]);

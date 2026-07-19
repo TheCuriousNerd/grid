@@ -316,7 +316,7 @@ remapping flow described later in this section is not implemented.
 | `core.presence` | Colocated avatars and presence updates |
 | `core.files` | File/directory entities, blobs, transfers, media |
 | `core.components` | Object/space component registry and runtime |
-| `core.inventory` | Personal file stash and object templates |
+| `core.inventory` | Personal file stash and Prefabs |
 | `core.voice` | WebRTC calls, VAD, and spatial voice |
 
 ### Providing Alternatives
