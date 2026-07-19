@@ -117,7 +117,13 @@ export class ModuleEntity extends Entity {
         this._statusAccum += deltaTime;
         if (this._statusAccum >= 0.5) {
             this._statusAccum = 0;
-            const state = this.grid?.modules?.getState?.(this.data.moduleId);
+            let state = this.grid?.modules?.getState?.(this.data.moduleId);
+            // A persistently disabled install never loads, so it has no
+            // live state — show it as disabled rather than missing.
+            if (!state &&
+                this.grid?.modules?.getDisabledIds?.().includes(this.data.moduleId)) {
+                state = 'disabled';
+            }
             const color = STATE_COLORS[state] ?? STATE_COLORS.missing;
             if (this._ledColor !== color) {
                 this._ledColor = color;

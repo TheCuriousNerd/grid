@@ -1,4 +1,5 @@
 import { ModuleEntity } from './ModuleEntity.js';
+import { ESSENTIAL_MODULES } from '../../../core/ModuleManager.js';
 import { serializeColor, splitSerializedColor } from '../../../core/color.js';
 import {
     createDataManagerView,
@@ -69,6 +70,11 @@ export class CyberdeckWindow {
         this.grid = grid;
         this.windowManager = windowManager;
         this._moduleErrors = new Map(); // moduleId -> last error message
+        // Live module-row drag (dataTransfer is unreadable during dragover,
+        // so validity checks ride instance state instead).
+        this._modDrag = null;
+        this._refreshDeferred = false; // refresh requested mid-drag
+        this._focusHandle = null; // { id, root }: restore keyboard focus after reorder
     }
 
     init() {
@@ -128,7 +134,8 @@ export class CyberdeckWindow {
 
         // Modules tab live refresh + error capture (bus, auto-cleaned).
         for (const event of ['module:loaded', 'module:unloaded', 'module:reloaded',
-            'module:enabled', 'module:disabled', 'modules:ready']) {
+            'module:enabled', 'module:disabled', 'modules:ready',
+            'modules:order-changed', 'modules:safe-mode']) {
             this.grid.modules.on(event, this._refreshHandler);
         }
         this.grid.modules.on('module:error', ({ id, error, phase }) => {
@@ -155,6 +162,25 @@ export class CyberdeckWindow {
         };
         document.addEventListener('dragover', this._onDocDragOver);
         document.addEventListener('drop', this._onDocDrop);
+
+        // dragend always fires on the drag source (even for cancelled or
+        // world drops) and bubbles here: sweep drag classes and run any
+        // refresh that was deferred while the drag was in flight.
+        this._onDocDragEnd = () => {
+            if (!this._modDrag) return;
+            this._modDrag = null;
+            for (const el of document.querySelectorAll(
+                '.cyb-mod-drag-source, .cyb-mod-drop-hover, .cyb-drop-before, .cyb-drop-after')) {
+                el.classList.remove('cyb-mod-drag-source', 'cyb-mod-drop-hover',
+                    'cyb-drop-before', 'cyb-drop-after');
+                delete el.dataset.dropPosition;
+            }
+            if (this._refreshDeferred) {
+                this._refreshDeferred = false;
+                this._refreshAll();
+            }
+        };
+        document.addEventListener('dragend', this._onDocDragEnd);
     }
 
     // Called from the ui module's onReady: core.entities loads after
@@ -183,6 +209,7 @@ export class CyberdeckWindow {
         }
         document.removeEventListener('dragover', this._onDocDragOver);
         document.removeEventListener('drop', this._onDocDrop);
+        document.removeEventListener('dragend', this._onDocDragEnd);
         document.getElementById('cyberdeck-styles')?.remove();
         removeFileDataStyles();
     }
@@ -335,6 +362,20 @@ export class CyberdeckWindow {
         const schedule = this.grid.ctx?.setTimeout?.bind(this.grid.ctx) || setTimeout;
         schedule(() => {
             this._refreshQueued = false;
+            // Rebuilding the rows mid-drag would destroy the drag source and
+            // cancel the drag (in ANY window — the source may live in a
+            // different deck than the drop target). The doc-level dragend
+            // flushes this deferral. A source that was destroyed mid-drag
+            // never fires dragend, so treat a disconnected source as a dead
+            // drag rather than deferring refreshes forever.
+            if (this._modDrag) {
+                if (this._modDrag.sourceEl?.isConnected === false) {
+                    this._modDrag = null;
+                } else {
+                    this._refreshDeferred = true;
+                    return;
+                }
+            }
             for (const root of document.querySelectorAll('.cyb-root')) {
                 const active = document.activeElement;
                 if (active && root.contains(active) &&
@@ -1210,16 +1251,15 @@ export class CyberdeckWindow {
     // --- Modules tab ---
 
     // Loaded modules from the manager, merged with installed-but-not-loaded
-    // externals from storage (their boot load may have failed).
+    // externals (their boot load may have failed or been disabled), plus
+    // the persisted disable flag and the entry's slot in the load order.
     _moduleRows() {
         const loaded = this.grid.modules.list?.() || [];
         const loadedIds = new Set(loaded.map((m) => m.id));
-        const stored = this.grid.modules.get('core.storage')
-            ?.api?.get?.('installedModules', []) || [];
-        const installed = Array.isArray(stored) ? stored : [];
-        const installedById = new Map(installed
-            .filter((entry) => entry?.id)
-            .map((entry) => [entry.id, entry]));
+        const installed = this.grid.modules.getInstalled?.() || [];
+        const disabledIds = new Set(this.grid.modules.getDisabledIds?.() || []);
+        const installedById = new Map(installed.map((entry) => [entry.id, entry]));
+        const orderIndex = new Map(installed.map((entry, index) => [entry.id, index]));
         const describeInstalled = (entry) => {
             const pinnedCode = entry?.kind === 'code' ||
                 Object.prototype.hasOwnProperty.call(entry || {}, 'code');
@@ -1246,14 +1286,18 @@ export class CyberdeckWindow {
                 source: manifest?.source && manifest.source !== 'inline'
                     ? manifest.source
                     : details.source,
-                installed: !!entry
+                installed: !!entry,
+                orderIndex: orderIndex.has(id) ? orderIndex.get(id) : null,
+                disabledPersistent: disabledIds.has(id)
             };
         });
         for (const entry of installed) {
             if (loadedIds.has(entry.id)) continue;
             rows.push({
                 id: entry.id, state: null, manifest: null,
-                isCore: false, ...describeInstalled(entry), installed: true
+                isCore: false, ...describeInstalled(entry), installed: true,
+                orderIndex: orderIndex.get(entry.id),
+                disabledPersistent: disabledIds.has(entry.id)
             });
         }
         return rows;
@@ -1299,31 +1343,281 @@ export class CyberdeckWindow {
         bar.append(urlInput, installBtn);
         pane.appendChild(bar);
 
-        // Module list: accepts module chips dragged back from the world
-        // (the dataset value declares the accepted entity types).
+        const rows = this._moduleRows();
+        const violations = this.grid.modules.checkInstalledOrder?.() || [];
+        const violationsById = new Map();
+        for (const violation of violations) {
+            if (!violationsById.has(violation.id)) violationsById.set(violation.id, []);
+            violationsById.get(violation.id).push(violation);
+        }
+        // Ordering violations are fixable by the sorter; missing/disabled
+        // dependencies are not — they need an install or an enable.
+        const sortable = violations.some(
+            (violation) => violation.kind === 'dependency' || violation.kind === 'loadAfter');
+
+        // Toolbar: safe mode + auto-sort.
+        const toolbar = document.createElement('div');
+        toolbar.className = 'cyb-mod-toolbar';
+
+        const safeBtn = document.createElement('button');
+        safeBtn.className = 'cyb-btn';
+        safeBtn.textContent = '🛟 Safe mode';
+        safeBtn.title = 'Unload every external module now, skip them all at the next launch, and re-enable every core module';
+        safeBtn.onclick = () => this._confirmSafeMode(safeBtn);
+
+        const sortBtn = document.createElement('button');
+        sortBtn.className = 'cyb-btn' + (sortable ? ' cyb-btn-warn' : '');
+        sortBtn.textContent = '⇅ Auto-sort';
+        sortBtn.title = 'Order external modules so anything they depend on loads first (applies at the next launch)';
+        sortBtn.onclick = () => this._moduleOp(async () => {
+            const result = this.grid.modules.autoSortInstalled();
+            if (result.warnings?.length) {
+                this._notify(`Auto-sort: ${result.warnings[0].message}`, 4000);
+            } else {
+                this._notify(result.changed
+                    ? 'Load order updated — applies at the next launch'
+                    : 'Load order already satisfies every constraint');
+            }
+        });
+
+        toolbar.append(safeBtn, sortBtn);
+        pane.appendChild(toolbar);
+
+        if (violations.length) {
+            const warnbar = document.createElement('div');
+            warnbar.className = 'cyb-mod-warnbar';
+            warnbar.textContent =
+                `⚠ ${violations.length} load-order issue${violations.length === 1 ? '' : 's'}` +
+                (sortable ? ' — Auto-sort fixes ordering problems' : '');
+            warnbar.title = violations.map((violation) => violation.message).join('\n');
+            pane.appendChild(warnbar);
+        }
+
+        // Module list: one scroll container split into sections. It still
+        // accepts module chips dragged back from the world (the dataset
+        // value declares the accepted entity types).
         const list = document.createElement('div');
         list.className = 'cyb-mod-list';
         list.dataset.gridEntityDrop = 'core:module';
         list.addEventListener('grid:entity-drop', (e) => this._onChipDrop(e));
 
-        const rows = this._moduleRows();
-        for (const row of rows) {
-            list.appendChild(this._buildModuleRow(row));
+        // A row is "disabled" when paused right now or flagged to be
+        // skipped at launch; an ACTIVE row with the flag stays in the
+        // enabled section with an "off at launch" badge instead of showing
+        // a running module under Disabled.
+        const isDisabledRow = (row) =>
+            row.state === 'disabled' || (!row.state && row.disabledPersistent);
+        const coreRows = rows.filter((row) => row.isCore && !isDisabledRow(row));
+        const externalRows = rows.filter((row) => !row.isCore && !isDisabledRow(row))
+            .sort((a, b) => (a.orderIndex ?? Infinity) - (b.orderIndex ?? Infinity));
+        const disabledRows = rows.filter(isDisabledRow);
+
+        const sectionTitle = (text, hintText) => {
+            const el = document.createElement('div');
+            el.className = 'cyb-mod-section-title';
+            el.textContent = text;
+            if (hintText) el.title = hintText;
+            return el;
+        };
+
+        list.appendChild(sectionTitle('Core',
+            'Core load order is fixed by the engine and cannot be changed.'));
+        const coreSection = document.createElement('div');
+        coreSection.className = 'cyb-mod-core';
+        for (const row of coreRows) {
+            coreSection.appendChild(this._buildModuleRow(row, {
+                section: 'core',
+                violations: violationsById.get(row.id)
+            }));
         }
+        list.appendChild(coreSection);
+
+        list.appendChild(sectionTitle('External — load order',
+            'Drag rows (or focus ⠿ and use Arrow Up/Down) to reorder; the order applies at the next launch.'));
+        const externalSection = document.createElement('div');
+        externalSection.className = 'cyb-mod-externals';
+        // Visible orderable sequence: keyboard reorder swaps against THESE
+        // neighbors (the full installed array may hold hidden disabled
+        // entries between them).
+        const orderableIds = externalRows.filter((row) => row.installed).map((row) => row.id);
+        const rootEl = pane.closest?.('.cyb-root') || null;
+        for (const row of externalRows) {
+            externalSection.appendChild(this._buildModuleRow(row, {
+                section: 'external',
+                orderable: row.installed,
+                orderableIds,
+                root: rootEl,
+                violations: violationsById.get(row.id)
+            }));
+        }
+        if (!externalRows.length) {
+            externalSection.appendChild(this._sectionEmpty('No external modules enabled.'));
+        }
+        this._makeEnabledDropTarget(externalSection);
+        list.appendChild(externalSection);
+
+        list.appendChild(sectionTitle('Disabled',
+            'Disabled external modules are skipped at launch; disabled core modules load paused. Essential core modules cannot be disabled persistently.'));
+        const disabledSection = document.createElement('div');
+        disabledSection.className = 'cyb-mod-disabled';
+        for (const row of disabledRows) {
+            disabledSection.appendChild(this._buildModuleRow(row, {
+                section: 'disabled',
+                violations: violationsById.get(row.id)
+            }));
+        }
+        if (!disabledRows.length) {
+            disabledSection.appendChild(this._sectionEmpty('Drag a module here to disable it.'));
+        }
+        this._makeDisabledDropTarget(disabledSection);
+        list.appendChild(disabledSection);
+
         pane.appendChild(list);
 
         const hint = document.createElement('div');
         hint.className = 'cyb-hint';
-        hint.textContent = `${rows.length} modules · drag one into the space to inspect it as an object; drag the chip back here to reclaim it.`;
+        hint.textContent = `${rows.length} modules · order and disables apply at the next launch · drag a row into the space to inspect it as an object.`;
         pane.appendChild(hint);
     }
 
-    _buildModuleRow(row) {
+    _sectionEmpty(text) {
+        const el = document.createElement('div');
+        el.className = 'cyb-mod-empty';
+        el.textContent = text;
+        return el;
+    }
+
+    _installedIds() {
+        return (this.grid.modules.getInstalled?.() || []).map((entry) => entry.id);
+    }
+
+    _moveInstalledToEnd(id) {
+        const all = this._installedIds();
+        if (!all.includes(id)) return;
+        const ids = all.filter((other) => other !== id);
+        ids.push(id);
+        this._moduleOp(() => this.grid.modules.setInstalledOrder(ids));
+    }
+
+    _moveInstalledNextTo(id, targetId, after) {
+        const all = this._installedIds();
+        if (!all.includes(id) || !all.includes(targetId) || id === targetId) return;
+        const ids = all.filter((other) => other !== id);
+        ids.splice(ids.indexOf(targetId) + (after ? 1 : 0), 0, id);
+        this._moduleOp(() => this.grid.modules.setInstalledOrder(ids));
+    }
+
+    _clearModDropIndicators() {
+        for (const el of document.querySelectorAll('.cyb-drop-before, .cyb-drop-after')) {
+            el.classList.remove('cyb-drop-before', 'cyb-drop-after');
+            delete el.dataset.dropPosition;
+        }
+    }
+
+    // The enabled-externals background accepts a disabled row (enable it)
+    // or an orderable row (move it to the end of the load order). Drops on
+    // the rows themselves are handled by the rows (reorder targets).
+    _makeEnabledDropTarget(section) {
+        const accepts = (drag) => !!drag &&
+            (drag.fromDisabled || (drag.orderable && !drag.isCore));
+        // Only yield to rows that actually handle drops themselves —
+        // non-orderable rows fall through to the section behavior instead
+        // of becoming dead-zones with a valid-drop cursor.
+        section.addEventListener('dragover', (e) => {
+            if (!e.dataTransfer?.types?.includes(MODULE_MIME)) return;
+            if (e.target?.closest?.('.cyb-mod-row-orderable')) return;
+            if (!accepts(this._modDrag)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'move';
+            section.classList.add('cyb-mod-drop-hover');
+        });
+        section.addEventListener('dragleave', (e) => {
+            if (e.relatedTarget && section.contains(e.relatedTarget)) return;
+            section.classList.remove('cyb-mod-drop-hover');
+        });
+        section.addEventListener('drop', (e) => {
+            if (!e.dataTransfer?.types?.includes(MODULE_MIME)) return;
+            if (e.target?.closest?.('.cyb-mod-row-orderable')) return;
+            const drag = this._modDrag;
+            if (!accepts(drag)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            section.classList.remove('cyb-mod-drop-hover');
+            if (drag.fromDisabled) {
+                this._moduleOp(() => this.grid.modules.enableInstalled(drag.id));
+            } else {
+                this._moveInstalledToEnd(drag.id);
+            }
+        });
+    }
+
+    // The disabled section accepts any enabled, non-essential row — drops
+    // directly on its rows included (they are not reorder targets).
+    _makeDisabledDropTarget(section) {
+        const accepts = (drag) => !!drag && !drag.fromDisabled && !drag.isEssential;
+        section.addEventListener('dragover', (e) => {
+            if (!e.dataTransfer?.types?.includes(MODULE_MIME)) return;
+            if (!accepts(this._modDrag)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            e.dataTransfer.dropEffect = 'move';
+            section.classList.add('cyb-mod-drop-hover');
+        });
+        section.addEventListener('dragleave', (e) => {
+            if (e.relatedTarget && section.contains(e.relatedTarget)) return;
+            section.classList.remove('cyb-mod-drop-hover');
+        });
+        section.addEventListener('drop', (e) => {
+            if (!e.dataTransfer?.types?.includes(MODULE_MIME)) return;
+            const drag = this._modDrag;
+            if (!accepts(drag)) return;
+            e.preventDefault();
+            e.stopPropagation();
+            section.classList.remove('cyb-mod-drop-hover');
+            this._moduleOp(async () => {
+                await this.grid.modules.setEnabled(drag.id, false, { persist: true });
+                this._notify(`${drag.id} disabled — ${drag.isCore
+                    ? 'loads paused at the next launch'
+                    : 'skipped at the next launch'}`);
+            });
+        });
+    }
+
+    _confirmSafeMode(btn) {
+        const externals = this._moduleRows().filter((row) => !row.isCore);
+        const rect = btn.getBoundingClientRect();
+        this.grid.modules.get('core.ui')?.api?.showContextMenu?.(rect.left, rect.bottom + 4, [
+            {
+                label: `Safe mode: disable all ${externals.length} external module${externals.length === 1 ? '' : 's'}, run core only`,
+                icon: '⚠️',
+                action: () => this._moduleOp(async () => {
+                    const result = await this.grid.modules.enterSafeMode();
+                    if (result.alreadyRunning) {
+                        this._notify('Safe mode is already in progress');
+                        return;
+                    }
+                    const failed = result.failures?.length
+                        ? ` (${result.failures.length} failed to unload — see console)`
+                        : '';
+                    this._notify(
+                        `Safe mode: ${result.unloaded.length} unloaded, ` +
+                        `${result.disabledPersisted.length} skipped at next launch, ` +
+                        `${result.reenabled.length} core re-enabled${failed}`, 5000);
+                })
+            }
+        ]);
+    }
+
+    _buildModuleRow(row, options = {}) {
         const el = document.createElement('div');
         el.className = 'cyb-mod-row';
         el.draggable = true;
 
         el.addEventListener('dragstart', (e) => {
+            // Sweep any stale drag record (a source destroyed mid-drag never
+            // fires dragend) before starting a new one.
+            this._onDocDragEnd?.();
             e.dataTransfer.setData(MODULE_MIME, JSON.stringify({
                 moduleId: row.id,
                 moduleType: row.isCore ? 'core' : 'user',
@@ -1332,8 +1626,69 @@ export class CyberdeckWindow {
                 integrity: row.integrity || null,
                 artifact: row.artifact || null
             }));
-            e.dataTransfer.effectAllowed = 'copy';
+            // copyMove: copy for world chip drops, move for the internal
+            // section/reorder targets ('copy' alone makes Chromium treat a
+            // 'move' drop target as invalid and never fire its drop).
+            e.dataTransfer.effectAllowed = 'copyMove';
+            this._modDrag = {
+                id: row.id,
+                isCore: row.isCore,
+                isEssential: ESSENTIAL_MODULES.includes(row.id),
+                fromDisabled: options.section === 'disabled',
+                orderable: !!options.orderable,
+                installed: !!row.installed,
+                sourceEl: el
+            };
+            // Class change in place — re-rendering here would remove the
+            // dragged node and cancel the drag.
+            el.classList.add('cyb-mod-drag-source');
         });
+
+        if (options.orderable) {
+            // Marks the row as a drop-handling target: the section
+            // background only yields to rows carrying this class, so
+            // non-orderable rows are not silent dead-zones.
+            el.classList.add('cyb-mod-row-orderable');
+            // The row doubles as a reorder target (midpoint decides
+            // before/after); a drag from the Disabled section dropped on a
+            // row simply enables it.
+            el.addEventListener('dragover', (e) => {
+                if (!e.dataTransfer?.types?.includes(MODULE_MIME)) return;
+                const drag = this._modDrag;
+                if (!drag || drag.id === row.id) return;
+                const reorder = drag.orderable && !drag.fromDisabled;
+                if (!reorder && !drag.fromDisabled) return;
+                e.preventDefault();
+                e.stopPropagation();
+                e.dataTransfer.dropEffect = 'move';
+                if (reorder) {
+                    const rect = el.getBoundingClientRect();
+                    const after = e.clientY >= rect.top + rect.height / 2;
+                    this._clearModDropIndicators();
+                    el.classList.add(after ? 'cyb-drop-after' : 'cyb-drop-before');
+                    el.dataset.dropPosition = after ? 'after' : 'before';
+                }
+            });
+            el.addEventListener('dragleave', (e) => {
+                if (e.relatedTarget && el.contains(e.relatedTarget)) return;
+                el.classList.remove('cyb-drop-before', 'cyb-drop-after');
+                delete el.dataset.dropPosition;
+            });
+            el.addEventListener('drop', (e) => {
+                if (!e.dataTransfer?.types?.includes(MODULE_MIME)) return;
+                const drag = this._modDrag;
+                if (!drag || drag.id === row.id) return;
+                e.preventDefault();
+                e.stopPropagation();
+                if (drag.fromDisabled) {
+                    this._moduleOp(() => this.grid.modules.enableInstalled(drag.id));
+                } else if (drag.orderable) {
+                    const after = el.dataset.dropPosition === 'after';
+                    this._moveInstalledNextTo(drag.id, row.id, after);
+                }
+                this._clearModDropIndicators();
+            });
+        }
 
         const meta = MODULE_STATE_META[row.state] || MODULE_STATE_META.missing;
         const dot = document.createElement('span');
@@ -1368,6 +1723,23 @@ export class CyberdeckWindow {
             version.textContent = `v${row.manifest.version}`;
             nameLine.appendChild(version);
         }
+        if (row.state === 'active' && row.disabledPersistent) {
+            const badge = document.createElement('span');
+            badge.className = 'cyb-mod-badge cyb-mod-badge-warn';
+            badge.textContent = 'off at launch';
+            badge.title = 'Running now, but flagged disabled — it will not load at the next launch. Enable it to clear the flag.';
+            nameLine.appendChild(badge);
+        }
+        if (options.violations?.length) {
+            const severe = options.violations.some(
+                (violation) => violation.kind === 'missing-dependency');
+            const badge = document.createElement('span');
+            badge.className = 'cyb-mod-badge ' +
+                (severe ? 'cyb-mod-badge-error' : 'cyb-mod-badge-warn');
+            badge.textContent = '⚠ order';
+            badge.title = options.violations.map((violation) => violation.message).join('\n');
+            nameLine.appendChild(badge);
+        }
 
         const sub = document.createElement('div');
         sub.className = 'cyb-mod-sub';
@@ -1376,6 +1748,17 @@ export class CyberdeckWindow {
             sub.textContent = `⚠ ${error}`;
             sub.classList.add('cyb-mod-error');
             sub.title = error;
+        } else if (row.state === 'disabled') {
+            // Same section, different durability — say which one this is.
+            // (A disabled core module still loads at boot, just paused;
+            // only externals are skipped outright.)
+            sub.textContent = row.disabledPersistent
+                ? (row.isCore
+                    ? 'disabled — paused at next launch'
+                    : 'disabled — skipped at next launch')
+                : 'paused (this session only)';
+        } else if (!row.state && row.disabledPersistent) {
+            sub.textContent = 'disabled — not loaded';
         } else {
             sub.textContent = meta.label;
         }
@@ -1397,35 +1780,60 @@ export class CyberdeckWindow {
             return btn;
         };
 
+        const isEssential = ESSENTIAL_MODULES.includes(row.id);
         if (row.state === 'active' || row.state === 'disabled') {
-            actions.appendChild(actionBtn(
-                row.state === 'active' ? '⏸' : '▶',
-                row.state === 'active' ? 'Disable (pause updates)' : 'Enable',
-                () => this._moduleOp(() =>
-                    this.grid.modules.setEnabled(row.id, row.state !== 'active'))
-            ));
+            if (row.state === 'active') {
+                if (row.disabledPersistent) {
+                    // The 'off at launch' badge says "enable to clear the
+                    // flag" — give the row the affordance to do exactly that.
+                    actions.appendChild(actionBtn('▶', 'Keep at launch (clear the disable flag)',
+                        () => this._moduleOp(() =>
+                            this.grid.modules.setEnabled(row.id, true, { persist: true }))));
+                }
+                actions.appendChild(actionBtn('⏸',
+                    isEssential
+                        ? 'Pause until restart (essential — cannot be disabled persistently)'
+                        : row.isCore
+                            ? 'Disable (loads paused at the next launch)'
+                            : 'Disable (skipped at the next launch)',
+                    () => this._moduleOp(() => isEssential
+                        ? this.grid.modules.setEnabled(row.id, false)
+                        : this.grid.modules.setEnabled(row.id, false, { persist: true }))));
+            } else {
+                actions.appendChild(actionBtn('▶', 'Enable',
+                    () => this._moduleOp(() => this.grid.modules.enableInstalled(row.id))));
+            }
             actions.appendChild(actionBtn('↺', 'Reload (hot swap)', (btn) => {
                 btn.disabled = true;
-                this._moduleOp(() => row.installKind === 'code' && row.code
-                    ? this.grid.modules.reloadFromCode(row.code, {
-                        id: row.id,
-                        integrity: row.integrity,
-                        externalOnly: true
-                    })
-                    : this.grid.modules.reloadModule(row.id));
+                this._moduleOp(async () => {
+                    if (row.installKind === 'code' && row.code) {
+                        await this.grid.modules.reloadFromCode(row.code, {
+                            id: row.id,
+                            integrity: row.integrity,
+                            externalOnly: true
+                        });
+                    } else {
+                        await this.grid.modules.reloadModule(row.id);
+                    }
+                    // A reload lands the module ACTIVE; clear a disable flag
+                    // so the row cannot claim one thing and boot another.
+                    if (row.disabledPersistent) {
+                        await this.grid.modules.setEnabled(row.id, true, { persist: true });
+                    }
+                });
             }));
-        } else if (!row.state && (
+        } else if (!row.state && row.installed && (
             (row.installKind === 'code' && row.code) ||
             (row.installKind !== 'code' && row.source)
         )) {
-            actions.appendChild(actionBtn('▶', 'Load now', () =>
-                this._moduleOp(() => row.installKind === 'code' && row.code
-                    ? this.grid.modules.loadOrReloadFromCode(row.code, {
-                        id: row.id,
-                        integrity: row.integrity,
-                        externalOnly: true
-                    })
-                    : this.grid.modules.loadFromURL(row.source, { id: row.id }))));
+            // Route through enableInstalled for every installed record: it
+            // clears a disable flag, keeps the stamp fresh, and — unlike a
+            // direct loadOrReloadFromCode — always verifies the sha256 pin
+            // via _loadInstalledEntry (a record missing its pin must fail
+            // closed, not get a fresh pin computed).
+            actions.appendChild(actionBtn('▶',
+                row.disabledPersistent ? 'Enable and load now' : 'Load now',
+                () => this._moduleOp(() => this.grid.modules.enableInstalled(row.id))));
         }
 
         if (!row.isCore) {
@@ -1445,7 +1853,41 @@ export class CyberdeckWindow {
             }));
         }
 
-        el.append(dot, main, actions);
+        if (options.orderable) {
+            // Focusable handle: the keyboard path for reordering (also the
+            // only path in a placed window whose list cannot auto-scroll
+            // mid-drag).
+            const handle = document.createElement('button');
+            handle.type = 'button';
+            handle.className = 'cyb-mod-handle';
+            handle.textContent = '⠿';
+            handle.title = 'Load order: drag the row, or focus this and use Arrow Up/Down';
+            handle.setAttribute('aria-label', `Load order for ${row.id}`);
+            handle.addEventListener('keydown', (e) => {
+                if (!['ArrowUp', 'ArrowDown'].includes(e.key)) return;
+                e.preventDefault();
+                e.stopPropagation();
+                // Move relative to the VISIBLE neighbor — swapping raw
+                // installed-array indices would trade places with hidden
+                // disabled entries and look like a dead keypress.
+                const visible = options.orderableIds || [];
+                const index = visible.indexOf(row.id);
+                const neighbor = e.key === 'ArrowUp'
+                    ? visible[index - 1] : visible[index + 1];
+                if (index === -1 || !neighbor) return;
+                this._focusHandle = { id: row.id, root: options.root || null };
+                this._moveInstalledNextTo(row.id, neighbor, e.key === 'ArrowDown');
+            });
+            if (this._focusHandle?.id === row.id &&
+                (!this._focusHandle.root || !options.root ||
+                    this._focusHandle.root === options.root)) {
+                this._focusHandle = null;
+                queueMicrotask(() => handle.focus());
+            }
+            el.append(handle, dot, main, actions);
+        } else {
+            el.append(dot, main, actions);
+        }
         return el;
     }
 
@@ -2061,6 +2503,83 @@ export class CyberdeckWindow {
                 display: flex;
                 gap: 4px;
                 flex-shrink: 0;
+            }
+            .cyb-mod-toolbar {
+                display: flex;
+                gap: 6px;
+                flex-shrink: 0;
+                margin-bottom: 8px;
+            }
+            .cyb-btn-warn {
+                border-color: rgba(245,158,11,0.55);
+                color: #fbbf24;
+            }
+            .cyb-mod-warnbar {
+                flex-shrink: 0;
+                font-size: 11px;
+                color: #fbbf24;
+                background: rgba(245,158,11,0.08);
+                border: 1px solid rgba(245,158,11,0.25);
+                border-radius: 6px;
+                padding: 6px 8px;
+                margin-bottom: 8px;
+            }
+            .cyb-mod-section-title {
+                font-size: 10px;
+                font-weight: 700;
+                text-transform: uppercase;
+                letter-spacing: 0.08em;
+                color: rgba(255,255,255,0.45);
+                margin: 8px 2px 2px;
+                flex-shrink: 0;
+            }
+            .cyb-mod-core, .cyb-mod-externals, .cyb-mod-disabled {
+                display: flex;
+                flex-direction: column;
+                gap: 3px;
+                border-radius: 8px;
+                padding: 2px;
+                border: 1px dashed transparent;
+                min-height: 30px;
+                /* The outer .cyb-mod-list scrolls; sections must never be
+                   flex-squeezed or their rows overflow onto later sections. */
+                flex-shrink: 0;
+            }
+            .cyb-mod-row { flex-shrink: 0; }
+            .cyb-mod-disabled { border-color: rgba(255,255,255,0.08); }
+            .cyb-mod-drop-hover {
+                border-color: rgba(99,102,241,0.6);
+                background: rgba(99,102,241,0.08);
+            }
+            .cyb-mod-empty {
+                font-size: 11px;
+                color: rgba(255,255,255,0.35);
+                padding: 6px 8px;
+            }
+            .cyb-mod-drag-source { opacity: 0.5; }
+            .cyb-mod-row.cyb-drop-before { box-shadow: inset 0 3px 0 #818cf8; }
+            .cyb-mod-row.cyb-drop-after { box-shadow: inset 0 -3px 0 #818cf8; }
+            .cyb-mod-handle {
+                background: none;
+                border: none;
+                color: rgba(255,255,255,0.4);
+                cursor: grab;
+                font-size: 12px;
+                padding: 2px 2px 2px 0;
+                flex-shrink: 0;
+            }
+            .cyb-mod-handle:focus-visible {
+                outline: 1px solid #6366f1;
+                border-radius: 4px;
+                color: #fff;
+            }
+            .cyb-mod-badge-warn {
+                background: rgba(245,158,11,0.15);
+                color: #fbbf24;
+            }
+            .cyb-mod-badge-error {
+                background: rgba(239,68,68,0.15);
+                color: #fca5a5;
             }
         `;
         document.head.appendChild(style);
