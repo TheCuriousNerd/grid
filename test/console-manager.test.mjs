@@ -417,13 +417,16 @@ test('help lists commands by category and resolves detailed alias help', async (
     assert.deepEqual(manager.entries.map((entry) => entry.message), [
         'mod: Manage modules at runtime',
         '  Category: Modules',
-        '  Usage: mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id>',
+        '  Usage: mod list | install <url> | uninstall <id> | load <url> | unload <id> | reload <id> | enable <id> | disable <id> | order | sort | safemode',
         '  Aliases: module, modules',
         '  Examples:',
         '    mod list (alias: mod ls)',
         '    mod remove ext.hello-grid',
         '    mod reload core.ui',
-        '    module disable core.presence'
+        '    module disable core.presence',
+        '    mod order (load order + warnings)',
+        '    mod sort (auto-sort load order)',
+        '    mod safemode (core modules only)'
     ]);
 
     manager.entries = [];
@@ -476,6 +479,133 @@ test('default aliases and mod subcommand aliases are case-insensitive and valida
     await manager.executeCommand('mod unknown');
     assert.equal(manager.entries.at(-2).message, "Unknown mod subcommand: 'unknown'.");
     assert.deepEqual(calls, [['list'], ['uninstall', 'ext.example']]);
+});
+
+test('mod order prints the installed load order with violation warnings', async () => {
+    const calls = [];
+    const modules = {
+        get() {
+            return null;
+        },
+        getInstalled() {
+            calls.push(['getInstalled']);
+            return [{ id: 'ext.first' }, { id: 'ext.second' }];
+        },
+        checkInstalledOrder() {
+            calls.push(['checkInstalledOrder']);
+            return [{ id: 'ext.second', message: "ext.second must load after 'ext.missing'" }];
+        },
+        getDisabledIds() {
+            calls.push(['getDisabledIds']);
+            return [];
+        }
+    };
+    const manager = new ConsoleManager({ modules });
+    manager._restoreState();
+    manager._registerDefaultCommands();
+
+    await manager.executeCommand('mod order');
+    assert.deepEqual(manager.entries.map((entry) => entry.message), [
+        '  1. ext.first',
+        '  2. ext.second',
+        "     ⚠ ext.second must load after 'ext.missing'",
+        'External load order applies at the next launch.'
+    ]);
+    assert.equal(manager.entries[2].level, 'warn');
+    assert.deepEqual(calls, [['getInstalled'], ['checkInstalledOrder'], ['getDisabledIds']]);
+});
+
+test('mod sort reports the new load order and rejects extra arguments', async () => {
+    const calls = [];
+    const modules = {
+        get() {
+            return null;
+        },
+        autoSortInstalled() {
+            calls.push(['autoSortInstalled']);
+            return { order: ['ext.second', 'ext.first'], changed: true, warnings: [] };
+        }
+    };
+    const manager = new ConsoleManager({ modules });
+    manager._restoreState();
+    manager._registerDefaultCommands();
+
+    await manager.executeCommand('mod sort extra');
+    assert.equal(manager.entries.at(-1).message, 'Usage: mod sort');
+    assert.deepEqual(calls, []);
+
+    await manager.executeCommand('mod sort');
+    assert.equal(
+        manager.entries.at(-1).message,
+        'Load order updated (applies at the next launch): ext.second -> ext.first'
+    );
+    assert.deepEqual(calls, [['autoSortInstalled']]);
+});
+
+test('mod safemode enters safe mode, summarizes the result, and rejects extra arguments', async () => {
+    const calls = [];
+    const modules = {
+        get() {
+            return null;
+        },
+        async enterSafeMode() {
+            calls.push(['enterSafeMode']);
+            return { disabledPersisted: ['ext.a'], unloaded: ['ext.a'], reenabled: [], failures: [] };
+        }
+    };
+    const manager = new ConsoleManager({ modules });
+    manager._restoreState();
+    manager._registerDefaultCommands();
+
+    await manager.executeCommand('mod safemode extra');
+    assert.equal(manager.entries.at(-1).message, 'Usage: mod safemode');
+    assert.deepEqual(calls, []);
+
+    await manager.executeCommand('mod safemode');
+    assert.deepEqual(manager.entries.slice(-2).map((entry) => entry.message), [
+        'Safe mode: 1 installed module(s) disabled for the next launch',
+        '  unloaded now: ext.a'
+    ]);
+    assert.deepEqual(calls, [['enterSafeMode']]);
+});
+
+test('mod enable and disable persist for external modules but never persist essential cores', async () => {
+    const calls = [];
+    const modules = {
+        get() {
+            return null;
+        },
+        async enableInstalled(...args) {
+            calls.push(['enableInstalled', ...args]);
+        },
+        async setEnabled(...args) {
+            calls.push(['setEnabled', ...args]);
+        }
+    };
+    const manager = new ConsoleManager({ modules });
+    manager._restoreState();
+    manager._registerDefaultCommands();
+
+    await manager.executeCommand('mod enable ext.x');
+    assert.equal(manager.entries.at(-1).message, 'Enabled ext.x');
+
+    await manager.executeCommand('mod disable ext.x');
+    assert.equal(
+        manager.entries.at(-1).message,
+        'Disabled ext.x — it will be skipped at the next launch'
+    );
+
+    await manager.executeCommand('mod disable core.ui');
+    assert.equal(
+        manager.entries.at(-1).message,
+        'Paused core.ui until restart (essential core module; not persisted)'
+    );
+
+    assert.deepEqual(calls, [
+        ['enableInstalled', 'ext.x'],
+        ['setEnabled', 'ext.x', false, { persist: true }],
+        ['setEnabled', 'core.ui', false]
+    ]);
 });
 
 test('Tab completes or suggests registered first-token command names and aliases', () => {

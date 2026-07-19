@@ -166,6 +166,8 @@ Every new or changed module must survive its own reload and reloads of its depen
 
 The manager serializes lifecycle work at frame boundaries, rolls back failed reloads, validates manifest dependencies, and disables a module after five consecutive `onUpdate` failures. Lifecycle events include `module:loaded`, `module:before-unload`, `module:unloaded`, `module:reloaded`, `module:enabled`, `module:disabled`, `module:error`, and `modules:ready`.
 
+Disables persist (storage key `disabledModules`): a disabled external is skipped at boot without being evaluated, a disabled core module loads then pauses, and essential modules (`core.storage`, `core.crypto`, `core.console`, `core.users`, `core.input`, `core.scene`, `core.ui`) can only be paused for the session. External load order is user-controllable (Cyberdeck drag/keyboard reorder, `setInstalledOrder`) and auto-sorted against manifest `dependencies`/`loadAfter`, and safe mode — the Cyberdeck button, `mod safemode`, or the session-only `?safeMode=1` boot parameter — recovers a core-only state. See `docs/HOT_RELOAD.md`.
+
 Core hook points currently include the `module:load` filter and `entity:spawn` filter. Hooks can transform a value or veto with `null`.
 
 Use the in-game console (backquote) to test lifecycle behavior:
@@ -177,6 +179,7 @@ mod reload core.ui
 mod disable core.presence
 mod enable core.presence
 mod unload ext.hello-grid
+mod safemode
 ```
 
 Before shipping module changes, reload the changed module twice and reload `core.network`, `core.ui`, `core.scene`, and `core.entities`. Look for duplicated DOM, handlers, commands, entities, and stale references. Then confirm disable/enable and a real unload clean up correctly.

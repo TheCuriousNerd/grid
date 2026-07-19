@@ -17,6 +17,30 @@ const MAX_CONSECUTIVE_UPDATE_ERRORS = 5;
 // Storage key for user-installed (external) modules.
 const INSTALLED_KEY = 'installedModules';
 
+// Storage key for module ids the user has persistently disabled. Disabled
+// externals are skipped (never evaluated) at boot; disabled core modules
+// load — core order is required — and are paused after startup.
+const DISABLED_KEY = 'disabledModules';
+
+// Modules whose persistent disable could strand the user with no way to
+// undo it (no storage, no input, no console, no Cyberdeck). Runtime
+// disable of these stays possible — a restart recovers — but the disable
+// is never persisted.
+export const ESSENTIAL_MODULES = Object.freeze([
+    'core.storage', 'core.crypto', 'core.console', 'core.users',
+    'core.input', 'core.scene', 'core.ui',
+]);
+
+// `?safeMode=1` (any value except '0') requests a session-only safe boot:
+// the Engine skips installed externals AND persisted disables, mutating
+// nothing. Kept here so the decision is unit-testable without pulling in
+// the Engine's module imports.
+export function isSafeBoot(search) {
+    if (typeof search !== 'string' || !search) return false;
+    const params = new URLSearchParams(search);
+    return params.has('safeMode') && params.get('safeMode') !== '0';
+}
+
 // Persisted source modules are content-pinned. The integrity value is kept
 // deliberately simple (algorithm + lowercase hex) so it can be displayed on
 // module chips and compared without another encoding layer.
@@ -68,6 +92,10 @@ export class ModuleManager {
         this._afterUpdateQueue = [];
         this._drain = Promise.resolve(); // serializes deferred lifecycle ops
         this._updateErrorCounts = new Map(); // id -> consecutive error count
+        // Bumped by every safe-mode run so async loads that were already in
+        // flight when the user hit the reset can tell and neutralize
+        // themselves instead of escaping it.
+        this._safeModeEpoch = 0;
     }
 
     async loadModule(id, moduleDef, manifest = {}, options = {}) {
@@ -275,6 +303,9 @@ export class ModuleManager {
                 throw new Error(`Reload of '${id}' vetoed by a module:load hook`);
             }
             this.emit('module:reloaded', { id });
+            // A reload can change the manifest's ordering metadata; keep
+            // the install record's stamp in sync (no-op when not installed).
+            this._refreshInstalledStamp(id);
             return module;
         } catch (e) {
             console.error(`[Modules] Reload of '${id}' failed, restoring previous version:`, e);
@@ -291,13 +322,50 @@ export class ModuleManager {
 
     // Pause/resume a module without unloading it. Disabled modules keep
     // their registrations but stop receiving onUpdate.
-    async setEnabled(id, enabled) {
+    //
+    // With { persist: true } the choice also survives restarts via the
+    // disabledModules key: a disabled external is skipped (never evaluated)
+    // at the next boot, a disabled core module is paused after startup.
+    // The write happens before the runtime flip, so a failed write leaves
+    // both worlds unchanged. Auto-disable after update errors deliberately
+    // stays non-persistent — a transient fault should not follow the user
+    // across restarts.
+    async setEnabled(id, enabled, options = {}) {
         const module = this.modules.get(id);
-        if (!module) {
+        let flagChanged = false;
+        if (options.persist) {
+            if (!enabled && ESSENTIAL_MODULES.includes(id)) {
+                throw new Error(
+                    `'${id}' is essential and cannot be disabled persistently (disable without persist to pause it until restart)`
+                );
+            }
+            // Not loaded: legal only for ids Grid actually knows — an
+            // installed external (e.g. one whose boot load failed; flagging
+            // it stops the retry loop) — since flagging an arbitrary id
+            // would just grow the list with typos.
+            if (!module && !this._installedEntries().some((entry) => entry.id === id)) {
+                throw new Error(`Module '${id}' is not loaded or installed`);
+            }
+            flagChanged = this._persistDisabled(id, !enabled);
+        } else if (!module) {
             throw new Error(`Module '${id}' is not loaded`);
+        }
+        if (!module) {
+            // Flag-only change for a not-loaded install; tell the UI.
+            this.emit(enabled ? 'module:enabled' : 'module:disabled', { id, persisted: true });
+            return;
         }
         const state = this.states.get(id);
         const scopedGrid = this.scopedGrids.get(id);
+
+        // No runtime transition below (module already in the requested
+        // state, or paused by auto-disable): the flag still moved, and the
+        // UI must hear about it or rows keep showing the stale durability.
+        if (flagChanged &&
+            !(enabled && state === DISABLED) && !(!enabled && state === ACTIVE)) {
+            this.emit(enabled ? 'module:enabled' : 'module:disabled', { id, persisted: true });
+            return;
+        }
 
         if (enabled && state === DISABLED) {
             this.states.set(id, ACTIVE);
@@ -317,6 +385,154 @@ export class ModuleManager {
             }
             this.emit('module:disabled', { id });
         }
+    }
+
+    // --- Persistent disable and safe mode ---
+
+    // Ids the user disabled persistently (core or external).
+    getDisabledIds() {
+        const stored = this.get('core.storage')?.api?.get?.(DISABLED_KEY, []) || [];
+        return Array.isArray(stored)
+            ? stored.filter((id) => typeof id === 'string')
+            : [];
+    }
+
+    // Returns true when the list actually changed.
+    _persistDisabled(id, disabled) {
+        const storage = this.get('core.storage');
+        if (!storage?.api?.set) {
+            throw new Error('Cannot persist module state: storage is unavailable');
+        }
+        const current = this.getDisabledIds();
+        if (disabled === current.includes(id)) return false;
+        const next = disabled ? [...current, id] : current.filter((other) => other !== id);
+        if (storage.api.set(DISABLED_KEY, next) === false) {
+            throw new Error('Could not persist the module disable list');
+        }
+        return true;
+    }
+
+    // Pause loaded modules the user disabled in a previous session. The
+    // Engine calls this after ready() so a disabled module goes through
+    // the same lifecycle a runtime disable produces (load, ready, pause);
+    // disabled externals never load at all (see loadInstalled).
+    async applyPersistedDisabled() {
+        for (const id of this.getDisabledIds()) {
+            if (!this.modules.has(id)) continue;
+            try {
+                await this.setEnabled(id, false);
+            } catch (e) {
+                console.error(`[Modules] Could not apply persisted disable of '${id}':`, e);
+            }
+        }
+    }
+
+    // Enable by id regardless of load state: clears the persisted disable
+    // flag and, for an installed-but-not-loaded external, loads it now.
+    async enableInstalled(id) {
+        if (this.modules.has(id)) {
+            return this.setEnabled(id, true, { persist: true });
+        }
+        const entry = this._installedEntries().find((item) => item.id === id);
+        if (!entry) {
+            throw new Error(`Module '${id}' is not loaded or installed`);
+        }
+        const epoch = this._safeModeEpoch;
+        this._persistDisabled(id, false);
+        let module;
+        try {
+            module = await this._loadInstalledEntry(entry);
+        } catch (e) {
+            // The flag existed to stop this exact boot retry loop; a failed
+            // enable must not leave it cleared.
+            try { this._persistDisabled(id, true); } catch (_) { /* original error wins */ }
+            throw e;
+        }
+        if (epoch !== this._safeModeEpoch) {
+            // Safe mode ran while the load was in flight; honor the reset.
+            if (this.modules.has(id)) {
+                await this.unloadModule(id, { force: true }).catch(() => {});
+            }
+            try { this._persistDisabled(id, true); } catch (_) { /* best effort */ }
+            throw new Error(`Safe mode was activated while enabling '${id}'; it stays disabled`);
+        }
+        this._refreshInstalledStamp(id);
+        return module;
+    }
+
+    // One-click reset: persist a clean state FIRST (every installed
+    // external disabled, no core module disabled), then unload all loaded
+    // non-core modules and re-enable any paused core modules. Persist-
+    // first is the load-bearing property — kill the page at any point
+    // after the write and the next boot still comes up core-only.
+    async enterSafeMode() {
+        if (this._safeModePromise) {
+            // Never hand the in-flight promise to a second caller: a module
+            // whose onUnload (driven by this very run) awaited it would
+            // deadlock safe mode forever. Report "in progress" immediately —
+            // the persist already happened, which is the guarantee.
+            return {
+                alreadyRunning: true,
+                disabledPersisted: [], unloaded: [], reenabled: [], failures: [],
+            };
+        }
+        this._safeModePromise = this._enterSafeMode();
+        try {
+            return await this._safeModePromise;
+        } finally {
+            this._safeModePromise = null;
+        }
+    }
+
+    async _enterSafeMode() {
+        const storage = this.get('core.storage');
+        if (!storage?.api?.set) {
+            throw new Error('Cannot enter safe mode: storage is unavailable');
+        }
+        // Invalidate loads already in flight (install/enable awaiting a
+        // fetch) — they check the epoch when they resume and neutralize
+        // themselves instead of escaping the reset.
+        this._safeModeEpoch++;
+        const disabledPersisted = this._installedEntries().map((entry) => entry.id);
+        if (storage.api.set(DISABLED_KEY, disabledPersisted) === false) {
+            throw new Error('Could not persist safe mode');
+        }
+
+        // Reverse load order so dependents tear down before dependencies,
+        // each unload guarded — one stuck module must not keep the rest of
+        // the reset from happening. Core-ness comes from the id namespace,
+        // never the module-authored manifest (a hostile external claiming
+        // type 'core' must not dodge the sweep).
+        const unloaded = [];
+        const failures = [];
+        for (const id of [...this.loadOrder].reverse()) {
+            if (!this.modules.has(id)) continue;
+            if (id.startsWith('core.')) continue;
+            try {
+                await this.unloadModule(id, { force: true });
+                unloaded.push(id);
+            } catch (e) {
+                failures.push({ id, error: e });
+                console.error(`[Modules] Safe mode could not unload '${id}':`, e);
+                this.emit('module:error', { id, error: e, phase: 'safe-mode' });
+            }
+        }
+
+        const reenabled = [];
+        for (const [id, state] of this.states) {
+            if (state !== DISABLED) continue;
+            if (!id.startsWith('core.')) continue;
+            try {
+                await this.setEnabled(id, true);
+                reenabled.push(id);
+            } catch (e) {
+                failures.push({ id, error: e });
+                console.error(`[Modules] Safe mode could not re-enable '${id}':`, e);
+            }
+        }
+
+        this.emit('modules:safe-mode', { disabledPersisted, unloaded, reenabled });
+        return { disabledPersisted, unloaded, reenabled, failures };
     }
 
     // Called once by the Engine after boot. Modules loaded later get
@@ -468,12 +684,30 @@ export class ModuleManager {
 
     // --- Dynamic (external) modules ---
 
+    // URL-loaded modules are external by definition: like _prepareCode's
+    // externalOnly gate, refuse a core id or a module-authored 'core' type
+    // before anything runs (a spoofed type would otherwise dodge safe
+    // mode's sweep and wear the core badge in the UI).
+    _assertExternalManifest(id, manifest) {
+        if (id.startsWith('core.') || manifest?.type === 'core') {
+            throw new Error('URL modules cannot replace or masquerade as core modules');
+        }
+    }
+
     // Load a module from a URL at runtime. The file must default-export a
     // module definition and may export a `manifest`.
     async loadFromURL(url, options = {}) {
+        const epoch = this._safeModeEpoch;
         const { def, manifest } = await importFromURL(url);
         const id = options.id || manifest.id || deriveIdFromURL(url);
-        return this.loadModule(id, def, { ...manifest, source: url });
+        this._assertExternalManifest(id, manifest);
+        const module = await this.loadModule(id, def, { ...manifest, source: url });
+        if (module && epoch !== this._safeModeEpoch) {
+            // Safe mode ran while the fetch was in flight; honor the reset.
+            await this.unloadModule(id, { force: true }).catch(() => {});
+            throw new Error(`Safe mode was activated while loading '${id}'; the load was cancelled`);
+        }
+        return module;
     }
 
     // Load a module from source text (e.g. fetched from storage or typed
@@ -550,21 +784,53 @@ export class ModuleManager {
     }
 
     // Install: load from URL now and persist it so it loads on every boot.
+    // The record is stamped with the manifest's ordering metadata and the
+    // whole list is auto-sorted (stable) so a module lands after anything
+    // it declares it must follow.
     async install(url) {
+        const epoch = this._safeModeEpoch;
         const { def, manifest } = await importFromURL(url);
         const id = manifest.id || deriveIdFromURL(url);
+        this._assertExternalManifest(id, manifest);
         const module = await this.loadModule(id, def, { ...manifest, source: url });
         if (!module) return null;
-
-        const storage = this.get('core.storage');
-        if (storage) {
-            const installed = storage.api.get(INSTALLED_KEY, []);
-            if (!installed.some((entry) => entry.url === url)) {
-                installed.push({ id, url });
-                storage.api.set(INSTALLED_KEY, installed);
-            }
+        if (epoch !== this._safeModeEpoch) {
+            // Safe mode ran while the fetch/load was in flight. Persisting
+            // now would smuggle the module past the reset — cancel instead.
+            await this.unloadModule(id, { force: true }).catch(() => {});
+            throw new Error(`Safe mode was activated while installing '${id}'; the install was cancelled`);
         }
+        this._recordInstall(id, { url }, manifest);
         return module;
+    }
+
+    // Persist (or replace) an install record: dedup by id, and — when an
+    // id rename arrives from a known URL — by url, so one file never gets
+    // two records that would both evaluate at boot. Stamps ordering
+    // metadata, keeps the list auto-sorted, and clears any stale disable
+    // flag: an explicit install is an explicit enable.
+    _recordInstall(id, base, manifest) {
+        const storage = this.get('core.storage');
+        if (!storage) return;
+        const stored = storage.api.get(INSTALLED_KEY, []);
+        const installed = Array.isArray(stored) ? [...stored] : [];
+        const entry = { id, ...base };
+        this._stampEntry(entry, manifest);
+        let index = installed.findIndex((item) => item?.id === id);
+        if (index === -1 && base.url) {
+            index = installed.findIndex((item) => item?.url === base.url);
+        }
+        if (index === -1) installed.push(entry);
+        else installed.splice(index, 1, entry);
+        const { entries: sorted } = this._sortEntries(installed);
+        if (storage.api.set(INSTALLED_KEY, sorted) === false) {
+            throw new Error(`'${id}' loaded, but its install record could not be persisted`);
+        }
+        const disabled = this.getDisabledIds();
+        if (disabled.includes(id) &&
+            storage.api.set(DISABLED_KEY, disabled.filter((other) => other !== id)) === false) {
+            console.warn(`[Modules] Could not clear the disable flag for '${id}'`);
+        }
     }
 
     // Explicitly install reviewed source text. Merely receiving or storing a
@@ -575,6 +841,7 @@ export class ModuleManager {
         if (new TextEncoder().encode(code).byteLength > MAX_PERSISTED_CODE_BYTES) {
             throw new Error('Module source is too large to install (maximum 1 MiB)');
         }
+        const epoch = this._safeModeEpoch;
         const prepared = await this._prepareCode(code, { ...options, externalOnly: true });
         const currentManifest = this.manifests.get(prepared.id);
         if (prepared.id.startsWith('core.') || prepared.manifest.type === 'core' ||
@@ -598,14 +865,19 @@ export class ModuleManager {
         if (options.artifact && typeof options.artifact === 'object') {
             entry.artifact = JSON.parse(JSON.stringify(options.artifact));
         }
+        this._stampEntry(entry, prepared.manifest);
         const existing = installed.findIndex((item) => item?.id === prepared.id);
         if (existing === -1) installed.push(entry);
         else installed.splice(existing, 1, entry);
+        // Auto-sort in memory so the single persist below carries the final
+        // order — the failure rollback then restores the exact pre-install
+        // (pre-sort) array.
+        const { entries: sorted } = this._sortEntries(installed);
 
         // Persist before changing the live runtime. A failed localStorage
         // write must not leave an unrecorded module running while reporting
         // that installation succeeded.
-        if (storage.api.set(INSTALLED_KEY, installed) === false) {
+        if (storage.api.set(INSTALLED_KEY, sorted) === false) {
             throw new Error('Could not persist the reviewed source module');
         }
 
@@ -630,6 +902,19 @@ export class ModuleManager {
             }
             return null;
         }
+        if (epoch !== this._safeModeEpoch) {
+            // Safe mode ran while this install was in flight: undo it.
+            await this.unloadModule(prepared.id, { force: true }).catch(() => {});
+            storage.api.set(INSTALLED_KEY, previousInstalled);
+            throw new Error(`Safe mode was activated while installing '${prepared.id}'; the install was cancelled`);
+        }
+        // An explicit install is an explicit enable.
+        const disabled = this.getDisabledIds();
+        if (disabled.includes(prepared.id) &&
+            storage.api.set(DISABLED_KEY,
+                disabled.filter((other) => other !== prepared.id)) === false) {
+            console.warn(`[Modules] Could not clear the disable flag for '${prepared.id}'`);
+        }
         return module;
     }
 
@@ -640,37 +925,87 @@ export class ModuleManager {
         const storage = this.get('core.storage');
         if (storage) {
             const installed = storage.api.get(INSTALLED_KEY, []);
-            storage.api.set(INSTALLED_KEY, installed.filter((entry) => entry.id !== id));
+            if (Array.isArray(installed) &&
+                storage.api.set(INSTALLED_KEY,
+                    installed.filter((entry) => entry.id !== id)) === false) {
+                throw new Error(`'${id}' was unloaded, but its install record could not be removed`);
+            }
+            // Prune the disable flag so a future reinstall starts enabled.
+            const disabled = this.getDisabledIds();
+            if (disabled.includes(id) &&
+                storage.api.set(DISABLED_KEY,
+                    disabled.filter((other) => other !== id)) === false) {
+                console.warn(`[Modules] Could not prune the disable flag for '${id}'`);
+            }
         }
     }
 
+    // Installed records with a usable id, in persisted (load) order.
+    _installedEntries() {
+        const stored = this.get('core.storage')?.api?.get?.(INSTALLED_KEY, []) || [];
+        return Array.isArray(stored)
+            ? stored.filter((entry) => typeof entry?.id === 'string')
+            : [];
+    }
+
+    // Install records for UI/tooling: copies in load order, with ordering
+    // metadata cloned so callers cannot mutate stored state.
+    getInstalled() {
+        return this._installedEntries().map((entry) => {
+            const copy = { ...entry };
+            if (entry.dependencies) {
+                copy.dependencies = JSON.parse(JSON.stringify(entry.dependencies));
+            }
+            if (entry.loadAfter) copy.loadAfter = [...entry.loadAfter];
+            return copy;
+        });
+    }
+
     // Load every persisted external module. A broken module logs and is
-    // skipped — third-party code must never break boot.
+    // skipped — third-party code must never break boot. Modules the user
+    // disabled are skipped without ever being evaluated, and so is any
+    // module whose stamped hard dependencies land in that skip set —
+    // attempting it would only produce a misleading hard error.
     async loadInstalled() {
         const storage = this.get('core.storage');
         if (!storage) return;
         const installed = storage.api.get(INSTALLED_KEY, []);
         if (!Array.isArray(installed)) return;
+
+        const disabled = new Set(this.getDisabledIds());
+        const skipped = new Map(); // id -> 'disabled' | blocking dependency id
         for (const entry of installed) {
+            if (typeof entry?.id !== 'string') continue;
+            if (disabled.has(entry.id)) {
+                skipped.set(entry.id, 'disabled');
+                continue;
+            }
+            // A disabled CORE dependency still loads (it only pauses after
+            // boot), so it never blocks a dependent — only skipped or
+            // disabled externals do.
+            const blockedBy = this._requiredDeps(entry)
+                .find((dep) => skipped.has(dep) ||
+                    (disabled.has(dep) && !dep.startsWith('core.')));
+            if (blockedBy) skipped.set(entry.id, blockedBy);
+        }
+
+        let stampsChanged = false;
+        for (const entry of installed) {
+            const reason = typeof entry?.id === 'string' ? skipped.get(entry.id) : null;
+            if (reason === 'disabled') continue;
+            if (reason) {
+                const error = new Error(`depends on '${reason}', which is disabled`);
+                console.warn(`[Modules] Not loading '${entry.id}': ${error.message}`);
+                this.emit('module:error', { id: entry.id, error, phase: 'dependency-disabled' });
+                continue;
+            }
             try {
-                if (entry?.kind === 'code' || Object.hasOwn(entry || {}, 'code')) {
-                    if (typeof entry.id !== 'string' || typeof entry.code !== 'string') {
-                        throw new Error('Invalid persisted source module record');
-                    }
-                    // Check the pin here as well as in loadOrReloadFromCode so
-                    // a future override/wrapper cannot accidentally bypass the
-                    // boot-time fail-closed boundary.
-                    await verifyCodeIntegrity(entry.code, entry.integrity);
-                    await this.loadOrReloadFromCode(entry.code, {
-                        id: entry.id,
-                        integrity: entry.integrity,
-                        externalOnly: true,
-                    });
-                } else {
-                    if (typeof entry?.url !== 'string' || !entry.url) {
-                        throw new Error('Invalid persisted URL module record');
-                    }
-                    await this.loadFromURL(entry.url, { id: entry.id });
+                const module = await this._loadInstalledEntry(entry);
+                // Re-stamp drifted URL manifests (and any pre-stamp record)
+                // so the ordering tools see the real constraints. Batched
+                // into one write below; a failed write must not break boot.
+                if (module && this._stampEntry(entry, this.manifests.get(entry.id))) {
+                    stampsChanged = true;
                 }
             } catch (e) {
                 const source = entry?.kind === 'code' || Object.hasOwn(entry || {}, 'code')
@@ -680,6 +1015,291 @@ export class ModuleManager {
                 this.emit('module:error', { id: entry?.id, error: e, phase: 'install-load' });
             }
         }
+        if (stampsChanged) {
+            // Merge the refreshed stamps into a FRESH read: a module's
+            // onLoad may have installed/uninstalled/reordered records while
+            // this loop awaited, and writing the boot-time snapshot back
+            // wholesale would silently revert those changes.
+            const current = storage.api.get(INSTALLED_KEY, []);
+            if (Array.isArray(current)) {
+                const stampById = new Map(installed
+                    .filter((entry) => typeof entry?.id === 'string')
+                    .map((entry) => [entry.id, entry]));
+                for (const entry of current) {
+                    const stamped = typeof entry?.id === 'string'
+                        ? stampById.get(entry.id) : null;
+                    if (!stamped) continue;
+                    if ('dependencies' in stamped) entry.dependencies = stamped.dependencies;
+                    else delete entry.dependencies;
+                    if ('loadAfter' in stamped) entry.loadAfter = stamped.loadAfter;
+                    else delete entry.loadAfter;
+                }
+                if (storage.api.set(INSTALLED_KEY, current) === false) {
+                    console.warn('[Modules] Could not refresh installed module metadata (storage write failed)');
+                }
+            }
+        }
+    }
+
+    async _loadInstalledEntry(entry) {
+        if (entry?.kind === 'code' || Object.hasOwn(entry || {}, 'code')) {
+            if (typeof entry.id !== 'string' || typeof entry.code !== 'string') {
+                throw new Error('Invalid persisted source module record');
+            }
+            // Check the pin here as well as in loadOrReloadFromCode so a
+            // future override/wrapper cannot accidentally bypass the
+            // boot-time fail-closed boundary.
+            await verifyCodeIntegrity(entry.code, entry.integrity);
+            return this.loadOrReloadFromCode(entry.code, {
+                id: entry.id,
+                integrity: entry.integrity,
+                externalOnly: true,
+            });
+        }
+        if (typeof entry?.url !== 'string' || !entry.url) {
+            throw new Error('Invalid persisted URL module record');
+        }
+        return this.loadFromURL(entry.url, { id: entry.id });
+    }
+
+    // --- Load order: stamps, warnings, and auto-sort ---
+
+    // Ordering metadata is stamped into install records at install time
+    // and refreshed after loads/reloads, so warnings and auto-sort work
+    // even for modules that are not currently loaded. `loadAfter` is a
+    // soft manifest hint (array of module ids) — unlike `dependencies` it
+    // is never enforced at load time; it only steers ordering.
+    // Returns true when the entry changed.
+    _stampEntry(entry, manifest) {
+        const rawDeps = manifest?.dependencies;
+        let deps = null;
+        if (Array.isArray(rawDeps)) {
+            const cleaned = rawDeps.filter((dep) => typeof dep === 'string');
+            if (cleaned.length) deps = cleaned;
+        } else if (rawDeps && typeof rawDeps === 'object') {
+            if (Object.keys(rawDeps).length) deps = { ...rawDeps };
+        }
+        const loadAfter = Array.isArray(manifest?.loadAfter)
+            ? manifest.loadAfter.filter((dep) => typeof dep === 'string')
+            : [];
+        const changed =
+            JSON.stringify(deps) !== JSON.stringify(entry.dependencies ?? null) ||
+            JSON.stringify(loadAfter.length ? loadAfter : null) !==
+                JSON.stringify(entry.loadAfter ?? null);
+        if (!changed) return false;
+        if (deps) entry.dependencies = deps;
+        else delete entry.dependencies;
+        if (loadAfter.length) entry.loadAfter = loadAfter;
+        else delete entry.loadAfter;
+        return true;
+    }
+
+    // Keep ordering metadata current when a live reload changes a module's
+    // manifest (boot re-stamps in bulk; see loadInstalled). Best-effort:
+    // a stamp failure (e.g. a circular module-authored dependencies object
+    // exploding JSON.stringify) must never propagate into the lifecycle
+    // paths that call this.
+    _refreshInstalledStamp(id) {
+        try {
+            const storage = this.get('core.storage');
+            if (!storage?.api?.set) return;
+            const stored = storage.api.get(INSTALLED_KEY, []);
+            if (!Array.isArray(stored)) return;
+            const entry = stored.find((item) => item?.id === id);
+            if (!entry || !this.manifests.has(id)) return;
+            if (this._stampEntry(entry, this.manifests.get(id)) &&
+                storage.api.set(INSTALLED_KEY, stored) === false) {
+                console.warn(`[Modules] Could not refresh install metadata for '${id}'`);
+            }
+        } catch (e) {
+            console.warn(`[Modules] Could not refresh install metadata for '${id}':`, e);
+        }
+    }
+
+    // Ids `entry` must load after, per its stamp.
+    _entryConstraints(entry) {
+        return {
+            deps: this._requiredDeps(entry),
+            after: Array.isArray(entry?.loadAfter)
+                ? entry.loadAfter.filter((dep) => typeof dep === 'string')
+                : [],
+        };
+    }
+
+    // Stable topological sort of install records: an entry follows every
+    // installed id named by its dependencies/loadAfter stamp; entries the
+    // graph doesn't constrain keep their relative order. Cyclic groups
+    // stay in current order and are reported in warnings. Records without
+    // a usable id (nothing to sort by) are carried through at the end.
+    _sortEntries(entries) {
+        const valid = entries.filter((entry) => typeof entry?.id === 'string');
+        const malformed = entries.filter((entry) => typeof entry?.id !== 'string');
+        const ids = valid.map((entry) => entry.id);
+        if (new Set(ids).size !== ids.length) {
+            return {
+                entries,
+                changed: false,
+                warnings: [{
+                    kind: 'duplicate-ids',
+                    ids,
+                    message: 'Installed module records contain duplicate ids; not sorting',
+                }],
+            };
+        }
+        const position = new Map(valid.map((entry, index) => [entry.id, index]));
+        const predecessors = new Map();
+        for (const entry of valid) {
+            const { deps, after } = this._entryConstraints(entry);
+            predecessors.set(entry.id, new Set(
+                [...deps, ...after].filter((dep) => dep !== entry.id && position.has(dep))
+            ));
+        }
+
+        const warnings = [];
+        const sorted = [];
+        const remaining = new Set(position.keys());
+        while (remaining.size) {
+            let next = null;
+            for (const id of remaining) { // lowest original position wins: stability
+                const ready = [...predecessors.get(id)].every((dep) => !remaining.has(dep));
+                if (ready && (next === null || position.get(id) < position.get(next))) {
+                    next = id;
+                }
+            }
+            if (next === null) {
+                const cycle = [...remaining].sort((a, b) => position.get(a) - position.get(b));
+                warnings.push({
+                    kind: 'cycle',
+                    ids: cycle,
+                    message: `Circular load-order constraints between ${cycle.join(', ')}`,
+                });
+                sorted.push(...cycle);
+                break;
+            }
+            sorted.push(next);
+            remaining.delete(next);
+        }
+
+        const byId = new Map(valid.map((entry) => [entry.id, entry]));
+        const result = [...sorted.map((id) => byId.get(id)), ...malformed];
+        const changed = result.some((entry, index) => entry !== entries[index]);
+        return { entries: result, changed, warnings };
+    }
+
+    // Compute (and by default persist) the best-known load order for
+    // installed externals. Applies at the next boot.
+    autoSortInstalled({ dryRun = false } = {}) {
+        const storage = this.get('core.storage');
+        const stored = storage?.api?.get?.(INSTALLED_KEY, []) || [];
+        const entries = Array.isArray(stored) ? stored : [];
+        const { entries: sorted, changed, warnings } = this._sortEntries(entries);
+        if (changed && !dryRun) {
+            if (!storage?.api?.set || storage.api.set(INSTALLED_KEY, sorted) === false) {
+                throw new Error('Could not persist the module load order');
+            }
+            this.emit('modules:order-changed', {
+                order: sorted.filter((entry) => typeof entry?.id === 'string')
+                    .map((entry) => entry.id),
+            });
+        }
+        return {
+            order: sorted.filter((entry) => typeof entry?.id === 'string')
+                .map((entry) => entry.id),
+            changed,
+            warnings,
+        };
+    }
+
+    // Persist an explicit external load order (applies at the next boot).
+    // `ids` must contain every installed module id exactly once.
+    setInstalledOrder(ids) {
+        if (!Array.isArray(ids)) {
+            throw new TypeError('setInstalledOrder expects an array of module ids');
+        }
+        const storage = this.get('core.storage');
+        const stored = storage?.api?.get?.(INSTALLED_KEY, []) || [];
+        const entries = Array.isArray(stored) ? stored : [];
+        const valid = entries.filter((entry) => typeof entry?.id === 'string');
+        const malformed = entries.filter((entry) => typeof entry?.id !== 'string');
+        const currentIds = valid.map((entry) => entry.id);
+        if (new Set(currentIds).size !== currentIds.length) {
+            throw new Error('Installed module records contain duplicate ids; uninstall one first');
+        }
+        const sameSet = ids.length === currentIds.length &&
+            new Set(ids).size === ids.length &&
+            ids.every((id) => currentIds.includes(id));
+        if (!sameSet) {
+            throw new Error('New order must contain every installed module id exactly once');
+        }
+        const byId = new Map(valid.map((entry) => [entry.id, entry]));
+        const next = [...ids.map((id) => byId.get(id)), ...malformed];
+        if (!next.some((entry, index) => entry !== entries[index])) {
+            return { order: ids.slice(), changed: false };
+        }
+        if (!storage?.api?.set || storage.api.set(INSTALLED_KEY, next) === false) {
+            throw new Error('Could not persist the module load order');
+        }
+        this.emit('modules:order-changed', { order: ids.slice() });
+        return { order: ids.slice(), changed: true };
+    }
+
+    // Known-breaking or suspicious orderings for the UI/console to warn
+    // about before they bite at the next boot:
+    // - 'dependency' / 'loadAfter': the entry is ordered before something
+    //   it must (or asks to) follow;
+    // - 'disabled-dependency': a hard dependency is persistently disabled,
+    //   so this entry will be skipped at the next launch;
+    // - 'missing-dependency': a hard dependency is neither core, loaded,
+    //   nor installed — the entry will fail at the next launch.
+    checkInstalledOrder() {
+        const entries = this._installedEntries();
+        const position = new Map(entries.map((entry, index) => [entry.id, index]));
+        const disabled = new Set(this.getDisabledIds());
+        const violations = [];
+        for (const entry of entries) {
+            const { deps, after } = this._entryConstraints(entry);
+            for (const dep of deps) {
+                if (dep === entry.id) continue;
+                if (position.has(dep)) {
+                    if (position.get(dep) > position.get(entry.id)) {
+                        violations.push({
+                            id: entry.id, kind: 'dependency', target: dep,
+                            message: `${entry.id} loads before its dependency ${dep}`,
+                        });
+                    }
+                    if (disabled.has(dep) && !disabled.has(entry.id)) {
+                        violations.push({
+                            id: entry.id, kind: 'disabled-dependency', target: dep,
+                            message: `${entry.id} depends on ${dep}, which is disabled — it will be skipped at the next launch`,
+                        });
+                    }
+                } else if (disabled.has(dep) && !disabled.has(entry.id)) {
+                    // A disabled core dependency still loads (paused); a
+                    // disabled orphan external blocks the dependent outright.
+                    violations.push({
+                        id: entry.id, kind: 'disabled-dependency', target: dep,
+                        message: dep.startsWith('core.')
+                            ? `${entry.id} depends on ${dep}, which is disabled — it will run against a paused module at the next launch`
+                            : `${entry.id} depends on ${dep}, which is disabled — it will be skipped at the next launch`,
+                    });
+                } else if (!dep.startsWith('core.') && !this.modules.has(dep)) {
+                    violations.push({
+                        id: entry.id, kind: 'missing-dependency', target: dep,
+                        message: `${entry.id} depends on ${dep}, which is not installed`,
+                    });
+                }
+            }
+            for (const target of after) {
+                if (target === entry.id || !position.has(target)) continue;
+                if (position.get(target) > position.get(entry.id)) {
+                    violations.push({
+                        id: entry.id, kind: 'loadAfter', target,
+                        message: `${entry.id} asks to load after ${target} but is ordered before it`,
+                    });
+                }
+            }
+        }
+        return violations;
     }
 
     // --- Event bus ---
