@@ -106,7 +106,10 @@ export default {
             if (typeof this.api[key] === 'function') this.api[key] = this.api[key].bind(this);
         }
 
-        grid.modules.on('entity:spawned', ({ entity }) => this.runtime?.attachObject(entity));
+        grid.modules.on('entity:spawned', ({ entity, componentRuntimeDeferred }) => {
+            if (componentRuntimeDeferred || entity?._deferComponentRuntime) return;
+            this.runtime?.attachObject(entity);
+        });
         grid.modules.on('entity:removed', ({ id }) => this.runtime?.detachObject(id));
         // Objects are constructed before SpaceManager assigns their layer.
         // A newly spawned object can therefore be (correctly) skipped by the
@@ -115,7 +118,9 @@ export default {
         // their components without waiting for a later layer change.
         grid.modules.on('entity:changed', ({ id, entity, reason } = {}) => {
             if (reason !== 'pending-layer-membership' && reason !== 'layer-membership') return;
-            this.runtime?.reconcileObject(entity || id);
+            const object = entity || this.grid.modules.get('core.entities')?.api?.get?.(id);
+            if (object?._deferComponentRuntime) return;
+            this.runtime?.reconcileObject(object || id);
         });
         const syncTargets = () => {
             this.runtime?.syncActiveObjects();

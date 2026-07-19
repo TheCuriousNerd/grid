@@ -96,6 +96,7 @@ export default {
         this.api.teleportTo = this.api.teleportTo.bind(this);
         this.api.spawnEntity = this.api.spawnEntity.bind(this);
         this.api.spawnEntityFromData = this.api.spawnEntityFromData.bind(this);
+        this.api.spawnEntityGraphFromData = this.api.spawnEntityGraphFromData.bind(this);
         this.api.inspectActiveWorld = this.api.inspectActiveWorld.bind(this);
         this.api.transformEntity = this.api.transformEntity.bind(this);
         this.api.renameEntity = this.api.renameEntity.bind(this);
@@ -352,6 +353,12 @@ export default {
         // through the same history path as ordinary world creation.
         spawnEntityFromData(type, data, historyLabel = 'spawn') {
             return this.worldInteractions.spawnEntityFromData(type, data, historyLabel);
+        },
+
+        // Atomic, permission-aware graph placement used by multi-object
+        // Prefabs. Component runtimes start only after every object exists.
+        spawnEntityGraphFromData(records, historyLabel = 'spawn graph') {
+            return this.worldInteractions.spawnEntityGraphFromData(records, historyLabel);
         },
 
         // A sanitized snapshot of persistent entities in the active world.
