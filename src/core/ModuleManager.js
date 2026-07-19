@@ -419,6 +419,13 @@ export class ModuleManager {
     async applyPersistedDisabled() {
         for (const id of this.getDisabledIds()) {
             if (!this.modules.has(id)) continue;
+            // _persistDisabled refuses essential ids, so one here means a
+            // corrupt or hand-edited list — pausing core.ui/input/console
+            // from it would strand the user with no surface to undo it.
+            if (ESSENTIAL_MODULES.includes(id)) {
+                console.warn(`[Modules] Ignoring persisted disable of essential module '${id}'`);
+                continue;
+            }
             try {
                 await this.setEnabled(id, false);
             } catch (e) {
@@ -447,6 +454,12 @@ export class ModuleManager {
             // enable must not leave it cleared.
             try { this._persistDisabled(id, true); } catch (_) { /* original error wins */ }
             throw e;
+        }
+        if (module === null) {
+            // A module:load hook veto resolves null instead of throwing —
+            // the enable did not happen, so the flag must come back too.
+            try { this._persistDisabled(id, true); } catch (_) { /* surfaced below */ }
+            throw new Error(`Enable of '${id}' was vetoed by a module:load hook`);
         }
         if (epoch !== this._safeModeEpoch) {
             // Safe mode ran while the load was in flight; honor the reset.
@@ -493,7 +506,13 @@ export class ModuleManager {
         // fetch) — they check the epoch when they resume and neutralize
         // themselves instead of escaping the reset.
         this._safeModeEpoch++;
-        const disabledPersisted = this._installedEntries().map((entry) => entry.id);
+        // Installs reject core.* ids today, but a legacy or hand-edited
+        // record could still carry one — flagging it would pause the REAL
+        // core module at every future boot, the opposite of a core-only
+        // recovery.
+        const disabledPersisted = this._installedEntries()
+            .map((entry) => entry.id)
+            .filter((id) => !id.startsWith('core.'));
         if (storage.api.set(DISABLED_KEY, disabledPersisted) === false) {
             throw new Error('Could not persist safe mode');
         }
