@@ -1,6 +1,11 @@
 import * as THREE from 'three';
 
-export const OBJECT_TEMPLATE_STORE_VERSION = 1;
+// The durable version-1 store deliberately keeps its historical filename and
+// `templates` payload key so existing profile libraries and blob-GC scans stay
+// readable. Prefab is the product/API name; Object Template remains a storage
+// compatibility name until a versioned migration exists.
+export const PREFAB_STORE_VERSION = 1;
+export const OBJECT_TEMPLATE_STORE_VERSION = PREFAB_STORE_VERSION;
 
 const HASH_PATTERN = /^[a-f0-9]{64}$/;
 const UNSUPPORTED_TEMPLATE_TYPES = new Set([
@@ -50,6 +55,8 @@ export function collectTemplateHashes(value, into = new Set(), seen = new WeakSe
     return into;
 }
 
+export const collectPrefabHashes = collectTemplateHashes;
+
 export function findExternalTemplateTargets(components) {
     const targets = new Set();
     const visit = (value, seen = new WeakSet()) => {
@@ -67,6 +74,8 @@ export function findExternalTemplateTargets(components) {
     return [...targets];
 }
 
+export const findExternalPrefabTargets = findExternalTemplateTargets;
+
 export function canCreateObjectTemplate(entity) {
     if (!entity || typeof entity.type !== 'string') return false;
     if (UNSUPPORTED_TEMPLATE_TYPES.has(entity.type)) return false;
@@ -74,13 +83,15 @@ export function canCreateObjectTemplate(entity) {
     return true;
 }
 
+export const canCreatePrefab = canCreateObjectTemplate;
+
 export function captureObjectTemplate(entity, {
     id = freshId(),
     now = Date.now(),
     name = null
 } = {}) {
     if (!canCreateObjectTemplate(entity)) {
-        throw new Error('This object type cannot be saved as a template');
+        throw new Error('This object type cannot be saved as a Prefab');
     }
     const externalTargets = findExternalTemplateTargets(entity.data?.components);
 
@@ -115,6 +126,8 @@ export function captureObjectTemplate(entity, {
     };
 }
 
+export const capturePrefab = captureObjectTemplate;
+
 export function normalizeObjectTemplate(raw) {
     if (!raw || raw.version !== 1 || typeof raw.id !== 'string' || !raw.id ||
         typeof raw.type !== 'string' || !raw.type || !raw.data ||
@@ -138,6 +151,8 @@ export function normalizeObjectTemplate(raw) {
     };
 }
 
+export const normalizePrefab = normalizeObjectTemplate;
+
 export class ObjectTemplateManager {
     constructor(grid) {
         this.grid = grid;
@@ -146,9 +161,18 @@ export class ObjectTemplateManager {
         this._saving = Promise.resolve();
     }
 
+    // Preferred product vocabulary without duplicating or migrating the live
+    // collection. Legacy integrations may continue reading `templates`.
+    get prefabs() {
+        return this.templates;
+    }
+
     async init(previousState = null) {
-        if (Array.isArray(previousState?.templates)) {
-            this.templates = previousState.templates
+        const carriedPrefabs = Array.isArray(previousState?.prefabs)
+            ? previousState.prefabs
+            : previousState?.templates;
+        if (Array.isArray(carriedPrefabs)) {
+            this.templates = carriedPrefabs
                 .map(normalizeObjectTemplate)
                 .filter(Boolean);
             this.loaded = true;
@@ -160,7 +184,7 @@ export class ObjectTemplateManager {
             this.templates = stored.templates.map(normalizeObjectTemplate).filter(Boolean);
         }
         this.loaded = true;
-        console.log(`[Templates] Loaded ${this.templates.length} object template(s)`);
+        console.log(`[Prefabs] Loaded ${this.templates.length} Prefab(s)`);
     }
 
     destroy() {
@@ -180,11 +204,14 @@ export class ObjectTemplateManager {
                 version: OBJECT_TEMPLATE_STORE_VERSION,
                 templates: snapshot
             })
-        ).catch((error) => console.warn('[Templates] Save failed:', error));
+        ).catch((error) => console.warn('[Prefabs] Save failed:', error));
         await this._saving;
     }
 
     async _changed() {
+        this.grid.modules.emit('prefabs:changed', {});
+        // Compatibility event for installed modules built against the original
+        // Object Template API. Emit exactly once for each mutation.
         this.grid.modules.emit('templates:changed', {});
         await this._save();
     }
@@ -243,7 +270,7 @@ export class ObjectTemplateManager {
 
     async instantiate(id, position = null) {
         const template = this.get(id);
-        if (!template) throw new Error('That object template is no longer available');
+        if (!template) throw new Error('That Prefab is no longer available');
         const entities = this.grid.modules.get('core.entities')?.api;
         if (!(entities?.getTypes?.() || []).includes(template.type)) {
             throw new Error(`The object type '${template.type}' is not installed`);
@@ -262,7 +289,7 @@ export class ObjectTemplateManager {
 
         const ui = this.grid.modules.get('core.ui')?.api;
         if (ui?.spawnEntityFromData) {
-            const entity = await ui.spawnEntityFromData(template.type, data, 'place template');
+            const entity = await ui.spawnEntityFromData(template.type, data, 'place prefab');
             this._notifyExternalTargets(template, entity);
             return entity;
         }
@@ -294,3 +321,7 @@ export class ObjectTemplateManager {
         return { x: position.x, y: Math.max(position.y, 0.5), z: position.z };
     }
 }
+
+// Additive class alias for new callers. The historical export remains usable
+// while both names intentionally address the same manager and durable store.
+export const PrefabManager = ObjectTemplateManager;

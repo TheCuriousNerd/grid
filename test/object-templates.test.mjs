@@ -3,12 +3,22 @@ import test from 'node:test';
 
 import { cloneComponentInstances } from '../src/modules/core/components/ComponentRegistry.js';
 import {
+    PREFAB_STORE_VERSION,
+    OBJECT_TEMPLATE_STORE_VERSION,
+    canCreatePrefab,
     canCreateObjectTemplate,
+    capturePrefab,
     captureObjectTemplate,
+    collectPrefabHashes,
     collectTemplateHashes,
+    PrefabManager,
     ObjectTemplateManager
 } from '../src/modules/core/inventory/ObjectTemplateManager.js';
-import { ObjectTemplatePane } from '../src/modules/core/inventory/ObjectTemplatePane.js';
+import {
+    PrefabPane,
+    ObjectTemplatePane
+} from '../src/modules/core/inventory/ObjectTemplatePane.js';
+import CoreInventory from '../src/modules/core/inventory/index.js';
 import {
     Entity,
     normalizeObjectRotationSpeed
@@ -68,7 +78,16 @@ function entity(overrides = {}) {
     };
 }
 
-test('object template capture strips world identity and preserves authored configuration', () => {
+test('Prefab names are additive aliases over the version-1 Object Template contract', () => {
+    assert.equal(PREFAB_STORE_VERSION, OBJECT_TEMPLATE_STORE_VERSION);
+    assert.equal(PrefabManager, ObjectTemplateManager);
+    assert.equal(PrefabPane, ObjectTemplatePane);
+    assert.equal(canCreatePrefab, canCreateObjectTemplate);
+    assert.equal(capturePrefab, captureObjectTemplate);
+    assert.equal(collectPrefabHashes, collectTemplateHashes);
+});
+
+test('Prefab capture strips world identity and preserves authored configuration', () => {
     const source = entity();
     source.scale.x = 0;
     const before = structuredClone(source.data);
@@ -91,21 +110,32 @@ test('object template capture strips world identity and preserves authored confi
     assert.deepEqual(source.data, before, 'capture never mutates the live object');
 });
 
-test('template eligibility rejects runtime-owned world objects', () => {
-    assert.equal(canCreateObjectTemplate(entity()), true);
-    assert.equal(canCreateObjectTemplate(entity({ type: 'core:avatar' })), false);
-    assert.equal(canCreateObjectTemplate(entity({ type: 'core:window' })), false);
-    assert.equal(canCreateObjectTemplate(entity({ data: { transient: true } })), false);
-    assert.equal(canCreateObjectTemplate(entity({ data: { generated: true } })), false);
+test('Prefab eligibility rejects runtime-owned world objects through both names', () => {
+    for (const candidate of [
+        entity(),
+        entity({ type: 'core:avatar' }),
+        entity({ type: 'core:window' }),
+        entity({ data: { transient: true } }),
+        entity({ data: { generated: true } })
+    ]) {
+        assert.equal(canCreatePrefab(candidate), canCreateObjectTemplate(candidate));
+    }
+    assert.equal(canCreatePrefab(entity()), true);
+    assert.equal(canCreatePrefab(entity({ type: 'core:avatar' })), false);
+    assert.equal(canCreatePrefab(entity({ type: 'core:window' })), false);
+    assert.equal(canCreatePrefab(entity({ data: { transient: true } })), false);
+    assert.equal(canCreatePrefab(entity({ data: { generated: true } })), false);
 });
 
-test('template hash collection includes root, nested, and component assets', () => {
-    const hashes = collectTemplateHashes({
+test('Prefab hash collection includes root, nested, and component assets', () => {
+    const value = {
         hash: HASH_A,
         children: [{ properties: { asset: { hash: HASH_B } } }],
         ignored: { hash: 'not-a-hash' }
-    });
+    };
+    const hashes = collectPrefabHashes(value);
     assert.deepEqual([...hashes].sort(), [HASH_A, HASH_B]);
+    assert.deepEqual([...collectTemplateHashes(value)].sort(), [...hashes].sort());
 });
 
 function managerHarness(stored = null) {
@@ -160,7 +190,7 @@ function managerHarness(stored = null) {
     return { grid, calls };
 }
 
-test('template manager persists per user and instantiates through the undoable UI path', async () => {
+test('Prefab manager persists per user and instantiates through the undoable UI path', async () => {
     const { grid, calls } = managerHarness();
     const manager = new ObjectTemplateManager(grid);
     await manager.init();
@@ -172,12 +202,16 @@ test('template manager persists per user and instantiates through the undoable U
 
     assert.equal(calls.saved.length, 1);
     assert.match(calls.saved[0].name, /^object_templates_userkey123456789/);
-    assert.equal(calls.emitted.at(-1).name, 'templates:changed');
+    assert.deepEqual(calls.emitted.map(({ name }) => name), [
+        'prefabs:changed',
+        'templates:changed'
+    ]);
+    assert.equal(manager.prefabs, manager.templates);
 
     const spawned = await manager.instantiate(template.id, { x: 8, y: 1, z: -2 });
     assert.equal(spawned.id, 'spawned-object');
     assert.equal(calls.spawned.length, 1);
-    assert.equal(calls.spawned[0].label, 'place template');
+    assert.equal(calls.spawned[0].label, 'place prefab');
     assert.deepEqual(calls.spawned[0].data.position, { x: 8, y: 1, z: -2 });
     assert.equal(calls.spawned[0].data.owner, undefined);
     const cloned = calls.spawned[0].data.components;
@@ -189,7 +223,143 @@ test('template manager persists per user and instantiates through the undoable U
         'instantiation does not mutate the stored archetype');
 });
 
-test('template pane coalesces concurrent placement requests for one card', async () => {
+test('Prefab manager loads and rewrites the legacy store without changing its shape', async () => {
+    const stored = {
+        version: 1,
+        templates: [{
+            version: 1,
+            id: 'template-1',
+            name: 'Lamp',
+            type: 'core:cube',
+            createdAt: 123,
+            updatedAt: 123,
+            externalTargets: [],
+            data: { components: [] }
+        }]
+    };
+    const { grid, calls } = managerHarness(stored);
+    const manager = new PrefabManager(grid);
+    await manager.init();
+
+    assert.deepEqual(manager.list(), stored.templates);
+    assert.equal(await manager.rename('template-1', 'Desk Lamp'), true);
+    assert.equal(calls.saved.length, 1);
+    assert.match(calls.saved[0].name, /^object_templates_userkey123456789/);
+    assert.equal(calls.saved[0].value.version, 1);
+    assert.equal(Object.hasOwn(calls.saved[0].value, 'prefabs'), false);
+    assert.equal(calls.saved[0].value.templates[0].id, 'template-1');
+    assert.equal(calls.saved[0].value.templates[0].name, 'Desk Lamp');
+    assert.equal(calls.saved[0].value.templates[0].createdAt, 123);
+    assert.deepEqual(calls.emitted.map(({ name }) => name), [
+        'prefabs:changed',
+        'templates:changed'
+    ]);
+});
+
+test('Prefab hot-reload state accepts both names and retains the rollback key', async () => {
+    const record = {
+        version: 1,
+        id: 'prefab-1',
+        name: 'Lamp',
+        type: 'core:cube',
+        createdAt: 123,
+        updatedAt: 123,
+        externalTargets: [],
+        data: { components: [] }
+    };
+    const { grid } = managerHarness();
+    const manager = new PrefabManager(grid);
+    await manager.init({ prefabs: [record] });
+    assert.deepEqual(manager.list(), [record]);
+
+    const prefabs = manager.prefabs;
+    const context = {
+        window: { destroy() {} },
+        manager: { items: [], prefs: {}, destroy() {} },
+        templateManager: manager
+    };
+    const state = CoreInventory.onUnload.call(context, null, { reloading: true });
+    assert.equal(state.prefabs, prefabs);
+    assert.equal(state.templates, prefabs,
+        'the legacy key remains available if a reload rolls back to older code');
+
+    const legacyManager = new PrefabManager(grid);
+    await legacyManager.init({ templates: [record] });
+    assert.deepEqual(legacyManager.list(), [record]);
+});
+
+test('Prefab inventory APIs are preferred names and legacy APIs forward to them', async () => {
+    const calls = [];
+    const source = entity();
+    const context = {
+        grid: {
+            modules: {
+                get: (id) => id === 'core.entities'
+                    ? { api: { get: (entityId) => entityId === source.id ? source : null } }
+                    : null
+            }
+        },
+        window: {
+            open: (tab) => calls.push(['open', tab])
+        },
+        templateManager: {
+            createFromEntity: async (value, name) => {
+                calls.push(['create', value.id, name]);
+                return { id: 'prefab-1', name };
+            },
+            instantiate: async (...args) => {
+                calls.push(['instantiate', ...args]);
+                return { id: 'placed-1' };
+            },
+            list: () => [{ id: 'prefab-1' }],
+            rename: async (...args) => calls.push(['rename', ...args]) && true,
+            remove: async (...args) => calls.push(['remove', ...args]) && true,
+            canCapture: (value) => value === source
+        },
+        api: {}
+    };
+    for (const method of [
+        'openPrefabs', 'createPrefab', 'instantiatePrefab', 'listPrefabs',
+        'renamePrefab', 'removePrefab', 'canCreatePrefab',
+        'openTemplates', 'createObjectTemplate', 'instantiateObjectTemplate',
+        'listObjectTemplates', 'renameObjectTemplate', 'removeObjectTemplate',
+        'canCreateObjectTemplate'
+    ]) context.api[method] = CoreInventory.api[method].bind(context);
+
+    context.api.openPrefabs();
+    context.api.openTemplates();
+    assert.deepEqual(calls.splice(0), [['open', 'templates'], ['open', 'templates']],
+        'both APIs retain the rollback-safe version-1 window parameter');
+
+    assert.deepEqual(await context.api.createPrefab(source.id, 'Radio'), {
+        id: 'prefab-1', name: 'Radio'
+    });
+    assert.deepEqual(await context.api.createObjectTemplate(source.id, 'Legacy Radio'), {
+        id: 'prefab-1', name: 'Legacy Radio'
+    });
+    await context.api.instantiatePrefab('prefab-1', { x: 1, y: 2, z: 3 });
+    await context.api.instantiateObjectTemplate('prefab-1');
+    assert.deepEqual(context.api.listPrefabs(), context.api.listObjectTemplates());
+    assert.equal(await context.api.renamePrefab('prefab-1', 'Lamp'), true);
+    assert.equal(await context.api.renameObjectTemplate('prefab-1', 'Legacy Lamp'), true);
+    assert.equal(await context.api.removePrefab('prefab-1'), true);
+    assert.equal(await context.api.removeObjectTemplate('prefab-1'), true);
+    assert.equal(context.api.canCreatePrefab(source), true);
+    assert.equal(context.api.canCreateObjectTemplate(source), true);
+
+    assert.deepEqual(calls, [
+        ['create', source.id, 'Radio'],
+        ['create', source.id, 'Legacy Radio'],
+        ['instantiate', 'prefab-1', { x: 1, y: 2, z: 3 }],
+        ['instantiate', 'prefab-1', null],
+        ['rename', 'prefab-1', 'Lamp'],
+        ['rename', 'prefab-1', 'Legacy Lamp'],
+        ['remove', 'prefab-1'],
+        ['remove', 'prefab-1']
+    ]);
+});
+
+test('Prefab pane coalesces concurrent placement requests for one card', async () => {
     let placements = 0;
     let finishPlacement;
     const manager = {
@@ -203,7 +373,7 @@ test('template pane coalesces concurrent placement requests for one card', async
             get: () => ({ api: { showNotification() {} } })
         }
     };
-    const pane = new ObjectTemplatePane(grid, manager);
+    const pane = new PrefabPane(grid, manager);
     const template = { id: 'template-1', name: 'Lamp' };
 
     const first = pane._place(template);

@@ -1233,9 +1233,13 @@ export class WorldInteractions {
             },
             { separator: true },
             {
-                label: 'Object Templates…',
+                label: 'Prefabs…',
                 icon: '📦',
-                action: () => this.grid.modules.get('core.inventory')?.api?.openTemplates?.()
+                action: () => {
+                    const inventoryApi = this.grid.modules.get('core.inventory')?.api;
+                    if (inventoryApi?.openPrefabs) inventoryApi.openPrefabs();
+                    else inventoryApi?.openTemplates?.();
+                }
             }
         ];
 
@@ -1460,22 +1464,30 @@ export class WorldInteractions {
             });
         }
 
-        if (inventoryApi?.createObjectTemplate) {
+        if (inventoryApi?.createPrefab || inventoryApi?.createObjectTemplate) {
             items.push({
-                label: 'Save as Template',
+                label: 'Save as Prefab',
                 icon: '📦',
-                disabled: !(inventoryApi.canCreateObjectTemplate?.(entity) ?? false),
+                disabled: !(inventoryApi.canCreatePrefab?.(entity) ??
+                    inventoryApi.canCreateObjectTemplate?.(entity) ?? false),
                 action: async () => {
                     try {
-                        const template = await this.grid.modules.get('core.inventory')?.api
-                            ?.createObjectTemplate?.(entity.id);
+                        // The menu may outlive a core.inventory hot reload, so
+                        // resolve the dependency again when the action runs.
+                        const liveInventoryApi = this.grid.modules
+                            .get('core.inventory')?.api;
+                        const createPrefab = liveInventoryApi?.createPrefab ||
+                            liveInventoryApi?.createObjectTemplate;
+                        if (!createPrefab) throw new Error('Prefabs are not available');
+                        const prefab = await createPrefab.call(liveInventoryApi, entity.id);
+                        if (!prefab) throw new Error('Could not save Prefab');
                         this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                            `Saved “${template?.name || entity.data?.name || 'Object'}” to Templates`,
+                            `Saved “${prefab?.name || entity.data?.name || 'Object'}” to Prefabs`,
                             2800
                         );
                     } catch (error) {
                         this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                            error?.message || 'Could not save object template', 3500);
+                            error?.message || 'Could not save Prefab', 3500);
                     }
                 }
             });

@@ -42,7 +42,7 @@ Working foundation:
 - File drag/drop entity spawning, clipboard paste, image previews, and manifest-based chunked file transfer with a content-addressed blob store (with GC)
 - 3D model file rendering (.glb, .gltf, .obj, .stl, .ply, .fbx) with Show-model toggle
 - Managed desktop/placed windows, screen widgets, minimap, object hierarchy,
-  inventory, and reusable object templates
+  inventory, and reusable Prefabs
 - Object and space components for models, media, audio, logic, interaction,
   environment, particles, material shaders, and camera effects
 - Named world saves in Space Map, with owner-only destructive restore
@@ -54,7 +54,7 @@ Working foundation:
 - Production build succeeds (`npm run build`)
 - Automated smoke checks for core networking routes (`npm run smoke:test`) plus
   focused Node suites for console, UI, files/storage, spaces, components, input,
-  profiles, and templates
+  profiles, and Prefabs
 
 Main remaining gaps:
 - Bundle size/chunking remains open; VFX also needs broader runtime budget and
@@ -171,7 +171,7 @@ Done when:
   Vite HMR across all core modules
 - [x] Managed UI: reload-safe window kinds, 3D placed windows, persistent widgets,
   minimap/FPS/network/social widgets, free dragging, and movement locking
-- [x] Personal inventory, local-file/folder ingest, reusable object templates,
+- [x] Personal inventory, local-file/folder ingest, reusable Prefabs,
   nested object hierarchy, and component-aware persistence/undo flows
 - [x] Extensible object/space components, including creator logic, portals/spawn
   points, media/audio, models/materials, particles, post-processing, and custom
