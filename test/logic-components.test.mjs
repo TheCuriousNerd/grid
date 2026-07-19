@@ -5,6 +5,9 @@ import * as THREE from 'three';
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
+import { BehaviorRegistry } from '../src/modules/core/components/BehaviorRegistry.js';
+import { createBehaviorComponentDefinition } from '../src/modules/core/components/builtins/BehaviorComponent.js';
+import { STARTER_BEHAVIORS } from '../src/modules/core/components/builtins/StarterBehaviors.js';
 import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
 import { createTriggerVolumeComponentDefinition } from '../src/modules/core/components/builtins/TriggerVolumeComponent.js';
 import { createTimerSequenceComponentDefinition } from '../src/modules/core/components/builtins/TimerSequenceComponent.js';
@@ -29,7 +32,7 @@ function action(componentId, actionName, args = {}) {
     };
 }
 
-function createHarness(registry) {
+function createHarness(registry, behaviorRegistry = { get: () => null }) {
     const entities = new Map();
     const emitted = [];
     const commits = [];
@@ -78,7 +81,7 @@ function createHarness(registry) {
             }
         }
     };
-    runtime = new ComponentRuntimeManager(grid, registry, { get: () => null }, module);
+    runtime = new ComponentRuntimeManager(grid, registry, behaviorRegistry, module);
     return {
         runtime, entities, emitted, commits, pose,
         setWalkMode(value) { walkMode = value; }
@@ -178,6 +181,46 @@ test('Trigger actions toggle a target component enabled state', async () => {
     assert.equal(harness.runtime.dispatchObjectEvent(triggerObject.id, 'interact'), true);
     await waitForAsyncWork();
     assert.equal(receiverObject.data.components[0].enabled, true);
+    harness.runtime.destroy();
+});
+
+test('wait actions preserve sequence order and abort promptly with their source runtime', async () => {
+    const registry = new ComponentRegistry();
+    const operations = [];
+    registerReceiver(registry, operations);
+    registry.register(createTriggerComponentDefinition());
+    const harness = createHarness(registry);
+    const object = {
+        id: 'wait-object',
+        data: { components: [
+            registry.create('logic-receiver', {}, { id: 'wait-receiver', targetKind: 'object' }),
+            registry.create('trigger', {
+                actions: [
+                    { id: 'wait', type: 'wait', seconds: 0.01 },
+                    action('wait-receiver', 'record', { afterWait: true })
+                ]
+            }, { id: 'wait-trigger', targetKind: 'object' })
+        ] }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    harness.runtime.dispatchObjectEvent(object.id, 'interact');
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.deepEqual(operations, [{ afterWait: true }]);
+
+    object.data.components[1].properties.actions = [
+        { id: 'long-wait', type: 'wait', seconds: 60 },
+        action('wait-receiver', 'record', { stale: true })
+    ];
+    harness.runtime.reconcileObject(object);
+    await waitForAsyncWork();
+    harness.runtime.dispatchObjectEvent(object.id, 'interact');
+    await waitForAsyncWork(1);
+    harness.runtime.detachObject(object.id);
+    await waitForAsyncWork();
+    assert.equal(operations.some((entry) => entry.stale), false);
     harness.runtime.destroy();
 });
 
@@ -316,7 +359,7 @@ test('Trigger Volume emits invisible local-player enter and exit events with coo
         mesh,
         data: {
             components: [
-                registry.create('trigger-volume', { cooldown: 1 }, {
+                registry.create('trigger-volume', { cooldown: 1, stayInterval: 0.05 }, {
                     id: 'volume', targetKind: 'object'
                 }),
                 registry.create('trigger', {
@@ -326,6 +369,13 @@ test('Trigger Volume emits invisible local-player enter and exit events with coo
                         target: { kind: 'object', objectId: 'self' }, message: 'entered'
                     }]
                 }, { id: 'enter-trigger', targetKind: 'object' }),
+                registry.create('trigger', {
+                    event: 'stay',
+                    actions: [{
+                        id: 'stay-message', type: 'emit-message',
+                        target: { kind: 'object', objectId: 'self' }, message: 'stayed'
+                    }]
+                }, { id: 'stay-trigger', targetKind: 'object' }),
                 registry.create('trigger', {
                     event: 'exit',
                     actions: [{
@@ -344,6 +394,7 @@ test('Trigger Volume emits invisible local-player enter and exit events with coo
     harness.pose.position.x = 0;
     harness.pose.position.y = 1;
     harness.runtime.update(0.1);
+    harness.runtime.update(0.1);
     await waitForAsyncWork();
     harness.pose.position.x = 20;
     harness.runtime.update(0.1);
@@ -355,7 +406,7 @@ test('Trigger Volume emits invisible local-player enter and exit events with coo
     const messages = harness.emitted
         .filter((entry) => entry.name === 'component:message')
         .map((entry) => entry.payload.name);
-    assert.deepEqual(messages, ['entered', 'exited']);
+    assert.deepEqual(messages, ['entered', 'stayed', 'exited']);
     assert.equal(mesh.children.length, 0, 'the volume creates no visible or raycastable helper');
 
     let volume = object.data.components.find((component) => component.id === 'volume');
@@ -840,5 +891,135 @@ test('Transform Animator adopts a manually committed transform as its persistent
 
     harness.runtime.detachObject(object.id);
     assert.deepEqual(object.position.toArray(), [42, 7, -3]);
+    harness.runtime.destroy();
+});
+
+test('Transform Animator follows ordered waypoints and emits completion actions and messages', async () => {
+    const registry = new ComponentRegistry();
+    const operations = [];
+    registerReceiver(registry, operations);
+    registry.register(createTransformAnimatorComponentDefinition());
+    const harness = createHarness(registry);
+    const mesh = new THREE.Object3D();
+    const object = {
+        id: 'waypoint-object',
+        position: mesh.position.clone(),
+        rotation: mesh.rotation.clone(),
+        scale: mesh.scale.clone(),
+        mesh,
+        data: { components: [
+            registry.create('logic-receiver', {}, { id: 'waypoint-receiver', targetKind: 'object' }),
+            registry.create('transform-animator', {
+                autoplay: true,
+                transformMode: 'relative',
+                waypoints: [
+                    {
+                        position: { x: 2, y: 0, z: 0 },
+                        rotation: { x: 0, y: 0, z: 0 },
+                        scale: { x: 1, y: 1, z: 1 },
+                        duration: 1,
+                        easing: 'linear'
+                    },
+                    {
+                        position: { x: 2, y: 2, z: 0 },
+                        rotation: { x: 0, y: 90, z: 0 },
+                        scale: { x: 2, y: 2, z: 2 },
+                        duration: 1,
+                        easing: 'linear'
+                    }
+                ],
+                onComplete: [action('waypoint-receiver', 'record', { completed: true })]
+            }, { id: 'waypoint-animator', targetKind: 'object' })
+        ] }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    harness.runtime.update(1);
+    assert.deepEqual(object.position.toArray(), [2, 0, 0]);
+    harness.runtime.update(0.5);
+    assert.deepEqual(object.position.toArray(), [2, 1, 0]);
+    harness.runtime.update(0.5);
+    await waitForAsyncWork();
+    assert.deepEqual(object.position.toArray(), [2, 2, 0]);
+    assert.deepEqual(operations, [{ completed: true }]);
+    assert.equal(harness.emitted.some((entry) =>
+        entry.name === 'component:transform-animation-complete'), true);
+    assert.equal(harness.emitted.some((entry) =>
+        entry.name === 'component:message'
+        && entry.payload.name === 'transform-animation-complete'), true);
+    harness.runtime.destroy();
+});
+
+test('starter Spin behavior uses the narrow transform capability and restores authored pose', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createBehaviorComponentDefinition());
+    const behaviors = new BehaviorRegistry();
+    for (const definition of STARTER_BEHAVIORS) behaviors.register(definition, { owner: 'core.components' });
+    const harness = createHarness(registry, behaviors);
+    const mesh = new THREE.Object3D();
+    const object = {
+        id: 'spin-object',
+        position: mesh.position.clone(),
+        rotation: mesh.rotation.clone(),
+        scale: mesh.scale.clone(),
+        mesh,
+        data: { components: [registry.create('behavior', {
+            behaviorType: 'spin',
+            properties: { axis: 'y', degreesPerSecond: 90 }
+        }, { id: 'spin-behavior', targetKind: 'object' })] }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    harness.runtime.update(0.5);
+    assert.ok(Math.abs(object.rotation.y - Math.PI / 4) < 1e-9);
+    const snapshot = new SpaceManager(harness.grid)._serializeEntity(object);
+    assert.equal(snapshot.data.rotation.y, 0, 'presentation rotation does not leak into persistence');
+    harness.runtime.detachObject(object.id);
+    await waitForAsyncWork();
+    assert.equal(object.rotation.y, 0);
+    harness.runtime.destroy();
+});
+
+test('starter Patrol behavior completes a full ping-pong return without reversing twice', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createBehaviorComponentDefinition());
+    const behaviors = new BehaviorRegistry();
+    for (const definition of STARTER_BEHAVIORS) {
+        behaviors.register(definition, { owner: 'core.components' });
+    }
+    const harness = createHarness(registry, behaviors);
+    const mesh = new THREE.Object3D();
+    const object = {
+        id: 'patrol-object',
+        position: mesh.position.clone(),
+        rotation: mesh.rotation.clone(),
+        scale: mesh.scale.clone(),
+        mesh,
+        data: { components: [registry.create('behavior', {
+            behaviorType: 'patrol',
+            properties: {
+                pointA: { x: 0, y: 0, z: 0 },
+                pointB: { x: 1, y: 0, z: 0 },
+                speed: 1,
+                pingPong: true
+            }
+        }, { id: 'patrol-behavior', targetKind: 'object' })] }
+    };
+    harness.entities.set(object.id, object);
+    harness.runtime.attachObject(object);
+    await waitForAsyncWork();
+
+    harness.runtime.update(0.75);
+    assert.ok(Math.abs(object.position.x - 0.75) < 1e-9);
+    harness.runtime.update(0.5);
+    assert.ok(Math.abs(object.position.x - 0.75) < 1e-9);
+    harness.runtime.update(0.25);
+    assert.ok(Math.abs(object.position.x - 0.5) < 1e-9);
+    harness.runtime.update(0.25);
+    assert.ok(Math.abs(object.position.x - 0.25) < 1e-9);
     harness.runtime.destroy();
 });
