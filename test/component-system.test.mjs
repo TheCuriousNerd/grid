@@ -660,7 +660,11 @@ test('core components registers space environment types and rebuilds dependency-
         'trigger-volume', 'timer-sequence', 'state-machine', 'transform-animator',
         'collider-walkable', 'portal-spawn', 'parent-attachment',
         'model-animation', 'text-sign', 'material-surface',
-        'particle-effects', 'media-screen', 'resizable'
+        'particle-effects', 'media-screen', 'camera', 'timeline',
+        'audio-mixer', 'audio-zone', 'mesh-renderer', 'lod-group',
+        'decal', 'reflection-probe', 'render-visibility',
+        'post-process-stack', 'vfx-graph', 'world-ui',
+        'shader-material', 'render-light', 'resizable'
     ]) {
         assert.ok(module.registry.get(type), `${type} is registered as a core component`);
     }
@@ -709,26 +713,36 @@ test('core components registers space environment types and rebuilds dependency-
     assert.deepEqual(lifecycle, [
         ['suspend', [
             'space-lighting', 'space-skybox', 'space-grid',
-            'space-users', 'space-camera-effects', 'collider-walkable'
+            'space-users', 'space-camera-effects', 'collider-walkable',
+            'camera', 'timeline', 'mesh-renderer', 'lod-group', 'decal',
+            'reflection-probe', 'render-visibility',
+            'post-process-stack', 'vfx-graph', 'world-ui',
+            'shader-material', 'render-light'
         ], 'Scene environment is reloading'],
         ['suspend', [
             'model', 'model-animation', 'audio-source',
             'media-screen', 'space-skybox', 'space-grid',
-            'particle-effects', 'material-surface'
+            'particle-effects', 'material-surface', 'world-ui',
+            'shader-material'
         ], 'File storage is reloading'],
         ['suspend', ['model', 'model-animation'], 'Asset loader is reloading'],
-        ['suspend', 'media-screen', 'UI surface manager is reloading'],
+        ['suspend', ['media-screen', 'world-ui'], 'UI surface manager is reloading'],
         ['refresh', [
             'space-lighting', 'space-skybox', 'space-grid',
-            'space-users', 'space-camera-effects', 'collider-walkable'
+            'space-users', 'space-camera-effects', 'collider-walkable',
+            'camera', 'timeline', 'mesh-renderer', 'lod-group', 'decal',
+            'reflection-probe', 'render-visibility',
+            'post-process-stack', 'vfx-graph', 'world-ui',
+            'shader-material', 'render-light'
         ]],
         ['refresh', [
             'model', 'model-animation', 'audio-source',
             'media-screen', 'space-skybox', 'space-grid',
-            'particle-effects', 'material-surface'
+            'particle-effects', 'material-surface', 'world-ui',
+            'shader-material'
         ]],
         ['refresh', ['model', 'model-animation']],
-        ['refresh', 'media-screen']
+        ['refresh', ['media-screen', 'world-ui']]
     ]);
 
     module.onUnload(grid, {});

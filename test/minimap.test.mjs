@@ -795,6 +795,7 @@ test('Settings persists custom shader consent and flat image/PDF placement', asy
     const settings = {
         doubleClickMouseLook: true,
         allowSpaceCameraEffects: true,
+        allowAuthoredCameras: false,
         allowCustomShaders: false,
         inventoryCopyOnDragOut: false,
         spawnImagesAndPdfsFlat: false
@@ -823,28 +824,30 @@ test('Settings persists custom shader consent and flat image/PDF placement', asy
     const toggles = findAllByTag(menu.contentArea, 'input');
     const settingText = findAllByTag(menu.contentArea, 'div')
         .map((element) => element.textContent);
-    assert.equal(toggles.length, 5);
+    assert.equal(toggles.length, 6);
+    assert.ok(settingText.includes('Authored cameras'));
     assert.ok(settingText.includes('Custom shaders'));
     assert.ok(settingText.some((value) => value.includes('authored material and camera GLSL')));
     assert.equal(toggles[1].checked, true, 'space camera effects are locally allowed');
-    assert.equal(toggles[2].checked, false, 'custom shaders require explicit consent');
-    assert.equal(toggles[3].checked, false);
+    assert.equal(toggles[2].checked, false, 'authored cameras require explicit consent');
+    assert.equal(toggles[3].checked, false, 'custom shaders require explicit consent');
+    assert.equal(toggles[4].checked, false);
 
     toggles[2].checked = true;
     toggles[2].dispatch('change');
     await new Promise((resolve) => setImmediate(resolve));
 
-    toggles[3].checked = true;
-    toggles[3].dispatch('change');
+    toggles[4].checked = true;
+    toggles[4].dispatch('change');
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(writes, [
-        { key: 'allowCustomShaders', value: true },
+        { key: 'allowAuthoredCameras', value: true },
         { key: 'spawnImagesAndPdfsFlat', value: true }
     ]);
     assert.deepEqual(events, [
         {
             event: 'settings:changed',
-            payload: { key: 'allowCustomShaders', value: true }
+            payload: { key: 'allowAuthoredCameras', value: true }
         },
         {
             event: 'settings:changed',

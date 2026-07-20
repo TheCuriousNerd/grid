@@ -31,11 +31,14 @@ PR #70), the bounded shader/camera-effects Tier 5 landed in PR #85 on
 2026-07-17, Tier 7's compatibility-first rename landed in PR #101, Tier 6
 logic/editor power landed 2026-07-19, and Tier 7 detached multi-object Prefabs
 landed in PR #104. Tier 7 linked instances, nested Prefabs, and variants were
-completed 2026-07-20. Checked items are implemented in the current source. Unchecked
-items are the remaining roadmap; they must not be inferred from a similarly named
-control.
+completed 2026-07-20. The bounded Tier 12-15 authority, cinematic, navigation,
+audio/rendering, and World UI foundations were completed 2026-07-20. Checked
+items are implemented in the current source. Unchecked items are the remaining
+roadmap; they must not be inferred from a similarly named control.
 The current runtime contracts and ownership model are documented in
-`docs/VFX_AND_SHADERS.md`.
+`docs/VFX_AND_SHADERS.md`, `docs/RUNTIME_REPLICATION.md`,
+`docs/ANIMATION_TIMELINES.md`, `docs/NAVIGATION_AI.md`, and
+`docs/AUDIO_RENDERING_WORLD_UI.md`.
 
 ## Tier 1 — Renderer & defaults ("make it look like an engine")
 
@@ -137,9 +140,11 @@ migrations.
 
 ## Unity Shuriken / Unreal Niagara parity gaps (future)
 
-The current particle component is one CPU emitter and one point-sprite renderer;
-Material Surface is one fragment hook; Camera Effects is one color-only pass.
-Reaching engine-class authoring requires the following explicit work.
+The legacy Particle Effect component is one CPU emitter and one point-sprite
+renderer; Material Surface remains one fragment hook, and its legacy Camera
+Effects surface remains a color-oriented pass. Tier 15's bounded VFX Graph,
+Shader Asset, and post-process foundations cover parts of the following work,
+but do not close these deliberately conjunctive engine-parity items.
 The official Unity and Epic comparison sources are linked in
 `docs/VFX_AND_SHADERS.md`.
 
@@ -558,26 +563,29 @@ and staged candidates do not receive events before transaction promotion. See
 
 ## Tier 12 — Multiplayer runtime authority & replication
 
-**Current foundation:** persistent component configuration follows existing
-object/layer permissions and sync paths. Plaza component editing is deliberately
-read-only, while trigger execution, timers/state machines, animation progress,
-audio transport, behaviors, and most other runtime events are local per client.
+**Implemented bounded contract:** persistent component configuration continues
+to use existing object/layer permissions and sync paths. Runtime replication now
+has explicit declarations, authority/ordering/provenance rules, signed transport,
+owner-scoped validated provider handoff, a lifecycle-scoped runtime facade,
+budgets, prediction/reconciliation, and diagnostics. Built-ins remain
+deliberately local-only unless their definition and an authority provider opt in;
+the contract does not retroactively make local simulation multiplayer-ready.
 
-- [ ] Declare per-field and per-runtime replication modes: authored
+- [x] Declare per-field and per-runtime replication modes: authored
       configuration, owner-authored command, authoritative state, transient
       event, predicted presentation, or explicitly local-only
-- [ ] Define authority acquisition/transfer, stable simulation identity,
+- [x] Define authority acquisition/transfer, stable simulation identity,
       monotonic revisions/ticks, validation, rejection, and signed provenance
       for shared component and Prefab-definition mutations
-- [ ] Add ordered snapshot/delta/event transport with late-join baselines,
+- [x] Add ordered snapshot/delta/event transport with late-join baselines,
       interest management, deduplication, rate/size budgets, and opaque record
       preservation for clients missing a definition
-- [ ] Add interpolation and, only where valuable, client prediction plus
+- [x] Add interpolation and, only where valuable, client prediction plus
       reconciliation; never turn every frame into a persisted property patch
-- [ ] Specify authority and reconnect behavior for physics bodies, AI agents,
+- [x] Specify authority and reconnect behavior for physics bodies, AI agents,
       timelines, state machines, media/audio clocks, particles, and linked
       Prefab reconciliation before enabling each shared runtime
-- [ ] Surface latency, authority owner, revision, rejected commands, divergence,
+- [x] Surface latency, authority owner, revision, rejected commands, divergence,
       and bandwidth in runtime diagnostics and the profiler
 
 Acceptance and ordering: define this contract before calling any new simulation
@@ -588,55 +596,57 @@ and replication must stay within declared bandwidth/event budgets.
 
 ## Tier 13 — Camera components, animation & timelines
 
-**Current foundation:** `core.scene` owns one local navigation camera; spawn
-points and portals reposition it, and Space Camera Effects adds one color pass.
-Model Animation plays imported clips and Transform Animator handles a bounded
-single-object motion. There are no persisted camera objects, generic property
-tracks, sequencer assets, camera cuts, or editor scrubbing across systems.
+**Implemented bounded foundation:** `core.scene` owns separate navigation and
+render cameras plus a consent-gated director. Versioned animation and timeline
+assets evaluate typed presentation tracks, camera cuts, cues, nesting, preview,
+recording, and deterministic local or validated-clock playback without turning
+scrubbing into persistence writes.
 
-- [ ] Add Camera components with perspective/orthographic projection, clipping,
+- [x] Add Camera components with perspective/orthographic projection, clipping,
       clear/culling settings, priority, enabled state, preview, and an explicit
       local-user activation/consent policy
-- [ ] Add camera switching and blends through a camera director rather than
+- [x] Add camera switching and blends through a camera director rather than
       letting components replace scene globals; preserve navigation ownership
       and safe fallback when a camera disappears
-- [ ] Introduce versioned animation clips with typed tracks targeting transforms
+- [x] Introduce versioned animation clips with typed tracks targeting transforms
       and schema-addressed component properties, interpolation/tangents, events,
       layers/blending, masks, and deterministic clock selection
-- [ ] Build a timeline/sequencer asset over those clips for camera cuts, object
+- [x] Build a timeline/sequencer asset over those clips for camera cuts, object
       and component tracks, model animation, audio, actions, markers, nesting,
       solo/mute, and bounded evaluation
-- [ ] Add keyframing, record, scrub, preview/restore, and runtime diagnostics;
+- [x] Add keyframing, record, scrub, preview/restore, and runtime diagnostics;
       scrubbing must be a reversible editor preview rather than a persistence or
       network write on every pointer movement
-- [ ] Keep animation source assets, authored timeline state, transient playback
+- [x] Keep animation source assets, authored timeline state, transient playback
       state, and optional replicated clock state separate and versioned
 
 Acceptance and ordering: camera and animation share Tier 9 clocks and Tier 8
-typed property paths; networked playback waits for Tier 12 semantics. Saving,
+typed property paths; networked playback requires a validated Tier 12 authority
+adapter and remains opt-in rather than implied by the component. Saving,
 reload, reverse/loop, seeking, and missing-target recovery must be deterministic;
 closing preview restores the exact authored state; and deleting the active camera
 must return control without trapping the user.
 
 ## Tier 14 — Navigation & engine-native AI
 
-**Current foundation:** Grid has Walkable surfaces, trigger volumes, state
-machines, timers, attachments, and a future patrol/follow behavior plan. It has
-no shared navigation mesh, path-query API, navigation agent/obstacle components,
-perception service, behavior tree, or authoritative AI scheduler.
+**Implemented bounded foundation:** `core.navigation` builds deterministic
+heightfield graph data from explicit collider inputs and owns bounded path,
+obstacle, agent, perception, blackboard, behavior-tree, and state-graph services.
+Owner/server modes fail closed without a Tier 12 authority provider; local mode
+and observer presentation remain usable without claiming shared AI.
 
-- [ ] Build versioned, content-addressed navigation data from explicit collider/
+- [x] Build versioned, content-addressed navigation data from explicit collider/
       walkable inputs, with async cancellable builds, agent radius/height/slope/
       step profiles, validation, and visible debug overlays
-- [ ] Add path and nearest-point queries, off-mesh links, area types/costs,
+- [x] Add path and nearest-point queries, off-mesh links, area types/costs,
       dynamic obstacles, partial-path diagnostics, and bounded cache invalidation
-- [ ] Add Navigation Agent and Obstacle components with acceleration, stopping,
+- [x] Add Navigation Agent and Obstacle components with acceleration, stopping,
       avoidance quality tiers, stuck detection, and sleep/update-rate budgets
-- [ ] Provide engine-native perception queries (distance, view cone, occlusion,
+- [x] Provide engine-native perception queries (distance, view cone, occlusion,
       trigger/message input) on Tier 10 services, never unrestricted scene access
-- [ ] Add inspectable blackboards and behavior-tree/state-graph assets whose
+- [x] Add inspectable blackboards and behavior-tree/state-graph assets whose
       actions use the same safe capability ABI as creator behaviors
-- [ ] Define server/owner authority, path-result lifetime, and presentation
+- [x] Define server/owner authority, path-result lifetime, and presentation
       interpolation before claiming shared AI behavior
 
 Acceptance and ordering: navigation consumes stable colliders/queries and the
@@ -647,35 +657,38 @@ and two authorities must never drive one shared agent.
 
 ## Tier 15 — Audio, rendering & world-UI component families
 
-**Current foundation:** Audio Source provides ambient or positional asset
-playback; the renderer has lights, models, materials, skybox/grid, particles,
-media/text surfaces, and one camera-effects pass. Managed DOM windows are mature,
-but they are not a general component-authored world UI/layout/event system.
+**Implemented bounded families:** Audio Source now routes through a shared mixer
+and environment service; renderer features compose through shared budget and
+presentation ownership; and World UI renders validated accessible documents on
+trusted local DOM surfaces. Authored records persist normally while live audio,
+GPU, DOM, focus, and event state remains transient and explicitly local-only.
 
 ### Audio family
 
-- [ ] Add mixer buses, sends, snapshots, priorities/voice limits, metering,
+- [x] Add mixer buses, sends, snapshots, priorities/voice limits, metering,
       filters, reverb zones, listener policy, fades/scheduling, and sample-accurate
       clock hooks where the browser backend supports them
-- [ ] Add query-based occlusion/obstruction and bounded environmental zones,
+- [x] Add query-based occlusion/obstruction and bounded environmental zones,
       with clear local accessibility controls and graceful non-spatial fallback
 
 ### Rendering family
 
-- [ ] Add first-class mesh renderer/material-slot, LOD group, decal, reflection/
+- [x] Add first-class mesh renderer/material-slot, LOD group, decal, reflection/
       light probe, richer light, render-layer, and visibility/occlusion components
       over shared renderer budgets and asset/material ownership rules
-- [ ] Complete ordered post-processing, shader-asset, per-material-slot, and VFX
-      work listed above without letting individual components replace shared
-      renderer state or bypass GPU-cost policy
+- [x] Land bounded ordered post-processing, content-addressed shader assets,
+      per-material-slot ownership, and multi-emitter VFX foundations without
+      letting individual components replace shared renderer state or bypass
+      GPU-cost policy; the explicit node-editor, compute-GPU, and full engine-
+      parity gaps above remain future work
 
 ### World-UI family
 
-- [ ] Define a component-owned UI document/layout model with canvas/panel, text,
+- [x] Define a component-owned UI document/layout model with canvas/panel, text,
       image, button, input, scroll, anchors, focus/navigation, localization, and
       accessible event semantics; reuse managed-window/input services where they
       fit instead of creating a second global UI stack
-- [ ] Separate trusted local DOM surfaces from replicated authored UI data and
+- [x] Separate trusted local DOM surfaces from replicated authored UI data and
       sandboxed behavior events; remote web content must retain the existing
       framing, consent, and compositor limitations
 

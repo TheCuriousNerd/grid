@@ -17,6 +17,10 @@ import {
     ComponentRuntimeManager,
     resolveObjectInteraction
 } from './ComponentRuntimeManager.js';
+import {
+    ComponentReplicationManager
+} from './ComponentReplicationManager.js';
+import { ComponentAuthorityProviderRegistry } from './ComponentAuthorityProviderRegistry.js';
 import { createModelComponentDefinition } from './builtins/ModelComponent.js';
 import { createAudioSourceComponentDefinition } from './builtins/AudioSourceComponent.js';
 import { createInteractionComponentDefinition } from './builtins/InteractionComponent.js';
@@ -42,6 +46,24 @@ import { createTextSignComponentDefinition } from './builtins/TextSignComponent.
 import { createMaterialSurfaceComponentDefinition } from './builtins/MaterialSurfaceComponent.js';
 import { createParticleEffectsComponentDefinition } from './builtins/ParticleEffectsComponent.js';
 import { createMediaScreenComponentDefinition } from './builtins/MediaScreenComponent.js';
+import { createCameraComponentDefinition } from './builtins/CameraComponent.js';
+import { createTimelineComponentDefinition } from './builtins/TimelineComponent.js';
+import {
+    createAudioMixerComponentDefinition,
+    createAudioZoneComponentDefinition
+} from './builtins/AudioEnvironmentComponent.js';
+import {
+    createDecalComponentDefinition,
+    createLODGroupComponentDefinition,
+    createMeshRendererComponentDefinition,
+    createPostProcessStackComponentDefinition,
+    createReflectionProbeComponentDefinition,
+    createRenderVisibilityComponentDefinition,
+    createVFXGraphComponentDefinition
+} from './builtins/RenderingFamilyComponents.js';
+import { createWorldUIComponentDefinition } from './builtins/WorldUIComponent.js';
+import { createShaderAssetComponentDefinition } from './builtins/ShaderAssetComponent.js';
+import { createRenderLightComponentDefinition } from './builtins/RenderLightComponent.js';
 import {
     createResizableComponentDefinition,
     resolveObjectResizePolicy
@@ -56,6 +78,7 @@ import {
     ObjectMutationMode,
     normalizeObjectMutationAccess
 } from '../permissions/PermissionManager.js';
+import { consumeTrustedComponentEditorAction } from '../ui/ComponentEditor.js';
 
 const BUILTIN_DEFINITIONS = [
     createModelComponentDefinition,
@@ -83,6 +106,20 @@ const BUILTIN_DEFINITIONS = [
     createMaterialSurfaceComponentDefinition,
     createParticleEffectsComponentDefinition,
     createMediaScreenComponentDefinition,
+    createCameraComponentDefinition,
+    createTimelineComponentDefinition,
+    createAudioMixerComponentDefinition,
+    createAudioZoneComponentDefinition,
+    createMeshRendererComponentDefinition,
+    createLODGroupComponentDefinition,
+    createDecalComponentDefinition,
+    createReflectionProbeComponentDefinition,
+    createRenderVisibilityComponentDefinition,
+    createPostProcessStackComponentDefinition,
+    createVFXGraphComponentDefinition,
+    createWorldUIComponentDefinition,
+    createShaderAssetComponentDefinition,
+    createRenderLightComponentDefinition,
     createResizableComponentDefinition
 ];
 
@@ -207,6 +244,143 @@ function normalizeTarget(target, grid) {
     return null;
 }
 
+/**
+ * Adapt the existing signed direct-message route without granting runtime
+ * replication any unsigned fallback or implicit world authority. Interest
+ * fan-out, permissioned commands, and authority handoff all remain closed
+ * until their world-layer services expose explicit validated decisions.
+ */
+export function createComponentReplicationAdapter(grid, options = {}) {
+    const networkApi = () => grid.modules.get('core.network')?.api || null;
+    const usersApi = () => grid.modules.get('core.users')?.api || null;
+    const spacesApi = () => grid.modules.get('core.spaces')?.api || null;
+    const presenceApi = () => grid.modules.get('core.presence')?.api || null;
+    const authorityProviders = () => typeof options.authorityProviders === 'function'
+        ? options.authorityProviders()
+        : options.authorityProviders || null;
+    const peerForId = (peerId) => networkApi()?.getPeerById?.(String(peerId)) || null;
+    const blockedKeys = () => {
+        const blocked = usersApi()?.getBlockedUsers?.() || [];
+        const values = blocked instanceof Set ? [...blocked] : Array.isArray(blocked) ? blocked : [];
+        return new Set(values.map((entry) => typeof entry === 'string'
+            ? entry
+            : entry?.publicKey || entry?.key || entry?.id || null).filter(Boolean));
+    };
+    const peerAllowed = (peer) => {
+        if (!peer?.id || typeof peer.publicKey !== 'string' || !peer.publicKey) return false;
+        return !blockedKeys().has(peer.publicKey);
+    };
+    const verifiedPeer = (publicKey) => {
+        const api = networkApi();
+        const peer = api?.getPeerByPublicKey?.(String(publicKey)) || null;
+        if (!peerAllowed(peer) || api?.isPeerVerified?.(peer.publicKey) !== true) return null;
+        return { peerId: peer.id, publicKey: peer.publicKey };
+    };
+
+    return {
+        getLocalPublicKey() {
+            return usersApi()?.getPublicKey?.()
+                || usersApi()?.getCurrentUser?.()?.publicKey
+                || null;
+        },
+        getPeerPublicKey(peerId) {
+            const peer = peerForId(peerId);
+            return peerAllowed(peer) ? peer.publicKey : null;
+        },
+        resolvePeerForPublicKey(publicKey) {
+            const peer = networkApi()?.getPeerByPublicKey?.(String(publicKey)) || null;
+            return peerAllowed(peer) ? { peerId: peer.id, publicKey: peer.publicKey } : null;
+        },
+        listInterestedPeers(identity = {}) {
+            const context = spacesApi()?.getContext?.();
+            if (!context || context.type === 'plaza' || Number(identity.layerId) < 0) return [];
+            const layerId = Number(context.targetLayer ?? spacesApi()?.getActiveLayer?.());
+            if (!Number.isSafeInteger(layerId) || layerId !== Number(identity.layerId)) return [];
+            const localKey = usersApi()?.getPublicKey?.()
+                || usersApi()?.getCurrentUser?.()?.publicKey
+                || null;
+            const presences = presenceApi()?.getRemotePresences?.() || [];
+
+            if (context.type === 'personal') {
+                if (!localKey || identity.layerOwner !== localKey || context.owner !== localKey) return [];
+                const peers = new Map();
+                for (const presence of Array.isArray(presences) ? presences : []) {
+                    const activity = presence?.activity;
+                    if (!presence?.publicKey
+                        || activity?.context !== 'visiting'
+                        || activity.owner !== localKey
+                        || Number(activity.layerId ?? 0) !== layerId) continue;
+                    const peer = verifiedPeer(presence.publicKey);
+                    if (peer) peers.set(peer.peerId, peer);
+                }
+                return [...peers.values()].sort((left, right) =>
+                    String(left.peerId).localeCompare(String(right.peerId)));
+            }
+
+            if (context.type === 'visiting') {
+                const ownerKey = String(context.owner || '');
+                if (!ownerKey || identity.layerOwner !== ownerKey) return [];
+                const ownerPresence = (Array.isArray(presences) ? presences : [])
+                    .find((presence) => presence?.publicKey === ownerKey);
+                const activity = ownerPresence?.activity;
+                if (activity?.context !== 'personal'
+                    || activity.owner !== ownerKey
+                    || Number(activity.layerId ?? 0) !== layerId) return [];
+                const peer = verifiedPeer(ownerKey);
+                return peer ? [peer] : [];
+            }
+            return [];
+        },
+        async sendSigned(peerId, type, payload) {
+            const api = networkApi();
+            const peer = peerForId(peerId);
+            if (!api || api.getConnectionStatus?.() !== 'connected'
+                || !peerAllowed(peer) || typeof api.sendSignedToPeer !== 'function') return false;
+            const result = await api.sendSignedToPeer(peer.id, type, payload);
+            return result || false;
+        },
+        subscribeSigned(type, handler) {
+            const api = networkApi();
+            if (!api?.on || typeof handler !== 'function') return null;
+            let active = true;
+            const listener = (message = {}) => {
+                if (!active || message.verified !== true) return;
+                const peer = peerForId(message.fromPeerId);
+                if (!peerAllowed(peer) || peer.publicKey !== message.signer) return;
+                handler(message);
+            };
+            api.on(type, listener);
+            return () => {
+                if (!active) return false;
+                active = false;
+                // The live module getter may already resolve the replacement.
+                // Always detach from the emitter that owns this listener.
+                api.off?.(type, listener);
+                return true;
+            };
+        },
+        validateProvenance({ provenance } = {}) {
+            const peer = peerForId(provenance?.peerId || provenance?.fromPeerId);
+            return provenance?.verified === true
+                && peerAllowed(peer)
+                && peer.publicKey === provenance?.signer;
+        },
+        validateAuthorityTransition(details = {}) {
+            return authorityProviders()?.validate?.(
+                'validateAuthorityTransition', details.identity, details
+            ) || false;
+        },
+        validateCommandPermission(details = {}) {
+            return authorityProviders()?.validate?.(
+                'validateCommandPermission', details.identity, details
+            ) || false;
+        },
+        onDiagnostic(event) {
+            grid.modules.emit?.('component:replication-diagnostic', event);
+        }
+    };
+}
+
 export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
@@ -215,8 +389,19 @@ export default {
         const previous = ctx?.previousState || {};
         this.registry = new ComponentRegistry(previous.definitions);
         this.behaviors = new BehaviorRegistry(previous.behaviors);
+        this.authorityProviders = new ComponentAuthorityProviderRegistry(
+            previous.authorityProviders
+        );
+        this.replication = new ComponentReplicationManager(
+            createComponentReplicationAdapter(grid, {
+                authorityProviders: () => this.authorityProviders
+            })
+        );
+        this.replication.start();
         this.runtime = new ComponentRuntimeManager(grid, this.registry, this.behaviors, this, {
-            scheduledTasks: previous.scheduledTasks
+            scheduledTasks: previous.scheduledTasks,
+            replication: this.replication,
+            claimTrustedEditorInvocation: consumeTrustedComponentEditorAction
         });
         this.transactions = new ComponentTransactionCoordinator({
             registry: this.registry,
@@ -307,11 +492,14 @@ export default {
         grid.modules.on('module:unloaded', ({ id }) => {
             const removedTypes = this.registry?.purgeByOwner(id) || [];
             const removedBehaviors = this.behaviors?.purgeByOwner(id) || [];
+            this.authorityProviders?.purgeOwner?.(id);
             if (removedTypes.length) this._reconcileAll();
             if (removedBehaviors.length) this.runtime?.refreshBehaviorTypes(removedBehaviors);
         });
         grid.modules.on('module:before-unload', ({ id }) => {
             this.runtime?.unregisterScheduledOwner?.(id);
+            this.authorityProviders?.purgeOwner?.(id);
+            if (id === 'core.network') this.replication?.unbindTransport?.();
             const ownedTypes = [...(this.registry?.definitions || [])]
                 .filter(([, entry]) => entry?.owner === id)
                 .map(([type]) => type);
@@ -333,12 +521,21 @@ export default {
                     'Asset loader is reloading'
                 );
             }
-            if (id === 'core.audio') this.runtime?.suspendTypes('audio-source', 'Audio system is reloading');
+            if (id === 'core.audio') {
+                this.runtime?.suspendTypes(
+                    ['audio-source', 'audio-mixer', 'audio-zone'],
+                    'Audio system is reloading'
+                );
+            }
             if (id === 'core.scene') {
                 this.runtime?.suspendTypes(
                     [
                         'space-lighting', 'space-skybox', 'space-grid',
-                        'space-users', 'space-camera-effects', 'collider-walkable'
+                        'space-users', 'space-camera-effects', 'collider-walkable',
+                        'camera', 'timeline', 'mesh-renderer', 'lod-group', 'decal',
+                        'reflection-probe', 'render-visibility',
+                        'post-process-stack', 'vfx-graph', 'world-ui',
+                        'shader-material', 'render-light'
                     ],
                     'Scene environment is reloading'
                 );
@@ -349,23 +546,34 @@ export default {
                     [
                         'model', 'model-animation', 'audio-source',
                         'media-screen', 'space-skybox', 'space-grid',
-                        'particle-effects', 'material-surface'
+                        'particle-effects', 'material-surface', 'world-ui',
+                        'shader-material'
                     ],
                     'File storage is reloading'
                 );
             }
             if (id === 'core.ui') {
-                this.runtime?.suspendTypes('media-screen', 'UI surface manager is reloading');
+                this.runtime?.suspendTypes(
+                    ['media-screen', 'world-ui'],
+                    'UI surface manager is reloading'
+                );
             }
             if (id === 'core.spaces') this.runtime?.detachSpaces();
         });
         grid.modules.on('module:loaded', ({ id }) => {
+            if (id === 'core.network') this.replication?.rebindTransport?.();
             if (id === 'core.assets') this.runtime?.refreshTypes(['model', 'model-animation']);
-            if (id === 'core.audio') this.runtime?.refreshTypes('audio-source');
+            if (id === 'core.audio') {
+                this.runtime?.refreshTypes(['audio-source', 'audio-mixer', 'audio-zone']);
+            }
             if (id === 'core.scene') {
                 this.runtime?.refreshTypes([
                     'space-lighting', 'space-skybox', 'space-grid',
-                    'space-users', 'space-camera-effects', 'collider-walkable'
+                    'space-users', 'space-camera-effects', 'collider-walkable',
+                    'camera', 'timeline', 'mesh-renderer', 'lod-group', 'decal',
+                    'reflection-probe', 'render-visibility',
+                    'post-process-stack', 'vfx-graph', 'world-ui',
+                    'shader-material', 'render-light'
                 ]);
             }
             if (id === 'core.files') {
@@ -373,14 +581,20 @@ export default {
                 this.runtime?.refreshTypes([
                     'model', 'model-animation', 'audio-source',
                     'media-screen', 'space-skybox', 'space-grid',
-                    'particle-effects', 'material-surface'
+                    'particle-effects', 'material-surface', 'world-ui',
+                    'shader-material'
                 ]);
             }
-            if (id === 'core.ui') this.runtime?.refreshTypes('media-screen');
+            if (id === 'core.ui') this.runtime?.refreshTypes(['media-screen', 'world-ui']);
             if (id === 'core.ui') this.profilerWindow?.init?.();
             if (id === 'core.spaces') {
                 this.runtime?.syncActiveObjects();
                 this.runtime?.syncActiveSpace();
+            }
+        });
+        grid.modules.on('settings:changed', ({ key } = {}) => {
+            if (key === 'allowCustomShaders') {
+                this.runtime?.refreshTypes(['material-surface', 'shader-material']);
             }
         });
         this._bindFileEvents();
@@ -393,6 +607,16 @@ export default {
 
     onUpdate(deltaTime) {
         this.runtime?.update(deltaTime);
+        if (!this._replicationUpdate && this.replication?.update) {
+            const update = Promise.resolve(this.replication.update())
+                .catch((error) => {
+                    console.warn('[Components] Replication update failed:', error);
+                })
+                .finally(() => {
+                    if (this._replicationUpdate === update) this._replicationUpdate = null;
+                });
+            this._replicationUpdate = update;
+        }
     },
 
     async onUnload(grid, { reloading } = {}) {
@@ -401,23 +625,73 @@ export default {
         this._unbindFileEvents();
         this.profilerWindow?.destroy?.();
         this.profilerWindow = null;
+        await this._replicationUpdate?.catch?.(() => {});
+        this._replicationUpdate = null;
         // Transactions may be between isolated runtime staging and their live
         // swap. Abort and drain them while the runtime manager is still alive
         // so every applied candidate can reconcile its rollback.
         await this.transactions?.destroy?.();
         this.transactions = null;
         const scheduledTasks = reloading ? this.runtime?.exportScheduledTasks?.() || [] : [];
+        const authorityProviders = reloading
+            ? this.authorityProviders?.exportRecords?.() || new Map()
+            : null;
         this.runtime?.destroy();
         this.runtime = null;
+        this.replication?.destroy?.();
+        this.replication = null;
+        this.authorityProviders?.destroy?.();
+        this.authorityProviders = null;
         if (reloading) {
             return {
                 definitions: this.registry?.definitions || new Map(),
                 behaviors: this.behaviors?.definitions || new Map(),
-                scheduledTasks
+                scheduledTasks,
+                authorityProviders
             };
         }
         this.registry = null;
         this.behaviors = null;
+    },
+
+    _runtimeReplicationEntry(componentId) {
+        const id = String(componentId || '').trim();
+        const runtimeRecord = id ? this.runtime?.getRecord?.(id) : null;
+        const identity = runtimeRecord
+            ? this.runtime?.getReplicationIdentity?.(id)
+            : null;
+        const replicationRecord = identity
+            ? this.replication?.getRecord?.(identity)
+            : null;
+        if (!runtimeRecord || !identity || !replicationRecord?.registered) return null;
+        return { runtimeRecord, replicationRecord, identity };
+    },
+
+    async _requireOwnedAuthorityProvider(
+        ownerToken,
+        identity,
+        operation,
+        method,
+        details
+    ) {
+        const selected = this.authorityProviders?.resolveOwned?.(
+            ownerToken, identity, operation, details
+        );
+        if (!selected) {
+            throw new Error('The caller is not the active authority provider for this runtime');
+        }
+        const callback = selected.provider?.[method];
+        if (typeof callback !== 'function') {
+            throw new Error(`The active authority provider does not implement ${method}`);
+        }
+        let accepted = false;
+        try {
+            accepted = await callback.call(selected.provider, details) === true;
+        } catch (error) {
+            throw new Error(`Authority provider ${method} failed`, { cause: error });
+        }
+        if (!accepted) throw new Error(`Authority provider rejected ${operation}`);
+        return selected;
     },
 
     _bindFileEvents() {
@@ -913,6 +1187,145 @@ export default {
 
         listDefinitions(targetKind = null) {
             return this.registry.list(targetKind);
+        },
+
+        getReplicationDiagnostics(identity = null) {
+            return cloneJSON(this.replication?.getDiagnostics?.(identity), null);
+        },
+
+        getRuntimeReplicationIdentity(componentId) {
+            return this.runtime?.getReplicationIdentity?.(String(componentId || '')) || null;
+        },
+
+        getRuntimeReplicationDiagnostics(componentId) {
+            const entry = this._runtimeReplicationEntry(componentId);
+            return entry
+                ? cloneJSON(this.replication?.getDiagnostics?.(entry.identity), null)
+                : null;
+        },
+
+        listReplicationAuthorityProviders() {
+            return cloneJSON(this.authorityProviders?.getDiagnostics?.(), []);
+        },
+
+        registerReplicationAuthorityProvider(ownerToken, provider, options = {}) {
+            this.authorityProviders.register(ownerToken, provider, options);
+            const registrationGrid = this.grid;
+            let active = true;
+            return () => {
+                if (!active) return false;
+                active = false;
+                const live = registrationGrid.modules.get('core.components');
+                return live?.authorityProviders?.unregister?.(ownerToken, provider) || false;
+            };
+        },
+
+        unregisterReplicationAuthorityProvider(ownerToken) {
+            return this.authorityProviders?.unregister?.(ownerToken) || false;
+        },
+
+        async applyRuntimeAuthorityAssignment(ownerToken, componentId, rawAssignment = {}) {
+            const entry = this._runtimeReplicationEntry(componentId);
+            if (!entry) throw new Error('Component runtime replication is unavailable');
+            const assignment = cloneJSON(rawAssignment, null);
+            if (!assignment) throw new Error('Authority assignment must be cloneable');
+            const details = Object.freeze({
+                identity: cloneJSON(entry.identity, null),
+                assignment,
+                direction: 'inbound'
+            });
+            const selected = await this._requireOwnedAuthorityProvider(
+                ownerToken,
+                entry.identity,
+                'apply-assignment',
+                'validateAssignment',
+                details
+            );
+            if (this.authorityProviders?.resolveOwned?.(
+                ownerToken, entry.identity, 'apply-assignment', details
+            )?.provider !== selected.provider) {
+                throw new Error('The authority provider changed during assignment validation');
+            }
+            return this.replication.adoptAuthorityAssignment(entry.identity, assignment);
+        },
+
+        async transferRuntimeAuthority(
+            ownerToken,
+            componentId,
+            nextPublicKey,
+            options = {}
+        ) {
+            const entry = this._runtimeReplicationEntry(componentId);
+            if (!entry) throw new Error('Component runtime replication is unavailable');
+            const current = this.replication.getDiagnostics(entry.identity);
+            const requestedEpoch = Number(options.epoch);
+            const epoch = Number.isSafeInteger(requestedEpoch) && requestedEpoch > 0
+                ? requestedEpoch
+                : Number(current?.authorityEpoch || 0) + 1;
+            const proposed = Object.freeze({
+                version: 1,
+                identity: cloneJSON(entry.identity, null),
+                fromPublicKey: current?.authorityOwner || null,
+                toPublicKey: String(nextPublicKey || '').trim(),
+                previousEpoch: Number(current?.authorityEpoch || 0),
+                epoch,
+                effectiveAfterTick: Number.isSafeInteger(Number(options.effectiveAfterTick))
+                    && Number(options.effectiveAfterTick) >= 0
+                    ? Number(options.effectiveAfterTick)
+                    : Number(current?.tick || 0) + 1,
+                reason: String(options.reason || 'authored authority transfer')
+            });
+            const selected = await this._requireOwnedAuthorityProvider(
+                ownerToken,
+                entry.identity,
+                'transfer-assignment',
+                'validateAssignment',
+                Object.freeze({
+                    identity: cloneJSON(entry.identity, null),
+                    assignment: proposed,
+                    direction: 'outbound'
+                })
+            );
+            if (typeof selected.provider.persistAuthorityAssignment !== 'function') {
+                throw new Error(
+                    'The active authority provider cannot persist authority assignments');
+            }
+            const stillActive = this.authorityProviders?.resolveOwned?.(
+                ownerToken,
+                entry.identity,
+                'transfer-assignment',
+                { identity: entry.identity, assignment: proposed, direction: 'outbound' }
+            );
+            if (stillActive?.provider !== selected.provider) {
+                throw new Error('The authority provider changed during handoff validation');
+            }
+            const transfer = this.replication.transferAuthority(
+                entry.identity,
+                proposed.toPublicKey,
+                {
+                    ...options,
+                    epoch: proposed.epoch,
+                    effectiveAfterTick: proposed.effectiveAfterTick
+                }
+            );
+            try {
+                const persisted = await selected.provider.persistAuthorityAssignment({
+                    identity: cloneJSON(entry.identity, null),
+                    assignment: cloneJSON(transfer, null),
+                    direction: 'outbound'
+                });
+                if (persisted !== true) {
+                    throw new Error('The authored authority assignment was not persisted');
+                }
+            } catch (error) {
+                // transferAuthority already stopped the old authority. Remain
+                // fail-closed rather than attempting an unauthored rollback.
+                this.replication.releaseAuthority(entry.identity, {
+                    reason: 'authority assignment persistence failed'
+                });
+                throw new Error('Authority transfer persistence failed', { cause: error });
+            }
+            return cloneJSON(transfer, null);
         },
 
         listBehaviors(targetKind = null) {
@@ -1453,6 +1866,15 @@ export default {
 
         invokeComponentAction(componentId, actionName, args = {}) {
             return this.runtime.invokeComponentAction(componentId, actionName, args);
+        },
+
+        invokeEditorComponentAction(componentId, actionName, args = {}, ticket = null) {
+            return this.runtime?.invokeEditorComponentAction(
+                componentId,
+                actionName,
+                args,
+                ticket
+            ) ?? false;
         },
 
         getInteraction(objectId) {

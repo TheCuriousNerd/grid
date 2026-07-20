@@ -4,7 +4,8 @@ import assert from 'node:assert/strict';
 import {
     buildCameraEffectFragmentShader,
     normalizeCameraEffectConfig,
-    PostProcessManager
+    PostProcessManager,
+    ResolutionScaledShaderPass
 } from '../src/modules/core/scene/PostProcessManager.js';
 
 class FakeComposer {
@@ -346,4 +347,56 @@ test('destroy disposes renderer-bound resources idempotently', () => {
     assert.equal(effectPass.disposed, true);
     assert.equal(outputPass.disposed, true);
     assert.equal(manager.render(0.1), false);
+});
+
+test('ordered stacks isolate a broken pass and keep later healthy passes active', () => {
+    const { manager, renderer } = createHarness({ allowCustomShaders: true });
+    assert.equal(manager.applyStack(Symbol('stack'), [
+        { id: 'broken', effect: 'sepia', order: 0 },
+        { id: 'healthy', effect: 'grayscale', order: 1 }
+    ]), true);
+    const composer = manager.composer;
+    manager.effectPasses[0].reportShaderError = true;
+
+    assert.equal(manager.render(1 / 60), true);
+    assert.equal(manager.composer, composer);
+    assert.equal(manager.effectPasses[0].enabled, false);
+    assert.notEqual(manager.effectPasses[1].enabled, false);
+    assert.deepEqual(manager.getStatus().passFailures.map(({ id }) => id), ['broken']);
+    assert.equal(renderer.directRenders, 0);
+});
+
+test('scene-aware presets request bounded auxiliary inputs and pass scaling owns a real target', () => {
+    const { manager } = createHarness();
+    assert.equal(manager.applyStack(Symbol('scene-aware'), [{
+        id: 'outline',
+        effect: 'outline',
+        resolutionScale: 0.5,
+        parameters: { threshold: 0.001, softness: 0.02 }
+    }]), true);
+    assert.deepEqual(manager.getStatus().inputs.requirements.sort(), ['depth', 'normal']);
+    manager.destroy();
+
+    const pass = new ResolutionScaledShaderPass({
+        uniforms: { tDiffuse: { value: null } },
+        vertexShader: 'void main() { gl_Position = vec4(position, 1.0); }',
+        fragmentShader: 'uniform sampler2D tDiffuse; void main() { gl_FragColor = texture2D(tDiffuse, vec2(0.5)); }'
+    });
+    pass.setResolutionScale(0.5);
+    pass.setSize(800, 450);
+    assert.equal(pass.target.width, 400);
+    assert.equal(pass.target.height, 225);
+    pass.dispose();
+});
+
+test('explicit color-pass fusion reduces draw calls without requiring custom-shader consent', () => {
+    const { manager } = createHarness({ allowCustomShaders: false });
+    assert.equal(manager.applyStack(Symbol('fused'), [
+        { id: 'gray', effect: 'grayscale', fusionGroup: 'grade', intensity: 0.5 },
+        { id: 'vignette', effect: 'vignette', fusionGroup: 'grade', intensity: 0.8 }
+    ]), true);
+    assert.equal(manager.effectPasses.length, 1);
+    assert.deepEqual(manager.stackConfigs[0].fusedIds, ['gray', 'vignette']);
+    assert.equal(manager.getStatus().blocked, false);
+    manager.destroy();
 });

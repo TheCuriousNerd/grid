@@ -326,6 +326,38 @@ function standaloneColliderDescriptor(record) {
     };
 }
 
+function navigationReference(value) {
+    if (typeof value === 'string') return { objectId: value, componentId: null };
+    if (!value || typeof value !== 'object') return { objectId: null, componentId: null };
+    return {
+        objectId: typeof value.objectId === 'string' && value.objectId
+            ? value.objectId : null,
+        componentId: typeof value.componentId === 'string' && value.componentId
+            ? value.componentId : null
+    };
+}
+
+function navigationSourceForCollider(record) {
+    const descriptor = standaloneColliderDescriptor(record);
+    const metadata = clonePlain(descriptor.metadata, {}) || {};
+    return {
+        id: `physics-collider:${record.id}`,
+        enabled: descriptor.enabled !== false,
+        walkable: metadata.walkable !== false && descriptor.trigger !== true,
+        solid: descriptor.trigger !== true,
+        area: String(metadata.navigationArea || metadata.area || 'default').slice(0, 128),
+        cost: finite(metadata.navigationCost ?? metadata.cost, 1, 0.001, 100000),
+        shape: clonePlain(descriptor.shape, null),
+        transform: clonePlain(descriptor.transform, null),
+        metadata: {
+            ...metadata,
+            objectId: record.objectId,
+            componentId: record.id,
+            source: 'core.physics'
+        }
+    };
+}
+
 function bodyConfiguration(record, colliders, includeInitialState) {
     const properties = record.properties;
     const transform = captureObjectTransform(record.object);
@@ -1549,6 +1581,81 @@ export function createCorePhysicsModule() {
                 return this.query.getProxy(id, publicQueryOptions({ triggers: 'include' }));
             },
 
+            /**
+             * Resolve explicit object/component references into immutable navigation
+             * inputs. This is the supported bridge between navigation builds and the
+             * live physics registry; callers never receive bodies, query proxies, or
+             * Three.js objects.
+             */
+            getNavigationBuildSources(sourceReferences = [], options = {}) {
+                if (!Array.isArray(sourceReferences)) {
+                    throw new Error('Navigation source references must be a list');
+                }
+                if (sourceReferences.length > 2048) {
+                    throw new Error('Navigation source reference budget exceeded (2048)');
+                }
+                const result = [];
+                const seen = new Set();
+                for (const rawReference of sourceReferences) {
+                    if (options.signal?.aborted) {
+                        const error = new Error('Navigation source resolution was cancelled');
+                        error.name = 'AbortError';
+                        throw error;
+                    }
+                    const reference = navigationReference(rawReference);
+                    if (!reference.objectId && !reference.componentId) {
+                        throw new Error('Navigation sources require an objectId or componentId');
+                    }
+                    const records = reference.componentId
+                        ? [this.componentColliders.get(reference.componentId)].filter(Boolean)
+                        : [...(this.objectColliderIds.get(reference.objectId) || [])]
+                            .map((id) => this.componentColliders.get(id))
+                            .filter(Boolean)
+                            .sort((left, right) => codeUnitCompare(left.id, right.id));
+                    const matching = reference.objectId
+                        ? records.filter((record) => record.objectId === reference.objectId)
+                        : records;
+                    if (!matching.length) {
+                        const id = reference.componentId || reference.objectId;
+                        throw new Error(`Navigation source '${id}' has no live Physics Collider`);
+                    }
+                    for (const record of matching) {
+                        if (seen.has(record.id)) continue;
+                        if (!this._canQuery(record.configuration?.metadata || {}, options)) {
+                            throw new Error(`Navigation source '${record.id}' is not visible to this caller`);
+                        }
+                        const source = navigationSourceForCollider(record);
+                        if (!source.shape || !source.transform) {
+                            throw new Error(`Navigation source '${record.id}' could not be cloned`);
+                        }
+                        result.push(source);
+                        seen.add(record.id);
+                    }
+                }
+                return clonePlain(result, []);
+            },
+
+            getObjectProxyIds(objectId) {
+                const id = String(objectId || '');
+                if (!id) return [];
+                const result = [];
+                for (const componentId of this.objectColliderIds.get(id) || []) {
+                    const record = this.componentColliders.get(componentId);
+                    if (!record || !this._canQuery(record.configuration?.metadata || {}, {})) continue;
+                    if (record.standalone) result.push(record.proxyId);
+                }
+                const bodyId = this.objectBodyIds.get(id);
+                const body = bodyId ? this.world?.bodies?.get?.(bodyId) : null;
+                if (body) {
+                    for (const collider of body.colliders || []) {
+                        const proxyId = `physics:${body.id}:${collider.id}`;
+                        const proxy = this.query?.proxies?.get?.(proxyId);
+                        if (proxy && this._canQuery(proxy.metadata || {}, {})) result.push(proxyId);
+                    }
+                }
+                return [...new Set(result)].sort(codeUnitCompare);
+            },
+
             raycast(options = {}, out = []) {
                 return this.query.raycast(publicQueryOptions(options), out);
             },
@@ -1787,6 +1894,14 @@ export function createCorePhysicsModule() {
                 const entry = this.controllers.get(String(componentId));
                 if (!entry?.componentManaged || !this._canMutateController(entry)) return null;
                 return entry.controller.move(desiredDelta, options);
+            },
+
+            getCharacterState(componentId) {
+                const entry = this.controllers.get(String(componentId));
+                if (!entry?.componentManaged) return null;
+                const metadata = entry.controller?.metadata || {};
+                if (!this._canQuery(metadata, {})) return null;
+                return clonePlain(entry.controller.getState?.(), null);
             },
 
             teleportCharacter(componentId, position, options = {}) {

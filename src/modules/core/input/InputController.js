@@ -11,7 +11,8 @@ const INTERACTIVE_KEYBOARD_SELECTOR = [
     '[role="slider"]',
     '[role="tab"]',
     '[role="menuitem"]',
-    '[role="option"]'
+    '[role="option"]',
+    '[data-grid-world-surface="true"]'
 ].join(',');
 
 export function isInteractiveKeyboardTarget(element) {

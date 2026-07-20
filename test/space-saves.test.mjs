@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import entitiesModuleDefinition from '../src/modules/core/entities/index.js';
+import { setEntityPersistenceTransform } from '../src/modules/core/entities/Entity.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
@@ -2247,6 +2248,44 @@ test('model up-axis property patches share the transform persistence boundary', 
     }, PERSONAL_LAYER);
     assert.equal(Object.prototype.hasOwnProperty.call(model.data, 'modelUpAxis'), false);
     assert.equal(orientationUpdates, 2);
+});
+
+test('transform deltas broadcast the authored transform beneath animation presentation', () => {
+    const harness = createHarness();
+    const cube = makeEntity('animated-transform', 'core:cube', {
+        position: { x: 20, y: 2, z: 3 },
+        rotation: { x: 0, y: 0.75, z: 0 },
+        scale: { x: 1, y: 1, z: 1 }
+    });
+    const presentationOwner = {
+        reconcilePersistenceTransform() {
+            return setEntityPersistenceTransform(cube, presentationOwner, {
+                position: { x: 10, y: 2, z: 3 },
+                rotation: { x: 0, y: 0.75, z: 0 },
+                scale: { x: 1, y: 1, z: 1 }
+            });
+        }
+    };
+    setEntityPersistenceTransform(cube, presentationOwner, {
+        position: { x: 10, y: 2, z: 3 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 }
+    });
+    harness.addEntity(cube);
+
+    let outgoing = null;
+    harness.manager._broadcastEntityDelta = (action, payload) => {
+        outgoing = { action, payload: clone(payload) };
+    };
+    harness.manager.commitEntityTransform(cube.id);
+
+    assert.equal(outgoing.action, 'move');
+    assert.equal(outgoing.payload.position.x, 10,
+        'the sampled presentation channel is not broadcast as authored state');
+    assert.equal(outgoing.payload.rotation.y, 0.75,
+        'the unrelated authored rotation edit is broadcast');
+    assert.equal(cube.position.x, 20,
+        'broadcasting authored state does not disturb live presentation');
 });
 
 test('animation loop property patches share the transform persistence boundary', async () => {

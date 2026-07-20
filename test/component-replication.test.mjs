@@ -1,0 +1,765 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import {
+    COMPONENT_REPLICATION_MODES,
+    DEFAULT_COMPONENT_REPLICATION,
+    ReplicationMode,
+    RuntimeAuthorityPolicy,
+    RuntimeCommandAccess,
+    SUBSYSTEM_REPLICATION_POLICIES,
+    createSimulationIdentity,
+    normalizeComponentReplicationDefinition,
+    replicationModeForField,
+    sameSimulationIdentity,
+    simulationIdentityKey,
+    validateComponentReplicationDefinition
+} from '../src/modules/core/components/ComponentReplicationContract.js';
+import {
+    COMPONENT_REPLICATION_MESSAGE_TYPE,
+    ComponentReplicationManager,
+    INTERNAL_BASELINE_REQUEST_COMMAND,
+    ReplicationPacketKind
+} from '../src/modules/core/components/ComponentReplicationManager.js';
+
+function identity(overrides = {}) {
+    return createSimulationIdentity({
+        layerOwner: 'key-a',
+        layerId: 7,
+        targetKind: 'object',
+        targetId: 'owner-wire-object-1',
+        componentId: 'component-instance-1',
+        ...overrides
+    });
+}
+
+function runtimeState(value = 0) {
+    return {
+        state: { value },
+        applied: [],
+        events: [],
+        predictions: [],
+        reconciliations: []
+    };
+}
+
+function sharedDefinition(options = {}) {
+    const predicted = options.predicted === true;
+    const commandAllow = options.commandAllow || RuntimeCommandAccess.OWNER;
+    return {
+        id: options.id || 'test:replicated-component',
+        propertySchema: {
+            value: { type: 'number' }
+        },
+        replication: {
+            version: 1,
+            fields: {
+                '*': ReplicationMode.AUTHORED_CONFIGURATION,
+                value: ReplicationMode.AUTHORED_CONFIGURATION
+            },
+            runtime: {
+                mode: predicted
+                    ? ReplicationMode.PREDICTED_PRESENTATION
+                    : ReplicationMode.AUTHORITATIVE_STATE,
+                authority: options.authority || RuntimeAuthorityPolicy.LAYER_OWNER,
+                stateVersion: 1,
+                snapshotHz: 10,
+                interpolationDelayMs: options.interpolationDelayMs
+                    ?? (predicted ? 100 : 0),
+                prediction: predicted,
+                budgets: options.budgets || {},
+                captureState(runtime) {
+                    return runtime.state;
+                },
+                validateState(state) {
+                    return !!state && Number.isFinite(state.value);
+                },
+                applyState(runtime, state, context) {
+                    runtime.state = structuredClone(state);
+                    runtime.applied.push({ state: structuredClone(state), context });
+                },
+                executeCommand(_runtime, name, args) {
+                    if (name !== 'set') return { accepted: false, reason: 'unknown command' };
+                    return { delta: { value: Number(args?.value) } };
+                },
+                predictCommand(runtime, name, args) {
+                    const before = structuredClone(runtime.state);
+                    if (name === 'set') runtime.state = { value: Number(args?.value) };
+                    const prediction = { before, after: structuredClone(runtime.state) };
+                    runtime.predictions.push(prediction);
+                    return prediction;
+                },
+                reconcilePrediction(runtime, prediction, resolution) {
+                    if (!resolution.accepted && resolution.authoritativeState) {
+                        runtime.state = structuredClone(resolution.authoritativeState);
+                    }
+                    runtime.reconciliations.push({ prediction, resolution });
+                },
+                applyEvent(runtime, data, context) {
+                    runtime.events.push({ data: structuredClone(data), context });
+                }
+            },
+            commands: {
+                set: {
+                    mode: ReplicationMode.OWNER_AUTHORED_COMMAND,
+                    allow: commandAllow,
+                    predict: predicted
+                }
+            },
+            events: {
+                pulse: { mode: ReplicationMode.TRANSIENT_EVENT }
+            }
+        }
+    };
+}
+
+function register(manager, runtime, options = {}) {
+    return manager.registerRuntime({
+        identity: options.identity || identity(),
+        definition: options.definition || sharedDefinition(options),
+        runtime,
+        ownerPublicKey: options.ownerPublicKey || 'key-a',
+        authorityPublicKey: options.authorityPublicKey || 'key-a',
+        epoch: options.epoch || 1,
+        acquire: options.acquire === true,
+        reportUsage: options.reportUsage
+    });
+}
+
+function createNetwork({ autoDelivery = false, now = 1_000 } = {}) {
+    const clock = { value: now };
+    const endpoints = new Map();
+    const sent = [];
+    const interests = new Map();
+
+    const network = {
+        clock,
+        endpoints,
+        sent,
+        autoDelivery,
+        setInterest(peerId, interestedPeerIds) {
+            interests.set(peerId, new Set(interestedPeerIds));
+        },
+        add(peerId, publicKey, managerOptions = {}) {
+            let id = 0;
+            const manager = new ComponentReplicationManager({
+                now: () => clock.value,
+                randomUUID: () => `${peerId}-uuid-${++id}`,
+                getLocalPublicKey: () => publicKey,
+                getPeerPublicKey: (candidateId) =>
+                    endpoints.get(candidateId)?.publicKey || null,
+                resolvePeerForPublicKey: (candidateKey) => {
+                    const match = [...endpoints.values()].find(
+                        (endpoint) => endpoint.publicKey === candidateKey
+                    );
+                    return match
+                        ? { peerId: match.peerId, publicKey: match.publicKey }
+                        : null;
+                },
+                listInterestedPeers: () => {
+                    const selected = interests.get(peerId);
+                    return [...endpoints.values()]
+                        .filter((endpoint) => endpoint.peerId !== peerId)
+                        .filter((endpoint) => !selected || selected.has(endpoint.peerId))
+                        .map((endpoint) => ({
+                            peerId: endpoint.peerId,
+                            publicKey: endpoint.publicKey
+                        }));
+                },
+                sendSigned: async (to, type, payload) => {
+                    assert.equal(type, COMPONENT_REPLICATION_MESSAGE_TYPE);
+                    const message = {
+                        from: peerId,
+                        to,
+                        packet: structuredClone(payload.packet)
+                    };
+                    sent.push(message);
+                    if (network.autoDelivery && endpoints.has(to)) {
+                        await network.deliver(message);
+                    }
+                    return true;
+                },
+                setInterval: null,
+                ...managerOptions
+            });
+            const endpoint = { peerId, publicKey, manager };
+            endpoints.set(peerId, endpoint);
+            return endpoint;
+        },
+        take() {
+            return sent.splice(0, sent.length);
+        },
+        async deliver(message, provenance = {}) {
+            const receiver = endpoints.get(message.to);
+            const sender = endpoints.get(message.from);
+            assert.ok(receiver, `missing receiver ${message.to}`);
+            assert.ok(sender, `missing sender ${message.from}`);
+            return await receiver.manager.receive(
+                structuredClone(message.packet),
+                {
+                    verified: true,
+                    signer: sender.publicKey,
+                    peerId: sender.peerId,
+                    timestamp: clock.value,
+                    ...provenance
+                }
+            );
+        }
+    };
+    return network;
+}
+
+test('contract exposes six modes, safe defaults, and strict definition validation', () => {
+    assert.deepEqual(COMPONENT_REPLICATION_MODES, [
+        'authored-configuration',
+        'owner-authored-command',
+        'authoritative-state',
+        'transient-event',
+        'predicted-presentation',
+        'local-only'
+    ]);
+
+    const defaults = normalizeComponentReplicationDefinition({
+        propertySchema: { speed: { type: 'number' } }
+    });
+    assert.equal(defaults.runtime.mode, ReplicationMode.LOCAL_ONLY);
+    assert.equal(defaults.fields['*'], ReplicationMode.AUTHORED_CONFIGURATION);
+    assert.equal(replicationModeForField(defaults, 'speed'),
+        ReplicationMode.AUTHORED_CONFIGURATION);
+    assert.equal(DEFAULT_COMPONENT_REPLICATION.runtime.prediction, false);
+
+    const fieldNames = ['authored', 'command', 'state', 'event', 'predicted', 'local'];
+    const allModes = normalizeComponentReplicationDefinition({
+        propertySchema: Object.fromEntries(fieldNames.map((name) => [name, { type: 'json' }])),
+        replication: {
+            fields: Object.fromEntries(fieldNames.map((name, index) => [
+                name,
+                COMPONENT_REPLICATION_MODES[index]
+            ]))
+        }
+    });
+    assert.deepEqual(fieldNames.map((name) => allModes.fields[name]),
+        COMPONENT_REPLICATION_MODES);
+
+    const missingExecutor = validateComponentReplicationDefinition({
+        replication: {
+            runtime: {
+                mode: ReplicationMode.AUTHORITATIVE_STATE,
+                snapshotHz: 10,
+                captureState() { return {}; },
+                applyState() {}
+            },
+            commands: { launch: ReplicationMode.OWNER_AUTHORED_COMMAND }
+        }
+    });
+    assert.equal(missingExecutor.valid, false);
+    assert.match(missingExecutor.errors[0].message, /executeCommand/);
+
+    assert.throws(() => normalizeComponentReplicationDefinition({
+        propertySchema: { speed: { type: 'number' } },
+        replication: { fields: { missing: ReplicationMode.LOCAL_ONLY } }
+    }), /does not match a declared property/);
+    assert.throws(() => normalizeComponentReplicationDefinition({
+        replication: {
+            runtime: {
+                mode: ReplicationMode.PREDICTED_PRESENTATION,
+                snapshotHz: 10,
+                captureState() { return {}; },
+                applyState() {}
+            }
+        }
+    }), /reconcilePrediction/);
+    assert.throws(() => normalizeComponentReplicationDefinition({
+        replication: {
+            runtime: {
+                mode: ReplicationMode.AUTHORITATIVE_STATE,
+                snapshotHz: 10,
+                prediction: true,
+                captureState() { return {}; },
+                applyState() {},
+                reconcilePrediction() {}
+            }
+        }
+    }), /Only predicted-presentation/);
+});
+
+test('simulation identity is stable, owner-wire based, and collision safe', () => {
+    const first = identity();
+    const same = identity({ targetId: 'owner-wire-object-1' });
+    const otherLayer = identity({ layerId: 8 });
+    assert.equal(simulationIdentityKey(first), simulationIdentityKey(same));
+    assert.equal(sameSimulationIdentity(first, same), true);
+    assert.equal(sameSimulationIdentity(first, otherLayer), false);
+    assert.ok(Object.isFrozen(first));
+    assert.throws(() => createSimulationIdentity({
+        layerOwner: 'key-a',
+        layerId: 7,
+        targetKind: 'space',
+        targetId: 'different-local-id',
+        componentId: 'space-component'
+    }), /targetId must equal its layerId/);
+});
+
+test('subsystem policy is explicit and enables only the existing authored prefab path', () => {
+    assert.equal(SUBSYSTEM_REPLICATION_POLICIES['state-machine'].mode,
+        ReplicationMode.AUTHORITATIVE_STATE);
+    assert.equal(SUBSYSTEM_REPLICATION_POLICIES['transform-animator'].mode,
+        ReplicationMode.PREDICTED_PRESENTATION);
+    for (const name of [
+        'physics', 'ai', 'timelines', 'media-audio', 'particles', 'creator-runtime'
+    ]) {
+        assert.equal(SUBSYSTEM_REPLICATION_POLICIES[name].mode, ReplicationMode.LOCAL_ONLY);
+        assert.equal(SUBSYSTEM_REPLICATION_POLICIES[name].enabled, false);
+    }
+    assert.equal(SUBSYSTEM_REPLICATION_POLICIES['linked-prefab'].enabled, true);
+    assert.equal(SUBSYSTEM_REPLICATION_POLICIES['linked-prefab'].mode,
+        ReplicationMode.AUTHORED_CONFIGURATION);
+});
+
+test('authority handoff increments epochs and stops the previous authority first', () => {
+    const first = new ComponentReplicationManager({
+        getLocalPublicKey: () => 'key-a',
+        setInterval: null
+    });
+    register(first, runtimeState(), { acquire: true });
+    assert.equal(first.isAuthority(identity()), true);
+    first.advanceAuthorityTick(identity(), 3);
+
+    const transfer = first.transferAuthority(identity(), 'key-b', {
+        reason: 'object ownership changed'
+    });
+    assert.equal(first.isAuthority(identity()), false);
+    assert.equal(transfer.previousEpoch, 1);
+    assert.equal(transfer.epoch, 2);
+    assert.equal(transfer.effectiveAfterTick, 4);
+    assert.ok(Object.isFrozen(transfer));
+
+    const second = new ComponentReplicationManager({
+        getLocalPublicKey: () => 'key-b',
+        setInterval: null
+    });
+    register(second, runtimeState(), {
+        authorityPublicKey: 'key-b',
+        epoch: transfer.epoch,
+        acquire: true
+    });
+    assert.equal(second.isAuthority(identity()), true);
+    assert.equal(second.adoptAuthorityAssignment(identity(), {
+        authorityPublicKey: 'key-a', epoch: 1
+    }), false);
+    assert.equal(second.releaseAuthority(identity()), true);
+    assert.equal(second.isAuthority(identity()), false);
+    first.destroy();
+    second.destroy();
+});
+
+test('object-owner authority requires the actual object owner and never falls back to the layer', () => {
+    const manager = new ComponentReplicationManager({
+        getLocalPublicKey: () => 'object-owner-key',
+        setInterval: null
+    });
+    const definition = sharedDefinition({ authority: RuntimeAuthorityPolicy.OBJECT_OWNER });
+
+    assert.throws(() => manager.registerRuntime({
+        identity: identity(), definition, runtime: runtimeState()
+    }), (error) => error.code === 'COMPONENT_OBJECT_OWNER_REQUIRED');
+    assert.throws(() => manager.registerRuntime({
+        identity: identity(),
+        definition,
+        runtime: runtimeState(),
+        ownerPublicKey: 'different-owner-key',
+        objectOwnerPublicKey: 'object-owner-key'
+    }), (error) => error.code === 'COMPONENT_OBJECT_OWNER_REQUIRED');
+
+    const dispose = manager.registerRuntime({
+        identity: identity(),
+        definition,
+        runtime: runtimeState(),
+        ownerPublicKey: 'object-owner-key',
+        objectOwnerPublicKey: 'object-owner-key'
+    });
+    const record = manager.getRecord(identity());
+    assert.equal(record.ownerPublicKey, 'object-owner-key');
+    assert.equal(record.authorityPublicKey, 'object-owner-key');
+    dispose();
+    manager.destroy();
+});
+
+test('signed baseline, delta, and event streams converge and deduplicate', async () => {
+    const usage = [];
+    const network = createNetwork({ autoDelivery: true });
+    const authority = network.add('a', 'key-a');
+    const follower = network.add('b', 'key-b');
+    const authorityRuntime = runtimeState(0);
+    const followerRuntime = runtimeState(-1);
+    register(authority.manager, authorityRuntime, { acquire: true });
+    register(follower.manager, followerRuntime, {
+        reportUsage: (metrics) => usage.push(metrics)
+    });
+
+    const baseline = await authority.manager.publishBaseline(identity(), { value: 0 });
+    assert.equal(baseline.sent, 1);
+    assert.equal(baseline.revision, 1);
+    const delta = await authority.manager.publishDelta(identity(), { value: 5 });
+    assert.equal(delta.revision, 2);
+    await authority.manager.publishEvent(identity(), 'pulse', { count: 2 });
+
+    assert.deepEqual(followerRuntime.state, { value: 5 });
+    assert.equal(followerRuntime.events.length, 1);
+    assert.deepEqual(followerRuntime.events[0].data, { count: 2 });
+
+    const duplicate = network.sent.at(-1);
+    assert.equal(await network.deliver(duplicate), false);
+    const diagnostics = follower.manager.getDiagnostics(identity());
+    assert.equal(diagnostics.revision, 2);
+    assert.equal(diagnostics.diagnostics.duplicatePackets, 1);
+    assert.ok(diagnostics.bandwidth.receivedBytes > 0);
+    assert.ok(usage.some((entry) => entry.networkBytes > 0
+        && entry.networkMessages === 1));
+    assert.equal(follower.manager.getProfilerSnapshot().runtimes.length, 1);
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('concurrent authority publishes serialize state reduction and wire revisions', async () => {
+    let releaseFirst;
+    const firstMayFinish = new Promise((resolve) => { releaseFirst = resolve; });
+    const reducerStarts = [];
+    const definition = sharedDefinition();
+    definition.replication.runtime.reduceDelta = async (state, delta) => {
+        reducerStarts.push(delta.add);
+        if (delta.add === 1) await firstMayFinish;
+        return { value: state.value + delta.add };
+    };
+    const network = createNetwork();
+    const authority = network.add('a', 'key-a');
+    network.add('b', 'key-b');
+    register(authority.manager, runtimeState(0), { acquire: true, definition });
+    await authority.manager.publishBaseline(identity(), { value: 0 });
+    network.take();
+
+    const first = authority.manager.publishDelta(identity(), { add: 1 });
+    await Promise.resolve();
+    const second = authority.manager.publishDelta(identity(), { add: 2 });
+    await Promise.resolve();
+    assert.deepEqual(reducerStarts, [1]);
+    releaseFirst();
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+
+    assert.deepEqual(reducerStarts, [1, 2]);
+    assert.equal(firstResult.revision, 2);
+    assert.equal(secondResult.revision, 3);
+    assert.deepEqual(authority.manager.getRecord(identity()).currentState, { value: 3 });
+    const packets = network.take().map((message) => message.packet);
+    assert.deepEqual(packets.map((packet) => packet.sequence), [2, 3]);
+    assert.deepEqual(packets.map((packet) => packet.revision), [2, 3]);
+    authority.manager.destroy();
+});
+
+test('provenance fails closed and a validation hook can tighten signed transport', async () => {
+    let hookCalls = 0;
+    const network = createNetwork();
+    const authority = network.add('a', 'key-a');
+    const follower = network.add('b', 'key-b', {
+        validateProvenance({ packet }) {
+            hookCalls += 1;
+            return packet.payload?.state?.allowed === true
+                || packet.kind !== ReplicationPacketKind.BASELINE;
+        }
+    });
+    register(authority.manager, runtimeState(), { acquire: true });
+    const followerRuntime = runtimeState(-1);
+    register(follower.manager, followerRuntime);
+
+    await authority.manager.publishBaseline(identity(), { value: 1, allowed: true });
+    const [message] = network.take();
+    assert.equal(await network.deliver(message, { signer: 'forged-key' }), false);
+    assert.equal(hookCalls, 0);
+    assert.equal(await network.deliver(message), true);
+    assert.equal(hookCalls, 1);
+    assert.deepEqual(followerRuntime.state, { value: 1, allowed: true });
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('gap recovery is peer-local and catch-up baselines do not create other revision gaps', async () => {
+    const network = createNetwork();
+    const authority = network.add('a', 'key-a');
+    const followerB = network.add('b', 'key-b');
+    const followerC = network.add('c', 'key-c');
+    const runtimeB = runtimeState(-1);
+    const runtimeC = runtimeState(-1);
+    register(authority.manager, runtimeState(0), { acquire: true });
+    register(followerB.manager, runtimeB);
+    register(followerC.manager, runtimeC);
+
+    await authority.manager.publishBaseline(identity(), { value: 0 });
+    for (const message of network.take()) assert.equal(await network.deliver(message), true);
+
+    await authority.manager.publishDelta(identity(), { value: 1 });
+    const firstDelta = network.take();
+    assert.equal(await network.deliver(firstDelta.find((item) => item.to === 'c')), true);
+    // Drop B's sequence 2.
+
+    await authority.manager.publishDelta(identity(), { value: 2 });
+    const secondDelta = network.take();
+    assert.equal(await network.deliver(secondDelta.find((item) => item.to === 'c')), true);
+    assert.equal(await network.deliver(secondDelta.find((item) => item.to === 'b')), false);
+    const [request] = network.take();
+    assert.equal(request.packet.payload.name, INTERNAL_BASELINE_REQUEST_COMMAND);
+    assert.equal(await network.deliver(request), true);
+    const [catchUp] = network.take();
+    assert.equal(catchUp.packet.kind, ReplicationPacketKind.BASELINE);
+    assert.equal(catchUp.packet.revision, 3);
+    assert.equal(await network.deliver(catchUp), true);
+
+    await authority.manager.publishDelta(identity(), { value: 3 });
+    const finalDelta = network.take();
+    for (const message of finalDelta) {
+        assert.equal(await network.deliver(message), true,
+            `follower ${message.to} should accept revision 4`);
+    }
+    assert.deepEqual(runtimeB.state, { value: 3 });
+    assert.deepEqual(runtimeC.state, { value: 3 });
+    assert.equal(followerB.manager.getDiagnostics(identity()).diagnostics.gapCount, 1);
+    assert.equal(followerC.manager.getDiagnostics(identity()).diagnostics.gapCount, 0);
+    authority.manager.destroy();
+    followerB.manager.destroy();
+    followerC.manager.destroy();
+});
+
+test('baseline catch-up requires the requester to remain interested with the same public key', async () => {
+    const network = createNetwork();
+    const authority = network.add('a', 'key-a');
+    const follower = network.add('b', 'key-b');
+    register(authority.manager, runtimeState(0), { acquire: true });
+    register(follower.manager, runtimeState(-1));
+
+    await authority.manager.publishBaseline(identity(), { value: 0 });
+    assert.equal(await network.deliver(network.take()[0]), true);
+    await authority.manager.publishDelta(identity(), { value: 1 });
+    network.take(); // Drop sequence 2.
+    await authority.manager.publishDelta(identity(), { value: 2 });
+    assert.equal(await network.deliver(network.take()[0]), false);
+    const firstRequest = network.take()[0];
+    assert.equal(firstRequest.packet.payload.name, INTERNAL_BASELINE_REQUEST_COMMAND);
+
+    authority.manager.listInterestedPeers = () => [];
+    assert.equal(await network.deliver(firstRequest), false);
+    assert.deepEqual(network.take(), []);
+
+    network.clock.value += 1_001;
+    authority.manager.listInterestedPeers = () => [{
+        peerId: 'b', publicKey: 'different-key'
+    }];
+    assert.equal(await follower.manager._requestBaseline(
+        follower.manager.getRecord(identity()), 'a'), true);
+    assert.equal(await network.deliver(network.take()[0]), false);
+    assert.deepEqual(network.take(), []);
+
+    network.clock.value += 1_001;
+    authority.manager.listInterestedPeers = () => [{ peerId: 'b', publicKey: 'key-b' }];
+    assert.equal(await follower.manager._requestBaseline(
+        follower.manager.getRecord(identity()), 'a'), true);
+    assert.equal(await network.deliver(network.take()[0]), true);
+    const catchUp = network.take()[0];
+    assert.equal(catchUp.packet.kind, ReplicationPacketKind.BASELINE);
+    assert.equal(await network.deliver(catchUp), true);
+
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('unknown component packets remain opaque and replay after definition registration', async () => {
+    const network = createNetwork();
+    const authority = network.add('a', 'key-a');
+    const lateFollower = network.add('b', 'key-b');
+    register(authority.manager, runtimeState(8), { acquire: true });
+
+    await authority.manager.publishBaseline(identity(), { value: 8 });
+    const [message] = network.take();
+    assert.equal(await network.deliver(message), true);
+    assert.equal(lateFollower.manager.getDiagnostics().opaque.packets, 1);
+
+    const lateRuntime = runtimeState(-1);
+    register(lateFollower.manager, lateRuntime);
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(lateRuntime.state, { value: 8 });
+    assert.equal(lateFollower.manager.getDiagnostics().opaque.packets, 0);
+    authority.manager.destroy();
+    lateFollower.manager.destroy();
+});
+
+test('interest sets, state byte caps, and token buckets bound outbound work', async () => {
+    const budgets = {
+        maxStateBytes: 256,
+        maxMessagesPerSecond: 1,
+        messageBurst: 1
+    };
+    const network = createNetwork();
+    const authority = network.add('a', 'key-a');
+    const follower = network.add('b', 'key-b');
+    network.add('c', 'key-c');
+    network.setInterest('a', ['b']);
+    register(authority.manager, runtimeState(), {
+        acquire: true,
+        definition: sharedDefinition({ budgets })
+    });
+    register(follower.manager, runtimeState(), {
+        definition: sharedDefinition({ budgets })
+    });
+
+    const baseline = await authority.manager.publishBaseline(identity(), { value: 0 });
+    assert.equal(baseline.sent, 1);
+    assert.deepEqual(network.take().map((message) => message.to), ['b']);
+    const throttled = await authority.manager.publishEvent(identity(), 'pulse', { count: 1 });
+    assert.equal(throttled.sent, 0);
+    assert.equal(throttled.attempted, 1);
+    assert.equal(authority.manager.getDiagnostics(identity()).diagnostics.droppedPackets, 1);
+    await assert.rejects(
+        () => authority.manager.publishBaseline(identity(), {
+            value: 1,
+            blob: 'x'.repeat(500)
+        }),
+        (error) => error.code === 'COMPONENT_STATE_BUDGET_EXHAUSTED'
+    );
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('predicted commands reconcile on authoritative rejection', async () => {
+    const network = createNetwork({ autoDelivery: true });
+    const authority = network.add('a', 'key-a');
+    const follower = network.add('b', 'key-b');
+    const definition = sharedDefinition({ predicted: true });
+    const authorityRuntime = runtimeState(0);
+    const followerRuntime = runtimeState(0);
+    register(authority.manager, authorityRuntime, {
+        acquire: true,
+        definition
+    });
+    register(follower.manager, followerRuntime, { definition });
+    await authority.manager.publishBaseline(identity(), { value: 0 });
+
+    const result = await follower.manager.sendCommand(identity(), 'set', { value: 9 });
+    assert.equal(result.sent, true);
+    assert.equal(result.predicted, true);
+    assert.equal(followerRuntime.predictions.length, 1);
+    assert.equal(followerRuntime.reconciliations.length, 1);
+    assert.equal(followerRuntime.reconciliations[0].resolution.accepted, false);
+    assert.deepEqual(
+        followerRuntime.reconciliations[0].resolution.authoritativeState,
+        { value: 0 }
+    );
+    assert.deepEqual(followerRuntime.state, { value: 0 });
+    assert.equal(follower.manager.getDiagnostics(identity()).queues.predictions, 0);
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('a failed command send does not consume the contiguous command sequence', async () => {
+    const network = createNetwork();
+    const authority = network.add('a', 'key-a', {
+        validateCommandPermission: () => true
+    });
+    let failNextSend = true;
+    const follower = network.add('b', 'key-b', {
+        sendSigned: async (to, type, payload) => {
+            assert.equal(type, COMPONENT_REPLICATION_MESSAGE_TYPE);
+            if (failNextSend) {
+                failNextSend = false;
+                return false;
+            }
+            network.sent.push({
+                from: 'b', to, packet: structuredClone(payload.packet)
+            });
+            return true;
+        }
+    });
+    const definition = sharedDefinition({ commandAllow: RuntimeCommandAccess.PERMITTED });
+    const authorityRuntime = runtimeState(0);
+    register(authority.manager, authorityRuntime, { acquire: true, definition });
+    register(follower.manager, runtimeState(0), { definition });
+    await authority.manager.publishBaseline(identity(), { value: 0 });
+    assert.equal(await network.deliver(network.take()[0]), true);
+
+    const failed = await follower.manager.sendCommand(identity(), 'set', { value: 4 });
+    assert.equal(failed.sent, false);
+    assert.equal(follower.manager.getRecord(identity()).commandSequence, 0);
+    assert.deepEqual(network.take(), []);
+
+    const retried = await follower.manager.sendCommand(identity(), 'set', { value: 7 });
+    assert.equal(retried.sent, true);
+    assert.equal(follower.manager.getRecord(identity()).commandSequence, 1);
+    const command = network.take()[0];
+    assert.equal(command.packet.sequence, 1);
+    assert.equal(await network.deliver(command), true);
+    assert.deepEqual(authority.manager.getRecord(identity()).currentState, { value: 7 });
+    assert.equal(authority.manager.getDiagnostics(identity()).rejectedCommands, 0);
+
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('predicted presentation interpolates authoritative samples behind the clock', async () => {
+    const network = createNetwork({ now: 1_000 });
+    const authority = network.add('a', 'key-a');
+    const follower = network.add('b', 'key-b');
+    const definition = sharedDefinition({ predicted: true, interpolationDelayMs: 100 });
+    const followerRuntime = runtimeState(-1);
+    register(authority.manager, runtimeState(0), { acquire: true, definition });
+    register(follower.manager, followerRuntime, { definition });
+
+    await authority.manager.publishBaseline(identity(), { value: 0 });
+    assert.equal(await network.deliver(network.take()[0]), true);
+    network.clock.value = 1_100;
+    await authority.manager.publishDelta(identity(), { value: 10 });
+    assert.equal(await network.deliver(network.take()[0]), true);
+    assert.deepEqual(followerRuntime.state, { value: 0 });
+
+    await follower.manager.update(1_150);
+    assert.equal(followerRuntime.state.value, 5);
+    assert.equal(followerRuntime.applied.at(-1).context.interpolated, true);
+    assert.equal(followerRuntime.applied.at(-1).context.alpha, 0.5);
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('start and destroy own transport, timers, authority signals, and queues', () => {
+    let subscribed = 0;
+    let disposed = 0;
+    let intervalCallback = null;
+    let cleared = null;
+    const timerToken = { unref() {} };
+    const manager = new ComponentReplicationManager({
+        getLocalPublicKey: () => 'key-a',
+        subscribeSigned(type, handler) {
+            assert.equal(type, COMPONENT_REPLICATION_MESSAGE_TYPE);
+            assert.equal(typeof handler, 'function');
+            subscribed += 1;
+            return () => { disposed += 1; };
+        },
+        setInterval(callback) {
+            intervalCallback = callback;
+            return timerToken;
+        },
+        clearInterval(token) {
+            cleared = token;
+        }
+    });
+    assert.equal(manager.start(), true);
+    assert.equal(manager.start(), true);
+    assert.equal(subscribed, 1);
+    assert.equal(typeof intervalCallback, 'function');
+    register(manager, runtimeState(), { acquire: true });
+    const authoritySignal = manager.getRecord(identity()).authorityController.signal;
+
+    assert.equal(manager.destroy(), true);
+    assert.equal(manager.destroy(), false);
+    assert.equal(authoritySignal.aborted, true);
+    assert.equal(disposed, 1);
+    assert.equal(cleared, timerToken);
+    assert.equal(manager.getDiagnostics().runtimes.length, 0);
+    assert.throws(() => register(manager, runtimeState()), /destroyed/);
+});

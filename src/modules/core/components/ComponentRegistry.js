@@ -8,6 +8,9 @@ import {
     normalizeComponentSchema,
     validateComponentSchema
 } from './ComponentSchema.js';
+import {
+    normalizeComponentReplicationDefinition
+} from './ComponentReplicationContract.js';
 
 const COMPONENT_ID_FALLBACK_PREFIX = 'component';
 
@@ -63,9 +66,19 @@ function validateDefinition(definition) {
  */
 export class ComponentRegistry {
     constructor(previousDefinitions = null) {
-        this.definitions = previousDefinitions instanceof Map
-            ? previousDefinitions
-            : new Map();
+        this.definitions = new Map();
+        if (previousDefinitions instanceof Map) {
+            for (const [type, entry] of previousDefinitions) {
+                if (!entry?.definition) continue;
+                this.definitions.set(type, {
+                    ...entry,
+                    definition: {
+                        ...entry.definition,
+                        replication: normalizeComponentReplicationDefinition(entry.definition)
+                    }
+                });
+            }
+        }
     }
 
     register(definition, { owner = null, replace = false } = {}) {
@@ -91,6 +104,15 @@ export class ComponentRegistry {
             propertyTreeSchema,
             cloneJSON(definition.defaultProperties || {}, {})
         );
+        // Definitions are trusted executable code, so reject an invalid
+        // replication contract when the definition is registered rather than
+        // discovering it after a remote packet reaches a live instance. Every
+        // definition receives the immutable local-only default contract when
+        // it does not opt into shared runtime state explicitly.
+        const replication = normalizeComponentReplicationDefinition({
+            ...definition,
+            propertySchema
+        });
         const normalized = {
             category: 'General',
             displayName: type,
@@ -105,6 +127,7 @@ export class ComponentRegistry {
             defaultProperties,
             propertySchema,
             propertyTreeSchema,
+            replication,
             actions: definition.actions || {}
         };
         const entry = { definition: normalized, owner };

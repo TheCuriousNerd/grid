@@ -796,6 +796,7 @@ export class StorageManager {
             thirdPersonRotationOffset: { x: 0, y: 0, z: 0 },
             walkMode: false,
             allowSpaceCameraEffects: true,
+            allowAuthoredCameras: false,
             allowCustomShaders: false,
             inventoryCopyOnDragOut: false,
             spawnImagesAndPdfsFlat: false,

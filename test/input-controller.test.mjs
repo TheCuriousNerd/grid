@@ -49,6 +49,7 @@ test('input interaction guard recognizes native, contenteditable, and nested ARI
     const editable = target('DIV', { isContentEditable: true });
     const link = target('A', { href: '/profile' });
     const nestedAriaControl = target('SPAN', { closest: { role: 'slider' } });
+    const nestedWorldSurface = target('SPAN', { closest: { dataset: { gridWorldSurface: 'true' } } });
 
     assert.equal(isInteractiveKeyboardTarget(body), false);
     assert.equal(isInteractiveKeyboardTarget(button), true);
@@ -56,6 +57,7 @@ test('input interaction guard recognizes native, contenteditable, and nested ARI
     assert.equal(isInteractiveKeyboardTarget(editable), true);
     assert.equal(isInteractiveKeyboardTarget(link), true);
     assert.equal(isInteractiveKeyboardTarget(nestedAriaControl), true);
+    assert.equal(isInteractiveKeyboardTarget(nestedWorldSurface), true);
     assert.equal(isEditableKeyboardTarget(input), true);
     assert.equal(isEditableKeyboardTarget(button), false);
     assert.equal(keyboardEventTargetsInteractiveUI({ target: body }, { activeElement: input }), true);

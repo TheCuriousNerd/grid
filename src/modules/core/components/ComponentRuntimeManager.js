@@ -1,10 +1,18 @@
 import { cloneJSON, createStableId } from './ComponentRegistry.js';
 import { ComponentScheduler } from './ComponentScheduler.js';
+import { AnimationBindingManager } from './AnimationBindingManager.js';
+import { RuntimeAuthorityPolicy } from './ComponentReplicationContract.js';
 import {
     clearEntityPersistenceTransform,
     getEntityPersistenceTransform,
     setEntityPersistenceTransform
 } from '../entities/Entity.js';
+
+// Keep editor-action authority outside the manager's inspectable public
+// fields. Only a private ticket claimer can brand a source, and the brand is
+// live solely for the synchronous action call that consumes it.
+const EDITOR_TICKET_CLAIMERS = new WeakMap();
+const TRUSTED_EDITOR_INVOCATIONS = new WeakMap();
 
 function targetKey(target) {
     return `${target.kind}:${target.id}`;
@@ -113,6 +121,12 @@ export class ComponentRuntimeManager {
         this.behaviorRegistry = behaviorRegistry;
         this.editorFocus = null;
         this.module = module;
+        EDITOR_TICKET_CLAIMERS.set(
+            this,
+            typeof options.claimTrustedEditorInvocation === 'function'
+                ? options.claimTrustedEditorInvocation
+                : () => null
+        );
         this.hosts = new Map();
         this.componentIndex = new Map();
         this.updating = new Set();
@@ -122,6 +136,21 @@ export class ComponentRuntimeManager {
             distanceResolver: (task) => this._scheduledRecordDistance(task.instanceId)
         });
         this.scheduler.restoreOwnedTasks(options.scheduledTasks);
+        this.replication = options.replication || null;
+        this.animationBindings = options.animationBindings || new AnimationBindingManager({
+            grid,
+            resolveObject: ({ objectId }) => {
+                const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+                if (activeIds instanceof Set && !activeIds.has(String(objectId))) return null;
+                return this.grid.modules.get('core.entities')?.api?.get?.(String(objectId)) || null;
+            },
+            resolveComponent: ({ componentId, objectId }) => {
+                const record = this.componentIndex.get(String(componentId));
+                if (!record || record.destroyed || record.host?.target?.kind !== 'object') return null;
+                if (String(record.host.target.id) !== String(objectId)) return null;
+                return record;
+            }
+        });
         this._destroyed = false;
         this._candidateGeneration = 0;
     }
@@ -441,6 +470,7 @@ export class ComponentRuntimeManager {
                 destination.records.set(component.id, record);
                 this.componentIndex.set(component.id, record);
                 record.runtime?.promote?.();
+                this._registerReplicationRuntime(record, record.runtime);
                 this._syncScheduledRuntime(record);
             }
             host.records = destination.records;
@@ -515,6 +545,15 @@ export class ComponentRuntimeManager {
 
     getRecord(componentId) {
         return this.componentIndex.get(componentId) || null;
+    }
+
+    getReplicationIdentity(componentId) {
+        const record = this.getRecord(componentId);
+        if (!record || record.destroyed) return null;
+        return cloneJSON(
+            record.replicationIdentity || this._replicationIdentity(record),
+            null
+        );
     }
 
     getStatus(target, componentId) {
@@ -926,6 +965,7 @@ export class ComponentRuntimeManager {
                     await runtime.update(component, previous);
                     if (record.destroyed || record.generation !== generation ||
                         record.runtime !== runtime) return;
+                    this.animationBindings?.reconcileComponent?.(component.id);
                     this._syncScheduledRuntime(record);
                 });
                 return;
@@ -944,6 +984,7 @@ export class ComponentRuntimeManager {
         const factory = record.definition?.createRuntime;
         if (typeof factory !== 'function') {
             record.status = { state: 'ready', message: '' };
+            this._registerReplicationRuntime(record, null);
             return;
         }
         const generation = ++record.generation;
@@ -963,6 +1004,7 @@ export class ComponentRuntimeManager {
             record.lifecycleController?.abort?.('runtime-not-created');
             record.lifecycleController = null;
             record.status = { state: 'ready', message: '' };
+            this._registerReplicationRuntime(record, null);
             return;
         }
         record.runtime = runtime;
@@ -977,8 +1019,108 @@ export class ComponentRuntimeManager {
                 return;
             }
             if (record.destroyed || record.generation !== generation) return;
+            this._registerReplicationRuntime(record, runtime);
             this._syncScheduledRuntime(record);
         });
+    }
+
+    _replicationIdentity(record) {
+        if (!record?.host?.target || !record.component?.id) return null;
+        const spaces = this.grid.modules.get('core.spaces');
+        const spacesApi = spaces?.api;
+        const context = spacesApi?.getContext?.() || { type: 'personal' };
+        const activeLayer = Number(spacesApi?.getActiveLayer?.());
+        let layerId = record.host.layerId === null || record.host.layerId === undefined
+            ? activeLayer
+            : Number(record.host.layerId);
+        if (!Number.isSafeInteger(layerId)) layerId = activeLayer;
+        let layerOwner = spacesApi?.getLayerInfo?.(layerId)?.owner || null;
+        let targetId = String(record.host.target.id);
+
+        if (context.type === 'visiting') {
+            layerId = Number(context.targetLayer);
+            layerOwner = context.owner || null;
+            if (record.host.target.kind === 'space') {
+                targetId = String(layerId);
+            } else {
+                // Visiting entities can be collision-remapped locally. Runtime
+                // identity must use the owner's stable wire ID, never that
+                // local alias. Refuse registration if the mapping is absent.
+                const idMap = spaces?.manager?.remoteEntityIdMap;
+                if (idMap instanceof Map) {
+                    const wireEntry = [...idMap].find(([, localId]) =>
+                        String(localId) === String(record.host.target.id));
+                    if (wireEntry) targetId = String(wireEntry[0]);
+                    else return null;
+                } else {
+                    return null;
+                }
+            }
+        } else if (context.type === 'plaza') {
+            layerId = -1;
+            // Plaza has no person-authority contract. The sentinel gives
+            // local-only runtimes a stable diagnostic identity, while shared
+            // runtimes remain unable to acquire a signer authority.
+            layerOwner = 'grid:plaza';
+        }
+
+        if (!Number.isSafeInteger(layerId) || layerId < -1
+            || typeof layerOwner !== 'string' || !layerOwner
+            || !targetId) return null;
+        return {
+            version: 1,
+            layerOwner,
+            layerId,
+            targetKind: record.host.target.kind === 'space' ? 'space' : 'object',
+            targetId,
+            componentId: String(record.component.id)
+        };
+    }
+
+    _registerReplicationRuntime(record, runtime) {
+        record.replicationDisposer?.();
+        record.replicationDisposer = null;
+        record.replicationIdentity = null;
+        if (record?.staging || record?.destroyed || !this.replication?.registerRuntime
+            || !record.definition?.replication) return false;
+        const identity = this._replicationIdentity(record);
+        if (!identity) return false;
+        try {
+            const objectOwnerPublicKey = identity.targetKind === 'object'
+                && typeof record.host.object?.data?.owner === 'string'
+                && record.host.object.data.owner
+                ? record.host.object.data.owner
+                : null;
+            if (record.definition.replication.runtime.authority
+                === RuntimeAuthorityPolicy.OBJECT_OWNER && !objectOwnerPublicKey) {
+                throw new Error('Object-owner replication requires an authored object owner');
+            }
+            const disposer = this.replication.registerRuntime({
+                identity,
+                definition: record.definition,
+                runtime,
+                ownerPublicKey: identity.targetKind === 'object'
+                    ? objectOwnerPublicKey
+                    : identity.layerOwner,
+                objectOwnerPublicKey,
+                // No implicit authority acquisition: a shared runtime must be
+                // activated through a separately validated authored handoff.
+                acquire: false,
+                reportUsage: (metrics) =>
+                    record.scheduleHandle?.reportMetrics?.(metrics) || false
+            });
+            if (typeof disposer === 'function') {
+                record.replicationDisposer = disposer;
+                record.replicationIdentity = identity;
+            }
+            return true;
+        } catch (error) {
+            record.status = {
+                state: 'error',
+                message: `Replication registration failed: ${error?.message || String(error)}`
+            };
+            return false;
+        }
     }
 
     _createContext(record) {
@@ -986,6 +1128,17 @@ export class ComponentRuntimeManager {
         const generation = record.generation;
         const originalComponent = record.component;
         const isCurrent = () => !record.destroyed && record.generation === generation;
+        const identity = () => isCurrent()
+            ? record.replicationIdentity || manager._replicationIdentity(record)
+            : null;
+        const requireIdentity = () => {
+            if (!isCurrent()) throw new Error('Component runtime was replaced');
+            const value = identity();
+            if (!value || !manager.replication) {
+                throw new Error('Component runtime replication is unavailable');
+            }
+            return value;
+        };
         return {
             grid: this.grid,
             manager: this,
@@ -998,9 +1151,62 @@ export class ComponentRuntimeManager {
             definition: record.definition,
             isStaging: record.staging === true,
             signal: record.lifecycleController?.signal || AbortSignal.abort('runtime-unavailable'),
+            replication: Object.freeze({
+                getIdentity() {
+                    return cloneJSON(identity(), null);
+                },
+                isShared() {
+                    return record.definition?.replication?.runtime?.mode !== 'local-only';
+                },
+                isAuthority() {
+                    const value = identity();
+                    return !!value && isCurrent()
+                        && manager.replication?.isAuthority?.(value) === true;
+                },
+                getAuthoritySignal() {
+                    const value = identity();
+                    return value && isCurrent()
+                        ? manager.replication?.getRecord?.(value)?.authorityController?.signal
+                            || AbortSignal.abort('runtime-authority-unavailable')
+                        : AbortSignal.abort('component-runtime-replaced');
+                },
+                getDiagnostics() {
+                    const value = identity();
+                    return value && isCurrent()
+                        ? cloneJSON(manager.replication?.getDiagnostics?.(value), null)
+                        : null;
+                },
+                advanceTick(count = 1) {
+                    const value = requireIdentity();
+                    return manager.replication.advanceAuthorityTick(value, count);
+                },
+                publishBaseline(state = undefined, options = {}) {
+                    const value = requireIdentity();
+                    return manager.replication.publishBaseline(value, state, options);
+                },
+                publishDelta(delta, options = {}) {
+                    const value = requireIdentity();
+                    return manager.replication.publishDelta(value, delta, options);
+                },
+                publishEvent(name, data = null, options = {}) {
+                    const value = requireIdentity();
+                    return manager.replication.publishEvent(value, name, data, options);
+                },
+                sendCommand(name, args = null, options = {}) {
+                    const value = requireIdentity();
+                    return manager.replication.sendCommand(value, name, args, options);
+                }
+            }),
             isEditorFocused() {
                 return manager.editorFocus?.key === record.host.key
                     && manager.editorFocus?.componentId === record.component.id;
+            },
+            isTrustedEditorInvocation(source, actionName = '') {
+                if (!isCurrent()) return false;
+                const trusted = TRUSTED_EDITOR_INVOCATIONS.get(source);
+                return trusted?.componentId === String(record.component.id)
+                    && trusted?.targetKey === record.host.key
+                    && trusted?.actionName === String(actionName || '');
             },
             getComponent() {
                 return isCurrent() ? record.component : originalComponent;
@@ -1092,6 +1298,9 @@ export class ComponentRuntimeManager {
     _destroyRuntime(record) {
         const runtime = record.runtime;
         record.runtime = null;
+        try { record.replicationDisposer?.(); } catch { /* teardown continues */ }
+        record.replicationDisposer = null;
+        record.replicationIdentity = null;
         // Start runtime-owned teardown while its context and lifecycle signal
         // are still valid. Creator runtimes use this synchronous entry to
         // queue their destroy event before the signal is aborted below.
@@ -1280,6 +1489,31 @@ export class ComponentRuntimeManager {
         }
     }
 
+    invokeEditorComponentAction(componentId, actionName, args = {}, ticket = null) {
+        const id = String(componentId || '');
+        const name = String(actionName || '');
+        const record = this.componentIndex.get(id);
+        const claim = EDITOR_TICKET_CLAIMERS.get(this)?.(ticket, {
+            componentId: id,
+            actionName: name
+        });
+        if (!record || !claim
+            || claim.targetKey !== record.host?.key
+            || this.editorFocus?.key !== record.host?.key
+            || this.editorFocus?.componentId !== id) return false;
+        const source = Object.freeze({ kind: 'component-editor' });
+        TRUSTED_EDITOR_INVOCATIONS.set(source, {
+            componentId: id,
+            actionName: name,
+            targetKey: record.host.key
+        });
+        try {
+            return this.invokeComponentAction(id, name, args, source);
+        } finally {
+            TRUSTED_EDITOR_INVOCATIONS.delete(source);
+        }
+    }
+
     invokeComponentAction(componentId, actionName, args = {}, source = null) {
         const record = this.componentIndex.get(componentId);
         if (!record || record.destroyed || record.component.enabled === false || !record.runtime) {
@@ -1328,6 +1562,10 @@ export class ComponentRuntimeManager {
             ...(isObject(source) ? source : {}),
             _componentActionTrace: [...trace, invocationKey]
         };
+        const trustedEditorInvocation = TRUSTED_EDITOR_INVOCATIONS.get(source);
+        if (trustedEditorInvocation) {
+            TRUSTED_EDITOR_INVOCATIONS.set(tracedSource, trustedEditorInvocation);
+        }
         try {
             const result = execute(runtime, args, this._createContext(record), tracedSource);
             Promise.resolve(result).catch((error) => {
@@ -1342,6 +1580,8 @@ export class ComponentRuntimeManager {
                 record.status = { state: 'error', message: error?.message || String(error) };
             }
             return false;
+        } finally {
+            if (trustedEditorInvocation) TRUSTED_EDITOR_INVOCATIONS.delete(tracedSource);
         }
     }
 
@@ -2170,5 +2410,8 @@ export class ComponentRuntimeManager {
         this.activeMessages.clear();
         this.scheduler?.destroy?.();
         this.scheduler = null;
+        this.animationBindings?.destroy?.();
+        this.animationBindings = null;
+        this.replication = null;
     }
 }
