@@ -1592,11 +1592,15 @@ export class ObjectTemplateManager {
             const mapped = graphByKey.get(key);
             if (mapped && typeof worldId === 'string') worldToNodeId.set(worldId, mapped.id);
         }
-        const componentPrefix = `${node.sourceKey}:`;
         const componentToSource = new Map();
-        for (const [key, liveId] of Object.entries(instance.componentMap || {})) {
-            if (key.startsWith(componentPrefix) && typeof liveId === 'string') {
-                componentToSource.set(liveId, key.slice(componentPrefix.length));
+        const componentMap = instance.componentMap || {};
+        for (const candidate of graph.nodes) {
+            for (const component of candidate.data?.components || []) {
+                if (typeof component?.id !== 'string' || !component.id) continue;
+                const liveId = componentMap[`${candidate.sourceKey}:${component.id}`];
+                if (typeof liveId === 'string') {
+                    componentToSource.set(liveId, component.id);
+                }
             }
         }
         for (const component of data.components || []) {
@@ -1679,7 +1683,10 @@ export class ObjectTemplateManager {
         return status;
     }
 
-    _assertInstanceAuthority(context, extraIds = []) {
+    _assertInstanceAuthority(context, extraIds = [], {
+        requireDelete = true,
+        requireSpawn = true
+    } = {}) {
         const permissions = this.grid.modules.get('core.permissions')?.api;
         if (!permissions?.can) return;
         const spaces = this.grid.modules.get('core.spaces')?.api;
@@ -1697,11 +1704,14 @@ export class ObjectTemplateManager {
                 targetOwnerId: entity.data?.owner,
                 targetAccess: entity.data?.mutationAccess
             };
-            if (!permissions.can('entity:modify', args) || !permissions.can('entity:delete', args)) {
+            if (!permissions.can('entity:modify', args)) {
+                throw new Error('You do not have permission to modify this Prefab instance');
+            }
+            if (requireDelete && !permissions.can('entity:delete', args)) {
                 throw new Error('You do not have permission to reconcile this Prefab instance');
             }
         }
-        if (!permissions.can('entity:spawn', { layerId })) {
+        if (requireSpawn && !permissions.can('entity:spawn', { layerId })) {
             throw new Error('You do not have permission to reconcile this Prefab instance');
         }
     }
@@ -2024,7 +2034,10 @@ export class ObjectTemplateManager {
 
     async unpackInstance(instanceOrEntityId) {
         const context = this._instanceContext(instanceOrEntityId);
-        this._assertInstanceAuthority(context);
+        this._assertInstanceAuthority(context, [], {
+            requireDelete: false,
+            requireSpawn: false
+        });
         const entities = this.grid.modules.get('core.entities')?.api;
         const records = Object.values(context.instance.nodeMap || {})
             .map((id) => entities?.get?.(id))

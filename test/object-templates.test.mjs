@@ -713,6 +713,116 @@ function installLivePrefabHarness(harness) {
     return { live, undoEntries };
 }
 
+test('linked instance canonicalization restores component references across nodes', async () => {
+    const harness = managerHarness();
+    const { live } = installLivePrefabHarness(harness);
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    const definition = prefabDefinition('cross-node-components', 'Cross-node Components');
+    definition.nodes[0].data.components = [{
+        id: 'root-audio',
+        type: 'audio-source',
+        version: 1,
+        enabled: true,
+        properties: {}
+    }];
+    definition.nodes.push({
+        id: 'child',
+        type: 'core:cube',
+        parentNodeId: 'root',
+        transform: {
+            position: { x: 1, y: 0, z: 0 },
+            rotation: { x: 0, y: 0, z: 0 },
+            scale: { x: 1, y: 1, z: 1 }
+        },
+        data: {
+            name: 'Child',
+            components: [{
+                id: 'child-parent',
+                type: 'parent-attachment',
+                version: 1,
+                enabled: true,
+                properties: {
+                    parentObjectId: 'root',
+                    localX: 1, localY: 0, localZ: 0,
+                    localRotationX: 0, localRotationY: 0, localRotationZ: 0,
+                    localScaleX: 1, localScaleY: 1, localScaleZ: 1,
+                    localMatrix: null
+                }
+            }, {
+                id: 'child-trigger',
+                type: 'trigger',
+                version: 1,
+                enabled: true,
+                properties: {
+                    actions: [{
+                        id: 'toggle-root',
+                        type: 'toggle-audio',
+                        target: { objectId: 'root', componentId: 'root-audio' }
+                    }]
+                }
+            }]
+        }
+    });
+    manager.templates = [definition];
+
+    let root = await manager.instantiateLinked(definition.id);
+    assert.deepEqual(manager.inspectInstance(root.id).overrides, [],
+        'fresh cross-node component references are not false overrides');
+    const childKey = Object.keys(root.data.prefabInstance.nodeMap)
+        .find((key) => key.endsWith('::child'));
+    const child = live.get(root.data.prefabInstance.nodeMap[childKey]);
+    const liveRootComponentId = root.data.components[0].id;
+    assert.notEqual(liveRootComponentId, 'root-audio');
+    assert.equal(
+        child.data.components[1].properties.actions[0].target.componentId,
+        liveRootComponentId
+    );
+
+    child.data.name = 'Changed Child';
+    const status = manager.inspectInstance(root.id);
+    assert.deepEqual(status.overrides.map(({ path }) => path), [['data', 'name']]);
+    assert.equal(await manager.applyInstance(root.id), true);
+    root = live.get(root.id);
+    const storedTarget = manager.get(definition.id).nodes
+        .find((node) => node.id === 'child')
+        .data.components[1].properties.actions[0].target;
+    assert.equal(storedTarget.objectId, 'root');
+    assert.equal(storedTarget.componentId, 'root-audio',
+        'Apply never writes an instance-specific component ID into the definition');
+    assert.deepEqual(manager.inspectInstance(root.id).overrides, []);
+});
+
+test('Unpack requires object modification but not layer spawn permission', async () => {
+    const harness = managerHarness();
+    installLivePrefabHarness(harness);
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    const definition = prefabDefinition('unpack-authority', 'Unpack Authority');
+    manager.templates = [definition];
+    const root = await manager.instantiateLinked(definition.id);
+    const permissionChecks = [];
+    harness.modules.set('core.permissions', {
+        api: {
+            can(action) {
+                permissionChecks.push(action);
+                return action === 'entity:modify' || action === 'entity:delete';
+            }
+        }
+    });
+
+    await assert.rejects(
+        manager.reconcileInstance(root.id),
+        /permission to reconcile/,
+        'graph replacement still requires spawn authority'
+    );
+    permissionChecks.length = 0;
+    assert.equal(await manager.unpackInstance(root.id), true);
+    assert.deepEqual(permissionChecks, ['entity:modify']);
+    assert.equal(root.data.prefabLink, undefined);
+    assert.equal(root.data.prefabInstance, undefined);
+});
+
 test('linked instance reconciliation preserves overrides, and Apply/Revert/Unpack are revision-aware', async () => {
     const harness = managerHarness();
     const { live, undoEntries } = installLivePrefabHarness(harness);
