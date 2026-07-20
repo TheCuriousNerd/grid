@@ -505,10 +505,12 @@ export class NavigationService {
             Math.min(this.limits.maxPathNodes, NAVIGATION_BUILD_LIMITS.maxCells)
         );
         const allowPartial = options.allowPartial !== false;
+        const ignoreObstacles = Boolean(options.ignoreObstacles);
         const cacheKey = canonicalNavigationJSON({
             navHash: record.data.hash,
             generation: record.generation,
             obstacleRevision: record.obstacleRevision,
+            ignoreObstacles,
             start: startPoint.cellId,
             end: endPoint.cellId,
             areaCosts,
@@ -524,7 +526,7 @@ export class NavigationService {
             return { ...clonePlain(cached, {}), cacheHit: true };
         }
 
-        const obstacles = options.ignoreObstacles ? [] : this._obstaclesFor(record.id);
+        const obstacles = ignoreObstacles ? [] : this._obstaclesFor(record.id);
         const goal = record.cellById.get(endPoint.cellId);
         const open = new StableMinHeap();
         const scores = new Map([[startPoint.cellId, 0]]);
