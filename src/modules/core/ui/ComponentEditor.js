@@ -3210,7 +3210,72 @@ export class ComponentEditor {
         if (descriptor?.type === 'time-progress') {
             return this._buildTimeProgressControl(component, descriptor);
         }
+        if (descriptor?.type === 'creator-diagnostics') {
+            return this._buildCreatorDiagnosticsControl(component, descriptor);
+        }
         return null;
+    }
+
+    _buildCreatorDiagnosticsControl(component, descriptor = {}) {
+        const container = document.createElement('section');
+        container.className = 'ce-structured-card ce-creator-diagnostics';
+        const title = document.createElement('strong');
+        title.textContent = 'Creator runtime inspector';
+        const summary = document.createElement('div');
+        summary.className = 'ce-runtime-action-description';
+        const details = document.createElement('details');
+        const detailsSummary = document.createElement('summary');
+        detailsSummary.textContent = 'State, logs, and diagnostics';
+        const output = document.createElement('pre');
+        output.className = 'ce-json-preview';
+        details.append(detailsSummary, output);
+        container.append(title, summary, details);
+
+        const refresh = () => {
+            let editorState = null;
+            try {
+                editorState = this._api()?.getComponentRuntimeState?.(this.target, component.id);
+            } catch {
+                editorState = null;
+            }
+            const runtime = editorState?.[descriptor.stateKey || 'creatorRuntime'];
+            if (!runtime) {
+                summary.textContent = 'Creator runtime is not active.';
+                output.textContent = '';
+                return;
+            }
+            const usage = runtime.usage || {};
+            summary.textContent = [
+                runtime.state || 'unknown',
+                `ABI ${runtime.abiVersion || '?'}`,
+                `${usage.events || 0} events`,
+                `${usage.commands || 0} commands`,
+                `${Number(usage.lastEventMs || 0).toFixed(2)} ms last`,
+                `${runtime.grants?.length || 0} grants`
+            ].join(' · ');
+            output.textContent = JSON.stringify({
+                contentHash: runtime.contentHash,
+                paused: runtime.paused,
+                events: runtime.events,
+                usage: runtime.usage,
+                storage: runtime.storage,
+                diagnostics: runtime.diagnostics,
+                logs: runtime.logs
+            }, null, 2);
+        };
+        const schedule = () => {
+            if (this._destroyed) return;
+            const timer = setTimeout(() => {
+                this._timers.delete(timer);
+                if (this._destroyed || !container.isConnected) return;
+                refresh();
+                schedule();
+            }, 500);
+            this._timers.add(timer);
+        };
+        refresh();
+        schedule();
+        return container;
     }
 
     _buildRuntimeActionButton(component, descriptor = {}) {
@@ -3689,6 +3754,10 @@ export class ComponentEditor {
             return SCRIPT_EXTENSIONS.has(extension) ||
                 ['application/javascript', 'text/javascript', 'application/typescript', 'text/typescript']
                     .includes(mime);
+        }
+        if (normalized === 'creator-script') {
+            return ['js', 'mjs', 'cjs'].includes(extension)
+                || ['application/javascript', 'text/javascript'].includes(mime);
         }
         if (normalized === 'media-screen') {
             return mime === 'application/pdf' || extension === 'pdf'

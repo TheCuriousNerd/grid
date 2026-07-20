@@ -705,8 +705,15 @@ export default {
 
     _changedTransactionRecords(beforeComponents, nextComponents) {
         const before = new Map((beforeComponents || []).map((component) => [component?.id, component]));
-        return (nextComponents || []).filter((component) =>
-            JSON.stringify(before.get(component?.id)) !== JSON.stringify(component));
+        return (nextComponents || []).filter((component) => {
+            const previous = before.get(component?.id);
+            if (JSON.stringify(previous) === JSON.stringify(component)) return false;
+            const definition = this.registry.get(component?.type);
+            if (typeof definition?.requiresRuntimeRestage === 'function') {
+                return definition.requiresRuntimeRestage(previous, component) !== false;
+            }
+            return true;
+        });
     },
 
     _reconcileTransactionRuntime(target, options = {}) {
