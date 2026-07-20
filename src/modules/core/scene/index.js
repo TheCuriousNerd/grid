@@ -31,6 +31,7 @@ export const DEFAULT_THIRD_PERSON_ROTATION_OFFSET = Object.freeze({
 export const MIN_THIRD_PERSON_DISTANCE = 0;
 export const THIRD_PERSON_FIRST_PERSON_DISTANCE = 0.3;
 export const CAMERA_MODE_TRANSITION_DURATION = 0.2;
+export const THIRD_PERSON_WHEEL_OFFSET_SCALE = 0.0025;
 export const MAX_THIRD_PERSON_DISTANCE = 50;
 export const MAX_THIRD_PERSON_POSITION_OFFSET = 50;
 export const MAX_THIRD_PERSON_ROTATION_OFFSET = 180;
@@ -1148,12 +1149,9 @@ export default {
         this._thirdPersonOffsetPersistTimer = null;
         this._thirdPersonVerticalWheelUntil = 0;
         this._thirdPersonOffsetEuler = new THREE.Euler(0, 0, 0, 'YXZ');
-        this._thirdPersonPlayerEuler = new THREE.Euler(0, 0, 0, 'YXZ');
         this._thirdPersonOffsetQuaternionValue = new THREE.Quaternion();
-        this._thirdPersonYawQuaternion = new THREE.Quaternion();
         this._thirdPersonCameraOffset = new THREE.Vector3();
         this._thirdPersonFirstPersonOffset = new THREE.Vector3();
-        this._thirdPersonWorldUp = new THREE.Vector3(0, 1, 0);
 
         if (this.cameraMode === 'third') {
             const retainedPosition = previousState?.thirdPersonPlayerPosition;
@@ -1927,22 +1925,14 @@ export default {
         }
         const offset = this.thirdPersonPositionOffset
             || DEFAULT_THIRD_PERSON_POSITION_OFFSET;
-        const playerOrientation = (this._thirdPersonPlayerEuler
-            || new THREE.Euler(0, 0, 0, 'YXZ')).setFromQuaternion(
-            this.thirdPersonPlayerQuaternion,
-            'YXZ'
-        );
-        const yaw = (this._thirdPersonYawQuaternion || new THREE.Quaternion()).setFromAxisAngle(
-            this._thirdPersonWorldUp || new THREE.Vector3(0, 1, 0),
-            playerOrientation.y
-        );
-        // Position axes are avatar-relative on the horizontal plane while Y
-        // stays world-up. Ctrl-wheel therefore always moves strictly up/down,
-        // even while the camera is pitched.
+        // Orbit the side/distance offset with the full view rotation so pitch
+        // moves the camera over/under the avatar instead of rotating in place.
+        // The explicit Y offset remains world-up, so Ctrl-wheel still raises
+        // and lowers the rig consistently at every viewing angle.
         const cameraOffset = (this._thirdPersonCameraOffset || new THREE.Vector3())
             .set(offset.x, 0, offset.z)
-            .applyQuaternion(yaw);
-        cameraOffset.y = offset.y;
+            .applyQuaternion(this.thirdPersonPlayerQuaternion);
+        cameraOffset.y += offset.y;
 
         // Wheel transitions blend the camera rig itself rather than lerping a
         // stale world-space position. The camera therefore stays attached to
@@ -2117,7 +2107,7 @@ export default {
         if (event.ctrlKey) {
             if (this.cameraMode !== 'third') return false;
             // Wheel-up raises the camera; wheel-down lowers it.
-            next.y -= delta * 0.01;
+            next.y -= delta * THIRD_PERSON_WHEEL_OFFSET_SCALE;
             const now = globalThis.performance?.now?.() ?? Date.now();
             this._thirdPersonVerticalWheelUntil = now + 200;
             if (this.velocity) this.velocity.y = 0;
@@ -2127,7 +2117,8 @@ export default {
                 // crosses the handoff boundary into a visible third-person
                 // distance. Wheel-in while already first person is a no-op.
                 if (delta <= 0) return false;
-                next.z = THIRD_PERSON_FIRST_PERSON_DISTANCE + delta * 0.01;
+                next.z = THIRD_PERSON_FIRST_PERSON_DISTANCE
+                    + delta * THIRD_PERSON_WHEEL_OFFSET_SCALE;
                 this.api.setThirdPersonPositionOffset(next, { persist: false });
                 this._beginCameraModeTransition('third');
                 event.preventDefault?.();
@@ -2138,7 +2129,8 @@ export default {
             // Wheel-up moves toward the avatar; wheel-down pulls back. At the
             // handoff boundary, finish the remaining distance as a smooth rig
             // blend and then enter first person with a stored Z of zero.
-            const requestedDistance = next.z + delta * 0.01;
+            const requestedDistance = next.z
+                + delta * THIRD_PERSON_WHEEL_OFFSET_SCALE;
             if (requestedDistance <= THIRD_PERSON_FIRST_PERSON_DISTANCE + 1e-9) {
                 next.z = THIRD_PERSON_FIRST_PERSON_DISTANCE;
                 if (this._cameraModeTransition?.mode !== 'first') {
