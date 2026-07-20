@@ -222,8 +222,10 @@ const BUILT_IN_HELP_PAGES = [
                     bar. A public placement shares its stable kind and serializable params: peers with that kind's
                     builder reconstruct the view, while others see a titled placeholder. Use the privacy control
                     before placement to keep reconstruction details local; peers then see only a generic blank
-                    anchor. Retract a placed window before changing that choice. Drag its title bar to move it
-                    around the world, then click the cube again (or ✕) to bring it back to your desktop.</li>
+                    anchor. A private 3D window keeps a purple <strong>Private</strong> badge in its title bar.
+                    Retract a placed window before changing that choice. Drag its title bar or the four-arrow move
+                    grip to move it around the world, then click the cube again (or ✕) to bring it back to your
+                    desktop. The window body remains interactive while it is placed.</li>
             </ul>
             <p>Placed windows keep their scrolling and resize handle. They cannot be minimized until they
             are brought back to the desktop.</p>
