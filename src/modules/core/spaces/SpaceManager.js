@@ -33,6 +33,29 @@ const WORLD_REPLACEMENT_MAX_AGE_MS = 5 * 60 * 1000;
 const WORLD_REPLACEMENT_MAX_FUTURE_MS = 60 * 1000;
 const REMOTE_REQUEST_TIMEOUT_MS = 10000;
 const MODEL_UP_AXIS_VALUES = new Set(['auto', 'y-up', 'z-up']);
+const PREFAB_METADATA_MAX_BYTES = 512 * 1024;
+
+function normalizePrefabMetadata(value, { root = false } = {}) {
+    if (value === null) return null;
+    if (!value || typeof value !== 'object' || Array.isArray(value) || value.version !== 1) {
+        return undefined;
+    }
+    if (typeof value.instanceId !== 'string' || !value.instanceId
+        || value.instanceId.length > 4096) return undefined;
+    if (root && (typeof value.definitionId !== 'string' || !value.definitionId)) {
+        return undefined;
+    }
+    if (!root && (typeof value.rootObjectId !== 'string' || !value.rootObjectId)) {
+        return undefined;
+    }
+    try {
+        const serialized = JSON.stringify(value);
+        if (serialized.length > PREFAB_METADATA_MAX_BYTES) return undefined;
+        return JSON.parse(serialized);
+    } catch {
+        return undefined;
+    }
+}
 
 function sameObjectMutationAccess(left, right) {
     const a = normalizeObjectMutationAccess(left);
@@ -1866,6 +1889,10 @@ export class SpaceManager {
         if (Object.prototype.hasOwnProperty.call(entity?.data || {}, 'wireframe')) {
             patch.wireframe = entity.data.wireframe === true;
         }
+        const prefabLink = normalizePrefabMetadata(entity?.data?.prefabLink);
+        if (prefabLink) patch.prefabLink = prefabLink;
+        const prefabInstance = normalizePrefabMetadata(entity?.data?.prefabInstance, { root: true });
+        if (prefabInstance) patch.prefabInstance = prefabInstance;
 
         if (entity?.type === 'core:directory') {
             patch.directoryChildren = JSON.parse(JSON.stringify(
@@ -1904,6 +1931,13 @@ export class SpaceManager {
                     if (typeof value === 'string') patch.name = value.trim().slice(0, 1024);
                     continue;
                 }
+                if (key === 'prefabLink' || key === 'prefabInstance') {
+                    const normalized = normalizePrefabMetadata(value, {
+                        root: key === 'prefabInstance'
+                    });
+                    if (normalized !== undefined) patch[key] = normalized;
+                    continue;
+                }
                 if (value !== undefined) patch[key] = value;
             }
         }
@@ -1915,6 +1949,17 @@ export class SpaceManager {
         if (!entity?.data || !properties) return false;
 
         let applied = false;
+        for (const [key, root] of [['prefabLink', false], ['prefabInstance', true]]) {
+            if (!Object.prototype.hasOwnProperty.call(properties, key)) continue;
+            const normalized = normalizePrefabMetadata(properties[key], { root });
+            if (normalized === null) {
+                delete entity.data[key];
+                applied = true;
+            } else if (normalized) {
+                entity.data[key] = normalized;
+                applied = true;
+            }
+        }
         if (Object.prototype.hasOwnProperty.call(properties, 'name')
             && typeof properties.name === 'string') {
             const name = properties.name.trim().slice(0, 1024);
