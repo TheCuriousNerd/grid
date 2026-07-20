@@ -161,7 +161,10 @@ function createWalkHarness({ walkMode = false, y = DEFAULT_WALK_EYE_HEIGHT } = {
         _lastWalkUpTapAt: null,
         _lastWalkUpTapCode: null,
         _walkSettingTouched: false,
-        _restoringWalkPreference: false
+        _restoringWalkPreference: false,
+        // This focused harness exercises the legacy fallback used when the
+        // optional core.physics bridge is unavailable.
+        _moveWalkWithPhysics: () => false
     };
     scene._resetWalkTapGesture = SceneModule._resetWalkTapGesture.bind(scene);
     scene._updateWalkVertical = SceneModule._updateWalkVertical.bind(scene);

@@ -1409,6 +1409,16 @@ export class ComponentEditor {
         } catch {
             result = cloneJSON(value, value);
         }
+        if (schema.type === 'union') {
+            const variant = this._schemaUnionVariant(schema, result);
+            if (!variant) return result ?? null;
+            const seed = schemaValueMatches(variant.schema, result) ? result : undefined;
+            let next = this._schemaInitialValue(variant.schema, seed);
+            if (schema.discriminator) {
+                next = withValueAtSchemaPath(next, schema.discriminator, variant.tag);
+            }
+            return next;
+        }
         if (result !== undefined && result !== null) return result;
         switch (schema.type) {
             case 'struct': return {};
@@ -1420,9 +1430,6 @@ export class ComponentEditor {
             case 'vector2': return { x: 0, y: 0 };
             case 'vector3': return { x: 0, y: 0, z: 0 };
             case 'enum': return optionEntries(schema)[0]?.[0] ?? '';
-            case 'union': return schema.variants?.length
-                ? this._schemaInitialValue(schema.variants[0].schema)
-                : null;
             case 'conditional': return this._schemaInitialValue(schema.then);
             case 'reference': return null;
             default: return '';

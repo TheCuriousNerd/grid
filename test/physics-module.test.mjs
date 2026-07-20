@@ -202,7 +202,8 @@ test('core.physics exposes bounded owner-scoped queries, bodies, controllers, an
     assert.equal(physics.api.applyImpulse(owner, 'falling', { x: 1, y: 0, z: 0 }), true);
     const task = harness.components.scheduled.get('core.physics:fixed-step');
     for (let index = 0; index < 30; index++) task.run({ delta: 1 / 60 });
-    const bodyState = physics.api.getBodyState('falling');
+    assert.equal(physics.api.getBodyState(foreign, 'falling'), null);
+    const bodyState = physics.api.getBodyState(owner, 'falling');
     assert.ok(bodyState.position.y < 2);
     assert.ok(bodyState.position.x > 0);
 
@@ -215,9 +216,12 @@ test('core.physics exposes bounded owner-scoped queries, bodies, controllers, an
     assert.ok(moved.position.x > -4.1);
     assert.equal(physics.api.updateController(owner, 'walker', { stepHeight: 0.4 }), true);
     assert.equal(physics.api.teleportController(owner, 'walker', { x: 2, y: 1, z: 0 }), true);
-    assert.equal(physics.api.getControllerState('walker').position.x, 2);
+    assert.equal(physics.api.getControllerState(foreign, 'walker'), null);
+    assert.equal(physics.api.getControllerState(owner, 'walker').position.x, 2);
 
-    const snapshot = physics.api.serializeConfiguration();
+    const snapshot = physics.api.serializeConfiguration(owner);
+    assert.throws(() => physics.api.serializeConfiguration(), /owner token/);
+    assert.deepEqual(physics.api.serializeConfiguration(foreign).bodies, []);
     assert.equal(snapshot.bodies.some((body) => body.id === 'core.physics:ground'), false);
     assert.equal(snapshot.bodies.some((body) => body.id === 'falling'), true);
     assert.equal(snapshot.controllers.some((controller) => controller.id === 'walker'), true);
@@ -230,6 +234,739 @@ test('core.physics exposes bounded owner-scoped queries, bodies, controllers, an
     assert.equal(physics.api.removeController(owner, 'walker'), true);
     assert.equal(physics.api.removeBody(owner, 'falling'), true);
     assert.equal(physics.api.unregisterProxy(owner, 'query-box'), true);
+    physics.onUnload();
+    harness.disposeContext();
+});
+
+test('public collision and trigger drains are isolated per resource owner', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    const ownerA = Symbol('event-owner-a');
+    const ownerB = Symbol('event-owner-b');
+    const outsider = Symbol('event-outsider');
+    physics.api.createBody(ownerA, {
+        id: 'event-wall',
+        type: 'static',
+        position: { x: 0, y: 10, z: 0 },
+        shape: { type: 'box', halfExtents: { x: 1, y: 1, z: 1 } }
+    });
+    physics.api.createBody(ownerB, {
+        id: 'event-ball',
+        type: 'dynamic',
+        position: { x: 0.75, y: 10, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+    physics.api.createBody(ownerA, {
+        id: 'event-sensor',
+        type: 'static',
+        position: { x: 10, y: 10, z: 0 },
+        trigger: true,
+        shape: { type: 'box', halfExtents: { x: 1, y: 1, z: 1 } }
+    });
+    physics.api.createBody(ownerB, {
+        id: 'event-probe',
+        type: 'dynamic',
+        position: { x: 10.5, y: 10, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+
+    harness.components.scheduled.get('core.physics:fixed-step').run({ delta: 1 / 60 });
+    assert.deepEqual(physics.api.drainCollisionEvents(outsider), []);
+    assert.deepEqual(physics.api.drainTriggerEvents(outsider), []);
+    const collisionsA = physics.api.drainCollisionEvents(ownerA);
+    const collisionsB = physics.api.drainCollisionEvents(ownerB);
+    assert.equal(collisionsA.length, 1);
+    assert.equal(collisionsB.length, 1);
+    collisionsA[0].bodyA = 'mutated-by-owner-a';
+    assert.notEqual(collisionsB[0].bodyA, 'mutated-by-owner-a',
+        'owners receive independent event snapshots');
+    assert.equal(physics.api.drainCollisionEvents(ownerA).length, 0);
+    assert.equal(physics.api.drainCollisionEvents(ownerB).length, 0);
+    assert.equal(physics.api.drainTriggerEvents(ownerA).length, 1);
+    assert.equal(physics.api.drainTriggerEvents(ownerB).length, 1);
+
+    physics.onUnload();
+    harness.disposeContext();
+});
+
+test('hidden and inactive-layer contacts stay internal to simulation', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    const activeLayer = 1;
+    harness.setModule('core.spaces', { api: { getActiveLayer: () => activeLayer } });
+    harness.setModule('core.permissions', {
+        api: { can: (_capability, target) => target?.targetOwnerId !== 'hidden-owner' }
+    });
+    const hiddenOwner = Symbol('hidden-proxy-owner');
+    const hiddenBodyOwner = Symbol('hidden-body-owner');
+    const inactiveOwner = Symbol('inactive-proxy-owner');
+    const inactiveBodyOwner = Symbol('inactive-body-owner');
+
+    physics.api.registerProxy(hiddenOwner, {
+        id: 'hidden-collision-proxy',
+        position: { x: 0, y: 10, z: 0 },
+        shape: { type: 'sphere', radius: 0.75 },
+        metadata: { layerId: activeLayer, ownerId: 'hidden-owner' }
+    });
+    physics.api.createBody(hiddenBodyOwner, {
+        id: 'hidden-collision-body',
+        type: 'dynamic',
+        position: { x: 0, y: 10, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+    physics.api.registerProxy(inactiveOwner, {
+        id: 'inactive-trigger-proxy',
+        position: { x: 0, y: 20, z: 0 },
+        trigger: true,
+        shape: { type: 'sphere', radius: 0.75 },
+        metadata: { layerId: activeLayer + 1 }
+    });
+    physics.api.createBody(inactiveBodyOwner, {
+        id: 'inactive-trigger-body',
+        type: 'dynamic',
+        position: { x: 0, y: 20, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+
+    assert.equal(physics.api.getProxy('hidden-collision-proxy'), null);
+    assert.equal(physics.api.getProxy('inactive-trigger-proxy'), null);
+    assert.equal(physics.api.overlapSphere({
+        center: { x: 0, y: 10, z: 0 },
+        radius: 0.1,
+        triggers: 'include'
+    }).some((hit) => hit.proxyId === 'hidden-collision-proxy'), false);
+    assert.equal(physics.api.overlapSphere({
+        center: { x: 0, y: 20, z: 0 },
+        radius: 0.1,
+        triggers: 'include'
+    }).some((hit) => hit.proxyId === 'inactive-trigger-proxy'), false);
+
+    harness.components.scheduled.get('core.physics:fixed-step').run({ delta: 1 / 60 });
+    assert.equal([...physics.world.activeCollisions.values()].some((event) =>
+        event.proxyA === 'hidden-collision-proxy'
+        || event.proxyB === 'hidden-collision-proxy'), true,
+    'the internal solver still detects hidden collisions');
+    assert.equal([...physics.world.activeTriggers.values()].some((event) =>
+        event.proxyA === 'inactive-trigger-proxy'
+        || event.proxyB === 'inactive-trigger-proxy'), true,
+    'the internal solver still detects inactive-layer triggers');
+    assert.deepEqual(physics.api.drainCollisionEvents(hiddenBodyOwner), []);
+    assert.deepEqual(physics.api.drainCollisionEvents(hiddenOwner), []);
+    assert.deepEqual(physics.api.drainTriggerEvents(inactiveBodyOwner), []);
+    assert.deepEqual(physics.api.drainTriggerEvents(inactiveOwner), []);
+
+    physics.onUnload();
+    harness.disposeContext();
+});
+
+test('unregistering a proxy purges its queued starts without starving owner sentinels', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+    const owner = Symbol('proxy-and-sentinel-owner');
+    const removedPairOwner = Symbol('removed-pair-owner');
+    const sentinelPairOwner = Symbol('sentinel-pair-owner');
+    physics.world.maxEvents = 1;
+
+    physics.api.registerProxy(owner, {
+        id: 'queued-then-removed-proxy',
+        position: { x: 0, y: 10, z: 0 },
+        trigger: true,
+        shape: { type: 'sphere', radius: 0.75 }
+    });
+    physics.api.registerProxy(owner, {
+        id: 'kept-sentinel-proxy',
+        position: { x: 0, y: 30, z: 0 },
+        trigger: true,
+        shape: { type: 'sphere', radius: 0.75 }
+    });
+    physics.api.createBody(removedPairOwner, {
+        id: 'removed-pair-body',
+        type: 'dynamic',
+        position: { x: 0, y: 10, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+
+    task.run({ delta: 1 / 60 });
+    assert.equal(physics.world.triggerEventsByOwner.get(owner)?.length, 1,
+        'the removed proxy leaves its start queued');
+    assert.deepEqual(physics.api.drainTriggerEvents(removedPairOwner).map((event) => event.type),
+        ['start']);
+    assert.equal(physics.api.unregisterProxy(owner, 'queued-then-removed-proxy'), true);
+    assert.equal(physics.publicEventResources.has(owner), true,
+        'the sentinel keeps the public owner alive');
+    assert.equal(physics.world.triggerEventsByOwner.has(owner), false,
+        'queued events naming the removed proxy are purged without draining');
+    assert.deepEqual(physics.api.drainTriggerEvents(removedPairOwner).map((event) => event.type),
+        ['end']);
+
+    physics.api.createBody(sentinelPairOwner, {
+        id: 'sentinel-pair-body',
+        type: 'dynamic',
+        position: { x: 0, y: 30, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+    task.run({ delta: 1 / 60 });
+    const sentinelEvents = physics.api.drainTriggerEvents(owner);
+    assert.deepEqual(sentinelEvents.map((event) => event.type), ['start']);
+    assert.equal(sentinelEvents[0].proxyA === 'kept-sentinel-proxy'
+        || sentinelEvents[0].proxyB === 'kept-sentinel-proxy', true);
+    assert.equal(sentinelEvents.some((event) =>
+        event.proxyA === 'queued-then-removed-proxy'
+        || event.proxyB === 'queued-then-removed-proxy'), false);
+
+    physics.onUnload();
+    harness.disposeContext();
+});
+
+test('renaming a body collider delivers a matching sanitized end to its surviving owner', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    const bodyOwner = Symbol('renamed-collider-body-owner');
+    const proxyOwner = Symbol('renamed-collider-proxy-owner');
+    const oldProxyId = 'physics:renamed-collider-body:old-collider';
+
+    physics.api.registerProxy(proxyOwner, {
+        id: 'renamed-collider-survivor',
+        position: { x: 0, y: 10, z: 0 },
+        shape: { type: 'sphere', radius: 0.75 }
+    });
+    physics.api.createBody(bodyOwner, {
+        id: 'renamed-collider-body',
+        type: 'dynamic',
+        position: { x: 0, y: 10, z: 0 },
+        gravityScale: 0,
+        colliders: [{
+            id: 'old-collider',
+            shape: { type: 'sphere', radius: 0.5 }
+        }]
+    });
+
+    harness.components.scheduled.get('core.physics:fixed-step').run({ delta: 1 / 60 });
+    const bodyStart = physics.api.drainCollisionEvents(bodyOwner);
+    const survivingStart = physics.api.drainCollisionEvents(proxyOwner);
+    assert.equal(bodyStart.length, 1);
+    assert.equal(survivingStart.length, 1);
+    assert.equal(survivingStart[0].type, 'start');
+    assert.equal(survivingStart[0].proxyA === oldProxyId
+        || survivingStart[0].proxyB === oldProxyId, true);
+
+    assert.equal(physics.api.updateBody(bodyOwner, 'renamed-collider-body', {
+        colliders: [{
+            id: 'new-collider',
+            shape: { type: 'sphere', radius: 0.5 }
+        }]
+    }), true);
+    assert.equal(physics.api.getProxy(oldProxyId), null,
+        'the removed collider proxy is gone before its end is filtered');
+    assert.ok(physics.api.getProxy('renamed-collider-survivor'));
+
+    const survivingEnd = physics.api.drainCollisionEvents(proxyOwner);
+    assert.equal(survivingEnd.length, 1);
+    assert.deepEqual(survivingEnd[0], {
+        type: 'end',
+        key: survivingStart[0].key,
+        proxyA: survivingStart[0].proxyA,
+        proxyB: survivingStart[0].proxyB,
+        bodyA: survivingStart[0].bodyA,
+        bodyB: survivingStart[0].bodyB,
+        tick: physics.world.tick
+    });
+    assert.deepEqual(physics.api.drainCollisionEvents(bodyOwner), [],
+        'the departing collider owner does not receive its own synthetic end');
+
+    physics.onUnload();
+    harness.disposeContext();
+});
+
+test('trigger-to-collision transitions retain collision history for a later hidden end', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    const activeLayer = 1;
+    harness.setModule('core.spaces', { api: { getActiveLayer: () => activeLayer } });
+    harness.setModule('core.permissions', {
+        api: { can: (_capability, target) => target?.targetOwnerId !== 'hidden-transition' }
+    });
+    const bodyOwner = Symbol('transition-body-owner');
+    const proxyOwner = Symbol('transition-proxy-owner');
+    const proxyId = 'trigger-collision-transition-proxy';
+
+    physics.api.registerProxy(proxyOwner, {
+        id: proxyId,
+        position: { x: 0, y: 10, z: 0 },
+        trigger: true,
+        shape: { type: 'sphere', radius: 0.75 },
+        metadata: { layerId: activeLayer, ownerId: 'visible-transition' }
+    });
+    physics.api.createBody(bodyOwner, {
+        id: 'trigger-collision-transition-body',
+        type: 'dynamic',
+        position: { x: 0, y: 10, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+
+    task.run({ delta: 1 / 60 });
+    const triggerStart = physics.api.drainTriggerEvents(bodyOwner);
+    assert.deepEqual(triggerStart.map((event) => event.type), ['start']);
+    assert.deepEqual(physics.api.drainTriggerEvents(proxyOwner).map((event) => event.type),
+        ['start']);
+
+    assert.equal(physics.api.updateProxy(proxyOwner, proxyId, { trigger: false }), true);
+    task.run({ delta: 1 / 60 });
+    const collisionStart = physics.api.drainCollisionEvents(bodyOwner);
+    assert.deepEqual(collisionStart.map((event) => event.type), ['start']);
+    assert.equal(collisionStart[0].key, triggerStart[0].key,
+        'the pair key stays stable across its in-place mode transition');
+    assert.deepEqual(physics.api.drainCollisionEvents(proxyOwner).map((event) => event.type),
+        ['start']);
+    assert.deepEqual(physics.api.drainTriggerEvents(bodyOwner).map((event) => event.type),
+        ['end']);
+    assert.deepEqual(physics.api.drainTriggerEvents(proxyOwner).map((event) => event.type),
+        ['end']);
+    assert.equal(physics.world.eventPairsByOwner.get(bodyOwner)?.size, 1,
+        'ending trigger history leaves collision history intact');
+
+    assert.equal(physics.api.updateProxy(proxyOwner, proxyId, {
+        metadata: { layerId: activeLayer, ownerId: 'hidden-transition' }
+    }), true);
+    assert.equal(physics.api.getProxy(proxyId), null);
+    assert.equal(physics.api.unregisterProxy(proxyOwner, proxyId), true);
+    const hiddenEnd = physics.api.drainCollisionEvents(bodyOwner);
+    assert.equal(hiddenEnd.length, 1);
+    assert.deepEqual(hiddenEnd[0], {
+        type: 'end',
+        key: collisionStart[0].key,
+        proxyA: collisionStart[0].proxyA,
+        proxyB: collisionStart[0].proxyB,
+        bodyA: collisionStart[0].bodyA,
+        bodyB: collisionStart[0].bodyB,
+        tick: physics.world.tick
+    });
+    assert.deepEqual(physics.api.drainCollisionEvents(proxyOwner), []);
+
+    physics.onUnload();
+    harness.disposeContext();
+});
+
+test('departing proxies preserve same-owner pair history independent of pair order', async (t) => {
+    const orders = [
+        {
+            name: 'same-owner pair first',
+            sameBodyId: 'a-same-owner-body',
+            foreignBodyId: 'z-foreign-owner-body'
+        },
+        {
+            name: 'foreign-owner pair first',
+            sameBodyId: 'z-same-owner-body',
+            foreignBodyId: 'a-foreign-owner-body'
+        }
+    ];
+    for (const order of orders) {
+        await t.test(order.name, async () => {
+            const harness = await createHarness();
+            const { physics } = harness;
+            const ownerA = Symbol(`mixed-owner-a:${order.name}`);
+            const ownerB = Symbol(`mixed-owner-b:${order.name}`);
+            const departingProxyId = `departing-mixed-proxy:${order.name}`;
+            const sameProxyId = `physics:${order.sameBodyId}:main`;
+            const foreignProxyId = `physics:${order.foreignBodyId}:main`;
+
+            physics.api.registerProxy(ownerA, {
+                id: departingProxyId,
+                position: { x: 0, y: 10, z: 0 },
+                trigger: true,
+                shape: { type: 'sphere', radius: 2 }
+            });
+            physics.api.createBody(ownerA, {
+                id: order.sameBodyId,
+                type: 'dynamic',
+                position: { x: -1.5, y: 10, z: 0 },
+                gravityScale: 0,
+                shape: { type: 'sphere', radius: 0.4 }
+            });
+            physics.api.createBody(ownerB, {
+                id: order.foreignBodyId,
+                type: 'dynamic',
+                position: { x: 1.5, y: 10, z: 0 },
+                gravityScale: 0,
+                shape: { type: 'sphere', radius: 0.4 }
+            });
+
+            harness.components.scheduled.get('core.physics:fixed-step')
+                .run({ delta: 1 / 60 });
+            const queuedA = physics.world.triggerEventsByOwner.get(ownerA);
+            assert.equal(queuedA?.length, 2);
+            const sameStart = queuedA.find((event) =>
+                event.proxyA === sameProxyId || event.proxyB === sameProxyId);
+            const foreignStart = queuedA.find((event) =>
+                event.proxyA === foreignProxyId || event.proxyB === foreignProxyId);
+            assert.ok(sameStart);
+            assert.ok(foreignStart);
+            assert.equal(physics.world.eventPairsByOwner.get(ownerA)?.size, 2);
+
+            assert.equal(physics.api.unregisterProxy(ownerA, departingProxyId), true);
+            const eventsA = physics.api.drainTriggerEvents(ownerA);
+            assert.deepEqual(eventsA.map((event) => [event.type, event.key]), [
+                ['start', sameStart.key],
+                ['end', sameStart.key]
+            ]);
+            assert.equal(eventsA.some((event) => event.key === foreignStart.key), false,
+                'A-owned P/R history is purged');
+            const eventsB = physics.api.drainTriggerEvents(ownerB);
+            assert.deepEqual(eventsB.map((event) => [event.type, event.key]), [
+                ['start', foreignStart.key],
+                ['end', foreignStart.key]
+            ]);
+            assert.equal(physics.world.eventPairsByOwner.has(ownerA), false);
+
+            physics.onUnload();
+            harness.disposeContext();
+        });
+    }
+});
+
+test('unregistering after repeated natural separations purges the full proxy event backlog', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+    const owner = Symbol('cycling-proxy-owner');
+    const cyclingBodyOwner = Symbol('cycling-body-owner');
+    const sentinelBodyOwner = Symbol('cycling-sentinel-body-owner');
+    physics.world.maxEvents = 4;
+
+    physics.api.registerProxy(owner, {
+        id: 'cycling-trigger-proxy',
+        position: { x: 0, y: 10, z: 0 },
+        trigger: true,
+        shape: { type: 'sphere', radius: 0.75 }
+    });
+    physics.api.registerProxy(owner, {
+        id: 'cycling-sentinel-proxy',
+        position: { x: 0, y: 30, z: 0 },
+        trigger: true,
+        shape: { type: 'sphere', radius: 0.75 }
+    });
+    physics.api.createBody(cyclingBodyOwner, {
+        id: 'cycling-trigger-body',
+        type: 'dynamic',
+        position: { x: 0, y: 10, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+
+    for (let cycle = 0; cycle < 2; cycle++) {
+        task.run({ delta: 1 / 60 });
+        assert.equal(physics.api.setBodyTransform(cyclingBodyOwner, 'cycling-trigger-body', {
+            position: { x: 0, y: 15, z: 0 },
+            resetVelocity: true
+        }), true);
+        task.run({ delta: 1 / 60 });
+        if (cycle === 0) {
+            assert.equal(physics.api.setBodyTransform(cyclingBodyOwner, 'cycling-trigger-body', {
+                position: { x: 0, y: 10, z: 0 },
+                resetVelocity: true
+            }), true);
+        }
+    }
+    const queued = physics.world.triggerEventsByOwner.get(owner);
+    assert.deepEqual(queued?.map((event) => event.type), ['start', 'end', 'start', 'end']);
+    assert.equal(queued?.every((event) =>
+        event.proxyA === 'cycling-trigger-proxy'
+        || event.proxyB === 'cycling-trigger-proxy'), true);
+    assert.equal([...physics.world.activeTriggers.values()].some((event) =>
+        event.proxyA === 'cycling-trigger-proxy'
+        || event.proxyB === 'cycling-trigger-proxy'), false,
+    'the pair separated naturally before unregister');
+
+    assert.equal(physics.api.unregisterProxy(owner, 'cycling-trigger-proxy'), true);
+    assert.equal(physics.publicEventResources.has(owner), true,
+        'the sentinel keeps the proxy owner registered');
+    assert.equal(physics.world.triggerEventsByOwner.has(owner), false,
+        'every queued start and end naming the removed proxy is purged');
+
+    physics.api.createBody(sentinelBodyOwner, {
+        id: 'cycling-sentinel-body',
+        type: 'dynamic',
+        position: { x: 0, y: 30, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+    task.run({ delta: 1 / 60 });
+    const sentinelEvents = physics.api.drainTriggerEvents(owner);
+    assert.deepEqual(sentinelEvents.map((event) => event.type), ['start']);
+    assert.equal(sentinelEvents[0].proxyA === 'cycling-sentinel-proxy'
+        || sentinelEvents[0].proxyB === 'cycling-sentinel-proxy', true);
+
+    physics.onUnload();
+    harness.disposeContext();
+});
+
+test('system, internal, and component owners never accumulate public event queues', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    harness.setModule('core.spaces', { api: { getActiveLayer: () => 0 } });
+    harness.setModule('core.permissions', { api: { can: () => true } });
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+    const groundOwner = Symbol('public-ground-probe');
+    const internalOwner = physics.world.proxyOwner;
+    const internalProbeOwner = Symbol('public-internal-probe');
+    const componentProbeOwner = Symbol('public-component-probe');
+
+    physics.api.createBody(groundOwner, {
+        id: 'public-ground-probe',
+        type: 'dynamic',
+        position: { x: 0, y: 0.2, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.25 }
+    });
+    physics.query.registerProxy(internalOwner, {
+        id: 'internal-trigger',
+        position: { x: 0, y: 10, z: 0 },
+        trigger: true,
+        shape: { type: 'sphere', radius: 0.75 }
+    });
+    physics.api.createBody(internalProbeOwner, {
+        id: 'public-internal-probe',
+        type: 'dynamic',
+        position: { x: 0, y: 10, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+
+    const definitions = definitionsFor(harness);
+    const componentObject = objectAt('component-event-object', { x: 0, y: 20, z: 0 });
+    const componentCollider = {
+        id: 'component-event-collider',
+        type: 'physics-collider',
+        version: 1,
+        enabled: true,
+        properties: {
+            ...definitions['physics-collider'].defaultProperties,
+            trigger: true
+        }
+    };
+    const componentBody = {
+        id: 'component-event-body',
+        type: 'rigid-body',
+        version: 1,
+        enabled: true,
+        properties: {
+            ...definitions['rigid-body'].defaultProperties,
+            bodyType: 'static'
+        }
+    };
+    componentObject.data.components = [componentCollider, componentBody];
+    const colliderRuntime = definitions['physics-collider'].createRuntime(
+        componentContext(harness, componentCollider, componentObject));
+    const bodyRuntime = definitions['rigid-body'].createRuntime(
+        componentContext(harness, componentBody, componentObject));
+    colliderRuntime.start();
+    bodyRuntime.start();
+    physics.api.createBody(componentProbeOwner, {
+        id: 'public-component-probe',
+        type: 'dynamic',
+        position: { x: 0, y: 20, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+
+    task.run({ delta: 1 / 60 });
+
+    assert.deepEqual(physics.api.drainCollisionEvents(groundOwner).map((event) => event.type),
+        ['start']);
+    assert.deepEqual(physics.api.drainTriggerEvents(internalProbeOwner).map((event) => event.type),
+        ['start']);
+    assert.deepEqual(physics.api.drainTriggerEvents(componentProbeOwner).map((event) => event.type),
+        ['start']);
+    for (const ownerToken of [
+        physics.systemOwnerToken,
+        internalOwner,
+        colliderRuntime.ownerToken,
+        bodyRuntime.ownerToken
+    ]) {
+        assert.equal(physics.world.collisionEventsByOwner.has(ownerToken), false);
+        assert.equal(physics.world.triggerEventsByOwner.has(ownerToken), false);
+    }
+
+    bodyRuntime.destroy();
+    colliderRuntime.destroy();
+    physics.onUnload();
+    harness.disposeContext();
+});
+
+test('removing public proxies and bodies emits one end only to the surviving owner', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+    const removedProxyOwner = Symbol('removed-proxy-owner');
+    const proxySurvivorOwner = Symbol('proxy-survivor-owner');
+    const removedBodyOwner = Symbol('removed-body-owner');
+    const bodySurvivorOwner = Symbol('body-survivor-owner');
+
+    physics.api.registerProxy(removedProxyOwner, {
+        id: 'removed-trigger-proxy',
+        position: { x: 0, y: 10, z: 0 },
+        trigger: true,
+        shape: { type: 'sphere', radius: 0.75 }
+    });
+    physics.api.createBody(proxySurvivorOwner, {
+        id: 'proxy-trigger-survivor',
+        type: 'dynamic',
+        position: { x: 0, y: 10, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+    physics.api.createBody(removedBodyOwner, {
+        id: 'removed-trigger-body',
+        type: 'static',
+        position: { x: 0, y: 20, z: 0 },
+        trigger: true,
+        shape: { type: 'sphere', radius: 0.75 }
+    });
+    physics.api.createBody(bodySurvivorOwner, {
+        id: 'body-trigger-survivor',
+        type: 'dynamic',
+        position: { x: 0, y: 20, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+
+    task.run({ delta: 1 / 60 });
+    for (const ownerToken of [
+        removedProxyOwner,
+        proxySurvivorOwner,
+        removedBodyOwner,
+        bodySurvivorOwner
+    ]) {
+        assert.deepEqual(physics.api.drainTriggerEvents(ownerToken).map((event) => event.type),
+            ['start']);
+    }
+
+    assert.equal(physics.api.unregisterProxy(removedProxyOwner, 'removed-trigger-proxy'), true);
+    assert.equal(physics.api.removeBody(removedBodyOwner, 'removed-trigger-body'), true);
+    assert.deepEqual(physics.api.drainTriggerEvents(proxySurvivorOwner).map((event) => event.type),
+        ['end']);
+    assert.deepEqual(physics.api.drainTriggerEvents(bodySurvivorOwner).map((event) => event.type),
+        ['end']);
+    for (const ownerToken of [removedProxyOwner, removedBodyOwner]) {
+        assert.deepEqual(physics.api.drainTriggerEvents(ownerToken), []);
+        assert.equal(physics.publicEventResources.has(ownerToken), false);
+        assert.equal(physics.world.triggerEventsByOwner.has(ownerToken), false);
+    }
+
+    task.run({ delta: 1 / 60 });
+    assert.deepEqual(physics.api.drainTriggerEvents(proxySurvivorOwner), []);
+    assert.deepEqual(physics.api.drainTriggerEvents(bodySurvivorOwner), []);
+    assert.equal(physics.world.triggerEventsByOwner.has(removedProxyOwner), false);
+    assert.equal(physics.world.triggerEventsByOwner.has(removedBodyOwner), false);
+
+    physics.onUnload();
+    harness.disposeContext();
+});
+
+test('a stable proxy id with a new owner generation reconciles end before start', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    const task = harness.components.scheduled.get('core.physics:fixed-step');
+    const bodyOwner = Symbol('generation-body-owner');
+    const oldOwner = Symbol('generation-old-owner');
+    const newOwner = Symbol('generation-new-owner');
+    const descriptor = {
+        id: 'generation-trigger',
+        position: { x: 0, y: 10, z: 0 },
+        trigger: true,
+        shape: { type: 'sphere', radius: 0.75 }
+    };
+
+    physics.api.createBody(bodyOwner, {
+        id: 'generation-probe',
+        type: 'dynamic',
+        position: { x: 0, y: 10, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+    physics.api.registerProxy(oldOwner, descriptor);
+    physics.api.registerProxy(newOwner, {
+        id: 'new-owner-event-sentinel',
+        position: { x: 100, y: 100, z: 100 },
+        trigger: true,
+        shape: { type: 'sphere', radius: 0.25 }
+    });
+
+    task.run({ delta: 1 / 60 });
+    assert.deepEqual(physics.api.drainTriggerEvents(oldOwner).map((event) => event.type),
+        ['start']);
+    assert.deepEqual(physics.api.drainTriggerEvents(bodyOwner).map((event) => event.type),
+        ['start']);
+
+    assert.equal(physics.query.unregisterProxy(oldOwner, descriptor.id), true);
+    assert.equal(physics.query.registerProxy(newOwner, descriptor), descriptor.id);
+    task.run({ delta: 1 / 60 });
+
+    const oldEvents = physics.api.drainTriggerEvents(oldOwner);
+    const newEvents = physics.api.drainTriggerEvents(newOwner);
+    const bodyEvents = physics.api.drainTriggerEvents(bodyOwner);
+    assert.deepEqual(oldEvents.map((event) => event.type), ['end']);
+    assert.deepEqual(newEvents.map((event) => event.type), ['start']);
+    assert.deepEqual(bodyEvents.map((event) => event.type), ['end', 'start']);
+    assert.equal(oldEvents[0].key, newEvents[0].key);
+    assert.equal(bodyEvents[0].key, bodyEvents[1].key);
+
+    physics.onUnload();
+    harness.disposeContext();
+});
+
+test('pair identities stay distinct when stable proxy ids contain newlines', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    const firstBodyOwner = Symbol('newline-first-body');
+    const secondBodyOwner = Symbol('newline-second-body');
+    const firstProxyOwner = Symbol('newline-first-proxy');
+    const secondProxyOwner = Symbol('newline-second-proxy');
+
+    physics.api.createBody(firstBodyOwner, {
+        id: 'a',
+        type: 'dynamic',
+        position: { x: 0, y: 10, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+    physics.api.registerProxy(firstProxyOwner, {
+        id: 'z:main\nzz',
+        position: { x: 0, y: 10, z: 0 },
+        trigger: true,
+        shape: { type: 'sphere', radius: 0.75 }
+    });
+    physics.api.createBody(secondBodyOwner, {
+        id: 'a:main\nz',
+        type: 'dynamic',
+        position: { x: 0, y: 20, z: 0 },
+        gravityScale: 0,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+    physics.api.registerProxy(secondProxyOwner, {
+        id: 'zz',
+        position: { x: 0, y: 20, z: 0 },
+        trigger: true,
+        shape: { type: 'sphere', radius: 0.75 }
+    });
+
+    harness.components.scheduled.get('core.physics:fixed-step').run({ delta: 1 / 60 });
+    assert.equal(physics.world.activeTriggers.size, 2);
+    const first = physics.api.drainTriggerEvents(firstBodyOwner);
+    const second = physics.api.drainTriggerEvents(secondBodyOwner);
+    assert.equal(first.length, 1);
+    assert.equal(second.length, 1);
+    assert.notEqual(first[0].key, second[0].key);
+
     physics.onUnload();
     harness.disposeContext();
 });
@@ -270,7 +1007,7 @@ test('physics component runtimes compose colliders into bodies, write presentati
     for (let index = 0; index < 12; index++) task.run({ delta: 1 / 60 });
     assert.ok(object.position.y < startY, 'fixed work writes the dynamic pose to the entity');
     assert.equal(object.mesh.position.y, object.position.y);
-    const serialized = physics.api.serializeConfiguration();
+    const serialized = physics.api.serializeConfiguration(bodyRuntime.ownerToken);
     assert.equal(serialized.bodies.some((entry) => entry.id === body.id), false,
         'component configuration remains owned by the serialized component record');
 
@@ -297,17 +1034,17 @@ test('disabling core.physics gates fixed work and enabling resumes the same live
     });
     const task = harness.components.scheduled.get('core.physics:fixed-step');
     task.run({ delta: 1 / 60 });
-    const beforeDisable = physics.api.getBodyState('moving');
+    const beforeDisable = physics.api.getBodyState(owner, 'moving');
     const tick = physics.world.tick;
 
     physics.onDisable();
     task.run({ delta: 1 / 60 });
-    assert.deepEqual(physics.api.getBodyState('moving'), beforeDisable);
+    assert.deepEqual(physics.api.getBodyState(owner, 'moving'), beforeDisable);
     assert.equal(physics.world.tick, tick);
 
     physics.onEnable();
     task.run({ delta: 1 / 60 });
-    assert.ok(physics.api.getBodyState('moving').position.x > beforeDisable.position.x);
+    assert.ok(physics.api.getBodyState(owner, 'moving').position.x > beforeDisable.position.x);
     assert.equal(physics.world.tick, tick + 1);
     physics.onUnload();
     harness.disposeContext();
@@ -316,6 +1053,8 @@ test('disabling core.physics gates fixed work and enabling resumes the same live
 test('component persistence uses Euler rotations and fallback colliders follow scale and active layer', async () => {
     const harness = await createHarness();
     const { physics } = harness;
+    harness.setModule('core.spaces', { api: { getActiveLayer: () => 0 } });
+    harness.setModule('core.permissions', { api: { can: () => true } });
     const definitions = definitionsFor(harness);
     const dynamicObject = objectAt('rotated', { x: 0, y: 3, z: 0 });
     dynamicObject.rotation.set(0, Math.PI / 2, 0);
@@ -400,7 +1139,7 @@ test('a consumed collider ignores physics-authored pose changes and allows its b
         colliderRuntime.updateFrame();
     }
     assert.equal(bodyRebuilds, 0);
-    assert.equal(physics.api.getBodyState(body.id).sleeping, true);
+    assert.equal(physics.api.getBodyState(bodyRuntime.ownerToken, body.id).sleeping, true);
 
     bodyRuntime.destroy();
     colliderRuntime.destroy();
@@ -421,7 +1160,7 @@ test('controller updates preserve live state and restore the old controller afte
     });
     physics.api.setControllerVelocity(owner, 'stable-controller', { x: 5, y: 6, z: 7 });
     assert.equal(physics.api.updateController(owner, 'stable-controller', { stepHeight: 0.5 }), true);
-    const preserved = physics.api.getControllerState('stable-controller');
+    const preserved = physics.api.getControllerState(owner, 'stable-controller');
     assert.deepEqual(preserved.position, { x: 9, y: 8, z: 7 });
     assert.deepEqual(preserved.velocity, { x: 5, y: 6, z: 7 });
 
@@ -437,8 +1176,86 @@ test('controller updates preserve live state and restore the old controller afte
     assert.throws(() => physics.api.updateController(
         owner, 'stable-controller', { groundSnap: 0.4 }), /replacement rejected/);
     physics.query.registerProxy = registerProxy;
-    assert.deepEqual(physics.api.getControllerState('stable-controller'), preserved);
+    assert.deepEqual(physics.api.getControllerState(owner, 'stable-controller'), preserved);
     assert.ok(physics.api.getProxy('character:stable-controller'));
+
+    physics.onUnload();
+    harness.disposeContext();
+});
+
+test('component-addressed character movement enforces active-layer modify permission', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    const owner = Symbol('managed-controller-owner');
+    let activeLayer = 4;
+    let canModify = false;
+    const permissionCalls = [];
+    const activeIds = new Set(['managed-object']);
+    const managedObject = {
+        id: 'managed-object',
+        data: {
+            owner: 'object-owner',
+            mutationAccess: { mode: 'layer-editors' }
+        }
+    };
+    harness.setModule('core.spaces', { api: {
+        getActiveLayer: () => activeLayer,
+        getActiveEntityIds: () => activeIds
+    } });
+    harness.setModule('core.entities', { api: {
+        get: (id) => id === managedObject.id ? managedObject : null
+    } });
+    harness.setModule('core.permissions', { api: {
+        can(action, options) {
+            permissionCalls.push({ action, options });
+            return action === 'entity:modify' && canModify;
+        }
+    } });
+    physics.api.createController(owner, {
+        id: 'managed-character',
+        componentManaged: true,
+        position: { x: 0, y: 3, z: 0 },
+        groundSnap: 0,
+        metadata: {
+            objectId: managedObject.id,
+            layerId: 4,
+            ownerId: 'object-owner',
+            targetAccess: { mode: 'layer-editors' }
+        }
+    });
+
+    assert.equal(physics.api.moveCharacter(
+        'managed-character', { x: 1, y: 0, z: 0 }), null);
+    assert.equal(physics.api.getControllerState(
+        owner, 'managed-character').position.x, 0);
+    assert.deepEqual(permissionCalls.at(-1), {
+        action: 'entity:modify',
+        options: {
+            layerId: 4,
+            targetOwnerId: 'object-owner',
+            targetAccess: { mode: 'layer-editors' }
+        }
+    });
+
+    canModify = true;
+    managedObject.data.owner = 'replacement-owner';
+    managedObject.data.mutationAccess = { mode: 'specific', publicKeys: ['editor-key'] };
+    assert.ok(physics.api.moveCharacter(
+        'managed-character', { x: 1, y: 0, z: 0 }).position.x > 0.9);
+    assert.deepEqual(permissionCalls.at(-1), {
+        action: 'entity:modify',
+        options: {
+            layerId: 4,
+            targetOwnerId: 'replacement-owner',
+            targetAccess: { mode: 'specific', publicKeys: ['editor-key'] }
+        }
+    }, 'component-addressed movement resolves live entity authority at call time');
+    activeLayer = 5;
+    activeIds.delete(managedObject.id);
+    assert.equal(physics.api.teleportCharacter(
+        'managed-character', { x: 10, y: 3, z: 0 }), false);
+    assert.ok(physics.api.getControllerState(
+        owner, 'managed-character').position.x < 10);
 
     physics.onUnload();
     harness.disposeContext();
@@ -448,28 +1265,131 @@ test('public queries cannot forge layer or permission bypass while internal simu
     const harness = await createHarness();
     const { physics } = harness;
     let activeLayer = 1;
+    let canView = true;
+    const viewCalls = [];
     harness.setModule('core.spaces', { api: { getActiveLayer: () => activeLayer } });
-    harness.setModule('core.permissions', { api: { can: () => true } });
+    harness.setModule('core.permissions', { api: {
+        can(action, options) {
+            viewCalls.push({ action, options });
+            return action === 'entity:view' && canView;
+        }
+    } });
     const owner = Symbol('query-owner');
     physics.api.registerProxy(owner, {
         id: 'layer-two',
         shape: { type: 'sphere', radius: 1 },
         position: { x: 20, y: 10, z: 0 },
+        metadata: { layerId: 2, ownerId: 'remote-owner' }
+    });
+    physics.api.registerProxy(owner, {
+        id: 'not-queryable',
+        shape: { type: 'sphere', radius: 1 },
+        position: { x: 22, y: 10, z: 0 },
+        metadata: { layerId: 2, queryable: false }
+    });
+    physics.api.createBody(owner, {
+        id: 'compound-private',
+        type: 'static',
+        position: { x: 24, y: 10, z: 0 },
+        metadata: { layerId: 2, classification: 'private' },
+        colliders: [{
+            id: 'one',
+            shape: { type: 'box', halfExtents: { x: 1, y: 1, z: 1 } }
+        }]
+    });
+    assert.equal(physics.api.getProxy('layer-two'), null,
+        'direct proxy reads enforce the active layer');
+    assert.equal(physics.api.getProxy('physics:compound-private:one'), null,
+        'explicit body colliders inherit body-level security metadata');
+    const publicQueries = [
+        ['raycast', {
+            origin: { x: 0, y: 10, z: 0 }, direction: { x: 1, y: 0, z: 0 }, maxDistance: 30
+        }],
+        ['segmentCast', {
+            start: { x: 0, y: 10, z: 0 }, end: { x: 30, y: 10, z: 0 }
+        }],
+        ['sphereCast', {
+            center: { x: 0, y: 10, z: 0 }, radius: 0.1,
+            direction: { x: 1, y: 0, z: 0 }, distance: 30
+        }],
+        ['capsuleCast', {
+            a: { x: 0, y: 9.5, z: 0 }, b: { x: 0, y: 10.5, z: 0 }, radius: 0.1,
+            direction: { x: 1, y: 0, z: 0 }, distance: 30
+        }],
+        ['boxCast', {
+            position: { x: 0, y: 10, z: 0 }, halfExtents: { x: 0.1, y: 0.1, z: 0.1 },
+            direction: { x: 1, y: 0, z: 0 }, distance: 30
+        }],
+        ['overlapSphere', { center: { x: 20, y: 10, z: 0 }, radius: 1 }],
+        ['overlapCapsule', {
+            a: { x: 20, y: 9, z: 0 }, b: { x: 20, y: 11, z: 0 }, radius: 0.1
+        }],
+        ['overlapBox', {
+            position: { x: 20, y: 10, z: 0 }, halfExtents: { x: 0.2, y: 0.2, z: 0.2 }
+        }]
+    ];
+    for (const [method, options] of publicQueries) {
+        assert.equal(physics.api[method]({
+            ...options,
+            activeLayerOnly: false,
+            permission: 'system',
+            internalCapability: {}
+        }).length, 0, `${method} cannot forge a public filter bypass`);
+    }
+    activeLayer = 2;
+    assert.equal(physics.api.getProxy('layer-two')?.id, 'layer-two');
+    assert.deepEqual(viewCalls.at(-1), {
+        action: 'entity:view',
+        options: { layerId: 2, targetOwnerId: 'remote-owner' }
+    });
+    assert.equal(physics.api.getProxy('not-queryable'), null);
+    assert.equal(physics.api.getProxy('physics:compound-private:one')
+        ?.metadata?.classification, 'private');
+    for (const [method, options] of publicQueries) {
+        assert.ok(physics.api[method](options).length > 0,
+            `${method} returns authorized active-layer hits`);
+    }
+    canView = false;
+    assert.equal(physics.api.getProxy('layer-two'), null,
+        'direct proxy reads enforce entity:view permission');
+    physics.api.registerProxy(owner, {
+        id: 'denied-wall',
+        shape: { type: 'box', halfExtents: { x: 0.1, y: 2, z: 2 } },
+        position: { x: 2, y: 10, z: 0 },
+        metadata: { layerId: 2, classification: 'private' }
+    });
+    physics.api.createController(owner, {
+        id: 'filtered-controller',
+        position: { x: 0, y: 10, z: 0 },
+        radius: 0.3,
+        halfHeight: 0.7,
+        stepHeight: 0,
+        groundSnap: 0,
         metadata: { layerId: 2 }
     });
-    assert.equal(physics.api.overlapSphere({
-        center: { x: 20, y: 10, z: 0 }, radius: 1,
-        activeLayerOnly: false, permission: 'system'
-    }).length, 0);
-    activeLayer = 2;
-    assert.equal(physics.api.overlapSphere({
-        center: { x: 20, y: 10, z: 0 }, radius: 1
-    }).length, 1);
+    const filteredMove = physics.api.moveController(
+        owner, 'filtered-controller', { x: 4, y: 0, z: 0 });
+    assert.ok(filteredMove.position.x > 3.9,
+        'public controllers do not receive the solver permission bypass');
+    assert.equal(filteredMove.contacts.some((hit) => hit.proxyId === 'denied-wall'), false);
+    physics.api.removeController(owner, 'filtered-controller');
+    canView = true;
     harness.setModule('core.permissions', null);
+    assert.equal(physics.api.getProxy('layer-two'), null,
+        'layer-tagged direct proxy reads fail closed without permissions');
     assert.equal(physics.api.overlapSphere({
         center: { x: 20, y: 10, z: 0 }, radius: 1,
         permission: 'system'
     }).length, 0, 'layer-tagged public queries fail closed without permissions');
+    harness.setModule('core.permissions', { api: { can: () => true } });
+    harness.setModule('core.spaces', null);
+    assert.equal(physics.api.getProxy('layer-two'), null,
+        'layer-tagged direct reads fail closed without an active-layer service');
+    assert.equal(physics.api.overlapSphere({
+        center: { x: 20, y: 10, z: 0 }, radius: 1
+    }).length, 0, 'layer-tagged public queries fail closed without an active-layer service');
+    harness.setModule('core.spaces', { api: { getActiveLayer: () => activeLayer } });
+    harness.setModule('core.permissions', null);
 
     physics.api.createBody(owner, {
         id: 'private-floor', type: 'static', position: { x: 30, y: 0, z: 0 },
@@ -482,7 +1402,7 @@ test('public queries cannot forge layer or permission bypass while internal simu
     });
     const task = harness.components.scheduled.get('core.physics:fixed-step');
     for (let index = 0; index < 90; index++) task.run({ delta: 1 / 60 });
-    assert.ok(physics.api.getBodyState('private-ball').position.y > 0.7,
+    assert.ok(physics.api.getBodyState(owner, 'private-ball').position.y > 0.7,
         'the world uses its private capability for cross-layer collision work');
 
     physics.onUnload();
@@ -493,6 +1413,7 @@ test('raw proxy snapshots deep-merge transforms, omit managed mirrors, and owner
     const harness = await createHarness();
     const { physics } = harness;
     const owner = Symbol('raw-owner');
+    const foreign = Symbol('foreign-owner');
     physics.api.registerProxy(owner, {
         id: 'raw-transform', shape: { type: 'box', halfExtents: { x: 1, y: 1, z: 1 } },
         transform: {
@@ -510,7 +1431,7 @@ test('raw proxy snapshots deep-merge transforms, omit managed mirrors, and owner
         id: 'managed-mirror', configurationManaged: true,
         shape: { type: 'sphere', radius: 1 }
     });
-    const raw = physics.api.serializeConfiguration().proxies.find(
+    const raw = physics.api.serializeConfiguration(owner).proxies.find(
         (entry) => entry.id === 'raw-transform');
     assert.deepEqual(raw.transform, {
         position: { x: 9, y: 8, z: 7 },
@@ -518,8 +1439,15 @@ test('raw proxy snapshots deep-merge transforms, omit managed mirrors, and owner
         scale: { x: 2, y: 3, z: 4 }
     });
     assert.deepEqual(raw.metadata, { first: true, second: true });
-    assert.equal(physics.api.serializeConfiguration().proxies.some(
+    assert.equal(physics.api.serializeConfiguration(owner).proxies.some(
         (entry) => entry.id === 'managed-mirror'), false);
+    physics.api.registerProxy(foreign, {
+        id: 'foreign-raw', shape: { type: 'sphere', radius: 0.25 }
+    });
+    assert.equal(physics.api.serializeConfiguration(owner).proxies.some(
+        (entry) => entry.id === 'foreign-raw'), false);
+    assert.equal(physics.api.serializeConfiguration(foreign).proxies.some(
+        (entry) => entry.id === 'foreign-raw'), true);
 
     physics.api.createBody(owner, {
         id: 'cleanup-a', type: 'static', shape: { type: 'sphere', radius: 0.2 }
@@ -527,15 +1455,22 @@ test('raw proxy snapshots deep-merge transforms, omit managed mirrors, and owner
     physics.api.createBody(owner, {
         id: 'cleanup-b', type: 'dynamic', shape: { type: 'sphere', radius: 0.2 }
     });
+    physics.api.createBody(foreign, {
+        id: 'foreign-body', type: 'static', shape: { type: 'sphere', radius: 0.2 }
+    });
+    assert.throws(() => physics.api.createJoint(owner, {
+        id: 'cross-owner-joint', bodyA: 'cleanup-a', bodyB: 'foreign-body'
+    }), /only connect bodies owned by its caller/);
     physics.api.createJoint(owner, {
         id: 'cleanup-joint', bodyA: 'cleanup-a', bodyB: 'cleanup-b'
     });
     physics.api.createController(owner, { id: 'cleanup-controller', position: { y: 4 } });
+    assert.equal(physics.api.unregisterPhysicsOwner(foreign), 2);
     assert.equal(physics.api.unregisterPhysicsOwner(owner), 7);
     assert.equal(physics.api.getProxy('raw-transform'), null);
     assert.equal(physics.api.getProxy('managed-mirror'), null);
-    assert.equal(physics.api.getBodyState('cleanup-a'), null);
-    assert.equal(physics.api.getControllerState('cleanup-controller'), null);
+    assert.equal(physics.api.getBodyState(owner, 'cleanup-a'), null);
+    assert.equal(physics.api.getControllerState(owner, 'cleanup-controller'), null);
 
     physics.onUnload();
     harness.disposeContext();
@@ -580,14 +1515,16 @@ test('joint component status follows body removal and recovery', async () => {
     bodyRuntimeB.destroy();
     jointRuntime.updateFrame();
     assert.equal(statuses.at(-1).message, 'Waiting for both rigid bodies');
-    assert.equal(physics.api.isComponentJointRegistered(joint.id), false);
+    assert.equal(physics.api.isComponentJointRegistered(
+        jointRuntime.ownerToken, joint.id), false);
 
     bodyRuntimeB = definitions['rigid-body'].createRuntime(
         componentContext(harness, bodyB, objectB));
     bodyRuntimeB.start();
     jointRuntime.updateFrame();
     assert.equal(statuses.at(-1).message, 'Joint active');
-    assert.equal(physics.api.isComponentJointRegistered(joint.id), true);
+    assert.equal(physics.api.isComponentJointRegistered(
+        jointRuntime.ownerToken, joint.id), true);
 
     jointRuntime.destroy();
     bodyRuntimeB.destroy();

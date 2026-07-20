@@ -454,7 +454,7 @@ interface PhysicsAPI {
   createBody(ownerToken: object, configuration: BodyConfiguration): string;
   updateBody(ownerToken: object, id: string, patch: object): boolean;
   removeBody(ownerToken: object, id: string): boolean;
-  getBodyState(id: string): BodyState | null;
+  getBodyState(ownerToken: object, id: string): BodyState | null;
   getStats(): PhysicsStats;
 }
 
@@ -467,7 +467,7 @@ export default {
     createBody(ownerToken, configuration) { /* ... */ },
     updateBody(ownerToken, id, patch) { /* ... */ },
     removeBody(ownerToken, id) { /* ... */ },
-    getBodyState(id) { /* ... */ },
+    getBodyState(ownerToken, id) { /* ... */ },
     getStats() { /* ... */ },
     
     // Can also add extra methods

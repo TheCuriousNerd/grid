@@ -65,6 +65,34 @@ test('declared phases execute in stable topological order around the render seam
     scheduler.destroy();
 });
 
+test('executable ordering uses deterministic UTF-16 code-unit comparison', () => {
+    const calls = [];
+    const scheduler = new ComponentScheduler({ budgets: generousBudgets });
+    const localeCompareDescriptor = Object.getOwnPropertyDescriptor(
+        String.prototype,
+        'localeCompare'
+    );
+    Object.defineProperty(String.prototype, 'localeCompare', {
+        ...localeCompareDescriptor,
+        value() {
+            throw new Error('locale collation must not determine executable order');
+        }
+    });
+    try {
+        scheduler.registerTask(task('stable-z', 'update', calls, { stableKey: 'z' }));
+        scheduler.registerTask(task('stable-umlaut', 'update', calls, { stableKey: 'ä' }));
+        scheduler.registerTask(task('z-id', 'update', calls, { stableKey: 'same' }));
+        scheduler.registerTask(task('ä-id', 'update', calls, { stableKey: 'same' }));
+        scheduler.runFrame(0);
+        assert.ok(scheduler.getProfilerSnapshot());
+    } finally {
+        Object.defineProperty(String.prototype, 'localeCompare', localeCompareDescriptor);
+    }
+
+    assert.deepEqual(calls, ['z-id', 'ä-id', 'stable-z', 'stable-umlaut']);
+    scheduler.destroy();
+});
+
 test('cycles and contradictory cross-phase edges fail atomically with actionable paths', () => {
     const scheduler = new ComponentScheduler({ budgets: generousBudgets });
     scheduler.registerTask({
@@ -703,6 +731,7 @@ test('replacement registration aborts stale work and old disposers cannot remove
     const scheduler = new ComponentScheduler({ budgets: generousBudgets });
     const disposeOld = scheduler.registerTask({
         id: 'reload-task', instanceId: 'component', type: 'plugin', phase: 'update',
+        owner: 'ext.plugin',
         run(context) {
             oldSignal = context.signal;
             calls.push('old');
@@ -710,14 +739,13 @@ test('replacement registration aborts stale work and old disposers cannot remove
     });
     scheduler.runFrame(0);
     const disposeNew = scheduler.registerTask({
-        id: 'reload-task', instanceId: 'replacement-component', type: 'plugin', phase: 'update',
+        id: 'reload-task', instanceId: 'component', type: 'plugin', phase: 'update',
+        owner: 'ext.plugin',
         replace: true,
         run() { calls.push('new'); }
     });
     assert.equal(oldSignal.aborted, true);
-    assert.equal(scheduler.getTaskStatus('component'), null,
-        'replacement removes the old instance membership');
-    assert.ok(scheduler.getTaskStatus('replacement-component'));
+    assert.ok(scheduler.getTaskStatus('component'));
     assert.equal(disposeOld(), false, 'a stale generation disposer is harmless');
     scheduler.runFrame(0);
     assert.deepEqual(calls, ['old', 'new']);
@@ -725,5 +753,31 @@ test('replacement registration aborts stale work and old disposers cannot remove
     assert.equal(disposeNew(), false);
     scheduler.runFrame(0);
     assert.deepEqual(calls, ['old', 'new']);
+    scheduler.destroy();
+});
+
+test('replacement registration cannot take over another owner or component instance', () => {
+    const calls = [];
+    const scheduler = new ComponentScheduler({ budgets: generousBudgets });
+    const disposeOriginal = scheduler.registerTask({
+        id: 'shared-task', instanceId: 'component-a', type: 'plugin', phase: 'update',
+        owner: 'ext.owner-a',
+        run() { calls.push('original'); }
+    });
+
+    assert.throws(() => scheduler.registerTask({
+        id: 'shared-task', instanceId: 'component-a', type: 'plugin', phase: 'update',
+        owner: 'ext.owner-b', replace: true, run() { calls.push('wrong-owner'); }
+    }), /cannot replace a task owned by another owner/);
+    assert.throws(() => scheduler.registerTask({
+        id: 'shared-task', instanceId: 'component-b', type: 'plugin', phase: 'update',
+        owner: 'ext.owner-a', replace: true, run() { calls.push('wrong-instance'); }
+    }), /cannot replace a task from another instance/);
+
+    scheduler.runFrame(0);
+    assert.deepEqual(calls, ['original'], 'rejected replacements leave the original task live');
+    assert.ok(scheduler.getTaskStatus('component-a'));
+    assert.equal(scheduler.getTaskStatus('component-b'), null);
+    assert.equal(disposeOriginal(), true);
     scheduler.destroy();
 });
