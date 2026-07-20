@@ -286,6 +286,42 @@ function hierarchyEntity(id, name, {
     };
 }
 
+function prefabDefinition(id, name, {
+    color = 'red',
+    nestedPrefabs = [],
+    revision = 1,
+    variant = null,
+    authorPublicKey = 'user-key-1234567890'
+} = {}) {
+    return normalizePrefabDefinition({
+        version: PREFAB_DEFINITION_VERSION,
+        id,
+        name,
+        type: 'core:cube',
+        createdAt: 100,
+        updatedAt: 100,
+        revision,
+        authorPublicKey,
+        rootNodeId: 'root',
+        nodes: variant ? [] : [{
+            id: 'root',
+            type: 'core:cube',
+            parentNodeId: null,
+            transform: {
+                position: { x: 0, y: 0, z: 0 },
+                rotation: { x: 0, y: 0, z: 0 },
+                scale: { x: 1, y: 1, z: 1 }
+            },
+            data: { name, color, components: [] }
+        }],
+        internalReferences: [],
+        externalReferences: [],
+        externalTargets: [],
+        nestedPrefabs,
+        variant
+    });
+}
+
 test('multi-object Prefabs capture a parent-first local graph and keep a rollback-safe projection', async () => {
     const root = hierarchyEntity('root-object', 'Robot', {
         position: { x: 4, y: 1, z: -2 },
@@ -521,6 +557,265 @@ test('multi-object Prefab placement remaps the complete graph before one atomic 
     });
     await assert.rejects(manager.instantiate(prefab.id), /is not installed/);
     assert.equal(calls.graphs.length, 4, 'type preflight leaves no partial graph');
+});
+
+test('linked Prefab placement persists stable source mappings without changing detached placement', async () => {
+    const harness = managerHarness();
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    const definition = prefabDefinition('linked-console', 'Linked Console');
+    manager.templates = [definition];
+
+    const first = await manager.instantiateLinked(definition.id, { x: 1, y: 2, z: 3 });
+    const linkedRecord = harness.calls.graphs[0].records[0];
+    assert.equal(first.id, linkedRecord.data.id);
+    assert.equal(linkedRecord.data.prefabLink.rootDefinitionId, definition.id);
+    assert.equal(linkedRecord.data.prefabLink.nodeId, 'root');
+    assert.equal(linkedRecord.data.prefabInstance.definitionRevision, 1);
+    assert.equal(
+        linkedRecord.data.prefabInstance.nodeMap[linkedRecord.data.prefabLink.nodeKey],
+        linkedRecord.data.id
+    );
+    assert.deepEqual(linkedRecord.data.prefabInstance.overrides, []);
+
+    await manager.instantiateLinked(definition.id);
+    const secondRecord = harness.calls.graphs[1].records[0];
+    assert.notEqual(
+        secondRecord.data.prefabInstance.instanceId,
+        linkedRecord.data.prefabInstance.instanceId
+    );
+    assert.notEqual(secondRecord.data.id, linkedRecord.data.id);
+
+    await manager.instantiate(definition.id);
+    const detachedRecord = harness.calls.graphs[2].records[0];
+    assert.equal(detachedRecord.data.prefabLink, undefined);
+    assert.equal(detachedRecord.data.prefabInstance, undefined);
+});
+
+test('nested Prefabs and variants retain layered provenance and reject dependency cycles', async () => {
+    const harness = managerHarness();
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    const parent = prefabDefinition('parent-prefab', 'Parent');
+    const child = prefabDefinition('child-prefab', 'Child', { color: 'yellow' });
+    manager.templates = [parent, child];
+
+    const mount = await manager.addNestedPrefab(parent.id, child.id, 'root', {
+        id: 'child-mount',
+        transform: { position: { x: 2, y: 0, z: 0 } }
+    });
+    assert.equal(mount.id, 'child-mount');
+    assert.equal(manager.get(parent.id).revision, 2);
+    const report = manager.inspectDependencies(parent.id);
+    assert.equal(report.error, null);
+    assert.equal(report.objectCount, 2);
+    assert.equal(report.nestingDepth, 1);
+    assert.deepEqual(report.direct.map(({ definitionId }) => definitionId), [child.id]);
+
+    await manager.instantiateLinked(parent.id);
+    const records = harness.calls.graphs.at(-1).records;
+    assert.equal(records.length, 2);
+    assert.deepEqual(records[1].data.prefabLink.mountPath, ['child-mount']);
+    assert.equal(records[1].data.prefabLink.definitionId, child.id);
+    assert.equal(
+        records[1].data.components[0].properties.parentObjectId,
+        records[0].data.id
+    );
+    assert.equal(records[1].data.components[0].properties.localX, 2);
+
+    const variant = await manager.createVariant(parent.id, 'Blue Parent', [{
+        nodeId: 'root',
+        path: ['data', 'color'],
+        value: 'blue'
+    }]);
+    assert.equal(variant.nodes.length, 0, 'a variant stores only its base link and overrides');
+    assert.equal(variant.variant.baseDefinitionId, parent.id);
+    await manager.instantiateLinked(variant.id);
+    const variantRecords = harness.calls.graphs.at(-1).records;
+    assert.equal(variantRecords[0].data.color, 'blue');
+    assert.equal(variantRecords[0].data.prefabLink.definitionId, variant.id);
+    assert.equal(variantRecords[1].data.prefabLink.definitionId, child.id);
+
+    await assert.rejects(
+        manager.addNestedPrefab(child.id, parent.id, 'root', { id: 'cycle-mount' }),
+        /Prefab dependency cycle: child-prefab -> parent-prefab -> child-prefab/
+    );
+    assert.equal(manager.get(child.id).revision, 1, 'a rejected mount rolls its revision back');
+    assert.equal(manager.get(child.id).nestedPrefabs.length, 0);
+
+    const replacement = prefabDefinition('replacement-child', 'Replacement', { color: 'green' });
+    manager.templates.push(replacement);
+    await assert.rejects(
+        manager.remove(child.id),
+        /Rebase 1 dependent Prefab before deleting/
+    );
+    assert.equal(
+        await manager.rebaseDependency(parent.id, child.id, replacement.id),
+        true
+    );
+    assert.equal(manager.get(parent.id).nestedPrefabs[0].definitionId, replacement.id);
+    assert.equal(await manager.remove(child.id), true);
+});
+
+function installLivePrefabHarness(harness) {
+    const live = new Map();
+    const undoEntries = [];
+    const fromData = (type, data) => ({
+        id: data.id,
+        type,
+        data,
+        position: { ...data.position },
+        rotation: { ...data.rotation },
+        scale: { ...data.scale }
+    });
+    harness.modules.set('core.entities', {
+        api: {
+            getTypes: () => ['core:cube'],
+            get: (id) => live.get(id) || null,
+            getAll: () => [...live.values()],
+            spawn: async (type, data) => {
+                if (live.has(data.id)) return null;
+                const entity = fromData(type, structuredClone(data));
+                live.set(entity.id, entity);
+                return entity;
+            },
+            remove: (id) => live.delete(id)
+        }
+    });
+    harness.modules.set('core.components', {
+        api: {
+            listDefinitions: () => [],
+            attachObject() {},
+            reconcileObject() {}
+        }
+    });
+    harness.modules.set('core.spaces', {
+        api: {
+            getActiveEntityIds: () => new Set(live.keys()),
+            getActiveLayer: () => 0,
+            commitEntityTransform() { return true; }
+        }
+    });
+    harness.modules.set('core.ui', {
+        api: {
+            spawnEntityGraphFromData: async (records, label) => {
+                harness.calls.graphs.push({ records: structuredClone(records), label });
+                const spawned = records.map((record) => fromData(
+                    record.type, structuredClone(record.data)
+                ));
+                for (const entity of spawned) live.set(entity.id, entity);
+                return spawned;
+            },
+            registerUndo: (entry) => undoEntries.push(entry),
+            showNotification() {}
+        }
+    });
+    return { live, undoEntries };
+}
+
+test('linked instance reconciliation preserves overrides, and Apply/Revert/Unpack are revision-aware', async () => {
+    const harness = managerHarness();
+    const { live, undoEntries } = installLivePrefabHarness(harness);
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    const definition = prefabDefinition('revisioned-prefab', 'Revisioned');
+    manager.templates = [definition];
+
+    let root = await manager.instantiateLinked(definition.id, { x: 3, y: 1, z: -2 });
+    root.data.color = 'blue';
+    let status = manager.inspectInstance(root.id);
+    assert.deepEqual(status.overrides.map(({ path, value }) => ({ path, value })), [{
+        path: ['data', 'color'],
+        value: 'blue'
+    }]);
+
+    await manager.reviseDefinition(definition.id, [{
+        nodeId: 'root',
+        path: ['data', 'label'],
+        value: 'new revision'
+    }]);
+    root = live.get(root.id);
+    assert.equal(root.data.color, 'blue', 'a local override survives source reconciliation');
+    assert.equal(root.data.label, 'new revision');
+    assert.equal(root.data.prefabInstance.definitionRevision, 2);
+    const diagnostic = harness.calls.emitted.find(({ name }) => name === 'prefab:reconciled');
+    assert.deepEqual({
+        definitionId: diagnostic?.payload?.definitionId,
+        instanceCount: diagnostic?.payload?.instanceCount,
+        reconciledCount: diagnostic?.payload?.reconciledCount,
+        failedCount: diagnostic?.payload?.failedCount,
+        objectCount: diagnostic?.payload?.objectCount
+    }, {
+        definitionId: definition.id,
+        instanceCount: 1,
+        reconciledCount: 1,
+        failedCount: 0,
+        objectCount: 1
+    });
+    assert.equal(Number.isFinite(diagnostic?.payload?.durationMs), true);
+
+    assert.equal(await manager.applyInstance(root.id), true);
+    root = live.get(root.id);
+    assert.equal(manager.get(definition.id).revision, 3);
+    assert.equal(manager.get(definition.id).nodes[0].data.color, 'blue');
+    assert.deepEqual(manager.inspectInstance(root.id).overrides, []);
+
+    root.data.color = 'green';
+    await manager.revertInstance(root.id);
+    root = live.get(root.id);
+    assert.equal(root.data.color, 'blue');
+    assert.deepEqual(manager.inspectInstance(root.id).overrides, []);
+
+    assert.equal(await manager.unpackInstance(root.id), true);
+    assert.equal(root.data.prefabLink, undefined);
+    assert.equal(root.data.prefabInstance, undefined);
+    assert.ok(undoEntries.length >= 3, 'Apply, Revert, and Unpack register complete undo entries');
+});
+
+test('nested Prefab expansion reports exact depth and missing dependency diagnostics', async () => {
+    const harness = managerHarness();
+    const manager = new PrefabManager(harness.grid);
+    await manager.init();
+    manager.templates = Array.from({ length: 10 }, (_, index) =>
+        prefabDefinition(`depth-${index}`, `Depth ${index}`));
+    for (let index = 0; index < 9; index++) {
+        const current = manager.get(`depth-${index}`);
+        current.nestedPrefabs.push({
+            id: `mount-${index}`,
+            definitionId: `depth-${index + 1}`,
+            definitionRevision: 1,
+            mountNodeId: 'root',
+            transform: {
+                position: { x: 0, y: 0, z: 0 },
+                rotation: { x: 0, y: 0, z: 0 },
+                scale: { x: 1, y: 1, z: 1 }
+            },
+            overrides: []
+        });
+    }
+    assert.match(
+        manager.inspectDependencies('depth-0').error,
+        /nesting exceeds 8 levels at mount-0 -> mount-1/
+    );
+
+    const missing = prefabDefinition('missing-parent', 'Missing Parent');
+    missing.nestedPrefabs.push({
+        id: 'missing-mount',
+        definitionId: 'does-not-exist',
+        definitionRevision: 1,
+        mountNodeId: 'root',
+        transform: {
+            position: { x: 0, y: 0, z: 0 },
+            rotation: { x: 0, y: 0, z: 0 },
+            scale: { x: 1, y: 1, z: 1 }
+        },
+        overrides: []
+    });
+    manager.templates.unshift(missing);
+    assert.match(
+        manager.inspectDependencies(missing.id).error,
+        /Nested Prefab 'does-not-exist' is unavailable/
+    );
 });
 
 test('rich Prefab payloads honor rollback-build edits and deletes from the legacy projection', async () => {
@@ -793,6 +1088,54 @@ test('generic rotation settings participate in multiplayer property patches', ()
     assert.equal(manager._applyEntityPropertyPatch(target, { wireframe: false }), true);
     assert.equal(target.data.wireframe, false);
     assert.equal(wireframeApplied, 2);
+});
+
+test('linked Prefab provenance participates in bounded multiplayer property patches', () => {
+    const manager = new SpaceManager({ modules: { get: () => null } });
+    const source = {
+        type: 'core:cube',
+        data: {
+            prefabLink: {
+                version: 1,
+                instanceId: 'instance-1',
+                rootObjectId: 'root-1',
+                definitionId: 'prefab-1',
+                nodeId: 'root'
+            },
+            prefabInstance: {
+                version: 1,
+                instanceId: 'instance-1',
+                definitionId: 'prefab-1',
+                definitionRevision: 2,
+                rootObjectId: 'root-1',
+                nodeMap: { root: 'root-1' },
+                componentMap: {},
+                sourceRevisions: { 'prefab-1': 2 },
+                overrides: [],
+                structural: { removedNodeKeys: [], addedObjectIds: [] }
+            }
+        }
+    };
+    const patch = manager._entityPropertyPatch(source, { includeComponents: false });
+    assert.deepEqual(patch.prefabLink, source.data.prefabLink);
+    assert.deepEqual(patch.prefabInstance, source.data.prefabInstance);
+    assert.notEqual(patch.prefabInstance, source.data.prefabInstance);
+
+    const target = { type: 'core:cube', data: {} };
+    assert.equal(manager._applyEntityPropertyPatch(target, patch), true);
+    assert.deepEqual(target.data.prefabLink, source.data.prefabLink);
+    assert.deepEqual(target.data.prefabInstance, source.data.prefabInstance);
+    assert.equal(manager._applyEntityPropertyPatch(target, {
+        prefabLink: null,
+        prefabInstance: null
+    }), true);
+    assert.equal(target.data.prefabLink, undefined);
+    assert.equal(target.data.prefabInstance, undefined);
+
+    assert.deepEqual(manager._entityPropertyPatch(source, {
+        includeComponents: false,
+        propertyOverrides: { prefabInstance: { version: 1, instanceId: '' } }
+    }), patch, 'invalid metadata overrides cannot replace a valid bounded patch');
 });
 
 test('Plaza baseline rotation patches preserve existing component overrides', () => {

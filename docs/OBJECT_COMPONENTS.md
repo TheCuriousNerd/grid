@@ -1185,7 +1185,7 @@ community replication model, which is not a safe authority model for ambient,
 policy, or behavior configuration. Trusted components shipped in the static
 Plaza definition may run, but peers cannot replace that list.
 
-## Prefabs (current detached object-graph implementation)
+## Prefabs (detached, linked, nested, and variant definitions)
 
 **Prefab** is the product term for this feature going forward. The implementation
 is still backed by the historical Object Template filename, events, and API
@@ -1226,30 +1226,82 @@ Prefab card. `instantiatePrefab(id, position, options)` accepts an
 `externalResolutions` map from saved IDs to destination IDs. This is explicit
 reference policy; Grid never guesses by object name.
 
-These placements are **detached copies**, not linked Prefab instances. Editing a
-placed object does not update its saved Prefab, and editing or renaming the saved
-Prefab does not reconcile objects that were already placed. The public terminology
-change therefore does not imply Apply, Revert, overrides, variants, or inheritance
-until those source-instance contracts are implemented.
+Plain **Place**, double-click, and `instantiatePrefab()` remain backward-compatible
+detached placement paths. **Place Linked** or `instantiateLinkedPrefab()` creates a
+linked graph. Every linked member persists a definition/node provenance record;
+the root additionally owns the stable definition-node-to-world-object map,
+component map, source revisions, property overrides, and separate structural
+addition/removal lists. These are ordinary serializable entity fields, so spaces,
+world saves, reload, reconnect, duplication, and remote snapshots preserve the
+link without introducing a second persistence graph.
+
+Definitions have an owner and monotonically increasing revision. The manager
+retains the latest 20 source revisions so an offline or restored instance can
+compare itself with the exact source it last saw, derive property-granular
+overrides, and reconcile to the current definition. Reconciliation preserves
+world and component IDs for existing nodes, gives new definition nodes fresh IDs,
+does not revive intentionally removed branches, retains opaque/unknown component
+records as overrides, and replaces the affected graph atomically before component
+runtimes restart. Only instances whose source-revision map contains the changed
+definition are considered.
+
+Right-click any linked member to inspect overrides, **Apply**, **Revert**, or
+**Unpack**. Apply writes selected patches as a new owner-authorized definition
+revision; Revert restores selected definition values or structural branches; and
+Unpack removes link metadata without changing the visible graph. Each interactive
+operation registers one complete undo/redo transaction. Definition mutation is
+restricted to the profile that owns the personal library. Instance reconciliation
+uses the existing object modify/delete/spawn checks, then persists and replicates
+ordinary owner-authoritative entity changes. Other profiles receive the reconciled
+world revision; they do not gain authority to mutate the owner's local definition.
+Each definition-driven pass emits `prefab:reconciled` with the affected object
+total, instance count, elapsed time, successes, and failures; per-instance graphs
+remain capped at 256 objects. An individual failure also emits
+`prefab:reconcile-error` without stopping unrelated instances.
+
+A definition may contain linked child Prefabs at stable mount IDs. Each mount has
+an explicit parent node, local transform, reference boundary, source revision, and
+its own override layer. Variants store only a base-definition reference plus
+validated patches; current base revisions flow into the variant while historical
+instances can still resolve their recorded base revision. Expansion preserves
+per-node definition, revision, base, and mount-path provenance instead of flattening
+it back into storage. Direct/indirect cycles, more than eight nested levels, more
+than 256 expanded objects, missing definitions, invalid mounts, and unavailable
+revisions fail before spawning and report the dependency path. Deletion is blocked
+while definitions depend on the source; `rebasePrefabDependency()` validates and
+reconciles a replacement first.
 
 Prefab terminology used by the roadmap:
 
 - A **Prefab Definition** is the reusable saved source record in the personal
   Inventory library.
-- A **Detached Prefab Instance** is today's independently persisted placement;
+- A **Detached Prefab Instance** is an independently persisted placement;
   it retains no source/revision link after spawning.
-- A future **Linked Prefab Instance** retains its definition identity and revision.
+- A **Linked Prefab Instance** retains its definition identity, revision, stable
+  node map, provenance, and explicit override layers.
 - An **Override** is an intentional instance-level difference from that definition.
 - **Apply** writes selected overrides back as a new definition revision;
   **Revert** restores selected values from the definition; **Unpack** removes the
   source link while preserving the placed object graph exactly.
 
-Prefab assets must be available locally before capture. Every node's stored hashes
-join the inventory's blob-GC keep set, and placement rebinds locally held assets
-to the destination space rather than reusing stale share capabilities. Preserved
-external targets warn when they do not exist in the active space. Linked instances
-still need source revisions and explicit override semantics; those phases are
-specified in `docs/COMPONENT_ROADMAP.md`.
+Prefab assets must be available locally before capture. Every node, retained
+revision, nested dependency, and variant override hash joins the inventory's
+recursive blob-GC keep set. Placement rebinds locally held assets to the destination
+space rather than reusing stale share capabilities. Preserved external targets warn
+when they do not exist in the active space.
+
+The preferred inventory APIs are:
+
+| Operation | API |
+|---|---|
+| Detached / linked placement | `instantiatePrefab(...)` / `instantiateLinkedPrefab(...)` |
+| Variant creation | `createPrefabVariant(baseId, name, overrides)` |
+| Nested dependency | `addNestedPrefab(...)`, `removeNestedPrefab(...)`, `rebasePrefabDependency(...)` |
+| Inspection | `inspectPrefabDependencies(id)`, `inspectPrefabInstance(instanceOrEntityId)` |
+| Instance lifecycle | `capturePrefabOverrides(...)`, `applyPrefabOverrides(...)`, `revertPrefabOverrides(...)`, `unpackPrefabInstance(...)`, `reconcilePrefabInstance(...)` |
+
+The original Object Template APIs and events remain additive compatibility aliases
+for detached operations. They do not silently create source links.
 
 ## Persistence, assets, and multiplayer
 
@@ -1395,10 +1447,10 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   cross-browser, cross-device, or bitwise determinism claim. Dynamic state and
   collision/trigger events are not replicated; only authored component
   configuration follows the existing persistence/sync path.
-- Current Prefabs are detached object graphs. Linked instances, definition
-  revisions, overrides, Apply/Revert/Unpack, nested Prefabs, variants, and preview
-  thumbnails remain roadmap work; multi-object placement does not add those
-  source-instance semantics.
+- Prefab previews remain lightweight derived card metadata rather than rendered
+  thumbnails. Linked reconciliation is owner-authoritative and shares the resulting
+  entity graph; definition libraries themselves are personal, not a collaborative
+  multi-writer document.
 - Interaction, trigger execution, audio transport state, and named behavior
   messages are local runtime events; only persistent configuration is currently
   synchronized.

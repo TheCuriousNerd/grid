@@ -591,13 +591,16 @@ const BUILT_IN_HELP_PAGES = [
             while links inside the saved hierarchy follow the new copies. Prefab cards show the object count,
             warn about excluded descendants, and flag links that still target an outside object's stable ID.
             Outside links are preserved by default and may be unresolved in another space.</p>
-            <p>Today each placement is a detached copy; the saved card is a
-            <strong>Prefab Definition</strong> and the placed hierarchy is a
-            <strong>Detached Prefab Instance</strong>. Future <strong>Linked Prefab Instances</strong> will
-            track definition revisions: an <strong>Override</strong> differs locally, <strong>Apply</strong>
-            writes selected overrides to the definition, <strong>Revert</strong> restores definition values,
-            and <strong>Unpack</strong> keeps the placed content while removing its source link. Those linked
-            workflows are roadmap work.</p>
+            <p><strong>Place Linked</strong> creates a <strong>Linked Prefab Instance</strong> that tracks the
+            definition and its revision. Local edits become inspectable property or structural
+            <strong>Overrides</strong>. Right-click any linked member to inspect them, <strong>Apply</strong>
+            them as a new owner-authorized definition revision, <strong>Revert</strong> to definition values,
+            or <strong>Unpack</strong> the current hierarchy into ordinary objects. Plain <strong>Place</strong>
+            remains a source-independent <strong>Detached Prefab Instance</strong>.</p>
+            <p>Definitions may mount linked child Prefabs, and a <strong>Prefab Variant</strong> stores a base
+            definition plus validated overrides instead of a second full copy. Prefab cards show revision and
+            dependency information. Dependency inspection reports missing definitions, cycles, nesting depth,
+            and object count before anything is placed.</p>
             <h3>Alt means “copy” everywhere</h3>
             <ul>
                 <li>Hold <kbd>ALT</kbd> and drag any <strong>world object</strong> to pull off a duplicate
