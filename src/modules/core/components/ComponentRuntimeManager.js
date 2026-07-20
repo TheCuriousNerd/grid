@@ -297,9 +297,17 @@ export class ComponentRuntimeManager {
             throw new Error('The component object disappeared during runtime staging');
         }
         const before = new Map((beforeComponents || [])
-            .map((component) => [component?.id, JSON.stringify(component)]));
-        const changed = components.filter((component) =>
-            component?.id && before.get(component.id) !== JSON.stringify(component));
+            .map((component) => [component?.id, component]));
+        const changed = components.filter((component) => {
+            if (!component?.id) return false;
+            const previous = before.get(component.id);
+            if (JSON.stringify(previous) === JSON.stringify(component)) return false;
+            const definition = this.registry.get(component.type);
+            if (typeof definition?.requiresRuntimeRestage === 'function') {
+                return definition.requiresRuntimeRestage(previous, component) !== false;
+            }
+            return true;
+        });
         const candidateComponents = cloneJSON(components, null);
         if (!Array.isArray(candidateComponents)) {
             throw new Error('The candidate component graph is not serializable');
@@ -432,6 +440,7 @@ export class ComponentRuntimeManager {
                 record.staging = false;
                 destination.records.set(component.id, record);
                 this.componentIndex.set(component.id, record);
+                record.runtime?.promote?.();
                 this._syncScheduledRuntime(record);
             }
             host.records = destination.records;
@@ -987,6 +996,7 @@ export class ComponentRuntimeManager {
             object: record.host.object,
             component: record.component,
             definition: record.definition,
+            isStaging: record.staging === true,
             signal: record.lifecycleController?.signal || AbortSignal.abort('runtime-unavailable'),
             isEditorFocused() {
                 return manager.editorFocus?.key === record.host.key
@@ -1035,6 +1045,14 @@ export class ComponentRuntimeManager {
             },
             createBehaviorAPI() {
                 return manager.createBehaviorAPI(record);
+            },
+            executeCreatorCommands(commands, metadata = {}) {
+                if (!isCurrent()) throw new Error('Component runtime was replaced');
+                return manager.executeCreatorCommands(record, commands, metadata);
+            },
+            executeCreatorQuery(name, options = {}) {
+                if (!isCurrent()) throw new Error('Component runtime was replaced');
+                return manager.executeCreatorQuery(record, name, options);
             }
         };
     }
@@ -1074,6 +1092,17 @@ export class ComponentRuntimeManager {
     _destroyRuntime(record) {
         const runtime = record.runtime;
         record.runtime = null;
+        // Start runtime-owned teardown while its context and lifecycle signal
+        // are still valid. Creator runtimes use this synchronous entry to
+        // queue their destroy event before the signal is aborted below.
+        let destroyResult = null;
+        if (runtime) {
+            try {
+                destroyResult = runtime.destroy?.();
+            } catch (error) {
+                console.warn(`[Components] Cleanup failed for '${record.component.id}':`, error);
+            }
+        }
         record.generation++;
         record.lifecycleController?.abort?.('runtime-destroyed');
         record.lifecycleController = null;
@@ -1089,14 +1118,8 @@ export class ComponentRuntimeManager {
         this.updating.delete(record);
         this._unregisterAssetReferences(record);
         if (!runtime) return Promise.resolve();
-        try {
-            const result = runtime.destroy?.();
-            return Promise.resolve(result).catch((error) => console.warn(
-                `[Components] Cleanup failed for '${record.component.id}':`, error));
-        } catch (error) {
-            console.warn(`[Components] Cleanup failed for '${record.component.id}':`, error);
-            return Promise.resolve();
-        }
+        return Promise.resolve(destroyResult).catch((error) => console.warn(
+            `[Components] Cleanup failed for '${record.component.id}':`, error));
     }
 
     _destroyRecord(record) {
@@ -1717,6 +1740,229 @@ export class ComponentRuntimeManager {
                 );
             }
         });
+    }
+
+    async executeCreatorCommands(record, rawCommands, metadata = {}) {
+        if (record?.destroyed || record?.component?.type !== 'behavior'
+            || record.host?.records?.get?.(record.component.id) !== record) {
+            throw new Error('Creator behavior runtime was replaced');
+        }
+        const commands = cloneJSON(rawCommands, null);
+        if (!Array.isArray(commands)) throw new Error('Creator commands must be a cloneable list');
+        const componentUpdates = new Map();
+        const transient = [];
+        let objectPatch = null;
+        const protectedBehaviorFields = new Set([
+            'runtimeVersion', 'behaviorType', 'scriptAsset', 'visualGraph',
+            'grants', 'quotas', 'creatorState'
+        ]);
+        const vectorPatch = (value, label, { positive = false } = {}) => {
+            if (!isObject(value) || Array.isArray(value)) throw new Error(`${label} must be an object`);
+            const result = {};
+            for (const axis of ['x', 'y', 'z']) {
+                if (value[axis] === undefined) continue;
+                const numeric = Number(value[axis]);
+                if (!Number.isFinite(numeric) || positive && numeric <= 0) {
+                    throw new Error(`${label}.${axis} must be ${positive ? 'positive and ' : ''}finite`);
+                }
+                result[axis] = numeric;
+            }
+            return result;
+        };
+        const addUpdate = (componentId, property, value, { internal = false } = {}) => {
+            const targetRecord = this.componentIndex.get(String(componentId));
+            if (!targetRecord || targetRecord.host !== record.host) {
+                throw new Error(`Creator component '${componentId || 'unknown'}' is outside this host`);
+            }
+            if (!targetRecord.definition?.propertySchema?.[property]) {
+                throw new Error(`Creator component property '${property || 'unknown'}' is unavailable`);
+            }
+            if (!internal && targetRecord.component?.type === 'behavior'
+                && protectedBehaviorFields.has(property)) {
+                throw new Error(
+                    `Creator code cannot change Behavior authority field '${property}'`
+                );
+            }
+            const updates = componentUpdates.get(targetRecord.component.id) || {};
+            updates[property] = cloneJSON(value, value);
+            componentUpdates.set(targetRecord.component.id, updates);
+        };
+
+        for (const command of commands) {
+            if (!command || typeof command !== 'object' || Array.isArray(command)) {
+                throw new Error('Creator command must be an object');
+            }
+            if (command.type === 'transform') {
+                if (record.host.target.kind !== 'object') {
+                    throw new Error('Creator transform commands require an object host');
+                }
+                if (!isObject(command.patch) || Array.isArray(command.patch)) {
+                    throw new Error('Creator transform patch must be an object');
+                }
+                const unsupported = Object.keys(command.patch)
+                    .filter((key) => !['position', 'rotation', 'scale'].includes(key));
+                if (unsupported.length) throw new Error(
+                    `Unsupported creator transform field '${unsupported[0]}'`);
+                objectPatch ||= {};
+                if (command.patch.position !== undefined) {
+                    objectPatch.position = {
+                        ...(objectPatch.position || {}),
+                        ...vectorPatch(command.patch.position, 'position')
+                    };
+                }
+                if (command.patch.rotation !== undefined) {
+                    objectPatch.rotation = {
+                        ...(objectPatch.rotation || {}),
+                        ...vectorPatch(command.patch.rotation, 'rotation')
+                    };
+                }
+                if (command.patch.scale !== undefined) {
+                    objectPatch.scale = {
+                        ...(objectPatch.scale || {}),
+                        ...vectorPatch(command.patch.scale, 'scale', { positive: true })
+                    };
+                }
+            } else if (command.type === 'set-component-property') {
+                if (typeof command.property !== 'string' || !command.property) {
+                    throw new Error('Creator component command requires a property');
+                }
+                addUpdate(command.componentId, command.property, command.value);
+            } else if (command.type === 'storage-replace') {
+                addUpdate(record.component.id, 'creatorState', command.state, { internal: true });
+            } else if (command.type === 'invoke') {
+                const targetRecord = this.componentIndex.get(String(command.componentId));
+                if (!targetRecord || targetRecord.host !== record.host) {
+                    throw new Error('Creator actions are restricted to components on this host');
+                }
+                transient.push(command);
+            } else if (command.type === 'emit') {
+                const target = command.target;
+                const self = record.host.target;
+                if (target !== null && target !== undefined && target !== 'self'
+                    && !(isObject(target) && String(target.id) === String(self.id)
+                        && String(target.kind || self.kind) === self.kind)
+                    && String(target) !== String(self.id)) {
+                    throw new Error('Creator messages are restricted to their own host');
+                }
+                transient.push(command);
+            } else {
+                throw new Error(`Unsupported creator command '${command.type || 'unknown'}'`);
+            }
+        }
+
+        const resolved = this.module?._resolveMutableTarget?.(record.host.target);
+        if (!resolved) throw new Error('Creator command permission was denied');
+        if (objectPatch && componentUpdates.size === 0) {
+            // The Tier 8 coordinator requires an authored component operation.
+            // Reasserting the unchanged creator state anchors an object-only
+            // patch without rebuilding the runtime or inventing a second write path.
+            addUpdate(
+                record.component.id,
+                'creatorState',
+                cloneJSON(record.component.properties?.creatorState, {}),
+                { internal: true }
+            );
+        }
+        const operations = [...componentUpdates].map(([componentId, updates]) => ({
+            op: 'set-properties', componentId, updates
+        }));
+        if (operations.length) {
+            await this.module.transactions.execute(record.host.target, operations, {
+                ...(objectPatch ? { objectPatch } : {}),
+                signal: record.lifecycleController?.signal || null
+            });
+        }
+        for (const command of transient) {
+            if (command.type === 'invoke') {
+                const result = await this.invokeComponentAction(
+                    String(command.componentId),
+                    String(command.action || ''),
+                    cloneJSON(command.args, {}),
+                    {
+                        behaviorComponentId: record.component.id,
+                        creatorRuntime: true,
+                        event: cloneJSON(metadata, {})
+                    }
+                );
+                if (result === false) throw new Error(
+                    `Creator action '${command.action || 'unknown'}' was rejected`);
+            } else {
+                const name = typeof command.name === 'string' ? command.name.trim() : '';
+                if (!name) throw new Error('Creator message name cannot be empty');
+                this.emitMessage(record.host.target, name, cloneJSON(command.payload, null), {
+                    objectId: record.host.target.id,
+                    componentId: record.component.id,
+                    creatorRuntime: true
+                }, metadata?.payload?._messageTrace);
+            }
+        }
+        return true;
+    }
+
+    async executeCreatorQuery(record, rawName, rawOptions = {}) {
+        if (record?.destroyed || record?.component?.type !== 'behavior'
+            || record.host?.records?.get?.(record.component.id) !== record) {
+            throw new Error('Creator behavior runtime was replaced');
+        }
+        const name = String(rawName || '');
+        const options = cloneJSON(rawOptions, {});
+        const transform = (object) => object ? {
+            position: {
+                x: Number(object.position?.x) || 0,
+                y: Number(object.position?.y) || 0,
+                z: Number(object.position?.z) || 0
+            },
+            rotation: {
+                x: Number(object.rotation?.x) || 0,
+                y: Number(object.rotation?.y) || 0,
+                z: Number(object.rotation?.z) || 0
+            },
+            scale: {
+                x: Number.isFinite(Number(object.scale?.x)) ? Number(object.scale.x) : 1,
+                y: Number.isFinite(Number(object.scale?.y)) ? Number(object.scale.y) : 1,
+                z: Number.isFinite(Number(object.scale?.z)) ? Number(object.scale.z) : 1
+            }
+        } : null;
+        if (name === 'object') {
+            if (record.host.target.kind !== 'object') return null;
+            const objectId = options?.id === null || options?.id === undefined
+                ? record.host.target.id : String(options.id);
+            const object = this.grid.modules.get('core.entities')?.api?.get?.(objectId);
+            if (!object) return null;
+            const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+            if (activeIds instanceof Set && !activeIds.has(objectId)) return null;
+            const activeLayer = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ?? 0;
+            if (this.grid.modules.get('core.permissions')?.api?.can?.('entity:view', {
+                layerId: activeLayer,
+                targetOwnerId: object.data?.owner || null
+            }) !== true) return null;
+            return cloneJSON({
+                id: object.id,
+                name: String(object.data?.name || ''),
+                ...transform(object)
+            }, null);
+        }
+        if (name === 'components') {
+            return record.host.components.map((component) => ({
+                id: component.id,
+                type: component.type,
+                version: component.version,
+                enabled: component.enabled !== false
+            }));
+        }
+        if (name === 'player') {
+            return cloneJSON(this.grid.modules.get('core.scene')?.api?.getPlayerPose?.(), null);
+        }
+        const physicsQueries = new Set([
+            'raycast', 'segmentCast', 'sphereCast', 'capsuleCast', 'boxCast',
+            'overlapSphere', 'overlapCapsule', 'overlapBox'
+        ]);
+        if (physicsQueries.has(name)) {
+            const query = this.grid.modules.get('core.physics')?.api?.[name];
+            if (typeof query !== 'function') throw new Error('Spatial query service is unavailable');
+            return cloneJSON(query(options, []), []);
+        }
+        throw new Error(`Unsupported creator query '${name || 'unknown'}'`);
     }
 
     async resolveAsset(record, asset, property = 'asset', { request = true } = {}) {

@@ -519,27 +519,28 @@ solver internals.
 
 ## Tier 11 — Safe creator behaviors & scripting substrate
 
-**Current foundation:** trusted installed modules can register native behavior
-definitions and the Behavior component has a narrow capability API. Uploaded
-script assets remain inert, and the starter native behavior pack in Tier 6 is
-still pending. Grid does not currently provide a sandbox equivalent to C#,
-GDScript, Blueprints, or Unreal gameplay modules.
+**Implemented bounded substrate:** trusted installed modules retain the native
+behavior registry, while content-addressed creator JavaScript and version-1
+visual graphs execute in dedicated Workers through one clone-only ABI. Explicit
+grants, quota-owned resources, deferred transactional commands, permission-
+filtered queries, and visible diagnostics keep the substrate smaller than a
+general browser, C#, GDScript, or gameplay-module environment.
 
-- [ ] Ship the Tier 6 native starter behaviors first to exercise the capability
+- [x] Ship the Tier 6 native starter behaviors first to exercise the capability
       API and establish expected event, query, transform, and action semantics
-- [ ] Define a versioned creator-runtime ABI made only of cloneable commands,
+- [x] Define a versioned creator-runtime ABI made only of cloneable commands,
       events, queries, timers, deterministic random sources, and scoped storage;
       provide no raw DOM, engine object, filesystem, credential, or network access
-- [ ] Execute untrusted behavior code in an isolated worker/realm with explicit
+- [x] Execute untrusted behavior code in an isolated worker/realm with explicit
       grants, content-hash identity, cancellation, memory/time/event quotas, and
       a kill path that cannot strand mutations or asset references
-- [ ] Route all writes through Tier 8 transactions and all world inspection
+- [x] Route all writes through Tier 8 transactions and all world inspection
       through narrow services such as Tier 10 queries, with per-operation
       permission checks rather than ambient authority
-- [ ] Add compile/runtime diagnostics, source locations, logs, debugger pause,
+- [x] Add compile/runtime diagnostics, source locations, logs, debugger pause,
       state inspection, compatible version pinning, and reload/state-migration
       rules without exposing other users' private data
-- [ ] Treat a visual graph as another frontend for the same bounded ABI, not a
+- [x] Treat a visual graph as another frontend for the same bounded ABI, not a
       privileged execution path; validate cycles and cap graph/event recursion
 
 Acceptance and ordering: native behaviors may grow before sandboxed scripts,
@@ -547,6 +548,13 @@ but arbitrary user code stays inert until isolation and budgets are demonstrably
 enforced. A malicious or infinite script must not freeze rendering, escape its
 grants, persist an unauthorized edit, or survive unload; missing/incompatible
 code must preserve its authored record and fail visibly.
+
+Creator Runtime v1 bounds cloneable source/messages/storage rather than claiming
+an engine-level heap meter. Over-time or over-budget work is terminated in its
+own Worker before its deferred command batch is applied. Script/graph state is
+authored component data, lifecycle teardown clears Workers/timers/asset leases,
+and staged candidates do not receive events before transaction promotion. See
+[CREATOR_RUNTIME.md](./CREATOR_RUNTIME.md).
 
 ## Tier 12 — Multiplayer runtime authority & replication
 

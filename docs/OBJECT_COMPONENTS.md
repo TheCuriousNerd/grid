@@ -1110,24 +1110,28 @@ Behavior implementations receive a constrained API instead of the raw engine:
 Runtime state disappears on teardown. Persistent state follows the normal
 component mutation, permission, save, and synchronization path.
 
-### Script security
+### Creator script security
 
-GRID does **not** execute arbitrary script assets in this release. A configured
-script asset remains serialized and is shown as unsupported until a real
-capability sandbox exists. The implementation does not use `eval`, `new
-Function`, or a script injection equivalent.
+Content-addressed JavaScript and version-1 visual graphs now run in dedicated,
+terminable Workers through the clone-only Creator Runtime ABI. They start with
+no grants, receive no raw engine/DOM/filesystem/credential/network objects, and
+can inspect or change the world only through explicit, quota-bound messages.
+Public Tier 10 queries recheck visibility; authored writes are combined into a
+Tier 8 transaction with permission checks at every commit boundary. Source,
+messages, storage, events, commands, queries, timers, graph steps, and execution
+time are bounded. Compilation/runtime diagnostics, logs, state inspection,
+pause/resume/restart, version pins, and sequential state migrations are exposed
+in the component inspector.
 
-In particular, user-provided code must never run in Electron's main or preload
-process. Context isolation and the existing renderer/main boundary remain
-unchanged. A future script host needs an independently reviewed isolation
-boundary, explicit capabilities, validated message serialization, lifecycle
-and resource limits, and a way to terminate unresponsive work. Merely wrapping
-code in a JavaScript function or hiding the raw engine object is not a security
-boundary.
+See [CREATOR_RUNTIME.md](./CREATOR_RUNTIME.md) for the exact ABI, graph format,
+isolation boundary, quota semantics, and deliberate limitations. In particular,
+the Worker host does not claim a browser-engine heap meter or multiplayer
+authority; it terminates over-time work before applying its deferred mutation
+batch. User code never runs in Electron's main or preload process.
 
-Registered built-in behavior implementations are trusted installed module
-code. The constrained API is their authoring contract; it is not a sandbox for
-a malicious installed module.
+Registered native behavior implementations are still trusted installed module
+code. Their constrained in-renderer API remains an authoring contract, not a
+sandbox for a malicious installed module.
 
 ## Editor
 
