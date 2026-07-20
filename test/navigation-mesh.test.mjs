@@ -127,6 +127,45 @@ test('A* queries are bounded, cached, and invalidated by obstacle lifetime', asy
     assert.equal(service.getMeshStatus('main').obstacleRevision, 2);
 });
 
+test('path caches separate obstacle-aware and ignored-obstacle queries', async () => {
+    const data = await buildNavigationMesh({
+        sources: [floorSource()],
+        profile: PROFILE
+    });
+    const start = { x: -1.75, y: 0.1, z: 0.25 };
+    const end = { x: 1.75, y: 0.1, z: 0.25 };
+
+    for (const ignoreFirst of [true, false]) {
+        const service = new NavigationService();
+        service.install('mesh-owner', 'main', data);
+        service.upsertObstacle('obstacle-owner', {
+            id: 'wall', meshId: 'main', shape: 'box',
+            position: { x: 0, y: 0.1, z: 0 },
+            halfExtents: { x: 0.3, y: 2, z: 10 }
+        });
+
+        const first = service.findPath('main', start, end, {
+            ignoreObstacles: ignoreFirst
+        });
+        const second = service.findPath('main', start, end, {
+            ignoreObstacles: !ignoreFirst
+        });
+        const ignored = ignoreFirst ? first : second;
+        const obstacleAware = ignoreFirst ? second : first;
+
+        assert.equal(first.cacheHit, false);
+        assert.equal(second.cacheHit, false);
+        assert.equal(ignored.status, 'complete');
+        assert.ok(['partial', 'unreachable'].includes(obstacleAware.status));
+        assert.equal(service.findPath('main', start, end, {
+            ignoreObstacles: ignoreFirst
+        }).cacheHit, true);
+        assert.equal(service.findPath('main', start, end, {
+            ignoreObstacles: !ignoreFirst
+        }).cacheHit, true);
+    }
+});
+
 test('navigation mutations are owner scoped and authority gated', async () => {
     const data = await buildNavigationMesh({ sources: [floorSource()], profile: PROFILE });
     const service = new NavigationService({
