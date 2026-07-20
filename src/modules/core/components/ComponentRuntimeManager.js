@@ -1092,6 +1092,17 @@ export class ComponentRuntimeManager {
     _destroyRuntime(record) {
         const runtime = record.runtime;
         record.runtime = null;
+        // Start runtime-owned teardown while its context and lifecycle signal
+        // are still valid. Creator runtimes use this synchronous entry to
+        // queue their destroy event before the signal is aborted below.
+        let destroyResult = null;
+        if (runtime) {
+            try {
+                destroyResult = runtime.destroy?.();
+            } catch (error) {
+                console.warn(`[Components] Cleanup failed for '${record.component.id}':`, error);
+            }
+        }
         record.generation++;
         record.lifecycleController?.abort?.('runtime-destroyed');
         record.lifecycleController = null;
@@ -1107,14 +1118,8 @@ export class ComponentRuntimeManager {
         this.updating.delete(record);
         this._unregisterAssetReferences(record);
         if (!runtime) return Promise.resolve();
-        try {
-            const result = runtime.destroy?.();
-            return Promise.resolve(result).catch((error) => console.warn(
-                `[Components] Cleanup failed for '${record.component.id}':`, error));
-        } catch (error) {
-            console.warn(`[Components] Cleanup failed for '${record.component.id}':`, error);
-            return Promise.resolve();
-        }
+        return Promise.resolve(destroyResult).catch((error) => console.warn(
+            `[Components] Cleanup failed for '${record.component.id}':`, error));
     }
 
     _destroyRecord(record) {
@@ -1772,8 +1777,11 @@ export class ComponentRuntimeManager {
             if (!targetRecord.definition?.propertySchema?.[property]) {
                 throw new Error(`Creator component property '${property || 'unknown'}' is unavailable`);
             }
-            if (!internal && targetRecord === record && protectedBehaviorFields.has(property)) {
-                throw new Error(`Creator code cannot change its own '${property}' authority field`);
+            if (!internal && targetRecord.component?.type === 'behavior'
+                && protectedBehaviorFields.has(property)) {
+                throw new Error(
+                    `Creator code cannot change Behavior authority field '${property}'`
+                );
             }
             const updates = componentUpdates.get(targetRecord.component.id) || {};
             updates[property] = cloneJSON(value, value);
