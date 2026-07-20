@@ -92,6 +92,7 @@ export class ModuleManager {
         this._afterUpdateQueue = [];
         this._drain = Promise.resolve(); // serializes deferred lifecycle ops
         this._updateErrorCounts = new Map(); // id -> consecutive error count
+        this._postUpdateErrorCounts = new Map(); // id -> consecutive post-update error count
         // Bumped by every safe-mode run so async loads that were already in
         // flight when the user hit the reset can tell and neutralize
         // themselves instead of escaping it.
@@ -226,6 +227,7 @@ export class ModuleManager {
         // whole duration of the awaited onUnload.
         this.states.set(id, UNLOADING);
         this._updateErrorCounts.delete(id);
+        this._postUpdateErrorCounts.delete(id);
 
         const module = this.modules.get(id);
         const context = this.contexts.get(id);
@@ -370,6 +372,7 @@ export class ModuleManager {
         if (enabled && state === DISABLED) {
             this.states.set(id, ACTIVE);
             this._updateErrorCounts.delete(id);
+            this._postUpdateErrorCounts.delete(id);
             try {
                 await module.onEnable?.(scopedGrid);
             } catch (e) {
@@ -651,6 +654,7 @@ export class ModuleManager {
         this.scopedGrids.delete(id);
         this.states.delete(id);
         this._updateErrorCounts.delete(id);
+        this._postUpdateErrorCounts.delete(id);
         const i = this.loadOrder.indexOf(id);
         if (i !== -1) this.loadOrder.splice(i, 1);
     }
@@ -698,6 +702,38 @@ export class ModuleManager {
             this._drain = this._drain.then(async () => {
                 for (const fn of queue) await fn();
             });
+        }
+    }
+
+    postUpdate(id, deltaTime) {
+        if (this.states.get(id) !== ACTIVE) return false;
+        const module = this.modules.get(id);
+        if (typeof module?.onPostUpdate !== 'function') return false;
+        try {
+            module.onPostUpdate(deltaTime);
+            this._postUpdateErrorCounts.delete(id);
+            return true;
+        } catch (error) {
+            const count = (this._postUpdateErrorCounts.get(id) || 0) + 1;
+            this._postUpdateErrorCounts.set(id, count);
+            console.error(
+                `[Modules] Error in ${id}.onPostUpdate ` +
+                `(${count}/${MAX_CONSECUTIVE_UPDATE_ERRORS}):`, error
+            );
+            if (count >= MAX_CONSECUTIVE_UPDATE_ERRORS) {
+                console.error(
+                    `[Modules] '${id}' disabled after ${count} consecutive post-update errors`
+                );
+                this.emit('module:error', { id, error, phase: 'post-update' });
+                Promise.resolve().then(() => {
+                    if (this.states.get(id) === ACTIVE) return this.setEnabled(id, false);
+                    return undefined;
+                }).catch((disableError) => console.error(
+                    `[Modules] Failed to auto-disable '${id}' after post-update errors:`,
+                    disableError
+                ));
+            }
+            return false;
         }
     }
 

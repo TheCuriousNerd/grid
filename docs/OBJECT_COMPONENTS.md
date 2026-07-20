@@ -58,8 +58,9 @@ A component instance is plain JSON:
 `id` identifies this particular attachment, not its type. It must remain stable
 through save, reload, and multiplayer synchronization so an object can have
 multiple components of one type and a trigger can address one unambiguously.
-Duplicating an object creates new component and action IDs and remaps references
-between components on the duplicate.
+Duplicating an object creates new component and action IDs and remaps self-scoped
+references between components on the duplicate. Schema-typed space and external
+references retain their original stable targets.
 
 Object component records are stored in `data.components` alongside the
 object's existing first-class identity and transform:
@@ -103,14 +104,66 @@ provide:
 - optional named `actions`
 - optional `runtimeControls` that render transient inspector controls backed by
   named actions
+- optional declarative `schedule` tasks and transaction-preparation hooks
 - optional `createRuntime(context)` lifecycle factory
 
-The current schema supports text, numbers with ranges, linked slider/number
-controls, booleans, alpha-aware colors, choices, assets, three-dimensional
-direction controls, objects, arrays, behavior selectors, JSON textareas,
-trigger action lists, two- and three-axis vectors, animation curves, color
-gradients, and references to objects, components, and built-in behaviors.
+The schema supports text, numbers with ranges, linked slider/number controls,
+booleans, alpha-aware colors, choices, assets, three-dimensional direction
+controls, behavior selectors, JSON textareas, trigger action lists, two- and
+three-axis vectors, animation curves, color gradients, and references. It also
+has recursive `struct`, typed `list` and `map`, `optional`, tagged `union`, and
+`conditional` nodes. Defaults, validation, migration, cloning, diagnostics,
+read-only rendering, and editor controls traverse the same normalized tree.
+Unknown fields remain serializable unless a schema explicitly disallows them.
 Asset fields are content-addressed manifests, not media bytes.
+
+Recursive definitions use child schemas rather than an untyped JSON leaf:
+
+```javascript
+propertySchema: {
+  source: {
+    type: 'optional',
+    value: {
+      type: 'struct',
+      fields: {
+        target: {
+          type: 'reference',
+          targetKind: 'object',
+          allowedScopes: ['self', 'space', 'external'],
+          required: true
+        },
+        weights: { type: 'list', items: { type: 'number', min: 0 } },
+        labels: { type: 'map', values: { type: 'string' } }
+      }
+    }
+  }
+}
+```
+
+Canonical references describe `kind` (`object`, `component`, or `space`),
+`scope` (`self`, `space`, or `external`), and `state` (`resolved`, `missing`, or
+`external`) along with the appropriate stable ID. The schema decides which
+scopes are legal and whether a value is required. Legacy `objectRef` strings and
+`componentRef` objects remain accepted at their existing fields and normalize
+through the same visitor.
+
+```json
+[
+  {
+    "kind": "object", "scope": "space", "objectId": "radio-1",
+    "required": true, "state": "resolved"
+  },
+  {
+    "kind": "component", "scope": "self",
+    "componentId": "804522e8-3bd8-438f-90cd-7a4137494572",
+    "required": false, "state": "missing"
+  },
+  {
+    "kind": "space", "scope": "external", "spaceId": "friend-space",
+    "required": false, "state": "external"
+  }
+]
+```
 
 ### Structured field types
 
@@ -204,6 +257,54 @@ instances. A later reload or reinstall reconciles the preserved records and can
 activate them again. The component module itself carries owner-tagged
 registrations across its own hot reload and rebuilds transient runtimes.
 
+### Transactions and revisions
+
+Every editable target has a content-derived component revision computed from
+its serialized component configuration, so it survives save/reload without
+storing a runtime counter. Component-only editor history deliberately excludes
+live object transforms: physics, animation, and legacy Spinner presentation
+must not make an otherwise unchanged component graph stale. When a transaction
+explicitly supplies a related object patch, its transaction revision includes
+the captured supported object state as well and rechecks that full revision
+through preparation, reconciliation, and commit. Obtain that matching revision
+with `getComponentRevision(target, { includeObjectState: true })` or
+`getComponentsWithRevision(target, { includeObjectState: true })`, then pass it
+as `expectedRevision` alongside `objectPatch`. Editor mutations submit their
+expected component revision; a stale editor receives a
+`COMPONENT_REVISION_CONFLICT` with the expected revision, actual revision, and
+current authored snapshot instead of overwriting newer data.
+
+`components.api.applyComponentTransaction(target, operations, options)` accepts
+an ordered, bounded batch of `add`, `insert`, `replace`, `remove`, `move`,
+`enable`, and `set-properties` operations. The optional related object patch is
+validated with the same command. Asset preparation and definition preflight run
+before the live swap; validation, runtime reconciliation, and one space/network
+destination commit then form the accepted boundary. The Component editor wraps
+the complete before/after graph in one undo entry.
+
+Changed runtime setup is awaited before the destination commit. Existing
+resource-owning runtimes are suspended and fully cleaned up before the isolated
+candidate starts; the accepted candidate runtime is promoted without a second
+startup. Until promotion, `context.component` and `context.host.components`
+contain the candidate while the entity/space's serialized component list stays
+at its accepted old revision. Related object patches are validated for the
+candidate but become visible only at the single live swap. Setup failure,
+synchronous reconciliation failure, or a rejected write restores the authored
+graph and reconciles the previous runtimes. Component definitions may use the
+transaction preflight hooks and return a cleanup function for staged resources.
+Runtimes still must honor the normal lifecycle contract: anything acquired by
+`start()` must be released by `destroy()`, because undeclared external side
+effects cannot be reversed generically. Live suspension, candidate setup, and
+failed-candidate teardown share the bounded staging deadline and abort signal;
+disposing an accepted staging lease gives teardown a fresh bounded deadline, so
+a never-settling `destroy()` cannot hang a transaction or module reload.
+
+`restoreComponentsSnapshot()` and `setComponentEnabled()` are asynchronous and
+must be awaited; both cross the same runtime/preflight boundary. The explicit
+`setComponentEnabledSync()` compatibility method exists for legacy callers that
+cannot await. It rejects edits that require asynchronous preparation and should
+not be used by new UI or module code.
+
 ### Editor hint: `runtime-enum`
 
 A string property can declare `editor: 'runtime-enum'` plus a `runtimeOptions`
@@ -237,11 +338,51 @@ object with these hooks:
 - `getEditorState()` for a small JSON-cloneable inspector snapshot such as
   elapsed and duration values; this state is read-only and never persisted
 
-Frame runtimes may expose a numeric `updatePriority`. Lower priorities run
-first and equal priorities retain attachment order; this does not change the
-authored order used for events or action lists. Core phases currently place
-transform animation before parent composition, billboarding, and final
-collider/trigger-volume sampling.
+Scheduled work uses the fixed order `fixed`, `update`, `late-transform`,
+`pre-render`, the renderer call, `render-adjacent`, and `events`. A definition or
+runtime may provide declarative `schedule.tasks`; each task names its phase,
+method, stable ID, and optional `before`/`after` edges. Cycles and
+phase-contradicting edges reject registration with an actionable error. Legacy
+`needsUpdate`, `updateFrame`, and numeric `updatePriority` values map onto
+compatible phase tasks so existing components keep their relative behavior.
+Ready tasks use explicit UTF-16 code-unit ordering rather than host locale
+collation. A `replace: true` registration may replace only a task with the same
+owner and component instance, so an ID collision cannot take over foreign work.
+
+The shared fixed clock has a bounded catch-up count, pause, time scale, dropped
+time reporting, and an interpolation alpha. Fixed tasks receive `fixedDelta` and
+`fixedTick`; variable and render-side tasks receive the interpolation alpha but
+must own any previous/current state they choose to interpolate. Component
+simulation runs at `core.components`' ordinary module-update slot, after entity
+updates. The engine then calls the renderer after every pre-render task and
+before render-adjacent work, once all module updates have finished. Pausing
+freezes fixed, update, late-transform, and scheduled-event delivery while
+pre-render and render-adjacent presentation may continue with a zero delta.
+
+Tasks are dirty-driven unless they explicitly request continuous work. They can
+declare visibility or distance sleep and an update rate, and can deliberately
+`markDirty`, `sleep`, or `wake` through their runtime context. An explicitly
+declared events task uses the bounded queue and wakes its target by reason unless
+it declares `wakeOnEvent: false`; an event that cannot run remains queued.
+Promise-returning tasks do not overlap by default. A task must explicitly set
+`allowOverlap: true` when concurrent invocations are safe. Standalone tasks
+registered through `registerScheduledTask` must provide `owner: grid.moduleId`
+and put the returned disposer in `ctx.use()`; ownership removes them on module
+unload and carries still-live foreign registrations across a core.components
+reload.
+Legacy `handleEvent` delivery remains immediate for compatibility and does not
+silently change semantics. Per-instance, per-type, per-space, and global CPU,
+declared or runtime-reported GPU-unit, scheduled-event, and queue budgets
+throttle scheduled work and eventually disable a repeatedly offending task.
+
+`components.api.getComponentProfile(id)` and
+`getComponentProfilerSnapshot()` expose phase/type/space/instance timings,
+counts, states, wakes, sleeps, budgets, asset leases, declared particle/draw/GPU
+usage, event queues, and reported network cost. Each editor card shows a compact
+status and its toolbar opens the managed Component Profiler window for aggregate
+and per-instance inspection. CPU time is measured; GPU/draw/particle/network
+values are runtime-reported accounting, not hardware GPU timestamps or packet
+capture.
 
 Disabling or removing a component calls `destroy()`. Removing an object tears
 down all of its component runtimes before the object's existing visual cleanup.
@@ -900,6 +1041,38 @@ stays 256). Everything is disposed on teardown. Optional non-pickable helpers
 show the direction (with the spread cone for shapes that travel along it) and
 the emitter volume or estimated travel bounds while authoring.
 
+## Spatial queries and physics
+
+`core.physics` is the shared, bounded CPU foundation for scene queries and
+local simulation. It loads after `core.components`, registers one fixed
+scheduler task, and exposes owner-scoped APIs for proxies, bodies, joints, and
+capsule controllers. Four component definitions bridge authored object data to
+that service:
+
+- **Physics Collider**: box, sphere, capsule, convex, or bounded static triangle
+  mesh; layer/mask, trigger/walkable, enabled state, and live transform
+- **Rigid Body**: static, kinematic, or dynamic body with mass, gravity scale,
+  damping, translation/rotation locks, sleep, and material controls
+- **Character Controller**: kinematic capsule movement with slope filtering,
+  steps, grounding/snap, moving-platform deltas, sliding, and teleport reset
+- **Physics Joint**: bounded fixed, distance, ball, hinge, or prismatic
+  constraints between stable body identities
+
+The query service provides ray and segment casts, sphere/capsule/box sweeps,
+and sphere/capsule/box overlaps. Queries apply 16-bit layer/mask pairs, trigger
+policy, active-layer and permission filters, caller predicates, and stable
+distance/ID ordering. Callers may provide a result array for reuse; result and
+proxy counts are capped. Proxies carry cloneable object/component/owner/layer
+metadata and are registered, updated, and removed by an owner token so module
+or component teardown cannot remove another owner's proxy.
+
+The rigid-body world advances static, kinematic, and dynamic bodies at the
+shared fixed phase, bounds catch-up, sorts identities before solving, sleeps
+inactive dynamics, and bounds collision/trigger queues. Only authored component
+configuration is persisted. Position/velocity caches, contact pairs, event
+queues, controller grounding, and other solver state are transient local state.
+See [PHYSICS.md](./PHYSICS.md) for the complete contract and limitations.
+
 ## Behaviors and script assets
 
 The `behavior` component is the event-driven logic foundation. It stores a
@@ -1183,7 +1356,10 @@ Trusted behavior types use `components.api.registerBehavior(definition,
 ## Performance rules
 
 - Prefer `handleEvent` and named actions to `updateFrame`.
-- Opt into per-frame behavior updates only when the behavior truly needs them.
+- Prefer dirty/event tasks; opt into continuous scheduling only when the runtime
+  truly needs it, and declare visibility/distance/rate sleep when appropriate.
+- Declare scheduler dependencies and GPU/event cost; report asset, particle,
+  draw, and network usage so profiler attribution stays useful.
 - Resolve assets only when a runtime needs them; share loaders and cache leases.
 - Keep disabled components runtime-free.
 - Store small JSON references, never media payloads or scene objects.
@@ -1207,9 +1383,18 @@ Trusted behavior types use `components.api.registerBehavior(definition,
 - Script assets remain inert until GRID has a capability-based sandbox.
 - Parent / Attachment is visual transform propagation, not an ownership or
   Prefab-instance graph: the Objects hierarchy manages its components but does
-  not move persistence records across layers. Rotated box colliders use a
-  conservative world AABB; Walk Mode does not attempt mesh collision, slopes,
-  or rigid-body physics.
+  not move persistence records across layers.
+- The physics foundation is a bounded JavaScript CPU implementation, not a full
+  production physics engine. There is no BVH, continuous collision detection,
+  full contact-manifold solver, soft-body system, or native/WASM backend.
+  Triangle meshes are static-only; convex/mesh sweeps and contacts are bounded
+  approximations, and the basic joint constraints do not offer motors, limits,
+  break forces, or production-grade stability.
+- Physics and controller simulation authority is local. Equal inputs have
+  stable ordering within one supported JavaScript runtime, but GRID makes no
+  cross-browser, cross-device, or bitwise determinism claim. Dynamic state and
+  collision/trigger events are not replicated; only authored component
+  configuration follows the existing persistence/sync path.
 - Current Prefabs are detached object graphs. Linked instances, definition
   revisions, overrides, Apply/Revert/Unpack, nested Prefabs, variants, and preview
   thumbnails remain roadmap work; multi-object placement does not add those

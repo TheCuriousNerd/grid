@@ -1,4 +1,5 @@
 import { cloneJSON, createStableId } from './ComponentRegistry.js';
+import { ComponentScheduler } from './ComponentScheduler.js';
 import {
     clearEntityPersistenceTransform,
     getEntityPersistenceTransform,
@@ -68,7 +69,16 @@ export function resolveObjectInteraction(components, registry, {
     };
 }
 
-function componentAssetEntries(component, definition) {
+function componentAssetEntries(component, definition, registry = null) {
+    if (registry?.collectAssets) {
+        return registry.collectAssets(component, { includeUnknown: true }).map((entry) => ({
+            property: Array.isArray(entry.pathSegments) && entry.pathSegments.length > 1
+                ? entry.pathSegments.slice(1).map((segment) => String(segment)
+                    .replaceAll('~', '~0').replaceAll('/', '~1')).join('/')
+                : String(entry.path || 'properties').replace(/^properties\.?/, '') || 'asset',
+            asset: entry.asset
+        }));
+    }
     const entries = [];
     for (const [property, field] of Object.entries(definition?.propertySchema || {})) {
         if (field.type !== 'asset') continue;
@@ -97,7 +107,7 @@ function collectHashObjects(node, path = 'properties', seen = new Set(), results
 }
 
 export class ComponentRuntimeManager {
-    constructor(grid, registry, behaviorRegistry, module) {
+    constructor(grid, registry, behaviorRegistry, module, options = {}) {
         this.grid = grid;
         this.registry = registry;
         this.behaviorRegistry = behaviorRegistry;
@@ -107,7 +117,61 @@ export class ComponentRuntimeManager {
         this.componentIndex = new Map();
         this.updating = new Set();
         this.activeMessages = new Set();
+        this.scheduler = new ComponentScheduler({
+            visibilityResolver: (task) => this._isScheduledRecordVisible(task.instanceId),
+            distanceResolver: (task) => this._scheduledRecordDistance(task.instanceId)
+        });
+        this.scheduler.restoreOwnedTasks(options.scheduledTasks);
         this._destroyed = false;
+        this._candidateGeneration = 0;
+    }
+
+    _isScheduledRecordVisible(componentId) {
+        const record = this.componentIndex.get(componentId);
+        if (!record || record.destroyed || record.component?.enabled === false) return false;
+        if (record.host?.target?.kind !== 'object') return true;
+        const object = record.host.object;
+        return object?.visible !== false && object?.mesh?.visible !== false;
+    }
+
+    _scheduledRecordDistance(componentId) {
+        const record = this.componentIndex.get(componentId);
+        const object = record?.host?.object;
+        const pose = this.grid.modules.get('core.scene')?.api?.getPlayerPose?.();
+        const position = pose?.position;
+        if (!object?.position || !position) return 0;
+        return Math.hypot(
+            (Number(object.position.x) || 0) - (Number(position.x) || 0),
+            (Number(object.position.y) || 0) - (Number(position.y) || 0),
+            (Number(object.position.z) || 0) - (Number(position.z) || 0)
+        );
+    }
+
+    _scheduledRecordSpaceId(record) {
+        const host = record?.host;
+        if (host?.layerId !== null && host?.layerId !== undefined) {
+            return String(host.layerId);
+        }
+        if (host?.target?.kind === 'space') {
+            return String(host.target.id ?? 'active');
+        }
+
+        // Object runtimes are attached only while their entity belongs to the
+        // active layer. Use that authoritative space context for accounting so
+        // many objects cannot each receive an independent space budget just
+        // because their stable entity IDs differ.
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const activeLayer = spaces?.getActiveLayer?.();
+        if (activeLayer !== null && activeLayer !== undefined) {
+            const activeIds = spaces?.getActiveEntityIds?.();
+            if (!(activeIds instanceof Set) || activeIds.has(host?.target?.id)) {
+                return String(activeLayer);
+            }
+        }
+        // Preserve the standalone/test fallback where no space service exists;
+        // this is accounting identity only and never changes the component or
+        // entity's stable identity.
+        return String(host?.target?.id ?? 'active');
     }
 
     attachObject(object) {
@@ -164,6 +228,277 @@ export class ComponentRuntimeManager {
         return null;
     }
 
+    _resolveAuthoredComponents(target, host) {
+        if (target?.kind === 'object') {
+            const object = this.grid.modules.get('core.entities')?.api?.get?.(target.id)
+                || host?.object;
+            if (object && host) host.object = object;
+            if (Array.isArray(object?.data?.components)) return object.data.components;
+        } else if (target?.kind === 'space') {
+            const layerId = host?.layerId ?? Number(target.id);
+            const components = this.grid.modules.get('core.spaces')?.api
+                ?.getSpaceComponents?.(layerId, { mutable: true });
+            if (Array.isArray(components)) return components;
+        }
+        return Array.isArray(host?.components) ? host.components : null;
+    }
+
+    /**
+     * Start changed candidate runtimes against an isolated component graph.
+     * The live host, component index, and serialized object/space data remain
+     * untouched until the transaction coordinator accepts the candidate.
+     * Callers must dispose the returned lease in a finally block.
+     */
+    async stageCandidate(target, components, {
+        beforeComponents = [],
+        objectState = null,
+        signal = null,
+        timeoutMs = 10_000
+    } = {}) {
+        if (this._destroyed || signal?.aborted) {
+            throw new Error('Component runtime staging was cancelled');
+        }
+        if (!target?.kind || !Array.isArray(components)) {
+            throw new TypeError('A component target and candidate graph are required');
+        }
+        const candidateTimeoutMs = Number.isFinite(Number(timeoutMs))
+            ? Math.max(0, Number(timeoutMs))
+            : 10_000;
+        const setupTimeoutMessage =
+            `Component candidate runtime setup did not finish within ${candidateTimeoutMs} milliseconds`;
+        const stagingDeadline = Date.now() + candidateTimeoutMs;
+        const waitForCandidateWork = async (work, {
+            deadline = stagingDeadline,
+            timeoutMessage = setupTimeoutMessage
+        } = {}) => {
+            if (signal?.aborted) throw new Error('Component runtime staging was cancelled');
+            let timer = null;
+            let abortHandler = null;
+            const cancelled = new Promise((_, reject) => {
+                timer = setTimeout(
+                    () => reject(new Error(timeoutMessage)),
+                    Math.max(0, deadline - Date.now())
+                );
+                timer?.unref?.();
+                abortHandler = () => reject(new Error('Component runtime staging was cancelled'));
+                signal?.addEventListener?.('abort', abortHandler, { once: true });
+            });
+            try {
+                return await Promise.race([Promise.resolve(work), cancelled]);
+            } finally {
+                clearTimeout(timer);
+                signal?.removeEventListener?.('abort', abortHandler);
+            }
+        };
+        const liveObject = target.kind === 'object'
+            ? this.grid.modules.get('core.entities')?.api?.get?.(target.id)
+            : null;
+        if (target.kind === 'object' && !liveObject) {
+            throw new Error('The component object disappeared during runtime staging');
+        }
+        const before = new Map((beforeComponents || [])
+            .map((component) => [component?.id, JSON.stringify(component)]));
+        const changed = components.filter((component) =>
+            component?.id && before.get(component.id) !== JSON.stringify(component));
+        const candidateComponents = cloneJSON(components, null);
+        if (!Array.isArray(candidateComponents)) {
+            throw new Error('The candidate component graph is not serializable');
+        }
+        // Keep the real entity so resource-owning runtimes can bind their
+        // normal mesh/media handles. Its serialized data remains the accepted
+        // old graph throughout staging; candidate configuration is available
+        // only through context.component/context.host.components. Related
+        // object patches are validated but intentionally become visible only
+        // at the coordinator's single live swap.
+        const object = liveObject;
+        const host = {
+            key: `candidate:${targetKey(target)}:${++this._candidateGeneration}`,
+            target: cloneJSON(target, target),
+            object,
+            layerId: target.kind === 'space' ? Number(target.id) : null,
+            components: candidateComponents,
+            records: new Map(),
+            candidate: true
+        };
+        let disposed = false;
+        let promoted = false;
+        let disposePromise = null;
+        const suspended = [];
+        const liveHost = this.getHost(target) || this.reconcileTarget(target);
+        if (!liveHost) throw new Error('The live component host is unavailable for runtime staging');
+        const resumeSuspended = async () => {
+            if (this._destroyed) return;
+            const pending = [];
+            for (const { record, hadRuntime } of suspended) {
+                if (!hadRuntime || record.destroyed || record.runtime
+                    || record.host?.records?.get?.(record.component?.id) !== record
+                    || record.component?.enabled === false) continue;
+                record.status = { state: 'loading', message: '' };
+                this._createRuntime(record);
+                if (record.taskChain) pending.push(record.taskChain);
+            }
+            await Promise.allSettled(pending);
+        };
+        const disposeCandidate = (deadline) => {
+            if (disposePromise) return disposePromise;
+            if (disposed) return Promise.resolve();
+            disposed = true;
+            if (promoted) return Promise.resolve();
+            disposePromise = (async () => {
+                const cleanup = [];
+                for (const record of host.records.values()) {
+                    record.destroyed = true;
+                    record.generation++;
+                    record.lifecycleController?.abort?.('candidate-runtime-disposed');
+                    record.lifecycleController = null;
+                    record.scheduleHandle?.dispose?.();
+                    record.scheduleHandle = null;
+                    this._unregisterAssetReferences(record);
+                    const runtime = record.runtime;
+                    record.runtime = null;
+                    if (!runtime) continue;
+                    try {
+                        cleanup.push(Promise.resolve(runtime.destroy?.()).catch((error) => {
+                            console.warn(`[Components] Candidate cleanup failed for '${record.component?.id}':`, error);
+                        }));
+                    } catch (error) {
+                        console.warn(`[Components] Candidate cleanup failed for '${record.component?.id}':`, error);
+                    }
+                }
+                host.records.clear();
+                try {
+                    await waitForCandidateWork(Promise.allSettled(cleanup), {
+                        deadline,
+                        timeoutMessage:
+                            `Component candidate runtime cleanup did not finish within ${candidateTimeoutMs} milliseconds`
+                    });
+                } catch (error) {
+                    if (!signal?.aborted && !this._destroyed) {
+                        console.warn('[Components] Candidate runtime cleanup was abandoned:', error);
+                    }
+                }
+                const resumed = resumeSuspended();
+                try {
+                    await waitForCandidateWork(resumed, {
+                        deadline,
+                        timeoutMessage:
+                            `Live component runtime recovery did not finish within ${candidateTimeoutMs} milliseconds`
+                    });
+                } catch (error) {
+                    if (!signal?.aborted && !this._destroyed) {
+                        console.warn('[Components] Live runtime recovery continued in the background:', error);
+                    }
+                }
+            })();
+            return disposePromise;
+        };
+        const dispose = () => disposeCandidate(Date.now() + candidateTimeoutMs);
+
+        const promote = () => {
+            if (disposed || promoted) return promoted;
+            const destination = this.getHost(target);
+            if (!destination) throw new Error('The live component host disappeared before promotion');
+            // A host may have been attached before its authored component
+            // collection existed. _resolveMutableTarget then materializes a
+            // new data.components array for the transaction, leaving the host
+            // with its old fallback []. Rebind here after the live swap and
+            // before looking up candidate records. Reconciling first would
+            // start the accepted runtime independently and double-own its
+            // resources instead of promoting the already-staged instance.
+            const authoredComponents = this._resolveAuthoredComponents(target, destination);
+            if (!authoredComponents) {
+                throw new Error('The live component collection disappeared before promotion');
+            }
+            destination.components = authoredComponents;
+            // Context objects created during staging retain this host object.
+            // Repoint its live-facing fields before promotion so subsequent
+            // runtime.update/rollback reads the accepted destination graph.
+            host.key = destination.key;
+            host.target = destination.target;
+            host.object = destination.object;
+            host.layerId = destination.layerId;
+            host.components = authoredComponents;
+            for (const record of host.records.values()) {
+                const component = authoredComponents.find((entry) =>
+                    entry?.id === record.component?.id);
+                if (!component) throw new Error(
+                    `Candidate component '${record.component?.id}' disappeared before promotion`
+                );
+                const previous = destination.records.get(component.id);
+                if (previous && previous !== record) this._destroyRecord(previous);
+                record.host = destination;
+                record.component = component;
+                record.snapshot = JSON.stringify(component);
+                record.staging = false;
+                destination.records.set(component.id, record);
+                this.componentIndex.set(component.id, record);
+                this._syncScheduledRuntime(record);
+            }
+            host.records = destination.records;
+            promoted = true;
+            return true;
+        };
+
+        try {
+            for (const raw of changed) {
+                const prepared = this.registry.prepare(raw, target.kind);
+                if (!prepared.known) continue;
+                if (prepared.unsupportedVersion || prepared.errors.length) {
+                    throw new Error(prepared.errors.map((entry) => entry.message).join('; ')
+                        || `Component '${raw?.type || 'unknown'}' cannot be staged`);
+                }
+                const component = candidateComponents.find((entry) => entry?.id === raw.id);
+                if (!component || component.enabled === false) continue;
+                const liveRecord = liveHost?.records?.get?.(component.id) || null;
+                if (liveRecord) {
+                    const hadRuntime = !!liveRecord.runtime;
+                    suspended.push({ record: liveRecord, hadRuntime });
+                    if (hadRuntime) {
+                        await waitForCandidateWork(this._destroyRuntime(liveRecord), {
+                            deadline: stagingDeadline
+                        });
+                    }
+                    if (signal?.aborted) throw new Error('Component runtime staging was cancelled');
+                }
+                const record = {
+                    host,
+                    component,
+                    definition: prepared.definition,
+                    runtime: null,
+                    snapshot: JSON.stringify(component),
+                    generation: 0,
+                    destroyed: false,
+                    staging: true,
+                    status: { state: 'loading', message: '' }
+                };
+                host.records.set(component.id, record);
+                this._createRuntime(record);
+            }
+
+            const pending = [...host.records.values()]
+                .map((record) => record.taskChain)
+                .filter((task) => task && typeof task.then === 'function');
+            const settled = pending.length ? Promise.allSettled(pending) : Promise.resolve();
+            await waitForCandidateWork(settled, { deadline: stagingDeadline });
+            if (this._destroyed || signal?.aborted) {
+                throw new Error('Component runtime staging was cancelled');
+            }
+            for (const record of host.records.values()) {
+                if (record.status?.state === 'error' || record.status?.state === 'unsupported') {
+                    throw new Error(record.status.message
+                        || `Component '${record.component.id}' failed candidate runtime setup`);
+                }
+            }
+            return { host, objectState, promote, dispose };
+        } catch (error) {
+            // Failed staging cleanup shares the original deadline. A hung
+            // destroy hook must not turn a reported setup timeout or abort into
+            // an unbounded transaction/unload wait.
+            await disposeCandidate(stagingDeadline);
+            throw error;
+        }
+    }
+
     getHost(target) {
         if (!target?.kind || target.id === undefined || target.id === null) return null;
         return this.hosts.get(targetKey({ kind: target.kind, id: String(target.id) })) || null;
@@ -203,6 +538,201 @@ export class ComponentRuntimeManager {
         } catch {
             // Inspector-only state must never interrupt the component runtime.
             return null;
+        }
+    }
+
+    getProfilerSnapshot() {
+        return this.scheduler?.getProfilerSnapshot?.() || null;
+    }
+
+    getProfile(componentId) {
+        return this.getProfilerSnapshot()?.instances?.find((entry) => entry.id === componentId) || null;
+    }
+
+    registerScheduledTask(options = {}) {
+        if (typeof options.owner !== 'string' || !options.owner.trim()) {
+            throw new Error('A standalone scheduled task requires its module owner');
+        }
+        const owner = options.owner;
+        const taskId = String(options.id || '').trim();
+        const registrationId = Symbol(taskId || owner);
+        this.scheduler.registerTask({ ...options, registrationId });
+        let disposed = false;
+        return () => {
+            if (disposed) return false;
+            const liveManager = this.grid.modules.get('core.components')?.runtime;
+            const scheduler = liveManager?.scheduler
+                || (!this._destroyed ? this.scheduler : null);
+            const changed = scheduler?.unregisterRegistration?.(
+                taskId,
+                owner,
+                registrationId
+            ) || false;
+            if (changed) disposed = true;
+            return changed;
+        };
+    }
+
+    exportScheduledTasks() {
+        return this.scheduler?.exportOwnedTasks?.() || [];
+    }
+
+    unregisterScheduledOwner(owner) {
+        return this.scheduler?.unregisterOwner?.(owner) || false;
+    }
+
+    setSchedulerPaused(paused, reason = 'manual') {
+        return this.scheduler.setPaused(paused, reason);
+    }
+
+    setSchedulerTimeScale(value) {
+        return this.scheduler.setTimeScale(value);
+    }
+
+    _legacySchedulePhase(runtime) {
+        if (typeof runtime?.schedulePhase === 'string') return runtime.schedulePhase;
+        const priority = Number(runtime?.updatePriority);
+        if (!Number.isFinite(priority) || priority <= 0) return 'update';
+        if (priority < 100) return 'late-transform';
+        return 'pre-render';
+    }
+
+    _scheduleDeclarations(record) {
+        const runtime = record.runtime;
+        const configured = runtime?.scheduleTasks
+            ?? runtime?.schedule?.tasks
+            ?? record.definition?.scheduleTasks
+            ?? record.definition?.schedule?.tasks
+            ?? (Array.isArray(runtime?.schedule) ? runtime.schedule : null)
+            ?? (Array.isArray(record.definition?.schedule) ? record.definition.schedule : null);
+        if (Array.isArray(configured) && configured.length) return configured;
+        if (configured && typeof configured === 'object') return [configured];
+        if (typeof runtime?.updateFrame !== 'function' || runtime.needsUpdate !== true) return [];
+        return [{
+            id: 'update',
+            phase: this._legacySchedulePhase(runtime),
+            method: 'updateFrame',
+            continuous: true,
+            dirty: true,
+            legacyDelta: true
+        }];
+    }
+
+    _scheduleSignature(record, declarations, spaceId = this._scheduledRecordSpaceId(record)) {
+        const order = Math.max(0, record.host?.components?.findIndex?.(
+            (candidate) => candidate?.id === record.component?.id) ?? 0);
+        const priority = Number(record.runtime?.updatePriority);
+        return JSON.stringify({
+            generation: record.generation,
+            host: record.host?.key || '',
+            order,
+            priority: Number.isFinite(priority) ? priority : 0,
+            spaceId,
+            needsUpdate: record.runtime?.needsUpdate === true,
+            declarations: declarations.map((entry, index) => ({
+                id: entry?.id || entry?.phase || index,
+                taskId: entry?.taskId || null,
+                phase: entry?.phase || 'update',
+                method: entry?.method || null,
+                before: entry?.before || [],
+                after: entry?.after || [],
+                continuous: entry?.continuous === true,
+                dirty: entry?.dirty !== false,
+                sleepWhenHidden: entry?.sleepWhenHidden === true,
+                maxDistance: entry?.maxDistance ?? null,
+                updateRateHz: entry?.updateRateHz ?? null,
+                wakeOnEvent: entry?.wakeOnEvent !== false,
+                allowOverlap: entry?.allowOverlap === true,
+                legacyDelta: entry?.legacyDelta === true,
+                cost: entry?.cost || null,
+                budgets: entry?.budgets || null
+            }))
+        });
+    }
+
+    _syncScheduledRuntime(record) {
+        if (record?.staging) return false;
+        if (!record || record.destroyed || !record.runtime || record.component?.enabled === false) {
+            record?.scheduleHandle?.dispose?.();
+            if (record) {
+                record.scheduleHandle = null;
+                record.scheduleSignature = null;
+                record.scheduledEvents = false;
+            }
+            return false;
+        }
+        const declarations = this._scheduleDeclarations(record);
+        const spaceId = this._scheduledRecordSpaceId(record);
+        const signature = this._scheduleSignature(record, declarations, spaceId);
+        if (record.scheduleSignature === signature) return !!record.scheduleHandle;
+        record.scheduleHandle?.dispose?.();
+        record.scheduleHandle = null;
+        record.scheduleSignature = signature;
+        record.scheduledEvents = false;
+        if (!declarations.length) {
+            this.updating.delete(record);
+            return false;
+        }
+
+        const componentId = record.component.id;
+        const localIds = new Map(declarations.map((entry, index) => [
+            String(entry?.id || entry?.phase || index),
+            `${componentId}:${String(entry?.id || entry?.phase || index)}`
+        ]));
+        const authoredIndex = Math.max(0, record.host?.components?.findIndex?.(
+            (candidate) => candidate?.id === componentId) ?? 0);
+        const numericPriority = Number(record.runtime?.updatePriority);
+        const priority = Number.isFinite(numericPriority) ? numericPriority : 0;
+        const priorityKey = String(Math.max(0, Math.min(1_999_999_999,
+            Math.round(priority * 1000) + 1_000_000_000))).padStart(10, '0');
+        const tasks = declarations.map((raw, index) => {
+            const entry = raw && typeof raw === 'object' ? raw : {};
+            const localId = String(entry.id || entry.phase || index);
+            const mapDependency = (value) => {
+                const values = Array.isArray(value) ? value : value == null ? [] : [value];
+                return values.map((candidate) => localIds.get(String(candidate)) || String(candidate));
+            };
+            const phase = entry.phase || (entry.method === 'handleEvent'
+                ? 'events' : this._legacySchedulePhase(record.runtime));
+            if (phase === 'events') record.scheduledEvents = true;
+            return {
+                ...entry,
+                id: localId,
+                taskId: entry.taskId || localIds.get(localId),
+                phase,
+                before: mapDependency(entry.before),
+                after: mapDependency(entry.after),
+                continuous: entry.continuous === true,
+                dirty: entry.dirty !== false,
+                stableKey: entry.stableKey || [
+                    priorityKey,
+                    record.host?.key || '',
+                    String(authoredIndex).padStart(8, '0'),
+                    componentId,
+                    localId
+                ].join('\u0000')
+            };
+        });
+        try {
+            record.scheduleHandle = this.scheduler.registerRuntime(record, {
+                tasks,
+                spaceId,
+                replace: true
+            });
+            record.scheduledFailure = null;
+            this.updating.add(record);
+            record.scheduleHandle.reportMetrics({
+                runtimeStatus: record.status?.state || 'ready',
+                runtimeMessage: record.status?.message || '',
+                assetLeases: record.assetReferenceIds?.size || 0
+            });
+            return true;
+        } catch (error) {
+            record.status = { state: 'error', message: error?.message || String(error) };
+            record.scheduleSignature = null;
+            record.scheduledEvents = false;
+            this.updating.delete(record);
+            return false;
         }
     }
 
@@ -298,6 +828,11 @@ export class ComponentRuntimeManager {
         for (const [componentId, record] of [...host.records]) {
             if (!nextIds.has(componentId)) this._destroyRecord(record);
         }
+        // Authored order is part of the stable scheduling key. Re-register only
+        // records whose serialized order or schedule declaration changed.
+        for (const record of host.records.values()) {
+            if (record.runtime) this._syncScheduledRuntime(record);
+        }
         return host;
     }
 
@@ -382,8 +917,7 @@ export class ComponentRuntimeManager {
                     await runtime.update(component, previous);
                     if (record.destroyed || record.generation !== generation ||
                         record.runtime !== runtime) return;
-                    if (runtime.needsUpdate === true) this.updating.add(record);
-                    else this.updating.delete(record);
+                    this._syncScheduledRuntime(record);
                 });
                 return;
             }
@@ -404,15 +938,21 @@ export class ComponentRuntimeManager {
             return;
         }
         const generation = ++record.generation;
+        record.lifecycleController?.abort?.('runtime-replaced');
+        record.lifecycleController = new AbortController();
         record.status = { state: 'loading', message: '' };
         let runtime;
         try {
             runtime = factory(this._createContext(record));
         } catch (error) {
+            record.lifecycleController?.abort?.('runtime-factory-failed');
+            record.lifecycleController = null;
             record.status = { state: 'error', message: error?.message || String(error) };
             return;
         }
         if (!runtime || typeof runtime !== 'object') {
+            record.lifecycleController?.abort?.('runtime-not-created');
+            record.lifecycleController = null;
             record.status = { state: 'ready', message: '' };
             return;
         }
@@ -422,13 +962,13 @@ export class ComponentRuntimeManager {
                 await runtime.start?.();
             } catch (error) {
                 if (!record.destroyed && record.generation === generation) {
-                    this._destroyRuntime(record);
+                    await this._destroyRuntime(record);
                     record.status = { state: 'error', message: error?.message || String(error) };
                 }
                 return;
             }
             if (record.destroyed || record.generation !== generation) return;
-            if (runtime.needsUpdate === true) this.updating.add(record);
+            this._syncScheduledRuntime(record);
         });
     }
 
@@ -447,6 +987,7 @@ export class ComponentRuntimeManager {
             object: record.host.object,
             component: record.component,
             definition: record.definition,
+            signal: record.lifecycleController?.signal || AbortSignal.abort('runtime-unavailable'),
             isEditorFocused() {
                 return manager.editorFocus?.key === record.host.key
                     && manager.editorFocus?.componentId === record.component.id;
@@ -455,7 +996,30 @@ export class ComponentRuntimeManager {
                 return isCurrent() ? record.component : originalComponent;
             },
             setStatus(state, message = '') {
-                if (isCurrent()) record.status = { state, message: String(message || '') };
+                if (isCurrent()) {
+                    record.status = { state, message: String(message || '') };
+                    record.scheduleHandle?.reportMetrics?.({
+                        runtimeStatus: state,
+                        runtimeMessage: String(message || '')
+                    });
+                }
+            },
+            markDirty(reason = 'runtime') {
+                return isCurrent() ? record.scheduleHandle?.markDirty?.(reason) || 0 : 0;
+            },
+            wake(reason = 'runtime') {
+                return isCurrent() ? record.scheduleHandle?.wake?.(reason) || 0 : 0;
+            },
+            sleep(reason = 'runtime') {
+                return isCurrent() ? record.scheduleHandle?.sleep?.(reason) || 0 : 0;
+            },
+            queueScheduledEvent(event, options = {}) {
+                return isCurrent()
+                    ? record.scheduleHandle?.queueEvent?.(cloneJSON(event, event), options) || false
+                    : false;
+            },
+            reportUsage(metrics = {}) {
+                return isCurrent() ? record.scheduleHandle?.reportMetrics?.(metrics) || false : false;
             },
             async resolveAsset(asset, property = 'asset', options = {}) {
                 if (!isCurrent()) throw new Error('Component runtime was replaced');
@@ -511,19 +1075,27 @@ export class ComponentRuntimeManager {
         const runtime = record.runtime;
         record.runtime = null;
         record.generation++;
+        record.lifecycleController?.abort?.('runtime-destroyed');
+        record.lifecycleController = null;
+        record.scheduleHandle?.dispose?.();
+        record.scheduleHandle = null;
+        record.scheduleSignature = null;
+        record.scheduledEvents = false;
+        record.scheduledFailure = null;
         // A superseded async start/update may never settle. New generations
         // must not wait behind that stale task; generation checks keep its
         // eventual completion from touching the replacement.
         record.taskChain = null;
         this.updating.delete(record);
         this._unregisterAssetReferences(record);
-        if (!runtime) return;
+        if (!runtime) return Promise.resolve();
         try {
             const result = runtime.destroy?.();
-            Promise.resolve(result).catch((error) => console.warn(
+            return Promise.resolve(result).catch((error) => console.warn(
                 `[Components] Cleanup failed for '${record.component.id}':`, error));
         } catch (error) {
             console.warn(`[Components] Cleanup failed for '${record.component.id}':`, error);
+            return Promise.resolve();
         }
     }
 
@@ -545,6 +1117,9 @@ export class ComponentRuntimeManager {
     }
 
     update(deltaTime) {
+        if (this.scheduler && !this.scheduler.destroyed) {
+            return this._beginScheduledFrame(deltaTime);
+        }
         // A runtime may opt into a later numeric phase when it must consume the
         // final transform produced by another component (attachments,
         // billboards, colliders, volumes). Within a phase, preserve host order
@@ -601,6 +1176,66 @@ export class ComponentRuntimeManager {
                     this.updating.delete(record);
                 }
             }
+        }
+    }
+
+    runScheduledFrame(deltaTime, onRender = null) {
+        if (!this.scheduler || this.scheduler.destroyed || this._destroyed) return false;
+        this._runScheduledFrame(deltaTime, onRender);
+        return true;
+    }
+
+    runScheduledRenderFrame(onRender = null) {
+        if (!this.scheduler || this.scheduler.destroyed || this._destroyed
+            || !this.scheduler.pendingFrame) return false;
+        const snapshot = this.scheduler.finishFrame({
+            onRender: typeof onRender === 'function' ? onRender : undefined
+        });
+        this._syncSchedulerProfiles();
+        return !!snapshot;
+    }
+
+    _beginScheduledFrame(deltaTime) {
+        return this.scheduler.beginFrame(deltaTime);
+    }
+
+    _runScheduledFrame(deltaTime, onRender = null) {
+        const snapshot = this.scheduler.runFrame(deltaTime, {
+            onRender: typeof onRender === 'function' ? onRender : undefined
+        });
+        this._syncSchedulerProfiles();
+        return snapshot;
+    }
+
+    _syncSchedulerProfiles() {
+        const profiles = new Map((this.scheduler.getProfilerSnapshot()?.instances || [])
+            .map((entry) => [entry.id, entry]));
+        for (const record of this.componentIndex.values()) {
+            if (!record.scheduleHandle) continue;
+            const profile = profiles.get(record.component?.id);
+            if (profile && record.status?.state !== 'loading' && record.status?.state !== 'updating'
+                && (profile.status === 'error' || profile.status === 'disabled')) {
+                const status = {
+                    state: profile.status,
+                    message: profile.runtimeMessage || (profile.status === 'disabled'
+                        ? 'Runtime budget exhausted' : 'Scheduled runtime failed')
+                };
+                record.scheduledFailure = { ...status, generation: record.generation };
+                record.status = status;
+            } else if (profile?.status === 'ready' && record.scheduledFailure) {
+                const scheduledFailure = record.scheduledFailure;
+                record.scheduledFailure = null;
+                if (scheduledFailure.generation === record.generation
+                    && record.status?.state === scheduledFailure.state
+                    && record.status?.message === scheduledFailure.message) {
+                    record.status = { state: 'ready', message: '' };
+                }
+            }
+            record.scheduleHandle.reportMetrics({
+                runtimeStatus: record.status?.state || 'ready',
+                runtimeMessage: record.status?.message || '',
+                assetLeases: record.assetReferenceIds?.size || 0
+            });
         }
     }
 
@@ -751,6 +1386,12 @@ export class ComponentRuntimeManager {
                 && component.properties?.audience === 'owner'
                 && (!interactionOwnerId || !currentUserId
                     || interactionOwnerId !== currentUserId)) continue;
+            if (record.scheduledEvents && record.scheduleHandle) {
+                record.scheduleHandle.queueEvent(event, {
+                    wakeReason: `event:${eventName}`
+                });
+                continue;
+            }
             const generation = record.generation;
             const runtime = record.runtime;
             const isCurrent = () => !record.destroyed && record.generation === generation &&
@@ -1156,7 +1797,7 @@ export class ComponentRuntimeManager {
         for (const host of this.hosts.values()) {
             for (const record of [...host.records.values()]) {
                 if (!record.definition || record.component.enabled === false) continue;
-                const matches = componentAssetEntries(record.component, record.definition)
+                const matches = componentAssetEntries(record.component, record.definition, this.registry)
                     .some(({ asset }) => !hash || asset.hash === hash);
                 if (!matches) continue;
                 const prepared = this.registry.prepare(record.component, host.target.kind);
@@ -1259,7 +1900,7 @@ export class ComponentRuntimeManager {
                 if (!isObject(component)) continue;
                 const definition = this.registry.get(component.type);
                 const assets = definition
-                    ? componentAssetEntries(component, definition)
+                    ? componentAssetEntries(component, definition, this.registry)
                     : collectHashObjects(component.properties);
                 for (const { property, asset } of assets) {
                     const propertySegment = encodeURIComponent(String(property));
@@ -1281,5 +1922,7 @@ export class ComponentRuntimeManager {
         this.componentIndex.clear();
         this.updating.clear();
         this.activeMessages.clear();
+        this.scheduler?.destroy?.();
+        this.scheduler = null;
     }
 }
