@@ -298,6 +298,58 @@ test('a locked placed-window title bar reaches the entity drag funnel without st
     interactions.destroy();
 });
 
+test('a placed-window move grip starts the normal entity drag without blocking body controls', (t) => {
+    const { document, grid, manager } = createHarness(t);
+    const contentBtn = document.createElement('button');
+    let contentClicks = 0;
+    contentBtn.addEventListener('click', () => { contentClicks++; });
+    const entity = {
+        id: 'movable-window-anchor',
+        type: 'core:window',
+        data: {},
+        position: new THREE.Vector3(0, 1.5, -4),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9);
+    camera.position.set(0, 1.5, 0);
+    camera.lookAt(entity.position);
+    camera.updateMatrixWorld(true);
+    grid.modules.get = (id) => {
+        if (id === 'core.entities') {
+            return { api: { get: (entityId) => entityId === entity.id ? entity : null } };
+        }
+        if (id === 'core.scene') return { camera, freeLookActive: false };
+        return null;
+    };
+
+    const interactions = new WorldInteractions(grid, manager);
+    interactions.init();
+    const win = manager.create({ title: 'Movable placed window', content: contentBtn });
+    win.entityId = entity.id;
+
+    let prevented = 0;
+    let stopped = 0;
+    win.move3dBtn.dispatch('mousedown', {
+        button: 0,
+        clientX: 640,
+        clientY: 180,
+        altKey: false,
+        preventDefault: () => { prevented++; },
+        stopPropagation: () => { stopped++; },
+        target: win.move3dBtn
+    });
+    contentBtn.dispatch('click');
+
+    assert.equal(prevented, 1);
+    assert.equal(stopped, 1);
+    assert.equal(interactions.dragState?.entity, entity);
+    assert.equal(interactions.dragState?.startX, 640);
+    assert.equal(interactions.dragState?.startY, 180);
+    assert.equal(contentClicks, 1, 'placed window content remains interactive');
+    interactions.destroy();
+});
+
 test('a placed-window title bar forwards right click to the entity context menu', (t) => {
     const { document, grid, manager } = createHarness(t);
     const win = manager.create({
@@ -556,8 +608,8 @@ test('managed windows expose an accessible desktop privacy toggle beside the 3D 
     const win = manager.create({ title: 'Panel' });
 
     assert.equal(win.privatePlacement, false);
-    assert.equal(win.header.children[1], win.toggle3dBtn);
-    assert.equal(win.header.children[2], win.privacyBtn,
+    const toggleIndex = win.header.children.indexOf(win.toggle3dBtn);
+    assert.equal(win.header.children[toggleIndex + 1], win.privacyBtn,
         'the privacy toggle is immediately beside the 3D cube');
     assert.equal(win.privacyBtn.tagName, 'BUTTON');
     assert.equal(win.privacyBtn.hidden, false);
@@ -671,6 +723,13 @@ test('private placement serializes a generic anchor and its owner can retract it
     });
     assert.equal(win.entityId, anchor.id);
     assert.equal(win.ownsEntity, true);
+    assert.equal(win.privateBadge.hidden, false);
+    assert.equal(
+        win.privateBadge.getAttribute('aria-label'),
+        'Private window — contents are visible only to you'
+    );
+    assert.equal(win.move3dBtn.hidden, false);
+    assert.equal(win.move3dBtn.disabled, false);
 
     await win.toggle3D();
     assert.deepEqual(removed, [anchor.id]);
@@ -1315,6 +1374,11 @@ test('placing a window hides desktop-only chrome until it returns to the desktop
     assert.equal(entity.mesh.visible, false);
     assert.equal(win.privacyBtn.hidden, true);
     assert.equal(win.privacyBtn.disabled, true);
+    assert.equal(win.privateBadge.hidden, true, 'public placements do not show a private badge');
+    assert.equal(win.move3dBtn.hidden, false);
+    assert.equal(win.move3dBtn.disabled, false);
+    assert.equal(win.header.style.cursor, 'grab');
+    assert.equal(win.el.dataset.gridWindowPlacement, 'world');
     assert.equal(win.setPrivatePlacement(true), false);
     assert.equal(win.privatePlacement, false);
     assert.equal(win.minimizeBtn.hidden, true);
@@ -1324,6 +1388,11 @@ test('placing a window hides desktop-only chrome until it returns to the desktop
     manager._restoreTo2D(win);
     assert.equal(win.privacyBtn.hidden, false);
     assert.equal(win.privacyBtn.disabled, false);
+    assert.equal(win.privateBadge.hidden, true);
+    assert.equal(win.move3dBtn.hidden, true);
+    assert.equal(win.move3dBtn.disabled, true);
+    assert.equal(win.header.style.cursor, 'move');
+    assert.equal(win.el.dataset.gridWindowPlacement, undefined);
     assert.equal(win.setPrivatePlacement(true), true);
     assert.equal(win.privatePlacement, true);
     assert.equal(win.minimizeBtn.hidden, false);
