@@ -113,6 +113,8 @@ export class CreatorRuntimeHost {
         this.eventTimes = [];
         this.started = false;
         this.destroyed = false;
+        this.destroying = false;
+        this.destroyPromise = null;
         this.killed = false;
         this.paused = false;
         this.state = 'idle';
@@ -129,10 +131,16 @@ export class CreatorRuntimeHost {
             event?.message || 'Creator worker crashed',
             { code: 'CREATOR_WORKER_CRASH' }
         ));
-        this._abort = () => this._kill(new CreatorRuntimeError(
-            'Creator runtime was cancelled',
-            { code: 'CREATOR_RUNTIME_CANCELLED' }
-        ));
+        this._abort = () => {
+            // Runtime-manager teardown calls destroy before aborting its
+            // lifecycle signal. Once that ordered teardown has started, let
+            // its queued destroy callback own termination instead of racing it.
+            if (this.destroying) return;
+            this._kill(new CreatorRuntimeError(
+                'Creator runtime was cancelled',
+                { code: 'CREATOR_RUNTIME_CANCELLED' }
+            ));
+        };
     }
 
     async start() {
@@ -397,15 +405,22 @@ export class CreatorRuntimeHost {
 
     async destroy({ dispatchDestroy = false } = {}) {
         if (this.destroyed) return;
-        if (dispatchDestroy && this.started && !this.killed) {
-            try { await this._dispatchNow('destroy', null, { depth: 0 }); }
-            catch { /* the kill path below is the final teardown boundary */ }
-        }
-        this.destroyed = true;
-        this.state = 'destroyed';
-        this._terminate(new CreatorRuntimeError('Creator runtime was destroyed', {
-            code: 'CREATOR_RUNTIME_DESTROYED'
-        }));
+        if (this.destroyPromise) return this.destroyPromise;
+        this.destroying = true;
+        this.destroyPromise = (async () => {
+            if (dispatchDestroy && this.started && !this.killed) {
+                // Join the same queue as startup and ordinary events so destroy
+                // cannot overtake a still-running create/start/update callback.
+                try { await this.dispatch('destroy', null, { depth: 0 }); }
+                catch { /* the kill path below is the final teardown boundary */ }
+            }
+            this.destroyed = true;
+            this.state = 'destroyed';
+            this._terminate(new CreatorRuntimeError('Creator runtime was destroyed', {
+                code: 'CREATOR_RUNTIME_DESTROYED'
+            }));
+        })();
+        return this.destroyPromise;
     }
 
     _request(action, payload, timeoutMs) {

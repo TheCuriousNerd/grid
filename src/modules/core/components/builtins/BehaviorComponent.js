@@ -73,6 +73,7 @@ export class BehaviorComponentRuntime {
         this.creatorDiagnostics = [];
         this.creatorSignature = null;
         this.creatorActive = false;
+        this.creatorActivationPromise = null;
         this.creatorUpdatePending = false;
         this.needsUpdate = false;
         this.scheduleTasks = null;
@@ -185,17 +186,30 @@ export class BehaviorComponentRuntime {
 
     async _activateCreator() {
         if (!this.creatorHost || this.creatorActive || this.destroyed) return false;
-        this.creatorActive = true;
-        await this.creatorHost.dispatch('create', {
-            target: this.context.target,
-            componentId: this.context.getComponent()?.id
-        });
-        await this.creatorHost.dispatch('start', {
-            target: this.context.target,
-            componentId: this.context.getComponent()?.id
-        });
-        this._reportCreatorUsage();
-        return true;
+        if (this.creatorActivationPromise) return this.creatorActivationPromise;
+        const host = this.creatorHost;
+        const activation = (async () => {
+            await host.dispatch('create', {
+                target: this.context.target,
+                componentId: this.context.getComponent()?.id
+            });
+            await host.dispatch('start', {
+                target: this.context.target,
+                componentId: this.context.getComponent()?.id
+            });
+            if (this.creatorHost !== host || this.destroyed) return false;
+            this.creatorActive = true;
+            this._reportCreatorUsage();
+            return true;
+        })();
+        this.creatorActivationPromise = activation;
+        try {
+            return await activation;
+        } finally {
+            if (this.creatorActivationPromise === activation) {
+                this.creatorActivationPromise = null;
+            }
+        }
     }
 
     promote() {
@@ -255,10 +269,7 @@ export class BehaviorComponentRuntime {
         this.scheduleTasks = null;
         await previous?.onDestroy?.(this.api);
         this.api.releaseObjectTransform?.();
-        if (this.creatorHost) await this.creatorHost.destroy();
-        this.creatorHost = null;
-        this._releaseCreatorAsset();
-        this.creatorActive = false;
+        await this._disposeCreatorHost({ dispatchDestroy: true });
         if (!this.destroyed) await this.start();
     }
 
@@ -276,10 +287,7 @@ export class BehaviorComponentRuntime {
 
     async restartCreator() {
         if (!this.creatorHost) return false;
-        await this.creatorHost.destroy();
-        this.creatorHost = null;
-        this._releaseCreatorAsset();
-        this.creatorActive = false;
+        await this._disposeCreatorHost({ dispatchDestroy: true });
         this.needsUpdate = false;
         this.scheduleTasks = null;
         await this._startCreator(this.context.getComponent(), creatorMode(this.context.getComponent()));
@@ -309,16 +317,29 @@ export class BehaviorComponentRuntime {
         return this.context.releaseAsset?.(referenceId) === true;
     }
 
+    async _disposeCreatorHost({ dispatchDestroy = false } = {}) {
+        const host = this.creatorHost;
+        if (!host) return false;
+        const shouldDispatch = dispatchDestroy
+            && (this.creatorActive || !!this.creatorActivationPromise);
+        // Detach first so an in-flight activation cannot mark a terminating
+        // host active after its queued destroy callback completes.
+        this.creatorHost = null;
+        this.creatorActive = false;
+        await host.destroy({ dispatchDestroy: shouldDispatch });
+        this._releaseCreatorAsset();
+        return true;
+    }
+
     async destroy() {
+        if (this.destroyed) return;
         this.destroyed = true;
         const behavior = this.behavior;
         this.behavior = null;
         this.needsUpdate = false;
         this.scheduleTasks = null;
         await behavior?.onDestroy?.(this.api);
-        if (this.creatorHost) await this.creatorHost.destroy();
-        this.creatorHost = null;
-        this._releaseCreatorAsset();
+        await this._disposeCreatorHost({ dispatchDestroy: true });
         this.api.releaseObjectTransform?.();
     }
 }

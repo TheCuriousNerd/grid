@@ -11,7 +11,10 @@ import {
 } from '../src/modules/core/components/CreatorRuntimeABI.js';
 import { CreatorRuntimeHost } from '../src/modules/core/components/CreatorRuntimeHost.js';
 import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
-import { createBehaviorComponentDefinition } from '../src/modules/core/components/builtins/BehaviorComponent.js';
+import {
+    BehaviorComponentRuntime,
+    createBehaviorComponentDefinition
+} from '../src/modules/core/components/builtins/BehaviorComponent.js';
 
 class NodeWebWorker {
     constructor(source) {
@@ -268,6 +271,21 @@ test('creator pause keeps state inspectable and suppresses event delivery', asyn
     assert.equal(batches.length, 1);
 });
 
+test('creator destroy owns termination after lifecycle abort begins', async () => {
+    const controller = new AbortController();
+    const host = new CreatorRuntimeHost(hostOptions({
+        signal: controller.signal,
+        grants: ['logs'],
+        source: `grid.on('destroy', () => grid.logs.info('destroy-delivered'));`
+    }));
+    await host.start();
+    const destroying = host.destroy({ dispatchDestroy: true });
+    controller.abort('runtime-destroyed');
+    await destroying;
+    assert.equal(host.getSnapshot().logs.at(-1).message, 'destroy-delivered');
+    assert.equal(host.getSnapshot().state, 'destroyed');
+});
+
 test('creator command bridge batches authored writes through one transaction and blocks authority edits', async () => {
     const manager = Object.create(ComponentRuntimeManager.prototype);
     const transactions = [];
@@ -279,9 +297,13 @@ test('creator command bridge batches authored writes through one transaction and
         id: 'light', type: 'light', version: 1, enabled: true,
         properties: { intensity: 1 }
     };
+    const sibling = {
+        id: 'sibling', type: 'behavior', version: 2, enabled: true,
+        properties: { grants: [], creatorState: { stateVersion: 1, data: {} } }
+    };
     const host = {
         target: { kind: 'object', id: 'object' },
-        components: [behavior, light],
+        components: [behavior, sibling, light],
         records: new Map()
     };
     const record = {
@@ -292,6 +314,12 @@ test('creator command bridge batches authored writes through one transaction and
         host, component: light, destroyed: false,
         definition: { propertySchema: { intensity: { type: 'number' } } }
     };
+    const siblingRecord = {
+        host, component: sibling, destroyed: false,
+        definition: { propertySchema: {
+            grants: { type: 'array' }, creatorState: { type: 'object' }
+        } }
+    };
     record.definition = {
         propertySchema: {
             creatorState: { type: 'object' },
@@ -299,8 +327,11 @@ test('creator command bridge batches authored writes through one transaction and
         }
     };
     host.records.set(behavior.id, record);
+    host.records.set(sibling.id, siblingRecord);
     host.records.set(light.id, lightRecord);
-    manager.componentIndex = new Map([[behavior.id, record], [light.id, lightRecord]]);
+    manager.componentIndex = new Map([
+        [behavior.id, record], [sibling.id, siblingRecord], [light.id, lightRecord]
+    ]);
     manager.module = {
         _resolveMutableTarget: () => ({ target: host.target, components: host.components }),
         transactions: {
@@ -330,7 +361,65 @@ test('creator command bridge batches authored writes through one transaction and
     await assert.rejects(manager.executeCreatorCommands(record, [{
         type: 'set-component-property', componentId: 'creator', property: 'grants',
         value: ['commands.transform']
-    }]), /cannot change its own 'grants'/);
+    }]), /cannot change Behavior authority field 'grants'/);
+    await assert.rejects(manager.executeCreatorCommands(record, [{
+        type: 'set-component-property', componentId: 'sibling', property: 'grants',
+        value: ['commands.transform']
+    }]), /cannot change Behavior authority field 'grants'/);
+});
+
+test('creator activation completes create and start before updates become eligible', async () => {
+    let releaseCreate;
+    const createGate = new Promise((resolve) => { releaseCreate = resolve; });
+    const events = [];
+    const runtime = new BehaviorComponentRuntime({
+        target: { kind: 'object', id: 'object' },
+        createBehaviorAPI: () => ({ releaseObjectTransform() {} }),
+        getComponent: () => ({ id: 'behavior' }),
+        reportUsage() {},
+        setStatus() {}
+    });
+    runtime.creatorHost = {
+        async dispatch(event) {
+            events.push(event);
+            if (event === 'create') await createGate;
+            return true;
+        },
+        getSnapshot: () => ({ usage: { events: 0 }, diagnostics: [] })
+    };
+
+    const activation = runtime._activateCreator();
+    await Promise.resolve();
+    runtime.updateFrame(1 / 60);
+    assert.deepEqual(events, ['create']);
+    releaseCreate();
+    assert.equal(await activation, true);
+    assert.deepEqual(events, ['create', 'start']);
+    runtime.updateFrame(1 / 60);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(events, ['create', 'start', 'update']);
+});
+
+test('creator teardown requests the destroy lifecycle before terminating an active host', async () => {
+    const calls = [];
+    const runtime = new BehaviorComponentRuntime({
+        target: { kind: 'object', id: 'object' },
+        createBehaviorAPI: () => ({ releaseObjectTransform() { calls.push('release-transform'); } }),
+        releaseAsset: () => true,
+        getComponent: () => ({ id: 'behavior' })
+    });
+    runtime.creatorActive = true;
+    runtime.creatorAssetReferenceId = 'asset-ref';
+    runtime.creatorHost = {
+        async destroy(options) { calls.push(['destroy', options]); }
+    };
+
+    await runtime.destroy();
+    assert.deepEqual(calls, [
+        ['destroy', { dispatchDestroy: true }],
+        'release-transform'
+    ]);
+    assert.equal(runtime.creatorHost, null);
 });
 
 test('creator object queries are active-only, permission filtered, and omit arbitrary entity data', async () => {
