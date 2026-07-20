@@ -30,7 +30,8 @@ Tier 2 is the infrastructure the later tiers consume.
 PR #70), the bounded shader/camera-effects Tier 5 landed in PR #85 on
 2026-07-17, Tier 7's compatibility-first rename landed in PR #101, Tier 6
 logic/editor power landed 2026-07-19, and Tier 7 detached multi-object Prefabs
-landed in PR #104. Checked items are implemented in the current source. Unchecked
+landed in PR #104. Tier 7 linked instances, nested Prefabs, and variants were
+completed 2026-07-20. Checked items are implemented in the current source. Unchecked
 items are the remaining roadmap; they must not be inferred from a similarly named
 control.
 The current runtime contracts and ownership model are documented in
@@ -321,18 +322,18 @@ Acceptance criteria:
 
 ### Phase C — Linked Prefab instances and overrides
 
-- [ ] Formalize the existing definition ID as a persistent source identity, add
+- [x] Formalize the existing definition ID as a persistent source identity, add
       definition revisions, and give each placed graph an instance ID plus a
       stable definition-node-to-world-object mapping
-- [ ] Store instance overrides as intentional, property-granular patches rather
+- [x] Store instance overrides as intentional, property-granular patches rather
       than opaque expanded copies; identify structural additions/removals
       separately
-- [ ] Implement **Apply**, **Revert**, and **Unpack**, with permission checks,
+- [x] Implement **Apply**, **Revert**, and **Unpack**, with permission checks,
       conflict diagnostics, and complete undo/redo transactions
-- [ ] Reconcile a definition revision into live and persisted instances without
+- [x] Reconcile a definition revision into live and persisted instances without
       overwriting local overrides, losing unknown component records, or reviving
       intentionally removed children
-- [ ] Define multiplayer authority for definition edits and instance reconciliation
+- [x] Define multiplayer authority for definition edits and instance reconciliation
       before sharing linked updates between users
 
 Acceptance criteria:
@@ -349,13 +350,13 @@ Acceptance criteria:
 
 ### Phase D — Nested Prefabs and variants
 
-- [ ] Allow definitions to contain linked child Prefabs with stable mount points
+- [x] Allow definitions to contain linked child Prefabs with stable mount points
       and explicit transform/reference boundaries
-- [ ] Add Prefab Variants as a base-definition reference plus validated overrides,
+- [x] Add Prefab Variants as a base-definition reference plus validated overrides,
       not a second full copy
-- [ ] Detect direct and indirect definition cycles, bound nesting depth and total
+- [x] Detect direct and indirect definition cycles, bound nesting depth and total
       instantiated objects, and report the exact dependency path
-- [ ] Add dependency inspection, instance provenance, and safe rebase tooling for
+- [x] Add dependency inspection, instance provenance, and safe rebase tooling for
       deleted/replaced nested definitions
 
 Acceptance criteria:

@@ -1175,6 +1175,36 @@ export class WorldInteractions {
         const entities = this.grid.modules.get('core.entities');
         const spaces = this.grid.modules.get('core.spaces');
         const components = this.grid.modules.get('core.components');
+        // A linked Prefab is one source-mapped graph. Duplicating any member
+        // duplicates the complete active instance (plus recorded structural
+        // additions) so the copy can receive a fresh instance ID and a
+        // self-contained node map instead of pointing back into the source.
+        const activeIds = spaces?.api?.getActiveEntityIds?.();
+        const expandedTargets = new Map(targets.map((target) => [target.id, target]));
+        const instanceIds = new Set(targets.map((target) =>
+            target.data?.prefabLink?.instanceId || target.data?.prefabInstance?.instanceId
+        ).filter(Boolean));
+        if (instanceIds.size) {
+            const allEntities = entities?.api?.getAll?.() || [];
+            const structuralAdditionIds = new Set();
+            for (const candidate of allEntities) {
+                if (!instanceIds.has(candidate.data?.prefabInstance?.instanceId)) continue;
+                for (const id of candidate.data.prefabInstance.structural?.addedObjectIds || []) {
+                    structuralAdditionIds.add(id);
+                }
+            }
+            for (const candidate of allEntities) {
+                const instanceId = candidate.data?.prefabLink?.instanceId
+                    || candidate.data?.prefabInstance?.instanceId;
+                if ((instanceId && instanceIds.has(instanceId))
+                    || structuralAdditionIds.has(candidate.id)) {
+                    if (!(activeIds instanceof Set) || activeIds.has(candidate.id)) {
+                        expandedTargets.set(candidate.id, candidate);
+                    }
+                }
+            }
+        }
+        targets = [...expandedTargets.values()];
         // Generated views (module-chip info files) have memory-only bytes;
         // a copy would be a permanently unopenable husk.
         targets = targets.filter((t) => !t.data?.generated && this._canLocally(
@@ -1190,13 +1220,62 @@ export class WorldInteractions {
             plannedIdBySource.set(target.id, plannedId);
         }
 
+        const plannedRecords = targets.map((target) => ({
+            source: target,
+            data: this._cloneData(target, offset, plannedIdBySource)
+        }));
+        const componentIdBySourceId = new Map();
+        for (const { source, data } of plannedRecords) {
+            const sourceComponents = source.data?.components || [];
+            const copiedComponents = data.components || [];
+            for (let index = 0; index < sourceComponents.length; index++) {
+                const oldId = sourceComponents[index]?.id;
+                const nextId = copiedComponents[index]?.id;
+                if (typeof oldId === 'string' && typeof nextId === 'string') {
+                    componentIdBySourceId.set(oldId, nextId);
+                }
+            }
+        }
+        const copiedInstanceId = new Map();
+        for (const { source, data } of plannedRecords) {
+            const sourceInstanceId = source.data?.prefabLink?.instanceId
+                || source.data?.prefabInstance?.instanceId;
+            if (!sourceInstanceId) continue;
+            if (!copiedInstanceId.has(sourceInstanceId)) {
+                copiedInstanceId.set(sourceInstanceId, crypto.randomUUID());
+            }
+            const nextInstanceId = copiedInstanceId.get(sourceInstanceId);
+            if (data.prefabLink) {
+                data.prefabLink.instanceId = nextInstanceId;
+                data.prefabLink.rootObjectId = plannedIdBySource.get(
+                    data.prefabLink.rootObjectId
+                ) || data.prefabLink.rootObjectId;
+            }
+            if (data.prefabInstance) {
+                data.prefabInstance.instanceId = nextInstanceId;
+                data.prefabInstance.rootObjectId = plannedIdBySource.get(
+                    data.prefabInstance.rootObjectId
+                ) || data.prefabInstance.rootObjectId;
+                data.prefabInstance.nodeMap = Object.fromEntries(Object.entries(
+                    data.prefabInstance.nodeMap || {}
+                ).map(([key, id]) => [key, plannedIdBySource.get(id) || id]));
+                data.prefabInstance.componentMap = Object.fromEntries(Object.entries(
+                    data.prefabInstance.componentMap || {}
+                ).map(([key, id]) => [key, componentIdBySourceId.get(id) || id]));
+                if (data.prefabInstance.structural) {
+                    data.prefabInstance.structural.addedObjectIds = (
+                        data.prefabInstance.structural.addedObjectIds || []
+                    ).map((id) => plannedIdBySource.get(id)).filter(Boolean);
+                }
+            }
+        }
+
         const records = [];
-        for (const target of targets) {
-            const data = this._cloneData(target, offset, plannedIdBySource);
-            data.id = plannedIdBySource.get(target.id);
-            const copy = await entities?.api?.spawn?.(target.type, data);
+        for (const { source, data } of plannedRecords) {
+            data.id = plannedIdBySource.get(source.id);
+            const copy = await entities?.api?.spawn?.(source.type, data);
             if (copy) {
-                records.push({ sourceId: target.id, copy });
+                records.push({ sourceId: source.id, copy });
             }
         }
 
@@ -1215,6 +1294,23 @@ export class WorldInteractions {
                 finalIdByPlanned
             );
             if (remapped) components?.api?.reconcileObject?.(copy);
+            const link = copy.data?.prefabLink;
+            if (link) {
+                link.rootObjectId = finalIdByPlanned.get(link.rootObjectId)
+                    || link.rootObjectId;
+            }
+            const instance = copy.data?.prefabInstance;
+            if (instance) {
+                instance.rootObjectId = finalIdByPlanned.get(instance.rootObjectId)
+                    || instance.rootObjectId;
+                instance.nodeMap = Object.fromEntries(Object.entries(instance.nodeMap || {})
+                    .map(([key, id]) => [key, finalIdByPlanned.get(id) || id]));
+                if (instance.structural) {
+                    instance.structural.addedObjectIds = (
+                        instance.structural.addedObjectIds || []
+                    ).map((id) => finalIdByPlanned.get(id) || id);
+                }
+            }
             spaces?.api?.commitEntityTransform?.(copy.id);
         }
         return records.map(({ copy }) => copy);
@@ -1541,6 +1637,73 @@ export class WorldInteractions {
                     }
                 }
             });
+        }
+
+        if (entity.data?.prefabLink?.instanceId || entity.data?.prefabInstance?.instanceId) {
+            const runPrefabAction = async (method, success) => {
+                try {
+                    const api = this.grid.modules.get('core.inventory')?.api;
+                    if (typeof api?.[method] !== 'function') {
+                        throw new Error('Linked Prefab tools are unavailable');
+                    }
+                    const result = await api[method](entity.id);
+                    if (result === false || result === null) return;
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(success, 2800);
+                } catch (error) {
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                        error?.message || 'Could not update linked Prefab', 4000
+                    );
+                }
+            };
+            items.push(
+                { separator: true },
+                {
+                    label: 'Inspect Prefab Overrides',
+                    icon: '⌘',
+                    action: () => {
+                        try {
+                            const status = this.grid.modules.get('core.inventory')?.api
+                                ?.inspectPrefabInstance?.(entity.id);
+                            if (!status) throw new Error('Linked Prefab tools are unavailable');
+                            const structural = status.structural.removedNodeKeys.length
+                                + status.structural.addedObjectIds.length;
+                            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                                `${status.overrides.length} property override${status.overrides.length === 1 ? '' : 's'}` +
+                                ` · ${structural} structural change${structural === 1 ? '' : 's'}`,
+                                4000
+                            );
+                        } catch (error) {
+                            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                                error?.message || 'Could not inspect linked Prefab', 4000
+                            );
+                        }
+                    }
+                },
+                {
+                    label: 'Apply Overrides to Prefab',
+                    icon: '⇧',
+                    disabled: !canModify,
+                    action: () => runPrefabAction(
+                        'applyPrefabOverrides', 'Applied overrides as a new Prefab revision'
+                    )
+                },
+                {
+                    label: 'Revert Prefab Overrides',
+                    icon: '↶',
+                    disabled: !canModify,
+                    action: () => runPrefabAction(
+                        'revertPrefabOverrides', 'Reverted linked Prefab overrides'
+                    )
+                },
+                {
+                    label: 'Unpack Prefab',
+                    icon: '📤',
+                    disabled: !canModify,
+                    action: () => runPrefabAction(
+                        'unpackPrefabInstance', 'Unpacked Prefab into ordinary objects'
+                    )
+                }
+            );
         }
 
         const editItems = [

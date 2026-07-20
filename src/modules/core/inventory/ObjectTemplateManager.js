@@ -4,6 +4,27 @@ import {
     getParentAttachmentComponent,
     resolveAttachmentWorldMatrix
 } from '../components/builtins/ParentAttachmentComponent.js';
+import {
+    PREFAB_LINK_VERSION,
+    PREFAB_MAX_NESTING_DEPTH,
+    PREFAB_MAX_OBJECTS,
+    applyPrefabNodePatches,
+    diffPrefabValues,
+    expandPrefabGraph,
+    normalizeLinkTransform,
+    normalizeNestedPrefab,
+    normalizePrefabPatches,
+    normalizePrefabRevision,
+    normalizePrefabVariant,
+    recordPrefabRevision,
+    setPrefabValueAtPath
+} from './PrefabLinks.js';
+
+export {
+    PREFAB_LINK_VERSION,
+    PREFAB_MAX_NESTING_DEPTH,
+    PREFAB_MAX_OBJECTS
+} from './PrefabLinks.js';
 
 // The durable version-1 store deliberately keeps its historical filename and
 // `templates` payload key so existing profile libraries and blob-GC scans stay
@@ -189,6 +210,35 @@ function regenerateActionIds(value) {
     visit(value);
 }
 
+function stripGeneratedActionIds(value, parentKey = null) {
+    if (Array.isArray(value)) {
+        for (const child of value) stripGeneratedActionIds(child, parentKey);
+        return value;
+    }
+    if (!isPlainObject(value)) return value;
+    if (['actions', 'onEnter', 'onExit'].includes(parentKey)
+        && typeof value.type === 'string' && isPlainObject(value.target)) {
+        delete value.id;
+    }
+    for (const [key, child] of Object.entries(value)) {
+        stripGeneratedActionIds(child, key);
+    }
+    return value;
+}
+
+function rewriteComponentIds(value, resolve) {
+    if (Array.isArray(value)) {
+        for (const child of value) rewriteComponentIds(child, resolve);
+        return value;
+    }
+    if (!isPlainObject(value)) return value;
+    if (typeof value.componentId === 'string' && value.componentId) {
+        value.componentId = resolve(value.componentId);
+    }
+    for (const child of Object.values(value)) rewriteComponentIds(child, resolve);
+    return value;
+}
+
 function setValueAtPath(root, path, value) {
     if (!Array.isArray(path) || !path.length) return false;
     let cursor = root;
@@ -308,11 +358,60 @@ export function normalizeObjectTemplate(raw) {
 
 export const normalizePrefab = normalizeObjectTemplate;
 
+function normalizeRevisionHistory(raw, definitionId) {
+    if (!Array.isArray(raw)) return [];
+    const byRevision = new Map();
+    for (const entry of raw) {
+        const revision = normalizePrefabRevision(entry?.revision, 0);
+        const snapshot = cloneJSON(entry?.snapshot, null);
+        if (!revision || !isPlainObject(snapshot) || snapshot.version !== PREFAB_DEFINITION_VERSION
+            || snapshot.id !== definitionId) continue;
+        delete snapshot.revisionHistory;
+        byRevision.set(revision, { revision, snapshot });
+    }
+    return [...byRevision.values()]
+        .sort((left, right) => left.revision - right.revision)
+        .slice(-20);
+}
+
 export function normalizePrefabDefinition(raw) {
     if (!raw || raw.version !== PREFAB_DEFINITION_VERSION
-        || typeof raw.id !== 'string' || !raw.id
-        || typeof raw.rootNodeId !== 'string' || !raw.rootNodeId
-        || !Array.isArray(raw.nodes) || !raw.nodes.length || raw.nodes.length > 256) return null;
+        || typeof raw.id !== 'string' || !raw.id) return null;
+
+    const variant = normalizePrefabVariant(raw.variant);
+    if (variant) {
+        const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now();
+        return {
+            version: PREFAB_DEFINITION_VERSION,
+            id: raw.id,
+            name: String(raw.name || 'Prefab Variant').trim().slice(0, 160) || 'Prefab Variant',
+            type: typeof raw.type === 'string' && raw.type ? raw.type : 'core:cube',
+            createdAt,
+            updatedAt: Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : createdAt,
+            revision: normalizePrefabRevision(raw.revision, 1),
+            authorPublicKey: typeof raw.authorPublicKey === 'string'
+                ? raw.authorPublicKey.slice(0, 4096)
+                : '',
+            rootNodeId: typeof raw.rootNodeId === 'string' ? raw.rootNodeId : '',
+            nodes: [],
+            internalReferences: [],
+            externalReferences: [],
+            externalTargets: [],
+            excludedObjects: [],
+            nestedPrefabs: [],
+            variant,
+            revisionHistory: normalizeRevisionHistory(raw.revisionHistory, raw.id),
+            preview: {
+                rootType: typeof raw.type === 'string' && raw.type ? raw.type : 'core:cube',
+                objectCount: 0,
+                variant: true
+            }
+        };
+    }
+
+    if (typeof raw.rootNodeId !== 'string' || !raw.rootNodeId
+        || !Array.isArray(raw.nodes) || !raw.nodes.length
+        || raw.nodes.length > PREFAB_MAX_OBJECTS) return null;
 
     const nodes = [];
     const ids = new Set();
@@ -402,6 +501,14 @@ export function normalizePrefabDefinition(raw) {
         ...(Array.isArray(raw.externalTargets) ? raw.externalTargets : []),
         ...externalReferences.map((reference) => reference.objectId)
     ].filter((value) => typeof value === 'string' && value && value !== 'self'))];
+    const nestedPrefabs = [];
+    const nestedIds = new Set();
+    for (const candidate of Array.isArray(raw.nestedPrefabs) ? raw.nestedPrefabs : []) {
+        const nested = normalizeNestedPrefab(candidate, ids);
+        if (!nested || nestedIds.has(nested.id)) return null;
+        nestedIds.add(nested.id);
+        nestedPrefabs.push(nested);
+    }
     return {
         version: PREFAB_DEFINITION_VERSION,
         id: raw.id,
@@ -410,6 +517,10 @@ export function normalizePrefabDefinition(raw) {
         type: root.type,
         createdAt,
         updatedAt,
+        revision: normalizePrefabRevision(raw.revision, 1),
+        authorPublicKey: typeof raw.authorPublicKey === 'string'
+            ? raw.authorPublicKey.slice(0, 4096)
+            : '',
         rootNodeId: raw.rootNodeId,
         nodes,
         internalReferences,
@@ -423,16 +534,24 @@ export function normalizePrefabDefinition(raw) {
                     reason: String(item.reason || 'Excluded from capture')
                 }))
             : [],
+        nestedPrefabs,
+        revisionHistory: normalizeRevisionHistory(raw.revisionHistory, raw.id),
         preview: {
             rootType: root.type,
-            objectCount: nodes.length
+            objectCount: nodes.length,
+            dependencyCount: nestedPrefabs.length,
+            nestingDepth: nestedPrefabs.length ? 1 : 0
         }
     };
 }
 
-function legacyProjection(definition) {
+function legacyProjection(definition, resolveDefinition = null) {
     if (definition?.version !== PREFAB_DEFINITION_VERSION) {
         return normalizeObjectTemplate(definition);
+    }
+    if (definition.variant && typeof resolveDefinition === 'function') {
+        const resolved = resolveDefinition(definition.id);
+        if (resolved) definition = resolved;
     }
     const root = definition.nodes.find((node) => node.id === definition.rootNodeId);
     if (!root) return null;
@@ -537,7 +656,10 @@ export class ObjectTemplateManager {
         const payload = {
             version: OBJECT_TEMPLATE_STORE_VERSION,
             templates: hasRichDefinitions
-                ? snapshot.map(legacyProjection).filter(Boolean)
+                ? snapshot.map((prefab) => legacyProjection(
+                    prefab,
+                    (id) => this._expandDefinition(this.get(id))
+                )).filter(Boolean)
                 : snapshot
         };
         if (hasRichDefinitions) {
@@ -559,15 +681,93 @@ export class ObjectTemplateManager {
     }
 
     list() {
-        return this.templates.map((template) => cloneJSON(template));
+        return this.templates.map((template) => {
+            const copy = cloneJSON(template);
+            if (template.version !== PREFAB_DEFINITION_VERSION) return copy;
+            const report = this.inspectDependencies(template.id);
+            copy.preview = {
+                rootType: copy.type,
+                objectCount: report?.objectCount || copy.preview?.objectCount || 0,
+                dependencyCount: Math.max(0, (report?.dependencies?.length || 1) - 1),
+                nestingDepth: report?.nestingDepth || 0,
+                error: report?.error || null,
+                variant: !!copy.variant
+            };
+            return copy;
+        });
     }
 
     listLegacyProjections() {
-        return this.templates.map(legacyProjection).filter(Boolean);
+        return this.templates.map((prefab) => legacyProjection(
+            prefab,
+            (id) => this._expandDefinition(this.get(id))
+        )).filter(Boolean);
     }
 
     get(id) {
         return this.templates.find((template) => template.id === id) || null;
+    }
+
+    _expandDefinition(definition, options = {}) {
+        if (!definition) return null;
+        return expandPrefabGraph(definition, (id) => this.get(id), options);
+    }
+
+    _promoteLegacyDefinition(template) {
+        if (template?.version === PREFAB_DEFINITION_VERSION) return template;
+        const data = cloneJSON(template?.data, {});
+        const rotation = vectorRecord(data.rotation, { x: 0, y: 0, z: 0 });
+        const scale = vectorRecord(data.scale, { x: 1, y: 1, z: 1 });
+        delete data.rotation;
+        delete data.scale;
+        const externalReferences = [];
+        rewriteObjectReferences(data.components, (objectId, path) => {
+            externalReferences.push({
+                objectId,
+                nodeId: 'node-1',
+                path: ['nodes', 'node-1', 'data', ...path],
+                policy: 'preserve'
+            });
+            return objectId;
+        }, { path: ['components'] });
+        return normalizePrefabDefinition({
+            version: PREFAB_DEFINITION_VERSION,
+            id: template.id,
+            name: template.name,
+            type: template.type,
+            createdAt: template.createdAt,
+            updatedAt: template.updatedAt,
+            revision: 1,
+            authorPublicKey: this.grid.modules.get('core.users')?.api
+                ?.getCurrentUser?.()?.publicKey || '',
+            rootNodeId: 'node-1',
+            nodes: [{
+                id: 'node-1',
+                type: template.type,
+                parentNodeId: null,
+                transform: {
+                    position: { x: 0, y: 0, z: 0 },
+                    rotation,
+                    scale
+                },
+                data
+            }],
+            internalReferences: [],
+            externalReferences,
+            externalTargets: template.externalTargets || []
+        });
+    }
+
+    _currentPublicKey() {
+        return this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || '';
+    }
+
+    _assertDefinitionAuthority(definition) {
+        const current = this._currentPublicKey();
+        if (definition?.authorPublicKey && definition.authorPublicKey !== current) {
+            throw new Error('Only the Prefab definition owner can revise it');
+        }
+        if (!definition.authorPublicKey) definition.authorPublicKey = current;
     }
 
     canCapture(entity) {
@@ -589,6 +789,189 @@ export class ObjectTemplateManager {
         this.templates.unshift(template);
         await this._changed();
         return cloneJSON(template);
+    }
+
+    async createVariant(baseDefinitionId, name, overrides = []) {
+        let base = this.get(baseDefinitionId);
+        if (!base) throw new Error('The base Prefab is no longer available');
+        if (base.version !== PREFAB_DEFINITION_VERSION) {
+            const promoted = this._promoteLegacyDefinition(base);
+            this.templates[this.templates.indexOf(base)] = promoted;
+            base = promoted;
+        }
+        const cleanName = String(name || `${base.name} Variant`).trim().slice(0, 160);
+        const patches = normalizePrefabPatches(overrides);
+        const effective = this._expandDefinition(base);
+        applyPrefabNodePatches(cloneJSON(effective.nodes, []), patches);
+        const now = Date.now();
+        const variant = normalizePrefabDefinition({
+            version: PREFAB_DEFINITION_VERSION,
+            id: freshId('prefab-variant'),
+            name: cleanName || 'Prefab Variant',
+            type: effective.type,
+            createdAt: now,
+            updatedAt: now,
+            revision: 1,
+            authorPublicKey: this._currentPublicKey(),
+            rootNodeId: effective.rootNodeId,
+            variant: {
+                baseDefinitionId: base.id,
+                baseRevision: base.revision,
+                overrides: patches
+            }
+        });
+        this.templates.unshift(variant);
+        await this._changed();
+        return cloneJSON(variant);
+    }
+
+    async addNestedPrefab(definitionId, childDefinitionId, mountNodeId, options = {}) {
+        let definition = this.get(definitionId);
+        let child = this.get(childDefinitionId);
+        if (!definition || !child) throw new Error('The Prefab dependency is no longer available');
+        if (definition.variant) {
+            throw new Error('Add nested Prefabs to the base definition or create a new base Prefab');
+        }
+        if (definition.version !== PREFAB_DEFINITION_VERSION) {
+            const promoted = this._promoteLegacyDefinition(definition);
+            this.templates[this.templates.indexOf(definition)] = promoted;
+            definition = promoted;
+        }
+        if (child.version !== PREFAB_DEFINITION_VERSION) {
+            const promoted = this._promoteLegacyDefinition(child);
+            this.templates[this.templates.indexOf(child)] = promoted;
+            child = promoted;
+        }
+        this._assertDefinitionAuthority(definition);
+        if (!definition.nodes.some((node) => node.id === mountNodeId)) {
+            throw new Error(`Prefab mount node '${mountNodeId}' does not exist`);
+        }
+        const mount = normalizeNestedPrefab({
+            id: options.id || freshId('mount'),
+            definitionId: child.id,
+            definitionRevision: child.revision,
+            mountNodeId,
+            transform: normalizeLinkTransform(options.transform),
+            overrides: options.overrides
+        }, new Set(definition.nodes.map((node) => node.id)));
+        if (!mount) throw new Error('The nested Prefab mount is invalid');
+        if (definition.nestedPrefabs.some((candidate) => candidate.id === mount.id)) {
+            throw new Error(`Prefab mount '${mount.id}' already exists`);
+        }
+        const before = cloneJSON(definition);
+        const definitionIndex = this.templates.indexOf(definition);
+        recordPrefabRevision(definition);
+        definition.nestedPrefabs.push(mount);
+        try {
+            this._expandDefinition(definition);
+        } catch (error) {
+            this.templates[definitionIndex] = normalizePrefabDefinition(before);
+            throw error;
+        }
+        await this._changed();
+        await this.reconcileDefinitionInstances(definition.id);
+        return cloneJSON(mount);
+    }
+
+    async removeNestedPrefab(definitionId, mountId) {
+        const definition = this.get(definitionId);
+        if (!definition || definition.variant) return false;
+        this._assertDefinitionAuthority(definition);
+        const index = definition.nestedPrefabs.findIndex((mount) => mount.id === mountId);
+        if (index < 0) return false;
+        recordPrefabRevision(definition);
+        definition.nestedPrefabs.splice(index, 1);
+        await this._changed();
+        await this.reconcileDefinitionInstances(definition.id);
+        return true;
+    }
+
+    inspectDependencies(definitionId) {
+        const root = this.get(definitionId);
+        if (!root) return null;
+        const direct = [];
+        const visited = new Set();
+        const path = [];
+        const visit = (definition, stack = []) => {
+            if (stack.includes(definition.id)) {
+                throw new Error(`Prefab dependency cycle: ${[...stack, definition.id].join(' -> ')}`);
+            }
+            if (visited.has(definition.id)) return;
+            visited.add(definition.id);
+            path.push({
+                definitionId: definition.id,
+                name: definition.name,
+                revision: normalizePrefabRevision(definition.revision, 1),
+                variant: !!definition.variant
+            });
+            const dependencies = [];
+            if (definition.variant) dependencies.push({
+                kind: 'variant-base',
+                definitionId: definition.variant.baseDefinitionId,
+                revision: definition.variant.baseRevision
+            });
+            for (const nested of definition.nestedPrefabs || []) dependencies.push({
+                kind: 'nested',
+                mountId: nested.id,
+                mountNodeId: nested.mountNodeId,
+                definitionId: nested.definitionId,
+                revision: nested.definitionRevision
+            });
+            if (definition.id === root.id) direct.push(...dependencies);
+            for (const dependency of dependencies) {
+                const childDefinition = this.get(dependency.definitionId);
+                if (!childDefinition) {
+                    path.push({
+                        definitionId: dependency.definitionId,
+                        missing: true,
+                        via: dependency.kind
+                    });
+                    continue;
+                }
+                visit(childDefinition, [...stack, definition.id]);
+            }
+        };
+        let graph = null;
+        let error = null;
+        try {
+            visit(root);
+            graph = this._expandDefinition(root);
+        } catch (caught) {
+            error = caught?.message || String(caught);
+        }
+        return {
+            definitionId: root.id,
+            revision: normalizePrefabRevision(root.revision, 1),
+            direct,
+            dependencies: path,
+            objectCount: graph?.nodes.length || 0,
+            nestingDepth: graph?.preview?.nestingDepth || 0,
+            error
+        };
+    }
+
+    async reviseDefinition(definitionId, patches = []) {
+        let definition = this.get(definitionId);
+        if (!definition) throw new Error('That Prefab is no longer available');
+        if (definition.version !== PREFAB_DEFINITION_VERSION) {
+            const promoted = this._promoteLegacyDefinition(definition);
+            this.templates[this.templates.indexOf(definition)] = promoted;
+            definition = promoted;
+        }
+        this._assertDefinitionAuthority(definition);
+        const normalized = normalizePrefabPatches(patches);
+        if (!normalized.length) return false;
+        const effective = this._expandDefinition(definition);
+        applyPrefabNodePatches(cloneJSON(effective.nodes, []), normalized);
+        recordPrefabRevision(definition);
+        if (definition.variant) {
+            definition.variant.overrides.push(...normalized);
+        } else {
+            applyPrefabNodePatches(definition.nodes, normalized);
+        }
+        await this._changed();
+        await this.reconcileDefinitionInstances(definition.id);
+        return true;
     }
 
     _captureDefinition(rootEntity, name = null) {
@@ -746,6 +1129,8 @@ export class ObjectTemplateManager {
             type: rootEntity.type,
             createdAt: now,
             updatedAt: now,
+            revision: 1,
+            authorPublicKey: this._currentPublicKey(),
             rootNodeId: 'node-1',
             nodes,
             internalReferences,
@@ -764,9 +1149,72 @@ export class ObjectTemplateManager {
         return true;
     }
 
+    _definitionDependents(id) {
+        return this.templates.filter((definition) =>
+            definition?.id !== id && (
+                definition?.variant?.baseDefinitionId === id
+                || definition?.nestedPrefabs?.some?.((mount) => mount.definitionId === id)
+            ));
+    }
+
+    async rebaseDependency(definitionId, fromDefinitionId, toDefinitionId) {
+        const definition = this.get(definitionId);
+        let replacement = this.get(toDefinitionId);
+        if (!definition || !replacement) {
+            throw new Error('The Prefab dependency or replacement is unavailable');
+        }
+        this._assertDefinitionAuthority(definition);
+        if (replacement.version !== PREFAB_DEFINITION_VERSION) {
+            const promoted = this._promoteLegacyDefinition(replacement);
+            this.templates[this.templates.indexOf(replacement)] = promoted;
+            replacement = promoted;
+        }
+        const before = cloneJSON(definition);
+        const definitionIndex = this.templates.indexOf(definition);
+        let changed = false;
+        recordPrefabRevision(definition);
+        if (definition.variant?.baseDefinitionId === fromDefinitionId) {
+            definition.variant.baseDefinitionId = replacement.id;
+            definition.variant.baseRevision = replacement.revision;
+            changed = true;
+        }
+        for (const mount of definition.nestedPrefabs || []) {
+            if (mount.definitionId !== fromDefinitionId) continue;
+            mount.definitionId = replacement.id;
+            mount.definitionRevision = replacement.revision;
+            changed = true;
+        }
+        if (!changed) {
+            this.templates[definitionIndex] = normalizePrefabDefinition(before);
+            return false;
+        }
+        try {
+            this._expandDefinition(definition);
+        } catch (error) {
+            this.templates[definitionIndex] = normalizePrefabDefinition(before);
+            throw new Error(`Cannot rebase Prefab dependency: ${error?.message || error}`);
+        }
+        await this._changed();
+        await this.reconcileDefinitionInstances(definition.id);
+        return true;
+    }
+
     async remove(id) {
         const index = this.templates.findIndex((template) => template.id === id);
         if (index < 0) return false;
+        const dependents = this._definitionDependents(id);
+        if (dependents.length) {
+            throw new Error(
+                `Rebase ${dependents.length} dependent Prefab${dependents.length === 1 ? '' : 's'} before deleting this definition`
+            );
+        }
+        const liveInstances = (this.grid.modules.get('core.entities')?.api?.getAll?.() || [])
+            .filter((entity) => entity.data?.prefabInstance?.definitionId === id);
+        if (liveInstances.length) {
+            throw new Error(
+                `Unpack or delete ${liveInstances.length} linked instance${liveInstances.length === 1 ? '' : 's'} before deleting this definition`
+            );
+        }
         this.templates.splice(index, 1);
         await this._changed();
         return true;
@@ -778,8 +1226,14 @@ export class ObjectTemplateManager {
     }
 
     async instantiate(id, position = null, options = {}) {
-        const template = this.get(id);
+        let template = this.get(id);
         if (!template) throw new Error('That Prefab is no longer available');
+        if (options?.linked === true && template.version !== PREFAB_DEFINITION_VERSION) {
+            const promoted = this._promoteLegacyDefinition(template);
+            this.templates[this.templates.indexOf(template)] = promoted;
+            template = promoted;
+            await this._changed();
+        }
         if (template.version === PREFAB_DEFINITION_VERSION) {
             return await this._instantiateDefinition(template, position, options);
         }
@@ -811,7 +1265,15 @@ export class ObjectTemplateManager {
         return entity;
     }
 
+    async instantiateLinked(id, position = null, options = {}) {
+        return await this.instantiate(id, position, { ...options, linked: true });
+    }
+
     async _instantiateDefinition(definition, position = null, options = {}) {
+        const sourceDefinition = definition;
+        definition = options.expandedDefinition || this._expandDefinition(definition, {
+            sourceRevisions: options.sourceRevisions || null
+        });
         const entities = this.grid.modules.get('core.entities')?.api;
         const installedTypes = new Set(entities?.getTypes?.() || []);
         const missingTypes = [...new Set(definition.nodes
@@ -838,10 +1300,21 @@ export class ObjectTemplateManager {
         const resolutions = isPlainObject(options.externalResolutions)
             ? options.externalResolutions
             : {};
+        const requestedNodeMap = isPlainObject(options.nodeMap) ? options.nodeMap : {};
         const worldIdByNodeId = new Map(definition.nodes.map((node) => [
-            node.id, freshId('entity')
+            node.id,
+            typeof requestedNodeMap[node.sourceKey] === 'string' && requestedNodeMap[node.sourceKey]
+                ? requestedNodeMap[node.sourceKey]
+                : freshId('entity')
         ]));
+        const instanceId = options.linked === true
+            ? options.instanceId || freshId('prefab-instance')
+            : null;
+        const rootObjectId = worldIdByNodeId.get(definition.rootNodeId);
         const componentIdByNodeId = new Map();
+        const componentMap = isPlainObject(options.componentMap)
+            ? cloneJSON(options.componentMap, {})
+            : {};
         for (const node of definition.nodes) {
             const byOld = new Map();
             const byIndex = [];
@@ -850,10 +1323,19 @@ export class ObjectTemplateManager {
                     byIndex.push(null);
                     continue;
                 }
-                const nextId = freshId('component');
+                const sourceComponentId = typeof component?.id === 'string' && component.id
+                    ? component.id
+                    : null;
+                const componentKey = sourceComponentId
+                    ? `${node.sourceKey}:${sourceComponentId}`
+                    : null;
+                const nextId = componentKey && typeof componentMap[componentKey] === 'string'
+                    ? componentMap[componentKey]
+                    : freshId('component');
                 byIndex.push(nextId);
-                if (typeof component?.id === 'string' && component.id) {
-                    if (!byOld.has(component.id)) byOld.set(component.id, nextId);
+                if (sourceComponentId) {
+                    if (!byOld.has(sourceComponentId)) byOld.set(sourceComponentId, nextId);
+                    if (instanceId) componentMap[componentKey] = nextId;
                 }
             }
             componentIdByNodeId.set(node.id, { byOld, byIndex });
@@ -863,9 +1345,26 @@ export class ObjectTemplateManager {
         );
         const worldMatrixByNodeId = new Map();
         const records = [];
+        const overridesByNode = new Map();
+        for (const override of Array.isArray(options.instanceOverrides)
+            ? options.instanceOverrides
+            : []) {
+            if (typeof override?.nodeId !== 'string' || !Array.isArray(override.path)) continue;
+            if (!overridesByNode.has(override.nodeId)) overridesByNode.set(override.nodeId, []);
+            overridesByNode.get(override.nodeId).push(override);
+        }
         for (const node of definition.nodes) {
             const data = cloneJSON(node.data, {});
             stripStaleCapabilities(data);
+            for (const override of overridesByNode.get(node.sourceKey) || []) {
+                const path = override.path[0] === 'data'
+                    ? override.path.slice(1)
+                    : override.path;
+                if (!path.length) continue;
+                setPrefabValueAtPath(data, path, override.value, {
+                    remove: override.remove === true
+                });
+            }
             const components = Array.isArray(data.components) ? data.components : [];
             const componentIds = componentIdByNodeId.get(node.id);
             for (let index = 0; index < components.length; index++) {
@@ -962,6 +1461,45 @@ export class ObjectTemplateManager {
             data.position = worldTransform.position;
             data.rotation = worldTransform.rotation;
             data.scale = worldTransform.scale;
+            if (instanceId) {
+                const provenance = node.provenance || {
+                    definitionId: sourceDefinition.id,
+                    definitionRevision: sourceDefinition.revision,
+                    nodeId: node.id,
+                    mountPath: []
+                };
+                data.prefabLink = {
+                    version: PREFAB_LINK_VERSION,
+                    instanceId,
+                    rootDefinitionId: sourceDefinition.id,
+                    rootObjectId,
+                    definitionId: provenance.definitionId,
+                    definitionRevision: provenance.definitionRevision,
+                    nodeId: provenance.nodeId,
+                    nodeKey: node.sourceKey,
+                    mountPath: cloneJSON(provenance.mountPath, [])
+                };
+                if (node.id === definition.rootNodeId) {
+                    data.prefabInstance = {
+                        version: PREFAB_LINK_VERSION,
+                        instanceId,
+                        definitionId: sourceDefinition.id,
+                        definitionRevision: normalizePrefabRevision(sourceDefinition.revision, 1),
+                        rootObjectId,
+                        nodeMap: Object.fromEntries(definition.nodes.map((candidate) => [
+                            candidate.sourceKey,
+                            worldIdByNodeId.get(candidate.id)
+                        ])),
+                        componentMap,
+                        sourceRevisions: cloneJSON(definition.sourceRevisions, {}),
+                        overrides: cloneJSON(options.instanceOverrides, []),
+                        structural: cloneJSON(options.structural, {
+                            removedNodeKeys: [],
+                            addedObjectIds: []
+                        })
+                    };
+                }
+            }
             if (node.parentNodeId) {
                 const attachment = components.find((component) =>
                     component?.type === 'parent-attachment');
@@ -980,11 +1518,27 @@ export class ObjectTemplateManager {
             records.push({ type: node.type, data: prepared, nodeId: node.id });
         }
 
+        if (options.returnRecords === true) {
+            return {
+                records,
+                expandedDefinition: definition,
+                instanceId,
+                rootObjectId,
+                nodeMap: Object.fromEntries(definition.nodes.map((node) => [
+                    node.sourceKey, worldIdByNodeId.get(node.id)
+                ])),
+                componentMap
+            };
+        }
+
         const ui = this.grid.modules.get('core.ui')?.api;
         if (!ui?.spawnEntityGraphFromData) {
             throw new Error('This Grid build cannot place multi-object Prefabs');
         }
-        const spawned = await ui.spawnEntityGraphFromData(records, 'place prefab');
+        const spawned = await ui.spawnEntityGraphFromData(
+            records,
+            options.historyLabel || 'place prefab'
+        );
         const rootIndex = definition.nodes.findIndex((node) => node.id === definition.rootNodeId);
         const root = spawned?.[rootIndex] || null;
         if (externalPolicy !== 'clear') {
@@ -998,6 +1552,527 @@ export class ObjectTemplateManager {
             }, root);
         }
         return root;
+    }
+
+    _findInstanceRoot(instanceOrEntityId) {
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const direct = entities?.get?.(instanceOrEntityId);
+        if (direct?.data?.prefabInstance?.version === PREFAB_LINK_VERSION) return direct;
+        const instanceId = direct?.data?.prefabLink?.instanceId || instanceOrEntityId;
+        const rootObjectId = direct?.data?.prefabLink?.rootObjectId;
+        const byRootId = rootObjectId ? entities?.get?.(rootObjectId) : null;
+        if (byRootId?.data?.prefabInstance?.instanceId === instanceId) return byRootId;
+        return (entities?.getAll?.() || []).find((entity) =>
+            entity.data?.prefabInstance?.version === PREFAB_LINK_VERSION
+            && entity.data.prefabInstance.instanceId === instanceId) || null;
+    }
+
+    _instanceContext(instanceOrEntityId) {
+        const root = this._findInstanceRoot(instanceOrEntityId);
+        const instance = root?.data?.prefabInstance;
+        if (!root || !instance) throw new Error('That object is not a linked Prefab instance');
+        const definition = this.get(instance.definitionId);
+        if (!definition) throw new Error(`Prefab definition '${instance.definitionId}' is unavailable`);
+        const oldGraph = this._expandDefinition(definition, {
+            sourceRevisions: instance.sourceRevisions || {
+                [definition.id]: instance.definitionRevision
+            }
+        });
+        return { root, instance, definition, oldGraph };
+    }
+
+    _canonicalInstanceData(entity, node, graph, instance) {
+        const data = sanitizeEntityData(entity, { includeTransform: false });
+        delete data.prefabLink;
+        delete data.prefabInstance;
+        const nodeMap = instance.nodeMap || {};
+        const worldToNodeId = new Map();
+        const graphByKey = new Map(graph.nodes.map((candidate) => [candidate.sourceKey, candidate]));
+        for (const [key, worldId] of Object.entries(nodeMap)) {
+            const mapped = graphByKey.get(key);
+            if (mapped && typeof worldId === 'string') worldToNodeId.set(worldId, mapped.id);
+        }
+        const componentToSource = new Map();
+        const componentMap = instance.componentMap || {};
+        for (const candidate of graph.nodes) {
+            for (const component of candidate.data?.components || []) {
+                if (typeof component?.id !== 'string' || !component.id) continue;
+                const liveId = componentMap[`${candidate.sourceKey}:${component.id}`];
+                if (typeof liveId === 'string') {
+                    componentToSource.set(liveId, component.id);
+                }
+            }
+        }
+        for (const component of data.components || []) {
+            if (componentToSource.has(component?.id)) component.id = componentToSource.get(component.id);
+        }
+        rewriteComponentIds(data.components, (id) => componentToSource.get(id) || id);
+        const resolveObject = (id) => worldToNodeId.get(id) || id;
+        rewriteObjectReferences(data.components, resolveObject, { path: ['components'] });
+        rewriteSchemaObjectReferences(
+            data.components,
+            referenceFieldNames(this.grid.modules.get('core.components')?.api),
+            resolveObject,
+            ['components']
+        );
+        stripGeneratedActionIds(data.components);
+        return data;
+    }
+
+    inspectInstance(instanceOrEntityId) {
+        const context = this._instanceContext(instanceOrEntityId);
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const overrides = [];
+        for (const node of context.oldGraph.nodes) {
+            const worldId = context.instance.nodeMap?.[node.sourceKey];
+            const entity = worldId ? entities?.get?.(worldId) : null;
+            if (!entity) continue;
+            const expected = cloneJSON(node.data, {});
+            stripGeneratedActionIds(expected.components);
+            const actual = this._canonicalInstanceData(
+                entity,
+                node,
+                context.oldGraph,
+                context.instance
+            );
+            for (const patch of diffPrefabValues(expected, actual, ['data'])) {
+                overrides.push({ nodeId: node.sourceKey, ...patch });
+            }
+        }
+        const expectedKeys = new Set(context.oldGraph.nodes.map((node) => node.sourceKey));
+        const removedNodeKeys = Object.keys(context.instance.nodeMap || {}).filter((key) =>
+            expectedKeys.has(key) && !entities?.get?.(context.instance.nodeMap[key]));
+        const mappedIds = new Set(Object.values(context.instance.nodeMap || {}));
+        const addedObjectIds = [];
+        for (const entity of entities?.getAll?.() || []) {
+            if (mappedIds.has(entity.id)) continue;
+            const attachment = getParentAttachmentComponent(entity);
+            const parentId = String(attachment?.properties?.parentObjectId || '');
+            if (entity.data?.prefabLink?.instanceId === context.instance.instanceId
+                || mappedIds.has(parentId)) addedObjectIds.push(entity.id);
+        }
+        return {
+            instanceId: context.instance.instanceId,
+            rootObjectId: context.root.id,
+            definitionId: context.definition.id,
+            definitionRevision: normalizePrefabRevision(context.definition.revision, 1),
+            instanceRevision: normalizePrefabRevision(context.instance.definitionRevision, 1),
+            overrides,
+            structural: {
+                removedNodeKeys: [...new Set(removedNodeKeys)],
+                addedObjectIds: [...new Set(addedObjectIds)]
+            },
+            provenance: context.oldGraph.nodes.map((node) => ({
+                nodeKey: node.sourceKey,
+                worldObjectId: context.instance.nodeMap?.[node.sourceKey] || null,
+                ...cloneJSON(node.provenance, {})
+            }))
+        };
+    }
+
+    captureInstanceOverrides(instanceOrEntityId) {
+        const status = this.inspectInstance(instanceOrEntityId);
+        const root = this._findInstanceRoot(instanceOrEntityId);
+        root.data.prefabInstance.overrides = cloneJSON(status.overrides, []);
+        root.data.prefabInstance.structural = cloneJSON(status.structural, {});
+        this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(root.id, {
+            propertyOverrides: {
+                prefabInstance: cloneJSON(root.data.prefabInstance)
+            }
+        });
+        return status;
+    }
+
+    _assertInstanceAuthority(context, extraIds = [], {
+        requireDelete = true,
+        requireSpawn = true
+    } = {}) {
+        const permissions = this.grid.modules.get('core.permissions')?.api;
+        if (!permissions?.can) return;
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const layerId = spaces?.getActiveLayer?.() ?? 0;
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const ids = new Set([
+            ...Object.values(context.instance.nodeMap || {}),
+            ...extraIds
+        ]);
+        for (const id of ids) {
+            const entity = entities?.get?.(id);
+            if (!entity) continue;
+            const args = {
+                layerId,
+                targetOwnerId: entity.data?.owner,
+                targetAccess: entity.data?.mutationAccess
+            };
+            if (!permissions.can('entity:modify', args)) {
+                throw new Error('You do not have permission to modify this Prefab instance');
+            }
+            if (requireDelete && !permissions.can('entity:delete', args)) {
+                throw new Error('You do not have permission to reconcile this Prefab instance');
+            }
+        }
+        if (requireSpawn && !permissions.can('entity:spawn', { layerId })) {
+            throw new Error('You do not have permission to reconcile this Prefab instance');
+        }
+    }
+
+    _snapshotEntityRecord(entity) {
+        const data = cloneJSON(entity.data, {});
+        data.id = entity.id;
+        data.position = vectorRecord(entity.position, { x: 0, y: 0, z: 0 });
+        data.rotation = vectorRecord(entity.rotation, { x: 0, y: 0, z: 0 });
+        data.scale = vectorRecord(entity.scale, { x: 1, y: 1, z: 1 });
+        return { type: entity.type, data };
+    }
+
+    async _replaceRecordsAtomic(removeIds, records, rollbackRecords = null) {
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const components = this.grid.modules.get('core.components')?.api;
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const fallback = rollbackRecords || [...new Set(removeIds)]
+            .map((id) => entities?.get?.(id))
+            .filter(Boolean)
+            .map((entity) => this._snapshotEntityRecord(entity));
+        for (const id of [...new Set(removeIds)].reverse()) {
+            entities?.remove?.(id, { reason: 'prefab-reconcile' });
+        }
+        const spawned = [];
+        try {
+            for (const record of records) {
+                const entity = await entities?.spawn?.(record.type, cloneJSON(record.data, {}), {
+                    requiredId: record.data.id,
+                    deferComponentRuntime: true
+                });
+                if (!entity) throw new Error(`Could not create '${record.type}'`);
+                spawned.push(entity);
+            }
+            for (const entity of spawned) {
+                delete entity._deferComponentRuntime;
+                components?.attachObject?.(entity);
+                spaces?.commitEntityTransform?.(entity.id, { components: true });
+            }
+            return spawned;
+        } catch (error) {
+            for (const entity of [...spawned].reverse()) {
+                delete entity._deferComponentRuntime;
+                entities?.remove?.(entity.id, { reason: 'prefab-reconcile-rollback' });
+            }
+            const restored = [];
+            for (const record of fallback) {
+                const entity = await entities?.spawn?.(record.type, cloneJSON(record.data, {}), {
+                    requiredId: record.data.id,
+                    deferComponentRuntime: true
+                });
+                if (entity) restored.push(entity);
+            }
+            for (const entity of restored) {
+                delete entity._deferComponentRuntime;
+                components?.attachObject?.(entity);
+            }
+            throw new Error(`Could not reconcile Prefab atomically: ${error?.message || error}`);
+        }
+    }
+
+    async reconcileInstance(instanceOrEntityId, options = {}) {
+        const context = this._instanceContext(instanceOrEntityId);
+        const status = options.status || this.inspectInstance(instanceOrEntityId);
+        const overrides = Array.isArray(options.overrides) ? options.overrides : status.overrides;
+        const structural = isPlainObject(options.structural) ? options.structural : status.structural;
+        this._assertInstanceAuthority(context, structural.addedObjectIds || []);
+        const currentGraph = this._expandDefinition(context.definition);
+        const removedKeys = new Set(structural.removedNodeKeys || []);
+        const removedNodeIds = new Set();
+        for (const node of currentGraph.nodes) {
+            if (removedKeys.has(node.sourceKey) || removedNodeIds.has(node.parentNodeId)) {
+                removedNodeIds.add(node.id);
+            }
+        }
+        if (removedNodeIds.has(currentGraph.rootNodeId)) {
+            throw new Error('A linked Prefab root cannot be structurally removed; use Unpack or delete');
+        }
+        if (removedNodeIds.size) {
+            currentGraph.nodes = currentGraph.nodes.filter((node) => !removedNodeIds.has(node.id));
+            currentGraph.internalReferences = currentGraph.internalReferences.filter((reference) =>
+                !removedNodeIds.has(reference.nodeId));
+            currentGraph.externalReferences = currentGraph.externalReferences.filter((reference) =>
+                !removedNodeIds.has(reference.nodeId));
+        }
+        const built = await this._instantiateDefinition(context.definition, {
+            x: context.root.position.x,
+            y: context.root.position.y,
+            z: context.root.position.z
+        }, {
+            linked: true,
+            expandedDefinition: currentGraph,
+            instanceId: context.instance.instanceId,
+            nodeMap: context.instance.nodeMap,
+            componentMap: context.instance.componentMap,
+            instanceOverrides: overrides,
+            structural,
+            returnRecords: true
+        });
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const oldIds = new Set(Object.values(context.instance.nodeMap || {}));
+        if (options.removeAdded === true) {
+            for (const id of structural.addedObjectIds || []) oldIds.add(id);
+        }
+        const beforeRecords = [...oldIds]
+            .map((id) => entities?.get?.(id))
+            .filter(Boolean)
+            .map((entity) => this._snapshotEntityRecord(entity));
+        for (const record of built.records) {
+            const existing = entities?.get?.(record.data.id);
+            if (existing?.data?.owner) record.data.owner = existing.data.owner;
+        }
+        const spawned = await this._replaceRecordsAtomic([...oldIds], built.records, beforeRecords);
+        if (options.registerUndo === true) {
+            const afterRecords = built.records.map((record) => cloneJSON(record));
+            const afterIds = afterRecords.map((record) => record.data.id);
+            this.grid.modules.get('core.ui')?.api?.registerUndo?.({
+                label: options.historyLabel || 'reconcile prefab',
+                undo: () => this._replaceRecordsAtomic(afterIds, beforeRecords, afterRecords),
+                redo: () => this._replaceRecordsAtomic(
+                    beforeRecords.map((record) => record.data.id),
+                    afterRecords,
+                    beforeRecords
+                )
+            });
+        }
+        return spawned.find((entity) => entity.id === built.rootObjectId) || spawned[0] || null;
+    }
+
+    async reconcileDefinitionInstances(definitionId, options = {}) {
+        const startedAt = Date.now();
+        const roots = (this.grid.modules.get('core.entities')?.api?.getAll?.() || [])
+            .filter((entity) => entity.data?.prefabInstance?.version === PREFAB_LINK_VERSION)
+            .filter((entity) => entity.data.prefabInstance.definitionId === definitionId
+                || Object.prototype.hasOwnProperty.call(
+                    entity.data.prefabInstance.sourceRevisions || {}, definitionId
+                ));
+        const results = [];
+        let failedCount = 0;
+        for (const root of roots) {
+            try {
+                results.push(await this.reconcileInstance(root.id, {
+                    overrides: options.overridesByInstance?.get?.(
+                        root.data.prefabInstance.instanceId
+                    ),
+                    historyLabel: 'reconcile prefab definition'
+                }));
+            } catch (error) {
+                failedCount += 1;
+                this.grid.modules.emit('prefab:reconcile-error', {
+                    definitionId,
+                    instanceId: root.data.prefabInstance.instanceId,
+                    message: error?.message || String(error)
+                });
+            }
+        }
+        this.grid.modules.emit('prefab:reconciled', {
+            definitionId,
+            instanceCount: roots.length,
+            reconciledCount: results.length,
+            failedCount,
+            objectCount: roots.reduce((total, root) => total + Math.min(
+                PREFAB_MAX_OBJECTS,
+                Object.keys(root.data.prefabInstance.nodeMap || {}).length
+            ), 0),
+            durationMs: Math.max(0, Date.now() - startedAt)
+        });
+        return results;
+    }
+
+    async reconcileOutdatedInstances() {
+        const roots = (this.grid.modules.get('core.entities')?.api?.getAll?.() || [])
+            .filter((entity) => entity.data?.prefabInstance?.version === PREFAB_LINK_VERSION);
+        const results = [];
+        for (const root of roots) {
+            const instance = root.data.prefabInstance;
+            const definition = this.get(instance.definitionId);
+            if (!definition) continue;
+            let current;
+            try {
+                current = this._expandDefinition(definition);
+            } catch (error) {
+                this.grid.modules.emit('prefab:reconcile-error', {
+                    definitionId: definition.id,
+                    instanceId: instance.instanceId,
+                    message: error?.message || String(error)
+                });
+                continue;
+            }
+            const stale = Object.entries(current.sourceRevisions).some(([id, revision]) =>
+                instance.sourceRevisions?.[id] !== revision);
+            if (!stale) continue;
+            try {
+                results.push(await this.reconcileInstance(root.id));
+            } catch (error) {
+                this.grid.modules.emit('prefab:reconcile-error', {
+                    definitionId: definition.id,
+                    instanceId: instance.instanceId,
+                    message: error?.message || String(error)
+                });
+            }
+        }
+        return results;
+    }
+
+    async applyInstance(instanceOrEntityId, options = {}) {
+        const context = this._instanceContext(instanceOrEntityId);
+        this._assertDefinitionAuthority(context.definition);
+        const status = this.inspectInstance(instanceOrEntityId);
+        const selected = Array.isArray(options.paths) && options.paths.length
+            ? status.overrides.filter((override) => options.paths.some((path) =>
+                JSON.stringify(path) === JSON.stringify(override.path)))
+            : status.overrides;
+        if (!selected.length) return false;
+        const beforeById = new Map();
+        const touch = (definition) => {
+            if (beforeById.has(definition.id)) return;
+            this._assertDefinitionAuthority(definition);
+            beforeById.set(definition.id, cloneJSON(definition));
+            recordPrefabRevision(definition);
+        };
+        try {
+            for (const override of selected) {
+                const node = context.oldGraph.nodes.find((candidate) =>
+                    candidate.sourceKey === override.nodeId);
+                if (!node) continue;
+                const patch = {
+                    nodeId: node.provenance.nodeId,
+                    path: override.path,
+                    value: override.value,
+                    remove: override.remove
+                };
+                if (context.definition.variant && !node.provenance.mountPath.length) {
+                    touch(context.definition);
+                    context.definition.variant.overrides.push(patch);
+                } else if (context.definition.variant
+                    && node.provenance.mountPath.length === 1) {
+                    touch(context.definition);
+                    const mountId = node.provenance.mountPath[0];
+                    let layer = context.definition.variant.nestedOverrides.find((candidate) =>
+                        candidate.mountId === mountId);
+                    if (!layer) {
+                        layer = { mountId, overrides: [] };
+                        context.definition.variant.nestedOverrides.push(layer);
+                    }
+                    layer.overrides.push(patch);
+                } else if (!node.provenance.mountPath.length
+                    && node.provenance.definitionId === context.definition.id) {
+                    touch(context.definition);
+                    applyPrefabNodePatches(context.definition.nodes, [patch]);
+                } else if (node.provenance.mountPath.length === 1) {
+                    touch(context.definition);
+                    const mount = context.definition.nestedPrefabs.find((candidate) =>
+                        candidate.id === node.provenance.mountPath[0]);
+                    if (!mount) throw new Error('The nested Prefab mount is no longer available');
+                    mount.overrides.push(patch);
+                } else {
+                    // Deeper nodes retain their own definition provenance. An
+                    // Apply at that depth revises that source directly instead
+                    // of flattening the nested layers into the top definition.
+                    const source = this.get(node.provenance.definitionId);
+                    if (!source) {
+                        throw new Error(
+                            `Nested Prefab '${node.provenance.definitionId}' is unavailable`
+                        );
+                    }
+                    touch(source);
+                    if (source.variant) source.variant.overrides.push(patch);
+                    else applyPrefabNodePatches(source.nodes, [patch]);
+                }
+            }
+        } catch (error) {
+            for (const [id, snapshot] of beforeById) {
+                const index = this.templates.findIndex((item) => item.id === id);
+                if (index >= 0) this.templates[index] = normalizePrefabDefinition(snapshot);
+            }
+            throw error;
+        }
+        if (!beforeById.size) return false;
+        const remaining = status.overrides.filter((override) => !selected.includes(override));
+        await this._changed();
+        const overridesByInstance = new Map([[status.instanceId, remaining]]);
+        for (const definitionId of beforeById.keys()) {
+            await this.reconcileDefinitionInstances(definitionId, { overridesByInstance });
+        }
+        const afterById = new Map([...beforeById.keys()].map((id) => [id, cloneJSON(this.get(id))]));
+        const restoreDefinitions = async (snapshots) => {
+            for (const [id, snapshot] of snapshots) {
+                const index = this.templates.findIndex((item) => item.id === id);
+                if (index >= 0) this.templates[index] = normalizePrefabDefinition(snapshot);
+            }
+            await this._changed();
+            for (const id of snapshots.keys()) await this.reconcileDefinitionInstances(id);
+        };
+        this.grid.modules.get('core.ui')?.api?.registerUndo?.({
+            label: 'apply prefab override',
+            undo: () => restoreDefinitions(beforeById),
+            redo: () => restoreDefinitions(afterById)
+        });
+        return true;
+    }
+
+    async revertInstance(instanceOrEntityId, options = {}) {
+        const status = this.inspectInstance(instanceOrEntityId);
+        const remaining = Array.isArray(options.paths) && options.paths.length
+            ? status.overrides.filter((override) => !options.paths.some((path) =>
+                JSON.stringify(path) === JSON.stringify(override.path)))
+            : [];
+        return await this.reconcileInstance(instanceOrEntityId, {
+            status,
+            overrides: remaining,
+            structural: options.keepStructural === true
+                ? status.structural
+                : { removedNodeKeys: [], addedObjectIds: status.structural.addedObjectIds },
+            removeAdded: options.keepStructural !== true,
+            registerUndo: true,
+            historyLabel: 'revert prefab override'
+        });
+    }
+
+    async unpackInstance(instanceOrEntityId) {
+        const context = this._instanceContext(instanceOrEntityId);
+        this._assertInstanceAuthority(context, [], {
+            requireDelete: false,
+            requireSpawn: false
+        });
+        const entities = this.grid.modules.get('core.entities')?.api;
+        const records = Object.values(context.instance.nodeMap || {})
+            .map((id) => entities?.get?.(id))
+            .filter(Boolean);
+        const before = records.map((entity) => this._snapshotEntityRecord(entity));
+        for (const entity of records) {
+            delete entity.data.prefabLink;
+            delete entity.data.prefabInstance;
+            this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id, {
+                components: true,
+                propertyOverrides: { prefabLink: null, prefabInstance: null }
+            });
+        }
+        const after = records.map((entity) => this._snapshotEntityRecord(entity));
+        const apply = (snapshots) => {
+            for (const snapshot of snapshots) {
+                const entity = entities?.get?.(snapshot.data.id);
+                if (!entity) continue;
+                entity.data = cloneJSON(snapshot.data, {});
+                this.grid.modules.get('core.components')?.api?.reconcileObject?.(entity.id);
+                this.grid.modules.get('core.spaces')?.api?.commitEntityTransform?.(entity.id, {
+                    components: true,
+                    propertyOverrides: {
+                        prefabLink: entity.data.prefabLink || null,
+                        prefabInstance: entity.data.prefabInstance || null
+                    }
+                });
+            }
+        };
+        this.grid.modules.get('core.ui')?.api?.registerUndo?.({
+            label: 'unpack prefab',
+            undo: () => apply(before),
+            redo: () => apply(after)
+        });
+        return true;
     }
 
     _notifyExternalTargets(template, entity) {

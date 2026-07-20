@@ -3917,6 +3917,104 @@ test('batch duplication remaps copied attachments to the copied parent', async (
     assert.deepEqual(commits, ['child-copy', 'parent-copy']);
 });
 
+test('duplicating one linked Prefab member copies the full graph with fresh provenance', async (t) => {
+    const harness = createHarness(t);
+    const makeObject = (id, name, data = {}) => ({
+        id,
+        type: 'core:cube',
+        data: { name, components: [], ...data },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group()
+    });
+    const rootKey = 'root::prefab::root';
+    const childKey = 'mount::child::root';
+    const root = makeObject('linked-root', 'Linked Root', {
+        components: [{ id: 'root-component', type: 'audio-source', properties: {} }],
+        prefabLink: {
+            version: 1,
+            instanceId: 'instance-original',
+            rootObjectId: 'linked-root',
+            nodeKey: rootKey
+        },
+        prefabInstance: {
+            version: 1,
+            instanceId: 'instance-original',
+            rootObjectId: 'linked-root',
+            definitionId: 'prefab',
+            definitionRevision: 1,
+            sourceRevisions: { prefab: 1, child: 1 },
+            nodeMap: { [rootKey]: 'linked-root', [childKey]: 'linked-child' },
+            componentMap: { [`${rootKey}:root-component`]: 'root-component' },
+            overrides: [],
+            structural: { removedNodeKeys: [], addedObjectIds: [] }
+        }
+    });
+    const child = makeObject('linked-child', 'Linked Child', {
+        components: [{
+            id: 'child-attachment',
+            type: 'parent-attachment',
+            properties: { parentObjectId: root.id }
+        }],
+        prefabLink: {
+            version: 1,
+            instanceId: 'instance-original',
+            rootObjectId: 'linked-root',
+            nodeKey: childKey
+        }
+    });
+    const live = new Map([[root.id, root], [child.id, child]]);
+    harness.modulesById.set('core.entities', {
+        api: {
+            getAll: () => [...live.values()],
+            get: (id) => live.get(id) || null,
+            async spawn(type, data) {
+                const copy = makeObject(data.id, data.name, data);
+                copy.type = type;
+                live.set(copy.id, copy);
+                return copy;
+            }
+        }
+    });
+    harness.modulesById.set('core.spaces', {
+        api: {
+            getActiveEntityIds: () => new Set(live.keys()),
+            commitEntityTransform() {}
+        }
+    });
+    harness.modulesById.set('core.components', {
+        api: {
+            cloneComponents: (components) => components.map((component) => ({
+                ...structuredClone(component),
+                id: `copy-${component.id}`
+            })),
+            reconcileObject() {}
+        }
+    });
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const copies = await interactions._duplicateEntities([child], { x: 1, y: 0, z: 1 });
+    assert.equal(copies.length, 2, 'selecting a child expands duplication to the linked root');
+    const rootCopy = copies.find((copy) => copy.data.name === 'Linked Root');
+    const childCopy = copies.find((copy) => copy.data.name === 'Linked Child');
+    assert.ok(rootCopy && childCopy);
+    assert.notEqual(rootCopy.data.prefabInstance.instanceId, 'instance-original');
+    assert.equal(childCopy.data.prefabLink.instanceId, rootCopy.data.prefabInstance.instanceId);
+    assert.equal(rootCopy.data.prefabInstance.rootObjectId, rootCopy.id);
+    assert.equal(childCopy.data.prefabLink.rootObjectId, rootCopy.id);
+    assert.equal(rootCopy.data.prefabInstance.nodeMap[rootKey], rootCopy.id);
+    assert.equal(rootCopy.data.prefabInstance.nodeMap[childKey], childCopy.id);
+    assert.equal(
+        rootCopy.data.prefabInstance.componentMap[`${rootKey}:root-component`],
+        'copy-root-component'
+    );
+    assert.equal(
+        childCopy.data.components[0].properties.parentObjectId,
+        rootCopy.id
+    );
+});
+
 test('Prefab graph placement rolls back failed children and uses one undo entry', async () => {
     const live = new Map();
     const attached = [];
