@@ -13,6 +13,10 @@ export const WALK_GRAVITY = -16;
 export const WALK_MAX_PHYSICS_DELTA = 0.1;
 export const WALK_PLAYER_RADIUS = 0.3;
 export const WALK_STEP_HEIGHT = 0.45;
+export const WALK_PLAYER_HALF_HEIGHT = Math.max(
+    0,
+    DEFAULT_WALK_EYE_HEIGHT / 2 - WALK_PLAYER_RADIUS
+);
 
 export const DEFAULT_THIRD_PERSON_POSITION_OFFSET = Object.freeze({
     x: 0,
@@ -234,6 +238,36 @@ export function normalizeWalkCollider(value = {}) {
         };
     }
     return normalized;
+}
+
+/**
+ * Adapt the legacy Walk Mode record to the shared Tier 10 query contract.
+ * Non-solid walkable records are tagged as one-way surfaces; the capsule
+ * controller ignores those for upward/horizontal casts and accepts them while
+ * descending. Records that are neither solid nor walkable have no query role.
+ */
+export function walkColliderPhysicsDescriptor(value, id) {
+    const collider = normalizeWalkCollider(value);
+    if (!collider.solid && !collider.walkable) return null;
+    return {
+        id: String(id),
+        shape: collider.shape === 'sphere'
+            ? { type: 'sphere', radius: collider.radius }
+            : { type: 'box', halfExtents: { ...collider.halfSize } },
+        position: { ...collider.center },
+        enabled: true,
+        trigger: false,
+        layers: 1,
+        mask: 0xffff,
+        configurationManaged: true,
+        metadata: {
+            objectId: collider.objectId,
+            spatialKind: 'legacy-walk-collider',
+            solid: collider.solid,
+            walkable: collider.walkable,
+            oneWayWalkable: !collider.solid && collider.walkable
+        }
+    };
 }
 
 function colliderVerticalRange(collider) {
@@ -917,6 +951,23 @@ export default {
             ? new Map(ctx.previousState.walkColliders)
             : new Map();
         this._walkColliderRegistryToken = {};
+        this._walkPhysicsOwnerToken = Symbol('core.scene:walk-query-proxies');
+        this._walkPhysicsControllerOwnerToken = Symbol('core.scene:walk-controller');
+        this._walkPhysicsControllerId = 'core.scene:walk-controller';
+        this._walkPhysicsApi = null;
+        this._walkPhysicsRegistryToken = null;
+        this._walkPhysicsControllerApi = null;
+        this._walkPhysicsColliderIds = new Map();
+        this._walkPhysicsRegisteredProxyIds = new Set();
+        this._walkPhysicsColliderSequence = 0;
+        grid.modules.on('module:before-unload', ({ id } = {}) => {
+            if (id === 'core.physics') this._destroyWalkPhysicsBridge?.();
+        });
+        grid.modules.on('module:loaded', ({ id } = {}) => {
+            if (id !== 'core.physics' || !this.walkMode) return;
+            const position = this._getMovementPosition?.() || this.camera?.position;
+            if (position) this._ensureWalkPhysicsController?.(position);
+        });
         this.scene.background = new THREE.Color(DEFAULT_SCENE_BACKGROUND_COLOR);
         this.renderer.setClearColor(DEFAULT_SCENE_BACKGROUND_COLOR, 1);
         this.liveEquirectangularBackground = createLiveEquirectangularBackground();
@@ -1228,6 +1279,7 @@ export default {
             ? new Map(this.walkColliders)
             : null;
         this._walkDestroyed = true;
+        this._destroyWalkPhysicsBridge?.();
         this._unbindWalkInput?.();
         this._walkUpHandler = null;
         this._walkSuppressedHandler = null;
@@ -1414,7 +1466,12 @@ export default {
                 if (!this._restoringWalkPreference) this._walkSettingTouched = true;
                 this._preferredWalkMode = next;
             }
-            if (next === (this.walkMode === true)) return next;
+            if (next === (this.walkMode === true)) {
+                const position = this._getMovementPosition?.() || this.camera?.position;
+                if (next && position) this._teleportWalkPhysicsController?.(position);
+                else if (!next) this._removeWalkPhysicsController?.();
+                return next;
+            }
 
             this.walkMode = next;
             if (this.velocity) this.velocity.y = 0;
@@ -1441,6 +1498,11 @@ export default {
                 }
             } else {
                 this.walkGrounded = false;
+            }
+            if (next && movementPosition) {
+                this._teleportWalkPhysicsController?.(movementPosition);
+            } else {
+                this._removeWalkPhysicsController?.();
             }
             if (this.cameraMode === 'third') this._syncThirdPersonCamera?.();
 
@@ -1485,13 +1547,20 @@ export default {
             } else {
                 this.walkGrounded = false;
             }
+            if (this.walkMode && movementPosition) {
+                this._teleportWalkPhysicsController?.(movementPosition);
+            } else {
+                this._removeWalkPhysicsController?.();
+            }
             if (this.cameraMode === 'third') this._syncThirdPersonCamera?.();
             return true;
         },
 
         registerWalkCollider(ownerToken, value = {}) {
             if (ownerToken === null || ownerToken === undefined || !this.walkColliders) return false;
-            this.walkColliders.set(ownerToken, normalizeWalkCollider(value));
+            const collider = normalizeWalkCollider(value);
+            this.walkColliders.set(ownerToken, collider);
+            this._syncWalkPhysicsCollider?.(ownerToken, collider);
             return true;
         },
 
@@ -1501,17 +1570,39 @@ export default {
 
         updateWalkCollider(ownerToken, value = {}) {
             if (ownerToken === null || ownerToken === undefined || !this.walkColliders) return false;
-            this.walkColliders.set(ownerToken, normalizeWalkCollider(value));
+            const collider = normalizeWalkCollider(value);
+            this.walkColliders.set(ownerToken, collider);
+            this._syncWalkPhysicsCollider?.(ownerToken, collider);
             return true;
         },
 
         unregisterWalkCollider(ownerToken) {
             if (ownerToken === null || ownerToken === undefined || !this.walkColliders) return false;
-            return this.walkColliders.delete(ownerToken);
+            const removed = this.walkColliders.delete(ownerToken);
+            if (removed) this._unregisterWalkPhysicsCollider?.(ownerToken);
+            return removed;
         },
 
         getCameraFov() {
             return normalizeCameraFov(this.camera?.fov);
+        },
+
+        renderFrame(deltaTime = 0) {
+            const render = (frame = null) => {
+                if (!this.renderer || !this.scene || !this.camera) return;
+                const scheduledDelta = Number(frame?.delta);
+                const renderDelta = frame && Number.isFinite(scheduledDelta)
+                    ? scheduledDelta
+                    : deltaTime;
+                if (this.postProcessManager) this.postProcessManager.render(renderDelta);
+                else this.renderer.render(this.scene, this.camera);
+            };
+            // Component simulation runs at core.components' ordinary module
+            // update slot. Complete only the render-side phases here, after all
+            // module updates, so entity state is current at the renderer seam.
+            const components = this.grid.modules.get('core.components');
+            if (components?.api?.runScheduledRenderFrame?.(render) !== true) render();
+            return true;
         },
 
         // Draw the current local camera into a small, detached 2D canvas.
@@ -2083,11 +2174,10 @@ export default {
         this._updateCameraModeTransition?.(deltaTime);
         this.handleInput(deltaTime);
         this.updateHover();
+    },
 
-        if (this.renderer && this.scene && this.camera) {
-            if (this.postProcessManager) this.postProcessManager.render(deltaTime);
-            else this.renderer.render(this.scene, this.camera);
-        }
+    onPostUpdate(deltaTime) {
+        this.api.renderFrame(deltaTime);
     },
 
     updateHover() {
@@ -2126,6 +2216,281 @@ export default {
         if (entityId) {
             this.grid.modules.emit('entity:hoverstart', { entityId });
         }
+    },
+
+    _getWalkPhysicsApi() {
+        return this.grid?.modules?.get?.('core.physics')?.api || null;
+    },
+
+    _walkPhysicsProxyId(ownerToken) {
+        if (!(this._walkPhysicsColliderIds instanceof Map)) {
+            this._walkPhysicsColliderIds = new Map();
+        }
+        let id = this._walkPhysicsColliderIds.get(ownerToken);
+        if (id) return id;
+        this._walkPhysicsColliderSequence = Math.max(
+            0,
+            Number(this._walkPhysicsColliderSequence) || 0
+        ) + 1;
+        id = `core.scene:walk-collider:${this._walkPhysicsColliderSequence}`;
+        this._walkPhysicsColliderIds.set(ownerToken, id);
+        return id;
+    },
+
+    _writeWalkPhysicsCollider(api, ownerToken, collider) {
+        if (!api?.registerProxy || !api?.updateProxy || !api?.unregisterProxy) return false;
+        const id = this._walkPhysicsProxyId(ownerToken);
+        const descriptor = walkColliderPhysicsDescriptor(collider, id);
+        if (!descriptor) {
+            if (this._walkPhysicsRegisteredProxyIds?.delete?.(id)) {
+                api.unregisterProxy(this._walkPhysicsOwnerToken, id);
+            }
+            return true;
+        }
+        if (this._walkPhysicsRegisteredProxyIds?.has?.(id)) {
+            if (api.updateProxy(this._walkPhysicsOwnerToken, id, descriptor)) return true;
+            this._walkPhysicsRegisteredProxyIds.delete(id);
+        }
+        api.registerProxy(this._walkPhysicsOwnerToken, descriptor);
+        this._walkPhysicsRegisteredProxyIds?.add?.(id);
+        return true;
+    },
+
+    _rebindWalkPhysicsBridge(api, token = api?.getRegistryToken?.() || api) {
+        if (!api || !token || !this._walkPhysicsOwnerToken) return false;
+        const previousApi = this._walkPhysicsApi;
+        if (previousApi && previousApi !== api) {
+            for (const id of this._walkPhysicsRegisteredProxyIds || []) {
+                try { previousApi.unregisterProxy?.(this._walkPhysicsOwnerToken, id); } catch { /* stale API */ }
+            }
+        }
+        this._walkPhysicsApi = api;
+        this._walkPhysicsRegistryToken = token;
+        this._walkPhysicsRegisteredProxyIds = new Set();
+        try {
+            for (const [ownerToken, collider] of this.walkColliders || []) {
+                this._writeWalkPhysicsCollider(api, ownerToken, collider);
+            }
+            return true;
+        } catch (error) {
+            for (const id of this._walkPhysicsRegisteredProxyIds || []) {
+                try { api.unregisterProxy?.(this._walkPhysicsOwnerToken, id); } catch { /* best-effort rollback */ }
+            }
+            this._walkPhysicsRegisteredProxyIds.clear();
+            this._walkPhysicsApi = null;
+            this._walkPhysicsRegistryToken = null;
+            console.warn('[Scene] Could not mirror Walk Mode colliders into core.physics:', error);
+            return false;
+        }
+    },
+
+    _ensureWalkPhysicsBridge() {
+        const api = this._getWalkPhysicsApi();
+        const token = api?.getRegistryToken?.() || api || null;
+        if (!api?.registerProxy || !api?.createController || !token) return null;
+        if (api !== this._walkPhysicsApi || token !== this._walkPhysicsRegistryToken) {
+            // A controller without the mirrored legacy colliders would let
+            // Walk Mode pass through geometry that the fallback resolver still
+            // considers solid. Keep the old resolver authoritative until the
+            // whole bridge has been recreated successfully.
+            if (!this._rebindWalkPhysicsBridge(api, token)) return null;
+        }
+        return api;
+    },
+
+    _syncWalkPhysicsCollider(ownerToken, collider) {
+        const api = this._ensureWalkPhysicsBridge();
+        if (!api) return false;
+        try {
+            return this._writeWalkPhysicsCollider(api, ownerToken, collider);
+        } catch (error) {
+            console.warn('[Scene] Could not update a Walk Mode physics proxy:', error);
+            return false;
+        }
+    },
+
+    _unregisterWalkPhysicsCollider(ownerToken) {
+        const id = this._walkPhysicsColliderIds?.get?.(ownerToken);
+        if (!id) return false;
+        const api = this._getWalkPhysicsApi() || this._walkPhysicsApi;
+        let removed = false;
+        if (this._walkPhysicsRegisteredProxyIds?.delete?.(id)) {
+            try {
+                removed = api?.unregisterProxy?.(this._walkPhysicsOwnerToken, id) === true;
+            } catch { /* physics may be between generations */ }
+        }
+        this._walkPhysicsColliderIds.delete(ownerToken);
+        return removed;
+    },
+
+    _walkPhysicsCenter(position) {
+        const feetY = Number(position?.y) - (this.cameraMode === 'third'
+            ? 0
+            : DEFAULT_WALK_EYE_HEIGHT);
+        return {
+            x: Number(position?.x) || 0,
+            y: (Number.isFinite(feetY) ? feetY : 0)
+                + WALK_PLAYER_HALF_HEIGHT + WALK_PLAYER_RADIUS,
+            z: Number(position?.z) || 0
+        };
+    },
+
+    _ensureWalkPhysicsController(position) {
+        const api = this._ensureWalkPhysicsBridge();
+        if (!api?.createController || !api?.getControllerState || !position) return null;
+        if (api === this._walkPhysicsControllerApi
+            && api.getControllerState(
+                this._walkPhysicsControllerOwnerToken,
+                this._walkPhysicsControllerId)) {
+            return api;
+        }
+        if (this._walkPhysicsControllerApi && this._walkPhysicsControllerApi !== api) {
+            try {
+                this._walkPhysicsControllerApi.removeController?.(
+                    this._walkPhysicsControllerOwnerToken,
+                    this._walkPhysicsControllerId
+                );
+            } catch { /* stale API */ }
+        }
+        try {
+            api.createController(this._walkPhysicsControllerOwnerToken, {
+                id: this._walkPhysicsControllerId,
+                position: this._walkPhysicsCenter(position),
+                radius: WALK_PLAYER_RADIUS,
+                halfHeight: WALK_PLAYER_HALF_HEIGHT,
+                skinWidth: 0.02,
+                stepHeight: WALK_STEP_HEIGHT,
+                groundSnap: 0.2,
+                maxSlopeAngle: 50,
+                maxSlideIterations: 6,
+                layers: 1,
+                mask: 0xffff,
+                metadata: { spatialKind: 'local-walk-controller' }
+            });
+            this._walkPhysicsControllerApi = api;
+            return api;
+        } catch (error) {
+            console.warn('[Scene] Could not create the Walk Mode capsule controller:', error);
+            this._walkPhysicsControllerApi = null;
+            return null;
+        }
+    },
+
+    _teleportWalkPhysicsController(position) {
+        const api = this._ensureWalkPhysicsController(position);
+        if (!api) return false;
+        const teleported = api.teleportController?.(
+            this._walkPhysicsControllerOwnerToken,
+            this._walkPhysicsControllerId,
+            this._walkPhysicsCenter(position),
+            { resetVelocity: true }
+        ) === true;
+        if (teleported) {
+            api.setControllerVelocity?.(
+                this._walkPhysicsControllerOwnerToken,
+                this._walkPhysicsControllerId,
+                { x: 0, y: this.walkVerticalVelocity || 0, z: 0 }
+            );
+        }
+        return teleported;
+    },
+
+    _removeWalkPhysicsController() {
+        const current = this._getWalkPhysicsApi();
+        const candidates = new Set([
+            this._walkPhysicsControllerApi,
+            current
+        ]);
+        let removed = false;
+        for (const api of candidates) {
+            if (!api) continue;
+            try {
+                removed = api.removeController?.(
+                    this._walkPhysicsControllerOwnerToken,
+                    this._walkPhysicsControllerId
+                ) === true || removed;
+            } catch { /* stale API */ }
+        }
+        this._walkPhysicsControllerApi = null;
+        return removed;
+    },
+
+    _destroyWalkPhysicsBridge() {
+        this._removeWalkPhysicsController?.();
+        const current = this._getWalkPhysicsApi?.();
+        const candidates = new Set([this._walkPhysicsApi, current]);
+        for (const api of candidates) {
+            if (!api) continue;
+            for (const id of this._walkPhysicsRegisteredProxyIds || []) {
+                try { api.unregisterProxy?.(this._walkPhysicsOwnerToken, id); } catch { /* stale API */ }
+            }
+        }
+        this._walkPhysicsRegisteredProxyIds?.clear?.();
+        this._walkPhysicsColliderIds?.clear?.();
+        this._walkPhysicsApi = null;
+        this._walkPhysicsRegistryToken = null;
+        return true;
+    },
+
+    _moveWalkWithPhysics(deltaTime, horizontalVelocity = null) {
+        const position = this._getMovementPosition?.() || this.camera?.position;
+        if (!this.walkMode || !position) return false;
+        const api = this._ensureWalkPhysicsController(position);
+        if (!api?.moveController) return false;
+        const numericDelta = Number(deltaTime);
+        const dt = Number.isFinite(numericDelta) && numericDelta > 0
+            ? Math.min(numericDelta, WALK_MAX_PHYSICS_DELTA)
+            : 0;
+        if (dt <= 0) return true;
+        if (!this.walkGrounded) this.walkVerticalVelocity += WALK_GRAVITY * dt;
+        else if (this.walkVerticalVelocity < 0) this.walkVerticalVelocity = 0;
+        const desired = {
+            x: (Number(horizontalVelocity?.x) || 0) * dt,
+            y: (Number(this.walkVerticalVelocity) || 0) * dt,
+            z: (Number(horizontalVelocity?.z) || 0) * dt
+        };
+        api.setControllerVelocity?.(
+            this._walkPhysicsControllerOwnerToken,
+            this._walkPhysicsControllerId,
+            {
+                x: Number(horizontalVelocity?.x) || 0,
+                y: Number(this.walkVerticalVelocity) || 0,
+                z: Number(horizontalVelocity?.z) || 0
+            }
+        );
+        let result;
+        try {
+            result = api.moveController(
+                this._walkPhysicsControllerOwnerToken,
+                this._walkPhysicsControllerId,
+                desired,
+                { deltaTime: dt }
+            );
+        } catch (error) {
+            console.warn('[Scene] Walk Mode physics step failed; using the legacy resolver:', error);
+            this._removeWalkPhysicsController();
+            return false;
+        }
+        if (!result?.position) return false;
+        position.x = Number(result.position.x) || 0;
+        position.z = Number(result.position.z) || 0;
+        const feetY = (Number(result.position.y) || 0)
+            - WALK_PLAYER_HALF_HEIGHT - WALK_PLAYER_RADIUS;
+        position.y = feetY + (this.cameraMode === 'third' ? 0 : DEFAULT_WALK_EYE_HEIGHT);
+        const movement = result.movement || {};
+        if (Math.abs(desired.x) > WALK_COLLISION_EPSILON
+            && Math.abs(Number(movement.x) || 0) + WALK_COLLISION_EPSILON < Math.abs(desired.x)) {
+            this.velocity.x = 0;
+        }
+        if (Math.abs(desired.z) > WALK_COLLISION_EPSILON
+            && Math.abs(Number(movement.z) || 0) + WALK_COLLISION_EPSILON < Math.abs(desired.z)) {
+            this.velocity.z = 0;
+        }
+        this.walkGrounded = result.grounded === true;
+        this.walkVerticalVelocity = this.walkGrounded
+            ? 0
+            : finiteWalkNumber(result.velocity?.y, this.walkVerticalVelocity);
+        return true;
     },
 
     handleInput(deltaTime = 0.016) {
@@ -2182,22 +2547,27 @@ export default {
 
         const movementPosition = this._getMovementPosition?.() || this.camera.position;
         if (!movementPosition) return;
-        const previousPosition = movementPosition.clone();
-        movementPosition.addScaledVector(this.velocity, deltaTime);
         if (this.walkMode) {
-            const resolved = resolveWalkHorizontalMovement({
-                previous: previousPosition,
-                desired: movementPosition,
-                feetY: this.cameraMode === 'third'
-                    ? previousPosition.y
-                    : previousPosition.y - DEFAULT_WALK_EYE_HEIGHT
-            }, this.walkColliders?.values?.() || []);
-            movementPosition.x = resolved.x;
-            movementPosition.z = resolved.z;
-            if (resolved.blockedX) this.velocity.x = 0;
-            if (resolved.blockedZ) this.velocity.z = 0;
+            const usedPhysics = this._moveWalkWithPhysics(deltaTime, this.velocity);
+            if (!usedPhysics) {
+                const previousPosition = movementPosition.clone();
+                movementPosition.addScaledVector(this.velocity, deltaTime);
+                const resolved = resolveWalkHorizontalMovement({
+                    previous: previousPosition,
+                    desired: movementPosition,
+                    feetY: this.cameraMode === 'third'
+                        ? previousPosition.y
+                        : previousPosition.y - DEFAULT_WALK_EYE_HEIGHT
+                }, this.walkColliders?.values?.() || []);
+                movementPosition.x = resolved.x;
+                movementPosition.z = resolved.z;
+                if (resolved.blockedX) this.velocity.x = 0;
+                if (resolved.blockedZ) this.velocity.z = 0;
+                this._updateWalkVertical(deltaTime, { usePhysics: false });
+            }
+        } else {
+            movementPosition.addScaledVector(this.velocity, deltaTime);
         }
-        this._updateWalkVertical(deltaTime);
 
         let viewRotated = false;
         if (rotateLeft) {
@@ -2300,9 +2670,10 @@ export default {
         return 'tap';
     },
 
-    _updateWalkVertical(deltaTime) {
+    _updateWalkVertical(deltaTime, { usePhysics = true } = {}) {
         const position = this._getMovementPosition?.() || this.camera?.position;
         if (!this.walkMode || !position) return;
+        if (usePhysics && this._moveWalkWithPhysics?.(deltaTime, { x: 0, z: 0 })) return;
         const isThirdPerson = this.cameraMode === 'third';
         const feetY = position.y - (isThirdPerson ? 0 : DEFAULT_WALK_EYE_HEIGHT);
         const groundedCeiling = feetY + (this.walkGrounded ? WALK_STEP_HEIGHT : 0);

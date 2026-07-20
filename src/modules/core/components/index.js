@@ -1,9 +1,17 @@
 import {
     ComponentRegistry,
     cloneComponentInstances,
-    cloneJSON
+    cloneJSON,
+    createStableId
 } from './ComponentRegistry.js';
 import { parseComponentClipboardPayload } from './ComponentClipboard.js';
+import {
+    ComponentTransactionCoordinator,
+    applyComponentOperations,
+    componentRevision
+} from './ComponentTransaction.js';
+import { collectComponentSchemaAssets } from './ComponentSchema.js';
+import { ComponentProfilerWindow } from './ComponentProfilerWindow.js';
 import { BehaviorRegistry } from './BehaviorRegistry.js';
 import {
     ComponentRuntimeManager,
@@ -39,6 +47,15 @@ import {
     resolveObjectResizePolicy
 } from './builtins/ResizableComponent.js';
 import { STARTER_BEHAVIORS } from './builtins/StarterBehaviors.js';
+import {
+    getEntityPersistenceTransform,
+    normalizeObjectRotationSpeed
+} from '../entities/Entity.js';
+import { normalizeAnimationSpeed } from '../files/FileTypeSupport.js';
+import {
+    ObjectMutationMode,
+    normalizeObjectMutationAccess
+} from '../permissions/PermissionManager.js';
 
 const BUILTIN_DEFINITIONS = [
     createModelComponentDefinition,
@@ -69,6 +86,110 @@ const BUILTIN_DEFINITIONS = [
     createResizableComponentDefinition
 ];
 
+const TRANSACTION_OBJECT_PROPERTIES = new Set([
+    'name', 'animate', 'rotate', 'rotationSpeed', 'movementLocked',
+    'mutationAccess', 'visible', 'bob', 'showNameTag', 'wireframe',
+    'directoryChildren', 'modelUpAxis', 'loopAnimation', 'autoplay',
+    'animationSpeed', 'volume', 'showBezel', 'showModel'
+]);
+const TRANSACTION_BOOLEAN_PROPERTIES = new Set([
+    'animate', 'rotate', 'movementLocked', 'visible', 'bob', 'showNameTag',
+    'wireframe', 'loopAnimation', 'autoplay', 'showBezel', 'showModel'
+]);
+const FILE_TRANSACTION_PROPERTIES = new Set([
+    'modelUpAxis', 'loopAnimation', 'autoplay', 'animationSpeed', 'volume',
+    'showBezel', 'showModel'
+]);
+const MODEL_UP_AXIS_VALUES = new Set(['auto', 'y-up', 'z-up']);
+const OBJECT_MUTATION_MODES = new Set(Object.values(ObjectMutationMode));
+
+function isPlainObject(value) {
+    return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function finiteVector(value, fallback, label) {
+    if (!isPlainObject(value)) throw new Error(`${label} must be an object`);
+    const next = {};
+    for (const axis of ['x', 'y', 'z']) {
+        const numeric = value[axis] === undefined ? Number(fallback?.[axis]) : Number(value[axis]);
+        if (!Number.isFinite(numeric)) throw new Error(`${label}.${axis} must be finite`);
+        next[axis] = numeric;
+    }
+    return next;
+}
+
+function normalizeTransactionObjectProperty(object, key, value) {
+    if (value === undefined) throw new Error(`Related object property '${key}' cannot be undefined`);
+    if (key === 'name') {
+        if (typeof value !== 'string') throw new Error('Related object name must be text');
+        return value.trim().slice(0, 1024);
+    }
+    if (TRANSACTION_BOOLEAN_PROPERTIES.has(key)) {
+        if (typeof value !== 'boolean') {
+            throw new Error(`Related object property '${key}' must be boolean`);
+        }
+        if (FILE_TRANSACTION_PROPERTIES.has(key) && object?.type !== 'core:file') {
+            throw new Error(`Related object property '${key}' requires a file entity`);
+        }
+        return value;
+    }
+    if (key === 'rotationSpeed') {
+        if (!Number.isFinite(Number(value))) throw new Error('rotationSpeed must be finite');
+        return normalizeObjectRotationSpeed(value);
+    }
+    if (key === 'mutationAccess') {
+        if (!isPlainObject(value) || !OBJECT_MUTATION_MODES.has(value.mode)) {
+            throw new Error('mutationAccess must contain a supported mode');
+        }
+        if (value.users !== undefined && !Array.isArray(value.users)) {
+            throw new Error('mutationAccess.users must be a list');
+        }
+        return normalizeObjectMutationAccess(value);
+    }
+    if (key === 'directoryChildren') {
+        if (object?.type !== 'core:directory') {
+            throw new Error('directoryChildren requires a directory entity');
+        }
+        if (!Array.isArray(value)) throw new Error('directoryChildren must be a list');
+        const cloned = cloneJSON(value, null);
+        if (!Array.isArray(cloned)) throw new Error('directoryChildren must be serializable');
+        return cloned;
+    }
+    if (FILE_TRANSACTION_PROPERTIES.has(key)) {
+        if (object?.type !== 'core:file') {
+            throw new Error(`Related object property '${key}' requires a file entity`);
+        }
+        if (key === 'modelUpAxis') {
+            if (value !== null && !MODEL_UP_AXIS_VALUES.has(value)) {
+                throw new Error('modelUpAxis must be auto, y-up, z-up, or null');
+            }
+            return value;
+        }
+        if (key === 'animationSpeed') {
+            if (!Number.isFinite(Number(value))) throw new Error('animationSpeed must be finite');
+            return normalizeAnimationSpeed(value);
+        }
+        if (key === 'volume') {
+            if (!Number.isFinite(Number(value))) throw new Error('volume must be finite');
+            return Math.max(0, Number(value));
+        }
+    }
+    throw new Error(`Unsupported related object property '${key}'`);
+}
+
+function transactionPropertyDefault(key) {
+    if (['visible', 'showNameTag', 'showBezel', 'showModel'].includes(key)) return true;
+    if (TRANSACTION_BOOLEAN_PROPERTIES.has(key)) return false;
+    if (key === 'name') return '';
+    if (key === 'rotationSpeed') return normalizeObjectRotationSpeed(undefined);
+    if (key === 'mutationAccess') return normalizeObjectMutationAccess(null);
+    if (key === 'directoryChildren') return [];
+    if (key === 'modelUpAxis') return null;
+    if (key === 'animationSpeed') return normalizeAnimationSpeed(undefined);
+    if (key === 'volume') return 1;
+    return null;
+}
+
 function normalizeTarget(target, grid) {
     if (typeof target === 'string') return { kind: 'object', id: target };
     if (!target || typeof target !== 'object') return null;
@@ -94,7 +215,23 @@ export default {
         const previous = ctx?.previousState || {};
         this.registry = new ComponentRegistry(previous.definitions);
         this.behaviors = new BehaviorRegistry(previous.behaviors);
-        this.runtime = new ComponentRuntimeManager(grid, this.registry, this.behaviors, this);
+        this.runtime = new ComponentRuntimeManager(grid, this.registry, this.behaviors, this, {
+            scheduledTasks: previous.scheduledTasks
+        });
+        this.transactions = new ComponentTransactionCoordinator({
+            registry: this.registry,
+            resolve: (target) => this._resolveMutableTarget(target),
+            prepareOperations: (transaction) => this._prepareTransactionOperations(transaction),
+            prepareOperationsSync: ({ operations }) => operations,
+            preflight: (transaction) => this._preflightComponentTransaction(transaction),
+            preflightSync: (transaction) => this._preflightComponentTransactionSync(transaction),
+            captureObjectState: (resolved) => this._captureTransactionObjectState(resolved),
+            applyObjectPatch: (resolved, patch) => this._previewTransactionObjectPatch(resolved, patch),
+            apply: (resolved, components, objectChange, options) =>
+                this._applyTransactionState(resolved, components, objectChange, options),
+            reconcile: (target, options) => this._reconcileTransactionRuntime(target, options),
+            commit: (target, options) => this._commitTarget(target, options)
+        });
 
         for (const createDefinition of BUILTIN_DEFINITIONS) {
             this.registry.register(createDefinition(), {
@@ -112,6 +249,11 @@ export default {
         for (const key of Object.keys(this.api)) {
             if (typeof this.api[key] === 'function') this.api[key] = this.api[key].bind(this);
         }
+        this.profilerWindow = new ComponentProfilerWindow(
+            grid,
+            () => this.runtime?.getProfilerSnapshot?.() || null
+        );
+        this.profilerWindow.init();
 
         grid.modules.on('entity:spawned', ({ entity, componentRuntimeDeferred }) => {
             if (componentRuntimeDeferred || entity?._deferComponentRuntime) return;
@@ -169,6 +311,7 @@ export default {
             if (removedBehaviors.length) this.runtime?.refreshBehaviorTypes(removedBehaviors);
         });
         grid.modules.on('module:before-unload', ({ id }) => {
+            this.runtime?.unregisterScheduledOwner?.(id);
             const ownedTypes = [...(this.registry?.definitions || [])]
                 .filter(([, entry]) => entry?.owner === id)
                 .map(([type]) => type);
@@ -234,6 +377,7 @@ export default {
                 ]);
             }
             if (id === 'core.ui') this.runtime?.refreshTypes('media-screen');
+            if (id === 'core.ui') this.profilerWindow?.init?.();
             if (id === 'core.spaces') {
                 this.runtime?.syncActiveObjects();
                 this.runtime?.syncActiveSpace();
@@ -251,16 +395,25 @@ export default {
         this.runtime?.update(deltaTime);
     },
 
-    onUnload(grid, { reloading } = {}) {
+    async onUnload(grid, { reloading } = {}) {
         this._unloading = true;
         this._pendingMigrationCommits?.clear?.();
         this._unbindFileEvents();
+        this.profilerWindow?.destroy?.();
+        this.profilerWindow = null;
+        // Transactions may be between isolated runtime staging and their live
+        // swap. Abort and drain them while the runtime manager is still alive
+        // so every applied candidate can reconcile its rollback.
+        await this.transactions?.destroy?.();
+        this.transactions = null;
+        const scheduledTasks = reloading ? this.runtime?.exportScheduledTasks?.() || [] : [];
         this.runtime?.destroy();
         this.runtime = null;
         if (reloading) {
             return {
                 definitions: this.registry?.definitions || new Map(),
-                behaviors: this.behaviors?.definitions || new Map()
+                behaviors: this.behaviors?.definitions || new Map(),
+                scheduledTasks
             };
         }
         this.registry = null;
@@ -350,14 +503,339 @@ export default {
         return permissions?.api?.can?.('space:modify', { layerId }) === true;
     },
 
-    _commitTarget(target) {
+    _captureTransactionObjectState(resolved) {
+        if (resolved?.target?.kind !== 'object' || !resolved.host) return null;
+        const object = resolved.host;
+        const authoredTransform = getEntityPersistenceTransform(object) || object;
         const spaces = this.grid.modules.get('core.spaces');
-        if (target.kind === 'object') {
-            spaces?.api?.commitEntityTransform?.(target.id, { components: true });
-        } else {
-            spaces?.api?.commitSpaceComponents?.(Number(target.id));
+        const properties = spaces?.manager?._entityPropertyPatch?.(object, {
+            includeComponents: false
+        }) || {};
+        if (Object.prototype.hasOwnProperty.call(object.data || {}, 'name')) {
+            properties.name = String(object.data.name || '');
         }
+        const propertyPresence = {};
+        for (const key of TRANSACTION_OBJECT_PROPERTIES) {
+            const dataKey = key === 'directoryChildren' ? 'children' : key;
+            propertyPresence[key] = Object.prototype.hasOwnProperty.call(object.data || {}, dataKey);
+        }
+        return {
+            position: {
+                x: Number(authoredTransform.position?.x) || 0,
+                y: Number(authoredTransform.position?.y) || 0,
+                z: Number(authoredTransform.position?.z) || 0
+            },
+            rotation: {
+                x: Number(authoredTransform.rotation?.x) || 0,
+                y: Number(authoredTransform.rotation?.y) || 0,
+                z: Number(authoredTransform.rotation?.z) || 0
+            },
+            scale: {
+                x: Number.isFinite(Number(authoredTransform.scale?.x)) ? Number(authoredTransform.scale.x) : 1,
+                y: Number.isFinite(Number(authoredTransform.scale?.y)) ? Number(authoredTransform.scale.y) : 1,
+                z: Number.isFinite(Number(authoredTransform.scale?.z)) ? Number(authoredTransform.scale.z) : 1
+            },
+            properties: cloneJSON(properties, {}),
+            propertyPresence
+        };
+    },
+
+    _previewTransactionObjectPatch(resolved, rawPatch) {
+        const before = this._captureTransactionObjectState(resolved);
+        if (!rawPatch) return before;
+        if (!before || !isPlainObject(rawPatch)) {
+            throw new Error('Related object changes require an object target and a plain patch');
+        }
+        for (const key of Object.keys(rawPatch)) {
+            if (!['position', 'rotation', 'scale', 'properties'].includes(key)) {
+                throw new Error(`Unsupported related object change '${key}'`);
+            }
+        }
+        const next = cloneJSON(before, null);
+        if (rawPatch.position !== undefined) {
+            next.position = finiteVector(rawPatch.position, before.position, 'position');
+        }
+        if (rawPatch.rotation !== undefined) {
+            next.rotation = finiteVector(rawPatch.rotation, before.rotation, 'rotation');
+        }
+        if (rawPatch.scale !== undefined) {
+            next.scale = finiteVector(rawPatch.scale, before.scale, 'scale');
+            if (Object.values(next.scale).some((value) => Math.abs(value) < 1e-6 || Math.abs(value) > 1e6)) {
+                throw new Error('scale axes must be between 0.000001 and 1000000 in magnitude');
+            }
+        }
+        if (rawPatch.properties !== undefined) {
+            if (!isPlainObject(rawPatch.properties)) {
+                throw new Error('Related object properties must be a plain object');
+            }
+            const properties = rawPatch.properties;
+            for (const key of Object.keys(properties)) {
+                if (!TRANSACTION_OBJECT_PROPERTIES.has(key)) {
+                    throw new Error(`Unsupported related object property '${key}'`);
+                }
+                next.properties[key] = normalizeTransactionObjectProperty(
+                    resolved.host,
+                    key,
+                    properties[key]
+                );
+                next.propertyPresence[key] = key === 'modelUpAxis'
+                    ? properties[key] !== null
+                    : true;
+            }
+        }
+        return next;
+    },
+
+    _applyTransactionState(resolved, components, objectChange, {
+        rollback = false,
+        objectPatch = null
+    } = {}) {
+        const nextComponents = cloneJSON(components, null);
+        if (!Array.isArray(nextComponents)) throw new Error('Component graph is not serializable');
+        resolved.components.splice(0, resolved.components.length, ...nextComponents);
+        if (resolved.target.kind !== 'object' || !objectChange) return true;
+
+        const state = rollback
+            ? cloneJSON(objectChange, null)
+            : this._previewTransactionObjectPatch(resolved, objectChange);
+        if (!state) throw new Error('Related object state is not serializable');
+        const object = resolved.host;
+        object.position?.set?.(state.position.x, state.position.y, state.position.z);
+        object.rotation?.set?.(state.rotation.x, state.rotation.y, state.rotation.z);
+        object.scale?.set?.(state.scale.x, state.scale.y, state.scale.z);
+        if (object.mesh) {
+            object.mesh.position?.copy?.(object.position);
+            object.mesh.rotation?.copy?.(object.rotation);
+            object.mesh.scale?.copy?.(object.scale);
+            object.mesh.updateMatrixWorld?.(true);
+        }
+        const spaces = this.grid.modules.get('core.spaces');
+        let properties = state.properties;
+        if (!rollback && isPlainObject(objectChange?.properties)) {
+            properties = Object.fromEntries(Object.keys(objectChange.properties)
+                .map((key) => [key, state.properties[key]]));
+        }
+        if (rollback && isPlainObject(state.propertyPresence)) {
+            properties = { ...(isPlainObject(properties) ? properties : {}) };
+            for (const key of Object.keys(objectPatch?.properties || {})) {
+                if (state.propertyPresence[key] === false
+                    && !Object.prototype.hasOwnProperty.call(state.properties || {}, key)) {
+                    properties[key] = transactionPropertyDefault(key);
+                }
+            }
+            for (const key of TRANSACTION_OBJECT_PROPERTIES) {
+                if (state.propertyPresence[key] !== false) continue;
+                const dataKey = key === 'directoryChildren' ? 'children' : key;
+                delete object.data?.[dataKey];
+            }
+        }
+        if (isPlainObject(properties) && Object.keys(properties).length) {
+            const applied = spaces?.manager?._applyEntityPropertyPatch?.(object, properties);
+            if (applied === false) throw new Error('Related object properties were rejected');
+        }
+        if (rollback && isPlainObject(state.propertyPresence)) {
+            // Some concrete entity setters materialize a data field while
+            // restoring visual state. Reassert the exact authored presence.
+            for (const key of TRANSACTION_OBJECT_PROPERTIES) {
+                if (state.propertyPresence[key] !== false) continue;
+                const dataKey = key === 'directoryChildren' ? 'children' : key;
+                delete object.data?.[dataKey];
+            }
+        }
+        return true;
+    },
+
+    async _prepareSchemaAssets(value, schema) {
+        if (value === undefined || value === null || !schema) return value;
+        const next = cloneJSON(value, value);
+        const assets = collectComponentSchemaAssets(schema, next, {
+            path: [],
+            clone: false,
+            includeUnknown: false
+        }).filter((entry) => entry.typed);
+        const filesApi = this.grid.modules.get('core.files')?.api;
+        if (typeof filesApi?.prepareManifestForCurrentSpace !== 'function' || !assets.length) {
+            return next;
+        }
+        for (const entry of assets) {
+            const prepared = await filesApi.prepareManifestForCurrentSpace(entry.asset) || entry.asset;
+            if (!entry.pathSegments.length) return prepared;
+            let parent = next;
+            for (const segment of entry.pathSegments.slice(0, -1)) {
+                parent = parent?.[segment];
+                if (parent === null || parent === undefined) break;
+            }
+            if (parent !== null && parent !== undefined) {
+                parent[entry.pathSegments.at(-1)] = prepared;
+            }
+        }
+        return next;
+    },
+
+    async _prepareTransactionOperations({ operations, resolved, targetKind, signal, idFactory }) {
+        const prepared = cloneJSON(operations, null);
+        if (!Array.isArray(prepared)) throw new Error('Component operations must be serializable');
+        // First evaluate the complete sequential command graph. Asset work is
+        // then derived from the accepted final candidate, so set-after-add,
+        // replace-then-edit, and removed intermediate values cannot be missed
+        // or prepared unnecessarily.
+        const candidate = applyComponentOperations(resolved.components, prepared, {
+            registry: this.registry,
+            targetKind: targetKind || resolved.target.kind,
+            idFactory
+        });
+        const before = new Map((resolved.components || [])
+            .map((component) => [component?.id, JSON.stringify(component)]));
+        for (const component of candidate) {
+            if (signal?.aborted) throw new Error('Component asset preparation was cancelled');
+            if (before.get(component?.id) === JSON.stringify(component)) continue;
+            const definition = this.registry.get(component?.type);
+            if (!definition || !isPlainObject(component?.properties)) continue;
+            for (const [key, field] of Object.entries(definition.propertySchema || {})) {
+                if (!Object.prototype.hasOwnProperty.call(component.properties, key)) continue;
+                component.properties[key] = await this._prepareSchemaAssets(
+                    component.properties[key],
+                    field
+                );
+                if (signal?.aborted) throw new Error('Component asset preparation was cancelled');
+            }
+        }
+        return [{ op: 'replace', components: candidate }];
+    },
+
+    _changedTransactionRecords(beforeComponents, nextComponents) {
+        const before = new Map((beforeComponents || []).map((component) => [component?.id, component]));
+        return (nextComponents || []).filter((component) =>
+            JSON.stringify(before.get(component?.id)) !== JSON.stringify(component));
+    },
+
+    _reconcileTransactionRuntime(target, options = {}) {
+        const host = this.runtime?.reconcileTarget(target);
+        if (!options.awaitRuntime || !host) return host;
+        const previous = new Map((options.beforeComponents || [])
+            .map((component) => [component?.id, JSON.stringify(component)]));
+        const changedIds = new Set((options.nextComponents || [])
+            .filter((component) => previous.get(component?.id) !== JSON.stringify(component))
+            .map((component) => component?.id)
+            .filter(Boolean));
+        const pending = [...changedIds]
+            .map((id) => host.records?.get?.(id)?.taskChain)
+            .filter((task) => task && typeof task.then === 'function');
+        const settled = pending.length ? Promise.allSettled(pending) : Promise.resolve();
+        const timeout = new Promise((_, reject) => {
+            const timer = setTimeout(() => reject(new Error(
+                'Component runtime setup did not finish within 10 seconds'
+            )), 10_000);
+            timer?.unref?.();
+            options.signal?.addEventListener?.('abort', () => {
+                clearTimeout(timer);
+                reject(new Error('Component runtime setup was cancelled'));
+            }, { once: true });
+            settled.finally(() => clearTimeout(timer));
+        });
+        return Promise.race([settled, timeout]).then(() => {
+            for (const id of changedIds) {
+                const status = this.runtime?.getStatus(target, id);
+                if (status?.state === 'error' || status?.state === 'unsupported') {
+                    throw new Error(status.message || `Component '${id}' failed runtime setup`);
+                }
+            }
+            return host;
+        });
+    },
+
+    async _preflightComponentTransaction(transaction) {
+        const releases = [];
+        let candidate = null;
+        try {
+            for (const component of this._changedTransactionRecords(
+                transaction.beforeComponents, transaction.nextComponents)) {
+                const definition = this.registry.get(component?.type);
+                if (typeof definition?.prepareTransaction !== 'function') continue;
+                const release = await definition.prepareTransaction({
+                    grid: this.grid,
+                    target: transaction.target,
+                    component: cloneJSON(component, component),
+                    previous: cloneJSON(
+                        transaction.beforeComponents.find((item) => item?.id === component.id),
+                        null
+                    ),
+                    signal: transaction.signal
+                });
+                if (typeof release === 'function') releases.push(release);
+            }
+            candidate = await this.runtime?.stageCandidate?.(
+                transaction.target,
+                transaction.nextComponents,
+                {
+                    beforeComponents: transaction.beforeComponents,
+                    objectState: transaction.nextObject,
+                    signal: transaction.signal
+                }
+            );
+        } catch (error) {
+            await candidate?.dispose?.();
+            for (const release of releases.reverse()) {
+                try { await release(); } catch { /* staged cleanup only */ }
+            }
+            throw error;
+        }
+        return {
+            promote: () => candidate?.promote?.() ?? true,
+            async dispose() {
+                await candidate?.dispose?.();
+                for (const release of releases.reverse()) await release();
+            }
+        };
+    },
+
+    _preflightComponentTransactionSync(transaction) {
+        const releases = [];
+        try {
+            for (const component of this._changedTransactionRecords(
+                transaction.beforeComponents, transaction.nextComponents)) {
+                const definition = this.registry.get(component?.type);
+                if (typeof definition?.prepareTransactionSync === 'function') {
+                    const release = definition.prepareTransactionSync({
+                        grid: this.grid,
+                        target: transaction.target,
+                        component: cloneJSON(component, component)
+                    });
+                    if (release && typeof release.then === 'function') {
+                        throw new Error('Component transaction preflight must be synchronous');
+                    }
+                    if (typeof release === 'function') releases.push(release);
+                } else if (typeof definition?.prepareTransaction === 'function') {
+                    throw new Error('This component edit requires asynchronous preparation');
+                }
+            }
+        } catch (error) {
+            for (const release of releases.reverse()) {
+                try { release(); } catch { /* staged cleanup only */ }
+            }
+            throw error;
+        }
+        return () => {
+            for (const release of releases.reverse()) release();
+        };
+    },
+
+    _commitTarget(target, { objectPatch = null } = {}) {
+        const spaces = this.grid.modules.get('core.spaces');
+        let committed;
+        if (target.kind === 'object') {
+            if (typeof spaces?.api?.commitEntityTransform !== 'function') return false;
+            committed = spaces.api.commitEntityTransform(target.id, {
+                components: true,
+                propertyOverrides: objectPatch?.properties || null
+            });
+        } else {
+            if (typeof spaces?.api?.commitSpaceComponents !== 'function') return false;
+            committed = spaces.api.commitSpaceComponents(Number(target.id));
+        }
+        if (committed === false) return false;
         this.grid.modules.emit('component:changed', { target });
+        return true;
     },
 
     _queueMigrationCommit(target) {
@@ -448,7 +926,57 @@ export default {
             return cloneJSON(Array.isArray(components) ? components : [], []);
         },
 
-        restoreComponentsSnapshot(rawTarget, snapshot) {
+        getComponentRevision(rawTarget, options = {}) {
+            const target = normalizeTarget(rawTarget, this.grid);
+            if (!target) return null;
+            const components = this.api.getComponents(target);
+            let objectState = null;
+            if (target.kind === 'object') {
+                const object = this.grid.modules.get('core.entities')?.api?.get?.(target.id);
+                if (!object) return null;
+                if (options?.includeObjectState === true) {
+                    objectState = this._captureTransactionObjectState({
+                        target,
+                        host: object,
+                        components
+                    });
+                }
+            }
+            // Public component revisions back component-only editor history.
+            // Object presentation state (legacy Spinner rotation, physics,
+            // animation, and other runtime transforms) must not stale those
+            // entries. Transactions with an explicit related objectPatch use
+            // the opt-in full object-state revision mode instead.
+            return componentRevision(components, objectState);
+        },
+
+        getComponentsWithRevision(rawTarget, options = {}) {
+            const target = normalizeTarget(rawTarget, this.grid);
+            if (!target) return null;
+            const components = this.api.getComponents(target);
+            const revision = this.api.getComponentRevision(target, options);
+            return revision ? { target, components, revision } : null;
+        },
+
+        async applyComponentTransaction(rawTarget, operations, options = {}) {
+            if (!this.transactions) throw new Error('Component transactions are unavailable');
+            return await this.transactions.execute(rawTarget, operations, options);
+        },
+
+        async restoreComponentsSnapshot(rawTarget, snapshot, options = {}) {
+            if (this.transactions) {
+                try {
+                    await this.transactions.execute(
+                        rawTarget,
+                        [{ op: 'replace', components: snapshot }],
+                        options
+                    );
+                    return true;
+                } catch (error) {
+                    if (options.expectedRevision || error?.code === 'COMPONENT_REVISION_CONFLICT') throw error;
+                    return false;
+                }
+            }
             const resolved = this._resolveMutableTarget(rawTarget);
             if (!resolved || !Array.isArray(snapshot)) return false;
             const next = cloneJSON(snapshot, null);
@@ -469,7 +997,28 @@ export default {
             return true;
         },
 
-        async addComponent(rawTarget, type, initialProperties = {}) {
+        async addComponent(rawTarget, type, initialProperties = {}, options = {}) {
+            if (this.transactions) {
+                const componentId = options.id || createStableId();
+                try {
+                    const result = await this.transactions.execute(rawTarget, [{
+                        op: 'add',
+                        type,
+                        id: componentId,
+                        enabled: options.enabled,
+                        properties: initialProperties,
+                        index: options.index
+                    }], options);
+                    return cloneJSON(
+                        result.components.find((component) => component?.id === componentId),
+                        null
+                    );
+                } catch (error) {
+                    if (error?.code === 'COMPONENT_PERMISSION_DENIED'
+                        || error?.code === 'COMPONENT_TARGET_MISSING') return null;
+                    throw error;
+                }
+            }
             let resolved = this._resolveMutableTarget(rawTarget);
             const definition = this.registry.get(type);
             if (!resolved || !definition || !definition.targets.includes(resolved.target.kind)) return null;
@@ -500,7 +1049,37 @@ export default {
             return cloneJSON(component, null);
         },
 
-        async pasteComponent(rawTarget, clipboardPayload) {
+        async pasteComponent(rawTarget, clipboardPayload, options = {}) {
+            if (this.transactions) {
+                const payload = parseComponentClipboardPayload(clipboardPayload);
+                const target = normalizeTarget(rawTarget, this.grid);
+                if (!target) return null;
+                const prepared = this.registry.prepare(payload.component, target.kind);
+                if (!prepared.known) {
+                    throw new Error(`Component type '${payload.component.type || 'unknown'}' is not installed`);
+                }
+                if (prepared.unsupportedVersion || prepared.errors.length) {
+                    throw new Error(prepared.errors.map((error) => error.message).join('; '));
+                }
+                const [component] = cloneComponentInstances(
+                    [prepared.component],
+                    undefined,
+                    this.registry
+                );
+                try {
+                    const result = await this.transactions.execute(rawTarget, [{
+                        op: 'insert',
+                        component
+                    }], options);
+                    return cloneJSON(
+                        result.components.find((candidate) => candidate?.id === component.id),
+                        null
+                    );
+                } catch (error) {
+                    if (error?.code === 'COMPONENT_PERMISSION_DENIED') return null;
+                    throw error;
+                }
+            }
             let resolved = this._resolveMutableTarget(rawTarget);
             if (!resolved) return null;
 
@@ -546,7 +1125,11 @@ export default {
                 throw new Error(`${definition.displayName} can only be attached once`);
             }
 
-            const [component] = cloneComponentInstances([prepared.component]);
+            const [component] = cloneComponentInstances(
+                [prepared.component],
+                undefined,
+                this.registry
+            );
             const finalPrepared = this.registry.prepare(component, resolved.target.kind);
             if (!finalPrepared.known || finalPrepared.unsupportedVersion || finalPrepared.errors.length) {
                 throw new Error(finalPrepared.errors.map((error) => error.message).join('; ')
@@ -558,7 +1141,17 @@ export default {
             return cloneJSON(finalPrepared.component, null);
         },
 
-        removeComponent(rawTarget, componentId) {
+        removeComponent(rawTarget, componentId, options = {}) {
+            if (this.transactions) {
+                try {
+                    this.transactions.executeSync(rawTarget, [{ op: 'remove', componentId }], options);
+                    return true;
+                } catch (error) {
+                    if (options.expectedRevision || error?.code === 'COMPONENT_REVISION_CONFLICT'
+                        || error?.code === 'COMPONENT_TRANSACTION_BUSY') throw error;
+                    return false;
+                }
+            }
             const resolved = this._resolveMutableTarget(rawTarget);
             if (!resolved) return false;
             const index = resolved.components.findIndex((item) => item?.id === componentId);
@@ -569,7 +1162,21 @@ export default {
             return true;
         },
 
-        moveComponent(rawTarget, componentId, placement = {}) {
+        moveComponent(rawTarget, componentId, placement = {}, options = {}) {
+            if (this.transactions) {
+                try {
+                    this.transactions.executeSync(rawTarget, [{
+                        op: 'move',
+                        componentId,
+                        ...placement
+                    }], options);
+                    return true;
+                } catch (error) {
+                    if (options.expectedRevision || error?.code === 'COMPONENT_REVISION_CONFLICT'
+                        || error?.code === 'COMPONENT_TRANSACTION_BUSY') throw error;
+                    return false;
+                }
+            }
             const resolved = this._resolveMutableTarget(rawTarget);
             if (!resolved || typeof componentId !== 'string' || !componentId) return false;
             const sourceIndex = resolved.components.findIndex((item) => item?.id === componentId);
@@ -593,7 +1200,18 @@ export default {
             return true;
         },
 
-        setComponentEnabled(rawTarget, componentId, enabled) {
+        setComponentEnabled(rawTarget, componentId, enabled, options = {}) {
+            if (this.transactions) {
+                return this.transactions.execute(rawTarget, [{
+                        op: 'enable', componentId, enabled
+                    }], options)
+                    .then(() => true)
+                    .catch((error) => {
+                        if (error?.code === 'COMPONENT_PERMISSION_DENIED'
+                            || error?.code === 'COMPONENT_TARGET_MISSING') return false;
+                        throw error;
+                    });
+            }
             const resolved = this._resolveMutableTarget(rawTarget);
             const component = resolved?.components.find((item) => item?.id === componentId);
             if (!component) return false;
@@ -605,15 +1223,59 @@ export default {
             return true;
         },
 
-        async setComponentProperty(rawTarget, componentId, property, value) {
+        /**
+         * Compatibility-only synchronous toggle for callers that cannot yet
+         * await setComponentEnabled(). It rejects definitions that require
+         * async transaction preparation and should not be used by new UI.
+         */
+        setComponentEnabledSync(rawTarget, componentId, enabled, options = {}) {
+            if (this.transactions) {
+                try {
+                    this.transactions.executeSync(rawTarget, [{
+                        op: 'enable', componentId, enabled
+                    }], options);
+                    return true;
+                } catch (error) {
+                    if (options.expectedRevision || error?.code === 'COMPONENT_REVISION_CONFLICT'
+                        || error?.code === 'COMPONENT_TRANSACTION_BUSY'
+                        || error?.code === 'COMPONENT_TRANSACTION_ASYNC_REQUIRED') throw error;
+                    return false;
+                }
+            }
+            const resolved = this._resolveMutableTarget(rawTarget);
+            const component = resolved?.components.find((item) => item?.id === componentId);
+            if (!component) return false;
+            const definition = this.registry.get(component.type);
+            if (!definition || component.version !== definition.version) return false;
+            component.enabled = enabled !== false;
+            this.runtime.reconcileTarget(resolved.target);
+            return this._commitTarget(resolved.target) !== false;
+        },
+
+        async setComponentProperty(rawTarget, componentId, property, value, options = {}) {
             return await this.api.setComponentProperties(
                 rawTarget,
                 componentId,
-                { [property]: value }
+                { [property]: value },
+                options
             );
         },
 
-        async setComponentProperties(rawTarget, componentId, updates = {}) {
+        async setComponentProperties(rawTarget, componentId, updates = {}, options = {}) {
+            if (this.transactions) {
+                if (!updates || typeof updates !== 'object' || Array.isArray(updates)
+                    || !Object.keys(updates).length) return false;
+                try {
+                    await this.transactions.execute(rawTarget, [{
+                        op: 'set-properties', componentId, updates
+                    }], options);
+                    return true;
+                } catch (error) {
+                    if (error?.code === 'COMPONENT_PERMISSION_DENIED'
+                        || error?.code === 'COMPONENT_TARGET_MISSING') return false;
+                    throw error;
+                }
+            }
             let resolved = this._resolveMutableTarget(rawTarget);
             let component = resolved?.components.find((item) => item?.id === componentId);
             if (!component || !updates || typeof updates !== 'object' || Array.isArray(updates)) {
@@ -692,6 +1354,14 @@ export default {
             return this.registry.validate(component, targetKind);
         },
 
+        getSchemaDiagnostics(component, options = {}) {
+            return this.registry.diagnostics(component, options);
+        },
+
+        mapComponentReferences(component, mapper, options = {}) {
+            return this.registry.mapReferences(component, mapper, options);
+        },
+
         getComponentStatus(rawTarget, componentId) {
             const target = normalizeTarget(rawTarget, this.grid);
             return target
@@ -708,6 +1378,54 @@ export default {
         getComponentRuntimeState(rawTarget, componentId) {
             const target = normalizeTarget(rawTarget, this.grid);
             return target ? this.runtime.getEditorState(target, componentId) : null;
+        },
+
+        getComponentProfile(componentId) {
+            return this.runtime?.getProfile(componentId) || null;
+        },
+
+        getComponentProfilerSnapshot() {
+            return this.runtime?.getProfilerSnapshot() || null;
+        },
+
+        openComponentProfiler() {
+            return this.profilerWindow?.open?.() || null;
+        },
+
+        getComponentScheduleStatus(componentId) {
+            return this.runtime?.scheduler?.getTaskStatus?.(componentId) || null;
+        },
+
+        registerScheduledTask(options = {}) {
+            return this.runtime.registerScheduledTask(options);
+        },
+
+        setSchedulerPaused(paused, reason = 'manual') {
+            return this.runtime?.setSchedulerPaused(paused, reason) ?? false;
+        },
+
+        setSchedulerTimeScale(value) {
+            return this.runtime?.setSchedulerTimeScale(value) ?? false;
+        },
+
+        markComponentDirty(componentId, reason = 'api') {
+            return this.runtime?.scheduler?.markDirty?.(componentId, reason) || 0;
+        },
+
+        wakeComponent(componentId, reason = 'api') {
+            return this.runtime?.scheduler?.wake?.(componentId, reason) || 0;
+        },
+
+        sleepComponent(componentId, reason = 'api') {
+            return this.runtime?.scheduler?.sleep?.(componentId, reason) || 0;
+        },
+
+        runScheduledFrame(deltaTime, render = null) {
+            return this.runtime?.runScheduledFrame(deltaTime, render) === true;
+        },
+
+        runScheduledRenderFrame(render = null) {
+            return this.runtime?.runScheduledRenderFrame(render) === true;
         },
 
         attachObject(object) {
@@ -750,7 +1468,7 @@ export default {
         },
 
         cloneComponents(components) {
-            return cloneComponentInstances(components);
+            return cloneComponentInstances(components, undefined, this.registry);
         }
     }
 };

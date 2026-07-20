@@ -1,0 +1,337 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+import { CapsuleCharacterController } from '../src/modules/core/physics/CharacterController.js';
+import { PHYSICS_LIMITS, PhysicsWorld } from '../src/modules/core/physics/PhysicsWorld.js';
+import { SpatialQueryService } from '../src/modules/core/physics/SpatialQueryService.js';
+
+function near(actual, expected, tolerance = 1e-6) {
+    assert.ok(Math.abs(actual - expected) <= tolerance,
+        `expected ${actual} to be within ${tolerance} of ${expected}`);
+}
+
+test('fixed-step integration is chunk-stable and bounds catch-up work', () => {
+    const makeWorld = () => {
+        const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
+        world.createBody('owner', {
+            id: 'body', type: 'dynamic', velocity: { x: 3, y: -2, z: 1 },
+            shape: { type: 'sphere', radius: 0.25 }, canSleep: false
+        });
+        return world;
+    };
+    const oneChunk = makeWorld();
+    const twoChunks = makeWorld();
+    assert.equal(oneChunk.step(1 / 30).steps, 2);
+    twoChunks.step(1 / 60);
+    twoChunks.step(1 / 60);
+    assert.deepEqual(oneChunk.getBodyState('body'), twoChunks.getBodyState('body'));
+    near(oneChunk.getBodyState('body').position.x, 0.1);
+
+    const bounded = new PhysicsWorld({
+        fixedDelta: 1 / 60, maxCatchUpSteps: 2, gravity: { x: 0, y: 0, z: 0 }
+    });
+    const frame = bounded.step(1);
+    assert.equal(frame.steps, 2);
+    assert.ok(frame.droppedTime > 0.9, 'excess accumulated time is dropped deterministically');
+    assert.ok(frame.interpolationAlpha >= 0 && frame.interpolationAlpha < 1);
+
+    const capped = new PhysicsWorld({ maxBodies: 1 });
+    capped.createBody('owner', { id: 'one', type: 'static' });
+    assert.throws(() => capped.createBody('owner', { id: 'two', type: 'static' }), /budget exhausted/);
+    assert.equal(PHYSICS_LIMITS.maxBodies, 512);
+});
+
+test('body creation and collider replacement are transactional at proxy limits and ID collisions', () => {
+    const service = new SpatialQueryService({ maxProxies: 2 });
+    const world = new PhysicsWorld({ queryService: service, maxBodies: 4 });
+    const owner = Symbol('bodies');
+    const rawOwner = Symbol('raw');
+    world.createBody(owner, {
+        id: 'kept', type: 'static',
+        colliders: [{
+            id: 'original',
+            shape: { type: 'box', halfExtents: { x: 1, y: 1, z: 1 } }
+        }]
+    });
+    service.registerProxy(rawOwner, {
+        id: 'raw-capacity', shape: { type: 'sphere', radius: 1 }
+    });
+
+    assert.throws(() => world.createBody(owner, {
+        id: 'rejected', type: 'static', shape: { type: 'sphere', radius: 1 }
+    }), /proxy budget exhausted/);
+    assert.equal(world.bodies.has('rejected'), false);
+    assert.equal(world.owners.get(owner).bodies.has('rejected'), false);
+    assert.equal(service.getProxy('physics:rejected:main'), null);
+
+    assert.throws(() => world.updateBody(owner, 'kept', {
+        colliders: [
+            { id: 'replacement-a', shape: { type: 'sphere', radius: 1 } },
+            { id: 'replacement-b', shape: { type: 'sphere', radius: 1 } }
+        ]
+    }), /proxy budget exhausted/);
+    assert.ok(service.getProxy('physics:kept:original'));
+    assert.equal(service.getProxy('physics:kept:replacement-a'), null);
+    assert.equal(world.serializeConfiguration().bodies[0].colliders[0].id, 'original');
+
+    service.unregisterProxy(rawOwner, 'raw-capacity');
+    world.createBody(owner, {
+        id: 'a:b', type: 'static',
+        colliders: [{ id: 'c', shape: { type: 'sphere', radius: 1 } }]
+    });
+    assert.throws(() => world.createBody(owner, {
+        id: 'a', type: 'static',
+        colliders: [{ id: 'b:c', shape: { type: 'sphere', radius: 1 } }]
+    }), /already used by body/);
+    assert.equal(world.bodies.has('a'), false);
+    assert.equal(world.proxyToBody.get('physics:a:b:c'), 'a:b');
+});
+
+test('static and kinematic bodies preserve their distinct fixed-step semantics', () => {
+    const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
+    world.createBody('owner', {
+        id: 'static', type: 'static', velocity: { x: 100, y: 0, z: 0 },
+        shape: { type: 'box', halfExtents: { x: 0.1, y: 0.1, z: 0.1 } }
+    });
+    world.createBody('owner', {
+        id: 'kinematic', type: 'kinematic', position: { x: 0, y: 2, z: 0 },
+        shape: { type: 'box', halfExtents: { x: 0.1, y: 0.1, z: 0.1 } }
+    });
+    assert.equal(world.setKinematicTarget('static', { position: { x: 2 } }), false);
+    assert.equal(world.setKinematicTarget('kinematic', {
+        position: { x: 1, y: 2, z: 0 }
+    }), true);
+    world.fixedStep();
+    near(world.getBodyState('static').position.x, 0);
+    near(world.getBodyState('kinematic').position.x, 1);
+    assert.ok(world.getBodyState('kinematic').velocity.x > 0);
+    world.fixedStep();
+    near(world.getBodyState('kinematic').position.x, 1);
+    near(world.getBodyState('kinematic').velocity.x, 0);
+});
+
+test('collisions and triggers emit pair transitions while queues stay bounded', () => {
+    const queryService = new SpatialQueryService();
+    const world = new PhysicsWorld({ queryService, maxEvents: 16 });
+    const owner = Symbol('world');
+    world.createBody(owner, {
+        id: 'floor', type: 'static', position: { y: -0.25 },
+        shape: { type: 'box', halfExtents: { x: 4, y: 0.25, z: 4 } }
+    });
+    world.createBody(owner, {
+        id: 'sensor', type: 'static', position: { y: 2 }, trigger: true,
+        shape: { type: 'box', halfExtents: { x: 1, y: 0.2, z: 1 } }
+    });
+    world.createBody(owner, {
+        id: 'ball', type: 'dynamic', position: { y: 4 },
+        shape: { type: 'sphere', radius: 0.25 }, material: { restitution: 0 }
+    });
+    for (let index = 0; index < 180; index++) world.fixedStep();
+
+    const ball = world.getBodyState('ball');
+    near(ball.position.y, 0.25, 1e-4);
+    near(ball.velocity.y, 0, 1e-6);
+    const collisions = world.drainCollisionEvents();
+    assert.equal(collisions.filter((event) => event.type === 'start').length, 1);
+    assert.equal(collisions[0].bodyB === 'floor' || collisions[0].bodyA === 'floor', true);
+    const triggers = world.drainTriggerEvents();
+    assert.deepEqual(triggers.map((event) => event.type), ['start', 'end']);
+    assert.equal(triggers.every((event) => event.bodyA === 'ball' || event.bodyB === 'ball'), true);
+
+    const boundedQuery = new SpatialQueryService();
+    const boundedWorld = new PhysicsWorld({
+        queryService: boundedQuery, gravity: { x: 0, y: 0, z: 0 }, maxEvents: 1
+    });
+    boundedWorld.createBody('body-owner', {
+        id: 'probe', type: 'dynamic', canSleep: false,
+        shape: { type: 'sphere', radius: 0.5 }
+    });
+    const triggerOwner = {};
+    for (const id of ['trigger-a', 'trigger-b', 'trigger-c']) {
+        boundedQuery.registerProxy(triggerOwner, {
+            id, trigger: true, shape: { type: 'sphere', radius: 1 }
+        });
+    }
+    const boundedFrame = boundedWorld.step(1 / 60);
+    assert.equal(boundedFrame.triggerQueue, 1);
+    assert.equal(boundedFrame.eventOverflow.trigger, 2);
+    assert.equal(boundedWorld.drainTriggerEvents().length, 1);
+});
+
+test('axis locks, mass, sleep, wake, and owner lifecycle are explicit', () => {
+    const world = new PhysicsWorld({ gravity: { x: 0, y: 0, z: 0 } });
+    const owner = Symbol('owner');
+    world.createBody(owner, {
+        id: 'locked', type: 'dynamic', mass: 2,
+        velocity: { x: 5, y: 1, z: 0 },
+        locks: { translation: { x: true } },
+        shape: { type: 'sphere', radius: 0.2 }, canSleep: false
+    });
+    world.fixedStep();
+    const locked = world.getBodyState('locked');
+    near(locked.position.x, 0);
+    assert.ok(locked.position.y > 0);
+    near(locked.velocity.x, 0);
+    world.applyImpulse('locked', { x: 0, y: 2, z: 0 });
+    near(world.getBodyState('locked').velocity.y, 2);
+
+    world.createBody(owner, {
+        id: 'sleeper', type: 'dynamic', sleepDelay: 1 / 30,
+        shape: { type: 'sphere', radius: 0.2 }
+    });
+    world.fixedStep();
+    world.fixedStep();
+    assert.equal(world.getBodyState('sleeper').sleeping, true);
+    assert.equal(world.applyForce('sleeper', { x: 1, y: 0, z: 0 }), true);
+    assert.equal(world.getBodyState('sleeper').sleeping, false);
+
+    assert.equal(world.unregisterOwner(Symbol('stale')), 0);
+    assert.equal(world.unregisterOwner(owner), 2);
+    assert.equal(world.getBodyState('locked'), null);
+    assert.equal(world.queryService.proxies.size, 0);
+});
+
+test('bounded constraints converge and serialization excludes transient runtime state', () => {
+    const world = new PhysicsWorld({
+        gravity: { x: 0, y: 0, z: 0 }, maxJoints: 1, constraintIterations: 4
+    });
+    const owner = 'owner';
+    world.createBody(owner, {
+        id: 'anchor', type: 'static', shape: { type: 'sphere', radius: 0.1 }
+    });
+    world.createBody(owner, {
+        id: 'bob', type: 'dynamic', position: { x: 2, y: 0, z: 0 }, canSleep: false,
+        shape: { type: 'sphere', radius: 0.1 }
+    });
+    assert.equal(world.createJoint(owner, {
+        id: 'link', type: 'distance', bodyA: 'anchor', bodyB: 'bob', restLength: 1
+    }), 'link');
+    assert.throws(() => world.createJoint(owner, {
+        id: 'too-many', bodyA: 'anchor', bodyB: 'bob'
+    }), /budget exhausted/);
+    world.fixedStep();
+    near(world.getBodyState('bob').position.x, 1);
+
+    world.applyImpulse('bob', { x: 5, y: 0, z: 0 });
+    const serialized = world.serializeConfiguration();
+    assert.doesNotThrow(() => JSON.stringify(serialized));
+    assert.equal(serialized.version, 1);
+    assert.deepEqual(serialized.bodies.map((body) => body.id), ['anchor', 'bob']);
+    assert.equal(Object.hasOwn(serialized.bodies[1], 'sleeping'), false);
+    assert.equal(Object.hasOwn(serialized.bodies[1], 'force'), false);
+    assert.equal(Object.hasOwn(serialized.bodies[1], 'contacts'), false);
+    assert.deepEqual(serialized.joints.map((joint) => joint.id), ['link']);
+
+    assert.equal(world.removeJoint('stale', 'link'), false);
+    assert.equal(world.removeJoint(owner, 'link'), true);
+    assert.equal(world.removeJoint(owner, 'link'), false);
+    assert.equal(world.destroy(), 2);
+    assert.equal(world.destroy(), 0);
+});
+
+test('capsule controller grounds, rejects steep slopes, climbs steps, and blocks on walls', () => {
+    const service = new SpatialQueryService();
+    const owner = {};
+    service.registerProxy(owner, {
+        id: 'floor', shape: { type: 'box', halfExtents: { x: 10, y: 0.1, z: 10 } },
+        position: { y: -0.1 }
+    });
+    service.registerProxy(owner, {
+        id: 'step', shape: { type: 'box', halfExtents: { x: 0.35, y: 0.1, z: 2 } },
+        position: { x: 1, y: 0.1 }
+    });
+    service.registerProxy(owner, {
+        id: 'wall', shape: { type: 'box', halfExtents: { x: 0.1, y: 2, z: 2 } },
+        position: { x: 3, y: 1 }
+    });
+    const controller = new CapsuleCharacterController(service, {
+        id: 'player', ownerToken: 'player-owner', position: { x: 0, y: 1, z: 0 },
+        radius: 0.3, halfHeight: 0.7, stepHeight: 0.3, groundSnap: 0.2,
+        skinWidth: 0.005
+    });
+    assert.equal(controller.move({ x: 0, y: 0, z: 0 }).grounded, true);
+    const stepped = controller.move({ x: 1.5, y: 0, z: 0 });
+    assert.ok(stepped.position.x > 1.35, 'controller traverses a step below its step budget');
+    assert.equal(stepped.grounded, true);
+    const blocked = controller.move({ x: 3, y: 0, z: 0 });
+    assert.ok(blocked.position.x < 2.71, 'capsule stops before the wall face');
+    assert.ok(blocked.contacts.some((hit) => hit.proxyId === 'wall'));
+
+    const slopeService = new SpatialQueryService();
+    const slopeOwner = {};
+    slopeService.registerProxy(slopeOwner, {
+        id: 'ramp', shape: { type: 'box', halfExtents: { x: 2, y: 0.1, z: 2 } },
+        rotation: { z: Math.PI / 6 }
+    });
+    const gentle = new CapsuleCharacterController(slopeService, {
+        id: 'gentle', position: { y: 2 }, radius: 0.3, halfHeight: 0.7,
+        maxSlopeAngle: Math.PI / 4, stepHeight: 0
+    });
+    const steep = new CapsuleCharacterController(slopeService, {
+        id: 'steep', position: { x: 0, y: 2, z: 0.8 }, radius: 0.3, halfHeight: 0.7,
+        maxSlopeAngle: Math.PI / 9, stepHeight: 0
+    });
+    assert.equal(gentle.move({ y: -2 }).grounded, true);
+    assert.equal(steep.move({ y: -2 }).grounded, false);
+});
+
+test('controller follows moving platforms and teleport clears transient state', () => {
+    const service = new SpatialQueryService();
+    const platformOwner = {};
+    service.registerProxy(platformOwner, {
+        id: 'platform',
+        shape: { type: 'box', halfExtents: { x: 3, y: 0.1, z: 3 } },
+        position: { x: 0, y: -0.1, z: 0 }, metadata: { movingPlatform: true }
+    });
+    const controller = new CapsuleCharacterController(service, {
+        id: 'rider', position: { x: 0, y: 1, z: 0 }, radius: 0.5, halfHeight: 0.5,
+        groundSnap: 0.2
+    });
+    assert.equal(controller.move({}).groundProxyId, 'platform');
+    service.updateProxy(platformOwner, 'platform', { position: { x: 1, y: -0.1, z: 0 } });
+    const carried = controller.move({});
+    near(carried.position.x, 1);
+    assert.equal(carried.groundProxyId, 'platform');
+
+    controller.setVelocity({ x: 2, y: 3, z: 4 });
+    assert.equal(controller.teleport({ x: 8, y: 9, z: 10 }), true);
+    assert.deepEqual(controller.getState(), {
+        id: 'rider', proxyId: 'character:rider',
+        position: { x: 8, y: 9, z: 10 }, velocity: { x: 0, y: 0, z: 0 },
+        grounded: false, groundProxyId: null, groundNormal: { x: 0, y: 1, z: 0 }
+    });
+    assert.equal(controller.destroy(), true);
+    assert.equal(controller.destroy(), false);
+    assert.equal(service.getProxy('character:rider'), null);
+});
+
+test('controller treats tagged legacy platforms as one-way walkable surfaces', () => {
+    const service = new SpatialQueryService();
+    service.registerProxy('platform-owner', {
+        id: 'one-way',
+        shape: { type: 'box', halfExtents: { x: 2, y: 0.1, z: 2 } },
+        position: { x: 0, y: 1, z: 0 },
+        metadata: { walkable: true, oneWayWalkable: true }
+    });
+    const controller = new CapsuleCharacterController(service, {
+        id: 'one-way-rider',
+        position: { x: 0, y: 0, z: 0 },
+        radius: 0.25,
+        halfHeight: 0.25,
+        skinWidth: 0.005,
+        groundSnap: 0.2,
+        stepHeight: 0
+    });
+
+    const rising = controller.move({ x: 0, y: 2, z: 0 });
+    assert.ok(rising.position.y > 1.5, 'upward movement passes through the one-way slab');
+    assert.equal(rising.contacts.some((hit) => hit.proxyId === 'one-way'), false);
+
+    controller.teleport({ x: 0, y: 2, z: 0 });
+    controller.setVelocity({ x: 0, y: -2, z: 0 });
+    const falling = controller.move({ x: 0, y: -2, z: 0 });
+    assert.equal(falling.grounded, true);
+    assert.equal(falling.groundProxyId, 'one-way');
+    assert.ok(falling.position.y >= 1.5,
+        'the descending capsule lands with its bottom on the one-way top');
+});

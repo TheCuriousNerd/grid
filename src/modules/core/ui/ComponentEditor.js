@@ -18,6 +18,11 @@ import {
     readComponentClipboard,
     storeComponentClipboard
 } from '../components/ComponentClipboard.js';
+import {
+    applyComponentSchemaDefaults,
+    normalizeComponentReference,
+    normalizeComponentSchema
+} from '../components/ComponentSchema.js';
 import { getEntityDisplayName } from '../console/CommandUtils.js';
 
 const ACTION_TYPES = [
@@ -168,6 +173,61 @@ function fieldIsVisible(schema = {}, properties = {}) {
     return true;
 }
 
+function isPlainRecord(value) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === Object.prototype || prototype === null;
+}
+
+function valueAtSchemaPath(value, path) {
+    const segments = Array.isArray(path)
+        ? path
+        : String(path || '').split('.').filter(Boolean);
+    let cursor = value;
+    for (const segment of segments) {
+        if (cursor === null || cursor === undefined) return undefined;
+        cursor = cursor[segment];
+    }
+    return cursor;
+}
+
+function withValueAtSchemaPath(value, path, nextValue) {
+    const segments = Array.isArray(path)
+        ? path
+        : String(path || '').split('.').filter(Boolean);
+    if (!segments.length) return nextValue;
+    const result = isPlainRecord(value) ? cloneJSON(value, {}) : {};
+    let cursor = result;
+    for (let index = 0; index < segments.length - 1; index++) {
+        const segment = segments[index];
+        cursor[segment] = isPlainRecord(cursor[segment]) ? { ...cursor[segment] } : {};
+        cursor = cursor[segment];
+    }
+    cursor[segments.at(-1)] = nextValue;
+    return result;
+}
+
+function schemaValueMatches(schema, value) {
+    const type = schema?.type;
+    if (type === 'optional') return value === null || value === undefined
+        || schemaValueMatches(schema.value, value);
+    if (type === 'struct' || type === 'map' || type === 'object' || type === 'asset') {
+        return isPlainRecord(value);
+    }
+    if (type === 'list' || type === 'array' || type === 'actions'
+        || type === 'curve' || type === 'gradient') return Array.isArray(value);
+    if (type === 'string' || type === 'behavior' || type === 'color' || type === 'enum') {
+        return typeof value === 'string';
+    }
+    if (type === 'number' || type === 'integer') return typeof value === 'number';
+    if (type === 'boolean') return typeof value === 'boolean';
+    if (type === 'reference') {
+        return value === null || value === undefined || typeof value === 'string'
+            || isPlainRecord(value);
+    }
+    return true;
+}
+
 function runtimeControlIsVisible(descriptor = {}, properties = {}, component = null) {
     if (typeof descriptor.visibleWhen === 'function') {
         try {
@@ -291,6 +351,8 @@ export class ComponentEditor {
         this._suppressComponentRender = 0;
         this._deferredExternalRender = false;
         this._focusedComponentId = null;
+        this._revision = null;
+        this._mutationExpectedRevision = null;
     }
 
     static injectStyles() {
@@ -526,7 +588,14 @@ export class ComponentEditor {
 
     _components() {
         try {
-            return asArray(this._api()?.getComponents?.(this.target));
+            const snapshot = this._api()?.getComponentsWithRevision?.(this.target);
+            if (snapshot && Array.isArray(snapshot.components)) {
+                this._revision = snapshot.revision || null;
+                return snapshot.components;
+            }
+            const components = asArray(this._api()?.getComponents?.(this.target));
+            this._revision = this._api()?.getComponentRevision?.(this.target) || null;
+            return components;
         } catch (error) {
             this.inlineError = error?.message || 'Components could not be loaded.';
             return [];
@@ -580,16 +649,26 @@ export class ComponentEditor {
         paste.title = 'Paste the last copied Grid component';
         paste.setAttribute('aria-label', 'Paste component');
         paste.addEventListener('click', () => {
-            void this._mutate(async () => {
+            void this._mutate(async (expectedRevision) => {
                 const payload = await this._readClipboardPayload();
-                const created = await this._api().pasteComponent(this.target, payload);
+                const created = await this._api().pasteComponent(
+                    this.target,
+                    payload,
+                    expectedRevision ? { expectedRevision } : {}
+                );
                 if (created?.id) this.expanded.add(created.id);
                 return created;
             }, 'Component pasted');
         });
+        const profiler = document.createElement('button');
+        profiler.className = 'ce-btn';
+        profiler.type = 'button';
+        profiler.textContent = 'Profiler';
+        profiler.title = 'Open phase, budget, and per-instance component metrics';
+        profiler.addEventListener('click', () => this._api()?.openComponentProfiler?.());
         const actions = document.createElement('div');
         actions.className = 'ce-toolbar-actions';
-        actions.append(paste, add);
+        actions.append(profiler, paste, add);
         toolbar.append(summary, actions);
         fragment.appendChild(toolbar);
 
@@ -699,8 +778,13 @@ export class ComponentEditor {
                     button.title = button.disabled && alreadyAttached
                         ? 'Only one instance of this component is allowed.'
                         : `Add ${definition.displayName || definition.type}`;
-                    button.addEventListener('click', () => this._mutate(async () => {
-                        const created = await this._api().addComponent(this.target, definition.type);
+                    button.addEventListener('click', () => this._mutate(async (expectedRevision) => {
+                        const created = await this._api().addComponent(
+                            this.target,
+                            definition.type,
+                            {},
+                            expectedRevision ? { expectedRevision } : {}
+                        );
                         if (created?.id) this.expanded.add(created.id);
                         this.addOpen = false;
                         return created;
@@ -760,7 +844,12 @@ export class ComponentEditor {
                 ? { beforeId: anchor.id }
                 : { afterId: anchor.id };
             void this._mutate(
-                () => this._api().moveComponent(this.target, component.id, placement),
+                (expectedRevision) => this._api().moveComponent(
+                    this.target,
+                    component.id,
+                    placement,
+                    expectedRevision ? { expectedRevision } : {}
+                ),
                 `Moved ${definition?.displayName || humanize(component.type)}`,
                 { focusComponentId: component.id }
             );
@@ -789,10 +878,11 @@ export class ComponentEditor {
             const after = card.dataset.dropPosition === 'after';
             this._clearDragState();
             void this._mutate(
-                () => this._api().moveComponent(
+                (expectedRevision) => this._api().moveComponent(
                     this.target,
                     draggedId,
-                    after ? { afterId: component.id } : { beforeId: component.id }
+                    after ? { afterId: component.id } : { beforeId: component.id },
+                    expectedRevision ? { expectedRevision } : {}
                 ),
                 'Component order updated'
             );
@@ -846,7 +936,12 @@ export class ComponentEditor {
         enabledBox.disabled = !canTarget || !definition || versionMismatch;
         enabledBox.setAttribute('aria-label', `Enable ${name.textContent}`);
         enabledBox.addEventListener('change', () => this._mutate(
-            () => this._api().setComponentEnabled(this.target, component.id, enabledBox.checked),
+            (expectedRevision) => this._api().setComponentEnabled(
+                this.target,
+                component.id,
+                enabledBox.checked,
+                expectedRevision ? { expectedRevision } : {}
+            ),
             `${name.textContent} ${enabledBox.checked ? 'enabled' : 'disabled'}`));
         const enabledText = document.createElement('span');
         enabledText.textContent = 'On';
@@ -886,7 +981,11 @@ export class ComponentEditor {
             }
             this.expanded.delete(component.id);
             void this._mutate(
-                () => this._api().removeComponent(this.target, component.id),
+                (expectedRevision) => this._api().removeComponent(
+                    this.target,
+                    component.id,
+                    expectedRevision ? { expectedRevision } : {}
+                ),
                 `Removed ${name.textContent}`);
         });
         head.append(drag, expand, title, enabled, copy, remove);
@@ -931,6 +1030,30 @@ export class ComponentEditor {
         if (['loading', 'updating'].includes(runtimeStatus?.state)) this._scheduleStatusRefresh();
         for (const message of [...validationMessages(validation), ...statusMessages(runtimeStatus)]) {
             body.appendChild(this._message(message.kind, message.text));
+        }
+        try {
+            const profile = this._api().getComponentProfile?.(component.id);
+            if (profile) {
+                const phases = profile.phases?.join(' → ') || 'idle';
+                const average = Number(profile.timing?.averageMs || 0).toFixed(2);
+                const last = Number(profile.timing?.lastMs || 0).toFixed(2);
+                const scheduler = this._message(
+                    profile.status === 'error' || profile.status === 'disabled' ? 'warning' : 'info',
+                    `Scheduler · ${phases} · ${last} ms last / ${average} ms avg · ` +
+                    `${profile.updateCount || 0} runs · ${profile.status || 'ready'}`
+                );
+                scheduler.classList.add('ce-scheduler-profile');
+                scheduler.title = [
+                    `${profile.assetLeases || 0} asset leases`,
+                    `${profile.particles || 0} particles`,
+                    `${profile.drawCalls || 0} draw calls`,
+                    `${profile.events?.queued || 0} queued events`,
+                    `${profile.network?.messages || 0} network messages`
+                ].join(' · ');
+                body.appendChild(scheduler);
+            }
+        } catch {
+            // Profiler presentation is diagnostic-only and must never prevent editing.
         }
 
         if (versionMismatch) {
@@ -1006,11 +1129,20 @@ export class ComponentEditor {
         const label = document.createElement('span');
         label.className = 'ce-field-label';
         label.textContent = schema.label || humanize(key);
-        const value = component.properties?.[key] ?? definition.defaultProperties?.[key] ?? schema.default;
+        const hasSavedValue = Object.prototype.hasOwnProperty.call(component.properties || {}, key);
+        const hasDefinitionDefault = Object.prototype.hasOwnProperty.call(
+            definition.defaultProperties || {}, key);
+        const value = hasSavedValue
+            ? component.properties[key]
+            : hasDefinitionDefault ? definition.defaultProperties[key] : schema.default;
         const defaultValue = Object.prototype.hasOwnProperty.call(definition.defaultProperties || {}, key)
             ? definition.defaultProperties[key]
             : schema.default;
-        const type = fieldType(schema, value);
+        const visibleProperties = {
+            ...(definition.defaultProperties || {}),
+            ...(component.properties || {})
+        };
+        const type = fieldType(normalizeComponentSchema(schema), value);
         heading.appendChild(label);
         if (!this.readOnly && defaultValue !== undefined
             && JSON.stringify(value) !== JSON.stringify(defaultValue)) {
@@ -1044,6 +1176,15 @@ export class ComponentEditor {
             } else {
                 control = this._buildBehaviorPropertiesControl(component, value);
             }
+        } else if (['struct', 'list', 'map', 'optional', 'union', 'conditional', 'reference']
+            .includes(type)) {
+            field.classList.add('ce-structured-field');
+            control = this._buildSchemaValueControl(
+                value,
+                schema,
+                (nextValue) => this._setProperty(component, key, nextValue),
+                { root: visibleProperties, parent: visibleProperties, path: [key] }
+            );
         } else if (type === 'json') {
             control = this._buildJSONControl(value, (nextValue) => {
                 this._setProperty(component, key, nextValue);
@@ -1220,15 +1361,498 @@ export class ComponentEditor {
         return container;
     }
 
-    _buildSchemaValueControl(value, schema, onChange) {
-        const type = fieldType(schema, value);
+    _schemaConditionMatches(condition, value, context) {
+        if (typeof condition === 'function') {
+            try {
+                return condition({
+                    value,
+                    parent: context.parent,
+                    root: context.root,
+                    path: context.path
+                }) === true;
+            } catch {
+                return false;
+            }
+        }
+        if (!isPlainRecord(condition)) return !!condition;
+        let candidate;
+        if (condition.property !== undefined) {
+            candidate = context.parent?.[condition.property];
+        } else if (condition.path !== undefined) {
+            candidate = valueAtSchemaPath(
+                condition.relative === 'parent' ? context.parent : context.root,
+                condition.path
+            );
+        } else {
+            candidate = value;
+        }
+        if (Object.prototype.hasOwnProperty.call(condition, 'equals')) {
+            return Object.is(candidate, condition.equals);
+        }
+        if (Object.prototype.hasOwnProperty.call(condition, 'notEquals')) {
+            return !Object.is(candidate, condition.notEquals);
+        }
+        if (Array.isArray(condition.oneOf)) return condition.oneOf.includes(candidate);
+        if (Object.prototype.hasOwnProperty.call(condition, 'exists')) {
+            return (candidate !== undefined && candidate !== null) === !!condition.exists;
+        }
+        if (Object.prototype.hasOwnProperty.call(condition, 'truthy')) {
+            return !!candidate === !!condition.truthy;
+        }
+        return !!candidate;
+    }
+
+    _schemaInitialValue(schema, value = undefined) {
+        let result;
+        try {
+            result = applyComponentSchemaDefaults(schema, value);
+        } catch {
+            result = cloneJSON(value, value);
+        }
+        if (schema.type === 'union') {
+            const variant = this._schemaUnionVariant(schema, result);
+            if (!variant) return result ?? null;
+            const seed = schemaValueMatches(variant.schema, result) ? result : undefined;
+            let next = this._schemaInitialValue(variant.schema, seed);
+            if (schema.discriminator) {
+                next = withValueAtSchemaPath(next, schema.discriminator, variant.tag);
+            }
+            return next;
+        }
+        if (result !== undefined && result !== null) return result;
+        switch (schema.type) {
+            case 'struct': return {};
+            case 'list': return [];
+            case 'map': return {};
+            case 'boolean': return false;
+            case 'number':
+            case 'integer': return 0;
+            case 'vector2': return { x: 0, y: 0 };
+            case 'vector3': return { x: 0, y: 0, z: 0 };
+            case 'enum': return optionEntries(schema)[0]?.[0] ?? '';
+            case 'conditional': return this._schemaInitialValue(schema.then);
+            case 'reference': return null;
+            default: return '';
+        }
+    }
+
+    _schemaUnionVariant(schema, value) {
+        const variants = schema.variants || [];
+        if (!variants.length) return null;
+        if (typeof schema.select === 'function') {
+            try {
+                const selected = schema.select(value);
+                const match = variants.find((variant, index) =>
+                    variant === selected || Object.is(variant.tag, selected) || index === selected);
+                if (match) return match;
+            } catch {
+                // Fall back to the discriminator/value shape below.
+            }
+        }
+        if (schema.discriminator) {
+            const tag = valueAtSchemaPath(value, schema.discriminator);
+            const match = variants.find((variant) => Object.is(variant.tag, tag));
+            if (match) return match;
+        }
+        return variants.find((variant) => schemaValueMatches(variant.schema, value)) || variants[0];
+    }
+
+    _disableSchemaControl(control) {
+        const visit = (node) => {
+            if (['INPUT', 'SELECT', 'TEXTAREA', 'BUTTON'].includes(node?.tagName)) {
+                node.disabled = true;
+            }
+            for (const child of node?.children || []) visit(child);
+        };
+        visit(control);
+        return control;
+    }
+
+    _buildReferenceControl(value, schema, onChange, readOnly) {
+        if (schema.sourceType === 'objectRef') {
+            const control = this._buildObjectRefControl(value, onChange);
+            return readOnly ? this._disableSchemaControl(control) : control;
+        }
+        if (schema.sourceType === 'componentRef') {
+            const saved = isPlainRecord(value) ? value : null;
+            const control = this._buildComponentRefControl(value, (nextValue) => {
+                if (!nextValue) {
+                    onChange(null);
+                    return;
+                }
+                const merged = { ...(saved || {}), ...nextValue };
+                if (!Object.prototype.hasOwnProperty.call(nextValue, 'objectId')) {
+                    delete merged.objectId;
+                }
+                onChange(merged);
+            });
+            return readOnly ? this._disableSchemaControl(control) : control;
+        }
+
+        const reference = normalizeComponentReference(value, schema);
+        const container = document.createElement('span');
+        container.className = 'ce-ref-control ce-canonical-ref';
+        const emit = (updates) => {
+            if (readOnly) return;
+            const next = { ...reference, ...updates, kind: reference.kind };
+            if (schema.required === true || schema.required === false) {
+                next.required = schema.required === true;
+            }
+            if (!next.objectId) delete next.objectId;
+            if (!next.componentId) delete next.componentId;
+            if (!next.spaceId) delete next.spaceId;
+            if (next.scope === 'self') {
+                delete next.objectId;
+                delete next.spaceId;
+            }
+            const hasTarget = next.kind === 'component'
+                ? !!next.componentId
+                : next.kind === 'space' ? !!next.spaceId : !!next.objectId;
+            next.state = next.scope === 'external'
+                ? 'external'
+                : (next.scope === 'self' && next.kind !== 'component') || hasTarget
+                    ? 'resolved'
+                    : 'missing';
+            onChange(next);
+        };
+
+        const scopes = [...(schema.allowedScopes || ['self', 'space', 'external'])];
+        if (!scopes.includes(reference.scope)) scopes.push(reference.scope);
+        if (scopes.length > 1) {
+            const scope = document.createElement('select');
+            scope.className = 'ce-select ce-ref-scope';
+            scope.setAttribute('aria-label', 'Reference scope');
+            for (const entry of scopes) scope.appendChild(new Option(humanize(entry), entry));
+            scope.value = reference.scope;
+            scope.disabled = readOnly;
+            scope.addEventListener('change', () => emit({ scope: scope.value }));
+            container.appendChild(scope);
+        }
+
+        if (reference.kind === 'component') {
+            const target = this._buildComponentRefControl(reference, (nextValue) => {
+                emit(nextValue || { objectId: null, componentId: null });
+            });
+            container.appendChild(target);
+        } else if (reference.kind === 'space') {
+            const target = document.createElement('input');
+            target.type = 'text';
+            target.className = 'ce-input';
+            target.setAttribute('aria-label', 'Referenced space');
+            target.placeholder = reference.scope === 'self' ? 'This space' : 'Space ID';
+            target.value = reference.spaceId || '';
+            target.disabled = readOnly || reference.scope === 'self';
+            target.addEventListener('keydown', (event) => event.stopPropagation());
+            target.addEventListener('change', () => emit({ spaceId: target.value.trim() || null }));
+            container.appendChild(target);
+        } else {
+            const target = this._buildObjectRefControl(reference.objectId || null, (objectId) => {
+                emit({ objectId });
+            });
+            if (reference.scope === 'self') this._disableSchemaControl(target);
+            container.appendChild(target);
+        }
+        return readOnly ? this._disableSchemaControl(container) : container;
+    }
+
+    _buildSchemaValueControl(value, rawSchema, onChange, rawContext = {}) {
+        const schema = normalizeComponentSchema(rawSchema);
+        const context = {
+            root: rawContext.root ?? value,
+            parent: rawContext.parent ?? rawContext.root ?? value,
+            path: Array.isArray(rawContext.path) ? rawContext.path : []
+        };
+        const readOnly = this.readOnly || rawContext.readOnly === true || schema.readOnly === true;
+        const emit = (nextValue) => {
+            if (!readOnly) onChange(nextValue);
+        };
+        let current;
+        try {
+            current = schema.type === 'conditional'
+                ? cloneJSON(value, value)
+                : applyComponentSchemaDefaults(schema, value);
+        } catch {
+            current = cloneJSON(value, value);
+        }
+        const childContext = (parent, segment, childReadOnly = readOnly) => ({
+            root: context.root,
+            parent,
+            path: [...context.path, segment],
+            readOnly: childReadOnly
+        });
+
+        if (schema.type === 'struct') {
+            const record = isPlainRecord(current) ? current : {};
+            const container = document.createElement('div');
+            container.className = 'ce-structured-editor ce-schema-struct';
+            for (const [key, childSchema] of Object.entries(schema.fields || {})) {
+                if (!fieldIsVisible(childSchema, record)) continue;
+                const row = document.createElement('label');
+                row.className = 'ce-field ce-nested-field';
+                const label = document.createElement('span');
+                label.className = 'ce-field-label';
+                label.textContent = childSchema.label || humanize(key);
+                const control = this._buildSchemaValueControl(
+                    record[key],
+                    childSchema,
+                    (nextValue) => emit({ ...record, [key]: nextValue }),
+                    childContext(record, key)
+                );
+                row.append(label, control);
+                if (childSchema.description) {
+                    const description = document.createElement('span');
+                    description.className = 'ce-field-description';
+                    description.textContent = childSchema.description;
+                    row.appendChild(description);
+                }
+                container.appendChild(row);
+            }
+            if (!container.children.length) {
+                container.appendChild(this._message('info', 'This structure has no editable fields.'));
+            }
+            return readOnly ? this._disableSchemaControl(container) : container;
+        }
+
+        if (schema.type === 'list') {
+            const items = Array.isArray(current) ? current : [];
+            const container = document.createElement('div');
+            container.className = 'ce-structured-editor ce-schema-list';
+            const minItems = Math.max(0, Number(schema.minItems) || 0);
+            const maxItems = Math.max(minItems, Number(schema.maxItems) || 128);
+            items.forEach((item, index) => {
+                const card = document.createElement('section');
+                card.className = 'ce-structured-card ce-schema-list-item';
+                const head = document.createElement('div');
+                head.className = 'ce-structured-head';
+                const title = document.createElement('strong');
+                title.textContent = schema.itemLabel
+                    ? `${schema.itemLabel} ${index + 1}`
+                    : `Item ${index + 1}`;
+                const actions = document.createElement('span');
+                actions.className = 'ce-inline-actions';
+                const moveUp = document.createElement('button');
+                moveUp.type = 'button';
+                moveUp.className = 'ce-btn';
+                moveUp.textContent = '↑';
+                moveUp.title = 'Move item up';
+                moveUp.disabled = readOnly || index === 0;
+                moveUp.addEventListener('click', () => {
+                    if (readOnly || index === 0) return;
+                    const next = [...items];
+                    [next[index - 1], next[index]] = [next[index], next[index - 1]];
+                    emit(next);
+                });
+                const moveDown = document.createElement('button');
+                moveDown.type = 'button';
+                moveDown.className = 'ce-btn';
+                moveDown.textContent = '↓';
+                moveDown.title = 'Move item down';
+                moveDown.disabled = readOnly || index >= items.length - 1;
+                moveDown.addEventListener('click', () => {
+                    if (readOnly || index >= items.length - 1) return;
+                    const next = [...items];
+                    [next[index], next[index + 1]] = [next[index + 1], next[index]];
+                    emit(next);
+                });
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'ce-btn danger';
+                remove.textContent = 'Remove';
+                remove.disabled = readOnly || items.length <= minItems;
+                remove.addEventListener('click', () => {
+                    if (!readOnly && items.length > minItems) {
+                        emit(items.filter((_, candidate) => candidate !== index));
+                    }
+                });
+                actions.append(moveUp, moveDown, remove);
+                head.append(title, actions);
+                card.append(head, this._buildSchemaValueControl(
+                    item,
+                    schema.items,
+                    (nextValue) => emit(items.map((candidate, candidateIndex) =>
+                        candidateIndex === index ? nextValue : candidate)),
+                    childContext(items, index)
+                ));
+                container.appendChild(card);
+            });
+            const add = document.createElement('button');
+            add.type = 'button';
+            add.className = 'ce-btn';
+            add.textContent = schema.addLabel || '+ Add item';
+            add.disabled = readOnly || items.length >= maxItems;
+            add.addEventListener('click', () => {
+                if (!readOnly && items.length < maxItems) {
+                    emit([...items, this._schemaInitialValue(schema.items)]);
+                }
+            });
+            container.appendChild(add);
+            return readOnly ? this._disableSchemaControl(container) : container;
+        }
+
+        if (schema.type === 'map') {
+            const entries = isPlainRecord(current) ? current : {};
+            const container = document.createElement('div');
+            container.className = 'ce-structured-editor ce-schema-map';
+            const keys = Object.keys(entries);
+            const minProperties = Math.max(0, Number(schema.minProperties) || 0);
+            const maxProperties = Math.max(minProperties, Number(schema.maxProperties) || 128);
+            for (const key of keys) {
+                const card = document.createElement('section');
+                card.className = 'ce-structured-card ce-schema-map-entry';
+                const head = document.createElement('div');
+                head.className = 'ce-structured-head';
+                const keyInput = document.createElement('input');
+                keyInput.type = 'text';
+                keyInput.className = 'ce-input ce-schema-map-key';
+                keyInput.setAttribute('aria-label', 'Map entry key');
+                keyInput.value = key;
+                keyInput.disabled = readOnly;
+                keyInput.addEventListener('keydown', (event) => event.stopPropagation());
+                keyInput.addEventListener('change', () => {
+                    if (readOnly) return;
+                    const nextKey = keyInput.value.trim();
+                    if (!nextKey || (nextKey !== key
+                        && Object.prototype.hasOwnProperty.call(entries, nextKey))) {
+                        keyInput.value = key;
+                        return;
+                    }
+                    const renamed = {};
+                    for (const [candidateKey, candidateValue] of Object.entries(entries)) {
+                        renamed[candidateKey === key ? nextKey : candidateKey] = candidateValue;
+                    }
+                    emit(renamed);
+                });
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'ce-btn danger';
+                remove.textContent = 'Remove';
+                remove.disabled = readOnly || keys.length <= minProperties;
+                remove.addEventListener('click', () => {
+                    if (readOnly || keys.length <= minProperties) return;
+                    const next = { ...entries };
+                    delete next[key];
+                    emit(next);
+                });
+                head.append(keyInput, remove);
+                card.append(head, this._buildSchemaValueControl(
+                    entries[key],
+                    schema.values,
+                    (nextValue) => emit({ ...entries, [key]: nextValue }),
+                    childContext(entries, key)
+                ));
+                container.appendChild(card);
+            }
+            const add = document.createElement('button');
+            add.type = 'button';
+            add.className = 'ce-btn';
+            add.textContent = schema.addLabel || '+ Add entry';
+            add.disabled = readOnly || keys.length >= maxProperties;
+            add.addEventListener('click', () => {
+                if (readOnly || keys.length >= maxProperties) return;
+                let index = keys.length + 1;
+                let key = schema.defaultKey || 'key';
+                while (Object.prototype.hasOwnProperty.call(entries, key)) {
+                    key = `${schema.defaultKey || 'key'}${index++}`;
+                }
+                emit({ ...entries, [key]: this._schemaInitialValue(schema.values) });
+            });
+            container.appendChild(add);
+            return readOnly ? this._disableSchemaControl(container) : container;
+        }
+
+        if (schema.type === 'optional') {
+            const container = document.createElement('div');
+            container.className = 'ce-structured-editor ce-schema-optional';
+            const enabled = current !== undefined && current !== null;
+            const toggleLabel = document.createElement('label');
+            toggleLabel.className = 'ce-inline-toggle';
+            const toggle = document.createElement('input');
+            toggle.type = 'checkbox';
+            toggle.className = 'ce-checkbox';
+            toggle.checked = enabled;
+            toggle.disabled = readOnly;
+            const toggleText = document.createElement('span');
+            toggleText.textContent = schema.toggleLabel || 'Set value';
+            toggle.addEventListener('change', () => emit(toggle.checked
+                ? this._schemaInitialValue(schema.value)
+                : null));
+            toggleLabel.append(toggle, toggleText);
+            container.appendChild(toggleLabel);
+            if (enabled) {
+                container.appendChild(this._buildSchemaValueControl(
+                    current,
+                    schema.value,
+                    emit,
+                    { ...context, readOnly }
+                ));
+            }
+            return readOnly ? this._disableSchemaControl(container) : container;
+        }
+
+        if (schema.type === 'union') {
+            const container = document.createElement('div');
+            container.className = 'ce-structured-editor ce-schema-union';
+            const variants = schema.variants || [];
+            const active = this._schemaUnionVariant(schema, current);
+            const selector = document.createElement('select');
+            selector.className = 'ce-select ce-schema-variant';
+            selector.setAttribute('aria-label', schema.variantLabel || 'Value type');
+            variants.forEach((variant, index) => selector.appendChild(new Option(
+                variant.label || humanize(variant.tag), String(index))));
+            selector.value = String(Math.max(0, variants.indexOf(active)));
+            selector.disabled = readOnly || variants.length < 2;
+            selector.addEventListener('change', () => {
+                if (readOnly) return;
+                const variant = variants[Number(selector.value)];
+                if (!variant) return;
+                const seed = schemaValueMatches(variant.schema, current) ? current : undefined;
+                let next = this._schemaInitialValue(variant.schema, seed);
+                if (schema.discriminator) {
+                    next = withValueAtSchemaPath(next, schema.discriminator, variant.tag);
+                }
+                emit(next);
+            });
+            container.appendChild(selector);
+            if (active) {
+                container.appendChild(this._buildSchemaValueControl(
+                    current,
+                    active.schema,
+                    (nextValue) => emit(schema.discriminator
+                        ? withValueAtSchemaPath(nextValue, schema.discriminator, active.tag)
+                        : nextValue),
+                    { ...context, readOnly }
+                ));
+            }
+            return readOnly ? this._disableSchemaControl(container) : container;
+        }
+
+        if (schema.type === 'conditional') {
+            const branch = this._schemaConditionMatches(schema.when, current, context)
+                ? schema.then
+                : schema.else;
+            const container = document.createElement('div');
+            container.className = 'ce-structured-editor ce-schema-conditional';
+            container.appendChild(this._buildSchemaValueControl(
+                current,
+                branch,
+                emit,
+                { ...context, readOnly }
+            ));
+            return readOnly ? this._disableSchemaControl(container) : container;
+        }
+
+        if (schema.type === 'reference') {
+            return this._buildReferenceControl(current, schema, emit, readOnly);
+        }
+
+        const type = fieldType(schema, current);
         if (type === 'boolean') {
             const control = document.createElement('input');
             control.type = 'checkbox';
             control.className = 'ce-checkbox';
-            control.checked = value === true;
-            control.disabled = this.readOnly;
-            control.addEventListener('change', () => onChange(control.checked));
+            control.checked = current === true;
+            control.disabled = readOnly;
+            control.addEventListener('change', () => emit(control.checked));
             return control;
         }
         if (type === 'enum') {
@@ -1237,12 +1861,12 @@ export class ComponentEditor {
             for (const [optionValue, optionLabel] of optionEntries(schema)) {
                 control.appendChild(new Option(optionLabel, optionValue));
             }
-            control.value = String(value ?? '');
-            control.disabled = this.readOnly;
+            control.value = String(current ?? '');
+            control.disabled = readOnly;
             control.addEventListener('change', () => {
                 const selected = optionEntries(schema)
                     .find(([optionValue]) => String(optionValue) === control.value);
-                onChange(selected ? selected[0] : control.value);
+                emit(selected ? selected[0] : control.value);
             });
             return control;
         }
@@ -1250,29 +1874,57 @@ export class ComponentEditor {
             const control = document.createElement('input');
             control.type = 'number';
             control.className = 'ce-input';
-            control.value = Number.isFinite(Number(value)) ? String(value) : '';
+            control.value = Number.isFinite(Number(current)) ? String(current) : '';
             if (schema.min !== undefined) control.min = String(schema.min);
             if (schema.max !== undefined) control.max = String(schema.max);
             control.step = String(schema.step ?? (type === 'integer' ? 1 : 0.1));
-            control.disabled = this.readOnly;
+            control.disabled = readOnly;
             control.addEventListener('change', () => {
                 const next = type === 'integer' ? Number.parseInt(control.value, 10) : Number(control.value);
-                if (Number.isFinite(next)) onChange(next);
+                if (Number.isFinite(next)) emit(next);
             });
             return control;
         }
         if (type === 'vector2' || type === 'vector3') {
-            return this._buildVectorControl(value, schema, type === 'vector3' ? 3 : 2, onChange);
+            const control = this._buildVectorControl(
+                current, schema, type === 'vector3' ? 3 : 2, emit);
+            return readOnly ? this._disableSchemaControl(control) : control;
         }
-        if (type === 'objectRef') return this._buildObjectRefControl(value, onChange);
-        if (type === 'color') return this._buildColorControl(value, onChange);
-        const control = document.createElement('input');
-        control.type = 'text';
-        control.className = 'ce-input';
-        control.value = value ?? '';
-        control.disabled = this.readOnly;
+        if (type === 'objectRef') {
+            const control = this._buildObjectRefControl(current, emit);
+            return readOnly ? this._disableSchemaControl(control) : control;
+        }
+        if (type === 'componentRef') {
+            const control = this._buildComponentRefControl(current, emit);
+            return readOnly ? this._disableSchemaControl(control) : control;
+        }
+        if (type === 'color') {
+            const control = this._buildColorControl(current, emit);
+            return readOnly ? this._disableSchemaControl(control) : control;
+        }
+        if (type === 'curve') {
+            const control = this._buildCurveControl(current, schema, emit);
+            return readOnly ? this._disableSchemaControl(control) : control;
+        }
+        if (type === 'json' || type === 'object' || type === 'asset'
+            || (type === 'any' && (Array.isArray(current) || isPlainRecord(current)))) {
+            const control = this._buildJSONControl(current, emit, schema.placeholder);
+            return readOnly ? this._disableSchemaControl(control) : control;
+        }
+        const control = schema.multiline || schema.editor === 'textarea'
+            ? document.createElement('textarea')
+            : document.createElement('input');
+        if (control.tagName === 'INPUT') control.type = 'text';
+        control.className = control.tagName === 'TEXTAREA' ? 'ce-textarea' : 'ce-input';
+        control.value = current ?? '';
+        control.placeholder = schema.placeholder || '';
+        if (control.tagName === 'TEXTAREA') {
+            control.rows = Math.max(2, Math.round(Number(schema.rows) || 4));
+        }
+        if (schema.maxLength) control.maxLength = schema.maxLength;
+        control.disabled = readOnly;
         control.addEventListener('keydown', (event) => event.stopPropagation());
-        control.addEventListener('change', () => onChange(control.value));
+        control.addEventListener('change', () => emit(control.value));
         return control;
     }
 
@@ -2451,17 +3103,25 @@ export class ComponentEditor {
 
     _setProperty(component, key, value) {
         void this._mutate(
-            () => this._api().setComponentProperty(this.target, component.id, key, value)
+            (expectedRevision) => this._api().setComponentProperty(
+                this.target,
+                component.id,
+                key,
+                value,
+                expectedRevision ? { expectedRevision } : {}
+            )
         );
     }
 
     _setProperties(component, updates) {
-        void this._mutate(async () => {
+        void this._mutate(async (expectedRevision) => {
+            const options = expectedRevision ? { expectedRevision } : {};
             if (typeof this._api().setComponentProperties === 'function') {
                 return await this._api().setComponentProperties(
                     this.target,
                     component.id,
-                    updates
+                    updates,
+                    options
                 );
             }
             const results = await Promise.all(Object.entries(updates).map(([key, value]) =>
@@ -2477,6 +3137,8 @@ export class ComponentEditor {
         if (!session) {
             session = {
                 before: this._components(),
+                beforeRevision: this._revision,
+                expectedRevision: this._revision,
                 latest: value,
                 timer: null,
                 promise: Promise.resolve()
@@ -2497,16 +3159,23 @@ export class ComponentEditor {
                     this.target,
                     component.id,
                     key,
-                    nextValue
+                    nextValue,
+                    session.expectedRevision ? { expectedRevision: session.expectedRevision } : {}
                 ));
                 const result = await session.promise;
                 if (result === false || result === null) throw new Error('The component change was rejected.');
+                session.expectedRevision = this._api().getComponentRevision?.(this.target)
+                    || session.expectedRevision;
                 if (finish) {
                     const after = this._components();
                     this._registerComponentUndo(
                         session.before,
                         after,
-                        `edit ${humanize(key)}`
+                        `edit ${humanize(key)}`,
+                        {
+                            beforeRevision: session.beforeRevision,
+                            afterRevision: session.expectedRevision
+                        }
                     );
                     this._liveEdits.delete(sessionKey);
                     this._deferredExternalRender = false;
@@ -3411,14 +4080,21 @@ export class ComponentEditor {
     async _mutate(operation, successMessage = null, { focusComponentId = null } = {}) {
         if (this.readOnly || this._destroyed) return;
         const before = this._components();
+        const expectedRevision = this._revision;
+        this._mutationExpectedRevision = expectedRevision;
         try {
-            const result = await operation();
+            const result = await operation(expectedRevision);
             if (result === false || result === null) throw new Error('The component change was rejected.');
             this.mutationError = null;
+            const acceptedAfterRevision = this._api().getComponentRevision?.(this.target) || null;
             this._registerComponentUndo(
                 before,
                 this._components(),
-                String(successMessage || 'edit component').toLocaleLowerCase()
+                String(successMessage || 'edit component').toLocaleLowerCase(),
+                {
+                    beforeRevision: expectedRevision,
+                    afterRevision: acceptedAfterRevision
+                }
             );
             if (successMessage) {
                 this.grid.modules.get('core.ui')?.api?.showNotification?.(successMessage, 1800);
@@ -3428,6 +4104,7 @@ export class ComponentEditor {
             this.mutationError = error?.message || 'The component change could not be applied.';
             this.grid.modules.get('core.ui')?.api?.showNotification?.(this.mutationError, 3000);
         }
+        this._mutationExpectedRevision = null;
         this.render();
         if (focusComponentId) {
             for (const handle of this.root?.querySelectorAll?.('.ce-drag-handle') || []) {
@@ -3438,7 +4115,10 @@ export class ComponentEditor {
         }
     }
 
-    _registerComponentUndo(before, after, label = 'edit component') {
+    _registerComponentUndo(before, after, label = 'edit component', {
+        beforeRevision = null,
+        afterRevision = null
+    } = {}) {
         if (!Array.isArray(before) || !Array.isArray(after)
             || JSON.stringify(before) === JSON.stringify(after)) return false;
         const components = this.grid.modules.get('core.components');
@@ -3448,10 +4128,37 @@ export class ComponentEditor {
         const target = cloneJSON(this.target, this.target);
         const beforeSnapshot = cloneJSON(before, []);
         const afterSnapshot = cloneJSON(after, []);
+        let undoExpectedRevision = afterRevision;
+        let redoExpectedRevision = null;
+        const restore = async (snapshot, expectedRevision) => {
+            const currentRevision = components.api.getComponentRevision?.(target) || null;
+            if (expectedRevision && currentRevision !== expectedRevision) {
+                const error = new Error(
+                    'The component graph changed after this history entry was recorded.'
+                );
+                error.code = 'COMPONENT_REVISION_CONFLICT';
+                throw error;
+            }
+            const restored = await components.api.restoreComponentsSnapshot(
+                target,
+                snapshot,
+                expectedRevision ? { expectedRevision } : {}
+            );
+            if (restored === false || restored === null) {
+                throw new Error('The component history snapshot was rejected.');
+            }
+            return components.api.getComponentRevision?.(target) || null;
+        };
         return ui.api.registerUndo({
             label,
-            undo: () => components.api.restoreComponentsSnapshot(target, beforeSnapshot),
-            redo: () => components.api.restoreComponentsSnapshot(target, afterSnapshot)
+            undo: async () => {
+                redoExpectedRevision = await restore(beforeSnapshot, undoExpectedRevision);
+                return true;
+            },
+            redo: async () => {
+                undoExpectedRevision = await restore(afterSnapshot, redoExpectedRevision || beforeRevision);
+                return true;
+            }
         });
     }
 

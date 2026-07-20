@@ -781,6 +781,75 @@ test('duplicating component configuration regenerates IDs and remaps self target
     assert.deepEqual(source[1].properties.actions[0].target.componentId, 'audio-original');
 });
 
+test('typed component references preserve external targets while clone-local references remap', () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'clone-reference-probe',
+        version: 1,
+        displayName: 'Clone Reference Probe',
+        targets: ['object'],
+        defaultProperties: {
+            selfReference: null,
+            spaceReference: null,
+            externalReference: null
+        },
+        propertySchema: {
+            selfReference: { type: 'componentRef', required: false },
+            spaceReference: { type: 'componentRef', required: false },
+            externalReference: { type: 'componentRef', required: false }
+        }
+    }, { owner: 'test' });
+    const source = [{
+        id: 'source-original',
+        type: 'clone-reference-probe',
+        version: 1,
+        enabled: true,
+        properties: {}
+    }, {
+        id: 'links-original',
+        type: 'clone-reference-probe',
+        version: 1,
+        enabled: true,
+        properties: {
+            selfReference: {
+                scope: 'self',
+                componentId: 'source-original',
+                state: 'missing'
+            },
+            spaceReference: {
+                scope: 'space',
+                objectId: 'another-object',
+                componentId: 'source-original',
+                state: 'resolved'
+            },
+            externalReference: {
+                scope: 'external',
+                objectId: 'remote-object',
+                componentId: 'source-original',
+                state: 'external'
+            },
+            legacySelfLink: { componentId: 'source-original' }
+        }
+    }];
+    let sequence = 0;
+
+    const clone = cloneComponentInstances(
+        source,
+        () => `typed-copy-${++sequence}`,
+        registry
+    );
+
+    assert.equal(clone[0].id, 'typed-copy-1');
+    assert.equal(clone[1].id, 'typed-copy-2');
+    assert.equal(clone[1].properties.selfReference.componentId, 'typed-copy-1');
+    assert.equal(clone[1].properties.selfReference.state, 'resolved');
+    assert.equal(clone[1].properties.spaceReference.componentId, 'source-original');
+    assert.equal(clone[1].properties.externalReference.componentId, 'source-original');
+    assert.equal(clone[1].properties.legacySelfLink.componentId, 'typed-copy-1');
+    assert.equal(source[1].properties.selfReference.componentId, 'source-original');
+    assert.equal(source[1].properties.externalReference.componentId, 'source-original');
+});
+
 test('duplicating state machines regenerates nested action IDs and remaps self component targets', () => {
     let sequence = 0;
     const clone = cloneComponentInstances([{

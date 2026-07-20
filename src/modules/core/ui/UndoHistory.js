@@ -25,22 +25,41 @@ export class UndoHistory {
         const entry = this.undoStack.pop();
         if (!entry) {
             this._notify('Nothing to undo');
-            return;
+            return false;
         }
-        await entry.undo();
+        try {
+            await entry.undo();
+        } catch (error) {
+            // A revision-aware command may reject because another edit landed
+            // after it was recorded. Put the command back exactly where it was
+            // so a failed asynchronous undo never silently destroys history.
+            this.undoStack.push(entry);
+            this._notify(`Could not undo ${entry.label}: ${error?.message || error}`);
+            console.warn(`[UndoHistory] Could not undo ${entry.label}:`, error);
+            return false;
+        }
         this.redoStack.push(entry);
         this._notify(`Undid ${entry.label}`);
+        return true;
     }
 
     async redo() {
         const entry = this.redoStack.pop();
         if (!entry) {
             this._notify('Nothing to redo');
-            return;
+            return false;
         }
-        await entry.redo();
+        try {
+            await entry.redo();
+        } catch (error) {
+            this.redoStack.push(entry);
+            this._notify(`Could not redo ${entry.label}: ${error?.message || error}`);
+            console.warn(`[UndoHistory] Could not redo ${entry.label}:`, error);
+            return false;
+        }
         this.undoStack.push(entry);
         this._notify(`Redid ${entry.label}`);
+        return true;
     }
 
     clear() {
