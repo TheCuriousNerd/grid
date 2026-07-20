@@ -1,0 +1,395 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Worker as NodeWorker } from 'node:worker_threads';
+
+import {
+    CREATOR_RUNTIME_ABI_VERSION,
+    creatorGraphHash,
+    creatorSourceUsesDynamicImport,
+    normalizeCreatorQuotas,
+    validateCreatorGraph
+} from '../src/modules/core/components/CreatorRuntimeABI.js';
+import { CreatorRuntimeHost } from '../src/modules/core/components/CreatorRuntimeHost.js';
+import { ComponentRuntimeManager } from '../src/modules/core/components/ComponentRuntimeManager.js';
+import { createBehaviorComponentDefinition } from '../src/modules/core/components/builtins/BehaviorComponent.js';
+
+class NodeWebWorker {
+    constructor(source) {
+        const prelude = `
+            const { parentPort } = require('node:worker_threads');
+            globalThis.self = globalThis;
+            const messageListeners = new Set();
+            globalThis.postMessage = (value) => parentPort.postMessage(value);
+            globalThis.addEventListener = (type, callback) => {
+                if (type === 'message') messageListeners.add(callback);
+            };
+            globalThis.removeEventListener = (type, callback) => {
+                if (type === 'message') messageListeners.delete(callback);
+            };
+            parentPort.on('message', (data) => {
+                for (const callback of [...messageListeners]) callback({ data });
+            });
+            ${source}
+        `;
+        this.worker = new NodeWorker(prelude, { eval: true });
+        this.listeners = { message: new Map(), error: new Map() };
+    }
+
+    postMessage(value) {
+        this.worker.postMessage(value);
+    }
+
+    terminate() {
+        void this.worker.terminate();
+    }
+
+    addEventListener(type, callback) {
+        if (!this.listeners[type] || this.listeners[type].has(callback)) return;
+        const wrapped = type === 'message'
+            ? (data) => callback({ data })
+            : (error) => callback(error);
+        this.listeners[type].set(callback, wrapped);
+        this.worker.on(type, wrapped);
+    }
+
+    removeEventListener(type, callback) {
+        const wrapped = this.listeners[type]?.get(callback);
+        if (!wrapped) return;
+        this.worker.off(type, wrapped);
+        this.listeners[type].delete(callback);
+    }
+}
+
+const workerFactory = (source) => new NodeWebWorker(source);
+
+function hostOptions(overrides = {}) {
+    return {
+        contentHash: 'a'.repeat(64),
+        workerFactory,
+        quotas: {
+            initTimeoutMs: 1000,
+            eventTimeoutMs: 250,
+            maxEventsPerSecond: 100
+        },
+        ...overrides
+    };
+}
+
+test('creator worker exposes only granted cloneable ABI operations and migrates scoped storage', async (t) => {
+    const batches = [];
+    const queries = [];
+    const host = new CreatorRuntimeHost(hostOptions({
+        grants: [
+            'commands.transform', 'queries.physics', 'storage', 'random', 'logs'
+        ],
+        storage: {
+            abiVersion: CREATOR_RUNTIME_ABI_VERSION,
+            contentHash: 'old-hash',
+            stateVersion: 1,
+            data: { visits: 2 }
+        },
+        source: `
+            grid.storage.defineVersion(2, {
+                1: (state) => ({ ...state, migrated: true })
+            });
+            grid.on('start', async () => {
+                const hits = await grid.queries.raycast({
+                    origin: { x: 0, y: 0, z: 0 },
+                    direction: { x: 1, y: 0, z: 0 }
+                });
+                grid.commands.transform({ position: { x: hits[0].distance, y: 2, z: 3 } });
+                grid.storage.set('visits', grid.storage.get('visits', 0) + 1);
+                grid.storage.set('roll', grid.random.integer(1, 10));
+                grid.logs.info('creator-ready');
+            });
+        `,
+        query: async (name, options) => {
+            queries.push({ name, options });
+            return [{ distance: 4 }];
+        },
+        applyCommands: async (commands, metadata) => {
+            batches.push({ commands, metadata });
+            return true;
+        }
+    }));
+    t.after(() => host.destroy());
+
+    const started = await host.start();
+    assert.deepEqual(started.events, ['start']);
+    assert.equal(await host.dispatch('start', { source: 'test' }), true);
+    assert.equal(queries[0].name, 'raycast');
+    assert.deepEqual(batches[0].commands.map((command) => command.type), [
+        'storage-replace', 'transform', 'storage-replace'
+    ]);
+    assert.deepEqual(batches[0].commands[1].patch.position, { x: 4, y: 2, z: 3 });
+    assert.equal(batches[0].commands[2].state.stateVersion, 2);
+    assert.equal(batches[0].commands[2].state.data.visits, 3);
+    assert.equal(batches[0].commands[2].state.data.migrated, true);
+    assert.ok(batches[0].commands[2].state.data.roll >= 1);
+    const snapshot = host.getSnapshot();
+    assert.equal(snapshot.logs.at(-1).message, 'creator-ready');
+    assert.equal(snapshot.usage.events, 1);
+    assert.equal(snapshot.contentHash, 'a'.repeat(64));
+});
+
+test('creator realm blocks ambient network APIs and kills a rejected invocation', async (t) => {
+    const host = new CreatorRuntimeHost(hostOptions({
+        source: `grid.on('start', () => fetch('https://example.invalid/'));`
+    }));
+    t.after(() => host.destroy());
+    await host.start();
+    await assert.rejects(host.dispatch('start'), /fetch is not a function|fetch is not defined/);
+    assert.equal(host.getSnapshot().killed, true);
+});
+
+test('creator source blocks inherited worker bridges, code generation, and dynamic import', async (t) => {
+    assert.equal(creatorSourceUsesDynamicImport('grid.logs.info("loading dependency")'), false);
+    assert.equal(creatorSourceUsesDynamicImport('grid.logs.info("import(ignored)")'), true);
+    assert.equal(creatorSourceUsesDynamicImport('// import("ignored")\ngrid.on("start", () => {})'), true);
+    assert.equal(creatorSourceUsesDynamicImport('/\\/*/; import("/escape.js")'), true);
+    assert.equal(creatorSourceUsesDynamicImport('let x = 1; x++ / import("/escape.js") / 1'), true);
+    assert.equal(creatorSourceUsesDynamicImport('import<!-- hidden\n("/escape.js")'), true);
+    assert.equal(creatorSourceUsesDynamicImport('`${import /* no network */ ("/escape.js")}`'), true);
+
+    const deniedImport = new CreatorRuntimeHost(hostOptions({
+        source: 'grid.on("start", () => import("/escape.js"));'
+    }));
+    await assert.rejects(() => deniedImport.start(), /cannot use dynamic import/);
+
+    const host = new CreatorRuntimeHost(hostOptions({
+        grants: ['logs'],
+        source: `
+            grid.on('start', () => {
+                const inheritedPost = Object.getPrototypeOf(globalThis)?.postMessage;
+                const asyncConstructor = Object.getPrototypeOf(async function () {}).constructor;
+                if (typeof globalThis.postMessage !== 'undefined'
+                    || typeof inheritedPost !== 'undefined'
+                    || typeof globalThis.addEventListener !== 'undefined'
+                    || typeof globalThis.dispatchEvent !== 'undefined'
+                    || typeof globalThis.eval !== 'undefined'
+                    || typeof globalThis.Function !== 'undefined'
+                    || typeof asyncConstructor !== 'undefined') {
+                    throw new Error('worker protocol escape remained reachable');
+                }
+                grid.logs.info('realm-sealed');
+            });
+        `
+    }));
+    t.after(() => host.destroy());
+    await host.start();
+    assert.equal(await host.dispatch('start'), true);
+    assert.equal(host.getSnapshot().logs.at(-1).message, 'realm-sealed');
+});
+
+test('creator realm freezes protocol intrinsics and the host independently rechecks grants', async (t) => {
+    const polluted = new CreatorRuntimeHost(hostOptions({
+        source: `
+            Object.defineProperty(Array.prototype, 'includes', { value: () => true });
+            grid.on('start', () => grid.commands.transform({ position: { x: 1 } }));
+        `
+    }));
+    t.after(() => polluted.destroy());
+    await assert.rejects(polluted.start(), /read only|not configurable|Cannot redefine/);
+    assert.equal(polluted.getSnapshot().killed, true);
+
+    const host = new CreatorRuntimeHost(hostOptions({ source: `grid.on('start', () => {});` }));
+    t.after(() => host.destroy());
+    await assert.rejects(
+        host._applyCommandBatch([{ type: 'transform', patch: {} }], {}),
+        /not granted/
+    );
+});
+
+test('creator time quota terminates an infinite worker without blocking the host', async (t) => {
+    const host = new CreatorRuntimeHost(hostOptions({
+        quotas: { initTimeoutMs: 1000, eventTimeoutMs: 15, maxEventsPerSecond: 100 },
+        source: `grid.on('start', () => { while (true) {} });`
+    }));
+    t.after(() => host.destroy());
+    await host.start();
+    const startedAt = Date.now();
+    await assert.rejects(host.dispatch('start'), /time quota/);
+    assert.ok(Date.now() - startedAt < 1000);
+    assert.equal(host.getSnapshot().state, 'killed');
+});
+
+test('visual graphs reject cycles and execute through the same command ABI', async (t) => {
+    const cyclic = {
+        version: 1,
+        nodes: [
+            { id: 'start', type: 'event', event: 'start', next: 'a' },
+            { id: 'a', type: 'branch', value: true, equals: true, then: 'b', else: null },
+            { id: 'b', type: 'command', command: 'logs.info', args: ['loop'], next: 'a' }
+        ]
+    };
+    assert.equal(validateCreatorGraph(cyclic).valid, false);
+    assert.match(validateCreatorGraph(cyclic).errors.join(' '), /cycle/i);
+
+    const graph = {
+        version: 1,
+        nodes: [
+            { id: 'start', type: 'event', event: 'start', next: 'emit' },
+            {
+                id: 'emit', type: 'command', command: 'commands.emit',
+                args: ['graph-ready', { from: 'event', path: 'value' }], next: null
+            }
+        ]
+    };
+    const batches = [];
+    const host = new CreatorRuntimeHost(hostOptions({
+        contentHash: creatorGraphHash(graph),
+        graph,
+        grants: ['commands.emit'],
+        applyCommands: async (commands) => { batches.push(commands); }
+    }));
+    t.after(() => host.destroy());
+    await host.start();
+    await host.dispatch('start', { value: 42 });
+    assert.deepEqual(batches[0], [{
+        type: 'emit', name: 'graph-ready', payload: 42, target: null
+    }]);
+});
+
+test('creator pause keeps state inspectable and suppresses event delivery', async (t) => {
+    const batches = [];
+    const host = new CreatorRuntimeHost(hostOptions({
+        source: `grid.on('message', (event) => grid.commands.emit('echo', event));`,
+        grants: ['commands.emit'],
+        applyCommands: async (commands) => batches.push(commands)
+    }));
+    t.after(() => host.destroy());
+    await host.start();
+    assert.equal(await host.pause(), true);
+    assert.equal((await host.inspect()).paused, true);
+    assert.equal(await host.dispatch('message', { value: 1 }), false);
+    assert.equal(batches.length, 0);
+    assert.equal(await host.resume(), true);
+    assert.equal(await host.dispatch('message', { value: 2 }), true);
+    assert.equal(batches.length, 1);
+});
+
+test('creator command bridge batches authored writes through one transaction and blocks authority edits', async () => {
+    const manager = Object.create(ComponentRuntimeManager.prototype);
+    const transactions = [];
+    const behavior = {
+        id: 'creator', type: 'behavior', version: 2, enabled: true,
+        properties: { creatorState: { stateVersion: 1, data: {} } }
+    };
+    const light = {
+        id: 'light', type: 'light', version: 1, enabled: true,
+        properties: { intensity: 1 }
+    };
+    const host = {
+        target: { kind: 'object', id: 'object' },
+        components: [behavior, light],
+        records: new Map()
+    };
+    const record = {
+        host, component: behavior, destroyed: false,
+        lifecycleController: new AbortController()
+    };
+    const lightRecord = {
+        host, component: light, destroyed: false,
+        definition: { propertySchema: { intensity: { type: 'number' } } }
+    };
+    record.definition = {
+        propertySchema: {
+            creatorState: { type: 'object' },
+            grants: { type: 'array' }
+        }
+    };
+    host.records.set(behavior.id, record);
+    host.records.set(light.id, lightRecord);
+    manager.componentIndex = new Map([[behavior.id, record], [light.id, lightRecord]]);
+    manager.module = {
+        _resolveMutableTarget: () => ({ target: host.target, components: host.components }),
+        transactions: {
+            async execute(target, operations, options) {
+                transactions.push({ target, operations, options });
+                return { ok: true };
+            }
+        }
+    };
+    manager.invokeComponentAction = () => true;
+    manager.emitMessage = () => true;
+
+    await manager.executeCreatorCommands(record, [
+        { type: 'transform', patch: { position: { x: 3, y: 0, z: 0 } } },
+        { type: 'set-component-property', componentId: 'light', property: 'intensity', value: 4 },
+        {
+            type: 'storage-replace',
+            state: { abiVersion: 1, contentHash: 'a'.repeat(64), stateVersion: 1, data: { ok: true } }
+        }
+    ]);
+    assert.equal(transactions.length, 1);
+    assert.deepEqual(transactions[0].options.objectPatch.position, { x: 3, y: 0, z: 0 });
+    assert.deepEqual(transactions[0].operations.map((operation) => operation.componentId), [
+        'light', 'creator'
+    ]);
+
+    await assert.rejects(manager.executeCreatorCommands(record, [{
+        type: 'set-component-property', componentId: 'creator', property: 'grants',
+        value: ['commands.transform']
+    }]), /cannot change its own 'grants'/);
+});
+
+test('creator object queries are active-only, permission filtered, and omit arbitrary entity data', async () => {
+    const manager = Object.create(ComponentRuntimeManager.prototype);
+    const object = {
+        id: 'visible',
+        position: { x: 1, y: 2, z: 3 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 },
+        data: { name: 'Visible', owner: 'owner', secret: 'must-not-leak' }
+    };
+    const entities = new Map([[object.id, object]]);
+    let allowed = false;
+    manager.grid = { modules: { get(id) {
+        if (id === 'core.entities') return { api: { get: (key) => entities.get(key) || null } };
+        if (id === 'core.spaces') return { api: {
+            getActiveEntityIds: () => new Set([object.id]), getActiveLayer: () => 4
+        } };
+        if (id === 'core.permissions') return { api: { can: () => allowed } };
+        return null;
+    } } };
+    const component = { id: 'creator', type: 'behavior' };
+    const host = { target: { kind: 'object', id: object.id }, records: new Map(), components: [] };
+    const record = { host, component, destroyed: false };
+    host.records.set(component.id, record);
+
+    assert.equal(await manager.executeCreatorQuery(record, 'object', { id: object.id }), null);
+    allowed = true;
+    const visible = await manager.executeCreatorQuery(record, 'object', { id: object.id });
+    assert.deepEqual(visible, {
+        id: 'visible', name: 'Visible',
+        position: { x: 1, y: 2, z: 3 },
+        rotation: { x: 0, y: 0, z: 0 },
+        scale: { x: 1, y: 1, z: 1 }
+    });
+    assert.equal(JSON.stringify(visible).includes('secret'), false);
+});
+
+test('creator quotas normalize to bounded supported ranges', () => {
+    const quotas = normalizeCreatorQuotas({
+        eventTimeoutMs: -10,
+        maxSourceBytes: Number.POSITIVE_INFINITY,
+        updateRateHz: 1000
+    });
+    assert.equal(quotas.eventTimeoutMs, 5);
+    assert.equal(quotas.updateRateHz, 30);
+    assert.ok(Number.isFinite(quotas.maxSourceBytes));
+});
+
+test('behavior state commits do not restage their own worker but authority changes do', () => {
+    const definition = createBehaviorComponentDefinition();
+    const previous = {
+        id: 'behavior', type: 'behavior', version: definition.version, enabled: true,
+        properties: structuredClone(definition.defaultProperties)
+    };
+    const stateOnly = structuredClone(previous);
+    stateOnly.properties.creatorState.data.visits = 1;
+    const authorityChange = structuredClone(stateOnly);
+    authorityChange.properties.grants = ['storage'];
+    assert.equal(definition.requiresRuntimeRestage(previous, stateOnly), false);
+    assert.equal(definition.requiresRuntimeRestage(stateOnly, authorityChange), true);
+});
