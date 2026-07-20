@@ -455,10 +455,10 @@ export class WindowManager {
             `left:${Math.min(x, window.innerWidth - width - 20)}px;` +
             `top:${Math.min(y, window.innerHeight - 200)}px;z-index:${++this.zCounter};`;
 
-        // Title bar: title, place-in-world toggle, privacy toggle, minimize,
-        // close. Privacy is managed here rather than by individual window
-        // producers so every restorable window gets the same world-placement
-        // boundary and accessible control.
+        // Title bar: title, world-placement status/move controls, place-in-world
+        // toggle, privacy toggle, minimize, close. Privacy is managed here
+        // rather than by individual window producers so every restorable
+        // window gets the same world-placement boundary and accessible control.
         const header = document.createElement('div');
         header.style.cssText =
             'display:flex;flex:0 0 auto;justify-content:space-between;align-items:center;gap:6px;' +
@@ -494,12 +494,34 @@ export class WindowManager {
         privacyBtn.className = 'grid-window-privacy-toggle';
         privacyBtn.hidden = false;
         privacyBtn.disabled = false;
+        const privateBadge = document.createElement('span');
+        privateBadge.className = 'grid-window-private-badge';
+        privateBadge.hidden = true;
+        privateBadge.title = 'Private window — contents are visible only to you';
+        privateBadge.setAttribute('aria-label', privateBadge.title);
+        privateBadge.innerHTML =
+            '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11 V7 A4 4 0 0 1 16 7 V11"/></svg>' +
+            '<span>Private</span>';
+        const move3dBtn = chromeBtn('Move window in 3D — drag');
+        move3dBtn.className = 'grid-window-move-3d';
+        move3dBtn.hidden = true;
+        move3dBtn.disabled = true;
+        move3dBtn.innerHTML =
+            '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 2 V22 M2 12 H22"/><path d="M9 5 L12 2 L15 5 M9 19 L12 22 L15 19 M5 9 L2 12 L5 15 M19 9 L22 12 L19 15"/></svg>';
         const minimizeBtn = chromeBtn('Minimize');
         minimizeBtn.textContent = '−';
         const closeBtn = chromeBtn('Close');
         closeBtn.textContent = '✕';
 
-        header.append(titleEl, toggle3dBtn, privacyBtn, minimizeBtn, closeBtn);
+        header.append(
+            titleEl,
+            privateBadge,
+            move3dBtn,
+            toggle3dBtn,
+            privacyBtn,
+            minimizeBtn,
+            closeBtn
+        );
         el.appendChild(header);
 
         // Body: caller content goes here. flex + min-height:0 lets it shrink
@@ -598,32 +620,52 @@ export class WindowManager {
         });
         win.toggle3dBtn = toggle3dBtn;
         win.privacyBtn = privacyBtn;
-        // Backward-compatible handle for code that inspected the original
-        // static marker introduced with private placements.
+        win.privateBadge = privateBadge;
+        win.move3dBtn = move3dBtn;
+        // Keep the original handle while exposing the distinct placed-state
+        // badge above. Existing callers may still inspect the desktop toggle.
         win.privateIndicator = privacyBtn;
         win.minimizeBtn = minimizeBtn;
         syncPrivacyChrome();
 
-        // Focus on interaction
-        el.addEventListener('mousedown', () => {
+        // Focus desktop windows. A placed window lives in a full-screen CSS3D
+        // overlay, so explicitly stop its press at the live DOM surface: no
+        // document-level world handler should interpret a control press as a
+        // gesture on the WebGL scene underneath.
+        el.addEventListener('mousedown', (e) => {
             el.style.zIndex = `${++this.zCounter}`;
+            if (win.entityId) e.stopPropagation();
         });
 
         // Title-bar drag: moves the window in 2D; in 3D mode it hands the
         // anchor entity to the normal entity-drag tools instead.
-        header.addEventListener('mousedown', (e) => {
-            const chromeButtons = [closeBtn, minimizeBtn, toggle3dBtn, privacyBtn];
-            if (e.button !== 0 || chromeButtons.some((btn) => btn.contains(e.target))) return;
+        const beginPlacedDrag = (e) => {
+            if (e.button !== 0 || !win.entityId) return false;
             e.preventDefault();
+            e.stopPropagation();
+            header.style.cursor = 'grabbing';
+            const restoreCursor = () => {
+                header.style.cursor = win.entityId ? 'grab' : 'move';
+                window.removeEventListener('mouseup', restoreCursor);
+            };
+            window.addEventListener('mouseup', restoreCursor);
+            this.grid.modules.emit('entity:mousedown', {
+                entityId: win.entityId,
+                screenX: e.clientX,
+                screenY: e.clientY,
+                alt: e.altKey === true,
+                source: 'placed-window'
+            });
+            return true;
+        };
 
-            if (win.entityId) {
-                this.grid.modules.emit('entity:mousedown', {
-                    entityId: win.entityId,
-                    screenX: e.clientX,
-                    screenY: e.clientY
-                });
-                return;
-            }
+        header.addEventListener('mousedown', (e) => {
+            const chromeButtons = [
+                closeBtn, minimizeBtn, toggle3dBtn, privacyBtn, move3dBtn
+            ];
+            if (e.button !== 0 || chromeButtons.some((btn) => btn.contains(e.target))) return;
+            if (beginPlacedDrag(e)) return;
+            e.preventDefault();
 
             const offsetX = e.clientX - el.offsetLeft;
             const offsetY = e.clientY - el.offsetTop;
@@ -639,13 +681,24 @@ export class WindowManager {
             window.addEventListener('mouseup', up);
         });
 
+        // The dedicated grip makes the 3D move path visible instead of
+        // relying on users discovering that the entire title bar is special.
+        // It uses the same permission-aware entity drag funnel as the title.
+        move3dBtn.addEventListener('mousedown', beginPlacedDrag);
+        move3dBtn.addEventListener('click', (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+        });
+
         // The live CSS3D surface hides the anchor mesh, so a right-click on
         // its title bar never reaches the WebGL raycaster. Forward that
         // gesture through the same entity menu path as a visible mesh. Keep
         // the body untouched because its content may own context menus of its
         // own (the Objects hierarchy is one example).
         header.addEventListener('contextmenu', (e) => {
-            const chromeButtons = [closeBtn, minimizeBtn, toggle3dBtn, privacyBtn];
+            const chromeButtons = [
+                closeBtn, minimizeBtn, toggle3dBtn, privacyBtn, move3dBtn
+            ];
             if (!win.entityId || chromeButtons.some((btn) => btn.contains(e.target))) return;
             e.preventDefault();
             e.stopPropagation();
@@ -707,6 +760,24 @@ export class WindowManager {
             .grid-window-body *::-webkit-scrollbar-corner {
                 background: transparent;
             }
+            .grid-window-private-badge {
+                display: inline-flex;
+                flex: 0 0 auto;
+                align-items: center;
+                gap: 4px;
+                padding: 3px 6px;
+                border: 1px solid rgba(167, 139, 250, 0.5);
+                border-radius: 999px;
+                color: #c4b5fd;
+                background: rgba(91, 33, 182, 0.22);
+                font-size: 10px;
+                font-weight: 700;
+                letter-spacing: 0.02em;
+                line-height: 1;
+                cursor: help;
+            }
+            .grid-window-private-badge[hidden] { display: none; }
+            .grid-window-move-3d { touch-action: none; }
             .grid-window-minimized-dock {
                 position: fixed;
                 left: 12px;
@@ -1027,6 +1098,12 @@ export class WindowManager {
         win.el.style.left = '';
         win.el.style.top = '';
         win.el.style.pointerEvents = 'auto';
+        win.el.dataset.gridWindowPlacement = 'world';
+        win.header.style.cursor = 'grab';
+        win.header.title = 'Drag to move this window in 3D. Right-click for object actions.';
+        win.move3dBtn.hidden = false;
+        win.move3dBtn.disabled = false;
+        win.privateBadge.hidden = win.privatePlacement !== true;
         win.toggle3dBtn.style.color = '#4af';
         win.toggle3dBtn.title = win.ownsEntity ? 'Bring back to desktop' : 'Close this view (placeholder stays)';
         win.toggle3dBtn.setAttribute('aria-label', win.toggle3dBtn.title);
@@ -1125,6 +1202,12 @@ export class WindowManager {
         win.el.style.top = win.prev2D?.top || '120px';
         win.el.style.resize = win.resizable ? 'both' : 'none';
         win.el.style.zIndex = `${++this.zCounter}`;
+        delete win.el.dataset.gridWindowPlacement;
+        win.header.style.cursor = 'move';
+        win.header.title = '';
+        win.move3dBtn.hidden = true;
+        win.move3dBtn.disabled = true;
+        win.privateBadge.hidden = true;
         win.toggle3dBtn.style.color = '#aaa';
         win.toggle3dBtn.title = win.privatePlacement
             ? 'Place private window in world (contents visible only to you)'
