@@ -50,6 +50,18 @@ export default {
             'openPrefabs',
             'createPrefab',
             'instantiatePrefab',
+            'instantiateLinkedPrefab',
+            'createPrefabVariant',
+            'addNestedPrefab',
+            'removeNestedPrefab',
+            'rebasePrefabDependency',
+            'inspectPrefabDependencies',
+            'inspectPrefabInstance',
+            'capturePrefabOverrides',
+            'applyPrefabOverrides',
+            'revertPrefabOverrides',
+            'unpackPrefabInstance',
+            'reconcilePrefabInstance',
             'listPrefabs',
             'renamePrefab',
             'removePrefab',
@@ -64,6 +76,12 @@ export default {
             'removeObjectTemplate',
             'canCreateObjectTemplate'
         ]) this.api[method] = this.api[method].bind(this);
+
+        // Linked instances restored before core.inventory loaded reconcile
+        // against their recorded source revisions before this lifecycle load
+        // completes. Ordinary current placements are skipped without touching
+        // the world.
+        await this.templateManager.reconcileOutdatedInstances();
     },
 
     onUnload(grid, { reloading } = {}) {
@@ -159,6 +177,58 @@ export default {
             return options === undefined
                 ? await this.templateManager?.instantiate(prefabId, position)
                 : await this.templateManager?.instantiate(prefabId, position, options);
+        },
+
+        async instantiateLinkedPrefab(prefabId, position = null, options = {}) {
+            return await this.templateManager?.instantiateLinked(prefabId, position, options);
+        },
+
+        async createPrefabVariant(prefabId, name, overrides = []) {
+            return await this.templateManager?.createVariant(prefabId, name, overrides);
+        },
+
+        async addNestedPrefab(prefabId, childPrefabId, mountNodeId, options = {}) {
+            return await this.templateManager?.addNestedPrefab(
+                prefabId, childPrefabId, mountNodeId, options
+            );
+        },
+
+        async removeNestedPrefab(prefabId, mountId) {
+            return await this.templateManager?.removeNestedPrefab(prefabId, mountId);
+        },
+
+        async rebasePrefabDependency(prefabId, fromPrefabId, toPrefabId) {
+            return await this.templateManager?.rebaseDependency(
+                prefabId, fromPrefabId, toPrefabId
+            );
+        },
+
+        inspectPrefabDependencies(prefabId) {
+            return this.templateManager?.inspectDependencies(prefabId) || null;
+        },
+
+        inspectPrefabInstance(instanceOrEntityId) {
+            return this.templateManager?.inspectInstance(instanceOrEntityId) || null;
+        },
+
+        capturePrefabOverrides(instanceOrEntityId) {
+            return this.templateManager?.captureInstanceOverrides(instanceOrEntityId) || null;
+        },
+
+        async applyPrefabOverrides(instanceOrEntityId, options = {}) {
+            return await this.templateManager?.applyInstance(instanceOrEntityId, options);
+        },
+
+        async revertPrefabOverrides(instanceOrEntityId, options = {}) {
+            return await this.templateManager?.revertInstance(instanceOrEntityId, options);
+        },
+
+        async unpackPrefabInstance(instanceOrEntityId) {
+            return await this.templateManager?.unpackInstance(instanceOrEntityId);
+        },
+
+        async reconcilePrefabInstance(instanceOrEntityId) {
+            return await this.templateManager?.reconcileInstance(instanceOrEntityId);
         },
 
         listPrefabs() {

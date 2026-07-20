@@ -99,8 +99,13 @@ export class ObjectTemplatePane {
         const externalCount = template.externalTargets?.length || 0;
         const objectCount = Number(template.preview?.objectCount) || 1;
         const excludedCount = template.excludedObjects?.length || 0;
+        const dependencyCount = Number(template.preview?.dependencyCount)
+            || template.nestedPrefabs?.length || (template.variant ? 1 : 0);
         kind.textContent = template.type.replace(/^core:/, '') +
             (objectCount > 1 ? ` · ${objectCount} objects` : '') +
+            (template.revision ? ` · r${template.revision}` : '') +
+            (template.variant ? ' · variant' : '') +
+            (dependencyCount ? ` · ${dependencyCount} dependenc${dependencyCount === 1 ? 'y' : 'ies'}` : '') +
             (externalCount ? ` · ${externalCount} external link${externalCount === 1 ? '' : 's'}` : '') +
             (excludedCount ? ` · ${excludedCount} excluded` : '');
         if (externalCount || excludedCount) {
@@ -129,7 +134,19 @@ export class ObjectTemplatePane {
         });
         place.addEventListener('dblclick', (event) => event.stopPropagation());
         place.addEventListener('keydown', (event) => event.stopPropagation());
-        card.append(icon, name, kind, place);
+        const placeLinked = document.createElement('button');
+        placeLinked.type = 'button';
+        placeLinked.className = 'ginv-btn';
+        placeLinked.textContent = 'Place Linked';
+        placeLinked.style.marginTop = '4px';
+        placeLinked.addEventListener('click', (event) => {
+            event.stopPropagation();
+            if (event.detail > 1) return;
+            void this._place(template, { linked: true });
+        });
+        placeLinked.addEventListener('dblclick', (event) => event.stopPropagation());
+        placeLinked.addEventListener('keydown', (event) => event.stopPropagation());
+        card.append(icon, name, kind, place, placeLinked);
         card.addEventListener('dblclick', (event) => {
             if (event.target === card || !event.target?.closest?.('button, input')) {
                 void this._place(template);
@@ -147,6 +164,21 @@ export class ObjectTemplatePane {
                 [
                     { header: template.name },
                     { label: 'Place in Space', icon: '✥', action: () => this._place(template) },
+                    {
+                        label: 'Place Linked',
+                        icon: '🔗',
+                        action: () => this._place(template, { linked: true })
+                    },
+                    {
+                        label: 'Create Variant',
+                        icon: '◇',
+                        action: () => this._createVariant(template)
+                    },
+                    {
+                        label: 'Inspect Dependencies',
+                        icon: '⌘',
+                        action: () => this._inspectDependencies(template)
+                    },
                     { label: 'Rename', icon: '✏️', action: () => this._beginRename(card, template) },
                     { separator: true },
                     {
@@ -161,21 +193,58 @@ export class ObjectTemplatePane {
         return card;
     }
 
-    async _place(template) {
-        if (this.placements.has(template.id)) return;
-        this.placements.add(template.id);
+    async _place(template, { linked = false } = {}) {
+        const placementKey = `${template.id}:${linked ? 'linked' : 'detached'}`;
+        if (this.placements.has(placementKey)) return;
+        this.placements.add(placementKey);
         try {
-            const entity = await this.manager.instantiate(template.id);
+            const entity = linked && this.manager.instantiateLinked
+                ? await this.manager.instantiateLinked(template.id)
+                : linked
+                    ? await this.manager.instantiate(template.id, null, { linked: true })
+                    : await this.manager.instantiate(template.id);
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                entity ? `Placed ${template.name}` : `Could not place ${template.name}`,
+                entity
+                    ? `Placed ${linked ? 'linked ' : ''}${template.name}`
+                    : `Could not place ${template.name}`,
                 2500
             );
         } catch (error) {
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
                 error?.message || 'Could not place Prefab', 3500);
         } finally {
-            this.placements.delete(template.id);
+            this.placements.delete(placementKey);
         }
+    }
+
+    async _createVariant(template) {
+        const name = window.prompt?.('Variant name', `${template.name} Variant`);
+        if (!name) return;
+        try {
+            await this.manager.createVariant(template.id, name);
+        } catch (error) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                error?.message || 'Could not create Prefab Variant', 3500
+            );
+        }
+    }
+
+    _inspectDependencies(template) {
+        const report = this.manager.inspectDependencies?.(template.id);
+        const ui = this.grid.modules.get('core.ui')?.api;
+        if (!report) {
+            ui?.showNotification?.('Dependency inspection is unavailable', 3000);
+            return;
+        }
+        if (report.error) {
+            ui?.showNotification?.(report.error, 4500);
+            return;
+        }
+        ui?.showNotification?.(
+            `${report.dependencies.length - 1} dependencies · ${report.objectCount} objects · ` +
+            `${report.nestingDepth} nested levels`,
+            4000
+        );
     }
 
     _beginRename(card, template) {
@@ -205,7 +274,14 @@ export class ObjectTemplatePane {
 
     async _delete(template) {
         if (!window.confirm(`Delete the Prefab “${template.name}”?`)) return;
-        await this.manager.remove(template.id);
+        try {
+            await this.manager.remove(template.id);
+        } catch (error) {
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                error?.message || 'Could not delete Prefab',
+                4500
+            );
+        }
     }
 }
 
