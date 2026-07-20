@@ -11,6 +11,7 @@ import SceneModule, {
     MAX_THIRD_PERSON_ROTATION_OFFSET,
     MIN_THIRD_PERSON_DISTANCE,
     THIRD_PERSON_FIRST_PERSON_DISTANCE,
+    THIRD_PERSON_WHEEL_OFFSET_SCALE,
     normalizeThirdPersonPositionOffset,
     normalizeThirdPersonRotationOffset
 } from '../src/modules/core/scene/index.js';
@@ -182,7 +183,8 @@ test('wheel zoom and Ctrl-wheel height changes preserve the player anchor', () =
         defaultPrevented: false,
         preventDefault: () => { prevented++; }
     }), true);
-    assert.equal(scene.thirdPersonPositionOffset.z, 5);
+    assert.equal(scene.thirdPersonPositionOffset.z,
+        4 + 100 * THIRD_PERSON_WHEEL_OFFSET_SCALE);
     assert.ok(scene.thirdPersonPlayerPosition.distanceTo(anchor) < 1e-9);
 
     assert.equal(scene.onCanvasWheel({
@@ -192,7 +194,8 @@ test('wheel zoom and Ctrl-wheel height changes preserve the player anchor', () =
         defaultPrevented: false,
         preventDefault: () => { prevented++; }
     }), true);
-    assert.equal(scene.thirdPersonPositionOffset.y, 2.2);
+    assert.equal(scene.thirdPersonPositionOffset.y,
+        1.7 + 50 * THIRD_PERSON_WHEEL_OFFSET_SCALE);
     assert.ok(scene.thirdPersonPlayerPosition.distanceTo(anchor) < 1e-9);
     assert.equal(prevented, 2);
     assert.equal(scene.persistScheduled, 2);
@@ -207,7 +210,7 @@ test('wheel zoom smoothly crosses between third and first person without changin
     const anchor = scene.thirdPersonPlayerPosition.clone();
 
     assert.equal(scene.onCanvasWheel({
-        deltaY: -10,
+        deltaY: -100,
         deltaMode: 0,
         ctrlKey: false,
         defaultPrevented: false,
@@ -250,13 +253,18 @@ test('wheel zoom smoothly crosses between third and first person without changin
         preventDefault() {}
     }), true);
     assert.equal(scene.cameraMode, 'third');
-    assert.equal(scene.thirdPersonPositionOffset.z, 0.5);
+    assert.equal(scene.thirdPersonPositionOffset.z,
+        THIRD_PERSON_FIRST_PERSON_DISTANCE + 20 * THIRD_PERSON_WHEEL_OFFSET_SCALE);
     assert.ok(scene.camera.position.distanceTo(anchor) < 1e-9);
 
     scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION);
     assert.equal(scene.cameraMode, 'third');
     assert.ok(scene.camera.position.distanceTo(
-        anchor.clone().add(new THREE.Vector3(0, 1.7, 0.5))
+        anchor.clone().add(new THREE.Vector3(
+            0,
+            1.7,
+            THIRD_PERSON_FIRST_PERSON_DISTANCE + 20 * THIRD_PERSON_WHEEL_OFFSET_SCALE
+        ))
     ) < 1e-9);
     assert.equal(scene.camera.fov, 103);
 });
@@ -328,6 +336,44 @@ test('third-person movement translates the player anchor and camera together', (
         y: scene.thirdPersonPlayerPosition.y,
         z: scene.thirdPersonPlayerPosition.z
     });
+});
+
+test('third-person vertical look orbits the camera around the avatar anchor', () => {
+    const input = {
+        getKeys: () => ({
+            forward: false,
+            backward: false,
+            left: false,
+            right: false,
+            up: false,
+            down: false,
+            sprint: false,
+            rotateLeft: false,
+            rotateRight: false
+        }),
+        getMouseDelta: () => ({
+            x: 0,
+            y: (Math.PI / 2) / 0.005
+        })
+    };
+    const { scene } = createHarness({ input });
+    scene.api.setCameraMode('third', { persist: false });
+    const anchor = scene.thirdPersonPlayerPosition.clone();
+
+    scene.handleInput(0);
+
+    assert.ok(Math.abs(scene.camera.position.x - anchor.x) < 1e-9);
+    assert.ok(Math.abs(scene.camera.position.z - anchor.z) < 1e-9);
+    assert.ok(Math.abs(
+        scene.camera.position.y
+            - anchor.y
+            - DEFAULT_THIRD_PERSON_POSITION_OFFSET.y
+            - DEFAULT_THIRD_PERSON_POSITION_OFFSET.z
+    ) < 1e-9);
+    const directionToAvatar = anchor.clone().sub(scene.camera.position).normalize();
+    const viewDirection = new THREE.Vector3();
+    scene.camera.getWorldDirection(viewDirection);
+    assert.ok(viewDirection.dot(directionToAvatar) > 1 - 1e-9);
 });
 
 test('legacy direct camera teleports become player teleports in third person', () => {
