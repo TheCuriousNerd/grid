@@ -528,6 +528,127 @@ test('compound asset preparation follows the final sequential candidate only', a
     });
 });
 
+function withTestWatchdog(promise, timeoutMs = 500) {
+    let timer = null;
+    const watchdog = new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(
+            `Test operation did not settle within ${timeoutMs} milliseconds`
+        )), timeoutMs);
+    });
+    return Promise.race([promise, watchdog]).finally(() => clearTimeout(timer));
+}
+
+async function createCandidateDestroyHarness(onDestroy) {
+    const registry = new ComponentRegistry();
+    const starts = [];
+    const destroys = [];
+    registry.register({
+        type: 'bounded-destroy',
+        version: 1,
+        displayName: 'Bounded Destroy',
+        targets: ['object'],
+        allowMultiple: false,
+        defaultProperties: { value: 1 },
+        propertySchema: { value: { type: 'number' } },
+        createRuntime(context) {
+            const value = context.component.properties.value;
+            return {
+                start() {
+                    starts.push(value);
+                },
+                destroy() {
+                    destroys.push(value);
+                    return onDestroy?.(value);
+                }
+            };
+        }
+    });
+    const object = {
+        id: 'bounded-destroy-object',
+        data: { components: [registry.create('bounded-destroy', { value: 1 }, {
+            id: 'bounded-destroy-runtime', targetKind: 'object'
+        })] },
+        position: { x: 0, y: 0, z: 0 },
+        visible: true
+    };
+    const modules = new Map([
+        ['core.entities', { api: { get: (id) => id === object.id ? object : null } }],
+        ['core.spaces', { api: {} }]
+    ]);
+    const manager = new ComponentRuntimeManager(
+        { modules: { get: (id) => modules.get(id) || null } },
+        registry,
+        { get() {} },
+        null
+    );
+    const target = { kind: 'object', id: object.id };
+    const liveHost = manager._reconcileHost({
+        key: `object:${object.id}`,
+        target,
+        object,
+        layerId: null,
+        components: object.data.components
+    });
+    await liveHost.records.get('bounded-destroy-runtime').taskChain;
+    return { manager, object, target, starts, destroys };
+}
+
+test('candidate setup timeout includes teardown of the live runtime', async () => {
+    const neverSettles = new Promise(() => {});
+    const harness = await createCandidateDestroyHarness((value) =>
+        value === 1 ? neverSettles : undefined);
+    const candidate = structuredClone(harness.object.data.components);
+    candidate[0].properties.value = 2;
+
+    await assert.rejects(withTestWatchdog(harness.manager.stageCandidate(
+        harness.target,
+        candidate,
+        {
+            beforeComponents: harness.object.data.components,
+            timeoutMs: 25
+        }
+    )), /setup did not finish within 25 milliseconds/);
+
+    assert.deepEqual(harness.destroys, [1]);
+    assert.ok(harness.manager.getRecord('bounded-destroy-runtime')?.runtime,
+        'the accepted live runtime is restarted after candidate staging times out');
+    harness.manager.destroy();
+});
+
+test('candidate disposal bounds never-settling destroy hooks by timeout and abort signal', async () => {
+    const neverSettles = new Promise(() => {});
+    const harness = await createCandidateDestroyHarness((value) =>
+        value > 1 ? neverSettles : undefined);
+    const firstCandidate = structuredClone(harness.object.data.components);
+    firstCandidate[0].properties.value = 2;
+    const timeoutLease = await harness.manager.stageCandidate(harness.target, firstCandidate, {
+        beforeComponents: harness.object.data.components,
+        timeoutMs: 25
+    });
+
+    await withTestWatchdog(timeoutLease.dispose());
+    assert.deepEqual(harness.destroys, [1, 2]);
+    assert.ok(harness.manager.getRecord('bounded-destroy-runtime')?.runtime,
+        'timed-out candidate cleanup does not prevent live runtime recovery');
+
+    const secondCandidate = structuredClone(harness.object.data.components);
+    secondCandidate[0].properties.value = 3;
+    const controller = new AbortController();
+    const abortLease = await harness.manager.stageCandidate(harness.target, secondCandidate, {
+        beforeComponents: harness.object.data.components,
+        signal: controller.signal,
+        timeoutMs: 10_000
+    });
+    const disposing = abortLease.dispose();
+    controller.abort('module-unload');
+    await withTestWatchdog(disposing);
+
+    assert.deepEqual(harness.destroys, [1, 2, 1, 3]);
+    assert.ok(harness.manager.getRecord('bounded-destroy-runtime')?.runtime,
+        'aborted candidate cleanup does not prevent live runtime recovery');
+    harness.manager.destroy();
+});
+
 test('candidate staging suspends a live resource owner and promotes without double startup', async () => {
     const registry = new ComponentRegistry();
     const resources = new Set();

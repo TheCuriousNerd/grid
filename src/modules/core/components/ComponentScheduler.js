@@ -65,8 +65,13 @@ function stringList(value) {
         .map((entry) => entry.trim()))];
 }
 
+function codeUnitCompare(a, b) {
+    if (a === b) return 0;
+    return a < b ? -1 : 1;
+}
+
 function stableCompare(a, b) {
-    return a.stableKey.localeCompare(b.stableKey) || a.id.localeCompare(b.id);
+    return codeUnitCompare(a.stableKey, b.stableKey) || codeUnitCompare(a.id, b.id);
 }
 
 function emptyUsage() {
@@ -297,8 +302,19 @@ export class ComponentScheduler {
                 throw new Error(`Component schedule task '${task.id}' is duplicated in one registration`);
             }
             ids.add(task.id);
-            if (this.tasks.has(task.id) && options.replace !== true) {
+            const existing = this.tasks.get(task.id);
+            if (existing && options.replace !== true) {
                 throw new Error(`Component schedule task '${task.id}' is already registered`);
+            }
+            if (existing && existing.owner !== task.owner) {
+                throw new Error(
+                    `Component schedule task '${task.id}' cannot replace a task owned by another owner`
+                );
+            }
+            if (existing && existing.instanceId !== task.instanceId) {
+                throw new Error(
+                    `Component schedule task '${task.id}' cannot replace a task from another instance`
+                );
             }
         }
 
@@ -728,7 +744,8 @@ export class ComponentScheduler {
 
     getProfilerSnapshot() {
         const instances = [];
-        for (const [instanceId, taskIds] of [...this.instanceTasks].sort(([a], [b]) => a.localeCompare(b))) {
+        for (const [instanceId, taskIds] of [...this.instanceTasks]
+            .sort(([a], [b]) => codeUnitCompare(a, b))) {
             const tasks = [...taskIds]
                 .map((id) => this.tasks.get(id))
                 .filter(Boolean)
@@ -1530,6 +1547,7 @@ export class ComponentScheduler {
             group.particles += instance.particles;
             group.drawCalls += instance.drawCalls;
         }
-        return [...groups.values()].sort((a, b) => String(a.id).localeCompare(String(b.id)));
+        return [...groups.values()].sort((a, b) =>
+            codeUnitCompare(String(a.id), String(b.id)));
     }
 }

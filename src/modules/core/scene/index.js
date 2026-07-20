@@ -2339,7 +2339,9 @@ export default {
         const api = this._ensureWalkPhysicsBridge();
         if (!api?.createController || !api?.getControllerState || !position) return null;
         if (api === this._walkPhysicsControllerApi
-            && api.getControllerState(this._walkPhysicsControllerId)) {
+            && api.getControllerState(
+                this._walkPhysicsControllerOwnerToken,
+                this._walkPhysicsControllerId)) {
             return api;
         }
         if (this._walkPhysicsControllerApi && this._walkPhysicsControllerApi !== api) {

@@ -133,6 +133,21 @@ test('layers, masks, active layers, permissions, predicates, and triggers compos
     assert.equal(service.raycast({ ...query, viewerId: 'blocked-viewer' }).length, 0);
     assert.equal(service.raycast({ ...query, predicate: () => false }).length, 0);
     assert.equal(service.raycast({ ...query, excludeProxyIds: ['solid'] }).length, 0);
+    assert.equal(service.getProxy('other-layer', query), null);
+    assert.equal(service.getProxy('solid', query)?.id, 'solid');
+    assert.equal(service.getProxy('trigger', query)?.id, 'trigger',
+        'direct authorized reads preserve trigger inspection semantics');
+    service.raycast({
+        ...query,
+        predicate(metadata) {
+            metadata.layerId = 'layer-b';
+            metadata.allowed = false;
+            return true;
+        }
+    });
+    assert.deepEqual(service.getProxy('solid').metadata, {
+        layerId: 'layer-a', allowed: true, category: 'target'
+    }, 'caller predicates receive metadata snapshots rather than mutable registry state');
     activeLayer = 'layer-b';
     assert.deepEqual(service.raycast(query).map((entry) => entry.proxyId), ['other-layer']);
     assert.deepEqual(service.raycast({ ...query, activeLayerOnly: false })

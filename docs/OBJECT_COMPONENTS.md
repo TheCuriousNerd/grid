@@ -58,8 +58,9 @@ A component instance is plain JSON:
 `id` identifies this particular attachment, not its type. It must remain stable
 through save, reload, and multiplayer synchronization so an object can have
 multiple components of one type and a trigger can address one unambiguously.
-Duplicating an object creates new component and action IDs and remaps references
-between components on the duplicate.
+Duplicating an object creates new component and action IDs and remaps self-scoped
+references between components on the duplicate. Schema-typed space and external
+references retain their original stable targets.
 
 Object component records are stored in `data.components` alongside the
 object's existing first-class identity and transform:
@@ -293,7 +294,10 @@ graph and reconciles the previous runtimes. Component definitions may use the
 transaction preflight hooks and return a cleanup function for staged resources.
 Runtimes still must honor the normal lifecycle contract: anything acquired by
 `start()` must be released by `destroy()`, because undeclared external side
-effects cannot be reversed generically.
+effects cannot be reversed generically. Live suspension, candidate setup, and
+failed-candidate teardown share the bounded staging deadline and abort signal;
+disposing an accepted staging lease gives teardown a fresh bounded deadline, so
+a never-settling `destroy()` cannot hang a transaction or module reload.
 
 `restoreComponentsSnapshot()` and `setComponentEnabled()` are asynchronous and
 must be awaited; both cross the same runtime/preflight boundary. The explicit
@@ -341,6 +345,9 @@ method, stable ID, and optional `before`/`after` edges. Cycles and
 phase-contradicting edges reject registration with an actionable error. Legacy
 `needsUpdate`, `updateFrame`, and numeric `updatePriority` values map onto
 compatible phase tasks so existing components keep their relative behavior.
+Ready tasks use explicit UTF-16 code-unit ordering rather than host locale
+collation. A `replace: true` registration may replace only a task with the same
+owner and component instance, so an ID collision cannot take over foreign work.
 
 The shared fixed clock has a bounded catch-up count, pause, time scale, dropped
 time reporting, and an interpolation alpha. Fixed tasks receive `fixedDelta` and

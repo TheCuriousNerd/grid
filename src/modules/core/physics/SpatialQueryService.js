@@ -883,9 +883,10 @@ export class SpatialQueryService {
         return removed;
     }
 
-    getProxy(id) {
+    getProxy(id, options = null) {
         const proxy = this.proxies.get(String(id));
         if (!proxy) return null;
+        if (options && !this._canAccess(proxy, options)) return null;
         return {
             id: proxy.id,
             enabled: proxy.enabled,
@@ -911,6 +912,15 @@ export class SpatialQueryService {
         };
     }
 
+    _canAccess(proxy, options) {
+        if (options.activeLayerOnly !== false && this.activeLayer) {
+            const active = this.activeLayer();
+            if (proxy.metadata?.layerId != null
+                && (active == null || String(proxy.metadata.layerId) !== String(active))) return false;
+        }
+        return !this.permissionFilter || this.permissionFilter(proxy.metadata, options) === true;
+    }
+
     _filter(proxy, options) {
         if (!proxy.enabled) return false;
         const triggers = options.triggers || options.triggerPolicy || 'exclude';
@@ -923,13 +933,9 @@ export class SpatialQueryService {
         const queryLayers = mask(options.layers ?? options.layer, ALL_LAYERS);
         const queryMask = mask(options.mask, ALL_LAYERS);
         if ((queryLayers & proxy.mask) === 0 || (proxy.layers & queryMask) === 0) return false;
-        if (options.activeLayerOnly !== false && this.activeLayer) {
-            const active = this.activeLayer();
-            if (proxy.metadata?.layerId != null && active != null
-                && String(proxy.metadata.layerId) !== String(active)) return false;
-        }
-        if (this.permissionFilter && this.permissionFilter(proxy.metadata, options) !== true) return false;
-        return typeof options.predicate !== 'function' || options.predicate(proxy.metadata, proxy.id) === true;
+        if (!this._canAccess(proxy, options)) return false;
+        return typeof options.predicate !== 'function'
+            || options.predicate(clonePlain(proxy.metadata), proxy.id) === true;
     }
 
     _resultLimit(options) {

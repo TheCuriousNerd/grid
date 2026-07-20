@@ -34,12 +34,14 @@ The implementation has three reusable layers:
    service used by other callers.
 
 Public `core.physics.api` wrappers require a stable caller-owned token for every
-mutable registration. Creation returns a stable string ID; callers must pair it
-with the matching remove call through `ctx.use`. `unregisterPhysicsOwner` is the
-comprehensive owner cleanup for raw proxies, bodies, joints, and controllers;
-the narrower unregister methods remain available when those lifetimes differ.
-`unregisterBodyOwner` removes both bodies and joints owned by that token. Do not
-mutate service maps or Three.js values directly.
+mutable registration and for owner-private state, event, and configuration
+reads. Creation returns a stable string ID; callers must pair it with the
+matching remove call through `ctx.use`. `unregisterPhysicsOwner` is the
+comprehensive owner cleanup for raw proxies, bodies, joints, controllers, and
+pending owner event queues; the narrower unregister methods remain available
+when those lifetimes differ. `unregisterBodyOwner` removes both bodies and
+joints owned by that token. Do not mutate service maps or Three.js values
+directly.
 
 The principal public methods are:
 
@@ -64,6 +66,14 @@ built-in component adapters. Other modules should prefer raw owner-scoped
 resources or register their own component definitions against the public
 service. `getRegistryToken()` changes on a physics reload and lets a runtime
 detect that its transient registration must be recreated.
+
+Direct state and output signatures are owner scoped:
+`getBodyState(ownerToken, id)`, `getControllerState(ownerToken, id)`,
+`drainCollisionEvents(ownerToken, out?, maximum?)`,
+`drainTriggerEvents(ownerToken, out?, maximum?)`, and
+`serializeConfiguration(ownerToken)`. A public joint may connect only two
+bodies owned by that same token. Built-in component joints use the private
+adapter path because each component runtime deliberately owns its own resource.
 
 ## Spatial query service
 
@@ -101,9 +111,14 @@ cloned metadata.
 
 Public query wrappers always enforce active-layer and permission filtering;
 caller-supplied bypass-looking fields are ignored. Layer-tagged proxies fail
-closed while `core.permissions` is unavailable. The solver has a private,
-unforgeable capability for its own body/body work, so component reload order or
-cross-layer bookkeeping cannot turn off internal collision reconciliation.
+closed while `core.permissions` or the active-layer service is unavailable.
+Caller predicates receive cloned metadata and cannot mutate registry policy.
+The solver has a private, unforgeable capability for its own body/body work, so
+component reload order or cross-layer bookkeeping cannot turn off internal
+collision reconciliation.
+Direct `getProxy(id)` reads pass through the same active-layer and permission
+boundary while internal service users retain an unfiltered lookup for solver
+bookkeeping.
 
 Callers may pass an output array for reuse. Query result count, proxy count,
 sweep steps, refinement steps, convex/mesh sizes, and triangle pair tests are
@@ -150,6 +165,19 @@ limits, break forces, projection settings, and production-grade constraint
 stability. Joint anchors are unscaled body-local distances expressed in world
 meters; they rotate with their body but do not inherit an entity's visual scale.
 
+Collision and trigger events are copied into bounded queues for each involved
+public resource owner. System and component-generation tokens do not receive
+undrainable queues. Draining one owner's queue neither exposes nor consumes
+another owner's events, and event payloads are independent plain snapshots.
+New pair delivery applies the public active-layer and `entity:view` boundary to
+every participant, even though the private solver may continue reconciling a
+hidden pair. A previously delivered pair may receive an identifier-only `end`
+after a participant disappears or becomes hidden, closing the known lifecycle
+without exposing a new contact pose. Resource teardown purges the departing
+resource's queued events and emits `end` only to surviving owners; replacing an
+owner generation under stable proxy IDs reconciles an `end` followed by a
+`start`.
+
 ## Capsule character controller
 
 The controller owns a capsule-shaped trigger proxy and moves against non-trigger
@@ -188,7 +216,11 @@ Collider shape scale and local offset inherit the host object's scale; runtime
 body position and rotation changes do not rebuild a consumed collider.
 Attaching a Character Controller does not invent movement input. Trusted code
 moves it through `moveCharacter(componentId, delta, options)` or the owner-scoped
-controller API.
+controller API. Component-addressed movement additionally requires the
+controller's live host to remain in the active layer and `entity:modify`
+permission against the host's current owner and mutation policy. Those authority
+inputs are resolved at the call boundary rather than trusted from a cached
+controller snapshot.
 
 The adapters use owner cleanup and component generations, so spawn, reconcile,
 disable, delete, module reload, and object teardown create or remove each proxy
@@ -198,8 +230,9 @@ orphaned solver object.
 ## Persistence and authority
 
 Only authored component configuration follows the existing object/space
-persistence and synchronization path. `serializeConfiguration()` reports raw
-API-created proxy/body/joint/controller configuration for diagnostics/export;
+persistence and synchronization path. `serializeConfiguration(ownerToken)`
+reports that owner's raw API-created proxy/body/joint/controller configuration
+for diagnostics/export;
 it omits the implicit ground and component-managed resources because their
 component records are already authoritative. Scene/component bridges likewise
 mark mirrored raw proxies as configuration-managed, so those mirrors are

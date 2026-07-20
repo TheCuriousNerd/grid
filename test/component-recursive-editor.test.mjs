@@ -232,6 +232,53 @@ test('recursive struct, list, map, optional, union, and conditional controls pre
         'the condition reads its containing struct rather than an out-of-scope variable');
 });
 
+test('discriminated union initial values seed the selected tag in nested list and map additions', (t) => {
+    installDOM(t);
+    const editor = createEditor();
+    const changes = [];
+    const union = {
+        type: 'union',
+        discriminator: 'kind',
+        select: (value) => value?.kind === 'text' ? 'text' : 'count',
+        variants: [
+            { tag: 'text', schema: {
+                type: 'struct',
+                fields: {
+                    kind: { type: 'string' },
+                    text: { type: 'string', default: 'hello' }
+                }
+            } },
+            { tag: 'count', schema: {
+                type: 'struct',
+                fields: {
+                    kind: { type: 'string' },
+                    count: { type: 'integer', default: 3 }
+                }
+            } }
+        ]
+    };
+
+    assert.deepEqual(editor._schemaInitialValue(union), { count: 3, kind: 'count' },
+        'the discriminator identifies the variant selected for an empty value');
+
+    const value = { items: [], entries: {} };
+    const control = editor._buildSchemaValueControl(value, {
+        type: 'struct',
+        fields: {
+            items: { type: 'list', items: union },
+            entries: { type: 'map', values: union }
+        }
+    }, (next) => changes.push(next), { root: value, parent: value });
+
+    buttonWithText(control.querySelector('.ce-schema-list'), '+ Add item').dispatch('click');
+    assert.deepEqual(changes.at(-1).items, [{ count: 3, kind: 'count' }]);
+
+    buttonWithText(control.querySelector('.ce-schema-map'), '+ Add entry').dispatch('click');
+    assert.deepEqual(changes.at(-1).entries, {
+        key: { count: 3, kind: 'count' }
+    });
+});
+
 test('canonical and legacy references keep their respective serialized shapes', (t) => {
     installDOM(t);
     const editor = createEditor();

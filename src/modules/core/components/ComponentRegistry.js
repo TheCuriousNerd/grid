@@ -499,6 +499,33 @@ export function cloneComponentInstances(components, idFactory = createStableId, 
     };
     for (const component of clones) regenerateActionIds(component?.properties);
 
+    // Schema-typed references carry an explicit scope contract. Map them before
+    // applying the legacy structural heuristic, and remember the mapped value
+    // objects so that heuristic cannot reinterpret an external/space reference
+    // merely because its componentId matches one of the copied components.
+    const typedReferenceValues = new WeakSet();
+    if (registry?.mapReferences) {
+        for (let index = 0; index < clones.length; index++) {
+            clones[index] = registry.mapReferences(clones[index], (reference, event) => {
+                let mapped;
+                if (reference.kind === 'component' && reference.scope === 'self'
+                    && idMap.has(reference.componentId)) {
+                    const nextId = idMap.get(reference.componentId);
+                    mapped = typeof event.value === 'string'
+                        ? nextId
+                        : {
+                            ...event.value,
+                            componentId: nextId,
+                            ...(event.value?.state === 'missing' ? { state: 'resolved' } : {})
+                        };
+                }
+                const retained = mapped === undefined ? event.value : mapped;
+                if (isPlainObject(retained)) typedReferenceValues.add(retained);
+                return mapped;
+            });
+        }
+    }
+
     const remap = (value, parentKey = null) => {
         if (Array.isArray(value)) {
             for (let index = 0; index < value.length; index++) {
@@ -507,6 +534,7 @@ export function cloneComponentInstances(components, idFactory = createStableId, 
             return value;
         }
         if (!isPlainObject(value)) return value;
+        if (typedReferenceValues.has(value)) return value;
 
         // Trigger/action targets explicitly name their object. Remap a target
         // only when it addresses the copied object; an external object's
@@ -521,20 +549,5 @@ export function cloneComponentInstances(components, idFactory = createStableId, 
         return value;
     };
     remap(clones);
-    if (registry?.mapReferences) {
-        for (let index = 0; index < clones.length; index++) {
-            clones[index] = registry.mapReferences(clones[index], (reference, event) => {
-                if (reference.kind !== 'component' || reference.scope !== 'self'
-                    || !idMap.has(reference.componentId)) return undefined;
-                const nextId = idMap.get(reference.componentId);
-                if (typeof event.value === 'string') return nextId;
-                return {
-                    ...event.value,
-                    componentId: nextId,
-                    ...(event.value?.state === 'missing' ? { state: 'resolved' } : {})
-                };
-            });
-        }
-    }
     return clones;
 }

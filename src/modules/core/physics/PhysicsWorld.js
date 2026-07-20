@@ -7,6 +7,7 @@ import {
 
 const EPSILON = 1e-7;
 const QUERY_CAPABILITIES = new WeakMap();
+const EVENT_PARTICIPANTS = new WeakMap();
 
 export const PHYSICS_LIMITS = Object.freeze({
     maxBodies: 512,
@@ -110,7 +111,10 @@ function normalizeColliderList(config) {
             trigger: entry?.trigger === true || entry?.sensor === true,
             layers: Math.trunc(finite(entry?.layers ?? entry?.layer ?? config.layers, 1)) & 0xffff,
             mask: Math.trunc(finite(entry?.mask ?? config.mask, 0xffff)) & 0xffff,
-            metadata: plain(entry?.metadata || {})
+            metadata: {
+                ...plain(config.metadata || {}),
+                ...plain(entry?.metadata || {})
+            }
         };
     });
 }
@@ -122,7 +126,46 @@ function colliderTransform(body, collider) {
 }
 
 function stablePair(a, b) {
-    return a < b ? `${a}\n${b}` : `${b}\n${a}`;
+    return JSON.stringify(a < b ? [a, b] : [b, a]);
+}
+
+function pairIncludes(key, proxyId) {
+    try {
+        const pair = JSON.parse(key);
+        return Array.isArray(pair) && pair.includes(proxyId);
+    } catch {
+        return false;
+    }
+}
+
+function eventHistoryKey(kind, pairKey) {
+    return JSON.stringify([kind, pairKey]);
+}
+
+function eventHistoryIncludesProxy(historyKey, proxyId) {
+    try {
+        const [, pairKey] = JSON.parse(historyKey);
+        return pairIncludes(pairKey, proxyId);
+    } catch {
+        return false;
+    }
+}
+
+function eventParticipants(detail) {
+    return EVENT_PARTICIPANTS.get(detail) || [];
+}
+
+function eventOwners(detail) {
+    return eventParticipants(detail).map((participant) => participant.ownerToken);
+}
+
+function sameEventParticipants(left, right) {
+    const a = eventParticipants(left);
+    const b = eventParticipants(right);
+    if (a.length !== b.length) return false;
+    return a.every((participant) => b.some((candidate) =>
+        candidate.proxyId === participant.proxyId
+        && candidate.ownerToken === participant.ownerToken));
 }
 
 function aabbContact(a, b) {
@@ -194,6 +237,9 @@ export class PhysicsWorld {
         this.maxBodies = boundedInteger(options.maxBodies, PHYSICS_LIMITS.maxBodies, 1, PHYSICS_LIMITS.maxBodies);
         this.maxJoints = boundedInteger(options.maxJoints, PHYSICS_LIMITS.maxJoints, 0, PHYSICS_LIMITS.maxJoints);
         this.maxEvents = boundedInteger(options.maxEvents, PHYSICS_LIMITS.maxEvents, 1, PHYSICS_LIMITS.maxEvents);
+        this.ownerScopedEvents = options.ownerScopedEvents === true;
+        this.eventOwnerFilter = typeof options.eventOwnerFilter === 'function'
+            ? options.eventOwnerFilter : null;
         this.constraintIterations = boundedInteger(
             options.constraintIterations, 4, 1, PHYSICS_LIMITS.maxConstraintIterations);
         this.gravity = vec(options.gravity, { x: 0, y: -9.81, z: 0 });
@@ -207,6 +253,9 @@ export class PhysicsWorld {
         this.proxyToBody = new Map();
         this.collisionEvents = [];
         this.triggerEvents = [];
+        this.collisionEventsByOwner = new Map();
+        this.triggerEventsByOwner = new Map();
+        this.eventPairsByOwner = new Map();
         this.eventOverflow = { collision: 0, trigger: 0 };
         this.activeCollisions = new Map();
         this.activeTriggers = new Map();
@@ -322,13 +371,95 @@ export class PhysicsWorld {
         return true;
     }
 
-    unregisterOwner(ownerToken) {
+    unregisterOwner(ownerToken, { clearEvents = true } = {}) {
         const owned = this.owners.get(ownerToken);
-        if (!owned) return 0;
         let removed = 0;
-        for (const id of [...owned.joints]) removed += Number(this.removeJoint(ownerToken, id));
-        for (const id of [...owned.bodies]) removed += Number(this.removeBody(ownerToken, id));
+        for (const id of [...(owned?.joints || [])]) removed += Number(this.removeJoint(ownerToken, id));
+        for (const id of [...(owned?.bodies || [])]) removed += Number(this.removeBody(ownerToken, id));
+        if (clearEvents) this.clearOwnerEvents(ownerToken);
         return removed;
+    }
+
+    clearOwnerEvents(ownerToken) {
+        const collision = this.collisionEventsByOwner.get(ownerToken)?.length || 0;
+        const trigger = this.triggerEventsByOwner.get(ownerToken)?.length || 0;
+        this.collisionEventsByOwner.delete(ownerToken);
+        this.triggerEventsByOwner.delete(ownerToken);
+        this.eventPairsByOwner.delete(ownerToken);
+        return collision + trigger;
+    }
+
+    _discardOwnerProxyEvents(ownerToken, proxyId, preservedHistory = new Set()) {
+        const id = String(proxyId);
+        let discarded = 0;
+        for (const [kind, queues] of [
+            ['collision', this.collisionEventsByOwner],
+            ['trigger', this.triggerEventsByOwner]
+        ]) {
+            const queue = queues.get(ownerToken);
+            if (!queue) continue;
+            const retained = queue.filter((event) =>
+                preservedHistory.has(eventHistoryKey(kind, event.key))
+                || (event.proxyA !== id && event.proxyB !== id));
+            discarded += queue.length - retained.length;
+            if (retained.length) queues.set(ownerToken, retained);
+            else queues.delete(ownerToken);
+        }
+        const knownPairs = this.eventPairsByOwner.get(ownerToken);
+        if (knownPairs) {
+            for (const historyKey of [...knownPairs]) {
+                if (!preservedHistory.has(historyKey)
+                    && eventHistoryIncludesProxy(historyKey, id)) knownPairs.delete(historyKey);
+            }
+            if (!knownPairs.size) this.eventPairsByOwner.delete(ownerToken);
+        }
+        return discarded;
+    }
+
+    endProxyPairs(proxyId, departingOwnerToken = undefined) {
+        const id = String(proxyId);
+        let ended = 0;
+        const matchingPairs = [
+            ...[...this.activeCollisions].map(([key, detail]) => ({
+                kind: 'collision', key, detail
+            })),
+            ...[...this.activeTriggers].map(([key, detail]) => ({
+                kind: 'trigger', key, detail
+            }))
+        ].filter(({ detail }) => eventParticipants(detail)
+            .some((participant) => participant.proxyId === id));
+        if (departingOwnerToken !== undefined) {
+            const knownPairs = this.eventPairsByOwner.get(departingOwnerToken);
+            const preservedHistory = new Set(matchingPairs
+                .filter(({ detail }) => eventParticipants(detail).some((participant) =>
+                    participant.proxyId !== id
+                    && participant.ownerToken === departingOwnerToken))
+                .map(({ kind, key }) => eventHistoryKey(kind, key))
+                .filter((historyKey) => knownPairs?.has(historyKey)));
+            this._discardOwnerProxyEvents(departingOwnerToken, id, preservedHistory);
+        }
+        for (const [kind, pairs] of [
+            ['collision', this.activeCollisions],
+            ['trigger', this.activeTriggers]
+        ]) {
+            for (const [key, detail] of [...pairs]) {
+                const participants = eventParticipants(detail);
+                if (!participants.some((participant) => participant.proxyId === id)) continue;
+                pairs.delete(key);
+                const survivingParticipants = participants
+                    .filter((participant) => participant.proxyId !== id);
+                const survivingOwners = new Set(
+                    survivingParticipants.map((participant) => participant.ownerToken));
+                this._queueEvent(
+                    kind,
+                    { type: 'end', ...detail, tick: this.tick },
+                    survivingOwners,
+                    participants
+                );
+                ended++;
+            }
+        }
+        return ended;
     }
 
     _proxyId(body, collider) {
@@ -410,6 +541,12 @@ export class PhysicsWorld {
             }
             throw error;
         }
+        const nextIds = new Set(nextDescriptors.map((descriptor) => descriptor.id));
+        for (const descriptor of previousDescriptors) {
+            if (!nextIds.has(descriptor.id)) {
+                this.endProxyPairs(descriptor.id, previousBody?.ownerToken);
+            }
+        }
     }
 
     _syncBodyProxies(body, create = false) {
@@ -425,6 +562,7 @@ export class PhysicsWorld {
     _removeBodyProxies(body) {
         for (const collider of body.colliders) {
             const proxyId = this._proxyId(body, collider);
+            this.endProxyPairs(proxyId, body.ownerToken);
             this.queryService.unregisterProxy(this.proxyOwner, proxyId);
             this.proxyToBody.delete(proxyId);
         }
@@ -650,7 +788,54 @@ export class PhysicsWorld {
         return this.queryService._overlapShape(shape, options, this._queryHits);
     }
 
-    _queueEvent(kind, event) {
+    _queueEvent(kind, event, owners = null, participants = null) {
+        if (this.ownerScopedEvents) {
+            const queues = kind === 'trigger'
+                ? this.triggerEventsByOwner : this.collisionEventsByOwner;
+            let queued = false;
+            let overflowed = false;
+            for (const ownerToken of new Set(owners || [])) {
+                if (ownerToken === null || ownerToken === undefined) continue;
+                const knownPairs = this.eventPairsByOwner.get(ownerToken);
+                const historyKey = eventHistoryKey(kind, event?.key);
+                const knownEnd = event?.type === 'end' && knownPairs?.has(historyKey);
+                const publiclyVisible = !this.eventOwnerFilter
+                    || this.eventOwnerFilter(ownerToken, event, participants) === true;
+                if (!publiclyVisible && !knownEnd) continue;
+                if (!queues.has(ownerToken)) queues.set(ownerToken, []);
+                const queue = queues.get(ownerToken);
+                if (queue.length >= this.maxEvents) {
+                    overflowed = true;
+                    if (event?.type === 'end') {
+                        knownPairs?.delete(historyKey);
+                        if (!knownPairs?.size) this.eventPairsByOwner.delete(ownerToken);
+                    }
+                    continue;
+                }
+                const queuedEvent = publiclyVisible ? event : {
+                    type: 'end',
+                    key: event.key,
+                    proxyA: event.proxyA,
+                    proxyB: event.proxyB,
+                    bodyA: event.bodyA,
+                    bodyB: event.bodyB,
+                    tick: event.tick
+                };
+                queue.push(plain(queuedEvent));
+                if (event?.type === 'start') {
+                    if (!this.eventPairsByOwner.has(ownerToken)) {
+                        this.eventPairsByOwner.set(ownerToken, new Set());
+                    }
+                    this.eventPairsByOwner.get(ownerToken).add(historyKey);
+                } else if (event?.type === 'end') {
+                    knownPairs?.delete(historyKey);
+                    if (!knownPairs?.size) this.eventPairsByOwner.delete(ownerToken);
+                }
+                queued = true;
+            }
+            if (overflowed) this.eventOverflow[kind]++;
+            return queued;
+        }
         const queue = kind === 'trigger' ? this.triggerEvents : this.collisionEvents;
         if (queue.length >= this.maxEvents) {
             this.eventOverflow[kind]++;
@@ -731,18 +916,28 @@ export class PhysicsWorld {
                         bodyB: otherBody?.id || null,
                         tick: this.tick
                     };
+                    const participants = [
+                        { proxyId: ownProxyId, ownerToken: body.ownerToken },
+                        {
+                            proxyId: hit.proxyId,
+                            ownerToken: otherBody?.ownerToken ?? proxyB?.ownerToken
+                        }
+                    ];
                     if (isTrigger) {
+                        EVENT_PARTICIPANTS.set(detail, participants);
                         currentTriggers.set(key, detail);
                     } else {
                         const contact = this._resolveCollision(body, collider, proxyB, otherBody);
-                        currentCollisions.set(key, {
+                        const collision = {
                             ...detail,
                             ...(contact ? {
                                 point: vectorRecord(contact.point),
                                 normal: vectorRecord(contact.normal),
                                 penetration: contact.penetration
                             } : {})
-                        });
+                        };
+                        EVENT_PARTICIPANTS.set(collision, participants);
+                        currentCollisions.set(key, collision);
                     }
                 }
             }
@@ -755,10 +950,38 @@ export class PhysicsWorld {
 
     _reconcilePairs(kind, previous, current) {
         for (const [key, detail] of current) {
-            if (!previous.has(key)) this._queueEvent(kind, { type: 'start', ...detail });
+            const previousDetail = previous.get(key);
+            if (!previousDetail) {
+                this._queueEvent(
+                    kind,
+                    { type: 'start', ...detail },
+                    eventOwners(detail),
+                    eventParticipants(detail)
+                );
+            } else if (!sameEventParticipants(previousDetail, detail)) {
+                this._queueEvent(
+                    kind,
+                    { type: 'end', ...previousDetail, tick: this.tick },
+                    eventOwners(previousDetail),
+                    eventParticipants(previousDetail)
+                );
+                this._queueEvent(
+                    kind,
+                    { type: 'start', ...detail },
+                    eventOwners(detail),
+                    eventParticipants(detail)
+                );
+            }
         }
         for (const [key, detail] of previous) {
-            if (!current.has(key)) this._queueEvent(kind, { type: 'end', ...detail, tick: this.tick });
+            if (!current.has(key)) {
+                this._queueEvent(
+                    kind,
+                    { type: 'end', ...detail, tick: this.tick },
+                    eventOwners(detail),
+                    eventParticipants(detail)
+                );
+            }
         }
     }
 
@@ -815,8 +1038,14 @@ export class PhysicsWorld {
             droppedTime: this.droppedTime,
             bodyCount: this.bodies.size,
             jointCount: this.joints.size,
-            collisionQueue: this.collisionEvents.length,
-            triggerQueue: this.triggerEvents.length,
+            collisionQueue: this.ownerScopedEvents
+                ? [...this.collisionEventsByOwner.values()]
+                    .reduce((total, queue) => total + queue.length, 0)
+                : this.collisionEvents.length,
+            triggerQueue: this.ownerScopedEvents
+                ? [...this.triggerEventsByOwner.values()]
+                    .reduce((total, queue) => total + queue.length, 0)
+                : this.triggerEvents.length,
             eventOverflow: { ...this.eventOverflow }
         };
     }
@@ -828,22 +1057,42 @@ export class PhysicsWorld {
         return out;
     }
 
-    drainCollisionEvents(out = [], maximum = this.maxEvents) {
-        return this._drain(this.collisionEvents, out, maximum);
+    _drainOwner(kind, ownerToken, out, maximum) {
+        const queues = kind === 'trigger'
+            ? this.triggerEventsByOwner : this.collisionEventsByOwner;
+        const queue = queues.get(ownerToken);
+        if (!queue) {
+            out.length = 0;
+            return out;
+        }
+        const result = this._drain(queue, out, maximum);
+        if (!queue.length) queues.delete(ownerToken);
+        return result;
     }
 
-    drainTriggerEvents(out = [], maximum = this.maxEvents) {
-        return this._drain(this.triggerEvents, out, maximum);
+    drainCollisionEvents(out = [], maximum = this.maxEvents, ownerToken = undefined) {
+        return this.ownerScopedEvents
+            ? this._drainOwner('collision', ownerToken, out, maximum)
+            : this._drain(this.collisionEvents, out, maximum);
     }
 
-    serializeConfiguration() {
+    drainTriggerEvents(out = [], maximum = this.maxEvents, ownerToken = undefined) {
+        return this.ownerScopedEvents
+            ? this._drainOwner('trigger', ownerToken, out, maximum)
+            : this._drain(this.triggerEvents, out, maximum);
+    }
+
+    serializeConfiguration(ownerToken = undefined) {
+        const owns = (entry) => ownerToken === undefined || entry.ownerToken === ownerToken;
         return {
             version: 1,
             fixedDelta: this.fixedDelta,
             gravity: vectorRecord(this.gravity),
             bodies: [...this.bodies.values()].sort(compareIds)
+                .filter(owns)
                 .map((body) => plain({ ...body.authoredConfiguration, id: body.id })),
             joints: [...this.joints.values()].sort(compareIds)
+                .filter(owns)
                 .map((joint) => plain({ ...joint.authoredConfiguration, id: joint.id }))
         };
     }
@@ -857,6 +1106,9 @@ export class PhysicsWorld {
         this.owners.clear();
         this.collisionEvents.length = 0;
         this.triggerEvents.length = 0;
+        this.collisionEventsByOwner.clear();
+        this.triggerEventsByOwner.clear();
+        this.eventPairsByOwner.clear();
         this.activeCollisions.clear();
         this.activeTriggers.clear();
         QUERY_CAPABILITIES.delete(this);

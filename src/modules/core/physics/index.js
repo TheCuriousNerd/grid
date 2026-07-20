@@ -61,6 +61,13 @@ function stableId(value, label) {
     return id;
 }
 
+function codeUnitCompare(a, b) {
+    const left = String(a);
+    const right = String(b);
+    if (left === right) return 0;
+    return left < right ? -1 : 1;
+}
+
 function requireOwner(ownerToken, label) {
     if (ownerToken === null || ownerToken === undefined) {
         throw new Error(`${label} requires an owner token`);
@@ -208,6 +215,14 @@ function layerIdFor(context) {
     return context?.host?.layerId
         ?? context?.grid?.modules?.get?.('core.spaces')?.api?.getActiveLayer?.()
         ?? null;
+}
+
+function componentAuthority(context, object) {
+    return {
+        layerId: layerIdFor(context),
+        ownerId: object?.data?.owner || null,
+        targetAccess: clonePlain(object?.data?.mutationAccess, null)
+    };
 }
 
 function componentProperties(context) {
@@ -439,24 +454,25 @@ export class PhysicsColliderComponentRuntime extends PhysicsComponentRuntimeBase
             this.context.setStatus('loading', 'Waiting for core.physics');
             return false;
         }
+        const authority = componentAuthority(this.context, this.object);
         const configuration = colliderConfiguration(properties, {
             objectId: this.object.id,
             componentId: this.context.component.id,
-            layerId: layerIdFor(this.context),
+            ...authority,
             spatialKind: 'component-collider'
         });
         // Validate creator-authored hulls before changing the live registry.
         normalizeSpatialShape(configuration.shape);
         const transform = captureObjectTransform(this.object);
         const consumedByBody = api.isComponentColliderConsumed?.(
-            this.context.component.id) === true;
+            this.ownerToken, this.context.component.id) === true;
         const snapshot = JSON.stringify({
             properties,
             transform: consumedByBody
                 ? { scale: vectorRecord(transform.scale) }
                 : transformRecord(transform),
             consumedByBody,
-            layerId: layerIdFor(this.context)
+            authority
         });
         const token = this._token(api);
         if (!force && token === this.registeredToken && snapshot === this.lastSnapshot) return true;
@@ -530,10 +546,11 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
             this._setDynamicPersistence(true);
         }
         this.bodyType = nextType;
+        const authority = componentAuthority(this.context, this.object);
         const snapshot = JSON.stringify({
             properties,
             scale: vectorRecord(visible.scale),
-            layerId: layerIdFor(this.context)
+            authority
         });
         const api = this._api();
         if (!api) {
@@ -549,7 +566,7 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
                 clonePlain(properties, {}),
                 {
                     writeTransform: (state) => this._writePhysicsState(state),
-                    layerId: layerIdFor(this.context)
+                    layerId: authority.layerId
                 }
             );
             this.registeredApi = api;
@@ -580,7 +597,7 @@ export class RigidBodyComponentRuntime extends PhysicsComponentRuntimeBase {
                 );
                 return;
             }
-            const state = api.getBodyState(this.context.component.id);
+            const state = api.getBodyState(this.ownerToken, this.context.component.id);
             if (!state) return;
             this._writePhysicsState(state);
         } else if (this.bodyType === 'kinematic') {
@@ -693,7 +710,8 @@ export class CharacterControllerComponentRuntime extends PhysicsComponentRuntime
     _syncConfiguration(force) {
         if (this.destroyed) return false;
         const properties = componentProperties(this.context);
-        const snapshot = JSON.stringify(properties);
+        const authority = componentAuthority(this.context, this.object);
+        const snapshot = JSON.stringify({ properties, authority });
         const api = this._api();
         if (!api) {
             this.context.setStatus('loading', 'Waiting for core.physics');
@@ -707,7 +725,7 @@ export class CharacterControllerComponentRuntime extends PhysicsComponentRuntime
                 this.object,
                 {
                     ...clonePlain(properties, {}),
-                    layerId: layerIdFor(this.context),
+                    ...authority,
                     objectId: this.object.id,
                     componentId: this.context.component.id
                 }
@@ -736,7 +754,8 @@ export class CharacterControllerComponentRuntime extends PhysicsComponentRuntime
             );
             return;
         }
-        const state = this.registeredApi.getControllerState(this.context.component.id);
+        const state = this.registeredApi.getControllerState(
+            this.ownerToken, this.context.component.id);
         if (!state) return;
         const next = {
             position: vector(state.position),
@@ -800,7 +819,8 @@ export class PhysicsJointComponentRuntime extends PhysicsComponentRuntimeBase {
     updateFrame() {
         const api = this._api();
         const token = this._token(api);
-        const live = api?.isComponentJointRegistered?.(this.context.component.id) === true;
+        const live = api?.isComponentJointRegistered?.(
+            this.ownerToken, this.context.component.id) === true;
         if (token !== this.registeredToken || live !== this.registered) {
             this.registered = live;
             this.context.setStatus(
@@ -1091,9 +1111,13 @@ export function createCorePhysicsModule() {
                 activeLayer: () => this.grid?.modules?.get?.('core.spaces')?.api?.getActiveLayer?.(),
                 permissionFilter: (metadata, options) => this._canQuery(metadata, options)
             });
+            this.publicEventResources = new Map();
             this.world = new PhysicsWorld({
                 queryService: this.query,
-                queryCapability
+                queryCapability,
+                ownerScopedEvents: true,
+                eventOwnerFilter: (ownerToken, event, participants) =>
+                    this._canReceivePublicEvent(ownerToken, event, participants)
             });
             this.controllers = new Map();
             this.rawProxyConfigurations = new Map();
@@ -1252,6 +1276,82 @@ export function createCorePhysicsModule() {
             return this.world?.joints?.get?.(String(id))?.ownerToken === ownerToken;
         },
 
+        _ownsController(ownerToken, id) {
+            return this.controllers?.get?.(String(id))?.ownerToken === ownerToken;
+        },
+
+        _canReceivePublicEvent(ownerToken, event, participants = null) {
+            if (this.publicEventResources?.has(ownerToken) !== true) return false;
+            const proxyIds = new Set((Array.isArray(participants) ? participants : [])
+                .map((participant) => participant?.proxyId)
+                .filter(Boolean));
+            if (!proxyIds.size) {
+                if (event?.proxyA) proxyIds.add(event.proxyA);
+                if (event?.proxyB) proxyIds.add(event.proxyB);
+            }
+            for (const proxyId of proxyIds) {
+                if (!this.query?.getProxy?.(
+                    proxyId,
+                    publicQueryOptions({ triggers: 'include' })
+                )) return false;
+            }
+            return proxyIds.size > 0;
+        },
+
+        _trackPublicEventResource(ownerToken, kind, id) {
+            let resources = this.publicEventResources.get(ownerToken);
+            if (!resources) {
+                resources = { proxies: new Set(), bodies: new Set(), controllers: new Set() };
+                this.publicEventResources.set(ownerToken, resources);
+            }
+            resources[kind].add(String(id));
+        },
+
+        _untrackPublicEventResource(ownerToken, kind, id) {
+            const resources = this.publicEventResources?.get(ownerToken);
+            if (!resources) return false;
+            resources[kind].delete(String(id));
+            if (!resources.proxies.size && !resources.bodies.size && !resources.controllers.size) {
+                this.publicEventResources.delete(ownerToken);
+                this.world?.clearOwnerEvents?.(ownerToken);
+            }
+            return true;
+        },
+
+        _untrackPublicEventKind(ownerToken, kind) {
+            const resources = this.publicEventResources?.get(ownerToken);
+            if (!resources) return false;
+            for (const id of [...resources[kind]]) {
+                this._untrackPublicEventResource(ownerToken, kind, id);
+            }
+            return true;
+        },
+
+        _endOwnedQueryProxyPairs(ownerToken, id) {
+            const proxy = this.query?.proxies?.get?.(String(id));
+            if (!proxy || proxy.ownerToken !== ownerToken) return false;
+            this.world?.endProxyPairs?.(proxy.id, ownerToken);
+            return true;
+        },
+
+        _canMutateController(entry) {
+            const metadata = entry?.controller?.metadata || {};
+            const spaces = this.grid?.modules?.get?.('core.spaces')?.api;
+            const activeLayer = spaces?.getActiveLayer?.();
+            const activeIds = spaces?.getActiveEntityIds?.();
+            const entity = this.grid?.modules?.get?.('core.entities')
+                ?.api?.get?.(metadata.objectId);
+            if (activeLayer == null || !(activeIds instanceof Set)
+                || !metadata.objectId || !activeIds.has(metadata.objectId) || !entity) return false;
+            const permissions = this.grid?.modules?.get?.('core.permissions');
+            if (!permissions?.api?.can) return false;
+            return permissions.api.can('entity:modify', {
+                layerId: Number(activeLayer),
+                targetOwnerId: entity.data?.owner || null,
+                targetAccess: entity.data?.mutationAccess ?? null
+            }) === true;
+        },
+
         _trackObjectCollider(objectId, componentId) {
             if (!this.objectColliderIds.has(objectId)) this.objectColliderIds.set(objectId, new Set());
             this.objectColliderIds.get(objectId).add(componentId);
@@ -1267,7 +1367,7 @@ export function createCorePhysicsModule() {
             const records = [...(this.objectColliderIds.get(objectId) || [])]
                 .map((id) => this.componentColliders.get(id))
                 .filter(Boolean)
-                .sort((a, b) => a.id.localeCompare(b.id));
+                .sort((a, b) => codeUnitCompare(a.id, b.id));
             return records.map((record) => localColliderForBody(
                 record.configuration, transform, record.id));
         },
@@ -1285,6 +1385,8 @@ export function createCorePhysicsModule() {
                     objectId: record.objectId,
                     componentId: record.id,
                     layerId: record.layerId,
+                    ownerId: record.ownerId,
+                    targetAccess: clonePlain(record.targetAccess, null),
                     spatialKind: 'rigid-body'
                 }
             }];
@@ -1309,6 +1411,7 @@ export function createCorePhysicsModule() {
 
             for (const record of colliderRecords) {
                 if (record.standalone) {
+                    this._endOwnedQueryProxyPairs(record.ownerToken, record.proxyId);
                     this.query.unregisterProxy(record.ownerToken, record.proxyId);
                     record.standalone = false;
                 }
@@ -1380,6 +1483,7 @@ export function createCorePhysicsModule() {
             this.componentJoints?.clear?.();
             this.objectColliderIds?.clear?.();
             this.objectBodyIds?.clear?.();
+            this.publicEventResources?.clear?.();
             this.world = null;
             this.query = null;
             this.registryToken = null;
@@ -1401,6 +1505,7 @@ export function createCorePhysicsModule() {
                     descriptor: clonePlain(descriptor, {}),
                     configurationManaged: descriptor?.configurationManaged === true
                 });
+                this._trackPublicEventResource(ownerToken, 'proxies', id);
                 return id;
             },
 
@@ -1419,21 +1524,29 @@ export function createCorePhysicsModule() {
             },
 
             unregisterProxy(ownerToken, id) {
+                this._endOwnedQueryProxyPairs(ownerToken, id);
                 const removed = this.query.unregisterProxy(ownerToken, id);
-                if (removed) this.rawProxyConfigurations.delete(String(id));
-                return removed;
-            },
-
-            unregisterProxyOwner(ownerToken) {
-                const removed = this.query.unregisterOwner(ownerToken);
-                for (const [id, entry] of [...this.rawProxyConfigurations]) {
-                    if (entry.ownerToken === ownerToken) this.rawProxyConfigurations.delete(id);
+                if (removed) {
+                    this.rawProxyConfigurations.delete(String(id));
+                    this._untrackPublicEventResource(ownerToken, 'proxies', id);
                 }
                 return removed;
             },
 
+            unregisterProxyOwner(ownerToken) {
+                for (const id of [...(this.query?.owners?.get?.(ownerToken) || [])]) {
+                    this._endOwnedQueryProxyPairs(ownerToken, id);
+                }
+                const removed = this.query.unregisterOwner(ownerToken);
+                for (const [id, entry] of [...this.rawProxyConfigurations]) {
+                    if (entry.ownerToken === ownerToken) this.rawProxyConfigurations.delete(id);
+                }
+                this._untrackPublicEventKind(ownerToken, 'proxies');
+                return removed;
+            },
+
             getProxy(id) {
-                return this.query.getProxy(id);
+                return this.query.getProxy(id, publicQueryOptions({ triggers: 'include' }));
             },
 
             raycast(options = {}, out = []) {
@@ -1469,7 +1582,10 @@ export function createCorePhysicsModule() {
             },
 
             createBody(ownerToken, configuration = {}) {
-                return this.world.createBody(requireOwner(ownerToken, 'Physics body'), configuration);
+                const owner = requireOwner(ownerToken, 'Physics body');
+                const id = this.world.createBody(owner, configuration);
+                this._trackPublicEventResource(owner, 'bodies', id);
+                return id;
             },
 
             updateBody(ownerToken, id, patch = {}) {
@@ -1477,20 +1593,25 @@ export function createCorePhysicsModule() {
             },
 
             removeBody(ownerToken, id) {
-                return this.world.removeBody(ownerToken, id);
+                const removed = this.world.removeBody(ownerToken, id);
+                if (removed) this._untrackPublicEventResource(ownerToken, 'bodies', id);
+                return removed;
             },
 
             unregisterBodyOwner(ownerToken) {
-                return this.world.unregisterOwner(ownerToken);
+                const removed = this.world.unregisterOwner(ownerToken, { clearEvents: false });
+                this._untrackPublicEventKind(ownerToken, 'bodies');
+                return removed;
             },
 
             unregisterPhysicsOwner(ownerToken) {
                 return this.api.unregisterProxyOwner(ownerToken)
-                    + this.world.unregisterOwner(ownerToken)
+                    + this.api.unregisterBodyOwner(ownerToken)
                     + this.api.unregisterControllerOwner(ownerToken);
             },
 
-            getBodyState(id) {
+            getBodyState(ownerToken, id) {
+                if (!this._ownsBody(ownerToken, id)) return null;
                 return this.world.getBodyState(id);
             },
 
@@ -1520,21 +1641,30 @@ export function createCorePhysicsModule() {
             },
 
             createJoint(ownerToken, configuration = {}) {
-                return this.world.createJoint(requireOwner(ownerToken, 'Physics joint'), configuration);
+                const owner = requireOwner(ownerToken, 'Physics joint');
+                if (!this._ownsBody(owner, configuration.bodyA)
+                    || !this._ownsBody(owner, configuration.bodyB)) {
+                    throw new Error('A public physics joint may only connect bodies owned by its caller');
+                }
+                return this.world.createJoint(owner, configuration);
             },
 
             removeJoint(ownerToken, id) {
                 return this.world.removeJoint(ownerToken, id);
             },
 
-            drainCollisionEvents(out = [], maximum = PHYSICS_LIMITS.maxEvents) {
+            drainCollisionEvents(ownerToken, out = [], maximum = PHYSICS_LIMITS.maxEvents) {
+                const owner = requireOwner(ownerToken, 'Collision event queue');
                 return this.world.drainCollisionEvents(out, Math.min(
-                    PHYSICS_LIMITS.maxEvents, Math.max(0, integer(maximum, PHYSICS_LIMITS.maxEvents))));
+                    PHYSICS_LIMITS.maxEvents,
+                    Math.max(0, integer(maximum, PHYSICS_LIMITS.maxEvents))), owner);
             },
 
-            drainTriggerEvents(out = [], maximum = PHYSICS_LIMITS.maxEvents) {
+            drainTriggerEvents(ownerToken, out = [], maximum = PHYSICS_LIMITS.maxEvents) {
+                const owner = requireOwner(ownerToken, 'Trigger event queue');
                 return this.world.drainTriggerEvents(out, Math.min(
-                    PHYSICS_LIMITS.maxEvents, Math.max(0, integer(maximum, PHYSICS_LIMITS.maxEvents))));
+                    PHYSICS_LIMITS.maxEvents,
+                    Math.max(0, integer(maximum, PHYSICS_LIMITS.maxEvents))), owner);
             },
 
             createController(ownerToken, configuration = {}) {
@@ -1558,7 +1688,6 @@ export function createCorePhysicsModule() {
                         ? configuration.velocity : state?.velocity,
                     maxSlopeAngle: THREE.MathUtils.degToRad(finite(
                         configuration.maxSlopeAngle, 45, 0, 90)),
-                    queryCapability: INTERNAL_QUERY_CAPABILITIES.get(this),
                     deferProxy: true,
                     metadata: {
                         ...clonePlain(configuration.metadata, {}),
@@ -1584,6 +1713,11 @@ export function createCorePhysicsModule() {
                     configuration: clonePlain(configuration, {}),
                     componentManaged: configuration.componentManaged === true
                 });
+                if (configuration.componentManaged === true) {
+                    this._untrackPublicEventResource(ownerToken, 'controllers', id);
+                } else {
+                    this._trackPublicEventResource(ownerToken, 'controllers', id);
+                }
                 return id;
             },
 
@@ -1608,8 +1742,10 @@ export function createCorePhysicsModule() {
             removeController(ownerToken, id) {
                 const entry = this.controllers.get(String(id));
                 if (!entry || entry.ownerToken !== ownerToken) return false;
+                this.world?.endProxyPairs?.(entry.controller.proxyId, ownerToken);
                 entry.controller.destroy();
                 this.controllers.delete(entry.id);
+                this._untrackPublicEventResource(ownerToken, 'controllers', entry.id);
                 return true;
             },
 
@@ -1642,19 +1778,20 @@ export function createCorePhysicsModule() {
                 return true;
             },
 
-            getControllerState(id) {
+            getControllerState(ownerToken, id) {
+                if (!this._ownsController(ownerToken, id)) return null;
                 return this.controllers.get(String(id))?.controller?.getState?.() || null;
             },
 
             moveCharacter(componentId, desiredDelta, options = {}) {
                 const entry = this.controllers.get(String(componentId));
-                if (!entry?.componentManaged) return null;
+                if (!entry?.componentManaged || !this._canMutateController(entry)) return null;
                 return entry.controller.move(desiredDelta, options);
             },
 
             teleportCharacter(componentId, position, options = {}) {
                 const entry = this.controllers.get(String(componentId));
-                if (!entry?.componentManaged) return false;
+                if (!entry?.componentManaged || !this._canMutateController(entry)) return false;
                 return entry.controller.teleport(position, options);
             },
 
@@ -1668,6 +1805,7 @@ export function createCorePhysicsModule() {
                 }
                 if (existing && existing.objectId !== object.id) {
                     this._untrackObjectCollider(existing.objectId, id);
+                    this._endOwnedQueryProxyPairs(ownerToken, existing.proxyId);
                     this.query.unregisterProxy(ownerToken, existing.proxyId);
                 }
                 const record = {
@@ -1689,6 +1827,7 @@ export function createCorePhysicsModule() {
                 const id = String(componentId);
                 const record = this.componentColliders.get(id);
                 if (!record || record.ownerToken !== ownerToken) return false;
+                this._endOwnedQueryProxyPairs(ownerToken, record.proxyId);
                 this.query.unregisterProxy(ownerToken, record.proxyId);
                 this.componentColliders.delete(id);
                 this._untrackObjectCollider(record.objectId, id);
@@ -1696,9 +1835,10 @@ export function createCorePhysicsModule() {
                 return true;
             },
 
-            isComponentColliderConsumed(componentId) {
+            isComponentColliderConsumed(ownerToken, componentId) {
                 const record = this.componentColliders.get(String(componentId));
-                return Boolean(record && this.objectBodyIds.has(record.objectId));
+                return Boolean(record?.ownerToken === ownerToken
+                    && this.objectBodyIds.has(record.objectId));
             },
 
             upsertComponentBody(ownerToken, componentId, object, properties = {}, presentation = {}) {
@@ -1725,6 +1865,8 @@ export function createCorePhysicsModule() {
                     object,
                     properties: clonePlain(properties, {}),
                     layerId: presentation?.layerId ?? object?.data?.layerId ?? null,
+                    ownerId: object?.data?.owner || null,
+                    targetAccess: clonePlain(object?.data?.mutationAccess, null),
                     writeTransform: typeof presentation?.writeTransform === 'function'
                         ? presentation.writeTransform
                         : existing?.writeTransform || null
@@ -1749,7 +1891,10 @@ export function createCorePhysicsModule() {
                     metadata: {
                         objectId: object.id,
                         componentId,
-                        layerId: properties.layerId ?? null
+                        layerId: properties.layerId ?? null,
+                        ownerId: properties.ownerId ?? object?.data?.owner ?? null,
+                        targetAccess: clonePlain(
+                            properties.targetAccess ?? object?.data?.mutationAccess, null)
                     }
                 });
             },
@@ -1786,9 +1931,10 @@ export function createCorePhysicsModule() {
                 return true;
             },
 
-            isComponentJointRegistered(componentId) {
+            isComponentJointRegistered(ownerToken, componentId) {
                 const record = this.componentJoints.get(String(componentId));
-                return Boolean(record?.registered && this.world.joints.has(record.id));
+                return Boolean(record?.ownerToken === ownerToken
+                    && record.registered && this.world.joints.has(record.id));
             },
 
             getStats() {
@@ -1824,8 +1970,9 @@ export function createCorePhysicsModule() {
                 };
             },
 
-            serializeConfiguration() {
-                const world = this.world.serializeConfiguration();
+            serializeConfiguration(ownerToken) {
+                const owner = requireOwner(ownerToken, 'Physics configuration');
+                const world = this.world.serializeConfiguration(owner);
                 const componentBodyIds = new Set(this.componentBodies.keys());
                 const componentJointIds = new Set(this.componentJoints.keys());
                 return clonePlain({
@@ -1833,16 +1980,17 @@ export function createCorePhysicsModule() {
                     fixedDelta: world.fixedDelta,
                     gravity: world.gravity,
                     proxies: [...this.rawProxyConfigurations]
-                        .filter(([, entry]) => !entry.configurationManaged)
-                        .sort(([a], [b]) => a.localeCompare(b))
+                        .filter(([, entry]) => entry.ownerToken === owner
+                            && !entry.configurationManaged)
+                        .sort(([a], [b]) => codeUnitCompare(a, b))
                         .map(([id, entry]) => ({ id, ...entry.descriptor })),
                     bodies: world.bodies.filter((body) => body.id !== SYSTEM_GROUND_ID
                         && !componentBodyIds.has(body.id)),
                     joints: world.joints.filter((joint) => joint.id !== SYSTEM_GROUND_ID
                         && !componentJointIds.has(joint.id)),
                     controllers: [...this.controllers.values()]
-                        .filter((entry) => !entry.componentManaged)
-                        .sort((a, b) => a.id.localeCompare(b.id))
+                        .filter((entry) => entry.ownerToken === owner && !entry.componentManaged)
+                        .sort((a, b) => codeUnitCompare(a.id, b.id))
                         .map((entry) => ({ id: entry.id, ...entry.configuration }))
                 }, {});
             },

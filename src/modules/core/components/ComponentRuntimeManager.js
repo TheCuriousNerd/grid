@@ -261,6 +261,35 @@ export class ComponentRuntimeManager {
         if (!target?.kind || !Array.isArray(components)) {
             throw new TypeError('A component target and candidate graph are required');
         }
+        const candidateTimeoutMs = Number.isFinite(Number(timeoutMs))
+            ? Math.max(0, Number(timeoutMs))
+            : 10_000;
+        const setupTimeoutMessage =
+            `Component candidate runtime setup did not finish within ${candidateTimeoutMs} milliseconds`;
+        const stagingDeadline = Date.now() + candidateTimeoutMs;
+        const waitForCandidateWork = async (work, {
+            deadline = stagingDeadline,
+            timeoutMessage = setupTimeoutMessage
+        } = {}) => {
+            if (signal?.aborted) throw new Error('Component runtime staging was cancelled');
+            let timer = null;
+            let abortHandler = null;
+            const cancelled = new Promise((_, reject) => {
+                timer = setTimeout(
+                    () => reject(new Error(timeoutMessage)),
+                    Math.max(0, deadline - Date.now())
+                );
+                timer?.unref?.();
+                abortHandler = () => reject(new Error('Component runtime staging was cancelled'));
+                signal?.addEventListener?.('abort', abortHandler, { once: true });
+            });
+            try {
+                return await Promise.race([Promise.resolve(work), cancelled]);
+            } finally {
+                clearTimeout(timer);
+                signal?.removeEventListener?.('abort', abortHandler);
+            }
+        };
         const liveObject = target.kind === 'object'
             ? this.grid.modules.get('core.entities')?.api?.get?.(target.id)
             : null;
@@ -293,10 +322,12 @@ export class ComponentRuntimeManager {
         };
         let disposed = false;
         let promoted = false;
+        let disposePromise = null;
         const suspended = [];
         const liveHost = this.getHost(target) || this.reconcileTarget(target);
         if (!liveHost) throw new Error('The live component host is unavailable for runtime staging');
         const resumeSuspended = async () => {
+            if (this._destroyed) return;
             const pending = [];
             for (const { record, hadRuntime } of suspended) {
                 if (!hadRuntime || record.destroyed || record.runtime
@@ -308,34 +339,60 @@ export class ComponentRuntimeManager {
             }
             await Promise.allSettled(pending);
         };
-        const dispose = async () => {
-            if (disposed) return;
+        const disposeCandidate = (deadline) => {
+            if (disposePromise) return disposePromise;
+            if (disposed) return Promise.resolve();
             disposed = true;
-            if (promoted) return;
-            const cleanup = [];
-            for (const record of host.records.values()) {
-                record.destroyed = true;
-                record.generation++;
-                record.lifecycleController?.abort?.('candidate-runtime-disposed');
-                record.lifecycleController = null;
-                record.scheduleHandle?.dispose?.();
-                record.scheduleHandle = null;
-                this._unregisterAssetReferences(record);
-                const runtime = record.runtime;
-                record.runtime = null;
-                if (!runtime) continue;
-                try {
-                    cleanup.push(Promise.resolve(runtime.destroy?.()).catch((error) => {
+            if (promoted) return Promise.resolve();
+            disposePromise = (async () => {
+                const cleanup = [];
+                for (const record of host.records.values()) {
+                    record.destroyed = true;
+                    record.generation++;
+                    record.lifecycleController?.abort?.('candidate-runtime-disposed');
+                    record.lifecycleController = null;
+                    record.scheduleHandle?.dispose?.();
+                    record.scheduleHandle = null;
+                    this._unregisterAssetReferences(record);
+                    const runtime = record.runtime;
+                    record.runtime = null;
+                    if (!runtime) continue;
+                    try {
+                        cleanup.push(Promise.resolve(runtime.destroy?.()).catch((error) => {
+                            console.warn(`[Components] Candidate cleanup failed for '${record.component?.id}':`, error);
+                        }));
+                    } catch (error) {
                         console.warn(`[Components] Candidate cleanup failed for '${record.component?.id}':`, error);
-                    }));
-                } catch (error) {
-                    console.warn(`[Components] Candidate cleanup failed for '${record.component?.id}':`, error);
+                    }
                 }
-            }
-            host.records.clear();
-            await Promise.allSettled(cleanup);
-            await resumeSuspended();
+                host.records.clear();
+                try {
+                    await waitForCandidateWork(Promise.allSettled(cleanup), {
+                        deadline,
+                        timeoutMessage:
+                            `Component candidate runtime cleanup did not finish within ${candidateTimeoutMs} milliseconds`
+                    });
+                } catch (error) {
+                    if (!signal?.aborted && !this._destroyed) {
+                        console.warn('[Components] Candidate runtime cleanup was abandoned:', error);
+                    }
+                }
+                const resumed = resumeSuspended();
+                try {
+                    await waitForCandidateWork(resumed, {
+                        deadline,
+                        timeoutMessage:
+                            `Live component runtime recovery did not finish within ${candidateTimeoutMs} milliseconds`
+                    });
+                } catch (error) {
+                    if (!signal?.aborted && !this._destroyed) {
+                        console.warn('[Components] Live runtime recovery continued in the background:', error);
+                    }
+                }
+            })();
+            return disposePromise;
         };
+        const dispose = () => disposeCandidate(Date.now() + candidateTimeoutMs);
 
         const promote = () => {
             if (disposed || promoted) return promoted;
@@ -396,7 +453,11 @@ export class ComponentRuntimeManager {
                 if (liveRecord) {
                     const hadRuntime = !!liveRecord.runtime;
                     suspended.push({ record: liveRecord, hadRuntime });
-                    if (hadRuntime) await this._destroyRuntime(liveRecord);
+                    if (hadRuntime) {
+                        await waitForCandidateWork(this._destroyRuntime(liveRecord), {
+                            deadline: stagingDeadline
+                        });
+                    }
                     if (signal?.aborted) throw new Error('Component runtime staging was cancelled');
                 }
                 const record = {
@@ -418,22 +479,7 @@ export class ComponentRuntimeManager {
                 .map((record) => record.taskChain)
                 .filter((task) => task && typeof task.then === 'function');
             const settled = pending.length ? Promise.allSettled(pending) : Promise.resolve();
-            let timer = null;
-            let abortHandler = null;
-            const cancelled = new Promise((_, reject) => {
-                timer = setTimeout(() => reject(new Error(
-                    `Component candidate runtime setup did not finish within ${timeoutMs} milliseconds`
-                )), timeoutMs);
-                timer?.unref?.();
-                abortHandler = () => reject(new Error('Component runtime staging was cancelled'));
-                signal?.addEventListener?.('abort', abortHandler, { once: true });
-            });
-            try {
-                await Promise.race([settled, cancelled]);
-            } finally {
-                clearTimeout(timer);
-                signal?.removeEventListener?.('abort', abortHandler);
-            }
+            await waitForCandidateWork(settled, { deadline: stagingDeadline });
             if (this._destroyed || signal?.aborted) {
                 throw new Error('Component runtime staging was cancelled');
             }
@@ -445,7 +491,10 @@ export class ComponentRuntimeManager {
             }
             return { host, objectState, promote, dispose };
         } catch (error) {
-            await dispose();
+            // Failed staging cleanup shares the original deadline. A hung
+            // destroy hook must not turn a reported setup timeout or abort into
+            // an unbounded transaction/unload wait.
+            await disposeCandidate(stagingDeadline);
             throw error;
         }
     }

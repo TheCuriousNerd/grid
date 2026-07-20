@@ -113,6 +113,13 @@ export class CapsuleCharacterController {
         this._active = true;
     }
 
+    _visibleProxy(id) {
+        return this.queryService.getProxy(
+            id,
+            this._queryOptions({ triggers: 'include' })
+        );
+    }
+
     activate() {
         if (this._destroyed) throw new Error('Character controller has been destroyed');
         if (this._active) return false;
@@ -140,7 +147,7 @@ export class CapsuleCharacterController {
             predicate: (metadata, proxyId) => {
                 if (metadata?.oneWayWalkable !== true) return true;
                 if (delta.y >= -EPSILON) return false;
-                const proxy = this.queryService.getProxy(proxyId);
+                const proxy = this._visibleProxy(proxyId);
                 return !proxy?.aabb || bottom >= proxy.aabb.max.y - this.skinWidth * 2;
             }
         }), this._hits);
@@ -157,7 +164,7 @@ export class CapsuleCharacterController {
 
     _applyPlatformMotion() {
         if (!this.grounded || !this.groundProxyId || !this._platformPosition) return;
-        const proxy = this.queryService.getProxy(this.groundProxyId);
+        const proxy = this._visibleProxy(this.groundProxyId);
         if (!proxy) {
             this.grounded = false;
             this.groundProxyId = null;
@@ -174,7 +181,7 @@ export class CapsuleCharacterController {
         this.grounded = true;
         this.groundProxyId = hit.proxyId;
         this.groundNormal.set(hit.normal.x, hit.normal.y, hit.normal.z).normalize();
-        const proxy = this.queryService.getProxy(hit.proxyId);
+        const proxy = this._visibleProxy(hit.proxyId);
         this._platformPosition = proxy ? SpatialMath.vector(proxy.position) : null;
         if (this.velocity.y < 0) this.velocity.y = 0;
         return true;
