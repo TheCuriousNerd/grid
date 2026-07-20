@@ -519,6 +519,20 @@ export function createTransformAnimatorComponentDefinition() {
             reset: action('Reset to base transform', 'reset'),
             finish: action('Finish at the current endpoint', 'finish')
         },
+        // Presentation timing has no shared clock/authority assignment yet.
+        // Authored configuration still follows ordinary world persistence,
+        // while playback controls and transient transforms stay local-only.
+        replication: {
+            runtime: 'local-only',
+            fields: { '*': 'authored-configuration' },
+            commands: {
+                play: 'local-only',
+                pause: 'local-only',
+                reverse: 'local-only',
+                reset: 'local-only',
+                finish: 'local-only'
+            }
+        },
         validate(component) {
             const waypoints = component.properties?.waypoints || [];
             const errors = validateComponentActions(

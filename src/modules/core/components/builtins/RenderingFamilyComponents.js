@@ -1,0 +1,1239 @@
+import * as THREE from 'three';
+import { DecalGeometry } from 'three/addons/geometries/DecalGeometry.js';
+import {
+    indexRenderMaterialSlots,
+    resolveRenderPresentationMaterial,
+    selectLODLevel,
+    selectRenderMaterialSlots
+} from '../../scene/RenderFeatureManager.js';
+import {
+    normalizePostProcessAsset,
+    normalizeShaderAsset
+} from '../../scene/ShaderAssetManager.js';
+import { normalizeVFXAsset, VFXRuntime } from '../VFXSystem.js';
+
+function clone(value, fallback = null) {
+    try { return structuredClone(value); } catch {
+        try { return JSON.parse(JSON.stringify(value)); } catch { return fallback; }
+    }
+}
+
+function finite(value, fallback, min = -Infinity, max = Infinity) {
+    const number = Number(value);
+    return Number.isFinite(number) ? Math.min(max, Math.max(min, number)) : fallback;
+}
+
+function setThreeColor(target, value, fallback = '#ffffff') {
+    const authored = String(value || fallback);
+    const normalized = /^#[0-9a-f]{8}$/i.test(authored) ? authored.slice(0, 7) : authored;
+    try { target.set(normalized); } catch { target.set(fallback); }
+    return target;
+}
+
+function objectMeshes(root) {
+    const meshes = [];
+    root?.traverse?.((node) => {
+        if ((node?.isMesh || node?.isLine || node?.isPoints)
+            && !node.userData?.componentId) meshes.push(node);
+    });
+    return meshes;
+}
+
+function geometryTriangles(node) {
+    if (!node?.isMesh) return 0;
+    const count = node.geometry?.index?.count
+        || node.geometry?.attributes?.position?.count
+        || 0;
+    return Math.max(0, Math.ceil(count / 3));
+}
+
+function renderableDrawCalls(node) {
+    if (!node?.isMesh && !node?.isLine && !node?.isPoints) return 0;
+    const groups = node.geometry?.groups?.length || 0;
+    if (groups) return groups;
+    return Math.max(1, Array.isArray(node.material) ? node.material.length : 1);
+}
+
+function estimateSceneRenderCost(scene, predicate = null) {
+    const cost = { drawCalls: 0, triangles: 0 };
+    scene?.traverse?.((node) => {
+        if (node?.visible === false || (predicate && !predicate(node))) return;
+        cost.drawCalls += renderableDrawCalls(node);
+        cost.triangles += geometryTriangles(node);
+    });
+    return cost;
+}
+
+function renderManager(context) {
+    return context.grid.modules.get('core.scene')?.api?.getRenderFeatureManager?.() || null;
+}
+
+function renderCamera(context) {
+    const scene = context.grid.modules.get('core.scene');
+    return scene?.api?.getInteractionCamera?.() || scene?.renderCamera || scene?.camera || null;
+}
+
+export class MeshRendererComponentRuntime {
+    constructor(context) {
+        this.context = context;
+        this.nodes = [];
+        this.materials = [];
+        this.feature = null;
+        this.ownerToken = Symbol('mesh-renderer');
+        this.presentation = null;
+        this.budgetActive = true;
+    }
+
+    start() {
+        if (!this.context.object?.mesh) throw new Error('Mesh Renderer requires an object mesh');
+        this._apply();
+    }
+
+    _syncPresentation() {
+        if (!this.presentation) return;
+        this.presentation.clearOwner(this.ownerToken);
+        const properties = this.context.getComponent()?.properties || {};
+        for (const node of this.nodes) {
+            this.presentation.setNode(this.ownerToken, node, this.budgetActive ? {
+                visible: properties.visible !== false,
+                castShadow: properties.castShadow === true,
+                receiveShadow: properties.receiveShadow !== false,
+                renderOrder: Math.round(finite(properties.renderOrder, 0, -10000, 10000)),
+                frustumCulled: properties.frustumCulled !== false,
+                layerMask: Math.max(1, Math.round(finite(properties.layerMask, 1, 1, 0x7fffffff)))
+            } : { visible: false }, { priority: finite(properties.priority, 0, -10000, 10000) });
+        }
+        if (!this.budgetActive) return;
+        for (const material of this.materials) {
+            this.presentation.setMaterial(this.ownerToken, material, {
+                tint: properties.tint,
+                overrideOpacity: properties.overrideOpacity === true,
+                opacity: finite(properties.opacity, 1, 0, 1),
+                wireframe: properties.wireframe === true
+            }, { priority: finite(properties.priority, 0, -10000, 10000) });
+        }
+    }
+
+    _apply() {
+        const properties = this.context.getComponent()?.properties || {};
+        const slots = selectRenderMaterialSlots(
+            this.context.object.mesh,
+            properties.materialSlots
+        ).filter((slot) => !slot.node.userData?.componentId);
+        const selectedNodes = new Set(slots.map((slot) => slot.node));
+        this.nodes = selectedNodes.size ? [...selectedNodes] : objectMeshes(this.context.object.mesh);
+        this.materials = [...new Set(slots.map((slot) =>
+            resolveRenderPresentationMaterial(slot.material)).filter(Boolean))];
+        const manager = renderManager(this.context);
+        this.presentation = manager?.presentation || null;
+        this._syncPresentation();
+        const cost = {
+            drawCalls: this.nodes.length,
+            triangles: this.nodes.reduce((sum, node) =>
+                sum + Math.floor((node.geometry?.index?.count || node.geometry?.attributes?.position?.count || 0) / 3), 0)
+        };
+        if (!this.feature && manager) {
+            this.feature = manager.register(this.ownerToken, {
+                id: `mesh-renderer:${this.context.component.id}`,
+                type: 'mesh-renderer',
+                priority: properties.priority,
+                cost,
+                apply: () => { this.budgetActive = true; this._syncPresentation(); },
+                suspend: () => { this.budgetActive = false; this._syncPresentation(); }
+            });
+        } else this.feature?.update?.({
+            cost,
+            priority: properties.priority,
+            apply: () => { this.budgetActive = true; this._syncPresentation(); },
+            suspend: () => { this.budgetActive = false; this._syncPresentation(); }
+        });
+        const status = this.feature?.getStatus?.();
+        this.budgetActive = status?.active !== false;
+        this._syncPresentation();
+        this.context.setStatus(status?.active === false ? 'sleeping' : 'ready',
+            `${slots.length} material slots; ${this.nodes.length} render nodes${status?.reason === 'budget' ? '; budget-suspended' : ''}`);
+    }
+
+    update() { this._apply(); }
+
+    getEditorState() {
+        return {
+            slots: indexRenderMaterialSlots(this.context.object?.mesh)
+                .filter((slot) => !slot.node.userData?.componentId).map((slot) => ({
+                    id: slot.id,
+                    label: slot.label
+                })),
+            feature: this.feature?.getStatus?.() || null
+        };
+    }
+
+    destroy() {
+        this.feature?.destroy?.();
+        this.feature = null;
+        this.presentation?.clearOwner?.(this.ownerToken);
+        this.presentation = null;
+        this.nodes = [];
+        this.materials = [];
+    }
+}
+
+export class LODGroupComponentRuntime {
+    constructor(context) {
+        this.context = context;
+        this.activeLevel = null;
+        this.ownerToken = Symbol('lod-group');
+        this.presentation = null;
+        this.schedule = [{
+            id: 'lod-select', phase: 'late-transform', method: 'updateFrame',
+            continuous: true, updateRateHz: 15, sleepWhenHidden: true,
+            cost: { cpuMs: 0.08 }
+        }];
+    }
+
+    start() {
+        this.presentation = renderManager(this.context)?.presentation || null;
+        this.updateFrame();
+    }
+
+    updateFrame() {
+        const properties = this.context.getComponent()?.properties || {};
+        const object = this.context.object?.mesh;
+        const camera = renderCamera(this.context);
+        if (!object || !camera) return;
+        const objectPosition = new THREE.Vector3();
+        object.getWorldPosition(objectPosition);
+        const distance = camera.position.distanceTo(objectPosition);
+        let screenFraction = null;
+        if (camera.isPerspectiveCamera) {
+            const sphere = new THREE.Sphere();
+            new THREE.Box3().setFromObject(object).getBoundingSphere(sphere);
+            const vertical = Math.max(1e-6, Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2));
+            screenFraction = Math.min(1, sphere.radius / Math.max(1e-6, distance * vertical));
+        }
+        const level = selectLODLevel(properties.levels, distance, screenFraction);
+        const levelKey = level?.id ?? level?.index ?? null;
+        if (this.activeLevel === levelKey) return;
+        this.activeLevel = levelKey;
+        this.presentation?.clearNodeOwner?.(this.ownerToken);
+        const names = new Set(Array.isArray(level?.children) ? level.children : []);
+        object.children.filter((child) => !child.userData?.componentId).forEach((child, index) => {
+            if (!level) return;
+            this.presentation?.setNode?.(this.ownerToken, child, {
+                overrideVisible: names.size ? names.has(child.name) : index === level.index
+            }, { priority: 100 });
+        });
+        this.context.setStatus('ready', level
+            ? `LOD ${levelKey} at ${distance.toFixed(1)} units`
+            : 'No LOD levels configured');
+    }
+
+    update() {
+        this.activeLevel = null;
+        this.updateFrame();
+    }
+
+    getEditorState() { return { activeLevel: this.activeLevel }; }
+
+    destroy() {
+        this.presentation?.clearNodeOwner?.(this.ownerToken);
+        this.presentation = null;
+    }
+}
+
+export class DecalComponentRuntime {
+    constructor(context) {
+        this.context = context;
+        this.mesh = null;
+        this.feature = null;
+        this.ownerToken = Symbol('decal');
+    }
+
+    start() { this._build(); }
+
+    _build() {
+        this.mesh?.removeFromParent?.();
+        this.mesh?.geometry?.dispose?.();
+        this.mesh?.material?.dispose?.();
+        const properties = this.context.getComponent()?.properties || {};
+        const root = this.context.object?.mesh;
+        const target = objectMeshes(root).find((node) =>
+            node.isMesh && !node.userData?.componentId);
+        let geometry = null;
+        let projected = false;
+        if (root && target) {
+            try {
+                root.updateMatrixWorld?.(true);
+                target.updateMatrixWorld?.(true);
+                const localPosition = new THREE.Vector3(
+                    finite(properties.offset?.x, 0),
+                    finite(properties.offset?.y, 0),
+                    finite(properties.offset?.z, 0.01)
+                );
+                const worldPosition = root.localToWorld(localPosition.clone());
+                const localQuaternion = new THREE.Quaternion().setFromEuler(new THREE.Euler(
+                    THREE.MathUtils.degToRad(finite(properties.rotation?.x, 0)),
+                    THREE.MathUtils.degToRad(finite(properties.rotation?.y, 0)),
+                    THREE.MathUtils.degToRad(finite(properties.rotation?.z, 0))
+                ));
+                const rootQuaternion = new THREE.Quaternion();
+                root.getWorldQuaternion(rootQuaternion);
+                const worldOrientation = new THREE.Euler().setFromQuaternion(
+                    rootQuaternion.multiply(localQuaternion)
+                );
+                geometry = new DecalGeometry(
+                    target,
+                    worldPosition,
+                    worldOrientation,
+                    new THREE.Vector3(
+                        finite(properties.width, 1, 0.001, 10000),
+                        finite(properties.height, 1, 0.001, 10000),
+                        finite(properties.depth, 1, 0.001, 10000)
+                    )
+                );
+                geometry.applyMatrix4(root.matrixWorld.clone().invert());
+                projected = geometry.attributes.position?.count > 0;
+            } catch {
+                geometry?.dispose?.();
+                geometry = null;
+            }
+        }
+        geometry ||= new THREE.PlaneGeometry(
+            finite(properties.width, 1, 0.001, 10000),
+            finite(properties.height, 1, 0.001, 10000)
+        );
+        const material = new THREE.MeshBasicMaterial({
+            color: properties.color || '#ffffff',
+            transparent: true,
+            opacity: finite(properties.opacity, 1, 0, 1),
+            depthWrite: false,
+            polygonOffset: true,
+            polygonOffsetFactor: -4,
+            side: properties.doubleSided === true ? THREE.DoubleSide : THREE.FrontSide
+        });
+        this.mesh = new THREE.Mesh(geometry, material);
+        this.mesh.name = `grid-decal:${this.context.component.id}`;
+        if (!projected) {
+            this.mesh.position.set(
+                finite(properties.offset?.x, 0),
+                finite(properties.offset?.y, 0),
+                finite(properties.offset?.z, 0.01)
+            );
+            this.mesh.rotation.set(
+                THREE.MathUtils.degToRad(finite(properties.rotation?.x, 0)),
+                THREE.MathUtils.degToRad(finite(properties.rotation?.y, 0)),
+                THREE.MathUtils.degToRad(finite(properties.rotation?.z, 0))
+            );
+        }
+        this.mesh.userData.projectedDecal = projected;
+        this.mesh.userData.entityId = this.context.object?.id;
+        this.mesh.userData.componentId = this.context.component.id;
+        this.context.object?.mesh?.add?.(this.mesh);
+        const manager = renderManager(this.context);
+        const cost = {
+            decals: 1,
+            drawCalls: 1,
+            triangles: geometryTriangles(this.mesh)
+        };
+        if (!this.feature && manager) {
+            this.feature = manager.register(this.ownerToken, {
+                id: `decal:${this.context.component.id}`,
+                type: 'decal',
+                priority: properties.priority,
+                cost,
+                apply: () => { if (this.mesh) this.mesh.visible = true; },
+                suspend: () => { if (this.mesh) this.mesh.visible = false; }
+            });
+        } else this.feature?.update?.({ priority: properties.priority, cost });
+    }
+
+    update() { this._build(); }
+    getEditorState() {
+        return {
+            projected: this.mesh?.userData?.projectedDecal === true,
+            feature: this.feature?.getStatus?.() || null
+        };
+    }
+    destroy() {
+        this.feature?.destroy?.();
+        this.mesh?.removeFromParent?.();
+        this.mesh?.geometry?.dispose?.();
+        this.mesh?.material?.dispose?.();
+        this.mesh = null;
+    }
+}
+
+export class ReflectionProbeComponentRuntime {
+    constructor(context) {
+        this.context = context;
+        this.feature = null;
+        this.ownerToken = Symbol('reflection-probe');
+        this.target = null;
+        this.camera = null;
+        this.presentation = null;
+        this.elapsed = Infinity;
+        this.size = 0;
+        this.schedule = [{
+            id: 'probe-capture', phase: 'render-adjacent', method: 'updateFrame',
+            continuous: true, updateRateHz: 2, sleepWhenHidden: true,
+            cost: { cpuMs: 0.2, gpu: 6 }
+        }];
+    }
+
+    start() {
+        const renderer = this.context.grid.modules.get('core.scene')?.renderer;
+        if (!renderer) throw new Error('Reflection probes require the scene renderer');
+        const properties = this.context.getComponent()?.properties || {};
+        const size = Math.pow(2, Math.round(Math.log2(finite(properties.resolution, 128, 32, 512))));
+        this.size = size;
+        this.target = new THREE.WebGLCubeRenderTarget(size, {
+            generateMipmaps: true,
+            minFilter: THREE.LinearMipmapLinearFilter
+        });
+        this.camera = new THREE.CubeCamera(
+            finite(properties.near, 0.1, 0.001, 10000),
+            finite(properties.far, 100, 0.01, 1000000),
+            this.target
+        );
+        this.context.object.mesh.add(this.camera);
+        const manager = renderManager(this.context);
+        this.presentation = manager?.presentation || null;
+        this.feature = manager?.register(this.ownerToken, {
+            id: `probe:${this.context.component.id}`,
+            type: 'reflection-probe',
+            priority: properties.priority,
+            cost: this._captureCost(),
+            apply: () => {
+                this.camera.visible = true;
+                this._applyProbeTexture();
+            },
+            suspend: () => {
+                this.camera.visible = false;
+                this.presentation?.clearMaterialOwner?.(this.ownerToken);
+            }
+        }) || null;
+        this.updateFrame(Infinity);
+    }
+
+    updateFrame(delta = 0) {
+        this.elapsed += finite(delta, 0, 0, 10);
+        const properties = this.context.getComponent()?.properties || {};
+        const interval = 1 / finite(properties.updateRate, 0.25, 0.01, 10);
+        if (properties.mode === 'manual' || this.elapsed < interval) return;
+        this._syncBudget();
+        if (this.feature?.getStatus?.()?.active === false) return;
+        this.capture();
+    }
+
+    _captureCost() {
+        const scene = this.context.grid.modules.get('core.scene')?.scene;
+        const sceneCost = estimateSceneRenderCost(scene);
+        const faceCount = 6;
+        // Cube targets generate mipmaps. Four thirds is the complete mip chain.
+        const textureBytes = Math.ceil(this.size * this.size * 4 * faceCount * (4 / 3));
+        return {
+            probes: 1,
+            drawCalls: Math.max(1, sceneCost.drawCalls) * faceCount,
+            triangles: sceneCost.triangles * faceCount,
+            textureBytes
+        };
+    }
+
+    _syncBudget() {
+        return this.feature?.update?.({ cost: this._captureCost() }) || false;
+    }
+
+    capture() {
+        const sceneModule = this.context.grid.modules.get('core.scene');
+        if (!this.camera || !sceneModule?.renderer || !sceneModule?.scene) return false;
+        this._syncBudget();
+        if (this.feature?.getStatus?.()?.active === false) return false;
+        this.elapsed = 0;
+        const wasVisible = this.context.object.mesh.visible;
+        this.context.object.mesh.visible = false;
+        try { this.camera.update(sceneModule.renderer, sceneModule.scene); }
+        finally { this.context.object.mesh.visible = wasVisible; }
+        this._applyProbeTexture();
+        this.context.setStatus('ready', 'Probe captured and applied; texture is renderer-owned and transient');
+        return true;
+    }
+
+    _applyProbeTexture() {
+        if (!this.presentation || !this.target?.texture) return false;
+        const properties = this.context.getComponent()?.properties || {};
+        this.presentation.clearMaterialOwner(this.ownerToken);
+        const materials = new Set(selectRenderMaterialSlots(
+            this.context.object?.mesh,
+            properties.materialSlots
+        ).map((slot) => resolveRenderPresentationMaterial(slot.material)).filter(Boolean));
+        for (const material of materials) {
+            this.presentation.setMaterial(this.ownerToken, material, {
+                envMap: this.target.texture,
+                envMapIntensity: finite(properties.intensity, 1, 0, 100)
+            }, { priority: properties.priority });
+        }
+        return materials.size > 0;
+    }
+
+    getEditorState() { return { feature: this.feature?.getStatus?.() || null, texture: !!this.target?.texture }; }
+    update() { this.destroy(); this.start(); }
+    destroy() {
+        this.feature?.destroy?.();
+        this.feature = null;
+        this.presentation?.clearMaterialOwner?.(this.ownerToken);
+        this.presentation = null;
+        this.camera?.removeFromParent?.();
+        this.camera = null;
+        this.target?.dispose?.();
+        this.target = null;
+        this.size = 0;
+    }
+}
+
+export class RenderVisibilityComponentRuntime {
+    constructor(context) {
+        this.context = context;
+        this.ownerToken = Symbol('render-visibility');
+        this.presentation = null;
+        this.nodes = [];
+        this.occluded = false;
+        this.schedule = [{
+            id: 'visibility', phase: 'late-transform', method: 'updateFrame',
+            continuous: true, updateRateHz: 10, cost: { cpuMs: 0.05 }
+        }];
+    }
+
+    start() {
+        this.presentation = renderManager(this.context)?.presentation || null;
+        this.updateFrame();
+    }
+
+    updateFrame() {
+        const properties = this.context.getComponent()?.properties || {};
+        const root = this.context.object?.mesh;
+        const camera = renderCamera(this.context);
+        if (!root || !camera) return;
+        const position = new THREE.Vector3();
+        root.getWorldPosition(position);
+        const distance = camera.position.distanceTo(position);
+        let occluded = false;
+        if (properties.occlusion === true) {
+            try {
+                const physics = this.context.grid.modules.get('core.physics')?.api;
+                const excludeProxyIds = physics?.getObjectProxyIds?.(
+                    this.context.object?.id
+                ) || [];
+                const hits = physics?.segmentCast?.({
+                    start: camera.position,
+                    end: position,
+                    maxResults: 8,
+                    triggers: 'exclude',
+                    excludeProxyIds
+                }) || [];
+                const list = Array.isArray(hits) ? hits : hits?.hits || [];
+                occluded = list.some((hit) =>
+                    hit?.metadata?.entityId !== this.context.object?.id);
+                this.context.reportUsage?.({ queries: 1 });
+            } catch {
+                // Missing/reloading physics fails visible rather than hiding content.
+            }
+        }
+        this.occluded = occluded;
+        const visible = properties.visible !== false && !occluded
+            && distance >= finite(properties.minDistance, 0, 0)
+            && distance <= finite(properties.maxDistance, Infinity, 0);
+        this.presentation?.clearNodeOwner?.(this.ownerToken);
+        this.nodes = objectMeshes(root);
+        for (const node of this.nodes) {
+            this.presentation?.setNode?.(this.ownerToken, node, {
+                visible,
+                layerMask: Math.max(1, Math.round(finite(properties.layerMask, 1, 1, 0x7fffffff))),
+                frustumCulled: properties.frustumCulled !== false
+            }, { priority: 1000 });
+        }
+        this.context.reportUsage?.({ drawCalls: visible ? this.nodes.length : 0 });
+    }
+
+    update() { this.updateFrame(); }
+    getEditorState() { return { occluded: this.occluded, nodes: this.nodes.length }; }
+    destroy() {
+        this.presentation?.clearNodeOwner?.(this.ownerToken);
+        this.presentation = null;
+        this.nodes = [];
+    }
+}
+
+export class PostProcessStackComponentRuntime {
+    constructor(context) {
+        this.context = context;
+        this.ownerToken = Symbol('post-process-stack');
+        this.assetHandle = null;
+        this.feature = null;
+        this.currentPasses = [];
+        this.assetHash = '';
+        this.generation = 0;
+        this.destroyed = false;
+    }
+
+    _applyScene() {
+        if (this.destroyed) return false;
+        const scene = this.context.grid.modules.get('core.scene');
+        const status = scene?.api?.applyPostProcessStack?.(
+            this.ownerToken,
+            this.currentPasses
+        );
+        if (!status) throw new Error('Ordered post-processing is unavailable');
+        return status;
+    }
+
+    _resetScene() {
+        return this.context.grid.modules.get('core.scene')?.api
+            ?.resetPostProcessStack?.(this.ownerToken) || false;
+    }
+
+    async _apply() {
+        const generation = ++this.generation;
+        const properties = this.context.getComponent()?.properties || {};
+        const scene = this.context.grid.modules.get('core.scene');
+        if (!scene?.api?.applyPostProcessStack) {
+            throw new Error('Ordered post-processing is unavailable');
+        }
+        this.assetHandle?.release?.();
+        this.assetHandle = null;
+        this.assetHash = '';
+        let passes = Array.isArray(properties.passes) ? clone(properties.passes, []) : [];
+        if (properties.asset && typeof properties.asset === 'object') {
+            if (!scene.api.registerPostProcessAsset) {
+                throw new Error('Reusable post-process assets are unavailable');
+            }
+            const handle = await scene.api.registerPostProcessAsset(properties.asset, {
+                expectedHash: properties.expectedHash || undefined
+            });
+            if (this.destroyed || generation !== this.generation) {
+                handle?.release?.();
+                return false;
+            }
+            this.assetHandle = handle;
+            this.assetHash = handle?.hash || '';
+            passes = handle?.createInstance?.({
+                intensityScale: properties.intensityScale,
+                disabledPasses: properties.disabledPasses
+            }) || [];
+        }
+        this.currentPasses = passes.slice(0, 16);
+        const enabledPasses = this.currentPasses.filter((pass) => pass?.enabled !== false);
+        const auxiliaryInputs = new Set(enabledPasses
+            .flatMap((pass) => Array.isArray(pass?.inputs) ? pass.inputs : [])
+            .filter((input) => input !== 'color'));
+        const renderer = scene.renderer;
+        const width = Math.max(1, Number(renderer?.domElement?.width) || 1);
+        const height = Math.max(1, Number(renderer?.domElement?.height) || 1);
+        const passScales = enabledPasses.map((pass) =>
+            finite(pass?.resolutionScale, 1, 0.25, 1));
+        const scaledTargetPixels = passScales.reduce((sum, scale) =>
+            sum + (scale < 0.999 ? width * height * scale * scale : 0), 0);
+        const auxiliaryScale = passScales.length ? Math.min(...passScales) : 1;
+        const basePixels = width * height * 2;
+        const auxiliaryPixels = width * height * auxiliaryScale * auxiliaryScale
+            * auxiliaryInputs.size;
+        const cost = {
+            postPasses: enabledPasses.length,
+            drawCalls: enabledPasses.length + auxiliaryInputs.size,
+            textureBytes: Math.ceil(
+                (basePixels + auxiliaryPixels + scaledTargetPixels) * 8
+            )
+        };
+        const featureConfig = {
+            passes: this.currentPasses.length,
+            assetHash: this.assetHash,
+            inputs: [...auxiliaryInputs]
+        };
+        if (!this.feature) {
+            this.feature = renderManager(this.context)?.register(this.ownerToken, {
+                id: `post-process:${this.context.component.id}`,
+                type: 'post-process-stack',
+                priority: properties.priority,
+                enabled: properties.enabled !== false,
+                cost,
+                config: featureConfig,
+                apply: () => this._applyScene(),
+                suspend: () => this._resetScene()
+            }) || null;
+        } else {
+            this.feature.update?.({
+                priority: properties.priority,
+                enabled: properties.enabled !== false,
+                cost,
+                config: featureConfig,
+                apply: () => this._applyScene(),
+                suspend: () => this._resetScene()
+            });
+        }
+        const featureStatus = this.feature?.getStatus?.();
+        if (!this.feature && properties.enabled !== false) this._applyScene();
+        const status = scene.api.getPostProcessStackStatus?.();
+        this.context.setStatus(
+            featureStatus?.active === false ? 'sleeping' : 'ready',
+            `${status?.passes?.filter?.((pass) => pass.enabled)?.length || 0}/${this.currentPasses.length} post passes` +
+                `${this.assetHash ? `; ${this.assetHash.slice(0, 12)}` : ''}` +
+                `${featureStatus?.reason === 'budget' ? '; budget-suspended' : ''}`
+        );
+        return true;
+    }
+    async start() { return await this._apply(); }
+    async update() { return await this._apply(); }
+    getEditorState() {
+        return {
+            ...(this.context.grid.modules.get('core.scene')?.api?.getPostProcessStackStatus?.() || {}),
+            assetHash: this.assetHash,
+            feature: this.feature?.getStatus?.() || null
+        };
+    }
+    destroy() {
+        if (this.destroyed) return;
+        this.destroyed = true;
+        this.generation++;
+        this.feature?.destroy?.();
+        this.feature = null;
+        this._resetScene();
+        this.assetHandle?.release?.();
+        this.assetHandle = null;
+        this.currentPasses = [];
+    }
+}
+
+export class VFXGraphComponentRuntime {
+    constructor(context) {
+        this.context = context;
+        this.runtime = null;
+        this.points = null;
+        this.rendererOutputs = new Map();
+        this.feature = null;
+        this.ownerToken = Symbol('vfx-graph');
+        this.schedule = [{
+            id: 'vfx-fixed', phase: 'fixed', method: 'updateFrame',
+            continuous: true, sleepWhenHidden: true, maxDistance: 500,
+            cost: { cpuMs: 1, gpu: 1 }
+        }];
+    }
+
+    start() {
+        const properties = this.context.getComponent()?.properties || {};
+        const asset = normalizeVFXAsset(properties.asset || {});
+        this.runtime = new VFXRuntime(asset, {
+            collision: (query) => {
+                if (properties.collision !== true) return null;
+                const physics = this.context.grid.modules.get('core.physics');
+                const hits = physics?.api?.segmentCast?.({
+                    start: query.from,
+                    end: query.to,
+                    maxResults: 1,
+                    includeTriggers: false
+                });
+                const hit = Array.isArray(hits) ? hits[0] : hits?.hits?.[0];
+                return hit ? { hit: true, normal: hit.normal, objectId: hit.owner?.id } : null;
+            },
+            onEvent: (event) => this.context.manager?.emitMessage?.(
+                this.context.target,
+                `vfx-${event.type}`,
+                event,
+                { componentId: this.context.component.id, type: 'vfx-graph' }
+            )
+        });
+        let remainingRibbonSegments = asset.budgets.ribbonSegments;
+        let remainingLights = 8;
+        let remainingDecals = 32;
+        const remainingTypes = new Map();
+        for (const emitter of asset.emitters) {
+            remainingTypes.set(emitter.renderer.type, (remainingTypes.get(emitter.renderer.type) || 0) + 1);
+        }
+        for (const emitter of asset.emitters) {
+            const capacity = Math.min(emitter.maxParticles, asset.budgets.particles);
+            const sameTypeRemaining = Math.max(1, remainingTypes.get(emitter.renderer.type) || 1);
+            const output = this._createRendererOutput(emitter, properties, {
+                capacity,
+                ribbonSegments: Math.min(
+                    emitter.renderer.segments,
+                    Math.floor(remainingRibbonSegments / sameTypeRemaining)
+                ),
+                lights: Math.min(capacity, Math.floor(remainingLights / sameTypeRemaining)),
+                decals: Math.min(capacity, Math.floor(remainingDecals / sameTypeRemaining))
+            });
+            if (emitter.renderer.type === 'ribbon') remainingRibbonSegments -= output.capacity;
+            if (emitter.renderer.type === 'light') remainingLights -= output.capacity;
+            if (emitter.renderer.type === 'decal') remainingDecals -= output.capacity;
+            remainingTypes.set(emitter.renderer.type, sameTypeRemaining - 1);
+            this.rendererOutputs.set(emitter.id, output);
+            this.context.object?.mesh?.add?.(output.root);
+        }
+        this.points = [...this.rendererOutputs.values()].find((output) => output.type === 'sprite')?.root || null;
+        const manager = renderManager(this.context);
+        const costs = this._maximumRendererCost(asset);
+        this.feature = manager?.register(this.ownerToken, {
+            id: `vfx:${this.context.component.id}`,
+            type: 'vfx', priority: properties.priority,
+            cost: costs,
+            apply: () => this._setOutputsVisible(true),
+            suspend: () => this._setOutputsVisible(false)
+        }) || null;
+    }
+
+    _baseMaterialParameters(emitter, properties) {
+        const authored = emitter.renderer.material || {};
+        return {
+            color: authored.color || '#ffffff',
+            transparent: authored.transparent !== false,
+            opacity: finite(authored.opacity, 1, 0, 1),
+            depthWrite: authored.depthWrite === true,
+            blending: (authored.blending || properties.blending) === 'additive'
+                ? THREE.AdditiveBlending : THREE.NormalBlending
+        };
+    }
+
+    _tagOutput(root, emitter) {
+        root.name = `grid-vfx:${this.context.component.id}:${emitter.id}:${emitter.renderer.type}`;
+        root.userData.entityId = this.context.object?.id;
+        root.userData.componentId = this.context.component.id;
+        root.userData.vfxEmitterId = emitter.id;
+        root.userData.vfxRenderer = emitter.renderer.type;
+        return root;
+    }
+
+    _createRendererOutput(emitter, properties, allocation) {
+        const type = emitter.renderer.type;
+        const materialParameters = this._baseMaterialParameters(emitter, properties);
+        const resources = { geometries: new Set(), materials: new Set() };
+        let root;
+        let capacity = allocation.capacity;
+        if (type === 'mesh') {
+            const primitive = emitter.renderer.mesh?.primitive;
+            const width = finite(emitter.renderer.width, 0.1, 0.001, 1000);
+            const geometry = primitive === 'sphere'
+                ? new THREE.SphereGeometry(width * 0.5, 8, 6)
+                : primitive === 'plane'
+                    ? new THREE.PlaneGeometry(width, width)
+                    : new THREE.BoxGeometry(width, width, width);
+            const material = new THREE.MeshBasicMaterial({ ...materialParameters, vertexColors: true });
+            root = new THREE.InstancedMesh(geometry, material, capacity);
+            root.count = 0;
+            root.instanceMatrix.setUsage(THREE.DynamicDrawUsage);
+            resources.geometries.add(geometry);
+            resources.materials.add(material);
+        } else if (type === 'ribbon') {
+            capacity = allocation.ribbonSegments;
+            const geometry = new THREE.BufferGeometry();
+            geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(capacity * 2 * 3), 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(capacity * 2 * 3), 3));
+            geometry.setDrawRange(0, 0);
+            const material = new THREE.LineBasicMaterial({ ...materialParameters, vertexColors: true });
+            root = new THREE.LineSegments(geometry, material);
+            resources.geometries.add(geometry);
+            resources.materials.add(material);
+        } else if (type === 'light') {
+            capacity = allocation.lights;
+            root = new THREE.Group();
+            for (let index = 0; index < capacity; index++) {
+                const light = new THREE.PointLight(
+                    materialParameters.color,
+                    finite(emitter.renderer.material?.intensity, 1, 0, 100),
+                    finite(emitter.renderer.material?.distance, 10, 0, 10000)
+                );
+                light.visible = false;
+                root.add(light);
+            }
+        } else if (type === 'decal') {
+            capacity = allocation.decals;
+            root = new THREE.Group();
+            const width = finite(emitter.renderer.width, 0.1, 0.001, 1000);
+            const geometry = new THREE.PlaneGeometry(width, width);
+            const material = new THREE.MeshBasicMaterial({
+                ...materialParameters,
+                side: THREE.DoubleSide,
+                polygonOffset: true,
+                polygonOffsetFactor: -2
+            });
+            resources.geometries.add(geometry);
+            resources.materials.add(material);
+            for (let index = 0; index < capacity; index++) {
+                const decal = new THREE.Mesh(geometry, material);
+                decal.visible = false;
+                root.add(decal);
+            }
+        } else {
+            const geometry = new THREE.BufferGeometry();
+            geometry.setAttribute('position', new THREE.BufferAttribute(new Float32Array(capacity * 3), 3));
+            geometry.setAttribute('color', new THREE.BufferAttribute(new Float32Array(capacity * 3), 3));
+            geometry.setDrawRange(0, 0);
+            const material = new THREE.PointsMaterial({
+                ...materialParameters,
+                size: finite(emitter.renderer.material?.size ?? properties.pointSize, 0.1, 0.001, 100),
+                vertexColors: true
+            });
+            root = new THREE.Points(geometry, material);
+            resources.geometries.add(geometry);
+            resources.materials.add(material);
+        }
+        this._tagOutput(root, emitter);
+        return { type, root, capacity, emitter, resources, visibleByBudget: true };
+    }
+
+    _maximumRendererCost(asset) {
+        let drawCalls = 0;
+        let lights = 0;
+        let decals = 0;
+        let ribbons = 0;
+        for (const output of this.rendererOutputs.values()) {
+            if (output.type === 'light') lights += output.capacity;
+            else if (output.type === 'decal') decals += output.capacity, drawCalls += output.capacity;
+            else if (output.type === 'ribbon') ribbons++, drawCalls++;
+            else drawCalls++;
+        }
+        return {
+            vfxEmitters: asset.emitters.length,
+            particles: asset.budgets.particles,
+            drawCalls,
+            lights,
+            decals,
+            ribbons
+        };
+    }
+
+    _setOutputsVisible(visible) {
+        for (const output of this.rendererOutputs.values()) {
+            output.visibleByBudget = visible;
+            output.root.visible = visible;
+        }
+    }
+
+    _writePointOutput(output, particles) {
+        const positions = output.root.geometry.attributes.position;
+        const colors = output.root.geometry.attributes.color;
+        const count = Math.min(particles.length, positions.count);
+        const color = new THREE.Color();
+        for (let index = 0; index < count; index++) {
+            const particle = particles[index];
+            positions.setXYZ(index, particle.x, particle.y, particle.z);
+            setThreeColor(color, particle.color);
+            colors.setXYZ(index, color.r, color.g, color.b);
+        }
+        positions.needsUpdate = true;
+        colors.needsUpdate = true;
+        output.root.geometry.setDrawRange(0, count);
+        return count;
+    }
+
+    _writeMeshOutput(output, particles) {
+        const count = Math.min(particles.length, output.capacity);
+        const matrix = new THREE.Matrix4();
+        const position = new THREE.Vector3();
+        const scale = new THREE.Vector3();
+        const rotation = new THREE.Quaternion();
+        const color = new THREE.Color();
+        for (let index = 0; index < count; index++) {
+            const particle = particles[index];
+            position.set(particle.x, particle.y, particle.z);
+            scale.setScalar(finite(particle.size, 1, 0, 10000));
+            matrix.compose(position, rotation, scale);
+            output.root.setMatrixAt(index, matrix);
+            setThreeColor(color, particle.color);
+            output.root.setColorAt(index, color);
+        }
+        output.root.count = count;
+        output.root.instanceMatrix.needsUpdate = true;
+        if (output.root.instanceColor) output.root.instanceColor.needsUpdate = true;
+        return count;
+    }
+
+    _writeRibbonOutput(output, ribbons) {
+        const positions = output.root.geometry.attributes.position;
+        const colors = output.root.geometry.attributes.color;
+        const previous = new Map();
+        const color = setThreeColor(new THREE.Color(), output.emitter.renderer.material?.color);
+        let segments = 0;
+        for (const point of ribbons) {
+            const prior = previous.get(point.particleId);
+            previous.set(point.particleId, point);
+            if (!prior || segments >= output.capacity) continue;
+            const offset = segments * 2;
+            positions.setXYZ(offset, prior.x, prior.y, prior.z);
+            positions.setXYZ(offset + 1, point.x, point.y, point.z);
+            colors.setXYZ(offset, color.r, color.g, color.b);
+            colors.setXYZ(offset + 1, color.r, color.g, color.b);
+            segments++;
+        }
+        positions.needsUpdate = true;
+        colors.needsUpdate = true;
+        output.root.geometry.setDrawRange(0, segments * 2);
+        return segments;
+    }
+
+    _writeObjectPool(output, particles) {
+        const count = Math.min(particles.length, output.capacity);
+        const color = new THREE.Color();
+        for (let index = 0; index < output.root.children.length; index++) {
+            const child = output.root.children[index];
+            const particle = particles[index];
+            child.visible = !!particle;
+            if (!particle) continue;
+            child.position.set(particle.x, particle.y, particle.z);
+            child.scale.setScalar(finite(particle.size, 1, 0, 10000));
+            setThreeColor(color, particle.color);
+            if (child.isLight) child.color.copy(color);
+            else child.material?.color?.copy?.(color);
+        }
+        return count;
+    }
+
+    updateFrame(delta, frame = {}) {
+        if (!this.runtime || this.feature?.getStatus?.()?.active === false) return;
+        const objectPosition = new THREE.Vector3();
+        this.context.object.mesh.getWorldPosition(objectPosition);
+        const cameraPosition = renderCamera(this.context)?.position;
+        const snapshot = this.runtime.update(delta, {
+            visible: this.context.object.mesh.visible,
+            distance: cameraPosition?.distanceTo?.(objectPosition) || 0,
+            position: { x: 0, y: 0, z: 0 },
+            cameraPosition: cameraPosition ? { x: cameraPosition.x, y: cameraPosition.y, z: cameraPosition.z } : null
+        });
+        const particlesByEmitter = new Map();
+        for (const particle of snapshot.particles) {
+            if (!particlesByEmitter.has(particle.emitterId)) particlesByEmitter.set(particle.emitterId, []);
+            particlesByEmitter.get(particle.emitterId).push(particle);
+        }
+        const ribbonsByEmitter = new Map();
+        for (const point of snapshot.ribbons) {
+            if (!ribbonsByEmitter.has(point.emitterId)) ribbonsByEmitter.set(point.emitterId, []);
+            ribbonsByEmitter.get(point.emitterId).push(point);
+        }
+        let count = 0;
+        let drawCalls = 0;
+        for (const [emitterId, output] of this.rendererOutputs) {
+            const particles = particlesByEmitter.get(emitterId) || [];
+            let rendered = 0;
+            if (output.type === 'sprite') rendered = this._writePointOutput(output, particles);
+            else if (output.type === 'mesh') rendered = this._writeMeshOutput(output, particles);
+            else if (output.type === 'ribbon') rendered = this._writeRibbonOutput(
+                output, ribbonsByEmitter.get(emitterId) || []);
+            else rendered = this._writeObjectPool(output, particles);
+            count += rendered;
+            if (rendered) drawCalls += output.type === 'decal' ? rendered : output.type === 'light' ? 0 : 1;
+        }
+        this.context.reportUsage?.({
+            particles: snapshot.particles.length,
+            drawCalls,
+            gpu: count
+        });
+    }
+
+    startEffect(args = {}) { this.runtime?.start?.(args.emitterId || null); return true; }
+    stopEffect(args = {}) { this.runtime?.stop?.(args.emitterId || null, { clear: args.clear === true }); return true; }
+    restartEffect(args = {}) { this.runtime?.restart?.(args.emitterId || null); return true; }
+    burst(args = {}) { return this.runtime?.burst?.(args.emitterId, args.count || 1) || 0; }
+    update() { this.destroy(); this.start(); }
+    getEditorState() {
+        return {
+            ...this.runtime?.getDiagnostics?.(),
+            feature: this.feature?.getStatus?.() || null,
+            rendererOutputs: [...this.rendererOutputs.entries()].map(([emitterId, output]) => ({
+                emitterId,
+                type: output.type,
+                capacity: output.capacity
+            }))
+        };
+    }
+    destroy() {
+        this.feature?.destroy?.();
+        this.feature = null;
+        this.runtime?.destroy?.();
+        this.runtime = null;
+        for (const output of this.rendererOutputs.values()) {
+            output.root.removeFromParent?.();
+            for (const geometry of output.resources.geometries) geometry.dispose?.();
+            for (const material of output.resources.materials) material.dispose?.();
+        }
+        this.rendererOutputs.clear();
+        this.points = null;
+    }
+}
+
+const RENDER_REPLICATION = Object.freeze({
+    runtime: 'local-only', fields: { '*': 'authored-configuration' }
+});
+
+export function createMeshRendererComponentDefinition() {
+    return {
+        type: 'mesh-renderer', version: 1, displayName: 'Mesh Renderer', category: 'Rendering',
+        description: 'Controls stable material slots, render layers, shadows, ordering, and bounded presentation without replacing shared renderer state.',
+        targets: ['object'], allowMultiple: false, replication: RENDER_REPLICATION,
+        defaultProperties: {
+            visible: true, castShadow: true, receiveShadow: true, frustumCulled: true,
+            layerMask: 1, renderOrder: 0, priority: 0, materialSlots: [],
+            tint: '#ffffff', overrideOpacity: false, opacity: 1, wireframe: false
+        },
+        propertySchema: {
+            visible: { type: 'boolean' }, castShadow: { type: 'boolean' },
+            receiveShadow: { type: 'boolean' }, frustumCulled: { type: 'boolean' },
+            layerMask: { type: 'integer', min: 1, max: 2147483647 },
+            renderOrder: { type: 'integer', min: -10000, max: 10000 },
+            priority: { type: 'number', min: -1000, max: 1000 },
+            materialSlots: { type: 'any', label: 'Material-slot selectors (JSON)' },
+            tint: { type: 'color' }, overrideOpacity: { type: 'boolean' },
+            opacity: { type: 'number', min: 0, max: 1 }, wireframe: { type: 'boolean' }
+        },
+        createRuntime: (context) => new MeshRendererComponentRuntime(context)
+    };
+}
+
+export function createLODGroupComponentDefinition() {
+    return {
+        type: 'lod-group', version: 1, displayName: 'LOD Group', category: 'Rendering',
+        description: 'Selects an authored child representation from stable distance or screen-size thresholds.',
+        targets: ['object'], allowMultiple: false, replication: RENDER_REPLICATION,
+        defaultProperties: { levels: [] },
+        propertySchema: { levels: { type: 'any', label: 'LOD levels (JSON)' } },
+        createRuntime: (context) => new LODGroupComponentRuntime(context)
+    };
+}
+
+export function createDecalComponentDefinition() {
+    return {
+        type: 'decal', version: 1, displayName: 'Decal', category: 'Rendering',
+        description: 'Adds a bounded projected-surface proxy owned and budgeted by this component.',
+        targets: ['object'], allowMultiple: true, replication: RENDER_REPLICATION,
+        defaultProperties: {
+            width: 1, height: 1, depth: 1, offset: { x: 0, y: 0, z: 0.01 },
+            rotation: { x: 0, y: 0, z: 0 }, color: '#ffffff', opacity: 1,
+            doubleSided: false, priority: 0
+        },
+        propertySchema: {
+            width: { type: 'number', min: 0.001, max: 10000 },
+            height: { type: 'number', min: 0.001, max: 10000 },
+            depth: { type: 'number', min: 0.001, max: 10000 },
+            offset: { type: 'vector3' }, rotation: { type: 'vector3' },
+            color: { type: 'color' }, opacity: { type: 'number', min: 0, max: 1 },
+            doubleSided: { type: 'boolean' }, priority: { type: 'number' }
+        },
+        createRuntime: (context) => new DecalComponentRuntime(context)
+    };
+}
+
+export function createReflectionProbeComponentDefinition() {
+    return {
+        type: 'reflection-probe', version: 1, displayName: 'Reflection / Light Probe', category: 'Rendering',
+        description: 'Captures a bounded local cubemap on demand or at a throttled rate; capture data is transient.',
+        targets: ['object'], allowMultiple: true, replication: RENDER_REPLICATION,
+        defaultProperties: {
+            resolution: 128, near: 0.1, far: 100, mode: 'interval',
+            updateRate: 0.25, intensity: 1, materialSlots: [], priority: 0
+        },
+        propertySchema: {
+            resolution: { type: 'integer', min: 32, max: 512 },
+            near: { type: 'number', min: 0.001, max: 10000 },
+            far: { type: 'number', min: 0.01, max: 1000000 },
+            mode: { type: 'enum', options: ['manual', 'interval'] },
+            updateRate: { type: 'number', min: 0.01, max: 10 },
+            intensity: { type: 'number', min: 0, max: 100 },
+            materialSlots: { type: 'any', label: 'Material-slot selectors (JSON)' },
+            priority: { type: 'number' }
+        },
+        actions: { capture: { label: 'Capture probe', execute: (runtime) => runtime?.capture?.() || false } },
+        createRuntime: (context) => new ReflectionProbeComponentRuntime(context)
+    };
+}
+
+export function createRenderVisibilityComponentDefinition() {
+    return {
+        type: 'render-visibility', version: 1, displayName: 'Render Layer / Visibility', category: 'Rendering',
+        description: 'Applies render layers, distance visibility, and frustum policy at a bounded update rate.',
+        targets: ['object'], allowMultiple: false, replication: RENDER_REPLICATION,
+        defaultProperties: {
+            visible: true, layerMask: 1, minDistance: 0,
+            maxDistance: 1000000, frustumCulled: true, occlusion: false
+        },
+        propertySchema: {
+            visible: { type: 'boolean' }, layerMask: { type: 'integer', min: 1, max: 2147483647 },
+            minDistance: { type: 'number', min: 0, max: 1000000 },
+            maxDistance: { type: 'number', min: 0, max: 1000000 },
+            frustumCulled: { type: 'boolean' },
+            occlusion: { type: 'boolean', label: 'Physics-query occlusion' }
+        },
+        createRuntime: (context) => new RenderVisibilityComponentRuntime(context)
+    };
+}
+
+export function createPostProcessStackComponentDefinition() {
+    return {
+        type: 'post-process-stack', version: 1, displayName: 'Post-process Stack', category: 'Environment',
+        description: 'Declares ordered, enableable renderer-owned passes with isolated failures and bounded inputs.',
+        targets: ['space'], allowMultiple: false, replication: RENDER_REPLICATION,
+        defaultProperties: {
+            enabled: true,
+            priority: 0,
+            passes: [],
+            asset: null,
+            expectedHash: '',
+            intensityScale: 1,
+            disabledPasses: []
+        },
+        propertySchema: {
+            enabled: { type: 'boolean' },
+            priority: { type: 'number', min: -1000, max: 1000 },
+            passes: { type: 'any', label: 'Inline ordered passes (JSON)' },
+            asset: { type: 'any', label: 'Reusable post-process asset (JSON)' },
+            expectedHash: { type: 'text', label: 'Expected SHA-256 (optional)' },
+            intensityScale: { type: 'number', min: 0, max: 4 },
+            disabledPasses: { type: 'any', label: 'Locally disabled pass ids (JSON)' }
+        },
+        validate(component) {
+            if (!component?.properties?.asset) return [];
+            try {
+                normalizePostProcessAsset(component.properties.asset);
+                return [];
+            } catch (error) {
+                return [{ path: 'properties.asset', message: error?.message || String(error) }];
+            }
+        },
+        createRuntime: (context) => new PostProcessStackComponentRuntime(context)
+    };
+}
+
+export function createVFXGraphComponentDefinition() {
+    return {
+        type: 'vfx-graph', version: 1, displayName: 'VFX Graph', category: 'Effects',
+        description: 'Runs a reusable bounded multi-emitter/module VFX asset with CPU fallback, events, sub-emitters, collision, LOD, and renderer budgets.',
+        targets: ['object'], allowMultiple: true,
+        replication: {
+            runtime: 'local-only', fields: { '*': 'authored-configuration' },
+            commands: {
+                start: 'local-only',
+                stop: 'local-only',
+                restart: 'local-only',
+                burst: 'local-only'
+            }
+        },
+        defaultProperties: {
+            asset: { version: 1, id: 'effect', emitters: [{ id: 'main', rate: 20, lifetime: 2 }] },
+            pointSize: 0.1, blending: 'normal', collision: false, priority: 0
+        },
+        propertySchema: {
+            asset: { type: 'any', label: 'VFX asset (JSON)' },
+            pointSize: { type: 'number', min: 0.001, max: 100 },
+            blending: { type: 'enum', options: ['normal', 'additive'] },
+            collision: { type: 'boolean' }, priority: { type: 'number' }
+        },
+        validate(component) {
+            try { normalizeVFXAsset(component?.properties?.asset); return []; }
+            catch (error) { return [{ path: 'properties.asset', message: error?.message || String(error) }]; }
+        },
+        actions: {
+            start: { label: 'Start', execute: (runtime, args) => runtime?.startEffect?.(args) || false },
+            stop: { label: 'Stop', execute: (runtime, args) => runtime?.stopEffect?.(args) || false },
+            restart: { label: 'Restart', execute: (runtime, args) => runtime?.restartEffect?.(args) || false },
+            burst: { label: 'Burst', execute: (runtime, args) => runtime?.burst?.(args) || 0 }
+        },
+        createRuntime: (context) => new VFXGraphComponentRuntime(context)
+    };
+}
+
+export function validateShaderAssetComponent(value) {
+    return normalizeShaderAsset(value);
+}

@@ -143,6 +143,14 @@ export class ComponentProfilerWindow {
                 <td>${count(entry.assetLeases)} / ${count(entry.particles)} / ${count(entry.drawCalls)}</td>
                 <td>${count(entry.events?.queued)} / ${count(entry.events?.dropped)}</td>
                 <td>${count(entry.network?.messages)} / ${count(entry.network?.bytes)}</td>
+                <td>${entry.replication
+                    ? `${html(entry.replication.status || entry.replication.role || 'follower')}<small>` +
+                      `${html(String(entry.replication.authorityOwner || 'unassigned').slice(0, 12))} ` +
+                      `e${count(entry.replication.authorityEpoch)} · r${count(entry.replication.revision)} ` +
+                      `t${count(entry.replication.tick)} · ${count(entry.replication.latencyMs)} ms · ` +
+                      `${count(entry.replication.rejectedCommands)} reject / ` +
+                      `${count(entry.replication.divergence)} div</small>`
+                    : '—'}</td>
             </tr>
         `).join('');
         body.innerHTML = `
@@ -150,8 +158,9 @@ export class ComponentProfilerWindow {
                 <th>Runs</th><th>Skipped</th></tr></thead><tbody>${phaseRows}</tbody></table></section>
             <section><h3>Instances</h3><table><thead><tr><th>Type / ID</th><th>Phases</th>
                 <th>Status</th><th>Last / avg ms</th><th>Assets / particles / draws</th>
-                <th>Events queued / dropped</th><th>Network msgs / bytes</th></tr></thead>
-                <tbody>${instanceRows || '<tr><td colspan="7">No scheduled component work.</td></tr>'}</tbody></table></section>
+                <th>Events queued / dropped</th><th>Network msgs / bytes</th>
+                <th>Replication</th></tr></thead>
+                <tbody>${instanceRows || '<tr><td colspan="8">No scheduled component work.</td></tr>'}</tbody></table></section>
         `;
     }
 

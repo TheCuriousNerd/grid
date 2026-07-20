@@ -1,0 +1,341 @@
+# Component Runtime Replication
+
+Tier 12 defines a bounded, opt-in contract for component simulation over Grid's
+existing signed peer transport. It does not make every runtime multiplayer by
+default. Component definitions remain `local-only` until a trusted adapter
+declares state capture, application, validation, authority, and budgets.
+
+Persistent authored component properties still use the Tier 8 transaction and
+space-revision path. Runtime replication carries short-lived simulation state,
+commands, and events; it must not turn animation frames, physics steps, or audio
+clock samples into persistent property patches.
+
+The implementation is split between:
+
+- `ComponentReplicationContract.js`, which validates immutable definition
+  metadata and stable simulation identities; and
+- `ComponentReplicationManager.js`, which owns authority epochs, ordered wire
+  streams, signed provenance checks, baselines, gaps, budgets, interpolation,
+  prediction reconciliation, diagnostics, and teardown.
+
+Both modules are dependency-injected. They do not import `core.network`,
+`core.spaces`, the registry, or a particular runtime implementation.
+
+## Replication modes
+
+| Mode | Meaning |
+|---|---|
+| `authored-configuration` | Persistent authoring data. Commit through component transactions and the signed world path. |
+| `owner-authored-command` | A bounded request sent to the active runtime authority and accepted or rejected there. |
+| `authoritative-state` | Runtime state produced by one authority and consumed as baselines/deltas by followers. |
+| `transient-event` | Ordered, declared runtime notification. It is not persisted and is never replayed before a baseline. |
+| `predicted-presentation` | Authoritative state with follower-side presentation prediction and explicit reconciliation. |
+| `local-only` | No shared runtime semantics. This is the default. |
+
+Fields default to `authored-configuration`; runtimes default to `local-only`;
+commands and events default to absent. A local-only runtime cannot declare
+shared commands or events.
+
+## Definition contract
+
+A component definition may add a versioned `replication` descriptor:
+
+```js
+{
+  propertySchema: {
+    speed: { type: 'number' }
+  },
+  replication: {
+    version: 1,
+    fields: {
+      '*': 'authored-configuration',
+      speed: 'authored-configuration'
+    },
+    runtime: {
+      mode: 'authoritative-state',
+      authority: 'layer-owner', // layer-owner | object-owner | designated
+      stateVersion: 1,
+      snapshotHz: 10,
+      interpolationDelayMs: 100,
+      prediction: false,
+      budgets: {
+        maxStateBytes: 32768,
+        maxDeltaBytes: 16384,
+        maxEventBytes: 8192,
+        maxCommandBytes: 8192,
+        maxPacketBytes: 65536,
+        maxMessagesPerSecond: 20,
+        maxBytesPerSecond: 131072,
+        messageBurst: 40,
+        byteBurst: 262144,
+        maxQueuedPackets: 128,
+        maxPendingPredictions: 64
+      },
+      captureState(runtime, context) {},
+      validateState(state, context) {},
+      applyState(runtime, state, context) {},
+      reduceDelta(state, delta, context) {},
+      interpolateState(from, to, alpha, context) {},
+      validateCommand(runtime, name, args, context) {},
+      executeCommand(runtime, name, args, context) {},
+      predictCommand(runtime, name, args, context) {},
+      reconcilePrediction(runtime, prediction, resolution, context) {},
+      applyEvent(runtime, data, context) {},
+      measureDivergence(predicted, authoritative, context) {}
+    },
+    commands: {
+      play: {
+        mode: 'owner-authored-command',
+        allow: 'owner', // owner | authority | permitted
+        predict: false,
+        maxBytes: 8192
+      }
+    },
+    events: {
+      finished: {
+        mode: 'transient-event',
+        reliable: true,
+        maxBytes: 8192
+      }
+    }
+  }
+}
+```
+
+Shared state requires `captureState` and `applyState`. Declared commands require
+`executeCommand`. Prediction requires `reconcilePrediction`, and a predicted
+command additionally requires `predictCommand`. Hook values, modes, schema
+field paths, rates, and byte limits are rejected at definition registration if
+invalid. The normalized result is deeply frozen.
+
+`validateState` must return exactly `true` to accept a state. `validateCommand`
+is an adapter-level semantic check in addition to ownership/permission checks.
+The manager clones values at the adapter boundary; wire values must therefore
+remain structured-cloneable and JSON-bounded.
+
+## Stable simulation identity
+
+Every runtime stream is keyed by this immutable v1 identity:
+
+```js
+{
+  version: 1,
+  layerOwner,  // public key
+  layerId,     // signed layer identifier
+  targetKind, // object | space
+  targetId,   // owner's wire entity ID, never a visitor's collision-remapped ID
+  componentId // stable component record ID
+}
+```
+
+The canonical key is the JSON encoding of those fields in that order. A space
+target uses `String(layerId)` as `targetId`. This prevents two visiting layers,
+or a wire ID and its local collision-remapped ID, from addressing the same
+simulation accidentally.
+
+## Authority and handoff
+
+Each shared runtime has exactly one declared authority public key and a positive
+authority epoch. Packets also carry monotonic ticks and state revisions.
+
+1. Registration derives the initial authority from the `layer-owner`,
+   `object-owner`, or explicit `designated` policy.
+2. Only the matching local identity may call `acquireAuthority`.
+3. `transferAuthority` aborts the old authority's signal and stops its outbound
+   streams before returning an immutable handoff record with `epoch + 1`.
+4. The integration persists and signs that assignment through the authored
+   world/component transaction path.
+5. The recipient applies the validated assignment with
+   `adoptAuthorityAssignment`, then acquires locally if its public key matches.
+6. Stale epochs are ignored; two keys for one epoch are a split-brain error.
+
+The manager deliberately does not announce handoffs on its transient transport.
+An authority change is durable authored state and must pass existing layer
+permission and signature checks. Plaza remains excluded until it has an explicit
+signed simulation-authority policy.
+
+Trusted world-authority integrations enter through an owner-scoped provider
+registry rather than receiving the raw replication manager. A provider declares
+which stable identities it supports, validates signed inbound assignments and
+permissioned commands, and persists outbound handoffs through the existing
+authored transaction path. Matching providers arbitrate by explicit priority
+and registration order; only the active provider's opaque owner token may apply
+or transfer a runtime assignment. Provider registrations carry across a
+`core.components` reload and are purged when their owner module unloads.
+
+```js
+const authorityToken = Symbol('example-authority');
+ctx.use(components.api.registerReplicationAuthorityProvider(
+    authorityToken,
+    {
+        supports(identity) {},
+        validateAuthorityTransition(details) {},
+        validateCommandPermission(details) {},
+        validateAssignment({ identity, assignment, direction }) {},
+        persistAuthorityAssignment({ identity, assignment }) {}
+    },
+    { owner: grid.moduleId, priority: 0 }
+));
+```
+
+After validating a durable record, that owner calls
+`applyRuntimeAuthorityAssignment(authorityToken, componentId, assignment)`.
+An active authority transfers with `transferRuntimeAuthority(...)`; the old
+authority stops before persistence and remains released if persistence fails.
+This avoids an unauthored rollback or two live authorities.
+
+Every authority hook receives an abort signal. Transfer, release, runtime
+replacement, unregister, and manager destruction abort it so the old authority
+cannot finish delayed commands or continue scheduling work.
+
+## Signed ordered transport
+
+The targeted typed message is `component-runtime-v1`; its payload contains one
+packet. Packet kinds are:
+
+- `baseline`: complete versioned runtime state and optional command acks;
+- `delta`: one revision step over an accepted baseline;
+- `event`: an ordered declared transient event at the current revision;
+- `command`: a requester/session sequence, command ID, arguments, and expected
+  revision/tick; and
+- `reject`: an authority-signed rejection and authoritative rollback state.
+
+Each authority-to-peer stream has its own contiguous sequence. This matters for
+interest management: a baseline sent only to a late joiner does not make every
+other peer observe a gap. State revisions are global to the simulation, while
+catch-up baselines describe the current revision without advancing it.
+
+Followers require a baseline before deltas or events. A missing sequence or
+revision buffers only a bounded diagnostic sample, rate-limits an internal
+baseline request, and does not speculate across the gap. The returned baseline
+supersedes the gap buffer. Packet IDs and command IDs have bounded dedupe maps;
+command sessions also require contiguous requester sequences.
+
+Inbound processing fails closed unless all of these hold:
+
+- the outer message was cryptographically verified;
+- `signer`, identified `peerId`, and signed timestamp are present and fresh;
+- the identified peer's current public key exactly equals `signer`;
+- state, event, and rejection packets are signed by the declared authority; and
+- the packet authority key/epoch matches the authored assignment, or a supplied
+  authority-transition validator accepts a newer signed assignment.
+
+The optional provenance hook may tighten those checks; it cannot bypass them.
+Integration must use `sendSignedToPeer`. It must not use the unsigned fallback of
+`broadcastSigned`, and it must not accept an unknown peer merely because a
+signature is mathematically valid.
+
+## Interest, opaque definitions, and budgets
+
+The integration supplies the currently interested peers for an identity. At
+minimum this is the verified, connected set allowed to observe that layer and
+target. A newly interested peer receives a baseline before a delta or event.
+Leaving interest stops sends; it does not mutate persistent component data.
+
+Valid signed state/event packets for an unavailable component definition are
+preserved opaquely. Preservation is capped by identity count, packet count,
+bytes, and TTL. When the definition returns after install or hot reload, the
+newest baseline and subsequent packets replay through normal validation. Opaque
+commands and rejections are never executed or retained.
+
+Token buckets apply independently to global, space, and simulation-instance
+inbound/outbound work. Definitions can lower, but never exceed, the hard 64 KiB
+packet cap. State, delta, command, and event payloads also have individual caps.
+Budget exhaustion drops work, updates diagnostics, and rolls back pending local
+prediction; it cannot create an unbounded queue.
+
+## Interpolation and prediction
+
+Followers may retain a bounded sample buffer and render behind the authority by
+`interpolationDelayMs`. Numeric leaves interpolate; discrete values switch at
+the endpoint unless the adapter supplies `interpolateState`. A baseline applies
+immediately as a reset so late join and reconnect do not animate from unknown
+state.
+
+Prediction is presentation-only and opt-in per command. The adapter records a
+prediction, then reconciles it on an acknowledged baseline/delta, signed reject,
+send failure, budget failure, or timeout. Rejections include authoritative state
+so optimistic presentation can roll back coherently. Prediction never grants
+permission and never persists the predicted value as authored configuration.
+
+## Initial subsystem policy
+
+| Subsystem | Declared mode | Enabled in Tier 12 foundation | Reconnect rule |
+|---|---|---:|---|
+| State Machine | `authoritative-state` | No | Restore state/variables from authority baseline; only authority runs actions. |
+| Transform Animator | `predicted-presentation` | No | Restore sparse play state/progress; do not send per-frame transforms. |
+| Physics | `local-only` | No | Restart from authored configuration until a physics adapter exists. |
+| AI/navigation | `local-only` | No | Restart locally until Tier 14 authority and path lifetimes exist. |
+| Timelines/camera | `local-only` | No | Restart authored state until Tier 13 defines a replicated clock adapter. |
+| Media/audio | `local-only` | No | Restart authored autoplay state; user-gesture consent remains local. |
+| Particles | `local-only` | No | Restart from authored seed/configuration; never serialize live particles. |
+| Creator runtime | `local-only` | No | Restart isolated worker state; no ambient network authority. |
+| Linked Prefab authored reconciliation | `authored-configuration` | Yes, existing path | Signed world snapshots/deltas carry entity graph and source revisions. |
+
+Declaring a future mode does not silently enable it. Each shared subsystem needs
+an explicit adapter, deterministic state/version rules, authority tests, late
+join/reconnect tests, and measured budgets before its policy flips to enabled.
+
+## Integration points
+
+The foundation becomes active through these bounded hooks:
+
+1. **Component registry:** normalize `definition.replication` during trusted
+   definition registration and retain the frozen descriptor. A missing
+   descriptor must remain the safe local-only default. Reject invalid adapters
+   before a runtime is constructed.
+2. **Runtime manager:** on promotion, construct the stable identity from the
+   target layer, owner wire ID, and component ID, then register the concrete
+   runtime and its lifecycle-scoped `reportUsage`. Component runtimes receive a
+   narrow `context.replication` facade for identity, authority status/signal,
+   diagnostics, ticks, state/event publication, and declared commands; they do
+   not receive acquisition or handoff authority. Unregister before destroying
+   the runtime. Authority-only adapters must gate their scheduled work on
+   `context.replication.isAuthority()` and its authority abort signal.
+3. **Spaces/transactions:** map visiting local entity IDs back to owner wire IDs;
+   derive owner/permissions and interest from the active layer; persist authority
+   assignment/epoch through the Tier 8 signed authored mutation path. Do not
+   enable this on Plaza.
+4. **Network:** inject `sendSignedToPeer`, peer lookup by ID/public key, and a
+   typed `component-runtime-v1` listener. The listener disposer must pair
+   `network.api.on(type, handler)` with `off` during unload. Resolve network and
+   spaces modules live rather than retaining stale module instances across hot
+   reload.
+5. **Scheduler/profiler:** pass `{ networkBytes, networkMessages }` to the
+   instance schedule handle's `reportMetrics`; merge the manager's profiler
+   snapshot into runtime diagnostics.
+6. **Built-ins:** add State Machine and Transform Animator adapters only after
+   their two-profile, handoff, reconnect, and late-join acceptance tests pass.
+   Tier 13 and Tier 14 consume the declared local-only policy until their own
+   clock/navigation contracts provide safe adapters.
+7. **Lifecycle:** start once after dependencies are ready; on `core.network`
+   reload, replace the transport subscription; on `core.components` unload,
+   call `destroy()` to dispose the listener/timer, abort authority work, clear
+   predictions/interpolation/gaps, and release opaque/budget state.
+
+`getDiagnostics(identity)` and `getProfilerSnapshot()` expose authority owner,
+epoch, tick, revision, latency, rejected commands, divergence, bytes/messages,
+gap/interpolation/prediction queue depths, drops, duplicate counts, and last
+errors. Diagnostics callbacks are observational and cannot affect replication.
+
+## Verification
+
+`test/component-replication.test.mjs` covers:
+
+- all six modes, defaults, invalid definitions, and subsystem policy;
+- canonical owner-wire simulation identity;
+- epoch handoff and old-authority shutdown;
+- signed baseline/delta/event convergence, concurrent publish serialization,
+  and dedupe;
+- fail-closed provenance plus stricter validation hooks;
+- a three-peer gap/catch-up case proving targeted baselines do not break an
+  unaffected peer's revision stream;
+- opaque late-definition replay;
+- interest filtering, state byte caps, and token-bucket throttling;
+- predicted-command rollback on signed rejection;
+- interpolated presentation; and
+- transport, timer, authority-signal, and queue teardown.
+
+Full runtime integration additionally requires two isolated profiles, late join,
+reconnect, ownership transfer, module reload twice, dependency reload, and
+bandwidth/profiler observation for every subsystem that opts in.

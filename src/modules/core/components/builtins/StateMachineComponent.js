@@ -420,6 +420,20 @@ export function createStateMachineComponentDefinition() {
             'set-variable': action('Set variable', 'setVariable'),
             trigger: action('Run a named transition', 'trigger')
         },
+        // State transitions can execute arbitrary authored action chains. Keep
+        // them local until commands have a durable layer-authority handoff and
+        // permission proof instead of inferring trust from peer connectivity.
+        replication: {
+            runtime: 'local-only',
+            fields: { '*': 'authored-configuration' },
+            commands: {
+                'set-state': 'local-only',
+                toggle: 'local-only',
+                reset: 'local-only',
+                'set-variable': 'local-only',
+                trigger: 'local-only'
+            }
+        },
         validate: validateStateMachine,
         createRuntime: (context) => new StateMachineComponentRuntime(context)
     };

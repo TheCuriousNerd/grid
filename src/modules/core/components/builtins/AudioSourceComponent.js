@@ -17,9 +17,13 @@ export class AudioSourceComponentRuntime {
         this.volumeGizmo = null;
         this.updatePriority = 110;
         this._gizmoPosition = new THREE.Vector3();
+        this.spatialPolicyDisposer = null;
+        this.spatialPolicyTask = null;
+        this.fadeTimer = null;
     }
 
     async start() {
+        this._bindSpatialPolicy();
         const component = this.context.getComponent();
         this._updateVolumeGizmo(component);
         if (!component.properties.asset) {
@@ -27,6 +31,37 @@ export class AudioSourceComponentRuntime {
             return;
         }
         if (component.properties.autoplay) await this.play();
+    }
+
+    _audioModule() {
+        return this.context.grid?.modules?.get?.('core.audio') || null;
+    }
+
+    _shouldUseSpatialAudio(component = this.context.getComponent()) {
+        return component?.properties?.spatial !== false
+            && this.context.target?.kind === 'object'
+            && this._audioModule()?.api?.isSpatialAudioEnabled?.() !== false;
+    }
+
+    _bindSpatialPolicy() {
+        if (this.spatialPolicyDisposer) return;
+        this.spatialPolicyDisposer = this._audioModule()?.api?.onSpatialPolicyChanged?.(() => {
+            const previous = this.spatialPolicyTask || Promise.resolve();
+            const task = previous
+                .catch(() => {})
+                .then(() => this._rebuildForSpatialPolicy())
+                .catch((error) => {
+                    if (!this.destroyed) {
+                        this.context.setStatus?.('error', error?.message || String(error));
+                        console.warn('[Audio Source] Spatial-policy rebuild failed:', error);
+                    }
+                })
+                .finally(() => {
+                    if (this.spatialPolicyTask === task) this.spatialPolicyTask = null;
+                });
+            this.spatialPolicyTask = task;
+            return task;
+        }) || null;
     }
 
     async _ensureMedia() {
@@ -58,7 +93,9 @@ export class AudioSourceComponentRuntime {
         let revokeUrl = false;
         let element = null;
         let node = null;
-        const spatial = component.properties.spatial !== false && this.context.target.kind === 'object';
+        let mixerHandle = null;
+        const audio = this._audioModule();
+        const spatial = this._shouldUseSpatialAudio(component);
         try {
             url = files?.api?.getBlobUrl?.(asset.hash) || null;
             if (!url) {
@@ -71,7 +108,7 @@ export class AudioSourceComponentRuntime {
             element.preload = 'auto';
             element.playsInline = true;
 
-            const listener = this.context.grid.modules.get('core.audio')?.api?.getListener?.();
+            const listener = audio?.api?.getListener?.();
             if (listener) {
                 node = spatial ? new THREE.PositionalAudio(listener) : new THREE.Audio(listener);
                 node.setMediaElementSource(element);
@@ -82,6 +119,27 @@ export class AudioSourceComponentRuntime {
                     node.setRolloffFactor(Number.isFinite(rolloff) ? Math.max(0, rolloff) : 1);
                     this.context.object?.mesh?.add?.(node);
                 }
+                if (audio?.api?.registerSource) {
+                    mixerHandle = audio.api.registerSource({
+                        id: `component:${component.id}`,
+                        node: node.gain,
+                        transport: element,
+                        bus: component.properties.bus,
+                        priority: component.properties.priority,
+                        gain: Number(component.properties.volume) || 0,
+                        spatial,
+                        occlusion: component.properties.occlusion !== false,
+                        occludedGain: component.properties.occludedGain,
+                        position: () => {
+                            const position = new THREE.Vector3();
+                            if (spatial && this.context.object?.mesh?.getWorldPosition) {
+                                this.context.object.mesh.getWorldPosition(position);
+                            }
+                            return position;
+                        },
+                        active: false
+                    });
+                }
             }
         } catch (error) {
             try { element?.pause?.(); } catch { /* setup already failed */ }
@@ -90,6 +148,7 @@ export class AudioSourceComponentRuntime {
             try { node?.disconnect?.(); } catch { /* not connected */ }
             try { node?.gain?.disconnect?.(); } catch { /* not connected */ }
             node?.removeFromParent?.();
+            mixerHandle?.destroy?.();
             if (revokeUrl) URL.revokeObjectURL(url);
             this.context.releaseAsset(referenceId);
             throw error;
@@ -102,14 +161,28 @@ export class AudioSourceComponentRuntime {
             try { node?.disconnect?.(); } catch { /* not connected */ }
             try { node?.gain?.disconnect?.(); } catch { /* not connected */ }
             node?.removeFromParent?.();
+            mixerHandle?.destroy?.();
             if (revokeUrl) URL.revokeObjectURL(url);
             this.context.releaseAsset(referenceId);
             return null;
         }
 
-        this.media = { element, node, url, revokeUrl, spatial, referenceId, generation };
+        const media = {
+            element, node, mixerHandle, url, revokeUrl, spatial, referenceId, generation
+        };
+        media.onEnded = () => this._handleMediaEnded(media);
+        element.addEventListener?.('ended', media.onEnded);
+        this.media = media;
         this._applySettings();
         return this.media;
+    }
+
+    _handleMediaEnded(media) {
+        if (this.destroyed || !media || this.media !== media) return false;
+        // Native media completion does not pass through pause()/stop(). Clear
+        // the mixer's requested bit immediately so finished one-shots cannot
+        // retain or steal a bounded voice.
+        return media.mixerHandle?.stop?.({ fade: 0 }) || false;
     }
 
     _applySettings() {
@@ -118,7 +191,14 @@ export class AudioSourceComponentRuntime {
         const volume = Math.max(0, Number(component.properties.volume) || 0);
         this.media.element.loop = component.properties.loop === true;
         if (this.media.node) {
-            this.media.node.setVolume(volume);
+            this.media.node.setVolume(this.media.mixerHandle ? 1 : volume);
+            this.media.mixerHandle?.update?.({
+                gain: volume,
+                bus: component.properties.bus,
+                priority: component.properties.priority,
+                spatial: this.media.spatial,
+                active: !this.media.element.paused && !this.media.element.ended
+            });
             if (this.media.spatial) {
                 this.media.node.setRefDistance(Math.max(0.01,
                     Number(component.properties.referenceDistance) || 1));
@@ -140,7 +220,7 @@ export class AudioSourceComponentRuntime {
         const properties = component?.properties || {};
         if (this.destroyed
             || (properties.showVolume !== true && this.context.isEditorFocused?.() !== true)
-            || properties.spatial === false
+            || !this._shouldUseSpatialAudio(component)
             || this.context.target?.kind !== 'object'
             || !this.context.object?.mesh?.add) return;
         const componentId = component?.id;
@@ -186,11 +266,29 @@ export class AudioSourceComponentRuntime {
     async play() {
         const media = await this._ensureMedia();
         if (!media || this.destroyed) return false;
+        return await this._beginPlayback(media);
+    }
+
+    async _beginPlayback(media) {
+        this._clearFadeTimer();
         const audioContext = media.node?.context;
         if (audioContext?.state === 'suspended') {
             try { await audioContext.resume(); } catch { /* browser gesture policy may still deny */ }
         }
+        const component = this.context.getComponent();
+        const fadeIn = Math.max(0, Number(component?.properties?.fadeIn) || 0);
+        const volume = Math.max(0, Number(component?.properties?.volume) || 0);
+        if (media.mixerHandle && fadeIn > 0) {
+            media.mixerHandle.update({ gain: 0, active: false });
+        }
         await media.element.play();
+        if (media.mixerHandle && fadeIn > 0) {
+            media.mixerHandle.start({ invokeTransport: false });
+            media.mixerHandle.fadeTo(volume, fadeIn);
+        } else {
+            media.mixerHandle?.update?.({ gain: volume });
+            media.mixerHandle?.start?.({ invokeTransport: false });
+        }
         return true;
     }
 
@@ -199,19 +297,66 @@ export class AudioSourceComponentRuntime {
     }
 
     getEditorState() {
-        return { playback: mediaPlaybackState(this.media?.element) };
+        const state = { playback: mediaPlaybackState(this.media?.element) };
+        if (this.media?.mixerHandle) {
+            state.mixer = {
+                id: this.media.mixerHandle.id,
+                audible: this.media.mixerHandle.audible
+            };
+        }
+        return state;
     }
 
     pause() {
-        if (!this.media) return false;
-        this.media.element.pause();
-        return true;
+        return this._endPlayback({ reset: false });
     }
 
     stop() {
-        if (!this.media) return false;
-        this.media.element.pause();
-        try { this.media.element.currentTime = 0; } catch { /* metadata not ready */ }
+        return this._endPlayback({ reset: true });
+    }
+
+    _endPlayback({ reset }) {
+        const media = this.media;
+        if (!media) return false;
+        this._clearFadeTimer();
+        const fade = Math.max(0, Number(
+            this.context.getComponent?.()?.properties?.fadeOut
+        ) || 0);
+        const finish = (pause = true) => {
+            if (this.media !== media) return;
+            if (pause) {
+                try { media.element.pause(); } catch { /* already stopped */ }
+            }
+            if (reset) {
+                try { media.element.currentTime = 0; } catch { /* metadata not ready */ }
+            }
+        };
+        if (media.mixerHandle) {
+            media.mixerHandle.stop({ fade, onStopped: () => finish(false) });
+            return true;
+        }
+        if (fade > 0) {
+            const gain = media.node?.gain?.gain;
+            const time = media.node?.context?.currentTime || 0;
+            try {
+                gain?.cancelScheduledValues?.(time);
+                gain?.setValueAtTime?.(Number(gain.value) || 0, time);
+                gain?.linearRampToValueAtTime?.(0, time + fade);
+            } catch { /* non-Web-Audio fallback remains timer bounded */ }
+            this.fadeTimer = globalThis.setTimeout(() => {
+                this.fadeTimer = null;
+                finish();
+            }, fade * 1000);
+        } else {
+            finish();
+        }
+        return true;
+    }
+
+    _clearFadeTimer() {
+        if (this.fadeTimer === null) return false;
+        globalThis.clearTimeout(this.fadeTimer);
+        this.fadeTimer = null;
         return true;
     }
 
@@ -240,12 +385,29 @@ export class AudioSourceComponentRuntime {
         }
     }
 
+    async _rebuildForSpatialPolicy() {
+        this._updateVolumeGizmo();
+        const media = this.media;
+        if (!media || media.spatial === this._shouldUseSpatialAudio()) return false;
+        const wasPlaying = !media.element.paused && !media.element.ended;
+        const currentTime = Number(media.element.currentTime) || 0;
+        await this._disposeMedia();
+        if (this.destroyed) return false;
+        const replacement = await this._ensureMedia();
+        if (!replacement || this.destroyed) return false;
+        try { replacement.element.currentTime = currentTime; } catch { /* metadata may not be ready */ }
+        if (wasPlaying) await this._beginPlayback(replacement);
+        return true;
+    }
+
     async _disposeMedia() {
+        this._clearFadeTimer();
         this.mediaGeneration++;
         const pending = this.mediaPending;
         this.mediaPending = null;
         const dispose = (media) => {
             if (!media) return;
+            media.element.removeEventListener?.('ended', media.onEnded);
             try { media.element.pause(); } catch { /* already stopped */ }
             media.element.removeAttribute('src');
             media.element.load?.();
@@ -254,6 +416,7 @@ export class AudioSourceComponentRuntime {
             // the gain node wired to the shared listener. Detach that final
             // Web Audio edge so rebuild/removal cannot leak live nodes.
             try { media.node?.gain?.disconnect?.(); } catch { /* not connected */ }
+            media.mixerHandle?.destroy?.();
             media.node?.removeFromParent?.();
             if (media.revokeUrl) URL.revokeObjectURL(media.url);
             if (media.referenceId) {
@@ -277,6 +440,10 @@ export class AudioSourceComponentRuntime {
 
     async destroy() {
         this.destroyed = true;
+        this.spatialPolicyDisposer?.();
+        this.spatialPolicyDisposer = null;
+        await this.spatialPolicyTask?.catch?.(() => {});
+        this.spatialPolicyTask = null;
         disposeComponentGizmo(this.volumeGizmo);
         this.volumeGizmo = null;
         await this._disposeMedia();
@@ -292,7 +459,7 @@ export function createAudioSourceComponentDefinition() {
     });
     return {
         type: 'audio-source',
-        version: 1,
+        version: 2,
         displayName: 'Audio Source',
         description: 'Plays a content-addressed audio asset from an object or as space ambience.',
         category: 'Media',
@@ -307,7 +474,13 @@ export function createAudioSourceComponentDefinition() {
             showVolume: false,
             referenceDistance: 1,
             maxDistance: 25,
-            rolloffFactor: 1
+            rolloffFactor: 1,
+            bus: 'effects',
+            priority: 0,
+            fadeIn: 0,
+            fadeOut: 0,
+            occlusion: true,
+            occludedGain: 0.35
         },
         propertySchema: {
             asset: { type: 'asset', assetKind: 'audio', label: 'Audio asset' },
@@ -334,6 +507,53 @@ export function createAudioSourceComponentDefinition() {
             },
             rolloffFactor: {
                 type: 'number', label: 'Distance falloff', min: 0, max: 10, step: 0.1
+            },
+            bus: {
+                type: 'string', label: 'Mixer bus',
+                description: 'Routes through the active space Audio Mixer; missing buses fall back to Master.'
+            },
+            priority: {
+                type: 'number', label: 'Voice priority', min: -1000, max: 1000,
+                description: 'Higher-priority sources survive bounded voice allocation first.'
+            },
+            fadeIn: { type: 'number', label: 'Fade in seconds', min: 0, max: 60, step: 0.05 },
+            fadeOut: { type: 'number', label: 'Fade out seconds', min: 0, max: 60, step: 0.05 },
+            occlusion: {
+                type: 'boolean', label: 'Query-based occlusion',
+                description: 'Uses bounded Tier 10 segment queries and respects each user’s local audio accessibility settings.'
+            },
+            occludedGain: {
+                type: 'number', label: 'Occluded volume', min: 0, max: 1, step: 0.01,
+                visibleWhen: { property: 'occlusion', equals: true }
+            }
+        },
+        migrations: {
+            1(component) {
+                return {
+                    ...component,
+                    version: 2,
+                    enabled: component.enabled !== false,
+                    properties: {
+                        ...(component.properties || {}),
+                        bus: 'effects',
+                        priority: 0,
+                        fadeIn: 0,
+                        fadeOut: 0,
+                        occlusion: true,
+                        occludedGain: 0.35
+                    }
+                };
+            }
+        },
+        replication: {
+            runtime: 'local-only',
+            fields: { '*': 'authored-configuration' },
+            commands: {
+                play: 'local-only',
+                pause: 'local-only',
+                stop: 'local-only',
+                toggle: 'local-only',
+                seek: 'local-only'
             }
         },
         actions: {

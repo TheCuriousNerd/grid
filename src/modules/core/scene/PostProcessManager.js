@@ -3,6 +3,8 @@ import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
 import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
 import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+import { Pass, FullScreenQuad } from 'three/addons/postprocessing/Pass.js';
+import { CopyShader } from 'three/addons/shaders/CopyShader.js';
 
 export const MAX_CUSTOM_FRAGMENT_BODY_BYTES = 16 * 1024;
 
@@ -14,6 +16,12 @@ export const CAMERA_EFFECT_PRESETS = Object.freeze([
     Object.freeze({ value: 'pixelate', label: 'Pixelate' }),
     Object.freeze({ value: 'scanlines', label: 'Scanlines' }),
     Object.freeze({ value: 'chromatic-aberration', label: 'Chromatic Aberration' }),
+    Object.freeze({ value: 'outline', label: 'Depth / Normal Outline' }),
+    Object.freeze({ value: 'depth-fog', label: 'Depth Fog' }),
+    Object.freeze({ value: 'depth-of-field', label: 'Depth of Field' }),
+    Object.freeze({ value: 'motion-blur', label: 'Motion Blur' }),
+    Object.freeze({ value: 'ssao', label: 'Ambient Occlusion' }),
+    Object.freeze({ value: 'bloom', label: 'HDR Bloom' }),
     Object.freeze({ value: 'custom', label: 'Custom GLSL' })
 ]);
 
@@ -64,8 +72,351 @@ const PRESET_FRAGMENT_BODIES = Object.freeze({
         vec2 gridOffset = vec2(0.006, 0.0);
         color.r = texture2D(tDiffuse, clamp(uv + gridOffset, vec2(0.0), vec2(1.0))).r;
         color.b = texture2D(tDiffuse, clamp(uv - gridOffset, vec2(0.0), vec2(1.0))).b;
+    `,
+    outline: /* glsl */`
+        vec2 gridTexel = 1.0 / max(uResolution, vec2(1.0));
+        float gridCenterDepth = gridReadDepth(uv);
+        float gridDepthEdge = 0.0;
+        gridDepthEdge += abs(gridCenterDepth - gridReadDepth(uv + vec2(gridTexel.x, 0.0)));
+        gridDepthEdge += abs(gridCenterDepth - gridReadDepth(uv + vec2(0.0, gridTexel.y)));
+        vec3 gridCenterNormal = gridReadNormal(uv);
+        float gridNormalEdge = 1.0 - dot(gridCenterNormal, gridReadNormal(uv + gridTexel));
+        float gridEdge = smoothstep(uEffectParams.x, max(uEffectParams.x + 0.0001, uEffectParams.y),
+            gridDepthEdge + max(0.0, gridNormalEdge) * 0.2);
+        color.rgb = mix(color.rgb, uEffectColor, gridEdge);
+    `,
+    'depth-fog': /* glsl */`
+        float gridDepth = gridLinearDepth(gridReadDepth(uv));
+        float gridFog = smoothstep(uEffectParams.x, max(uEffectParams.x + 0.0001, uEffectParams.y), gridDepth);
+        color.rgb = mix(color.rgb, uEffectColor, gridFog);
+    `,
+    'depth-of-field': /* glsl */`
+        vec2 gridTexel = 1.0 / max(uResolution, vec2(1.0));
+        float gridDepth = gridLinearDepth(gridReadDepth(uv));
+        float gridBlur = clamp(abs(gridDepth - uEffectParams.x) * uEffectParams.y, 0.0, 1.0);
+        vec2 gridRadius = gridTexel * mix(0.0, max(1.0, uEffectParams.z), gridBlur);
+        color = (color
+            + texture2D(tDiffuse, clamp(uv + vec2(gridRadius.x, 0.0), vec2(0.0), vec2(1.0)))
+            + texture2D(tDiffuse, clamp(uv - vec2(gridRadius.x, 0.0), vec2(0.0), vec2(1.0)))
+            + texture2D(tDiffuse, clamp(uv + vec2(0.0, gridRadius.y), vec2(0.0), vec2(1.0)))
+            + texture2D(tDiffuse, clamp(uv - vec2(0.0, gridRadius.y), vec2(0.0), vec2(1.0)))) / 5.0;
+    `,
+    'motion-blur': /* glsl */`
+        vec2 gridVelocity = gridReadMotion(uv) * max(0.0, uEffectParams.x);
+        color = (texture2D(tDiffuse, clamp(uv - gridVelocity, vec2(0.0), vec2(1.0)))
+            + color * 2.0
+            + texture2D(tDiffuse, clamp(uv + gridVelocity, vec2(0.0), vec2(1.0)))) / 4.0;
+    `,
+    ssao: /* glsl */`
+        vec2 gridTexel = 1.0 / max(uResolution, vec2(1.0));
+        float gridDepth = gridReadDepth(uv);
+        float gridOcclusion = 0.0;
+        gridOcclusion += step(gridDepth + uEffectParams.x, gridReadDepth(uv + vec2(gridTexel.x, 0.0)));
+        gridOcclusion += step(gridDepth + uEffectParams.x, gridReadDepth(uv - vec2(gridTexel.x, 0.0)));
+        gridOcclusion += step(gridDepth + uEffectParams.x, gridReadDepth(uv + vec2(0.0, gridTexel.y)));
+        gridOcclusion += step(gridDepth + uEffectParams.x, gridReadDepth(uv - vec2(0.0, gridTexel.y)));
+        color.rgb *= 1.0 - (gridOcclusion / 4.0) * clamp(uEffectParams.y, 0.0, 1.0);
+    `,
+    bloom: /* glsl */`
+        vec2 gridTexel = 1.0 / max(uResolution, vec2(1.0));
+        vec4 gridBloom = vec4(0.0);
+        gridBloom += texture2D(tDiffuse, clamp(uv + vec2(gridTexel.x, 0.0), vec2(0.0), vec2(1.0)));
+        gridBloom += texture2D(tDiffuse, clamp(uv - vec2(gridTexel.x, 0.0), vec2(0.0), vec2(1.0)));
+        gridBloom += texture2D(tDiffuse, clamp(uv + vec2(0.0, gridTexel.y), vec2(0.0), vec2(1.0)));
+        gridBloom += texture2D(tDiffuse, clamp(uv - vec2(0.0, gridTexel.y), vec2(0.0), vec2(1.0)));
+        gridBloom *= 0.25;
+        float gridLuma = max(max(gridBloom.r, gridBloom.g), gridBloom.b);
+        color.rgb += gridBloom.rgb * smoothstep(uEffectParams.x, uEffectParams.x + 0.25, gridLuma)
+            * max(0.0, uEffectParams.y);
     `
 });
+
+const EFFECT_INPUT_DEFAULTS = Object.freeze({
+    outline: ['depth', 'normal'],
+    'depth-fog': ['depth'],
+    'depth-of-field': ['depth'],
+    'motion-blur': ['motion'],
+    ssao: ['depth', 'normal']
+});
+
+const EFFECT_PARAMETER_DEFAULTS = Object.freeze({
+    outline: [0.002, 0.02, 0, 0],
+    'depth-fog': [5, 100, 0, 0],
+    'depth-of-field': [10, 0.08, 4, 0],
+    'motion-blur': [1, 0, 0, 0],
+    ssao: [0.001, 0.5, 0, 0],
+    bloom: [1, 0.8, 0, 0]
+});
+
+/** ShaderPass-compatible pass that really renders at the authored scale. */
+export class ResolutionScaledShaderPass extends Pass {
+    constructor(shader) {
+        super();
+        this.uniforms = THREE.UniformsUtils.clone(shader.uniforms || {});
+        this.material = new THREE.ShaderMaterial({
+            name: shader.name || 'GridResolutionScaledShaderPass',
+            defines: { ...(shader.defines || {}) },
+            uniforms: this.uniforms,
+            vertexShader: shader.vertexShader,
+            fragmentShader: shader.fragmentShader,
+            depthTest: false,
+            depthWrite: false
+        });
+        this.fsQuad = new FullScreenQuad(this.material);
+        this.copyUniforms = THREE.UniformsUtils.clone(CopyShader.uniforms);
+        this.copyMaterial = new THREE.ShaderMaterial({
+            name: 'GridResolutionScaleCopy',
+            uniforms: this.copyUniforms,
+            vertexShader: CopyShader.vertexShader,
+            fragmentShader: CopyShader.fragmentShader,
+            depthTest: false,
+            depthWrite: false
+        });
+        this.copyQuad = new FullScreenQuad(this.copyMaterial);
+        this.scale = 1;
+        this.width = 1;
+        this.height = 1;
+        this.target = null;
+    }
+
+    setResolutionScale(value) {
+        this.scale = THREE.MathUtils.clamp(Number(value) || 1, 0.25, 1);
+        this._resizeTarget();
+    }
+
+    setSize(width, height) {
+        this.width = Math.max(1, Math.round(Number(width) || 1));
+        this.height = Math.max(1, Math.round(Number(height) || 1));
+        this._resizeTarget();
+    }
+
+    _resizeTarget() {
+        if (this.scale >= 0.999) {
+            this.target?.dispose?.();
+            this.target = null;
+            return;
+        }
+        const width = Math.max(1, Math.round(this.width * this.scale));
+        const height = Math.max(1, Math.round(this.height * this.scale));
+        if (!this.target) {
+            this.target = new THREE.WebGLRenderTarget(width, height, {
+                minFilter: THREE.LinearFilter,
+                magFilter: THREE.LinearFilter,
+                type: THREE.HalfFloatType,
+                depthBuffer: false
+            });
+        } else this.target.setSize(width, height);
+    }
+
+    render(renderer, writeBuffer, readBuffer) {
+        if (this.uniforms.tDiffuse) this.uniforms.tDiffuse.value = readBuffer.texture;
+        const destination = this.renderToScreen ? null : writeBuffer;
+        if (!this.target) {
+            renderer.setRenderTarget(destination);
+            if (this.clear) renderer.clear(renderer.autoClearColor, renderer.autoClearDepth, renderer.autoClearStencil);
+            this.fsQuad.render(renderer);
+            return;
+        }
+        renderer.setRenderTarget(this.target);
+        renderer.clear?.();
+        this.fsQuad.render(renderer);
+        this.copyUniforms.tDiffuse.value = this.target.texture;
+        renderer.setRenderTarget(destination);
+        if (this.clear) renderer.clear(renderer.autoClearColor, renderer.autoClearDepth, renderer.autoClearStencil);
+        this.copyQuad.render(renderer);
+    }
+
+    dispose() {
+        this.target?.dispose?.();
+        this.material.dispose();
+        this.copyMaterial.dispose();
+        this.fsQuad.dispose();
+        this.copyQuad.dispose();
+    }
+}
+
+function dataTexture(bytes, name) {
+    const texture = new THREE.DataTexture(
+        new Uint8Array(bytes),
+        1,
+        1,
+        THREE.RGBAFormat,
+        THREE.UnsignedByteType
+    );
+    texture.name = name;
+    texture.needsUpdate = true;
+    return texture;
+}
+
+/** Renderer-owned bounded depth/normal/camera-motion inputs for scene-aware passes. */
+export class PostProcessInputManager {
+    constructor(renderer, scene, camera, options = {}) {
+        this.renderer = renderer;
+        this.scene = scene;
+        this.camera = camera;
+        this.width = Math.max(1, Math.round(Number(options.width) || 1));
+        this.height = Math.max(1, Math.round(Number(options.height) || 1));
+        this.pixelRatio = Math.max(0.1, Number(options.pixelRatio) || 1);
+        this.scale = 1;
+        this.requirements = new Set();
+        this.targets = new Map();
+        this.failures = new Map();
+        this.depthMaterial = new THREE.MeshDepthMaterial({
+            depthPacking: THREE.RGBADepthPacking,
+            blending: THREE.NoBlending
+        });
+        this.normalMaterial = new THREE.MeshNormalMaterial({ blending: THREE.NoBlending });
+        this.motionMaterial = new THREE.ShaderMaterial({
+            name: 'GridCameraMotionInput',
+            uniforms: { uPreviousViewProjection: { value: new THREE.Matrix4() } },
+            vertexShader: `
+                uniform mat4 uPreviousViewProjection;
+                varying vec4 vGridCurrentClip;
+                varying vec4 vGridPreviousClip;
+                void main() {
+                    vec4 world = modelMatrix * vec4(position, 1.0);
+                    vGridCurrentClip = projectionMatrix * viewMatrix * world;
+                    vGridPreviousClip = uPreviousViewProjection * world;
+                    gl_Position = vGridCurrentClip;
+                }
+            `,
+            fragmentShader: `
+                varying vec4 vGridCurrentClip;
+                varying vec4 vGridPreviousClip;
+                void main() {
+                    vec2 currentNdc = vGridCurrentClip.xy / max(0.00001, vGridCurrentClip.w);
+                    vec2 previousNdc = vGridPreviousClip.xy / max(0.00001, vGridPreviousClip.w);
+                    vec2 velocity = clamp((currentNdc - previousNdc) * 0.5, vec2(-0.5), vec2(0.5));
+                    gl_FragColor = vec4(velocity + 0.5, 0.0, 1.0);
+                }
+            `,
+            depthTest: true,
+            depthWrite: true,
+            blending: THREE.NoBlending
+        });
+        this.previousViewProjection = new THREE.Matrix4();
+        this.hasPreviousViewProjection = false;
+        this.fallbacks = {
+            depth: dataTexture([255, 255, 255, 255], 'GridFarDepthFallback'),
+            normal: dataTexture([128, 128, 255, 255], 'GridNormalFallback'),
+            motion: dataTexture([128, 128, 0, 255], 'GridMotionFallback')
+        };
+    }
+
+    setCamera(camera) {
+        if (camera?.isCamera || camera?.projectionMatrix) this.camera = camera;
+    }
+
+    setRequirements(requirements = [], scale = 1) {
+        const next = new Set((Array.isArray(requirements) ? requirements : [])
+            .filter((input) => ['depth', 'normal', 'motion'].includes(input)));
+        this.scale = THREE.MathUtils.clamp(Number(scale) || 1, 0.25, 1);
+        for (const [name, target] of [...this.targets]) {
+            if (next.has(name)) continue;
+            target.dispose();
+            this.targets.delete(name);
+        }
+        this.requirements = next;
+        for (const name of next) this._ensureTarget(name);
+        this._resizeTargets();
+    }
+
+    _ensureTarget(name) {
+        if (this.targets.has(name)) return this.targets.get(name);
+        const target = new THREE.WebGLRenderTarget(1, 1, {
+            format: THREE.RGBAFormat,
+            type: name === 'depth' ? THREE.UnsignedByteType : THREE.HalfFloatType,
+            minFilter: THREE.NearestFilter,
+            magFilter: THREE.NearestFilter,
+            depthBuffer: true,
+            stencilBuffer: false
+        });
+        target.texture.name = `GridPostProcess${name[0].toUpperCase()}${name.slice(1)}`;
+        this.targets.set(name, target);
+        return target;
+    }
+
+    setSize(width, height, pixelRatio = this.pixelRatio) {
+        this.width = Math.max(1, Math.round(Number(width) || 1));
+        this.height = Math.max(1, Math.round(Number(height) || 1));
+        this.pixelRatio = Math.max(0.1, Number(pixelRatio) || 1);
+        this._resizeTargets();
+    }
+
+    _resizeTargets() {
+        const width = Math.max(1, Math.round(this.width * this.pixelRatio * this.scale));
+        const height = Math.max(1, Math.round(this.height * this.pixelRatio * this.scale));
+        for (const target of this.targets.values()) target.setSize(width, height);
+    }
+
+    render() {
+        if (!this.requirements.size || !this.renderer || !this.scene || !this.camera) return true;
+        const previousTarget = this.renderer.getRenderTarget?.() ?? null;
+        const previousOverride = this.scene.overrideMaterial;
+        const previousBackground = this.scene.background;
+        const currentViewProjection = new THREE.Matrix4();
+        this.camera.updateMatrixWorld?.();
+        currentViewProjection.multiplyMatrices(
+            this.camera.projectionMatrix,
+            this.camera.matrixWorldInverse
+        );
+        if (!this.hasPreviousViewProjection) {
+            this.previousViewProjection.copy(currentViewProjection);
+            this.hasPreviousViewProjection = true;
+        }
+        this.motionMaterial.uniforms.uPreviousViewProjection.value.copy(
+            this.previousViewProjection
+        );
+        this.scene.background = null;
+        const materials = {
+            depth: this.depthMaterial,
+            normal: this.normalMaterial,
+            motion: this.motionMaterial
+        };
+        try {
+            for (const name of this.requirements) {
+                try {
+                    this.scene.overrideMaterial = materials[name];
+                    this.renderer.setRenderTarget(this.targets.get(name));
+                    this.renderer.clear?.();
+                    this.renderer.render(this.scene, this.camera);
+                    this.failures.delete(name);
+                } catch (error) {
+                    this.failures.set(name, String(error?.message || error).slice(0, 2000));
+                }
+            }
+        } finally {
+            this.scene.overrideMaterial = previousOverride;
+            this.scene.background = previousBackground;
+            this.renderer.setRenderTarget?.(previousTarget);
+            this.previousViewProjection.copy(currentViewProjection);
+        }
+        return this.failures.size === 0;
+    }
+
+    getTexture(name) {
+        return this.targets.get(name)?.texture || this.fallbacks[name] || null;
+    }
+
+    getDiagnostics() {
+        return {
+            requirements: [...this.requirements],
+            scale: this.scale,
+            failures: Object.fromEntries(this.failures)
+        };
+    }
+
+    destroy() {
+        for (const target of this.targets.values()) target.dispose();
+        this.targets.clear();
+        this.depthMaterial.dispose();
+        this.normalMaterial.dispose();
+        this.motionMaterial.dispose();
+        for (const texture of Object.values(this.fallbacks)) texture.dispose();
+        this.requirements.clear();
+        this.failures.clear();
+    }
+}
 
 export function utf8ByteLength(value) {
     const text = String(value ?? '');
@@ -161,6 +512,9 @@ export function buildCameraEffectFragmentShader(config = {}) {
         : PRESET_FRAGMENT_BODIES[normalized.preset] || '';
     return /* glsl */`
         uniform sampler2D tDiffuse;
+        uniform sampler2D tGridDepth;
+        uniform sampler2D tGridNormal;
+        uniform sampler2D tGridMotion;
         uniform float uTime;
         uniform float uDeltaTime;
         uniform float uFrame;
@@ -168,8 +522,38 @@ export function buildCameraEffectFragmentShader(config = {}) {
         uniform float uCameraNear;
         uniform float uCameraFar;
         uniform float uIntensity;
+        uniform vec4 uEffectParams;
+        uniform vec3 uEffectColor;
 
         varying vec2 vUv;
+
+        float gridUnpackDepth(vec4 value) {
+            const vec4 bitShift = vec4(
+                1.0 / (256.0 * 256.0 * 256.0),
+                1.0 / (256.0 * 256.0),
+                1.0 / 256.0,
+                1.0
+            );
+            return dot(value, bitShift);
+        }
+
+        float gridReadDepth(vec2 uv) {
+            return gridUnpackDepth(texture2D(tGridDepth, clamp(uv, vec2(0.0), vec2(1.0))));
+        }
+
+        float gridLinearDepth(float depth) {
+            float viewZ = (uCameraNear * uCameraFar)
+                / ((uCameraFar - uCameraNear) * depth - uCameraFar);
+            return max(0.0, -viewZ);
+        }
+
+        vec3 gridReadNormal(vec2 uv) {
+            return normalize(texture2D(tGridNormal, clamp(uv, vec2(0.0), vec2(1.0))).xyz * 2.0 - 1.0);
+        }
+
+        vec2 gridReadMotion(vec2 uv) {
+            return texture2D(tGridMotion, clamp(uv, vec2(0.0), vec2(1.0))).xy * 2.0 - 1.0;
+        }
 
         void main() {
             vec2 uv = clamp(vUv, vec2(0.0), vec2(1.0));
@@ -185,6 +569,92 @@ export function buildCameraEffectFragmentShader(config = {}) {
             );
         }
     `;
+}
+
+function effectInputs(effect, authored = []) {
+    return [...new Set([
+        ...(EFFECT_INPUT_DEFAULTS[effect] || []),
+        ...(Array.isArray(authored) ? authored : [])
+    ].filter((input) => ['color', 'depth', 'normal', 'motion'].includes(input)))];
+}
+
+function effectParameterVector(effect, parameters = {}) {
+    if (Array.isArray(parameters)) {
+        return new THREE.Vector4(...Array.from({ length: 4 }, (_, index) => {
+            const number = Number(parameters[index]);
+            return Number.isFinite(number) ? number : EFFECT_PARAMETER_DEFAULTS[effect]?.[index] || 0;
+        }));
+    }
+    const defaults = EFFECT_PARAMETER_DEFAULTS[effect] || [0, 0, 0, 0];
+    const names = {
+        outline: ['threshold', 'softness', 'unused2', 'unused3'],
+        'depth-fog': ['near', 'far', 'unused2', 'unused3'],
+        'depth-of-field': ['focusDistance', 'blurScale', 'radius', 'unused3'],
+        'motion-blur': ['strength', 'unused1', 'unused2', 'unused3'],
+        ssao: ['bias', 'strength', 'radius', 'unused3'],
+        bloom: ['threshold', 'strength', 'radius', 'unused3']
+    }[effect] || ['x', 'y', 'z', 'w'];
+    return new THREE.Vector4(...names.map((name, index) => {
+        const number = Number(parameters?.[name] ?? parameters?.[index]);
+        return Number.isFinite(number) ? number : defaults[index] || 0;
+    }));
+}
+
+function effectColor(value, fallback = '#000000') {
+    try { return new THREE.Color(typeof value === 'string' ? value : fallback); }
+    catch { return new THREE.Color(fallback); }
+}
+
+function fusePostProcessConfigs(configs = []) {
+    const output = [];
+    for (let index = 0; index < configs.length;) {
+        const first = configs[index];
+        const group = first.fusionGroup;
+        if (!group || first.inputs?.some((input) => input !== 'color')
+            || first.preset === 'custom') {
+            output.push(first);
+            index++;
+            continue;
+        }
+        const members = [];
+        while (index < configs.length) {
+            const candidate = configs[index];
+            if (candidate.fusionGroup !== group
+                || candidate.resolutionScale !== first.resolutionScale
+                || candidate.placement !== first.placement
+                || candidate.inputs?.some((input) => input !== 'color')
+                || candidate.preset === 'custom') break;
+            members.push(candidate);
+            index++;
+        }
+        if (members.length < 2) {
+            output.push(first);
+            continue;
+        }
+        const fragmentBody = members.map((member, memberIndex) => {
+            const body = PRESET_FRAGMENT_BODIES[member.preset] || '';
+            return `
+                vec4 gridFusedOriginal${memberIndex} = color;
+                {
+                    ${body}
+                }
+                color = mix(gridFusedOriginal${memberIndex}, color, ${member.intensity.toFixed(8)});
+            `;
+        }).join('\n');
+        output.push({
+            ...first,
+            id: `fused:${group}`.slice(0, 128),
+            preset: 'custom',
+            fragmentBody,
+            intensity: 1,
+            trustedFused: true,
+            fusedIds: members.map((member) => member.id),
+            inputs: [],
+            parameters: new THREE.Vector4(),
+            color: new THREE.Color('#000000')
+        });
+    }
+    return output;
 }
 
 function shaderErrorText(gl, program, vertexShader, fragmentShader) {
@@ -225,6 +695,10 @@ export class PostProcessManager {
         this.composer = null;
         this.renderPass = null;
         this.effectPass = null;
+        this.effectPasses = [];
+        this._pipelineConfigs = [];
+        this.stackConfigs = null;
+        this.stackFailures = [];
         this.outputPass = null;
         this.lastError = '';
         this.elapsedTime = 0;
@@ -233,12 +707,25 @@ export class PostProcessManager {
         this.height = Math.max(1, Math.round(Number(options.height) || 1));
         this.pixelRatio = Math.max(0.1, Number(options.pixelRatio) || 1);
         this._validateNextRender = false;
+        this.inputManager = new PostProcessInputManager(renderer, scene, camera, {
+            width: this.width,
+            height: this.height,
+            pixelRatio: this.pixelRatio
+        });
         this._classes = {
             EffectComposer: options.classes?.EffectComposer || EffectComposer,
             RenderPass: options.classes?.RenderPass || RenderPass,
-            ShaderPass: options.classes?.ShaderPass || ShaderPass,
+            ShaderPass: options.classes?.ShaderPass || ResolutionScaledShaderPass || ShaderPass,
             OutputPass: options.classes?.OutputPass || OutputPass
         };
+    }
+
+    setCamera(camera) {
+        if (this.destroyed || !camera?.isCamera) return false;
+        this.camera = camera;
+        if (this.renderPass) this.renderPass.camera = camera;
+        this.inputManager?.setCamera?.(camera);
+        return true;
     }
 
     apply(ownerToken, value = {}, options = {}) {
@@ -266,6 +753,7 @@ export class PostProcessManager {
         this._disposePipeline();
         this.ownerToken = ownerToken;
         this.config = config;
+        this.stackConfigs = null;
         this.statusHandler = typeof options.onStatus === 'function' ? options.onStatus : null;
         this.lastError = '';
         this.elapsedTime = 0;
@@ -286,12 +774,77 @@ export class PostProcessManager {
         return this._createPipeline();
     }
 
+    applyStack(ownerToken, rawPasses = [], options = {}) {
+        if (this.destroyed || ownerToken === null || ownerToken === undefined) return false;
+        const failures = [];
+        const configs = [];
+        const authoredPasses = Array.isArray(rawPasses) ? rawPasses : [];
+        if (authoredPasses.length > 16) {
+            failures.push({
+                id: '@stack',
+                error: `Post-process stacks support at most 16 passes; ${authoredPasses.length - 16} were ignored`
+            });
+        }
+        for (const [index, raw] of authoredPasses.slice(0, 16).entries()) {
+            if (raw?.enabled === false) continue;
+            try {
+                const config = normalizeCameraEffectConfig({
+                    preset: raw?.preset || raw?.effect || 'none',
+                    intensity: raw?.intensity ?? raw?.parameters?.intensity ?? 1,
+                    fragmentBody: raw?.fragmentBody || raw?.parameters?.fragmentBody || ''
+                });
+                if (config.active) configs.push({
+                    ...config,
+                    id: String(raw?.id || `pass-${index}`).slice(0, 128),
+                    order: Number.isFinite(Number(raw?.order)) ? Number(raw.order) : index,
+                    resolutionScale: Math.min(1, Math.max(0.25,
+                        Number(raw?.resolutionScale) || 1)),
+                    inputs: effectInputs(config.preset, raw?.inputs),
+                    parameters: effectParameterVector(config.preset, raw?.parameters),
+                    color: effectColor(raw?.parameters?.color || raw?.color,
+                        config.preset === 'depth-fog' ? '#7f8fa6' : '#000000'),
+                    fusionGroup: String(raw?.fusionGroup || '').trim().slice(0, 64),
+                    placement: raw?.placement === 'post-tone-map'
+                        ? 'post-tone-map' : 'pre-tone-map'
+                });
+            } catch (error) {
+                failures.push({
+                    id: String(raw?.id || `pass-${index}`),
+                    error: String(error?.message || error).slice(0, MAX_SHADER_ERROR_MESSAGE)
+                });
+            }
+        }
+        configs.sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+        const compiledConfigs = fusePostProcessConfigs(configs);
+        this._disposePipeline();
+        this.ownerToken = ownerToken;
+        this.config = compiledConfigs[0] || null;
+        this.stackConfigs = compiledConfigs;
+        this.stackFailures = failures;
+        this.statusHandler = typeof options.onStatus === 'function' ? options.onStatus : null;
+        this.lastError = failures.map((failure) => `${failure.id}: ${failure.error}`).join('; ');
+        this.elapsedTime = 0;
+        this.frame = 0;
+        if (!this.enabled || !compiledConfigs.length) {
+            this._notifyStatus(failures.length ? 'warning' : 'ready', this.lastError);
+            return true;
+        }
+        if (compiledConfigs.some((config) => config.preset === 'custom'
+            && config.trustedFused !== true) && !this.allowCustomShaders) {
+            this._notifyStatus('warning', CUSTOM_CAMERA_SHADER_DISABLED_MESSAGE);
+            return true;
+        }
+        return this._createPipeline();
+    }
+
     reset(ownerToken) {
         if (this.destroyed || ownerToken === null || ownerToken === undefined
             || this.ownerToken !== ownerToken) return false;
         this._disposePipeline();
         this.ownerToken = null;
         this.config = null;
+        this.stackConfigs = null;
+        this.stackFailures = [];
         this.statusHandler = null;
         this.lastError = '';
         this.elapsedTime = 0;
@@ -309,7 +862,7 @@ export class PostProcessManager {
             this._notifyStatus('ready', 'Space camera effects are disabled in your settings');
         } else if (this._isCustomShaderBlocked()) {
             this._notifyStatus('warning', CUSTOM_CAMERA_SHADER_DISABLED_MESSAGE);
-        } else if (this.config?.active) {
+        } else if (this.config?.active || this.stackConfigs?.length) {
             this._createPipeline();
         } else {
             this._notifyStatus('ready', '');
@@ -327,7 +880,12 @@ export class PostProcessManager {
         // Built-in presets are trusted, fixed source and remain independent of
         // this advanced local consent. Only a currently authored custom pass
         // needs to be torn down or retried.
-        if (this.config?.preset !== 'custom' || !this.config.active) {
+        const usesCustom = this.stackConfigs?.some((config) =>
+            config.preset === 'custom' && config.trustedFused !== true)
+            || this.config?.preset === 'custom'
+                && this.config.active
+                && this.config.trustedFused !== true;
+        if (!usesCustom) {
             return this.allowCustomShaders;
         }
 
@@ -349,12 +907,18 @@ export class PostProcessManager {
         this.pixelRatio = Math.max(0.1, Number(pixelRatio) || 1);
         this.composer?.setPixelRatio?.(this.pixelRatio);
         this.composer?.setSize?.(this.width, this.height);
+        this.inputManager?.setSize?.(this.width, this.height, this.pixelRatio);
         this._updateUniforms(0);
     }
 
     render(deltaTime = 0) {
         if (this.destroyed || !this.renderer || !this.scene || !this.camera) return false;
-        if (!this.enabled || !this.config?.active || !this.composer || !this.effectPass) {
+        if (this.renderer.xr?.isPresenting) {
+            this.renderer.render(this.scene, this.camera);
+            return false;
+        }
+        if (!this.enabled || !(this.config?.active || this.stackConfigs?.length)
+            || !this.composer || !this.effectPasses.length) {
             this.renderer.render(this.scene, this.camera);
             return false;
         }
@@ -364,6 +928,7 @@ export class PostProcessManager {
             : 0;
         this.elapsedTime += delta;
         this.frame++;
+        this.inputManager?.render?.();
         this._updateUniforms(delta);
 
         try {
@@ -390,7 +955,11 @@ export class PostProcessManager {
             warning: this.enabled && this._isCustomShaderBlocked()
                 ? CUSTOM_CAMERA_SHADER_DISABLED_MESSAGE
                 : '',
-            error: this.lastError
+            error: this.lastError,
+            passes: this.effectPasses.length,
+            configuredPasses: this.stackConfigs?.map((config) => config.id) || null,
+            passFailures: [...(this.stackFailures || [])],
+            inputs: this.inputManager?.getDiagnostics?.() || null
         };
     }
 
@@ -398,8 +967,12 @@ export class PostProcessManager {
         if (this.destroyed) return;
         this.destroyed = true;
         this._disposePipeline();
+        this.inputManager?.destroy?.();
+        this.inputManager = null;
         this.ownerToken = null;
         this.config = null;
+        this.stackConfigs = null;
+        this.stackFailures = [];
         this.statusHandler = null;
         this.renderer = null;
         this.scene = null;
@@ -410,47 +983,92 @@ export class PostProcessManager {
         let composer = null;
         let renderPass = null;
         let effectPass = null;
+        const effectPasses = [];
         let outputPass = null;
+        let hdrTarget = null;
+        let pipelineConfigs = [];
         try {
-            const fragmentShader = buildCameraEffectFragmentShader(this.config);
-            const uniforms = {
-                tDiffuse: { value: null },
-                uTime: { value: this.elapsedTime },
-                uDeltaTime: { value: 0 },
-                uFrame: { value: this.frame },
-                uResolution: {
-                    value: new THREE.Vector2(
-                        this.width * this.pixelRatio,
-                        this.height * this.pixelRatio
-                    )
-                },
-                uCameraNear: { value: Number(this.camera?.near) || 0.1 },
-                uCameraFar: { value: Number(this.camera?.far) || 1000 },
-                uIntensity: { value: this.config.intensity }
-            };
             const Composer = this._classes.EffectComposer;
             const ScenePass = this._classes.RenderPass;
             const FullscreenPass = this._classes.ShaderPass;
             const FinalPass = this._classes.OutputPass;
-            composer = new Composer(this.renderer);
+            hdrTarget = new THREE.WebGLRenderTarget(
+                Math.max(1, Math.round(this.width * this.pixelRatio)),
+                Math.max(1, Math.round(this.height * this.pixelRatio)),
+                {
+                    type: THREE.HalfFloatType,
+                    format: THREE.RGBAFormat,
+                    colorSpace: THREE.LinearSRGBColorSpace,
+                    depthBuffer: true,
+                    stencilBuffer: false
+                }
+            );
+            composer = new Composer(this.renderer, hdrTarget);
             renderPass = new ScenePass(this.scene, this.camera);
-            effectPass = new FullscreenPass({
-                name: 'GridCameraEffect',
-                uniforms,
-                vertexShader: FULLSCREEN_VERTEX_SHADER,
-                fragmentShader
-            });
             outputPass = new FinalPass();
             composer.addPass(renderPass);
-            composer.addPass(effectPass);
+            const configured = this.stackConfigs?.length ? this.stackConfigs : [this.config];
+            const preTone = configured.filter((config) => config?.placement !== 'post-tone-map');
+            const postTone = configured.filter((config) => config?.placement === 'post-tone-map');
+            pipelineConfigs = [...preTone, ...postTone];
+            const createEffectPass = (config, index) => {
+                const fragmentShader = buildCameraEffectFragmentShader(config);
+                const uniforms = {
+                    tDiffuse: { value: null },
+                    tGridDepth: { value: this.inputManager?.getTexture?.('depth') || null },
+                    tGridNormal: { value: this.inputManager?.getTexture?.('normal') || null },
+                    tGridMotion: { value: this.inputManager?.getTexture?.('motion') || null },
+                    uTime: { value: this.elapsedTime },
+                    uDeltaTime: { value: 0 },
+                    uFrame: { value: this.frame },
+                    uResolution: {
+                        value: new THREE.Vector2(
+                            this.width * this.pixelRatio,
+                            this.height * this.pixelRatio
+                        )
+                    },
+                    uCameraNear: { value: Number(this.camera?.near) || 0.1 },
+                    uCameraFar: { value: Number(this.camera?.far) || 1000 },
+                    uIntensity: { value: config.intensity },
+                    uEffectParams: { value: config.parameters?.clone?.() || new THREE.Vector4() },
+                    uEffectColor: { value: config.color?.clone?.() || new THREE.Color('#000000') }
+                };
+                const pass = new FullscreenPass({
+                    name: `GridCameraEffect:${config.id || index}`,
+                    uniforms,
+                    vertexShader: FULLSCREEN_VERTEX_SHADER,
+                    fragmentShader
+                });
+                pass.setResolutionScale?.(config.resolutionScale);
+                pass.setSize?.(
+                    this.width * this.pixelRatio,
+                    this.height * this.pixelRatio
+                );
+                effectPasses.push(pass);
+                return pass;
+            };
+            for (const [index, config] of preTone.entries()) {
+                composer.addPass(createEffectPass(config, index));
+            }
+            effectPass = effectPasses[0] || null;
             composer.addPass(outputPass);
+            for (const [index, config] of postTone.entries()) {
+                composer.addPass(createEffectPass(config, preTone.length + index));
+            }
+            effectPass ||= effectPasses[0] || null;
             composer.setPixelRatio?.(this.pixelRatio);
             composer.setSize?.(this.width, this.height);
+            const requirements = [...new Set(pipelineConfigs.flatMap((config) => config.inputs || []))];
+            const inputScale = Math.max(0.25, ...pipelineConfigs
+                .filter((config) => config.inputs?.some((input) => input !== 'color'))
+                .map((config) => config.resolutionScale || 1));
+            this.inputManager?.setRequirements?.(requirements, inputScale);
         } catch (error) {
-            effectPass?.dispose?.();
+            for (const pass of effectPasses) pass?.dispose?.();
             outputPass?.dispose?.();
             renderPass?.dispose?.();
             composer?.dispose?.();
+            if (!composer) hdrTarget?.dispose?.();
             this._setError(error);
             return false;
         }
@@ -458,6 +1076,8 @@ export class PostProcessManager {
         this.composer = composer;
         this.renderPass = renderPass;
         this.effectPass = effectPass;
+        this.effectPasses = effectPasses;
+        this._pipelineConfigs = pipelineConfigs;
         this.outputPass = outputPass;
         this._validateNextRender = true;
         this._updateUniforms(0);
@@ -466,81 +1086,132 @@ export class PostProcessManager {
     }
 
     _renderComposer(deltaTime) {
-        this._validateEffectPass();
+        this._validateEffectPasses();
         this.composer.render(deltaTime);
     }
 
-    _validateEffectPass() {
+    _validateEffectPasses() {
         if (!this._validateNextRender) return;
         this._validateNextRender = false;
-        if (!this.renderer?.debug || typeof this.effectPass?.render !== 'function') return;
+        if (!this.renderer?.debug) return;
 
         const debug = this.renderer.debug;
         const previousHandler = debug.onShaderError;
         const previousRenderTarget = this.renderer.getRenderTarget?.() ?? null;
-        let capturedError = null;
-        const capture = (gl, program, vertexShader, fragmentShader) => {
-            capturedError ||= new Error(shaderErrorText(
-                gl, program, vertexShader, fragmentShader));
-            try { previousHandler?.(gl, program, vertexShader, fragmentShader); } catch { /* diagnostic only */ }
-        };
-        debug.onShaderError = capture;
-        try {
-            // Compile and draw only the fullscreen camera material into an
-            // offscreen composer buffer. Shader errors raised later by the
-            // scene's RenderPass therefore remain scene-material diagnostics
-            // and cannot disable a valid camera effect.
-            this.effectPass.render(
-                this.renderer,
-                this.composer.writeBuffer,
-                this.composer.readBuffer,
-                0,
-                false
-            );
-        } finally {
-            if (debug.onShaderError === capture) debug.onShaderError = previousHandler;
-            // A captured compile error is handled by render()'s direct-path
-            // fallback, which restores the screen target once. Successful
-            // validation returns to the caller's prior target immediately.
-            if (!capturedError) this.renderer.setRenderTarget?.(previousRenderTarget);
+        const errors = [];
+        for (const [index, pass] of this.effectPasses.entries()) {
+            if (typeof pass?.render !== 'function' || pass.enabled === false) continue;
+            let capturedError = null;
+            const capture = (gl, program, vertexShader, fragmentShader) => {
+                capturedError ||= new Error(shaderErrorText(
+                    gl, program, vertexShader, fragmentShader));
+                try { previousHandler?.(gl, program, vertexShader, fragmentShader); } catch { /* diagnostic only */ }
+            };
+            debug.onShaderError = capture;
+            try {
+                pass.render(
+                    this.renderer,
+                    this.composer.writeBuffer,
+                    this.composer.readBuffer,
+                    0,
+                    false
+                );
+            } catch (error) {
+                capturedError ||= error;
+            } finally {
+                if (debug.onShaderError === capture) debug.onShaderError = previousHandler;
+            }
+            if (!capturedError) {
+                this.renderer.setRenderTarget?.(previousRenderTarget);
+                continue;
+            }
+            if (index < this.effectPasses.length - 1) {
+                this.renderer.setRenderTarget?.(previousRenderTarget);
+            }
+            pass.enabled = false;
+            const config = this._pipelineConfigs?.[index]
+                || (this.stackConfigs?.length ? this.stackConfigs : [this.config])[index];
+            const failure = {
+                id: config?.id || `pass-${index}`,
+                error: String(capturedError?.message || capturedError).slice(0, MAX_SHADER_ERROR_MESSAGE)
+            };
+            this.stackFailures = [
+                ...(this.stackFailures || []).filter((item) => item.id !== failure.id),
+                failure
+            ];
+            errors.push(capturedError);
         }
-        if (capturedError) throw capturedError;
+        debug.onShaderError = previousHandler;
+        if (errors.length) {
+            this.lastError = this.stackFailures
+                .map((failure) => `${failure.id}: ${failure.error}`).join('; ');
+            if (this.effectPasses.every((pass) => pass.enabled === false)) throw errors[0];
+            this.renderer.setRenderTarget?.(previousRenderTarget);
+            this._notifyStatus('warning', this.lastError);
+        }
     }
 
     _isCustomShaderBlocked() {
-        return this.config?.preset === 'custom'
-            && this.config.active
-            && !this.allowCustomShaders;
+        const usesCustom = this.stackConfigs?.some((config) =>
+            config.preset === 'custom' && config.active && config.trustedFused !== true)
+            || this.config?.preset === 'custom'
+                && this.config.active
+                && this.config.trustedFused !== true;
+        return !!usesCustom && !this.allowCustomShaders;
     }
 
     _updateUniforms(deltaTime) {
-        const uniforms = this.effectPass?.uniforms;
-        if (!uniforms) return;
-        if (uniforms.uTime) uniforms.uTime.value = this.elapsedTime;
-        if (uniforms.uDeltaTime) uniforms.uDeltaTime.value = deltaTime;
-        if (uniforms.uFrame) uniforms.uFrame.value = this.frame;
-        if (uniforms.uResolution?.value?.set) {
-            uniforms.uResolution.value.set(
-                this.width * this.pixelRatio,
-                this.height * this.pixelRatio
-            );
+        const configs = this._pipelineConfigs?.length
+            ? this._pipelineConfigs
+            : this.stackConfigs?.length ? this.stackConfigs : [this.config];
+        for (const [index, pass] of this.effectPasses.entries()) {
+            const uniforms = pass?.uniforms;
+            if (!uniforms) continue;
+            if (uniforms.uTime) uniforms.uTime.value = this.elapsedTime;
+            if (uniforms.uDeltaTime) uniforms.uDeltaTime.value = deltaTime;
+            if (uniforms.uFrame) uniforms.uFrame.value = this.frame;
+            if (uniforms.uResolution?.value?.set) {
+                const scale = configs[index]?.resolutionScale || 1;
+                uniforms.uResolution.value.set(
+                    this.width * this.pixelRatio * scale,
+                    this.height * this.pixelRatio * scale
+                );
+            }
+            if (uniforms.uCameraNear) uniforms.uCameraNear.value = Number(this.camera?.near) || 0.1;
+            if (uniforms.uCameraFar) uniforms.uCameraFar.value = Number(this.camera?.far) || 1000;
+            if (uniforms.uIntensity) uniforms.uIntensity.value = configs[index]?.intensity ?? 1;
+            if (uniforms.uEffectParams && configs[index]?.parameters) {
+                uniforms.uEffectParams.value.copy?.(configs[index].parameters);
+            }
+            if (uniforms.uEffectColor && configs[index]?.color) {
+                uniforms.uEffectColor.value.copy?.(configs[index].color);
+            }
+            if (uniforms.tGridDepth) {
+                uniforms.tGridDepth.value = this.inputManager?.getTexture?.('depth') || null;
+            }
+            if (uniforms.tGridNormal) {
+                uniforms.tGridNormal.value = this.inputManager?.getTexture?.('normal') || null;
+            }
+            if (uniforms.tGridMotion) {
+                uniforms.tGridMotion.value = this.inputManager?.getTexture?.('motion') || null;
+            }
         }
-        if (uniforms.uCameraNear) uniforms.uCameraNear.value = Number(this.camera?.near) || 0.1;
-        if (uniforms.uCameraFar) uniforms.uCameraFar.value = Number(this.camera?.far) || 1000;
-        if (uniforms.uIntensity) uniforms.uIntensity.value = this.config?.intensity ?? 1;
     }
 
     _disposePipeline() {
         const composer = this.composer;
         const renderPass = this.renderPass;
-        const effectPass = this.effectPass;
+        const effectPasses = [...this.effectPasses];
         const outputPass = this.outputPass;
         this.composer = null;
         this.renderPass = null;
         this.effectPass = null;
+        this.effectPasses = [];
+        this._pipelineConfigs = [];
         this.outputPass = null;
         this._validateNextRender = false;
-        effectPass?.dispose?.();
+        this.inputManager?.setRequirements?.([], 1);
+        for (const pass of effectPasses) pass?.dispose?.();
         outputPass?.dispose?.();
         renderPass?.dispose?.();
         composer?.dispose?.();

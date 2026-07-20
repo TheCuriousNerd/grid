@@ -340,7 +340,10 @@ export class WindowManager {
 
         for (const surface of this.worldSurfaces) this._syncWorldSurface(surface);
 
-        this.cssRenderer.render(this.cssScene, scene.camera);
+        this.cssRenderer.render(
+            this.cssScene,
+            scene.api?.getRenderCamera?.() || scene.renderCamera || scene.camera
+        );
     }
 
     /**
@@ -357,9 +360,12 @@ export class WindowManager {
         const cssObj = new CSS3DObject(element);
         cssObj.matrixAutoUpdate = false;
         const initiallyInteractive = Boolean(interactive);
+        element.dataset.gridWorldSurface = 'true';
+        element.dataset.gridWorldSurfaceInteractive = initiallyInteractive ? 'true' : 'false';
         // CSS3DObject initializes pointer events to auto, so apply the
         // authored interaction mode after construction.
         element.style.pointerEvents = initiallyInteractive ? 'auto' : 'none';
+        element.inert = !initiallyInteractive;
         element.style.backfaceVisibility = doubleSided ? 'visible' : 'hidden';
         const surface = {
             element,
@@ -367,13 +373,29 @@ export class WindowManager {
             cssObj,
             interactive: initiallyInteractive,
             destroyed: false,
+            _syncInteraction: () => {
+                const active = !surface.destroyed && surface.interactive
+                    && cssObj.visible !== false;
+                element.style.pointerEvents = active ? 'auto' : 'none';
+                element.inert = !active;
+                element.dataset.gridWorldSurfaceInteractive = active ? 'true' : 'false';
+            },
             setInteractive: (enabled) => {
                 if (surface.destroyed) return false;
                 surface.interactive = Boolean(enabled);
-                element.style.pointerEvents = surface.interactive && cssObj.visible !== false
-                    ? 'auto'
-                    : 'none';
+                surface._syncInteraction();
+                if (!surface.interactive && element.contains?.(document.activeElement)) {
+                    document.activeElement?.blur?.();
+                }
                 return true;
+            },
+            focus: (node = element) => {
+                if (surface.destroyed || !surface.interactive || cssObj.visible === false
+                    || !element.contains?.(node)) {
+                    return false;
+                }
+                node.focus?.();
+                return typeof node.focus === 'function';
             },
             setDoubleSided: (enabled) => {
                 if (surface.destroyed) return false;
@@ -383,6 +405,8 @@ export class WindowManager {
             destroy: () => {
                 if (surface.destroyed) return false;
                 surface.destroyed = true;
+                surface._syncInteraction();
+                if (element.contains?.(document.activeElement)) document.activeElement?.blur?.();
                 this.worldSurfaces.delete(surface);
                 cssObj.removeFromParent?.();
                 element.remove?.();
@@ -406,7 +430,7 @@ export class WindowManager {
         surface.cssObj.matrixWorldNeedsUpdate = true;
         const visible = this._isObjectHierarchyVisible(surface.anchor);
         surface.cssObj.visible = visible;
-        surface.element.style.pointerEvents = visible && surface.interactive ? 'auto' : 'none';
+        surface._syncInteraction?.();
     }
 
     _isObjectHierarchyVisible(object) {

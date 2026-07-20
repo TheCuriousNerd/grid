@@ -192,3 +192,47 @@ test('opened volume slider raycasts in front of the overlapping video surface', 
     const first = raycaster.intersectObjects(clickables, false)[0]?.object;
     assert.equal(first?.userData.mediaAction, 'volume');
 });
+
+test('media scrub planes keep using the active authored interaction camera', (t) => {
+    installBrowserStubs(t);
+    const navigation = new THREE.PerspectiveCamera(75, 1280 / 720, 0.1, 100);
+    navigation.position.set(-2, 0, 2);
+    navigation.lookAt(-2, 0, 0);
+    navigation.updateMatrixWorld(true);
+    const authored = new THREE.PerspectiveCamera(75, 1280 / 720, 0.1, 100);
+    authored.position.set(2, 0, 2);
+    authored.lookAt(0, 0, 0);
+    authored.updateMatrixWorld(true);
+    const scene = {
+        camera: navigation,
+        api: { getInteractionCamera: () => authored }
+    };
+    const controls = new MediaControls({
+        modules: { get: (id) => id === 'core.scene' ? scene : null }
+    }, 'video-authored-camera', { width: 0.94 });
+    t.after(() => controls.dispose());
+    controls.group.updateMatrixWorld(true);
+
+    const point = controls._raycastControlPlane(
+        controls.track,
+        window.innerWidth / 2,
+        window.innerHeight / 2
+    );
+    assert.ok(point);
+    const origin = controls.track.getWorldPosition(new THREE.Vector3());
+    const normal = new THREE.Vector3(0, 0, 1).applyQuaternion(
+        controls.track.getWorldQuaternion(new THREE.Quaternion())
+    );
+    const plane = new THREE.Plane().setFromNormalAndCoplanarPoint(normal, origin);
+    const intersect = (camera) => {
+        const raycaster = new THREE.Raycaster();
+        raycaster.setFromCamera(new THREE.Vector2(0, 0), camera);
+        return raycaster.ray.intersectPlane(plane, new THREE.Vector3());
+    };
+    const authoredPoint = intersect(authored);
+    const navigationPoint = intersect(navigation);
+    assert.ok(point.distanceTo(authoredPoint) < 1e-9,
+        'drag intersection follows the authored camera center ray');
+    assert.ok(point.distanceTo(navigationPoint) > 0.5,
+        'the stale navigation camera produces a materially different drag point');
+});

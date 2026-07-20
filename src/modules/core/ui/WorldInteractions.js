@@ -9,6 +9,7 @@ import { UndoHistory } from './UndoHistory.js';
 import { createFileDataView } from './FileDataView.js';
 import { ComponentEditor } from './ComponentEditor.js';
 import { SelectionBoxHelper } from './SelectionBoxHelper.js';
+import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
 import { createModelGLTFLoader } from '../assets/ModelAssetLoader.js';
 import {
     attachmentPropertiesForWorldMatrix,
@@ -43,6 +44,13 @@ const SNAP_SCALE = 0.1;
 
 const GO_TO_MIN_DISTANCE = 2.25;
 const GO_TO_FRAME_PADDING = 1.15;
+
+function interactionCamera(scene) {
+    return scene?.api?.getInteractionCamera?.()
+        || scene?.renderCamera
+        || scene?.camera
+        || null;
+}
 
 function anglesEquivalent(a, b, epsilon = 1e-5) {
     const delta = Math.atan2(Math.sin((a || 0) - (b || 0)), Math.cos((a || 0) - (b || 0)));
@@ -663,7 +671,7 @@ export class WorldInteractions {
 
     // --- Global shortcuts ---
     _onGlobalKeyDown(event) {
-        if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName || '')) return;
+        if (keyboardEventTargetsInteractiveUI(event)) return;
         if (!(event.ctrlKey || event.metaKey)) return;
         // Not while mid-gesture — the gesture owns its own undo entry.
         if (this.moveState || this.dragState || this.rotateState || this.boxState) return;
@@ -2389,7 +2397,8 @@ export class WorldInteractions {
         this._endFreeTransform();
 
         const scene = this.grid.modules.get('core.scene');
-        if (!scene?.camera || !scene.renderer || !scene.scene || !entity.mesh) return false;
+        const activeCamera = interactionCamera(scene);
+        if (!activeCamera || !scene.renderer || !scene.scene || !entity.mesh) return false;
 
         // Parent attachments store a local transform while every ordinary
         // editing tool operates in world space. Materialize that visible pose
@@ -2397,7 +2406,7 @@ export class WorldInteractions {
         // fold it back into the component-local fields.
         this._beginTransformEdit([entity]);
 
-        const controls = new TransformControls(scene.camera, scene.renderer.domElement);
+        const controls = new TransformControls(activeCamera, scene.renderer.domElement);
         controls.setMode('scale');
         if (resizeOnly) {
             controls.setSpace('local');
@@ -2458,7 +2467,7 @@ export class WorldInteractions {
 
     _onFreeTransformKeyDown(event) {
         if (!this.freeTransform) return;
-        if (/^(INPUT|TEXTAREA|SELECT)$/.test(event.target?.tagName || '')) return;
+        if (keyboardEventTargetsInteractiveUI(event)) return;
 
         // Shift held: snap position/rotation/scale to fixed steps.
         if (event.key === 'Shift') {
@@ -5355,7 +5364,8 @@ export class WorldInteractions {
         if (!group.length) return;
 
         const scene = this.grid.modules.get('core.scene');
-        if (!scene?.camera) return;
+        const activeCamera = interactionCamera(scene);
+        if (!activeCamera) return;
 
         // Alt+drag drags off copies: the originals stay put and the drag
         // carries freshly spawned duplicates. A plain Alt+click (drag never
@@ -5402,8 +5412,8 @@ export class WorldInteractions {
             duplicated,
             undoBefore,
             rotating: false,
-            distance: scene.camera.position.distanceTo(grabPoint),
-            camYaw: this._cameraYaw(scene.camera),
+            distance: activeCamera.position.distanceTo(grabPoint),
+            camYaw: this._cameraYaw(activeCamera),
             startX: screenX,
             startY: screenY,
             lastX: screenX,
@@ -5509,12 +5519,13 @@ export class WorldInteractions {
         const drag = this.dragState;
         const scene = this.grid.modules.get('core.scene');
         const ray = this._mouseRay(drag.lastX, drag.lastY);
-        if (!ray || !scene?.camera) return;
+        const activeCamera = interactionCamera(scene);
+        if (!ray || !activeCamera) return;
 
         // Carried objects turn with the player: camera yaw changes rotate
         // the members and their formation, so the same face keeps pointing
         // at you while you look around.
-        const yaw = this._cameraYaw(scene.camera);
+        const yaw = this._cameraYaw(activeCamera);
         let deltaYaw = yaw - drag.camYaw;
         if (deltaYaw > Math.PI) deltaYaw -= 2 * Math.PI;
         if (deltaYaw < -Math.PI) deltaYaw += 2 * Math.PI;
@@ -6273,14 +6284,15 @@ export class WorldInteractions {
 
         const scene = this.grid.modules.get('core.scene');
         const entities = this.grid.modules.get('core.entities');
-        if (!scene?.camera || !entities?.api?.getAll) return;
+        const activeCamera = interactionCamera(scene);
+        if (!activeCamera || !entities?.api?.getAll) return;
 
         for (const entity of entities.api.getAll()) {
             if (entity.type === 'core:avatar' || !entity.mesh?.visible) continue;
             if (!this._canLocally(
                 'entity:modify', entity.data?.owner, entity.data?.mutationAccess)) continue;
 
-            const v = entity.position.clone().project(scene.camera);
+            const v = entity.position.clone().project(activeCamera);
             if (v.z < -1 || v.z > 1) continue; // behind the camera / out of range
 
             const sx = (v.x + 1) / 2 * window.innerWidth;
@@ -6323,7 +6335,8 @@ export class WorldInteractions {
     // --- Raycast helpers ---
     _mouseRay(clientX, clientY) {
         const scene = this.grid.modules.get('core.scene');
-        if (!scene?.camera) return null;
+        const activeCamera = interactionCamera(scene);
+        if (!activeCamera) return null;
 
         const ndc = new THREE.Vector2(
             (clientX / window.innerWidth) * 2 - 1,
@@ -6331,7 +6344,7 @@ export class WorldInteractions {
         );
 
         const raycaster = new THREE.Raycaster();
-        raycaster.setFromCamera(ndc, scene.camera);
+        raycaster.setFromCamera(ndc, activeCamera);
         return raycaster.ray;
     }
 
@@ -6349,10 +6362,11 @@ export class WorldInteractions {
     _raycastHeightPlane(clientX, clientY, anchor) {
         const scene = this.grid.modules.get('core.scene');
         const ray = this._mouseRay(clientX, clientY);
-        if (!ray || !scene?.camera) return null;
+        const activeCamera = interactionCamera(scene);
+        if (!ray || !activeCamera) return null;
 
         const normal = new THREE.Vector3();
-        scene.camera.getWorldDirection(normal);
+        activeCamera.getWorldDirection(normal);
         normal.y = 0;
         if (normal.lengthSq() === 0) return null;
         normal.normalize();

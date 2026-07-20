@@ -287,6 +287,13 @@ export class MainMenu {
         );
         toggleRow(
             visualEffects,
+            'allowAuthoredCameras',
+            'Authored cameras',
+            'Allow trusted spaces to switch from your navigation view to timeline and automatic cameras on this device.',
+            { defaultValue: false }
+        );
+        toggleRow(
+            visualEffects,
             'allowCustomShaders',
             'Custom shaders',
             'Allow spaces to run authored material and camera GLSL on this device. Keep this off unless you trust the space.',

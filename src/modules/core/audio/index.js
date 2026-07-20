@@ -6,6 +6,7 @@ export default {
         console.log('core.audio loading...');
 
         this.manager = new AudioManager(grid);
+        this._updatePending = null;
 
         // We need to wait for scene to be ready/loaded if it's not already
         // But since load order is manual in Engine.js, we assume scene is loaded or we check in setup
@@ -16,17 +17,45 @@ export default {
         grid.modules.on('module:loaded', ({ id }) => {
             if (id === 'core.scene') this.manager?.setup();
         });
+        grid.modules.on('camera:active-changed', () => {
+            if (this.manager?.listenerPolicy === 'active-camera') this.manager.setup();
+        });
 
         // Bind API
         this.api.playGlobal = this.api.playGlobal.bind(this);
         this.api.playSpatial = this.api.playSpatial.bind(this);
         this.api.getListener = this.api.getListener.bind(this);
+        this.api.registerSource = this.api.registerSource.bind(this);
+        this.api.applyMixerConfiguration = this.api.applyMixerConfiguration.bind(this);
+        this.api.resetMixerConfiguration = this.api.resetMixerConfiguration.bind(this);
+        this.api.applyMixerSnapshot = this.api.applyMixerSnapshot.bind(this);
+        this.api.getMixerDiagnostics = this.api.getMixerDiagnostics.bind(this);
+        this.api.registerEnvironmentZone = this.api.registerEnvironmentZone.bind(this);
+        this.api.setAccessibilityPolicy = this.api.setAccessibilityPolicy.bind(this);
+        this.api.isSpatialAudioEnabled = this.api.isSpatialAudioEnabled.bind(this);
+        this.api.onSpatialPolicyChanged = this.api.onSpatialPolicyChanged.bind(this);
     },
 
-    onUnload(grid) {
-        // Detach the listener from whichever camera holds it.
-        this.manager?.listener?.parent?.remove(this.manager.listener);
+    async onUnload(grid) {
+        await this._updatePending?.catch?.(() => {});
+        this._updatePending = null;
+        this.manager?.destroy?.();
         this.manager = null;
+    },
+
+    onUpdate(deltaTime) {
+        // Environment evaluation is internally throttled and query bounded.
+        if (this._updatePending || !this.manager) return;
+        const manager = this.manager;
+        const update = Promise.resolve()
+            .then(() => manager.update(deltaTime))
+            .catch((error) => {
+                console.warn('[Audio] Environment update failed:', error);
+            })
+            .finally(() => {
+                if (this._updatePending === update) this._updatePending = null;
+            });
+        this._updatePending = update;
     },
 
     api: {
@@ -42,6 +71,45 @@ export default {
         // audio (media files, etc.) build their THREE audio nodes off this.
         getListener() {
             return this.manager.listener;
+        },
+
+        registerSource(options = {}) {
+            return this.manager?.registerSource?.(options) || null;
+        },
+
+        applyMixerConfiguration(ownerToken, value = {}) {
+            return this.manager?.applyConfiguration?.(ownerToken, value) || null;
+        },
+
+        resetMixerConfiguration(ownerToken) {
+            return this.manager?.resetConfiguration?.(ownerToken) || false;
+        },
+
+        applyMixerSnapshot(name, options = {}) {
+            return this.manager?.mixer?.applySnapshot?.(name, options) || false;
+        },
+
+        getMixerDiagnostics() {
+            return {
+                ...(this.manager?.mixer?.getDiagnostics?.() || {}),
+                environment: this.manager?.environment?.getDiagnostics?.() || {}
+            };
+        },
+
+        registerEnvironmentZone(value = {}) {
+            return this.manager?.registerZone?.(value) || null;
+        },
+
+        setAccessibilityPolicy(value = {}) {
+            return this.manager?.setAccessibilityPolicy?.(value) || null;
+        },
+
+        isSpatialAudioEnabled() {
+            return this.manager?.isSpatialAudioEnabled?.() !== false;
+        },
+
+        onSpatialPolicyChanged(listener) {
+            return this.manager?.onSpatialPolicyChanged?.(listener) || (() => {});
         }
     }
 };
