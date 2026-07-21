@@ -1659,6 +1659,77 @@ test('trigger action editing starts valid and accepts dropped component targets'
     editor.destroy();
 });
 
+test('trigger action drafts keep external component targets reachable without local candidates', (t) => {
+    const harness = createHarness(t);
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(text, value) {
+        const option = harness.document.createElement('option');
+        option.textContent = text;
+        option.value = String(value);
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+
+    const definition = createTriggerComponentDefinition();
+    harness.modulesById.set('core.components', { api: {
+        listDefinitions: () => [definition]
+    } });
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'object', id: 'trigger-host' },
+        targetKind: 'object'
+    });
+    const owner = {
+        id: 'trigger-owner', type: 'trigger', version: 1, enabled: true,
+        properties: { event: 'interact', actions: [] }
+    };
+    const components = [owner];
+    let actions = [{ id: 'external-action', type: 'wait', seconds: 1 }];
+    const update = (next) => { actions = next; };
+
+    let control = editor._buildActionsControl(owner, 'actions', actions, components, update);
+    let type = control.querySelector('.ce-action-head').children[0];
+    const playAudio = type.children.find((option) => option.value === 'play-audio');
+    assert.equal(playAudio.disabled, undefined,
+        'an external audio target remains selectable without a local Audio Source');
+    type.value = 'play-audio';
+    type.dispatch('change');
+    assert.equal(actions[0].type, 'wait',
+        'the incomplete external operation stays editor-local until it has stable IDs');
+
+    control = editor._buildActionsControl(owner, 'actions', actions, components, update);
+    type = control.querySelector('.ce-action-head').children[0];
+    assert.equal(type.value, 'play-audio');
+    let scope = control.querySelector('.ce-action-grid').querySelectorAll('select')[0];
+    scope.value = 'object';
+    scope.dispatch('change');
+
+    control = editor._buildActionsControl(owner, 'actions', actions, components, update);
+    let inputs = control.querySelector('.ce-action-grid').querySelectorAll('input');
+    inputs[0].value = 'remote-object';
+    inputs[0].dispatch('change');
+    assert.equal(actions[0].type, 'wait');
+
+    control = editor._buildActionsControl(owner, 'actions', actions, components, update);
+    inputs = control.querySelector('.ce-action-grid').querySelectorAll('input');
+    inputs[1].value = 'remote-audio';
+    inputs[1].dispatch('change');
+    assert.deepEqual(actions[0], {
+        id: 'external-action',
+        type: 'play-audio',
+        seconds: 1,
+        target: {
+            kind: 'component',
+            objectId: 'remote-object',
+            componentId: 'remote-audio'
+        }
+    });
+    assert.deepEqual(definition.validate({ properties: { actions } }), []);
+    editor.destroy();
+});
+
 test('component color fields pair native color controls with persisted alpha', async (t) => {
     const harness = createHarness(t);
     const changes = [];

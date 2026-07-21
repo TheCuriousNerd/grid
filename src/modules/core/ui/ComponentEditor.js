@@ -53,6 +53,31 @@ const COMPONENT_ACTIONS = new Set([
     'invoke-component-action'
 ]);
 
+function actionEditorValueIsComplete(action) {
+    if (!action || typeof action !== 'object' || Array.isArray(action)) return false;
+    if (action.type === 'wait') {
+        const seconds = Number(action.seconds);
+        return Number.isFinite(seconds) && seconds >= 0 && seconds <= 86400;
+    }
+    if (!ACTION_TYPES.some(([type]) => type === action.type)) return false;
+    if (!action.target || typeof action.target !== 'object' || Array.isArray(action.target)) {
+        return false;
+    }
+    if (!['component', 'object'].includes(action.target.kind)) return false;
+    if (action.type !== 'emit-message' && !action.target.componentId) return false;
+    if (action.type === 'set-property') {
+        return typeof action.property === 'string' && !!action.property.trim();
+    }
+    if (action.type === 'invoke-component-action') {
+        return typeof action.actionName === 'string' && !!action.actionName.trim()
+            && (action.args === undefined || isPlainRecord(action.args));
+    }
+    if (action.type === 'emit-message') {
+        return typeof action.message === 'string' && !!action.message.trim();
+    }
+    return true;
+}
+
 const MODEL_EXTENSIONS = new Set(['glb', 'gltf', 'obj', 'stl', 'ply', 'fbx']);
 const AUDIO_EXTENSIONS = new Set(['mp3', 'wav', 'ogg', 'oga', 'm4a', 'aac', 'flac', 'opus', 'webm']);
 const SCRIPT_EXTENSIONS = new Set(['js', 'mjs', 'cjs', 'ts']);
@@ -392,6 +417,7 @@ export class ComponentEditor {
         this._assetCache = null;
         this._assetPromise = null;
         this._externalActionTargets = new Set();
+        this._actionDrafts = new Map();
         this._gradientSelections = new Map();
         this._onComponentChanged = null;
         this._onEntityChanged = null;
@@ -608,6 +634,7 @@ export class ComponentEditor {
             if (session.timer) clearTimeout(session.timer);
         }
         this._liveEdits.clear();
+        this._actionDrafts.clear();
         for (const timer of this._timers) clearTimeout(timer);
         this._timers.clear();
         this._statusTimer = null;
@@ -3903,11 +3930,21 @@ export class ComponentEditor {
     _buildActionCard(ownerComponent, propertyKey, actions, action, index, components, onChange = null) {
         const card = document.createElement('div');
         card.className = 'ce-action';
-        const actionKey = action.id || `${ownerComponent.id}:${index}`;
+        const persistedAction = action;
+        const actionKey = persistedAction.id || `${ownerComponent.id}:${index}`;
+        const actionDraftKey = `${ownerComponent.id}:${propertyKey}:${actionKey}`;
+        action = this._actionDrafts.get(actionDraftKey) || persistedAction;
         const replaceAction = (patch) => {
+            const replacement = { ...action, ...patch };
             const next = actions.map((candidate, candidateIndex) => candidateIndex === index
-                ? { ...candidate, ...patch }
+                ? replacement
                 : candidate);
+            if (!actionEditorValueIsComplete(replacement)) {
+                this._actionDrafts.set(actionDraftKey, replacement);
+                this.render();
+                return;
+            }
+            this._actionDrafts.delete(actionDraftKey);
             if (onChange) onChange(next);
             else this._setProperty(ownerComponent, propertyKey, next);
         };
@@ -3996,9 +4033,7 @@ export class ComponentEditor {
         for (const [value, label] of ACTION_TYPES) {
             const option = document.createElement('option');
             option.value = value;
-            const unavailable = COMPONENT_ACTIONS.has(value) && candidatesForType(value).length === 0;
-            option.disabled = unavailable && action.type !== value;
-            option.textContent = unavailable ? `${label} (add a target component first)` : label;
+            option.textContent = label;
             type.appendChild(option);
         }
         if (action.type && !ACTION_TYPES.some(([value]) => value === action.type)) {
@@ -4019,6 +4054,7 @@ export class ComponentEditor {
         remove.disabled = this.readOnly;
         remove.addEventListener('click', () => {
             this._externalActionTargets.delete(actionKey);
+            this._actionDrafts.delete(actionDraftKey);
             const next = actions.filter((_, candidateIndex) => candidateIndex !== index);
             if (onChange) onChange(next);
             else this._setProperty(ownerComponent, propertyKey, next);
