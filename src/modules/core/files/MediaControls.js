@@ -512,7 +512,10 @@ export class MediaControls {
     }
 
     _raycastControlPlane(control, clientX, clientY) {
-        const camera = this.grid?.modules?.get('core.scene')?.camera;
+        const scene = this.grid?.modules?.get('core.scene');
+        const camera = scene?.api?.getInteractionCamera?.()
+            || scene?.renderCamera
+            || scene?.camera;
         if (!camera || !control) return null;
 
         const ndc = new THREE.Vector2(

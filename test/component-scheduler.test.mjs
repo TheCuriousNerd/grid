@@ -488,6 +488,11 @@ test('profiler snapshots expose runtime, assets, render, event, network, phase, 
                 gpu: 7,
                 networkBytes: 128,
                 networkMessages: 2,
+                replication: {
+                    status: 'authority', authorityOwner: 'owner-key',
+                    authorityEpoch: 2, revision: 7, tick: 11,
+                    latencyMs: 4, rejectedCommands: 1, divergence: 0
+                },
                 runtimeStatus: 'active'
             });
         }
@@ -502,6 +507,11 @@ test('profiler snapshots expose runtime, assets, render, event, network, phase, 
     assert.equal(instance.drawCalls, 3);
     assert.equal(instance.gpu, 7);
     assert.deepEqual(instance.network, { bytes: 128, messages: 2 });
+    assert.deepEqual(instance.replication, {
+        status: 'authority', authorityOwner: 'owner-key',
+        authorityEpoch: 2, revision: 7, tick: 11,
+        latencyMs: 4, rejectedCommands: 1, divergence: 0
+    });
     assert.equal(snapshot.phases['pre-render'].lastUpdateCount, 1);
     assert.equal(snapshot.types[0].id, 'vfx');
     assert.equal(snapshot.spaces[0].id, 'gallery');

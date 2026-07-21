@@ -596,6 +596,9 @@ export class ComponentScheduler {
         if (values.networkMessages !== undefined) {
             metrics.networkMessages += nonNegative(values.networkMessages, 0);
         }
+        if (values.replication !== undefined) {
+            metrics.replication = clone(values.replication, metrics.replication);
+        }
         if (values.runtimeStatus !== undefined) {
             metrics.runtimeStatus = String(values.runtimeStatus || 'ready');
         }
@@ -789,6 +792,7 @@ export class ComponentScheduler {
                     bytes: metrics.networkBytes,
                     messages: metrics.networkMessages
                 },
+                replication: clone(metrics.replication, null),
                 tasks: tasks.map((task) => ({
                     id: task.id,
                     phase: task.phase,
@@ -935,6 +939,7 @@ export class ComponentScheduler {
                 gpu: 0,
                 networkBytes: 0,
                 networkMessages: 0,
+                replication: null,
                 events: { queued: 0, processed: 0, dropped: 0 },
                 status: 'ready'
             });

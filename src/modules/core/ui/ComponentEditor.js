@@ -62,6 +62,58 @@ const MEDIA_SCREEN_IMAGE_EXTENSIONS = new Set([
 const MEDIA_SCREEN_VIDEO_EXTENSIONS = new Set(['m4v', 'mov', 'mp4', 'ogv', 'webm']);
 const SKYBOX_IMAGE_EXTENSIONS = new Set(['hdr', 'exr']);
 
+// Editor-only runtime actions are a local-user authority boundary. Keep the
+// control registry and ticket mint private to this module: external modules
+// can call the public component API and synthesize DOM events, but they cannot
+// produce a ticket backed by a browser-trusted event on the exact control.
+const TRUSTED_EDITOR_ACTION_CONTROLS = new WeakMap();
+const TRUSTED_EDITOR_ACTION_TICKETS = new WeakMap();
+
+function editorTargetKey(target) {
+    return target?.kind && target?.id !== undefined
+        ? `${target.kind}:${String(target.id)}`
+        : null;
+}
+
+function registerTrustedEditorActionControl(control, metadata = {}) {
+    if (!control || typeof control !== 'object') return false;
+    TRUSTED_EDITOR_ACTION_CONTROLS.set(control, Object.freeze({
+        componentId: String(metadata.componentId || ''),
+        actionName: String(metadata.actionName || ''),
+        targetKey: String(metadata.targetKey || ''),
+        eventType: String(metadata.eventType || 'click')
+    }));
+    return true;
+}
+
+function claimTrustedEditorAction(control, event) {
+    const metadata = TRUSTED_EDITOR_ACTION_CONTROLS.get(control);
+    if (!metadata
+        || event?.isTrusted !== true
+        || event.currentTarget !== control
+        || event.type !== metadata.eventType
+        || !control.isConnected
+        || !control.closest?.('.component-editor')) return null;
+    const ticket = Object.freeze({});
+    TRUSTED_EDITOR_ACTION_TICKETS.set(ticket, metadata);
+    return ticket;
+}
+
+/**
+ * Consume a one-shot editor-action ticket. Only ComponentEditor can mint one;
+ * core.components imports this read/consume half of the capability.
+ */
+export function consumeTrustedComponentEditorAction(ticket, expected = {}) {
+    const metadata = ticket && typeof ticket === 'object'
+        ? TRUSTED_EDITOR_ACTION_TICKETS.get(ticket)
+        : null;
+    if (!metadata) return null;
+    TRUSTED_EDITOR_ACTION_TICKETS.delete(ticket);
+    if (metadata.componentId !== String(expected.componentId || '')
+        || metadata.actionName !== String(expected.actionName || '')) return null;
+    return metadata;
+}
+
 function humanize(value) {
     return String(value || '')
         .replace(/[-_.:]+/g, ' ')
@@ -1111,9 +1163,9 @@ export class ComponentEditor {
         }
     }
 
-    _setEditorFocus(componentId) {
+    _setEditorFocus(componentId, { force = false } = {}) {
         const next = typeof componentId === 'string' && componentId ? componentId : null;
-        if (this._focusedComponentId === next) return;
+        if (this._focusedComponentId === next && !force) return;
         this._focusedComponentId = next;
         this.grid.modules.emit?.('component:editor-focus', {
             target: cloneJSON(this.target, this.target),
@@ -3287,12 +3339,28 @@ export class ComponentEditor {
         button.type = 'button';
         button.textContent = descriptor.label || humanize(descriptor.action);
         button.disabled = descriptor.requiresWrite === true && this.readOnly;
-        button.addEventListener('click', () => {
-            const operation = () => this._api()?.invokeComponentAction?.(
-                component.id,
-                descriptor.action,
-                cloneJSON(descriptor.args, {})
-            );
+        registerTrustedEditorActionControl(button, {
+            componentId: component.id,
+            actionName: descriptor.action,
+            targetKey: editorTargetKey(this.target),
+            eventType: 'click'
+        });
+        button.addEventListener('click', (event) => {
+            const editorActionTicket = claimTrustedEditorAction(button, event);
+            if (!editorActionTicket) return;
+            const operation = () => {
+                this._setEditorFocus(component.id, { force: true });
+                const api = this._api();
+                const invoke = api?.invokeEditorComponentAction;
+                if (typeof invoke !== 'function') return false;
+                return invoke.call(
+                    api,
+                    component.id,
+                    descriptor.action,
+                    cloneJSON(descriptor.args, {}),
+                    editorActionTicket
+                );
+            };
             if (descriptor.requiresWrite === true) {
                 void this._mutate(operation, descriptor.successMessage || null);
                 return;
@@ -3409,18 +3477,37 @@ export class ComponentEditor {
             scrubbing = true;
             updateReadout(Number(progress.value), Number(lastState?.duration));
         });
-        progress.addEventListener('change', async () => {
+        registerTrustedEditorActionControl(progress, {
+            componentId: component.id,
+            actionName: descriptor.action,
+            targetKey: editorTargetKey(this.target),
+            eventType: 'change'
+        });
+        progress.addEventListener('change', async (event) => {
             const seconds = Number(progress.value);
             scrubbing = false;
             if (!Number.isFinite(seconds) || !descriptor.action) {
                 refresh();
                 return;
             }
+            const editorActionTicket = claimTrustedEditorAction(progress, event);
+            if (!editorActionTicket) {
+                refresh();
+                return;
+            }
             try {
-                const result = await this._api()?.invokeComponentAction?.(
+                this._setEditorFocus(component.id, { force: true });
+                const api = this._api();
+                const invoke = api?.invokeEditorComponentAction;
+                if (typeof invoke !== 'function') {
+                    throw new Error('Trusted editor runtime actions are unavailable.');
+                }
+                const result = await invoke.call(
+                    api,
                     component.id,
                     descriptor.action,
-                    { seconds }
+                    { seconds },
+                    editorActionTicket
                 );
                 if (result === false || result === null) {
                     throw new Error('Playback is not ready to seek.');

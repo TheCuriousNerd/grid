@@ -123,6 +123,10 @@ class FakeElement {
     focus() {
         this.ownerDocument.activeElement = this;
     }
+
+    blur() {
+        if (this.ownerDocument.activeElement === this) this.ownerDocument.activeElement = null;
+    }
 }
 
 class FakeDocument {
@@ -461,18 +465,30 @@ test('managed world surfaces follow Three.js anchors and clean up idempotently',
         'the CSS surface preserves the full world matrix, including parent shear');
     assert.equal(surface.cssObj.matrixAutoUpdate, false);
     assert.equal(element.style.pointerEvents, 'none');
+    assert.equal(element.inert, true);
+    assert.equal(element.dataset.gridWorldSurfaceInteractive, 'false');
     assert.equal(element.style.backfaceVisibility, 'hidden');
+    assert.equal(element.dataset.gridWorldSurface, 'true');
     assert.equal(surface.cssObj.visible, true);
 
     assert.equal(surface.setInteractive(true), true);
     assert.equal(surface.interactive, true);
     assert.equal(element.style.pointerEvents, 'auto');
+    assert.equal(element.inert, false);
+    assert.equal(element.dataset.gridWorldSurfaceInteractive, 'true');
+    assert.equal(surface.focus(element), true);
+    assert.equal(document.activeElement, element);
+    assert.equal(surface.setInteractive(false), true);
+    assert.equal(document.activeElement, null,
+        'disabling an interactive surface releases its local DOM focus');
+    assert.equal(surface.setInteractive(true), true);
     parent.visible = false;
     manager._syncWorldSurface(surface);
     assert.equal(surface.cssObj.visible, false,
         'a CSS surface follows the complete Three.js ancestor visibility chain');
     assert.equal(element.style.pointerEvents, 'none',
         'hidden DOM surfaces cannot intercept world input');
+    assert.equal(element.inert, true);
     assert.equal(surface.setInteractive(false), true);
     assert.equal(surface.setInteractive(true), true);
     assert.equal(element.style.pointerEvents, 'none',
