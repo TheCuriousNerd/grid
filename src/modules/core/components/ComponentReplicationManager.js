@@ -280,6 +280,23 @@ export class ComponentReplicationManager {
         this.transportDisposer = null;
         this.maintenanceTimer = null;
         this.commandSessionId = randomId(this.randomUUID, 'command-session');
+        this.reloadState = new Map();
+        for (const entry of Array.isArray(options.reloadState) ? options.reloadState : []) {
+            try {
+                const identity = createSimulationIdentity(entry?.identity);
+                this.reloadState.set(simulationIdentityKey(identity), {
+                    identity,
+                    authorityPublicKey: String(entry.authorityPublicKey || ''),
+                    epoch: positiveSafeInteger(entry.epoch, 1),
+                    role: String(entry.role || 'follower'),
+                    tick: nonNegativeSafeInteger(entry.tick, 0),
+                    stateRevision: nonNegativeSafeInteger(entry.stateRevision, 0),
+                    hasState: entry.hasState === true,
+                    currentState: cloneValue(entry.currentState, null),
+                    incoming: cloneValue(entry.incoming, null)
+                });
+            } catch { /* ignore stale or malformed hot-reload entries */ }
+        }
         this.globalDiagnostics = createDiagnostics(this.now());
         this.globalDiagnostics.status = 'idle';
     }
@@ -291,7 +308,9 @@ export class ComponentReplicationManager {
         this.globalDiagnostics.status = 'running';
         this._bindTransport();
         if (this.setInterval) {
-            this.maintenanceTimer = this.setInterval(() => this._maintenance(), 1000);
+            this.maintenanceTimer = this.setInterval(() => {
+                void this._maintenance().catch((error) => this._recordGlobalError(error));
+            }, 1000);
             this.maintenanceTimer?.unref?.();
         }
         return true;
@@ -371,8 +390,18 @@ export class ComponentReplicationManager {
         }
         const now = this.now();
         const previous = this.records.get(key);
+        const carried = previous ? null : this.reloadState.get(key) || null;
+        if (carried) this.reloadState.delete(key);
         const generation = (previous?.generation || 0) + 1;
-        const epoch = positiveSafeInteger(options.epoch, previous?.epoch || 1);
+        const carriedEpoch = positiveSafeInteger(carried?.epoch, 1);
+        const epoch = positiveSafeInteger(
+            options.epoch,
+            carried
+                ? options.acquire === true && carried.role === 'authority'
+                    ? carriedEpoch + 1
+                    : carriedEpoch
+                : previous?.epoch || 1
+        );
         const record = previous || this._createRecord(identity, key, now);
         record.identity = identity;
         record.replication = replication;
@@ -380,18 +409,33 @@ export class ComponentReplicationManager {
         record.ownerPublicKey = ownerPublicKey;
         record.authorityPublicKey = authorityPublicKey;
         record.epoch = epoch;
+        if (carried) {
+            record.tick = carried.tick;
+            record.stateRevision = carried.stateRevision;
+            record.currentState = carried.hasState
+                ? cloneValue(carried.currentState, null)
+                : null;
+            record.pendingReloadState = carried.hasState;
+            record.incoming = isPlainObject(carried.incoming)
+                ? cloneValue(carried.incoming, record.incoming)
+                : record.incoming;
+        }
         record.generation = generation;
         record.registered = true;
         record.reportUsage = typeof options.reportUsage === 'function'
             ? options.reportUsage : null;
         record.diagnostics.authorityOwner = authorityPublicKey;
         record.diagnostics.authorityEpoch = epoch;
+        record.diagnostics.tick = record.tick;
+        record.diagnostics.revision = record.stateRevision;
         record.diagnostics.status = replication.runtime.mode === ReplicationMode.LOCAL_ONLY
             ? 'local-only' : 'follower';
         record.authorityController?.abort?.('runtime-registration-replaced');
         record.authorityController = new AbortController();
         record.role = replication.runtime.mode === ReplicationMode.LOCAL_ONLY
             ? 'local' : 'follower';
+        record.lastSnapshotAt = -Infinity;
+        record.snapshotPublishPending = false;
         this.records.set(key, record);
 
         if (options.acquire === true && replication.runtime.mode !== ReplicationMode.LOCAL_ONLY) {
@@ -426,6 +470,40 @@ export class ComponentReplicationManager {
         };
     }
 
+    async restoreRegisteredRuntime(rawIdentity) {
+        const record = this._requireRecord(rawIdentity);
+        if (!record.pendingReloadState) return false;
+        record.pendingReloadState = false;
+        const state = cloneValue(record.currentState, null);
+        await this._validateState(record, state, { kind: 'hot-reload-restore' });
+        await this._applyState(record, state, {
+            baseline: true,
+            reset: true,
+            restored: true,
+            tick: record.tick,
+            revision: record.stateRevision,
+            provenance: { local: true, hotReload: true }
+        });
+        return true;
+    }
+
+    exportReloadState() {
+        return [...this.records.values()]
+            .filter((record) => record.registered && record.replication
+                && record.replication.runtime.mode !== ReplicationMode.LOCAL_ONLY)
+            .map((record) => ({
+                identity: cloneValue(record.identity, null),
+                authorityPublicKey: record.authorityPublicKey,
+                epoch: record.epoch,
+                role: record.role,
+                tick: record.tick,
+                stateRevision: record.stateRevision,
+                hasState: record.currentState !== null,
+                currentState: cloneValue(record.currentState, null),
+                incoming: cloneValue(record.incoming, null)
+            }));
+    }
+
     _createRecord(identity, key, now) {
         return {
             key,
@@ -441,6 +519,7 @@ export class ComponentReplicationManager {
             tick: 0,
             stateRevision: 0,
             currentState: null,
+            pendingReloadState: false,
             authorityController: new AbortController(),
             incoming: {
                 epoch: 0,
@@ -453,6 +532,8 @@ export class ComponentReplicationManager {
             outboundCommandTail: Promise.resolve(),
             incomingCommandSequences: new Map(),
             outboundTail: Promise.resolve(),
+            lastSnapshotAt: -Infinity,
+            snapshotPublishPending: false,
             seenPacketIds: new Map(),
             seenCommandIds: new Map(),
             gapBuffer: [],
@@ -695,6 +776,7 @@ export class ComponentReplicationManager {
         record.stateRevision = options.preserveRevision === true
             ? Math.max(record.stateRevision, 1)
             : Math.max(record.stateRevision + 1, 1);
+        record.lastSnapshotAt = this.now();
         if (options.preserveRevision !== true || options.tick !== undefined) {
             this._setTick(record, options.tick);
         }
@@ -882,7 +964,8 @@ export class ComponentReplicationManager {
         }, {
             signer: this.getLocalPublicKey(),
             peerId: null,
-            local: true
+            local: true,
+            localContext: options.localContext || null
         });
         if (result?.accepted === false) {
             return { sent: false, commandId, accepted: false, reason: result.reason };
@@ -1364,7 +1447,13 @@ export class ComponentReplicationManager {
                 peerId: provenance.peerId,
                 tick: record.tick,
                 revision: record.stateRevision,
-                signal: record.authorityController.signal
+                signal: record.authorityController.signal,
+                // Local action traces and editor provenance are never cloned
+                // into command packets. They are available only when the
+                // active authority invokes its own runtime.
+                localContext: provenance.local === true
+                    ? provenance.localContext || null
+                    : null
             }
         );
     }
@@ -2277,11 +2366,27 @@ export class ComponentReplicationManager {
         };
     }
 
-    _maintenance() {
+    async _maintenance() {
         if (this.destroyed) return;
         const now = this.now();
+        const pendingSnapshots = [];
         this._pruneOpaque(now);
         for (const record of this.records.values()) {
+            const snapshotHz = Number(record.replication?.runtime?.snapshotHz || 0);
+            const snapshotInterval = snapshotHz > 0 ? 1000 / snapshotHz : Infinity;
+            if (record.registered && record.runtime && record.role === 'authority'
+                && snapshotHz > 0 && !record.snapshotPublishPending
+                && now - record.lastSnapshotAt >= snapshotInterval) {
+                record.snapshotPublishPending = true;
+                const publish = this.publishBaseline(record.identity, undefined, {
+                    preserveRevision: true
+                }).catch((error) => {
+                    this._recordError(record, error, 'periodic-baseline-failed');
+                }).finally(() => {
+                    record.snapshotPublishPending = false;
+                });
+                pendingSnapshots.push(publish);
+            }
             for (const [commandId, prediction] of record.pendingPredictions) {
                 if (now - prediction.createdAt <= this.limits.predictionTtlMs) continue;
                 void this._failPrediction(record, commandId, 'prediction-timeout');
@@ -2293,6 +2398,7 @@ export class ComponentReplicationManager {
                 if (now - timestamp > this.limits.maxPacketAgeMs) record.seenCommandIds.delete(id);
             }
         }
+        if (pendingSnapshots.length) await Promise.allSettled(pendingSnapshots);
     }
 
     destroy() {

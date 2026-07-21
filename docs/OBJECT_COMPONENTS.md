@@ -1455,18 +1455,24 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   thumbnails. Linked reconciliation is owner-authoritative and shares the resulting
   entity graph; definition libraries themselves are personal, not a collaborative
   multi-writer document.
-- Interaction, trigger execution, audio transport state, and named behavior
-  messages are local runtime events; only persistent configuration is currently
-  synchronized.
+- Interaction and Trigger components remain local event producers, as do audio
+  transport and named behavior messages. State Machine actions route through
+  signed runtime commands: the layer owner executes accepted transitions once,
+  and followers receive current state/variables without replaying action lists.
 - Plaza-wide component editing and replication need a future signed authority
   and revision model; the current editor deliberately exposes Plaza components
   as read-only.
 - Trigger Volume currently represents only the local player. Multiplayer
   enter/stay/exit and object/object overlap remain future event producers.
-- State Machine variables/current state, Timer clocks, animation progress,
-  particle state, media playback position, and web activation consent are
-  transient per client. Persisting selected runtime state needs explicit
-  authority and replication semantics rather than per-frame property writes.
+- State Machine variables/current state are transient authoritative runtime data
+  replicated from the layer owner; they are not persisted as authored component
+  properties. A `core.components` hot reload carries that transient state in
+  memory, advances the fixed-owner epoch, and does not replay action lists; an
+  application restart still begins from authored initial configuration. Timer
+  clocks, animation progress, particle state, media playback
+  position, and web activation consent remain transient per client. Persisting
+  any selected runtime state still needs an explicit authored checkpoint rather
+  than per-frame property writes.
 - Model Animation clips are picked from a live runtime-populated dropdown
   (`runtime-enum`), falling back to free text while clips load. Particles
   support seeded fixed-step simulation, distance trails, textures, flipbooks,

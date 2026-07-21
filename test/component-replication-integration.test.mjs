@@ -9,6 +9,8 @@ import {
     COMPONENT_REPLICATION_MESSAGE_TYPE,
     ComponentReplicationManager
 } from '../src/modules/core/components/ComponentReplicationManager.js';
+import { createStateMachineComponentDefinition } from
+    '../src/modules/core/components/builtins/StateMachineComponent.js';
 
 function baseDefinition(overrides = {}) {
     return {
@@ -296,4 +298,419 @@ test('runtime manager owns animation bindings and replication registration throu
     manager.destroy();
     assert.equal(disposed, 1);
     assert.equal(manager.animationBindings, null);
+});
+
+test('runtime manager auto-acquires fixed layer-owner authority only for the matching signer', async () => {
+    const registrations = [];
+    const replication = {
+        registerRuntime(options) {
+            registrations.push(options);
+            return () => true;
+        }
+    };
+    const object = {
+        id: 'shared-object',
+        data: {
+            owner: 'object-owner-key',
+            components: [{
+                id: 'shared-component', type: 'shared-runtime', version: 1,
+                enabled: true, properties: { speed: 1 }
+            }]
+        }
+    };
+    const modules = new Map([
+        ['core.spaces', {
+            api: {
+                getActiveLayer: () => 3,
+                getActiveEntityIds: () => new Set([object.id]),
+                getContext: () => ({
+                    type: 'personal', owner: 'layer-owner-key', targetLayer: 3
+                }),
+                getLayerInfo: () => ({ owner: 'layer-owner-key' })
+            }
+        }],
+        ['core.users', {
+            api: { getCurrentUser: () => ({ publicKey: 'layer-owner-key' }) }
+        }],
+        ['core.entities', { api: { get: (id) => id === object.id ? object : null } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id), emit() {} } };
+    const registry = new ComponentRegistry();
+    registry.register(baseDefinition({
+        type: 'shared-runtime',
+        replication: {
+            runtime: {
+                mode: 'authoritative-state', authority: 'layer-owner',
+                snapshotHz: 1,
+                captureState: () => ({ value: 1 }),
+                applyState() {}
+            }
+        },
+        createRuntime: () => ({ start() {}, destroy() {} })
+    }));
+    const manager = new ComponentRuntimeManager(
+        grid, registry, new BehaviorRegistry(), null, { replication });
+
+    manager.attachObject(object);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(registrations.length, 1);
+    assert.equal(registrations[0].acquire, true);
+
+    manager.destroy();
+});
+
+test('runtime manager rebinds visited runtimes after their stable wire identity is committed', async () => {
+    const registrations = [];
+    let disposed = 0;
+    const replication = {
+        registerRuntime(options) {
+            registrations.push(options);
+            return () => {
+                disposed++;
+                return true;
+            };
+        }
+    };
+    const object = {
+        id: 'local-object-id',
+        data: {
+            owner: 'layer-owner-key',
+            components: [{
+                id: 'shared-component', type: 'shared-runtime', version: 1,
+                enabled: true, properties: { speed: 1 }
+            }]
+        }
+    };
+    let context = { type: 'personal', owner: 'visitor-key', targetLayer: 0 };
+    const spaces = {
+        manager: { remoteEntityIdMap: new Map() },
+        api: {
+            getActiveLayer: () => -2,
+            getActiveEntityIds: () => new Set([object.id]),
+            getContext: () => context,
+            getLayerInfo: () => null
+        }
+    };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.users', {
+            api: { getCurrentUser: () => ({ publicKey: 'visitor-key' }) }
+        }],
+        ['core.entities', { api: { get: (id) => id === object.id ? object : null } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id), emit() {} } };
+    const registry = new ComponentRegistry();
+    registry.register(baseDefinition({
+        type: 'shared-runtime',
+        replication: {
+            runtime: {
+                mode: 'authoritative-state', authority: 'layer-owner',
+                snapshotHz: 1,
+                captureState: () => ({ value: 1 }),
+                applyState() {}
+            }
+        },
+        createRuntime: () => ({ start() {}, destroy() {} })
+    }));
+    const manager = new ComponentRuntimeManager(
+        grid, registry, new BehaviorRegistry(), null, { replication });
+
+    manager.attachObject(object);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(registrations.length, 0,
+        'the pre-commit visiting layer has no trustworthy replication identity');
+
+    context = { type: 'visiting', owner: 'layer-owner-key', targetLayer: 7 };
+    spaces.manager.remoteEntityIdMap = new Map([['wire-object-id', object.id]]);
+    assert.equal(manager.refreshReplicationRegistrations(), 1);
+    assert.deepEqual(registrations[0].identity, {
+        version: 1,
+        layerOwner: 'layer-owner-key',
+        layerId: 7,
+        targetKind: 'object',
+        targetId: 'wire-object-id',
+        componentId: 'shared-component'
+    });
+    assert.equal(registrations[0].acquire, false);
+    assert.equal(manager.refreshReplicationRegistrations(), 0,
+        'a stable identity does not register twice');
+
+    manager.destroy();
+    assert.equal(disposed, 1);
+});
+
+test('State Machine remote commands reuse object mutation permissions', async () => {
+    const identity = {
+        version: 1,
+        layerOwner: 'layer-owner-key',
+        layerId: 3,
+        targetKind: 'object',
+        targetId: 'object-1',
+        componentId: 'state-machine-1'
+    };
+    const permissionChecks = [];
+    const object = {
+        id: 'object-1',
+        data: {
+            owner: 'object-owner-key',
+            mutationAccess: { mode: 'specific', users: ['editor-key'] }
+        }
+    };
+    const runtimeRecord = {
+        definition: { type: 'state-machine' },
+        host: { object }
+    };
+    const components = {
+        runtime: {
+            getRecord: (id) => id === identity.componentId ? runtimeRecord : null,
+            getReplicationIdentity: (id) => id === identity.componentId ? identity : null
+        }
+    };
+    const modules = new Map([
+        ['core.components', components],
+        ['core.permissions', {
+            api: {
+                canUser(signer, action, options) {
+                    permissionChecks.push({ signer, action, options });
+                    return signer === 'editor-key';
+                }
+            }
+        }]
+    ]);
+    const adapter = createComponentReplicationAdapter({
+        modules: { get: (id) => modules.get(id), emit() {} }
+    });
+
+    assert.equal(await adapter.validateCommandPermission({
+        identity, signer: 'editor-key', command: 'trigger'
+    }), true);
+    assert.equal(await adapter.validateCommandPermission({
+        identity, signer: 'viewer-key', command: 'trigger'
+    }), false);
+    assert.deepEqual(permissionChecks[0], {
+        signer: 'editor-key',
+        action: 'entity:modify',
+        options: {
+            layerId: 3,
+            targetOwnerId: 'object-owner-key',
+            targetAccess: { mode: 'specific', users: ['editor-key'] }
+        }
+    });
+});
+
+test('fixed-owner authority may advance its epoch without widening designated handoff', async () => {
+    const identity = {
+        version: 1,
+        layerOwner: 'layer-owner-key',
+        layerId: 3,
+        targetKind: 'object',
+        targetId: 'object-1',
+        componentId: 'state-machine-1'
+    };
+    const runtimeRecord = {
+        definition: {
+            replication: { runtime: { authority: 'layer-owner' } }
+        },
+        host: { object: { data: { owner: 'object-owner-key' } } }
+    };
+    const components = {
+        runtime: {
+            getRecord: (id) => id === identity.componentId ? runtimeRecord : null,
+            getReplicationIdentity: (id) => id === identity.componentId ? identity : null
+        }
+    };
+    const modules = new Map([['core.components', components]]);
+    const adapter = createComponentReplicationAdapter({
+        modules: { get: (id) => modules.get(id), emit() {} }
+    });
+    const transition = {
+        identity,
+        currentAuthority: 'layer-owner-key',
+        currentEpoch: 1,
+        packet: { authority: { publicKey: 'layer-owner-key', epoch: 2 } },
+        provenance: { signer: 'layer-owner-key' }
+    };
+
+    assert.equal(await adapter.validateAuthorityTransition(transition), true);
+    assert.equal(await adapter.validateAuthorityTransition({
+        ...transition,
+        provenance: { signer: 'visitor-key' }
+    }), false);
+    assert.equal(await adapter.validateAuthorityTransition({
+        ...transition,
+        packet: { authority: { publicKey: 'visitor-key', epoch: 2 } },
+        provenance: { signer: 'visitor-key' }
+    }), false);
+
+    runtimeRecord.definition.replication.runtime.authority = 'designated';
+    assert.equal(await adapter.validateAuthorityTransition(transition), false,
+        'designated transitions still require a registered authority provider');
+});
+
+test('State Machine follower actions fail closed without poisoning runtime status', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createStateMachineComponentDefinition());
+    const component = registry.create('state-machine', {
+        initialState: 'idle',
+        states: [{ name: 'idle', onEnter: [], onExit: [] }],
+        variables: {},
+        transitions: []
+    }, { id: 'state-machine-1', targetKind: 'object' });
+    const object = {
+        id: 'object-1',
+        data: { owner: 'layer-owner-key', components: [component] }
+    };
+    const modules = new Map([
+        ['core.spaces', {
+            api: {
+                getActiveLayer: () => 3,
+                getActiveEntityIds: () => new Set([object.id]),
+                getContext: () => ({
+                    type: 'personal', owner: 'layer-owner-key', targetLayer: 3
+                }),
+                getLayerInfo: () => ({ owner: 'layer-owner-key' })
+            }
+        }],
+        ['core.users', {
+            api: { getCurrentUser: () => ({ publicKey: 'visitor-key' }) }
+        }],
+        ['core.entities', { api: { get: (id) => id === object.id ? object : null } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id), emit() {} } };
+    const replication = new ComponentReplicationManager({
+        getLocalPublicKey: () => 'visitor-key',
+        resolvePeerForPublicKey: () => null,
+        setInterval: null
+    });
+    const runtime = new ComponentRuntimeManager(
+        grid, registry, new BehaviorRegistry(), null, { replication });
+
+    runtime.attachObject(object);
+    for (let turn = 0; turn < 4; turn++) {
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(await runtime.invokeComponentAction(component.id, 'reset'), false);
+    assert.equal(runtime.getStatus({ kind: 'object', id: object.id }, component.id).state,
+        'ready');
+
+    runtime.destroy();
+    replication.destroy();
+});
+
+test('owner-local State Machine actions use replication and publish the final chained state', async () => {
+    const emitted = [];
+    const registry = new ComponentRegistry();
+    registry.register(createStateMachineComponentDefinition());
+    const chainedAction = {
+        id: 'to-c-action',
+        type: 'invoke-component-action',
+        target: {
+            kind: 'component', objectId: 'self', componentId: 'state-machine-1'
+        },
+        actionName: 'trigger',
+        args: { event: 'to-c' }
+    };
+    const component = registry.create('state-machine', {
+        initialState: 'a',
+        states: [
+            { name: 'a', onEnter: [], onExit: [] },
+            { name: 'b', onEnter: [chainedAction], onExit: [] },
+            { name: 'c', onEnter: [], onExit: [] }
+        ],
+        variables: {},
+        transitions: [
+            { event: 'to-b', from: 'a', to: 'b', conditions: [], actions: [] },
+            { event: 'to-c', from: 'b', to: 'c', conditions: [], actions: [] }
+        ]
+    }, { id: 'state-machine-1', targetKind: 'object' });
+    const object = {
+        id: 'object-1',
+        data: { owner: 'layer-owner-key', components: [component] }
+    };
+    const modules = new Map([
+        ['core.spaces', {
+            api: {
+                getActiveLayer: () => 3,
+                getActiveEntityIds: () => new Set([object.id]),
+                getContext: () => ({
+                    type: 'personal', owner: 'layer-owner-key', targetLayer: 3
+                }),
+                getLayerInfo: () => ({ owner: 'layer-owner-key' })
+            }
+        }],
+        ['core.users', {
+            api: { getCurrentUser: () => ({ publicKey: 'layer-owner-key' }) }
+        }],
+        ['core.entities', { api: { get: (id) => id === object.id ? object : null } }]
+    ]);
+    const grid = {
+        modules: {
+            get: (id) => modules.get(id),
+            emit(name, payload) { emitted.push({ name, payload }); }
+        }
+    };
+    const replication = new ComponentReplicationManager({
+        getLocalPublicKey: () => 'layer-owner-key',
+        listInterestedPeers: () => [],
+        setInterval: null
+    });
+    const runtime = new ComponentRuntimeManager(
+        grid, registry, new BehaviorRegistry(), null, { replication });
+
+    runtime.attachObject(object);
+    for (let turn = 0; turn < 6; turn++) {
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    const identity = runtime.getReplicationIdentity(component.id);
+    assert.equal(replication.isAuthority(identity), true);
+    assert.equal((await Promise.race([
+        runtime.invokeComponentAction(component.id, 'trigger', { event: 'to-b' }),
+        new Promise((_, reject) => setTimeout(
+            () => reject(new Error('replicated State Machine action timed out')), 1000))
+    ])), true);
+
+    const state = runtime.getRecord(component.id).runtime.captureReplicatedState();
+    assert.deepEqual(state, { state: 'c', variables: {} });
+    assert.deepEqual(replication.getRecord(identity).currentState, state,
+        'the command publishes after its reentrant transition queue drains');
+    assert.equal(emitted.some((entry) =>
+        entry.name === 'component:action-blocked'), false);
+
+    const beforeReload = replication.getDiagnostics(identity);
+    const reloadState = replication.exportReloadState();
+    runtime.destroy();
+    replication.destroy();
+
+    const reloadedReplication = new ComponentReplicationManager({
+        getLocalPublicKey: () => 'layer-owner-key',
+        listInterestedPeers: () => [],
+        setInterval: null,
+        reloadState
+    });
+    const reloadedRuntime = new ComponentRuntimeManager(
+        grid, registry, new BehaviorRegistry(), null,
+        { replication: reloadedReplication });
+    reloadedRuntime.attachObject(object);
+    for (let turn = 0; turn < 6; turn++) {
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    const reloadedIdentity = reloadedRuntime.getReplicationIdentity(component.id);
+    const afterReload = reloadedReplication.getDiagnostics(reloadedIdentity);
+    assert.deepEqual(
+        reloadedRuntime.getRecord(component.id).runtime.captureReplicatedState(),
+        { state: 'c', variables: {} },
+        'hot reload restores transient authority state instead of replaying authored actions'
+    );
+    assert.equal(afterReload.authorityEpoch, beforeReload.authorityEpoch + 1,
+        'hot reload advances the authority epoch for unreloaded followers');
+    assert.equal(afterReload.revision, beforeReload.revision,
+        'the new epoch may preserve the current state revision');
+    const profilerEntry = reloadedRuntime.getProfilerSnapshot().instances.find(
+        (entry) => entry.id === component.id);
+    assert.equal(profilerEntry.type, 'state-machine');
+    assert.equal(profilerEntry.replication.role, 'authority',
+        'unscheduled shared runtimes still surface in the Component Profiler');
+
+    reloadedRuntime.destroy();
+    reloadedReplication.destroy();
 });

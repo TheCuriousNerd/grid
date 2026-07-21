@@ -699,6 +699,33 @@ resources exactly once, expose realistic budgets and fallbacks, remain usable
 with accessibility/performance overrides, and document which behavior is local,
 authored/persistent, or actually replicated.
 
+## Tier 16 — Shared runtime activation
+
+**First bounded vertical slice:** activate State Machine on the Tier 12 runtime
+contract before widening replication to physics, AI, timelines, media, or VFX.
+Current state and variables are transient authoritative data; authored states,
+transitions, actions, and initial variables continue through normal component
+transactions and persistence.
+
+- [x] Auto-acquire fixed layer-owner authority only for the matching local
+      signer; keep visitors as followers and Plaza fail-closed
+- [x] Route State Machine actions through signed, bounded runtime commands and
+      validate remote callers against object/space mutation permissions
+- [x] Execute exit/transition/enter action chains exactly once on the authority,
+      including reentrant transitions, then publish the final state
+- [x] Apply state and variable baselines on followers without replaying authored
+      actions or writing transient state into persisted component properties
+- [x] Send preserved-revision periodic baselines so late join and reconnect
+      converge without requiring a later mutation
+- [x] Cover permission rejection, convergence, fixed-owner activation,
+      reentrant queues, late join/reconnect, dependency reload, two isolated
+      profiles, profiler diagnostics, and the normal build gate
+
+Acceptance and ordering: this tier is complete when two isolated profiles show
+one authority, one follower, and exactly-once actions across reconnect and
+`core.network`/`core.components` reload. Transform Animator prediction is the
+next separate slice; it is not implied by State Machine activation.
+
 ## Cross-tier release rule
 
 A checked box in these tiers should identify a tested runtime contract, not only
