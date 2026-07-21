@@ -357,6 +357,7 @@ const BUILT_IN_HELP_PAGES = [
         keywords: ['object', 'entity', 'spawn', 'cube', 'create', 'delete', 'context menu', 'select',
             'box select', 'marquee', 'multi-select', 'hierarchy', 'go to', 'transform', 'gizmo', 'snap',
             'undo', 'redo', 'duplicate', 'align', 'distribute', 'properties', 'tag', 'search', 'sort',
+            'file filter', 'manual order', 'reorder',
             'lock', 'movement lock', 'drag lock', 'prefab', 'template', 'spinner', 'rotate', 'rotation speed',
             'access', 'permission', 'owner', 'collaborator'],
         html: `
@@ -366,15 +367,17 @@ const BUILT_IN_HELP_PAGES = [
             <p>Right-click empty ground to spawn a cube, sphere, pyramid, or folder. You can also paste text
             or an image from the system clipboard directly into the world from that menu.</p>
             <h3>Objects menu (<kbd>O</kbd>)</h3>
-            <p>Opens a hierarchy of entities in the current space. Search by name, type, id, owner, or tag;
-            use <code>tag:favorite</code>, <code>type:file</code>, or <code>#interactive</code> for a focused
-            query. The <strong>View</strong> button includes or hides users, core objects, other extension
-            entities, tag chips, and hover highlighting, and can sort the list by name, type, or file size. XYZ
-            values update live while objects move.</p>
+            <p>Opens a hierarchy of entities in the current space. Search by name, type, id, owner, tag, or
+            file metadata; use <code>file:pdf</code>, <code>mime:image</code>, <code>ext:glb</code>,
+            <code>tag:favorite</code>, or <code>#interactive</code> for a focused query. The
+            <strong>View</strong> button includes or hides files, users, core objects, other extension entities,
+            tag chips, and hover highlighting, and can sort the list by manual order, name, type, or file size.
+            XYZ values update live while objects move.</p>
             <p>Click a row to select it, use <kbd>Cmd</kbd>/<kbd>Ctrl</kbd>-click to toggle rows, use
             <kbd>Shift</kbd>-click for a range, or drag over rows to marquee-select. Drag a selected row onto
-            another object to parent the entire selection, or onto empty list space to unparent it. The hierarchy
-            updates its Parent / Attachment components automatically and preserves each object's world position.</p>
+            another object to parent the entire selection, or onto empty list space to unparent it. Drop near
+            the top or bottom edge of a sibling row to set a persistent manual list order. The hierarchy updates
+            its Parent / Attachment components automatically and preserves each object's world position.</p>
             <p>Right-click an object or another user's hierarchy row, press <kbd>ENTER</kbd> on it, or use its
             ⋮ button to open the same actions available in the world. <strong>Go To</strong> moves the camera
             to a useful view of the chosen object or person.</p>

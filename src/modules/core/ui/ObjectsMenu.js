@@ -15,6 +15,7 @@ import { SelectionBoxHelper } from './SelectionBoxHelper.js';
  * different investigations at the same time.
  */
 const OBJECTS_MENU_VIEW_KEY = 'objectsMenuView:v1';
+const OBJECTS_MENU_ORDER_KEY = 'objectsMenuOrder:v1';
 export const OBJECTS_MENU_ENTITY_DRAG_MIME = 'application/x-grid-object-hierarchy';
 
 const PARENT_ATTACHMENT_TYPE = 'parent-attachment';
@@ -40,10 +41,10 @@ const CORE_OBJECT_TYPES = new Set([
     'core:plane',
     'core:capsule',
     'core:torus',
-    'core:file',
-    'core:directory',
     'core:window'
 ]);
+
+const FILE_ENTITY_TYPES = new Set(['core:file', 'core:directory']);
 
 const TYPE_ICONS = {
     'core:cube': '⬛',
@@ -67,6 +68,7 @@ const MOVEMENT_LOCK_ICONS = Object.freeze({
 
 export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
     includeObjects: true,
+    includeFiles: true,
     // Retain this persisted key so existing view preferences keep working.
     includePlayers: false,
     includeOtherEntities: true,
@@ -76,7 +78,7 @@ export const DEFAULT_OBJECTS_MENU_VIEW = Object.freeze({
     sortDirection: 'asc'
 });
 
-const VALID_SORTS = new Set(['name', 'type', 'size']);
+const VALID_SORTS = new Set(['manual', 'name', 'type', 'size']);
 const VALID_DIRECTIONS = new Set(['asc', 'desc']);
 
 function normalizeViewPreferences(value = {}) {
@@ -84,6 +86,9 @@ function normalizeViewPreferences(value = {}) {
         includeObjects: typeof value.includeObjects === 'boolean'
             ? value.includeObjects
             : DEFAULT_OBJECTS_MENU_VIEW.includeObjects,
+        includeFiles: typeof value.includeFiles === 'boolean'
+            ? value.includeFiles
+            : DEFAULT_OBJECTS_MENU_VIEW.includeFiles,
         includePlayers: typeof value.includePlayers === 'boolean'
             ? value.includePlayers
             : DEFAULT_OBJECTS_MENU_VIEW.includePlayers,
@@ -301,6 +306,7 @@ export function getEntityTags(entity) {
 
 export function getEntityCategory(entity) {
     if (entity?.type === 'core:avatar') return 'player';
+    if (FILE_ENTITY_TYPES.has(entity?.type)) return 'file';
     if (CORE_OBJECT_TYPES.has(entity?.type)) return 'object';
     return 'other';
 }
@@ -316,8 +322,14 @@ export function matchesEntityQuery(entity, query, label = getEntityLabel(entity)
     const shortType = type.split(':').pop() || type;
     const id = String(entity?.id || '').toLocaleLowerCase();
     const owner = String(entity?.data?.owner || '').toLocaleLowerCase();
+    const fileName = String(entity?.data?.name || entity?.data?.fileName || '')
+        .toLocaleLowerCase();
+    const mimeType = String(entity?.data?.mimeType || entity?.data?.type || '')
+        .toLocaleLowerCase();
+    const extension = fileName.includes('.') ? fileName.split('.').pop() : '';
+    const isFile = FILE_ENTITY_TYPES.has(entity?.type);
     const tags = getEntityTags(entity).map((tag) => tag.toLocaleLowerCase());
-    const searchable = [label, type, shortType, id, owner, ...tags]
+    const searchable = [label, type, shortType, id, owner, fileName, mimeType, extension, ...tags]
         .join(' ')
         .toLocaleLowerCase();
 
@@ -337,6 +349,12 @@ export function matchesEntityQuery(entity, query, label = getEntityLabel(entity)
             if (scope === 'type') {
                 return value ? type.includes(value) || shortType.includes(value) : !!type;
             }
+            if (scope === 'file') {
+                return isFile && (!value || [fileName, mimeType, extension]
+                    .some((candidate) => candidate.includes(value)));
+            }
+            if (scope === 'mime') return isFile && (!value || mimeType.includes(value));
+            if (scope === 'ext') return isFile && (!value || extension.includes(value));
             if (scope === 'id') return value ? id.includes(value) : !!id;
             if (scope === 'owner') return value ? owner.includes(value) : !!owner;
         }
@@ -349,12 +367,30 @@ export function matchesEntityQuery(entity, query, label = getEntityLabel(entity)
 export function sortObjectMenuEntities(entities, preferences, labelFor = getEntityLabel) {
     const direction = preferences?.sortDirection === 'desc' ? -1 : 1;
     const sortBy = VALID_SORTS.has(preferences?.sortBy) ? preferences.sortBy : 'name';
+    const manualOrder = Array.isArray(preferences?.manualOrder)
+        ? preferences.manualOrder.map(String)
+        : [];
+    const manualRanks = new Map(manualOrder.map((id, index) => [id, index]));
 
     return [...entities].sort((a, b) => {
         const labelA = labelFor(a);
         const labelB = labelFor(b);
         const typeA = String(a?.type || '');
         const typeB = String(b?.type || '');
+
+        if (sortBy === 'manual') {
+            const rankA = manualRanks.get(String(a?.id));
+            const rankB = manualRanks.get(String(b?.id));
+            const rankedA = rankA !== undefined;
+            const rankedB = rankB !== undefined;
+            if (rankedA !== rankedB) return rankedA ? -1 : 1;
+            if (rankedA && rankA !== rankB) return rankA - rankB;
+
+            let result = compareText(labelA, labelB);
+            if (result === 0) result = compareText(typeA, typeB);
+            if (result === 0) result = compareText(a?.id, b?.id);
+            return result;
+        }
 
         if (sortBy === 'size') {
             const sizeA = getEntityFileSize(a);
@@ -392,6 +428,7 @@ export class ObjectsMenu {
         this.grid = grid;
         this.windowManager = windowManager;
         this.preferences = { ...DEFAULT_OBJECTS_MENU_VIEW };
+        this.manualOrder = [];
         this._refreshTimer = null;
         this._presenceApi = null;
         this._localSelection = new Map();
@@ -407,6 +444,10 @@ export class ObjectsMenu {
         this.preferences = normalizeViewPreferences(
             storage?.api?.get?.(OBJECTS_MENU_VIEW_KEY, DEFAULT_OBJECTS_MENU_VIEW)
         );
+        const savedOrder = storage?.api?.get?.(OBJECTS_MENU_ORDER_KEY, []);
+        this.manualOrder = Array.isArray(savedOrder)
+            ? [...new Set(savedOrder.map(String).filter(Boolean))]
+            : [];
 
         const input = this.grid.modules.get('core.input');
         if (input?.api) {
@@ -602,6 +643,12 @@ export class ObjectsMenu {
                 border-color: #00e676;
                 background: rgba(0,230,118,0.14);
                 box-shadow: inset 0 0 0 1px rgba(0,230,118,0.3);
+            }
+            .objects-menu-row.drag-target-before {
+                box-shadow: inset 0 3px 0 #818cf8;
+            }
+            .objects-menu-row.drag-target-after {
+                box-shadow: inset 0 -3px 0 #818cf8;
             }
             .objects-menu-list.drag-root-target {
                 outline: 1px dashed rgba(0,230,118,0.75);
@@ -821,9 +868,9 @@ export class ObjectsMenu {
         const search = document.createElement('input');
         search.className = 'objects-menu-search';
         search.type = 'search';
-        search.placeholder = 'Search name, type, tag…';
-        search.setAttribute('aria-label', 'Search objects, users, entity types, ids, or tags');
-        search.title = 'Search names, types, ids, owners, and tags. Try tag:favorite, type:file, or #interactive.';
+        search.placeholder = 'Search objects and files…';
+        search.setAttribute('aria-label', 'Search objects, files, users, entity types, ids, or tags');
+        search.title = 'Search names, types, ids, owners, tags, and files. Try file:pdf, mime:image, ext:glb, tag:favorite, or #interactive.';
         search.addEventListener('input', () => {
             root._objectsMenuState.query = search.value;
             this._renderRoot(root);
@@ -992,6 +1039,13 @@ export class ObjectsMenu {
         );
     }
 
+    _saveManualOrder() {
+        this.grid.modules.get('core.storage')?.api?.set?.(
+            OBJECTS_MENU_ORDER_KEY,
+            this.manualOrder
+        );
+    }
+
     _updatePreferences(patch) {
         this.preferences = normalizeViewPreferences({ ...this.preferences, ...patch });
         if (!this.preferences.highlightOnHover) this._clearHoverHighlight();
@@ -1009,7 +1063,7 @@ export class ObjectsMenu {
         const ui = this.grid.modules.get('core.ui');
         if (!ui?.api?.showContextMenu) return;
 
-        const counts = { object: 0, player: 0, other: 0 };
+        const counts = { object: 0, file: 0, player: 0, other: 0 };
         for (const entity of this._getCurrentEntities()) {
             counts[getEntityCategory(entity)]++;
         }
@@ -1025,6 +1079,13 @@ export class ObjectsMenu {
                 role: 'menuitemcheckbox',
                 checked: this.preferences.includeObjects,
                 action: toggle('includeObjects')
+            },
+            {
+                label: `Files (${counts.file})`,
+                icon: checked(this.preferences.includeFiles),
+                role: 'menuitemcheckbox',
+                checked: this.preferences.includeFiles,
+                action: toggle('includeFiles')
             },
             {
                 label: `Users (${counts.player})`,
@@ -1057,6 +1118,13 @@ export class ObjectsMenu {
             { separator: true },
             { header: 'Sort by' },
             {
+                label: 'Manual order',
+                icon: checked(this.preferences.sortBy === 'manual'),
+                role: 'menuitemradio',
+                checked: this.preferences.sortBy === 'manual',
+                action: () => this._updatePreferences({ sortBy: 'manual' })
+            },
+            {
                 label: 'Name',
                 icon: checked(this.preferences.sortBy === 'name'),
                 role: 'menuitemradio',
@@ -1076,23 +1144,28 @@ export class ObjectsMenu {
                 role: 'menuitemradio',
                 checked: this.preferences.sortBy === 'size',
                 action: () => this._updatePreferences({ sortBy: 'size' })
-            },
-            { separator: true },
-            {
-                label: 'Ascending',
-                icon: checked(this.preferences.sortDirection === 'asc'),
-                role: 'menuitemradio',
-                checked: this.preferences.sortDirection === 'asc',
-                action: () => this._updatePreferences({ sortDirection: 'asc' })
-            },
-            {
-                label: 'Descending',
-                icon: checked(this.preferences.sortDirection === 'desc'),
-                role: 'menuitemradio',
-                checked: this.preferences.sortDirection === 'desc',
-                action: () => this._updatePreferences({ sortDirection: 'desc' })
             }
         ];
+
+        if (this.preferences.sortBy !== 'manual') {
+            items.push(
+                { separator: true },
+                {
+                    label: 'Ascending',
+                    icon: checked(this.preferences.sortDirection === 'asc'),
+                    role: 'menuitemradio',
+                    checked: this.preferences.sortDirection === 'asc',
+                    action: () => this._updatePreferences({ sortDirection: 'asc' })
+                },
+                {
+                    label: 'Descending',
+                    icon: checked(this.preferences.sortDirection === 'desc'),
+                    role: 'menuitemradio',
+                    checked: this.preferences.sortDirection === 'desc',
+                    action: () => this._updatePreferences({ sortDirection: 'desc' })
+                }
+            );
+        }
 
         if (!this._isDefaultView()) {
             items.push(
@@ -1176,6 +1249,7 @@ export class ObjectsMenu {
     }
 
     _categoryEnabled(category) {
+        if (category === 'file') return this.preferences.includeFiles;
         if (category === 'player') return this.preferences.includePlayers;
         if (category === 'other') return this.preferences.includeOtherEntities;
         return this.preferences.includeObjects;
@@ -1201,16 +1275,22 @@ export class ObjectsMenu {
                 this._categoryEnabled(getEntityCategory(entity))
                 && matchesEntityQuery(entity, query)
             ),
-            this.preferences
+            { ...this.preferences, manualOrder: this.manualOrder }
         );
 
         count.textContent = `${filtered.length} of ${current.length}`;
         const visibleKinds = [];
         if (this.preferences.includeObjects) visibleKinds.push('objects');
+        if (this.preferences.includeFiles) visibleKinds.push('files');
         if (this.preferences.includePlayers) visibleKinds.push('users');
         if (this.preferences.includeOtherEntities) visibleKinds.push('other');
-        const sortLabel = this.preferences.sortBy === 'size' ? 'file size' : this.preferences.sortBy;
-        scope.textContent = `${visibleKinds.join(' + ') || 'nothing'} · ${sortLabel} ${this.preferences.sortDirection === 'asc' ? '↑' : '↓'}`;
+        const sortLabel = this.preferences.sortBy === 'size'
+            ? 'file size'
+            : this.preferences.sortBy === 'manual' ? 'manual order' : this.preferences.sortBy;
+        const directionLabel = this.preferences.sortBy === 'manual'
+            ? ''
+            : ` ${this.preferences.sortDirection === 'asc' ? '↑' : '↓'}`;
+        scope.textContent = `${visibleKinds.join(' + ') || 'nothing'} · ${sortLabel}${directionLabel}`;
         scope.title = scope.textContent;
         viewButton?.classList.toggle('active', !this._isDefaultView());
 
@@ -1459,7 +1539,7 @@ export class ObjectsMenu {
 
         if (parentable) {
             row.draggable = true;
-            row.title = 'Click to select. Drag onto another object to parent; drop on empty list space to unparent.';
+            row.title = 'Click to select. Drop near a row edge to reorder; drop in its center to parent; drop on empty space to unparent.';
             row.addEventListener('dragstart', (event) => {
                 const entityIds = this._dragIdsForEntity(entity, root);
                 if (!entityIds.length) {
@@ -1487,23 +1567,44 @@ export class ObjectsMenu {
             row.addEventListener('dragover', (event) => {
                 const entityIds = this._readDraggedEntityIds(event.dataTransfer);
                 if (!entityIds.length || entityIds.includes(String(entity.id))) return;
+                const rect = row.getBoundingClientRect();
+                const relativeY = (event.clientY - rect.top) / Math.max(1, rect.height);
+                const reorderPosition = relativeY <= 0.28
+                    ? 'before'
+                    : relativeY >= 0.72 ? 'after' : null;
+                const canReorder = reorderPosition
+                    && this._canReorderEntityIds(entityIds, entity.id);
+                if (!canReorder && !this._canHostHierarchyChildren(entity)) return;
                 event.preventDefault();
                 event.stopPropagation();
                 if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
                 row.closest?.('.objects-menu-list')?.classList.remove('drag-root-target');
-                row.classList.add('drag-target');
+                this._clearDropTargets();
+                if (canReorder) {
+                    row.dataset.dropPosition = reorderPosition;
+                    row.classList.add(`drag-target-${reorderPosition}`);
+                } else {
+                    row.classList.add('drag-target');
+                }
             });
             row.addEventListener('dragleave', (event) => {
                 if (event.relatedTarget && row.contains(event.relatedTarget)) return;
-                row.classList.remove('drag-target');
+                row.classList.remove('drag-target', 'drag-target-before', 'drag-target-after');
+                delete row.dataset.dropPosition;
             });
             row.addEventListener('drop', (event) => {
                 const entityIds = this._readDraggedEntityIds(event.dataTransfer);
                 if (!entityIds.length) return;
                 event.preventDefault();
                 event.stopPropagation();
-                row.classList.remove('drag-target');
-                this._queueHierarchyDrop(entityIds, entity.id);
+                const dropPosition = row.dataset.dropPosition;
+                row.classList.remove('drag-target', 'drag-target-before', 'drag-target-after');
+                delete row.dataset.dropPosition;
+                if (dropPosition === 'before' || dropPosition === 'after') {
+                    this._reorderEntityIds(entityIds, entity.id, dropPosition === 'after');
+                } else {
+                    this._queueHierarchyDrop(entityIds, entity.id);
+                }
             });
         }
 
@@ -1754,11 +1855,67 @@ export class ObjectsMenu {
 
     _clearDragClasses() {
         for (const row of document.querySelectorAll('.objects-menu-row')) {
-            row.classList.remove('drag-source', 'drag-target');
+            row.classList.remove(
+                'drag-source',
+                'drag-target',
+                'drag-target-before',
+                'drag-target-after'
+            );
+            delete row.dataset.dropPosition;
         }
         for (const list of document.querySelectorAll('.objects-menu-list')) {
             list.classList.remove('drag-root-target');
         }
+    }
+
+    _clearDropTargets() {
+        for (const row of document.querySelectorAll('.objects-menu-row')) {
+            row.classList.remove('drag-target', 'drag-target-before', 'drag-target-after');
+            delete row.dataset.dropPosition;
+        }
+    }
+
+    _canReorderEntityIds(rawEntityIds, rawTargetId) {
+        const targetId = String(rawTargetId);
+        const target = this._getEntity(targetId);
+        if (!target || rawEntityIds.map(String).includes(targetId)) return false;
+        const targetParentId = getEntityHierarchyParentId(target) || null;
+        const roots = this._selectedHierarchyRoots(
+            [...new Set(rawEntityIds.map(String))]
+                .filter((id) => this._isParentableEntity(this._getEntity(id)))
+        );
+        return roots.length > 0 && roots.every((id) =>
+            (getEntityHierarchyParentId(this._getEntity(id)) || null) === targetParentId);
+    }
+
+    _reorderEntityIds(rawEntityIds, rawTargetId, after = false) {
+        const targetId = String(rawTargetId);
+        if (!this._canReorderEntityIds(rawEntityIds, targetId)) {
+            this._notify('Objects can be reordered beside siblings with the same parent');
+            return false;
+        }
+
+        const roots = this._selectedHierarchyRoots([...new Set(rawEntityIds.map(String))]);
+        const moving = new Set(roots);
+        const current = sortObjectMenuEntities(
+            this._getCurrentEntities(),
+            { ...this.preferences, manualOrder: this.manualOrder }
+        ).map((entity) => String(entity.id));
+        const moved = current.filter((id) => moving.has(id));
+        const remaining = current.filter((id) => !moving.has(id));
+        const targetIndex = remaining.indexOf(targetId);
+        if (!moved.length || targetIndex < 0) return false;
+        remaining.splice(targetIndex + (after ? 1 : 0), 0, ...moved);
+
+        this.manualOrder = [...new Set(remaining)];
+        this.preferences = normalizeViewPreferences({
+            ...this.preferences,
+            sortBy: 'manual'
+        });
+        this._saveManualOrder();
+        this._savePreferences();
+        this._refreshAll();
+        return true;
     }
 
     _startMarquee(event, list) {
