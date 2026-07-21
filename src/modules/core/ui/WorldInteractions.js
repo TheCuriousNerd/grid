@@ -2999,6 +2999,7 @@ export class WorldInteractions {
         const content = document.createElement('div');
         let disposeCurrentPane = () => {};
         let selectCurrentTab = null;
+        let componentViewState = null;
 
         const render = (win = null) => {
             disposeCurrentPane();
@@ -3098,12 +3099,14 @@ export class WorldInteractions {
             if (!entity.data?.transient) {
                 panes.Access = () => this._buildObjectAccessPane(entity);
             }
-            panes.Components = () => this._buildComponentsPane(entity);
+            panes.Components = () => this._buildComponentsPane(entity, componentViewState);
             panes.Info = () => this._buildInfoPane(entity);
             if (entity.type === 'core:file') panes.Data = () => createFileDataView(this.grid, entity.id);
 
             disposeCurrentPane = () => {
                 const current = pane.firstElementChild;
+                componentViewState = current?._captureComponentEditorState?.()
+                    || componentViewState;
                 current?._disposeFileDataView?.();
                 current?._disposeComponentEditor?.();
             };
@@ -3363,15 +3366,17 @@ export class WorldInteractions {
         return pane;
     }
 
-    _buildComponentsPane(entity) {
+    _buildComponentsPane(entity, viewState = null) {
         const editor = new ComponentEditor(this.grid, {
             target: { kind: 'object', id: entity.id },
             targetKind: 'object',
             readOnly: !this._canLocally(
                 'entity:modify', entity.data?.owner, entity.data?.mutationAccess),
-            intro: 'Attach reusable capabilities to this object. Configuration is saved with the object; playback and other runtime state are not.'
+            intro: 'Attach reusable capabilities to this object. Configuration is saved with the object; playback and other runtime state are not.',
+            viewState
         });
         const pane = editor.build();
+        pane._captureComponentEditorState = () => editor.getViewState();
         pane._disposeComponentEditor = () => editor.destroy();
         return pane;
     }
