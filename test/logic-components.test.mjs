@@ -537,7 +537,7 @@ test('State Machine keeps state transient and runs conditional transitions and s
     await waitForAsyncWork();
 
     assert.equal(await harness.runtime.invokeComponentAction('machine', 'trigger', { event: 'open' }), false);
-    assert.equal(harness.runtime.invokeComponentAction(
+    assert.equal(await harness.runtime.invokeComponentAction(
         'machine', 'set-variable', { name: 'unlocked', value: true }), true);
     assert.equal(await harness.runtime.invokeComponentAction('machine', 'trigger', { event: 'open' }), true);
     assert.deepEqual(operations, [{ state: 'open' }]);
