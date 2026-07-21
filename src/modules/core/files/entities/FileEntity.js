@@ -857,6 +857,11 @@ export class FileEntity extends Entity {
         if (!texture) return; // preview not loaded yet — applied on load
         this.imagePlane.material.map = texture;
         this.imagePlane.material.color.setHex(0xffffff);
+        // Availability changes restore the material's recorded base color.
+        // A freshly dropped image records the blue placeholder before its
+        // async preview loads, so replace that stale baseline along with the
+        // visible tint or the ingest-complete transition turns the image blue.
+        this.imagePlane.material.userData._fileOriginalColor = 0xffffff;
         this.imagePlane.material.needsUpdate = true;
     }
 
