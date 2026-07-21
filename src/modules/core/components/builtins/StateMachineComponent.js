@@ -333,12 +333,20 @@ export class StateMachineComponentRuntime {
         if (!this.context.replication?.isEnabled?.()) {
             return await this.executeReplicatedCommand(name, args, source);
         }
-        const result = await this.context.replication.sendCommand(name, args, {
-            // This never enters the wire packet. It only preserves the local
-            // bounded action trace when the authority invokes itself.
-            localContext: source
-        });
-        return result?.sent === true && result?.accepted !== false;
+        try {
+            const result = await this.context.replication.sendCommand(name, args, {
+                // This never enters the wire packet. It only preserves the local
+                // bounded action trace when the authority invokes itself.
+                localContext: source
+            });
+            return result?.sent === true && result?.accepted !== false;
+        } catch (error) {
+            // Authority absence is an expected fail-closed result for visitors,
+            // offline owners, and Plaza. It must not poison the component's
+            // lifecycle status as though its runtime implementation failed.
+            if (error?.code === 'COMPONENT_AUTHORITY_UNREACHABLE') return false;
+            throw error;
+        }
     }
 
     applyReplicatedState(state, replicationContext = {}) {

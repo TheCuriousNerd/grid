@@ -547,6 +547,56 @@ test('fixed-owner authority may advance its epoch without widening designated ha
         'designated transitions still require a registered authority provider');
 });
 
+test('State Machine follower actions fail closed without poisoning runtime status', async () => {
+    const registry = new ComponentRegistry();
+    registry.register(createStateMachineComponentDefinition());
+    const component = registry.create('state-machine', {
+        initialState: 'idle',
+        states: [{ name: 'idle', onEnter: [], onExit: [] }],
+        variables: {},
+        transitions: []
+    }, { id: 'state-machine-1', targetKind: 'object' });
+    const object = {
+        id: 'object-1',
+        data: { owner: 'layer-owner-key', components: [component] }
+    };
+    const modules = new Map([
+        ['core.spaces', {
+            api: {
+                getActiveLayer: () => 3,
+                getActiveEntityIds: () => new Set([object.id]),
+                getContext: () => ({
+                    type: 'personal', owner: 'layer-owner-key', targetLayer: 3
+                }),
+                getLayerInfo: () => ({ owner: 'layer-owner-key' })
+            }
+        }],
+        ['core.users', {
+            api: { getCurrentUser: () => ({ publicKey: 'visitor-key' }) }
+        }],
+        ['core.entities', { api: { get: (id) => id === object.id ? object : null } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id), emit() {} } };
+    const replication = new ComponentReplicationManager({
+        getLocalPublicKey: () => 'visitor-key',
+        resolvePeerForPublicKey: () => null,
+        setInterval: null
+    });
+    const runtime = new ComponentRuntimeManager(
+        grid, registry, new BehaviorRegistry(), null, { replication });
+
+    runtime.attachObject(object);
+    for (let turn = 0; turn < 4; turn++) {
+        await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(await runtime.invokeComponentAction(component.id, 'reset'), false);
+    assert.equal(runtime.getStatus({ kind: 'object', id: object.id }, component.id).state,
+        'ready');
+
+    runtime.destroy();
+    replication.destroy();
+});
+
 test('owner-local State Machine actions use replication and publish the final chained state', async () => {
     const emitted = [];
     const registry = new ComponentRegistry();
