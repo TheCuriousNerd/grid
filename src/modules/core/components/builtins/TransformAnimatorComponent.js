@@ -282,8 +282,11 @@ export class TransformAnimatorComponentRuntime {
         return { accepted, previousState };
     }
 
-    reconcileReplicatedPrediction(_prediction, resolution) {
-        const state = resolution?.authoritativeState;
+    reconcileReplicatedPrediction(prediction, resolution) {
+        const state = resolution?.authoritativeState
+            || (resolution?.accepted === false
+                ? prediction?.value?.previousState || prediction?.previousState
+                : null);
         return state ? this.applyReplicatedState(state) : false;
     }
 
