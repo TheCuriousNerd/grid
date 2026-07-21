@@ -21,6 +21,10 @@ import {
     INTERNAL_BASELINE_REQUEST_COMMAND,
     ReplicationPacketKind
 } from '../src/modules/core/components/ComponentReplicationManager.js';
+import {
+    StateMachineComponentRuntime,
+    createStateMachineComponentDefinition
+} from '../src/modules/core/components/builtins/StateMachineComponent.js';
 
 function identity(overrides = {}) {
     return createSimulationIdentity({
@@ -41,6 +45,30 @@ function runtimeState(value = 0) {
         predictions: [],
         reconciliations: []
     };
+}
+
+function stateMachineRuntime(component, operations, emitted) {
+    const context = {
+        target: { kind: 'object', id: 'owner-wire-object-1' },
+        host: { target: { kind: 'object', id: 'owner-wire-object-1' } },
+        getComponent: () => component,
+        setStatus() {},
+        manager: {
+            async executeTriggerAction(_host, action) {
+                operations.push(structuredClone(action));
+                return true;
+            }
+        },
+        grid: {
+            modules: {
+                emit(name, payload) {
+                    emitted.push({ name, payload: structuredClone(payload) });
+                }
+            }
+        },
+        replication: { isEnabled: () => true }
+    };
+    return new StateMachineComponentRuntime(context);
 }
 
 function sharedDefinition(options = {}) {
@@ -300,9 +328,10 @@ test('simulation identity is stable, owner-wire based, and collision safe', () =
     }), /targetId must equal its layerId/);
 });
 
-test('subsystem policy is explicit and enables only the existing authored prefab path', () => {
+test('subsystem policy enables only tested State Machine and authored Prefab paths', () => {
     assert.equal(SUBSYSTEM_REPLICATION_POLICIES['state-machine'].mode,
         ReplicationMode.AUTHORITATIVE_STATE);
+    assert.equal(SUBSYSTEM_REPLICATION_POLICIES['state-machine'].enabled, true);
     assert.equal(SUBSYSTEM_REPLICATION_POLICIES['transform-animator'].mode,
         ReplicationMode.PREDICTED_PRESENTATION);
     for (const name of [
@@ -417,6 +446,112 @@ test('signed baseline, delta, and event streams converge and deduplicate', async
     assert.ok(usage.some((entry) => entry.networkBytes > 0
         && entry.networkMessages === 1));
     assert.equal(follower.manager.getProfilerSnapshot().runtimes.length, 1);
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('State Machine commands execute once on the authority and converge followers', async () => {
+    const network = createNetwork({ autoDelivery: true });
+    const authority = network.add('a', 'key-a', {
+        validateCommandPermission: () => true
+    });
+    const follower = network.add('b', 'key-b');
+    const component = {
+        id: 'component-instance-1',
+        type: 'state-machine',
+        version: 1,
+        enabled: true,
+        properties: {
+            initialState: 'closed',
+            runInitialActions: false,
+            states: [
+                { name: 'closed', onEnter: [], onExit: [] },
+                {
+                    name: 'open',
+                    onEnter: [{ id: 'authority-only-action', type: 'test-action' }],
+                    onExit: []
+                }
+            ],
+            variables: { unlocked: false },
+            transitions: [{
+                event: 'open', from: 'closed', to: 'open',
+                conditions: [{ variable: 'unlocked', operator: 'equals', value: true }],
+                actions: []
+            }]
+        }
+    };
+    const authorityOperations = [];
+    const followerOperations = [];
+    const authorityEvents = [];
+    const followerEvents = [];
+    const authorityRuntime = stateMachineRuntime(
+        component, authorityOperations, authorityEvents);
+    const followerRuntime = stateMachineRuntime(
+        component, followerOperations, followerEvents);
+    await authorityRuntime.start();
+    await followerRuntime.start();
+    const definition = createStateMachineComponentDefinition();
+    register(authority.manager, authorityRuntime, { acquire: true, definition });
+    register(follower.manager, followerRuntime, { definition });
+
+    await authority.manager.publishBaseline(identity());
+    assert.deepEqual(followerRuntime.captureReplicatedState(), {
+        state: 'closed', variables: { unlocked: false }
+    });
+    assert.equal((await follower.manager.sendCommand(
+        identity(), 'set-variable', { name: 'unlocked', value: true })).sent, true);
+    assert.equal((await follower.manager.sendCommand(
+        identity(), 'trigger', { event: 'open' })).sent, true);
+
+    assert.deepEqual(authorityRuntime.captureReplicatedState(), {
+        state: 'open', variables: { unlocked: true }
+    });
+    assert.deepEqual(followerRuntime.captureReplicatedState(), {
+        state: 'open', variables: { unlocked: true }
+    });
+    assert.equal(authorityOperations.length, 1,
+        'the authority executes the authored onEnter action exactly once');
+    assert.equal(followerOperations.length, 0,
+        'followers apply state without executing authored action chains');
+    assert.equal(followerEvents.some((entry) =>
+        entry.name === 'component:state-changed'
+        && entry.payload.replicated === true), true);
+    assert.equal(authority.manager.getDiagnostics(identity()).diagnostics.acceptedCommands, 2);
+
+    authorityRuntime.destroy();
+    followerRuntime.destroy();
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('periodic authority baselines recover late join and reconnect without a new mutation', async () => {
+    const network = createNetwork({ autoDelivery: true, now: 1_000 });
+    const authority = network.add('a', 'key-a');
+    const follower = network.add('b', 'key-b');
+    const authorityRuntime = runtimeState(4);
+    const followerRuntime = runtimeState(-1);
+    register(authority.manager, authorityRuntime, { acquire: true });
+    register(follower.manager, followerRuntime);
+
+    await authority.manager._maintenance();
+    assert.deepEqual(followerRuntime.state, { value: 4 },
+        'the first periodic baseline initializes a late follower');
+
+    network.setInterest('a', []);
+    authorityRuntime.state = { value: 9 };
+    network.clock.value += 1_000;
+    await authority.manager._maintenance();
+    assert.deepEqual(followerRuntime.state, { value: 4 },
+        'an uninterested follower receives no offline state');
+
+    network.setInterest('a', ['b']);
+    network.clock.value += 1_000;
+    await authority.manager._maintenance();
+    assert.deepEqual(followerRuntime.state, { value: 9 },
+        're-established interest receives current state without another mutation');
+    assert.equal(authority.manager.getDiagnostics(identity()).revision, 1,
+        'catch-up snapshots do not manufacture persistent runtime revisions');
+
     authority.manager.destroy();
     follower.manager.destroy();
 });

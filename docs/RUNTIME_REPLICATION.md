@@ -149,6 +149,12 @@ authority epoch. Packets also carry monotonic ticks and state revisions.
    `adoptAuthorityAssignment`, then acquires locally if its public key matches.
 6. Stale epochs are ignored; two keys for one epoch are a split-brain error.
 
+Fixed layer-owner and object-owner runtimes may advance to a higher epoch when
+the same verified authored owner remains the packet signer. This is the narrow
+hot-reload/reconnect rollover path; it cannot change the authority key.
+`designated` authority transitions still require an active scoped provider and
+durable authored assignment.
+
 The manager deliberately does not announce handoffs on its transient transport.
 An authority change is durable authored state and must pass existing layer
 permission and signature checks. Plaza remains excluded until it has an explicit
@@ -258,11 +264,11 @@ send failure, budget failure, or timeout. Rejections include authoritative state
 so optimistic presentation can roll back coherently. Prediction never grants
 permission and never persists the predicted value as authored configuration.
 
-## Initial subsystem policy
+## Current subsystem policy
 
-| Subsystem | Declared mode | Enabled in Tier 12 foundation | Reconnect rule |
+| Subsystem | Declared mode | Runtime enabled | Reconnect rule |
 |---|---|---:|---|
-| State Machine | `authoritative-state` | No | Restore state/variables from authority baseline; only authority runs actions. |
+| State Machine | `authoritative-state` | Yes, Tier 16 | Restore state/variables from authority baseline; only authority runs actions. |
 | Transform Animator | `predicted-presentation` | No | Restore sparse play state/progress; do not send per-frame transforms. |
 | Physics | `local-only` | No | Restart from authored configuration until a physics adapter exists. |
 | AI/navigation | `local-only` | No | Restart locally until Tier 14 authority and path lifetimes exist. |
@@ -275,6 +281,23 @@ permission and never persists the predicted value as authored configuration.
 Declaring a future mode does not silently enable it. Each shared subsystem needs
 an explicit adapter, deterministic state/version rules, authority tests, late
 join/reconnect tests, and measured budgets before its policy flips to enabled.
+
+### State Machine activation
+
+State Machine is the first live runtime adapter. The authored layer owner is the
+sole fixed authority; the matching local signer auto-acquires that role from the
+stable owner/layer identity, while visitors remain followers. `set-state`,
+`toggle`, `reset`, `set-variable`, and `trigger` travel as signed, bounded
+`owner-authored-command` packets. Remote commands use the same object mutation
+policy as component edits (or `space:modify` for a space component), so peer
+connectivity alone never grants execution authority.
+
+The authority executes exit/transition/enter action lists exactly once and then
+publishes `{ state, variables }`. Followers apply that state without replaying
+the action lists. One-Hz preserved-revision baselines make late join and
+reconnect converge even when no later mutation occurs. State remains transient:
+authored configuration still persists through component transactions, while
+current state and variables stay on the bounded runtime stream.
 
 ## Integration points
 
@@ -293,9 +316,10 @@ The foundation becomes active through these bounded hooks:
    the runtime. Authority-only adapters must gate their scheduled work on
    `context.replication.isAuthority()` and its authority abort signal.
 3. **Spaces/transactions:** map visiting local entity IDs back to owner wire IDs;
-   derive owner/permissions and interest from the active layer; persist authority
-   assignment/epoch through the Tier 8 signed authored mutation path. Do not
-   enable this on Plaza.
+   derive fixed owner authority, command permissions, and interest from the
+   active layer. Designated authority assignment/epochs still persist through
+   the Tier 8 signed authored mutation path. Do not enable shared runtimes on
+   Plaza.
 4. **Network:** inject `sendSignedToPeer`, peer lookup by ID/public key, and a
    typed `component-runtime-v1` listener. The listener disposer must pair
    `network.api.on(type, handler)` with `off` during unload. Resolve network and
@@ -303,15 +327,22 @@ The foundation becomes active through these bounded hooks:
    reload.
 5. **Scheduler/profiler:** pass `{ networkBytes, networkMessages }` to the
    instance schedule handle's `reportMetrics`; merge the manager's profiler
-   snapshot into runtime diagnostics.
-6. **Built-ins:** add State Machine and Transform Animator adapters only after
-   their two-profile, handoff, reconnect, and late-join acceptance tests pass.
-   Tier 13 and Tier 14 consume the declared local-only policy until their own
-   clock/navigation contracts provide safe adapters.
+   snapshot into runtime diagnostics. Registered shared runtimes without a
+   schedule, including State Machine, receive a zero-CPU profiler row so their
+   role, epoch, revision, latency, rejection, bandwidth, and divergence data
+   remain visible.
+6. **Built-ins:** State Machine is enabled with fixed layer-owner authority and
+   permission-checked commands. Transform Animator remains local-only until its
+   prediction, handoff, reconnect, and late-join acceptance tests pass. Tier 13
+   and Tier 14 remain local-only until their clock/navigation contracts provide
+   safe adapters.
 7. **Lifecycle:** start once after dependencies are ready; on `core.network`
-   reload, replace the transport subscription; on `core.components` unload,
-   call `destroy()` to dispose the listener/timer, abort authority work, clear
-   predictions/interpolation/gaps, and release opaque/budget state.
+   reload, replace the transport subscription. A `core.components` reload
+   captures shared state at `module:before-unload`, before owner-type suspension,
+   restores it without replaying authored actions, and increments a continuing
+   fixed authority's epoch. A real unload calls `destroy()` to dispose the
+   listener/timer, abort authority work, clear predictions/interpolation/gaps,
+   and release opaque/budget state.
 
 `getDiagnostics(identity)` and `getProfilerSnapshot()` expose authority owner,
 epoch, tick, revision, latency, rejected commands, divergence, bytes/messages,
@@ -333,6 +364,11 @@ errors. Diagnostics callbacks are observational and cannot affect replication.
 - opaque late-definition replay;
 - interest filtering, state byte caps, and token-bucket throttling;
 - predicted-command rollback on signed rejection;
+- State Machine permission routing, authority-only action execution, final-state
+  convergence after reentrant transitions, and periodic late-join/reconnect
+  baselines;
+- State Machine visiting-context rebind, fixed-owner epoch rollover, repeat
+  hot-reload state carry, and unscheduled profiler visibility;
 - interpolated presentation; and
 - transport, timer, authority-signal, and queue teardown.
 
