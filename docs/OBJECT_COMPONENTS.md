@@ -543,6 +543,16 @@ object audio can optionally show its full-volume and maximum-distance spheres.
 Cleanup pauses media, clears its source, disconnects and removes the audio node,
 revokes temporary URLs, and releases the file reference.
 
+**Synchronize playback** is enabled by default. In an owned space the layer
+owner publishes a sparse authoritative transport clock, and visitor commands
+pass through the existing mutation-permission boundary. Followers align position
+to network time without receiving audio frames. A local autoplay block keeps the
+desired shared position and retries after a user gesture; mute, accessibility,
+listener, mixer, and spatial presentation choices remain local. Turning the
+option off restores per-client playback. A visitor hydrating an already-playing
+source seeks to the resolved position at its current gain instead of replaying
+the source's fade-in; a later shared play edge still applies the authored fade.
+
 ### Space Lighting
 
 The `space-lighting` component configures one space's hemisphere fill and
@@ -598,6 +608,10 @@ single-instance. The runtime uses the ordinary component asset-reference path,
 loads lazily, rejects stale async generations, and owns its texture, media
 element, object URL, and reference cleanup. The scene only borrows the resulting
 texture.
+
+Video skybox transport is still local per client. Authored playback settings
+synchronize, but current time and play/pause state do not yet use the shared
+playback adapter.
 
 Disabling or removing the component, leaving the space, or reloading its scene
 or file dependencies deterministically restores the default background.
@@ -764,8 +778,9 @@ variable renames update transition conditions. The serialized format remains
 plain versioned JSON for compatibility, but authors no longer edit raw JSON.
 It can react directly to interaction, enter/exit, and named message events.
 Callable actions set or toggle state, reset, set a variable, or fire a named
-transition. Current state and variables are deliberately transient local
-runtime state; the authored machine definition persists and synchronizes.
+transition. Current state and variables are transient authoritative runtime
+state from the layer owner; followers apply them without replaying action lists.
+The authored machine definition persists and synchronizes separately.
 
 ### Transform Animator
 
@@ -784,6 +799,12 @@ position, Euler rotation, and non-uniform XYZ scale across crashes and restarts.
 At a non-looping endpoint and each loop/ping-pong endpoint, it runs the authored
 `onComplete` action list, emits `component:transform-animation-complete`, and
 sends the chainable `transform-animation-complete` component message.
+
+**Synchronize playback** is enabled by default. The layer owner sends sparse
+play state, phase, direction, cycle, and transport revision rather than per-frame
+transforms. Followers predict play, pause, and reverse for presentation and
+reconcile to authority samples; reset, finish, and completion action lists remain
+authority-owned. Turning synchronization off keeps the animator local.
 
 ### Collider / Walkable Surface
 
@@ -866,6 +887,14 @@ chain. The `play` action accepts optional `{ clip, fadeSeconds, speed }` and
 only — authored properties are never mutated, and editing `clip` or `speed`
 clears the matching override.
 
+**Synchronize playback** is enabled by default. The layer owner publishes the
+active clip and a sparse authoritative phase/direction clock; a follower can
+apply it after the model finishes loading without receiving animation frames.
+Only the authority runs `onFinished` and its message chain. Shared clip changes
+use deterministic hard cuts because sparse state does not encode mixer blend
+weights, warp state, or transition start instants. Turning the option off keeps
+clip playback local and preserves authored cross-fades.
+
 ### Text / Sign
 
 `text-sign` creates a canvas-backed, raycast-tagged sign with wrapped multiline
@@ -943,6 +972,8 @@ generation so large source files do not consume unbounded world texture memory.
 Video screens expose a live elapsed/total-time progress control in their
 expanded component card and can seek without persisting playback position.
 Background color alpha is combined with the screen's authored opacity.
+Video transport is still local per client; authored media settings synchronize,
+but current play/pause state and position do not use the shared playback adapter.
 
 Web sources use the UI module's managed CSS3D surface layer and may be made
 non-interactive while the object is being selected or transformed. They run in
@@ -1455,10 +1486,11 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   thumbnails. Linked reconciliation is owner-authoritative and shares the resulting
   entity graph; definition libraries themselves are personal, not a collaborative
   multi-writer document.
-- Interaction and Trigger components remain local event producers, as do audio
-  transport and named behavior messages. State Machine actions route through
-  signed runtime commands: the layer owner executes accepted transitions once,
-  and followers receive current state/variables without replaying action lists.
+- Interaction and Trigger components remain local event producers, as do named
+  behavior messages. State Machine and the bounded shared-playback components
+  route declared controls through signed runtime commands; the layer owner runs
+  accepted side effects once, and followers apply state without replaying action
+  lists or crossed cues.
 - Plaza-wide component editing and replication need a future signed authority
   and revision model; the current editor deliberately exposes Plaza components
   as read-only.
@@ -1469,10 +1501,15 @@ Trusted behavior types use `components.api.registerBehavior(definition,
   properties. A `core.components` hot reload carries that transient state in
   memory, advances the fixed-owner epoch, and does not replay action lists; an
   application restart still begins from authored initial configuration. Timer
-  clocks, animation progress, particle state, media playback
-  position, and web activation consent remain transient per client. Persisting
-  any selected runtime state still needs an explicit authored checkpoint rather
-  than per-frame property writes.
+  clocks, particle state, and web activation consent remain transient per client.
+  Transform Animator, Model Animation, Audio Source, and explicitly opted-in
+  Timeline instances now have bounded sparse playback adapters, but their runtime
+  state is still transient rather than persisted. FileEntity audio/video, Media
+  Screen video, video skybox position, physics/controller simulation and
+  collision/trigger events, navigation/AI runtime, particles/VFX state, Creator
+  runtime state, remaining rendering presentation, and World UI runtime/input
+  events remain per-client. Persisting any selected runtime state still needs an
+  explicit authored checkpoint rather than per-frame property writes.
 - Model Animation clips are picked from a live runtime-populated dropdown
   (`runtime-enum`), falling back to free text while clips load. Particles
   support seeded fixed-step simulation, distance trails, textures, flipbooks,

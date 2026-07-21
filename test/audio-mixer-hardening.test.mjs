@@ -4,7 +4,81 @@ import test from 'node:test';
 import audioModule from '../src/modules/core/audio/index.js';
 import { AudioManager } from '../src/modules/core/audio/AudioManager.js';
 import { AudioEnvironment, AudioMixer } from '../src/modules/core/audio/AudioMixer.js';
+import { createSharedPlaybackState } from '../src/modules/core/components/SharedPlaybackReplication.js';
 import { AudioSourceComponentRuntime } from '../src/modules/core/components/builtins/AudioSourceComponent.js';
+
+function flushAsyncWork() {
+    return new Promise((resolve) => setImmediate(resolve));
+}
+
+function sharedAudioHarness(propertyOverrides = {}) {
+    let networkTime = 10_000;
+    const component = {
+        id: 'shared-audio-source',
+        properties: {
+            asset: { hash: 'a'.repeat(64), name: 'audio.ogg', mimeType: 'audio/ogg' },
+            syncPlayback: true,
+            loop: false,
+            volume: 1,
+            fadeIn: 1,
+            fadeOut: 1,
+            spatial: false,
+            ...propertyOverrides
+        }
+    };
+    const context = {
+        target: { kind: 'space', id: '1' },
+        getComponent: () => component,
+        setStatus() {},
+        replication: {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => false
+        },
+        grid: { modules: { get(id) {
+            if (id === 'core.spaces') {
+                return { api: { getContext: () => ({ type: 'visiting' }) } };
+            }
+            if (id === 'core.network') {
+                return { api: {
+                    getNetworkTime: () => networkTime,
+                    getClockDiagnostics: () => ({
+                        synchronized: true,
+                        clockId: 'clock-audio'
+                    })
+                } };
+            }
+            return null;
+        } } }
+    };
+    return {
+        component,
+        context,
+        setNetworkTime(value) { networkTime = value; }
+    };
+}
+
+function audioState({
+    status = 'playing',
+    playing = status === 'playing',
+    time = 2,
+    transportRevision = 1
+} = {}) {
+    return createSharedPlaybackState({
+        enabled: true,
+        time,
+        playing,
+        direction: 1,
+        rate: 1,
+        cycle: 0,
+        transportRevision,
+        sampledAt: 10_000,
+        clockSynchronized: true,
+        clockId: 'clock-audio',
+        phaseAge: 0,
+        status
+    });
+}
 
 class MockParam {
     constructor(context, value = 0) {
@@ -401,6 +475,236 @@ test('Audio Source applies authored fade-out before pause or reset', () => {
     assert.equal(stops[1].fade, 1.75);
     stops[1].onStopped();
     assert.equal(runtime.media.element.currentTime, 0);
+});
+
+test('Audio Source applies each replicated transport edge once across repeated baselines', async () => {
+    const harness = sharedAudioHarness();
+    let starts = 0;
+    const stops = [];
+    const element = {
+        currentTime: 0,
+        duration: 20,
+        readyState: 4,
+        paused: true
+    };
+    const media = { element };
+    const runtime = new AudioSourceComponentRuntime(harness.context);
+    runtime.media = media;
+    runtime._ensureMedia = async () => media;
+    runtime._beginPlayback = async () => {
+        starts++;
+        element.paused = false;
+        return true;
+    };
+    runtime._endPlayback = (options) => {
+        stops.push({ ...options });
+        element.paused = true;
+        if (options.reset) element.currentTime = 0;
+        return true;
+    };
+
+    const applyTwice = async (state) => {
+        assert.equal(runtime.applyReplicatedState(state), true);
+        await flushAsyncWork();
+        assert.equal(runtime.applyReplicatedState({ ...state }), true);
+        await flushAsyncWork();
+    };
+    await applyTwice(audioState({ status: 'playing', transportRevision: 1 }));
+    assert.equal(starts, 1, 'a same-revision playing baseline does not restart fade-in');
+
+    await applyTwice(audioState({
+        status: 'paused', playing: false, time: 4, transportRevision: 2
+    }));
+    assert.equal(stops.length, 1, 'a same-revision paused baseline does not restart fade-out');
+    assert.equal(stops[0].reset, false);
+
+    await applyTwice(audioState({
+        status: 'stopped', playing: false, time: 0, transportRevision: 3
+    }));
+    assert.equal(stops.length, 2, 'a same-revision stopped baseline does not restart reset fade');
+    assert.equal(stops[1].reset, true);
+});
+
+test('Audio Source late-join hydration starts at current gain without replaying fade-in', async () => {
+    const harness = sharedAudioHarness({ fadeIn: 10, volume: 0.65 });
+    const updates = [];
+    let starts = 0;
+    let fades = 0;
+    const element = {
+        currentTime: 0,
+        duration: 60,
+        readyState: 4,
+        paused: true,
+        async play() { this.paused = false; },
+        pause() { this.paused = true; }
+    };
+    const media = {
+        element,
+        mixerHandle: {
+            update(options) { updates.push(options); },
+            start() { starts++; },
+            fadeTo() { fades++; }
+        }
+    };
+    const runtime = new AudioSourceComponentRuntime(harness.context);
+    runtime.media = media;
+    runtime._ensureMedia = async () => media;
+
+    assert.equal(runtime.applyReplicatedState(audioState({
+        status: 'playing', time: 30, transportRevision: 7
+    })), true);
+    await flushAsyncWork();
+
+    assert.equal(element.currentTime, 30);
+    assert.equal(starts, 1);
+    assert.equal(fades, 0, 'a hydration baseline does not restart a long local fade');
+    assert.ok(updates.some((entry) => entry.gain === 0.65));
+});
+
+test('Audio Source play is envelope-idempotent while already running', async () => {
+    const harness = sharedAudioHarness({ fadeIn: 5 });
+    let plays = 0;
+    let fades = 0;
+    const element = {
+        currentTime: 2,
+        duration: 20,
+        readyState: 4,
+        paused: false,
+        async play() { plays++; },
+        pause() { this.paused = true; }
+    };
+    const media = {
+        element,
+        mixerHandle: {
+            update() {},
+            start() {},
+            fadeTo() { fades++; }
+        }
+    };
+    const runtime = new AudioSourceComponentRuntime(harness.context);
+    runtime.media = media;
+    runtime._ensureMedia = async () => media;
+    runtime.desiredPlaybackState = 'playing';
+
+    assert.equal(await runtime.play({ seconds: 6 }), true);
+    assert.equal(element.currentTime, 6);
+    assert.equal(plays, 0);
+    assert.equal(fades, 0);
+});
+
+test('Audio Source paused fade keeps its logical anchor while native media is still moving', (t) => {
+    let monotonic = 1_000;
+    t.mock.method(globalThis.performance, 'now', () => monotonic);
+    const harness = sharedAudioHarness({ fadeOut: 2 });
+    const stops = [];
+    const element = {
+        currentTime: 8,
+        duration: 20,
+        paused: false,
+        pause() { this.paused = true; }
+    };
+    const runtime = new AudioSourceComponentRuntime(harness.context);
+    runtime.media = {
+        element,
+        mixerHandle: { stop: (options) => { stops.push(options); return true; } }
+    };
+    runtime.desiredPlaybackState = 'playing';
+    runtime._setTransportAnchor(8, {
+        now: 10_000, synchronized: true, id: 'clock-audio'
+    });
+
+    assert.equal(runtime.pause(), true);
+    assert.equal(stops.length, 1);
+    assert.equal(stops[0].fade, 2);
+    element.currentTime = 9.5;
+    monotonic += 1_500;
+    harness.setNetworkTime(11_500);
+    const state = runtime.captureReplicatedState();
+    assert.equal(state.status, 'paused');
+    assert.equal(state.playing, false);
+    assert.equal(state.time, 8,
+        'the fade tail cannot advance the paused logical transport anchor');
+});
+
+test('Audio Source rejects a stale asynchronous play completion after pause wins', async () => {
+    const harness = sharedAudioHarness({ fadeIn: 1, fadeOut: 0 });
+    let releasePlay;
+    let transportPauses = 0;
+    let starts = 0;
+    let fades = 0;
+    const element = {
+        currentTime: 0,
+        duration: 20,
+        readyState: 4,
+        paused: true,
+        play() {
+            return new Promise((resolve) => {
+                releasePlay = () => {
+                    this.paused = false;
+                    resolve();
+                };
+            });
+        },
+        pause() {
+            transportPauses++;
+            this.paused = true;
+        }
+    };
+    const mixerHandle = {
+        update() {},
+        start() { starts++; },
+        fadeTo() { fades++; },
+        stop() { return true; }
+    };
+    const media = { element, mixerHandle };
+    const runtime = new AudioSourceComponentRuntime(harness.context);
+    runtime.media = media;
+    runtime._ensureMedia = async () => media;
+
+    const pendingPlay = runtime.play();
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(typeof releasePlay, 'function');
+    assert.equal(runtime.pause(), true);
+    releasePlay();
+    assert.equal(await pendingPlay, true);
+
+    assert.equal(runtime.desiredPlaybackState, 'paused');
+    assert.equal(element.paused, true);
+    assert.ok(transportPauses >= 1, 'the stale native play is actively returned to paused');
+    assert.equal(starts, 0, 'stale play never acquires a mixer voice');
+    assert.equal(fades, 0, 'stale play never starts a fade-in envelope');
+});
+
+test('Audio Source quiesces a stale replaced element even when the new transport is playing', async () => {
+    const harness = sharedAudioHarness({ fadeIn: 0 });
+    let releasePlay;
+    let pauses = 0;
+    const element = {
+        paused: true,
+        play() {
+            return new Promise((resolve) => {
+                releasePlay = () => {
+                    this.paused = false;
+                    resolve();
+                };
+            });
+        },
+        pause() { pauses++; this.paused = true; }
+    };
+    const staleMedia = { element };
+    const runtime = new AudioSourceComponentRuntime(harness.context);
+    runtime.media = staleMedia;
+    runtime.desiredPlaybackState = 'playing';
+
+    const pending = runtime._startPlayback(staleMedia, { generation: 0 });
+    await Promise.resolve();
+    runtime.media = { element: { paused: false } };
+    releasePlay();
+
+    assert.equal(await pending, false);
+    assert.equal(element.paused, true);
+    assert.equal(pauses, 1);
 });
 
 test('Audio Source releases its mixer voice when native media playback ends', () => {

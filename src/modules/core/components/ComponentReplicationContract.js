@@ -702,7 +702,7 @@ export const SUBSYSTEM_REPLICATION_POLICIES = deepFreeze({
     'transform-animator': {
         mode: ReplicationMode.PREDICTED_PRESENTATION,
         authority: RuntimeAuthorityPolicy.LAYER_OWNER,
-        enabled: false,
+        enabled: true,
         reconnect: 'baseline restores sparse play state and progress',
         events: 'control boundaries replicate; per-frame transforms do not'
     },
@@ -721,18 +721,32 @@ export const SUBSYSTEM_REPLICATION_POLICIES = deepFreeze({
         events: 'AI runtime state remains local until a navigation/AI adapter opts in'
     },
     timelines: {
-        mode: ReplicationMode.LOCAL_ONLY,
+        mode: ReplicationMode.AUTHORITATIVE_STATE,
         authority: RuntimeAuthorityPolicy.LAYER_OWNER,
-        enabled: false,
-        reconnect: 'restart from authored timeline state',
-        events: 'timeline clocks and cuts remain local until a timeline adapter opts in'
+        enabled: true,
+        reconnect: 'replicated-clock timelines extrapolate a sparse authority baseline',
+        events: 'only the authority dispatches cues; local clocks remain explicitly opted out'
+    },
+    'model-animation': {
+        mode: ReplicationMode.AUTHORITATIVE_STATE,
+        authority: RuntimeAuthorityPolicy.LAYER_OWNER,
+        enabled: true,
+        reconnect: 'Model Animation resolves its sparse authority clock after model assets load',
+        events: 'only the authority executes animation-finished action lists'
+    },
+    'audio-source': {
+        mode: ReplicationMode.AUTHORITATIVE_STATE,
+        authority: RuntimeAuthorityPolicy.LAYER_OWNER,
+        enabled: true,
+        reconnect: 'Audio Source resolves its sparse authority clock after audio metadata loads',
+        events: 'transport is shared while user-gesture consent and audio accessibility stay local'
     },
     'media-audio': {
         mode: ReplicationMode.LOCAL_ONLY,
         authority: RuntimeAuthorityPolicy.LAYER_OWNER,
         enabled: false,
-        reconnect: 'restart from authored autoplay configuration',
-        events: 'playback clocks and user-gesture consent remain local'
+        reconnect: 'FileEntity media, Media Screen video, and video skyboxes restart locally',
+        events: 'non-component media transport remains local until each surface has an adapter'
     },
     particles: {
         mode: ReplicationMode.LOCAL_ONLY,

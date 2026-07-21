@@ -16,6 +16,7 @@ import {
     parseModelAsset
 } from '../src/modules/core/assets/ModelAssetLoader.js';
 import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
+import { createSharedPlaybackState } from '../src/modules/core/components/SharedPlaybackReplication.js';
 import {
     ModelAnimationComponentRuntime,
     createModelAnimationComponentDefinition
@@ -61,6 +62,34 @@ function makeAnimationHarness(component, object, { manager = null } = {}) {
             current = next;
         }
     };
+}
+
+function makeSharedAnimationHarness(component, object, {
+    authority = true,
+    publishBaseline = async () => true,
+    networkTime = () => 10_000,
+    clockId = 'clock-model'
+} = {}) {
+    const harness = makeAnimationHarness(component, object);
+    harness.context.replication = {
+        isEnabled: () => true,
+        isShared: () => true,
+        isAuthority: () => authority,
+        publishBaseline
+    };
+    harness.context.grid.modules.get = (id) => {
+        if (id === 'core.spaces') {
+            return { api: { getContext: () => ({ type: 'personal' }) } };
+        }
+        if (id === 'core.network') {
+            return { api: {
+                getNetworkTime: () => networkTime(),
+                getClockDiagnostics: () => ({ synchronized: true, clockId })
+            } };
+        }
+        return null;
+    };
+    return harness;
 }
 
 function animatedModel() {
@@ -377,6 +406,272 @@ test('play accepts transient clip/fade/speed args and restart accepts a clip', (
     runtime.updateFrame(0.1);
     assert.equal(runtime.mixer.timeScale, 3,
         'an authored speed edit supersedes the transient speed');
+    runtime.destroy();
+});
+
+test('unsynchronized model animation preserves authored cross-fades', () => {
+    const root = new THREE.Group();
+    root.add(animatedModel());
+    const component = makeComponent('model-animation', {
+        clip: 'MoveX', speed: 1, loop: 'repeat', autoplay: true,
+        syncPlayback: false, crossFade: 1, onFinished: []
+    });
+    const harness = makeAnimationHarness(component, { id: 'local-cross-fade', mesh: root });
+    const runtime = new ModelAnimationComponentRuntime(harness.context);
+    runtime.start();
+
+    const previous = runtime.action;
+    assert.equal(runtime.play({ clip: 'MoveFarther', fadeSeconds: 1 }), true);
+    const selected = runtime.action;
+    runtime.updateFrame(0.25);
+
+    assert.equal(previous.isRunning(), true,
+        'the outgoing local action remains active for its authored fade');
+    assert.ok(previous.getEffectiveWeight() > 0 && previous.getEffectiveWeight() < 1);
+    assert.ok(selected.getEffectiveWeight() > 0 && selected.getEffectiveWeight() < 1);
+    runtime.destroy();
+});
+
+test('shared model clip switches hard-cut authority and clear stale follower blends', async (t) => {
+    t.mock.method(globalThis.performance, 'now', () => 1_000);
+    const properties = {
+        clip: 'MoveX', speed: 1, loop: 'repeat', autoplay: true,
+        syncPlayback: true, crossFade: 1, onFinished: []
+    };
+    const authorityRoot = new THREE.Group();
+    authorityRoot.add(animatedModel());
+    const authorityHarness = makeSharedAnimationHarness(
+        makeComponent('model-animation', properties),
+        { id: 'shared-fade-authority', mesh: authorityRoot }
+    );
+    const authority = new ModelAnimationComponentRuntime(authorityHarness.context);
+    authority.start();
+    await authority.onReplicationRegistered();
+    const initialState = authority.captureReplicatedState();
+    const authorityPrevious = authority.action;
+
+    assert.equal(authority.play({ clip: 'MoveFarther', fadeSeconds: 1 }), true);
+    authority.mixer.update(0);
+    assert.equal(authorityPrevious.isRunning(), false,
+        'shared authority does not start a local-only cross-fade');
+    assert.equal(authority.action.getEffectiveWeight(), 1);
+    const switchedState = authority.captureReplicatedState();
+    assert.equal('fadeRemaining' in switchedState, false,
+        'shared baselines do not advertise an under-specified blend phase');
+
+    const followerRoot = new THREE.Group();
+    followerRoot.add(animatedModel());
+    const followerHarness = makeSharedAnimationHarness(
+        makeComponent('model-animation', properties),
+        { id: 'shared-fade-follower', mesh: followerRoot },
+        { authority: false }
+    );
+    const follower = new ModelAnimationComponentRuntime(followerHarness.context);
+    follower.start();
+    assert.equal(follower.applyReplicatedState(initialState), true);
+    const followerPrevious = follower.action;
+
+    // Simulate blend state scheduled by an older sample/implementation. The
+    // next authoritative clip sample must normalize both actions instead of
+    // leaving a partial weight or time warp behind.
+    const followerSelected = follower.mixer.clipAction(
+        follower.clips.find((clip) => clip.name === 'MoveFarther'),
+        follower.source
+    );
+    followerSelected.reset().play();
+    followerPrevious.crossFadeTo(followerSelected, 1, true);
+    follower.mixer.update(0.25);
+    assert.ok(followerSelected.getEffectiveWeight() > 0
+        && followerSelected.getEffectiveWeight() < 1);
+
+    assert.equal(follower.applyReplicatedState(switchedState), true);
+    follower.mixer.update(0);
+    assert.equal(follower.action, followerSelected);
+    assert.equal(followerPrevious.isRunning(), false);
+    assert.equal(followerSelected.isRunning(), true);
+    assert.equal(followerSelected.getEffectiveWeight(), 1);
+    assert.equal(followerSelected.getEffectiveTimeScale(), 1,
+        'the selected action cannot retain cross-fade warping');
+    assert.ok(Math.abs(followerSelected.time - authority.action.time) < 1e-9);
+
+    follower.destroy();
+    authority.destroy();
+});
+
+test('reverse ping-pong autoplay publishes an immediate end-aligned baseline', async (t) => {
+    t.mock.method(globalThis.performance, 'now', () => 1_000);
+    const root = new THREE.Group();
+    root.add(animatedModel());
+    const component = makeComponent('model-animation', {
+        clip: 'MoveX', speed: -1, loop: 'ping-pong', autoplay: true,
+        syncPlayback: true, crossFade: 0, onFinished: []
+    });
+    const baselines = [];
+    const harness = makeSharedAnimationHarness(component, {
+        id: 'reverse-ping-pong-shared', mesh: root
+    }, {
+        publishBaseline: async (state) => { baselines.push(structuredClone(state)); return true; }
+    });
+    const runtime = new ModelAnimationComponentRuntime(harness.context);
+    runtime.start();
+    await runtime.onReplicationRegistered();
+
+    assert.equal(baselines.length, 1);
+    assert.equal(baselines[0].playing, true);
+    assert.equal(baselines[0].direction, -1);
+    assert.equal(baselines[0].time, 1,
+        'reverse ping-pong starts at the clip end before the first mixer frame');
+    assert.equal(baselines[0].cycle, 0,
+        'the private Three.js -1 loop sentinel never enters the wire baseline');
+    assert.equal(baselines[0].clockId, 'clock-model');
+    assert.equal(baselines[0].phaseAge, 0);
+    runtime.destroy();
+});
+
+test('model animation preserves delayed-source distance and ping-pong parity across rebuilds', () => {
+    const delayedRoot = new THREE.Group();
+    const delayedComponent = makeComponent('model-animation', {
+        clip: 'MoveX', speed: 2, loop: 'repeat', autoplay: true,
+        syncPlayback: false, crossFade: 0, onFinished: []
+    });
+    const delayedHarness = makeAnimationHarness(delayedComponent, {
+        id: 'delayed-animation-source', mesh: delayedRoot
+    });
+    const delayed = new ModelAnimationComponentRuntime(delayedHarness.context);
+    delayed.start();
+    for (let frame = 0; frame < 4; frame++) delayed.updateFrame(0.25);
+    assert.equal(delayed.pendingSourceDistance, 2);
+    assert.equal(delayed.captureReplicatedState().pendingDistance, 2);
+
+    delayedRoot.add(animatedModel());
+    delayed.updateFrame(0);
+    assert.equal(delayed.playbackCycle, 2);
+    assert.equal(delayed.action._loopCount, 2);
+    assert.ok(Math.abs(delayed.action.time) < 1e-9,
+        'late source discovery consumes accumulated distance instead of restarting');
+    delayed.destroy();
+
+    const rebuildRoot = new THREE.Group();
+    const firstModel = animatedModel();
+    rebuildRoot.add(firstModel);
+    const rebuildComponent = makeComponent('model-animation', {
+        clip: 'MoveX', speed: 1, loop: 'ping-pong', autoplay: true,
+        syncPlayback: false, crossFade: 0, onFinished: []
+    });
+    const rebuildHarness = makeAnimationHarness(rebuildComponent, {
+        id: 'rebuilt-animation-source', mesh: rebuildRoot
+    });
+    const rebuilt = new ModelAnimationComponentRuntime(rebuildHarness.context);
+    rebuilt.start();
+    for (let frame = 0; frame < 5; frame++) rebuilt.updateFrame(0.25);
+    assert.equal(rebuilt.action._loopCount, 1);
+    const beforePose = firstModel.position.x;
+    const beforeTime = rebuilt.action.time;
+
+    const replacement = animatedModel();
+    rebuildRoot.remove(firstModel);
+    rebuildRoot.add(replacement);
+    rebuilt.updateFrame(0);
+    assert.equal(rebuilt.action._loopCount, 1,
+        'source rebuild retains the odd ping-pong leg');
+    assert.ok(Math.abs(rebuilt.action.time - beforeTime) < 1e-9);
+    assert.ok(Math.abs(replacement.position.x - beforePose) < 1e-9,
+        'the replacement model samples the same mirrored pose');
+    rebuilt.destroy();
+});
+
+test('shared model animation preserves post-receipt delay while a foreign-clock source loads', (t) => {
+    let monotonic = 1_000;
+    t.mock.method(globalThis.performance, 'now', () => monotonic);
+    const root = new THREE.Group();
+    const component = makeComponent('model-animation', {
+        clip: 'MoveX', speed: 1, loop: 'repeat', autoplay: false,
+        syncPlayback: true, crossFade: 0, onFinished: []
+    });
+    const harness = makeSharedAnimationHarness(component, {
+        id: 'foreign-clock-delayed-model', mesh: root
+    }, {
+        authority: false,
+        networkTime: () => 50_000,
+        clockId: 'clock-follower'
+    });
+    const runtime = new ModelAnimationComponentRuntime(harness.context);
+    runtime.start();
+    const state = createSharedPlaybackState({
+        time: 0.2,
+        playing: true,
+        direction: 1,
+        rate: 1,
+        cycle: 0,
+        transportRevision: 4,
+        sampledAt: 10_000,
+        clockSynchronized: true,
+        clockId: 'clock-authority',
+        phaseAge: 0,
+        sourcePending: false,
+        pendingDistance: 0,
+        status: 'playing',
+        clip: 'MoveX'
+    });
+
+    assert.equal(runtime.applyReplicatedState(state), true);
+    assert.equal(runtime.mixer, null);
+    monotonic += 500;
+    runtime.updateFrame(0);
+    assert.ok(Math.abs(runtime.pendingSourceDistance - 0.5) < 1e-9);
+
+    root.add(animatedModel());
+    runtime.updateFrame(0);
+    assert.ok(Math.abs(runtime.action.time - 0.7) < 1e-9,
+        'source readiness includes receiver-side wait without comparing foreign clocks');
+    assert.equal(runtime.playbackState, 'playing');
+    runtime.destroy();
+});
+
+test('replicated model commands reject null and array argument payloads without mutation', () => {
+    const root = new THREE.Group();
+    root.add(animatedModel());
+    const component = makeComponent('model-animation', {
+        clip: 'MoveX', speed: 1, loop: 'repeat', autoplay: false,
+        syncPlayback: false, crossFade: 0, onFinished: []
+    });
+    const harness = makeAnimationHarness(component, { id: 'command-shape-model', mesh: root });
+    const runtime = new ModelAnimationComponentRuntime(harness.context);
+    runtime.start();
+    const before = runtime.captureReplicatedState();
+
+    for (const args of [null, [], 'play']) {
+        assert.equal(runtime.validateReplicatedCommand('play', args), false);
+        assert.equal(runtime.executeReplicatedCommand('play', args), false);
+        assert.equal(runtime.executeReplicatedCommand('pause', args), false);
+    }
+    assert.equal(runtime.playbackState, before.status);
+    assert.equal(runtime.transportRevision, before.transportRevision);
+    runtime.destroy();
+});
+
+test('shared model animation advances by monotonic wall time rather than a stalled frame delta', async (t) => {
+    let monotonic = 1_000;
+    t.mock.method(globalThis.performance, 'now', () => monotonic);
+    const root = new THREE.Group();
+    root.add(animatedModel());
+    const component = makeComponent('model-animation', {
+        clip: 'MoveX', speed: 1, loop: 'repeat', autoplay: true,
+        syncPlayback: true, crossFade: 0, onFinished: []
+    });
+    const harness = makeSharedAnimationHarness(component, {
+        id: 'wall-clock-model', mesh: root
+    });
+    const runtime = new ModelAnimationComponentRuntime(harness.context);
+    runtime.start();
+    await runtime.onReplicationRegistered();
+
+    runtime.updateFrame(999);
+    assert.equal(runtime.action.time, 0,
+        'a synthetic frame delta cannot jump synchronized playback');
+    monotonic += 250;
+    runtime.updateFrame(0);
+    assert.ok(Math.abs(runtime.action.time - 0.25) < 1e-9);
     runtime.destroy();
 });
 

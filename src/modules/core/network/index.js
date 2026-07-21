@@ -248,6 +248,9 @@ export default {
         this.api.sendToPublicKey = this.api.sendToPublicKey.bind(this);
         this.api.getMetrics = this.api.getMetrics.bind(this);
         this.api.getDiagnostics = this.api.getDiagnostics.bind(this);
+        this.api.getNetworkTime = this.api.getNetworkTime.bind(this);
+        this.api.getNetworkClockId = this.api.getNetworkClockId.bind(this);
+        this.api.getClockDiagnostics = this.api.getClockDiagnostics.bind(this);
         this.api.retryConnection = this.api.retryConnection.bind(this);
         this.api.getConnectionHealth = this.api.getConnectionHealth.bind(this);
         this.api.getPeerQuality = this.api.getPeerQuality.bind(this);
@@ -418,9 +421,29 @@ export default {
             return { ...this.manager.metrics, health: this.manager.connectionHealth };
         },
 
+        getNetworkTime(localNow = Date.now()) {
+            return this.manager?.getNetworkTime?.(localNow) ?? localNow;
+        },
+
+        getNetworkClockId() {
+            return this.manager?.getNetworkClockId?.() || null;
+        },
+
+        getClockDiagnostics() {
+            return this.manager?.getClockDiagnostics?.() || {
+                synchronized: false,
+                clockId: null,
+                offsetMs: 0,
+                rttMs: null,
+                sampleCount: 0,
+                lastSampleAt: null
+            };
+        },
+
         getDiagnostics() {
             return {
                 metrics: { ...this.manager.metrics, health: this.manager.connectionHealth },
+                clock: this.manager.getClockDiagnostics(),
                 log: [...this.manager.diagnosticsLog]
             };
         },

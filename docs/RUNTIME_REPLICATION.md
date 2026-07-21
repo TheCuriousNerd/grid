@@ -217,6 +217,13 @@ baseline request, and does not speculate across the gap. The returned baseline
 supersedes the gap buffer. Packet IDs and command IDs have bounded dedupe maps;
 command sessions also require contiguous requester sequences.
 
+A newly registered follower also sends that internal baseline request
+proactively. This closes the late-join case where the authority has not yet seen
+the visitor and therefore cannot include it in interest for a periodic baseline.
+Maintenance retries the request, subject to the same cooldown, permission, and
+interest checks, until a valid baseline has been applied, so late-join or
+re-registration convergence does not depend on a later mutation.
+
 Inbound processing fails closed unless all of these hold:
 
 - the outer message was cryptographically verified;
@@ -264,17 +271,47 @@ send failure, budget failure, or timeout. Rejections include authoritative state
 so optimistic presentation can roll back coherently. Prediction never grants
 permission and never persists the predicted value as authored configuration.
 
+### Network-aligned playback time
+
+Shared playback samples use `core.network.api.getNetworkTime()` rather than
+assuming that two device clocks agree. The existing latency ping/pong records
+the client send/receive and server receive/send timestamps, rejects malformed or
+out-of-bounds observations, keeps at most 20 samples, and selects the lowest-
+round-trip sample as the offset estimate. Each backend process supplies a stable
+clock ID for its lifetime; a different LAN server or restarted backend therefore
+has a different domain, and samples from distinct domains are never blended.
+The estimate expires after 20 seconds without a valid sample. Diagnostics expose
+synchronization/freshness, clock ID, offset, round trip, sample count, and the
+last-sample time. Before the first valid sample, and after expiry, playback falls
+back to the local wall clock.
+
+This is a presentation-alignment clock, not distributed simulation consensus or
+sample-accurate audio scheduling. Sparse state carries an authority sample time,
+play state, position, direction/rate, cycle, transport revision, clock ID, and a
+bounded `phaseAge`. Rendered playback advances by monotonic elapsed time rather
+than offset deltas. If a background authority's render loop stalls while
+maintenance still publishes, `phaseAge` records how old its last presented phase
+is. A follower in the same fresh clock domain advances against aligned absolute
+time. For a foreign, cross-server, stale, or missing domain, it applies only that
+bounded phase age instead of comparing unrelated wall-clock values, then resumes
+monotonic local progression. Neither path synthesizes crossed cues or completion
+events.
+
 ## Current subsystem policy
 
 | Subsystem | Declared mode | Runtime enabled | Reconnect rule |
 |---|---|---:|---|
 | State Machine | `authoritative-state` | Yes, Tier 16 | Restore state/variables from authority baseline; only authority runs actions. |
-| Transform Animator | `predicted-presentation` | No | Restore sparse play state/progress; do not send per-frame transforms. |
-| Physics | `local-only` | No | Restart from authored configuration until a physics adapter exists. |
+| Transform Animator | `predicted-presentation` | Tier 17 adapter; release gate pending | Restore sparse play state/progress; predict safe transport controls and reconcile without sending per-frame transforms. |
+| Model Animation | `authoritative-state` | Tier 17 adapter; release gate pending | Restore clip, phase, direction/rate, cycle, and play state after the model becomes available. |
+| Physics/controllers and collision/trigger events | `local-only` | No | Restart from authored configuration until a physics adapter exists. |
 | AI/navigation | `local-only` | No | Restart locally until Tier 14 authority and path lifetimes exist. |
-| Timelines/camera | `local-only` | No | Restart authored state until Tier 13 defines a replicated clock adapter. |
-| Media/audio | `local-only` | No | Restart authored autoplay state; user-gesture consent remains local. |
-| Particles | `local-only` | No | Restart from authored seed/configuration; never serialize live particles. |
+| Timeline | `authoritative-state` when explicitly opted in | Tier 17 adapter; release gate pending | `clock: "replicated"` plus `replicateClock: true` restores the sparse playhead; only authority fires cues/actions. |
+| Audio Source | `authoritative-state` | Tier 17 adapter; release gate pending | Restore sparse transport position/state; audible autoplay consent and accessibility remain local. |
+| FileEntity media, Media Screen video, video skybox | `local-only` | No | Restart authored autoplay state; separate adapters are still required. |
+| Particles/VFX | `local-only` | No | Restart from authored seed/configuration; never serialize live particles or emitter state. |
+| Remaining rendering presentation | `local-only` | No | Rebuild local materials, probes, post effects, shaders, and presentation layers from authored configuration. |
+| World UI runtime/input | `local-only` | No | Rebuild the authored document locally; focus, values, scroll, input, and emitted events stay local. |
 | Creator runtime | `local-only` | No | Restart isolated worker state; no ambient network authority. |
 | Linked Prefab authored reconciliation | `authored-configuration` | Yes, existing path | Signed world snapshots/deltas carry entity graph and source revisions. |
 
@@ -298,6 +335,44 @@ the action lists. One-Hz preserved-revision baselines make late join and
 reconnect converge even when no later mutation occurs. State remains transient:
 authored configuration still persists through component transactions, while
 current state and variables stay on the bounded runtime stream.
+
+### Synchronized playback activation
+
+Transform Animator, Model Animation, and Audio Source opt into the layer-owner
+stream by default through `syncPlayback`; authors may turn it off for deliberately
+local presentation. Timeline is stricter: it is shared only when both
+`clock: "replicated"` and `replicateClock: true` are authored. Plaza continues
+to run these components locally because it has no signed simulation authority.
+
+The authority publishes sparse preserved-revision baselines and accepts only the
+declared, permission-checked transport commands. Transform Animator predicts
+play, pause, and reverse as presentation-only operations; reset/finish and all
+Model Animation, Audio Source, and Timeline commands wait for authoritative
+resolution. Followers resolve elapsed time against the aligned network clock.
+Completion actions, timeline cues/action tracks, and emitted finish chains run
+only on the authority so a late join or correction cannot duplicate side
+effects. Camera cuts still require each user's local authored-camera consent.
+
+Synchronized Model Animation always hard-cuts to the replicated clip and phase;
+the sparse record cannot reproduce Three.js blend weights, warp state, and a
+transition start instant deterministically. `syncPlayback: false` keeps the
+authored local cross-fade behavior.
+
+Audio Source keeps logical desired transport separate from audible readiness. A
+browser autoplay rejection cannot prevent runtime registration or baseline
+application; the local client reports the blocked state and retries after a user
+gesture. This preserves shared position while retaining local mute, listener,
+accessibility, mixer allocation, and browser-consent policy. Initial hydration
+of an already-playing source seeks to the resolved position and joins at current
+gain instead of replaying `fadeIn`; later authoritative play edges still retain
+the authored fade, and maintenance samples do not restart it.
+
+This activation does not cover FileEntity audio/video playback, Media Screen
+video, video skyboxes, physics/controller simulation and collision/trigger
+events, navigation/AI runtime, particles/VFX state, Creator runtime state,
+remaining rendering presentation state, or World UI runtime/input events. Each
+still needs its own versioned state, authority, permission/consent, late-join,
+and budget contract.
 
 ## Integration points
 
@@ -332,10 +407,12 @@ The foundation becomes active through these bounded hooks:
    role, epoch, revision, latency, rejection, bandwidth, and divergence data
    remain visible.
 6. **Built-ins:** State Machine is enabled with fixed layer-owner authority and
-   permission-checked commands. Transform Animator remains local-only until its
-   prediction, handoff, reconnect, and late-join acceptance tests pass. Tier 13
-   and Tier 14 remain local-only until their clock/navigation contracts provide
-   safe adapters.
+   permission-checked commands. The Tier 17 candidate adds sparse playback
+   adapters for Transform Animator, Model Animation, Audio Source, and explicitly
+   opted-in Timeline instances; its release gate still requires the acceptance
+   matrix below. Physics/controllers, AI/navigation, particles/VFX, Creator
+   runtime, remaining rendering and World UI runtime state, and the other media
+   surfaces stay local-only.
 7. **Lifecycle:** start once after dependencies are ready; on `core.network`
    reload, replace the transport subscription. A `core.components` reload
    captures shared state at `module:before-unload`, before owner-type suspension,
@@ -375,3 +452,9 @@ errors. Diagnostics callbacks are observational and cannot affect replication.
 Full runtime integration additionally requires two isolated profiles, late join,
 reconnect, ownership transfer, module reload twice, dependency reload, and
 bandwidth/profiler observation for every subsystem that opts in.
+
+The Tier 17 release gate additionally exercises predicted-command rollback,
+pause/seek/reverse/loop phase convergence, a baseline requested before any later
+mutation, delayed model/audio asset readiness, blocked autoplay recovery,
+authority-only cues/completion actions, local opt-out, and the unchanged local
+behavior of FileEntity media, Media Screen video, and video skyboxes.

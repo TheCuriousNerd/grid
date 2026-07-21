@@ -197,6 +197,11 @@ export function startServer(preferredPort = 312, customDataDir = null, staticDir
 
 async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseDataDirLock) {
     const app = express();
+    // Identifies this server clock for the lifetime of this server instance.
+    // Clients on one server may exchange signed messages with clients reached
+    // through the LAN mesh on another server, whose wall clock is a different
+    // freshness domain even when both clocks happen to be close.
+    const clockId = crypto.randomUUID();
 
     const isLoopbackAddress = (address = '') => (
         address === '::1' || address === '127.0.0.1' ||
@@ -3009,6 +3014,7 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         });
 
         ws.on('message', (data) => {
+            const serverReceivedAt = Date.now();
             try {
                 const msg = JSON.parse(data);
 
@@ -3124,10 +3130,14 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                         }
                     }
                 } else if (msg.type === 'latency-ping') {
+                    const serverSentAt = Date.now();
                     ws.send(JSON.stringify({
                         type: 'latency-pong',
                         id: msg.id,
-                        sentAt: msg.sentAt || Date.now()
+                        sentAt: msg.sentAt || serverReceivedAt,
+                        clockId,
+                        serverReceivedAt,
+                        serverSentAt
                     }));
                 } else if (msg.type === 'direct-message') {
                     // Send message to specific peer
