@@ -1922,6 +1922,35 @@ test('an unavailable file restores its original material color when local bytes 
     geometry.dispose();
 });
 
+test('a dropped image keeps a neutral texture tint when ingest completes', () => {
+    const entity = new FileEntity('image-file', 'core:file', {
+        mimeType: 'image/png',
+        state: 'transferring'
+    });
+    entity.mesh = new THREE.Group();
+    entity.imagePlane = new THREE.Mesh(
+        new THREE.PlaneGeometry(1, 1),
+        new THREE.MeshBasicMaterial({ color: 0x6366f1 })
+    );
+    entity.mesh.add(entity.imagePlane);
+
+    // The transferring state runs before the async image preview resolves and
+    // records the blue placeholder as the material's initial base color.
+    entity._setMeshGrayscale(false);
+    entity._previewTexture = new THREE.Texture();
+    entity.applyImageHidden();
+    assert.equal(entity.imagePlane.material.color.getHex(), 0xffffff);
+
+    // Completing local ingest refreshes availability and must not restore the
+    // placeholder tint over the newly loaded texture.
+    entity._setMeshGrayscale(false);
+    assert.equal(entity.imagePlane.material.color.getHex(), 0xffffff);
+
+    entity._previewTexture.dispose();
+    entity.imagePlane.geometry.dispose();
+    entity.imagePlane.material.dispose();
+});
+
 test('serialized object alpha restores generically and composes with file availability', () => {
     const legacy = new Entity('legacy-appearance', 'ext:appearance', {
         color: null,
