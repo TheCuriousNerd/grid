@@ -31,6 +31,7 @@ import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import {
     COMPONENT_DRAG_MIME,
     ComponentEditor,
+    consumeTrustedComponentEditorAction,
     directionFromYawPitch,
     formatMediaTime,
     yawPitchFromDirection
@@ -527,6 +528,55 @@ test('disposing object Properties releases the active component editor', (t) => 
     options.onDispose();
     assert.equal(harness.listeners.get('component:changed')?.size || 0, beforeComponent);
     assert.equal(harness.listeners.get('entity:changed')?.size || 0, beforeEntity);
+});
+
+test('Properties refreshes preserve expanded component editor sections', (t) => {
+    const object = makeEntity('refreshing-component-host', 'core:cube', {
+        name: 'Refreshing Component Host',
+        owner: 'local-user'
+    });
+    object.data.components = [{
+        id: 'persistent-trigger',
+        type: 'trigger',
+        version: 1,
+        enabled: true,
+        properties: { event: 'interact', actions: [] }
+    }];
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.document.createDocumentFragment = () => harness.document.createElement('fragment');
+    harness.modulesById.get('core.entities').api.get = (id) => id === object.id ? object : null;
+    const definition = createTriggerComponentDefinition();
+    harness.modulesById.set('core.components', { api: {
+        listDefinitions: () => [definition],
+        getComponents: () => structuredClone(object.data.components),
+        validateComponent: () => ({ valid: true, errors: [] }),
+        getComponentStatus: () => ({ state: 'ready', message: '' })
+    } });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const options = interactions._buildPropertiesOptions(
+        object.id,
+        'Components',
+        { entityId: object.id, tab: 'Components' }
+    );
+    harness.document.body.appendChild(options.content);
+
+    const firstEditor = options.content.querySelector('.component-editor');
+    firstEditor.querySelector('.ce-expand').dispatch('click');
+    assert.equal(firstEditor.querySelectorAll('.ce-card-body').length, 1);
+
+    options.refresh({ setTitle() {} });
+
+    const refreshedEditor = options.content.querySelector('.component-editor');
+    assert.notEqual(refreshedEditor, firstEditor);
+    assert.equal(refreshedEditor.querySelectorAll('.ce-card-body').length, 1);
+    assert.equal(
+        refreshedEditor.querySelector('.ce-expand').getAttribute('aria-label'),
+        'Collapse component'
+    );
+    options.onDispose();
 });
 
 test('the empty-world spawn menu groups primitive shapes into a submenu', (t) => {
@@ -1513,6 +1563,45 @@ test('component editors start every window appearance with all sections collapse
     nextAppearance.destroy();
 });
 
+test('component commits coalesce synchronous change events into one stable render', async (t) => {
+    const harness = createHarness(t);
+    harness.document.createDocumentFragment = () => harness.document.createElement('fragment');
+    const component = {
+        id: 'stable-component',
+        type: 'trigger',
+        version: 1,
+        enabled: true,
+        properties: { event: 'interact', actions: [] }
+    };
+    harness.modulesById.set('core.components', { api: {
+        listDefinitions: () => [createTriggerComponentDefinition()],
+        getComponents: () => [structuredClone(component)],
+        getComponentRevision: () => 'revision-1',
+        validateComponent: () => ({ valid: true, errors: [] }),
+        getComponentStatus: () => ({ state: 'ready', message: '' })
+    } });
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'object', id: 'stable-host' },
+        targetKind: 'object'
+    });
+    harness.document.body.appendChild(editor.build());
+    editor.expanded.add(component.id);
+    let renders = 0;
+    editor.render = () => { renders++; };
+
+    await editor._mutate(async () => {
+        component.properties.event = 'message';
+        harness.grid.modules.emit('component:changed', {
+            target: { kind: 'object', id: 'stable-host' }
+        });
+        return true;
+    });
+
+    assert.equal(renders, 1);
+    assert.deepEqual([...editor.expanded], [component.id]);
+    editor.destroy();
+});
+
 test('component reorder controls require stable IDs and retain keyboard focus', async (t) => {
     const harness = createHarness(t);
     const definition = createTriggerComponentDefinition();
@@ -2014,7 +2103,16 @@ test('mutating runtime buttons invoke component actions and respect read-only sp
     harness.modulesById.set('core.components', { api: {
         validateComponent: () => ({ valid: true, errors: [] }),
         getComponentStatus: () => ({ state: 'ready' }),
-        async invokeComponentAction(componentId, action, args) {
+        async invokeEditorComponentAction(componentId, action, args, ticket) {
+            assert.deepEqual(consumeTrustedComponentEditorAction(ticket, {
+                componentId,
+                actionName: action
+            }), {
+                componentId,
+                actionName: action,
+                targetKey: 'space:4',
+                eventType: 'click'
+            });
             invocations.push({ componentId, action, args });
             return true;
         }
@@ -2025,6 +2123,10 @@ test('mutating runtime buttons invoke component actions and respect read-only sp
     });
     editor.expanded.add(component.id);
     const card = editor._buildCard(component, definition, [component]);
+    const editorRoot = harness.document.createElement('div');
+    editorRoot.className = 'component-editor';
+    editorRoot.appendChild(card);
+    harness.document.body.appendChild(editorRoot);
     const actions = card.querySelectorAll('.ce-runtime-action');
     assert.equal(actions.length, 2);
     assert.match(actions[0].querySelector('.ce-runtime-action-description').textContent,
@@ -2032,11 +2134,11 @@ test('mutating runtime buttons invoke component actions and respect read-only sp
     const button = actions[0].querySelector('button');
     assert.equal(button.textContent, 'Set to current location');
     assert.equal(button.disabled, false);
-    button.dispatch('click');
+    button.dispatch('click', { type: 'click', isTrusted: true });
     const goToSpawnButton = actions[1].querySelector('button');
     assert.equal(goToSpawnButton.textContent, 'Go to spawn');
     assert.equal(goToSpawnButton.disabled, false);
-    goToSpawnButton.dispatch('click');
+    goToSpawnButton.dispatch('click', { type: 'click', isTrusted: true });
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(invocations, [
         {
@@ -2079,7 +2181,16 @@ test('component runtime playback controls show seconds, poll transient state, an
         validateComponent: () => ({ valid: true, errors: [] }),
         getComponentStatus: () => ({ state: 'ready' }),
         getComponentRuntimeState: () => ({ playback: { ...playback } }),
-        async invokeComponentAction(componentId, action, args) {
+        async invokeEditorComponentAction(componentId, action, args, ticket) {
+            assert.deepEqual(consumeTrustedComponentEditorAction(ticket, {
+                componentId,
+                actionName: action
+            }), {
+                componentId,
+                actionName: action,
+                targetKey: 'object:screen-host',
+                eventType: 'change'
+            });
             invocations.push({ componentId, action, args });
             playback.currentTime = args.seconds;
             playback.paused = false;
@@ -2103,7 +2214,10 @@ test('component runtime playback controls show seconds, poll transient state, an
     };
     editor.expanded.add(component.id);
     const card = editor._buildCard(component, definition, [component]);
-    harness.document.body.appendChild(card);
+    const editorRoot = harness.document.createElement('div');
+    editorRoot.className = 'component-editor';
+    editorRoot.appendChild(card);
+    harness.document.body.appendChild(editorRoot);
 
     assert.equal(formatMediaTime(0), '0:00');
     assert.equal(formatMediaTime(65.9), '1:05');
@@ -2124,7 +2238,7 @@ test('component runtime playback controls show seconds, poll transient state, an
     progress.value = '125.5';
     progress.dispatch('input');
     assert.equal(readout.textContent, '2:05 / 1:02:03');
-    progress.dispatch('change');
+    progress.dispatch('change', { type: 'change', isTrusted: true });
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(invocations, [{
         componentId: 'screen-1', action: 'seek', args: { seconds: 125.5 }
@@ -2168,6 +2282,8 @@ test('entity metadata supports core, player, extension, and normalized tags', ()
     assert.equal(getEntityLabel(titled), 'Sprint plan');
     assert.equal(getEntityCategory(titled), 'other');
     assert.equal(getEntityCategory(makeEntity('cube', 'core:cube')), 'object');
+    assert.equal(getEntityCategory(makeEntity('file', 'core:file')), 'file');
+    assert.equal(getEntityCategory(makeEntity('folder', 'core:directory')), 'file');
     assert.equal(getEntityCategory(makeEntity('avatar', 'core:avatar')), 'player');
     assert.deepEqual(getEntityTags(titled), ['Planning', 'favorite', 'yellow']);
 });
@@ -2196,6 +2312,13 @@ test('search matches names, types, ids, owners, tags, and scoped tokens', () => 
     assert.equal(matchesEntityQuery(entity, 'launch #interactive type:sticky'), true);
     assert.equal(matchesEntityQuery(entity, 'launch #missing'), false);
     assert.equal(matchesEntityQuery(entity, 'type:file'), false);
+
+    const file = makeEntity('manual-pdf', 'core:file', { name: 'Release Notes.PDF' });
+    file.data.mimeType = 'application/pdf';
+    assert.equal(matchesEntityQuery(file, 'file:release'), true);
+    assert.equal(matchesEntityQuery(file, 'mime:pdf'), true);
+    assert.equal(matchesEntityQuery(file, 'ext:pdf'), true);
+    assert.equal(matchesEntityQuery(entity, 'file:release'), false);
 });
 
 test('sorting is stable and deterministic by name or type in both directions', () => {
@@ -2216,6 +2339,13 @@ test('sorting is stable and deterministic by name or type in both directions', (
     assert.deepEqual(
         sortObjectMenuEntities(entities, { sortBy: 'type', sortDirection: 'asc' }).map((e) => e.id),
         ['c', 'a', 'b']
+    );
+    assert.deepEqual(
+        sortObjectMenuEntities(entities, {
+            sortBy: 'manual',
+            manualOrder: ['b', 'c', 'a']
+        }).map((e) => e.id),
+        ['b', 'c', 'a']
     );
 });
 
@@ -2289,6 +2419,59 @@ test('hierarchy filters to active entities, keeps queries per window, and includ
     assert.equal(second.querySelectorAll('.objects-menu-row').length, 3);
     assert.equal(firstSearch.value, 'tag:lighting');
     assert.equal(first.querySelectorAll('.objects-menu-row').length, 1);
+});
+
+test('Files have a dedicated persisted hierarchy filter', (t) => {
+    const cube = makeEntity('cube', 'core:cube', { name: 'Cube' });
+    const file = makeEntity('file', 'core:file', { name: 'Release Notes.pdf' });
+    const folder = makeEntity('folder', 'core:directory', { name: 'References' });
+    const harness = createHarness(t, {
+        entities: [cube, file, folder],
+        activeIds: [cube.id, file.id, folder.id]
+    });
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+
+    root.querySelector('.objects-menu-view-button').dispatch('click');
+    const filesItem = harness.contextMenus.at(-1).items.find(
+        (item) => item.label === 'Files (2)');
+    assert.ok(filesItem);
+    assert.equal(filesItem.checked, true);
+    filesItem.action();
+
+    assert.equal(harness.menu.preferences.includeFiles, false);
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId),
+        ['cube']
+    );
+    assert.equal(harness.storageWrites.at(-1).value.includeFiles, false);
+});
+
+test('manual hierarchy reordering persists and becomes the active sort', (t) => {
+    const entities = [
+        makeEntity('a', 'core:cube', { name: 'Alpha' }),
+        makeEntity('b', 'core:cube', { name: 'Beta' }),
+        makeEntity('c', 'core:cube', { name: 'Gamma' })
+    ];
+    const harness = createHarness(t, {
+        entities,
+        activeIds: entities.map((entity) => entity.id)
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        entities.find((entity) => entity.id === id) || null;
+    const root = harness.menu._buildOptions().content;
+    harness.document.body.appendChild(root);
+
+    assert.equal(harness.menu._reorderEntityIds(['c'], 'a', false), true);
+
+    assert.deepEqual(
+        root.querySelectorAll('.objects-menu-row').map((row) => row.dataset.entityId),
+        ['c', 'a', 'b']
+    );
+    assert.equal(harness.menu.preferences.sortBy, 'manual');
+    assert.equal(root.querySelector('.objects-menu-summary-scope').textContent,
+        'objects + files + other · manual order');
+    assert.deepEqual(harness.storage.get('objectsMenuOrder:v1'), ['c', 'a', 'b']);
 });
 
 test('hover highlighting is persisted and uses the shared thick selection outline', (t) => {
@@ -2891,7 +3074,7 @@ test('users view makes the local user actionable through a self-safe menu', (t) 
         'avatar-remote'
     ]);
     assert.equal(root.querySelector('.objects-menu-summary-count').textContent, '2 of 2');
-    assert.equal(root.querySelector('.objects-menu-summary-scope').textContent, 'objects + users + other · name ↑');
+    assert.equal(root.querySelector('.objects-menu-summary-scope').textContent, 'objects + files + users + other · name ↑');
     assert.equal(rows[0].querySelector('.objects-menu-row-name').textContent, 'Local User');
     assert.deepEqual(
         rows[0].querySelectorAll('.objects-menu-player-badge').map((badge) => badge.textContent),
@@ -2964,7 +3147,7 @@ test('file rows display their known size and expose file-size sorting in View', 
     assert.equal(harness.menu.preferences.sortBy, 'size');
     assert.equal(harness.storageWrites.at(-1).value.sortBy, 'size');
     assert.equal(root.querySelector('.objects-menu-summary-scope').textContent,
-        'objects + other · file size ↑');
+        'objects + files + other · file size ↑');
 });
 
 test('object rows expose a leading movement padlock that uses the shared commit path', async (t) => {
@@ -4514,6 +4697,7 @@ test('showing a new context menu removes the previous nested submenu chain', (t)
 test('default hierarchy view preserves the prior objects-and-extensions listing', () => {
     assert.deepEqual(DEFAULT_OBJECTS_MENU_VIEW, {
         includeObjects: true,
+        includeFiles: true,
         includePlayers: false,
         includeOtherEntities: true,
         showTags: true,
