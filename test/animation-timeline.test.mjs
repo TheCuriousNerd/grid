@@ -420,7 +420,13 @@ test('looped clip and nested-timeline cue segments split across local wraps', ()
     ).length, 1);
 });
 
-function runtimeHarness(properties) {
+function runtimeHarness(properties, {
+    shared = false,
+    authority = true,
+    publishBaseline = async () => true,
+    networkTime = () => 10_000,
+    clockId = 'clock-timeline'
+} = {}) {
     const navigation = new THREE.PerspectiveCamera();
     const director = new CameraDirector({ navigationCamera: navigation });
     director.setAutomaticConsent(true);
@@ -474,13 +480,33 @@ function runtimeHarness(properties) {
         manager,
         grid: {
             modules: {
-                get: (id) => id === 'core.scene' ? { cameraDirector: director } : null,
+                get: (id) => {
+                    if (id === 'core.scene') return { cameraDirector: director };
+                    if (shared && id === 'core.spaces') {
+                        return { api: { getContext: () => ({ type: 'personal' }) } };
+                    }
+                    if (shared && id === 'core.network') {
+                        return { api: {
+                            getNetworkTime: () => networkTime(),
+                            getClockDiagnostics: () => ({ synchronized: true, clockId })
+                        } };
+                    }
+                    return null;
+                },
                 emit: (name, payload) => emitted.push({ name, payload })
             }
         },
         getComponent: () => component,
         setStatus() {}
     };
+    if (shared) {
+        context.replication = {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => authority,
+            publishBaseline
+        };
+    }
     return {
         runtime: new TimelineComponentRuntime(context),
         component, director, navigation, shot, applied, cleared, emitted, invoked, messages
@@ -572,7 +598,7 @@ test('timeline recording returns one authored patch and never writes during samp
     harness.runtime.destroy();
 
     const definition = createTimelineComponentDefinition();
-    assert.equal(definition.replication.runtime.mode, 'local-only');
+    assert.equal(definition.replication.runtime.mode, 'authoritative-state');
     assert.deepEqual(definition.targets, ['object', 'space']);
     assert.equal(definition.propertySchema.sourceAssets.editor, 'json');
     assert.equal(definition.propertySchema.timelineAsset.editor, 'json');
@@ -680,5 +706,58 @@ test('replicated timeline clock rejects stale consumed samples and versions hand
     assert.equal(harness.runtime.applyReplicatedClock({
         stateVersion: 99, sessionId: 'authority-b', revision: 3, tick: 0, time: 2
     }), false);
+    harness.runtime.destroy();
+});
+
+test('replicated timeline seek updates playback behind a private preview and rejects malformed args', () => {
+    const properties = {
+        sourceAssets: { version: 1, clips: [clip()], timelines: [] },
+        timelineAsset: timeline({ tracks: [] }),
+        autoplay: false, loopMode: 'loop', speed: 1,
+        clock: 'replicated', replicateClock: true
+    };
+    const harness = runtimeHarness(properties);
+    harness.runtime.start();
+    assert.equal(harness.runtime.beginPreview({ seconds: 0.5 }), true);
+    assert.equal(harness.runtime.previewTime, 0.5);
+
+    assert.equal(harness.runtime.executeReplicatedCommand('seek', { seconds: 2 }), true);
+    assert.equal(harness.runtime.playhead, 2,
+        'authority seek updates shared playback even while this user privately previews');
+    assert.equal(harness.runtime.previewTime, 0.5,
+        'a remote transport command never hijacks the private preview playhead');
+    assert.equal(harness.runtime.endPreview(), true);
+    assert.equal(harness.runtime.previewTime, 2,
+        'ending preview reveals the updated shared transport position');
+
+    for (const args of [null, [], '2', { seconds: 'not-a-number' }]) {
+        assert.equal(harness.runtime.validateReplicatedCommand('seek', args), false);
+        assert.equal(harness.runtime.executeReplicatedCommand('seek', args), false);
+    }
+    assert.equal(harness.runtime.validateReplicatedCommand('play', null), false);
+    assert.equal(harness.runtime.validateReplicatedCommand('reverse', []), false);
+    assert.equal(harness.runtime.playhead, 2);
+    harness.runtime.destroy();
+});
+
+test('shared timeline advances by monotonic wall time rather than a stalled frame delta', async (t) => {
+    let monotonic = 1_000;
+    t.mock.method(globalThis.performance, 'now', () => monotonic);
+    const properties = {
+        sourceAssets: { version: 1, clips: [], timelines: [] },
+        timelineAsset: timeline({ duration: 3, tracks: [] }),
+        autoplay: true, loopMode: 'loop', speed: 1,
+        clock: 'replicated', replicateClock: true
+    };
+    const harness = runtimeHarness(properties, { shared: true });
+    harness.runtime.start();
+    await harness.runtime.onReplicationRegistered();
+
+    harness.runtime.updateFrame(999);
+    assert.equal(harness.runtime.playhead, 0,
+        'a synthetic scheduler delta cannot jump synchronized playback');
+    monotonic += 400;
+    harness.runtime.updateFrame(0);
+    assert.ok(Math.abs(harness.runtime.playhead - 0.4) < 1e-9);
     harness.runtime.destroy();
 });

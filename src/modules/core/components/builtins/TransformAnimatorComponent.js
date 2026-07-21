@@ -3,6 +3,18 @@ import {
     clearEntityPersistenceTransform,
     setEntityPersistenceTransform
 } from '../../entities/Entity.js';
+import {
+    createSharedPlaybackReplication,
+    createSharedPlaybackState,
+    mayRunSharedPlaybackSideEffects,
+    requestSharedPlaybackCommand,
+    reanchorSharedPlaybackDelta,
+    resolveSharedPlaybackState,
+    sharedPlaybackDelta,
+    sharedPlaybackResolveNow,
+    sharedPlaybackSampleClock,
+    usesSharedPlayback
+} from '../SharedPlaybackReplication.js';
 import { validateComponentActions } from './TriggerComponent.js';
 
 const EASING = {
@@ -63,6 +75,50 @@ function cloneTransform(transform) {
     };
 }
 
+function serializeTransform(transform) {
+    return {
+        position: {
+            x: transform.position.x,
+            y: transform.position.y,
+            z: transform.position.z
+        },
+        rotation: {
+            x: transform.rotation.x,
+            y: transform.rotation.y,
+            z: transform.rotation.z
+        },
+        scale: {
+            x: transform.scale.x,
+            y: transform.scale.y,
+            z: transform.scale.z
+        }
+    };
+}
+
+function deserializeTransform(value, order = 'XYZ') {
+    if (!value || typeof value !== 'object') return null;
+    const numbers = [
+        value.position?.x, value.position?.y, value.position?.z,
+        value.rotation?.x, value.rotation?.y, value.rotation?.z,
+        value.scale?.x, value.scale?.y, value.scale?.z
+    ].map(Number);
+    if (!numbers.every(Number.isFinite)) return null;
+    return {
+        position: new THREE.Vector3(...numbers.slice(0, 3)),
+        rotation: new THREE.Euler(...numbers.slice(3, 6), order),
+        scale: new THREE.Vector3(...numbers.slice(6, 9))
+    };
+}
+
+function transformsMatch(left, right, epsilon = 1e-9) {
+    return !!left && !!right
+        && left.position.distanceToSquared(right.position) <= epsilon * epsilon
+        && left.scale.distanceToSquared(right.scale) <= epsilon * epsilon
+        && Math.abs(left.rotation.x - right.rotation.x) <= epsilon
+        && Math.abs(left.rotation.y - right.rotation.y) <= epsilon
+        && Math.abs(left.rotation.z - right.rotation.z) <= epsilon;
+}
+
 function transformMatchesObject(transform, object, epsilon = 1e-9) {
     if (!transform || !object) return false;
     return transform.position.distanceToSquared(object.position) <= epsilon * epsilon &&
@@ -91,6 +147,11 @@ export class TransformAnimatorComponentRuntime {
         this.lastAppliedTransform = null;
         this.completionGeneration = 0;
         this.completionController = null;
+        this.cycle = 0;
+        this.transportRevision = 0;
+        this.replicationInitialized = false;
+        this.hasReplicatedState = false;
+        this.sharedClockTracker = {};
     }
 
     start() {
@@ -102,8 +163,131 @@ export class TransformAnimatorComponentRuntime {
         this.restoreTransform = cloneTransform(this.base);
         this._setPersistenceTransform(this.base);
         this._buildPath(this.context.getComponent().properties || {});
-        this.playing = this.context.getComponent().properties.autoplay === true;
+        this.playing = this.usesSharedPlayback()
+            ? false
+            : this.context.getComponent().properties.autoplay === true;
         this._setStatus();
+    }
+
+    usesSharedPlayback() {
+        return usesSharedPlayback(
+            this.context,
+            this.context.getComponent()?.properties?.syncPlayback !== false
+        );
+    }
+
+    _mayRunCompletionActions() {
+        return mayRunSharedPlaybackSideEffects(
+            this.context,
+            this.context.getComponent()?.properties?.syncPlayback !== false
+        );
+    }
+
+    async onReplicationRegistered({ restored = false } = {}) {
+        if (this.destroyed || this.replicationInitialized) return false;
+        this.replicationInitialized = true;
+        if (!this.usesSharedPlayback()) return true;
+        if (!this.context.replication.isAuthority()) {
+            if (restored || this.hasReplicatedState) {
+                this._setStatus();
+                return true;
+            }
+            this.playing = false;
+            this._setStatus('Awaiting authority');
+            return true;
+        }
+        if (!restored) {
+            this.playing = this.context.getComponent()?.properties?.autoplay === true;
+            this._applyProgress(this.progress);
+        }
+        await this.context.replication.publishBaseline(
+            this.captureReplicatedState(),
+            restored ? { preserveRevision: true } : {}
+        );
+        return true;
+    }
+
+    captureReplicatedState() {
+        const clock = sharedPlaybackSampleClock(this.context, this.sharedClockTracker);
+        return createSharedPlaybackState({
+            enabled: this.context.getComponent()?.properties?.syncPlayback !== false,
+            time: this.progress * this.totalDuration,
+            playing: this.playing,
+            direction: this.direction,
+            rate: 1,
+            cycle: this.cycle,
+            transportRevision: this.transportRevision,
+            sampledAt: clock.now,
+            clockSynchronized: clock.synchronized,
+            clockId: clock.id,
+            phaseAge: clock.phaseAge,
+            base: serializeTransform(this.base)
+        });
+    }
+
+    applyReplicatedState(state) {
+        if (this.destroyed || !this.usesSharedPlayback() || state?.enabled !== true) return false;
+        this.hasReplicatedState = true;
+        const properties = this.context.getComponent()?.properties || {};
+        const authorityBase = deserializeTransform(
+            state.base,
+            this.base?.rotation?.order || this.context.object?.rotation?.order || 'XYZ'
+        );
+        if (authorityBase && !transformsMatch(authorityBase, this.base)) {
+            this.base = authorityBase;
+            this.restoreTransform = cloneTransform(authorityBase);
+            this._setPersistenceTransform(authorityBase);
+            this._buildPath(properties);
+        }
+        const resolved = resolveSharedPlaybackState(state, {
+            now: sharedPlaybackResolveNow(this.context, state),
+            duration: this.totalDuration,
+            mode: properties.loop === true
+                ? properties.pingPong === true ? 'ping-pong' : 'loop'
+                : 'once'
+        });
+        this.playing = resolved.playing;
+        this.direction = resolved.direction;
+        this.cycle = resolved.cycle;
+        this.transportRevision = Math.max(
+            this.transportRevision,
+            resolved.transportRevision || 0
+        );
+        this.progress = this.totalDuration > 0
+            ? THREE.MathUtils.clamp(resolved.time / this.totalDuration, 0, 1)
+            : 0;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
+        this._applyProgress(this.progress);
+        this._setStatus();
+        return true;
+    }
+
+    validateReplicatedCommand(name) {
+        return ['play', 'pause', 'reverse', 'reset', 'finish'].includes(String(name || ''));
+    }
+
+    executeReplicatedCommand(name) {
+        if (!this.validateReplicatedCommand(name)) return false;
+        return this[name]();
+    }
+
+    requestCommand(name, args = {}, source = null) {
+        return requestSharedPlaybackCommand(this, name, args, source);
+    }
+
+    async predictReplicatedCommand(name) {
+        if (!['play', 'pause', 'reverse'].includes(name)) return null;
+        const previousState = this.captureReplicatedState();
+        const accepted = await this.executeReplicatedCommand(name);
+        return { accepted, previousState };
+    }
+
+    reconcileReplicatedPrediction(prediction, resolution) {
+        const state = resolution?.authoritativeState
+            || (resolution?.accepted === false
+                ? prediction?.value?.previousState || prediction?.previousState
+                : null);
+        return state ? this.applyReplicatedState(state) : false;
     }
 
     _resolveTarget(properties, waypoint = null) {
@@ -241,6 +425,8 @@ export class TransformAnimatorComponentRuntime {
         if (this.direction >= 0 && this.progress >= 1) this.progress = 0;
         if (this.direction < 0 && this.progress <= 0) this.progress = 1;
         this.playing = true;
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this._setStatus();
         return true;
     }
@@ -248,6 +434,8 @@ export class TransformAnimatorComponentRuntime {
     pause() {
         if (this.destroyed || !this.playing) return false;
         this.playing = false;
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this._setStatus('Paused');
         return true;
     }
@@ -263,6 +451,8 @@ export class TransformAnimatorComponentRuntime {
             this._applyProgress(0);
         }
         this.playing = true;
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this._setStatus();
         return true;
     }
@@ -272,6 +462,9 @@ export class TransformAnimatorComponentRuntime {
         this.playing = false;
         this.progress = 0;
         this.direction = 1;
+        this.cycle = 0;
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this._applyTransform(this.base);
         this.restoreTransform = cloneTransform(this.base);
         this._writeAuthoredTransform(this.base);
@@ -284,12 +477,25 @@ export class TransformAnimatorComponentRuntime {
         if (this.destroyed) return false;
         this.playing = false;
         this.progress = this.direction < 0 ? 0 : 1;
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this._applyProgress(this.progress);
         this.restoreTransform = captureTransform(this.context.object);
         this._writeAuthoredTransform(this.restoreTransform);
         this._commit();
+        if (this._mayRunCompletionActions()) this._emitCompletion('finish');
+        // Finish is a deliberate persistence boundary. Rebase the transient
+        // animator immediately so the command-result baseline describes the
+        // committed endpoint as time zero instead of applying the relative
+        // offset a second time after authored transform reconciliation.
+        this.base = cloneTransform(this.restoreTransform);
+        this._setPersistenceTransform(this.base);
+        this.progress = 0;
+        this.direction = 1;
+        this.cycle = 0;
+        this._buildPath(this.context.getComponent()?.properties || {});
+        this._applyProgress(0);
         this._setStatus('Finished');
-        this._emitCompletion('finish');
         return true;
     }
 
@@ -334,37 +540,44 @@ export class TransformAnimatorComponentRuntime {
         // base and drift by the authored offset again. Explicit reset/finish
         // actions remain the deliberate persistence boundaries.
         this._setStatus('Finished');
-        void this._emitCompletion('endpoint');
+        if (this._mayRunCompletionActions()) void this._emitCompletion('endpoint');
     }
 
     updateFrame(deltaTime) {
+        const elapsed = this.usesSharedPlayback()
+            ? sharedPlaybackDelta(this.context, this.sharedClockTracker, deltaTime)
+            : Math.max(0, finite(deltaTime, 0));
         if (!this.playing || this.destroyed) return;
         const properties = this.context.getComponent().properties || {};
         const duration = Math.max(0.01, this.totalDuration);
-        let next = this.progress + this.direction * Math.max(0, finite(deltaTime, 0)) / duration;
         const loop = properties.loop === true;
-        if (!loop && (next >= 1 || next <= 0)) {
-            this.progress = THREE.MathUtils.clamp(next, 0, 1);
+        const previousCycle = this.cycle;
+        const resolved = resolveSharedPlaybackState({
+            time: this.progress * duration,
+            playing: true,
+            direction: this.direction,
+            rate: 1,
+            cycle: this.cycle,
+            sampledAt: 0
+        }, {
+            now: elapsed * 1000,
+            duration,
+            mode: loop
+                ? properties.pingPong === true ? 'ping-pong' : 'loop'
+                : 'once'
+        });
+        this.progress = THREE.MathUtils.clamp(resolved.time / duration, 0, 1);
+        this.direction = resolved.direction;
+        this.cycle = resolved.cycle;
+        if (!loop && !resolved.playing) {
             this._completeEndpoint();
             return;
         }
-        if (loop) {
-            const crossedEndpoint = next >= 1 || next <= 0;
-            if (properties.pingPong === true) {
-                // Convert progress and direction into a monotonically
-                // increasing two-unit phase. This handles either endpoint and
-                // arbitrarily large frame deltas without getting stuck at the
-                // lower bounce.
-                const distance = Math.max(0, finite(deltaTime, 0)) / duration;
-                const phase = (((this.direction >= 0 ? this.progress : 2 - this.progress) + distance) % 2 + 2) % 2;
-                next = phase <= 1 ? phase : 2 - phase;
-                this.direction = phase < 1 ? 1 : -1;
-            } else {
-                next = ((next % 1) + 1) % 1;
-            }
-            if (crossedEndpoint) void this._emitCompletion('loop');
+        if (loop && this.cycle > previousCycle && this._mayRunCompletionActions()) {
+            // Completion actions are bounded to one dispatch per rendered
+            // update even when a backgrounded tab crossed several cycles.
+            void this._emitCompletion('loop');
         }
-        this.progress = THREE.MathUtils.clamp(next, 0, 1);
         this._applyProgress(this.progress);
         this._setStatus();
     }
@@ -373,7 +586,10 @@ export class TransformAnimatorComponentRuntime {
         this.completionGeneration++;
         this.completionController?.abort();
         this.completionController = null;
-        const continuePlaying = this.playing || nextComponent.properties.autoplay === true;
+        const continuePlaying = this.usesSharedPlayback()
+            && this.context.replication?.isAuthority?.() !== true
+            ? this.playing
+            : this.playing || nextComponent.properties.autoplay === true;
         const object = this.context.object;
         const stillOwnsTransform = transformMatchesObject(this.lastAppliedTransform, object);
         // Property edits made after a manual move should animate from that
@@ -389,8 +605,11 @@ export class TransformAnimatorComponentRuntime {
         this._applyTransform(nextBase);
         this.progress = 0;
         this.direction = 1;
+        this.cycle = 0;
+        this.transportRevision++;
         this._buildPath(nextComponent.properties || {});
         this.playing = continuePlaying;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this._applyProgress(0);
         this._setStatus();
     }
@@ -409,6 +628,8 @@ export class TransformAnimatorComponentRuntime {
         this.restoreTransform = cloneTransform(nextBase);
         this.progress = 0;
         this.direction = 1;
+        this.cycle = 0;
+        this.transportRevision++;
         this._writeAuthoredTransform(nextBase);
         this._buildPath(this.context.getComponent().properties || {});
         this.lastAppliedTransform = captureTransform(object);
@@ -436,10 +657,10 @@ export class TransformAnimatorComponentRuntime {
 }
 
 export function createTransformAnimatorComponentDefinition() {
-    const action = (displayName, method) => ({
+    const action = (displayName, command) => ({
         displayName,
-        execute(runtime) {
-            return runtime[method]();
+        execute(runtime, args, _context, source) {
+            return runtime.requestCommand(command, args, source);
         }
     });
     return {
@@ -469,6 +690,7 @@ export function createTransformAnimatorComponentDefinition() {
             loop: false,
             pingPong: false,
             autoplay: false,
+            syncPlayback: true,
             waypoints: [],
             onComplete: []
         },
@@ -503,6 +725,11 @@ export function createTransformAnimatorComponentDefinition() {
                 visibleWhen: { property: 'loop', equals: true }
             },
             autoplay: { type: 'boolean', label: 'Play automatically' },
+            syncPlayback: {
+                type: 'boolean',
+                label: 'Synchronize playback',
+                description: 'Keeps the sparse playback clock aligned for visitors without networking every transform frame.'
+            },
             waypoints: {
                 type: 'array', editor: 'waypoints', label: 'Waypoint path',
                 description: 'Optional ordered targets. When empty, the single target fields above are used.'
@@ -519,20 +746,13 @@ export function createTransformAnimatorComponentDefinition() {
             reset: action('Reset to base transform', 'reset'),
             finish: action('Finish at the current endpoint', 'finish')
         },
-        // Presentation timing has no shared clock/authority assignment yet.
-        // Authored configuration still follows ordinary world persistence,
-        // while playback controls and transient transforms stay local-only.
-        replication: {
-            runtime: 'local-only',
-            fields: { '*': 'authored-configuration' },
-            commands: {
-                play: 'local-only',
-                pause: 'local-only',
-                reverse: 'local-only',
-                reset: 'local-only',
-                finish: 'local-only'
-            }
-        },
+        replication: createSharedPlaybackReplication({
+            commands: ['play', 'pause', 'reverse', 'reset', 'finish'],
+            predictedCommands: ['play', 'pause', 'reverse'],
+            mode: 'predicted-presentation',
+            snapshotHz: 2,
+            validateState: (state) => !!deserializeTransform(state.base)
+        }),
         validate(component) {
             const waypoints = component.properties?.waypoints || [];
             const errors = validateComponentActions(

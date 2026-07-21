@@ -12,7 +12,10 @@ import { createTriggerComponentDefinition } from '../src/modules/core/components
 import { createTriggerVolumeComponentDefinition } from '../src/modules/core/components/builtins/TriggerVolumeComponent.js';
 import { createTimerSequenceComponentDefinition } from '../src/modules/core/components/builtins/TimerSequenceComponent.js';
 import { createStateMachineComponentDefinition } from '../src/modules/core/components/builtins/StateMachineComponent.js';
-import { createTransformAnimatorComponentDefinition } from '../src/modules/core/components/builtins/TransformAnimatorComponent.js';
+import {
+    TransformAnimatorComponentRuntime,
+    createTransformAnimatorComponentDefinition
+} from '../src/modules/core/components/builtins/TransformAnimatorComponent.js';
 
 function waitForAsyncWork(turns = 8) {
     let promise = Promise.resolve();
@@ -727,6 +730,148 @@ test('State Machine serializes overlapping transitions and normalizes authored n
         'serialized-machine', 'trigger', { event: 'rewind' }), true);
     assert.equal(harness.runtime.getRecord('serialized-machine').runtime.currentState, 'first');
     harness.runtime.destroy();
+});
+
+test('shared Transform Animator advances by monotonic wall time rather than a stalled frame delta', async (t) => {
+    let monotonic = 1_000;
+    t.mock.method(globalThis.performance, 'now', () => monotonic);
+    const mesh = new THREE.Object3D();
+    const object = {
+        id: 'wall-clock-transform',
+        position: mesh.position,
+        rotation: mesh.rotation,
+        scale: mesh.scale,
+        mesh,
+        data: {
+            position: { x: 0, y: 0, z: 0 },
+            rotation: { x: 0, y: 0, z: 0 },
+            scale: { x: 1, y: 1, z: 1 }
+        }
+    };
+    const component = {
+        id: 'wall-clock-transform-component',
+        properties: {
+            transformMode: 'relative',
+            positionX: 10, positionY: 0, positionZ: 0,
+            rotationX: 0, rotationY: 0, rotationZ: 0,
+            scaleX: 1, scaleY: 1, scaleZ: 1,
+            duration: 1, easing: 'linear', loop: true, pingPong: false,
+            autoplay: true, syncPlayback: true, waypoints: [], onComplete: []
+        }
+    };
+    const context = {
+        object,
+        component,
+        target: { kind: 'object', id: object.id },
+        host: { target: { kind: 'object', id: object.id } },
+        manager: { executeTriggerAction: () => true, emitMessage: () => true },
+        getComponent: () => component,
+        setStatus() {},
+        replication: {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => true,
+            publishBaseline: async () => true
+        },
+        grid: { modules: {
+            get(id) {
+                if (id === 'core.spaces') {
+                    return { api: {
+                        getContext: () => ({ type: 'personal' }),
+                        commitEntityTransform: () => true
+                    } };
+                }
+                if (id === 'core.network') {
+                    return { api: {
+                        getNetworkTime: () => 10_000,
+                        getClockDiagnostics: () => ({
+                            synchronized: true,
+                            clockId: 'clock-transform'
+                        })
+                    } };
+                }
+                return null;
+            },
+            emit() {}
+        } }
+    };
+    const runtime = new TransformAnimatorComponentRuntime(context);
+    runtime.start();
+    await runtime.onReplicationRegistered();
+
+    runtime.updateFrame(999);
+    assert.equal(object.position.x, 0,
+        'a synthetic scheduler delta cannot jump synchronized playback');
+    monotonic += 500;
+    runtime.updateFrame(0);
+    assert.equal(object.position.x, 5);
+    runtime.destroy();
+});
+
+test('Transform Animator rolls back a failed prediction before its first baseline', async () => {
+    const mesh = new THREE.Object3D();
+    const object = {
+        id: 'failed-transform-prediction',
+        position: mesh.position,
+        rotation: mesh.rotation,
+        scale: mesh.scale,
+        mesh,
+        data: {
+            position: { x: 0, y: 0, z: 0 },
+            rotation: { x: 0, y: 0, z: 0 },
+            scale: { x: 1, y: 1, z: 1 }
+        }
+    };
+    const component = {
+        id: 'failed-transform-prediction-component',
+        properties: {
+            transformMode: 'relative',
+            positionX: 10, positionY: 0, positionZ: 0,
+            rotationX: 0, rotationY: 0, rotationZ: 0,
+            scaleX: 1, scaleY: 1, scaleZ: 1,
+            duration: 1, easing: 'linear', loop: true, pingPong: false,
+            autoplay: false, syncPlayback: true, waypoints: [], onComplete: []
+        }
+    };
+    const context = {
+        object,
+        component,
+        target: { kind: 'object', id: object.id },
+        host: { target: { kind: 'object', id: object.id } },
+        manager: { executeTriggerAction: () => true, emitMessage: () => true },
+        getComponent: () => component,
+        setStatus() {},
+        replication: {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => false
+        },
+        grid: { modules: {
+            get(id) {
+                if (id === 'core.spaces') {
+                    return { api: { getContext: () => ({ type: 'visiting' }) } };
+                }
+                return null;
+            },
+            emit() {}
+        } }
+    };
+    const runtime = new TransformAnimatorComponentRuntime(context);
+    runtime.start();
+    await runtime.onReplicationRegistered();
+
+    const predicted = await runtime.predictReplicatedCommand('play');
+    assert.equal(predicted.accepted, true);
+    assert.equal(runtime.playing, true);
+
+    assert.equal(runtime.reconcileReplicatedPrediction(
+        { value: predicted },
+        { accepted: false, authoritativeState: null }
+    ), true);
+    assert.equal(runtime.playing, false);
+    assert.equal(runtime.progress, 0);
+    assert.equal(object.position.x, 0);
+    runtime.destroy();
 });
 
 test('Transform Animator updates locally per frame and commits only at deliberate endpoints', async () => {

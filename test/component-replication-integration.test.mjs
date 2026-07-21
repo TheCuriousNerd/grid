@@ -53,6 +53,8 @@ test('network adapter accepts only verified peer-bound signed messages and has n
             getPeerById(id) { return id === peer.id ? peer : null; },
             getPeerByPublicKey(key) { return key === peer.publicKey ? peer : null; },
             getConnectionStatus() { return 'connected'; },
+            getNetworkTime(localNow = Date.now()) { return localNow + 25; },
+            getNetworkClockId() { return 'clock-server-a'; },
             on(type, listener) { listeners.set(type, listener); },
             off(type, listener) {
                 if (listeners.get(type) === listener) listeners.delete(type);
@@ -80,6 +82,7 @@ test('network adapter accepts only verified peer-bound signed messages and has n
     });
 
     assert.deepEqual(adapter.listInterestedPeers(), []);
+    assert.equal(adapter.getNetworkClockId(), 'clock-server-a');
     assert.equal(adapter.getLocalPublicKey(), 'local-key');
     assert.deepEqual(adapter.resolvePeerForPublicKey('peer-key'), {
         peerId: 'peer-1', publicKey: 'peer-key'
@@ -175,13 +178,19 @@ test('replication interest follows verified presence activity for one owned laye
     }), []);
 });
 
-test('replication transport detaches from its owning emitter and rebinds across network reloads', () => {
+test('replication transport detaches from its owning emitter and rebinds across network reloads', async () => {
     const createNetwork = (name) => {
         const listeners = new Map();
+        const sends = [];
         let detached = 0;
+        const authorityPeer = {
+            id: `${name}-authority-peer`,
+            publicKey: 'authority-key'
+        };
         return {
             name,
             listeners,
+            sends,
             get detached() { return detached; },
             api: {
                 on(type, listener) { listeners.set(type, listener); },
@@ -189,6 +198,17 @@ test('replication transport detaches from its owning emitter and rebinds across 
                     if (listeners.get(type) !== listener) return;
                     listeners.delete(type);
                     detached += 1;
+                },
+                getPeerById(id) {
+                    return id === authorityPeer.id ? authorityPeer : null;
+                },
+                getPeerByPublicKey(publicKey) {
+                    return publicKey === authorityPeer.publicKey ? authorityPeer : null;
+                },
+                getConnectionStatus() { return 'connected'; },
+                async sendSignedToPeer(peerId, type, payload) {
+                    sends.push({ peerId, type, payload: structuredClone(payload) });
+                    return { signature: `${name}-signature` };
                 }
             }
         };
@@ -196,12 +216,21 @@ test('replication transport detaches from its owning emitter and rebinds across 
     const first = createNetwork('first');
     const second = createNetwork('second');
     const third = createNetwork('third');
+    const fourth = createNetwork('fourth');
+    const diagnosticEvents = [];
     const modules = new Map([
         ['core.network', first],
         ['core.users', { api: { getPublicKey: () => 'local-key' } }]
     ]);
     const adapter = createComponentReplicationAdapter({
-        modules: { get: (id) => modules.get(id), emit() {} }
+        modules: {
+            get: (id) => modules.get(id),
+            emit(type, payload) {
+                if (type === 'component:replication-diagnostic') {
+                    diagnosticEvents.push(structuredClone(payload));
+                }
+            }
+        }
     });
     const manager = new ComponentReplicationManager({
         ...adapter,
@@ -211,23 +240,133 @@ test('replication transport detaches from its owning emitter and rebinds across 
     assert.equal(manager.start(), true);
     assert.equal(first.listeners.has(COMPONENT_REPLICATION_MESSAGE_TYPE), true);
 
+    const replicationIdentity = {
+        version: 1,
+        layerOwner: 'authority-key',
+        layerId: 0,
+        targetKind: 'object',
+        targetId: 'owner-wire-object-1',
+        componentId: 'component-network-reload'
+    };
+    const runtime = { state: { value: 4 } };
+    const definition = {
+        propertySchema: { speed: { type: 'number' } },
+        replication: {
+            version: 1,
+            fields: {
+                '*': 'authored-configuration',
+                speed: 'authored-configuration'
+            },
+            runtime: {
+                mode: 'authoritative-state',
+                authority: 'layer-owner',
+                stateVersion: 1,
+                snapshotHz: 2,
+                captureState: (activeRuntime) => activeRuntime.state,
+                validateState: (state) => Number.isFinite(state?.value),
+                applyState(activeRuntime, state) {
+                    activeRuntime.state = structuredClone(state);
+                }
+            }
+        }
+    };
+    manager.registerRuntime({
+        identity: replicationIdentity,
+        definition,
+        runtime,
+        ownerPublicKey: 'authority-key',
+        authorityPublicKey: 'authority-key'
+    });
+    const record = manager.getRecord(replicationIdentity);
+    record.incoming = {
+        epoch: 1,
+        lastSequence: 12,
+        hasBaseline: true,
+        revision: 5
+    };
+    record.tick = 5;
+    record.stateRevision = 5;
+    record.currentState = { value: 4 };
+
     // Rebinding after the module getter changes must still dispose the listener
-    // from the original emitter, not call off() on the replacement.
+    // from the original emitter, not call off() on the replacement. A new
+    // server peer id also restarts the authority's per-peer packet sequence, so
+    // the follower must accept one fresh baseline rather than dropping it as a
+    // duplicate of the previous transport stream.
     modules.set('core.network', second);
     assert.equal(manager.rebindTransport(), true);
     assert.equal(first.detached, 1);
     assert.equal(first.listeners.size, 0);
     assert.equal(second.listeners.has(COMPONENT_REPLICATION_MESSAGE_TYPE), true);
+    assert.deepEqual(record.incoming, {
+        epoch: 1,
+        lastSequence: 0,
+        hasBaseline: false,
+        revision: 0
+    });
+    assert.deepEqual(runtime.state, { value: 4 },
+        'transport replacement preserves the last presented follower state');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(second.sends.length, 1,
+        'the first replacement proactively requests a baseline');
+    const restartedBaseline = manager._packet(record, 'baseline', {
+        stateVersion: 1,
+        state: { value: 9 }
+    }, {
+        id: 'replacement-baseline-1',
+        sequence: 1,
+        tick: 5,
+        revision: 5
+    });
+    second.listeners.get(COMPONENT_REPLICATION_MESSAGE_TYPE)({
+        verified: true,
+        fromPeerId: 'second-authority-peer',
+        signer: 'authority-key',
+        timestamp: Date.now(),
+        receivedAt: Date.now(),
+        payload: { packet: restartedBaseline }
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(runtime.state, { value: 9 },
+        'a fresh baseline starting at sequence one is accepted after rebind');
+    assert.equal(record.incoming.hasBaseline, true);
+    assert.equal(record.incoming.lastSequence, 1);
 
     modules.set('core.network', third);
     assert.equal(manager.rebindTransport(), true);
     assert.equal(second.detached, 1);
     assert.equal(second.listeners.size, 0);
     assert.equal(third.listeners.has(COMPONENT_REPLICATION_MESSAGE_TYPE), true);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(third.sends.length, 1,
+        'a repeated replacement bypasses the old request cooldown');
+    assert.equal(third.sends[0].payload.packet.payload.name, '@baseline-request');
+
+    // A reconnect can rebuild the remote object immediately after transport
+    // rebind. The old generation's queued request must cancel quietly while
+    // the replacement generation issues its own request.
+    modules.set('core.network', fourth);
+    assert.equal(manager.rebindTransport(), true);
+    manager.registerRuntime({
+        identity: replicationIdentity,
+        definition,
+        runtime: { state: { value: -1 } },
+        ownerPublicKey: 'authority-key',
+        authorityPublicKey: 'authority-key'
+    });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(fourth.sends.length, 1,
+        'only the replacement runtime sends a baseline request');
+    assert.equal(diagnosticEvents.some((event) =>
+        event.type === 'lifecycle-operation-cancelled'
+        && event.code === 'COMPONENT_RUNTIME_REPLACED'
+        && event.operation === 'transport-rebaseline-failed'), true);
+    assert.equal(manager.getDiagnostics(replicationIdentity).diagnostics.lastError, null);
+    assert.equal(manager.getDiagnostics().global.lastError, null);
 
     assert.equal(manager.destroy(), true);
-    assert.equal(third.detached, 1);
-    assert.equal(third.listeners.size, 0);
+    assert.equal(fourth.detached, 1);
+    assert.equal(fourth.listeners.size, 0);
 });
 
 test('runtime manager owns animation bindings and replication registration through teardown', async () => {
