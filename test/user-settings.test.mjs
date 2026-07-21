@@ -59,6 +59,7 @@ test('getUserSettings upgrades missing defaults without replacing saved or unkno
     assert.deepEqual(settings.thirdPersonRotationOffset, { x: 0, y: 0, z: 0 });
     assert.equal(settings.walkMode, false);
     assert.equal(settings.spawnImagesAndPdfsFlat, false);
+    assert.equal(settings.allowAuthoredCameras, false);
     assert.equal(settings.allowCustomShaders, false);
     assert.equal(settings.extensionPreference, 'kept');
     assert.equal(writes.length, 1);

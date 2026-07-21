@@ -2115,6 +2115,7 @@ export class SpaceManager {
         // persistence while animating the live object. Give the owner a chance
         // to adopt a manual/external transform before this commit is saved.
         reconcileEntityPersistenceTransform(entity);
+        const persistenceTransform = getEntityPersistenceTransform(entity) || entity;
 
         this.grid.modules.emit('entity:changed', {
             id: entity.id,
@@ -2128,9 +2129,24 @@ export class SpaceManager {
 
         const payload = {
             entityId,
-            position: { x: entity.position.x, y: entity.position.y, z: entity.position.z },
-            rotation: { x: entity.rotation.x, y: entity.rotation.y, z: entity.rotation.z },
-            scale: { x: entity.scale.x, y: entity.scale.y, z: entity.scale.z },
+            // Broadcast the same authored transform used by snapshots. The
+            // live entity may still contain animation presentation values on
+            // channels untouched by this edit.
+            position: {
+                x: persistenceTransform.position.x,
+                y: persistenceTransform.position.y,
+                z: persistenceTransform.position.z
+            },
+            rotation: {
+                x: persistenceTransform.rotation.x,
+                y: persistenceTransform.rotation.y,
+                z: persistenceTransform.rotation.z
+            },
+            scale: {
+                x: persistenceTransform.scale.x,
+                y: persistenceTransform.scale.y,
+                z: persistenceTransform.scale.z
+            },
             properties: this._entityPropertyPatch(entity, {
                 includeComponents: options.components === true,
                 propertyOverrides: options.propertyOverrides

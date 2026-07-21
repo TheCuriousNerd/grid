@@ -1562,3 +1562,45 @@ test('physics collider schema validates every supported authored shape without a
         shape: 'convex', vertices: [{ x: 0, y: 0, z: 0 }]
     }, { id: 'bad-hull', targetKind: 'object' }), /between 3/);
 });
+
+test('physics exposes cloneable navigation inputs from explicit live collider references', async () => {
+    const harness = await createHarness();
+    const { physics } = harness;
+    harness.setModule('core.spaces', { api: { getActiveLayer: () => 0 } });
+    harness.setModule('core.permissions', { api: { can: () => true } });
+    const definitions = definitionsFor(harness);
+    const object = objectAt('walkable-floor', { x: 4, y: 1, z: -2 });
+    object.scale.set(2, 1, 3);
+    const collider = {
+        id: 'walkable-collider', type: 'physics-collider', version: 1, enabled: true,
+        properties: {
+            ...definitions['physics-collider'].defaultProperties,
+            shape: 'box', halfExtents: { x: 2, y: 0.1, z: 2 },
+            localOffset: { x: 1, y: 0, z: 0 }, walkable: true
+        }
+    };
+    object.data.components = [collider];
+    const runtime = definitions['physics-collider'].createRuntime(
+        componentContext(harness, collider, object));
+    runtime.start();
+
+    const sources = physics.api.getNavigationBuildSources(['walkable-floor']);
+    assert.equal(sources.length, 1);
+    assert.equal(sources[0].id, 'physics-collider:walkable-collider');
+    assert.equal(sources[0].walkable, true);
+    assert.equal(sources[0].solid, true);
+    assert.deepEqual(sources[0].shape, {
+        type: 'box', halfExtents: { x: 2, y: 0.1, z: 2 }
+    });
+    assert.deepEqual(sources[0].transform.position, { x: 6, y: 1, z: -2 });
+    assert.deepEqual(sources[0].transform.scale, { x: 2, y: 1, z: 3 });
+    assert.deepEqual(structuredClone(sources), sources);
+    assert.throws(
+        () => physics.api.getNavigationBuildSources(['missing-object']),
+        /no live Physics Collider/
+    );
+
+    runtime.destroy();
+    physics.onUnload();
+    harness.disposeContext();
+});

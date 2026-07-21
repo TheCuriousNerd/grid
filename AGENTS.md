@@ -38,7 +38,11 @@ npm run test:files      # File manager
 npm run test:storage    # Large files, Electron references, blob GC
 npm run test:spaces     # World saves, space persistence, layer access policies
 npm run test:components # Component/logic/visual/VFX/model suites
+npm run test:replication # Component authority, transport, reconnect, prediction
+npm run test:cinematics # Camera director, animation clips/bindings, timelines
+npm run test:rendering # Audio mixer, rendering/VFX, shader assets, World UI
 npm run test:physics    # Spatial queries, fixed physics, controllers, component adapters
+npm run test:navigation # Navigation mesh, agents, perception, behavior trees
 npm run test:input      # Input controller
 npm run test:profiles   # Profile vault and signed chat
 npm run test:prefabs    # Prefabs and legacy Object Template compatibility
@@ -108,6 +112,7 @@ src/
     ├── files/                      File entities, blobs, transfer, media controls
     ├── components/                 Object/space component registry and runtime
     ├── physics/                    Spatial queries, fixed-step bodies, controllers
+    ├── navigation/                 Nav data/queries, agents, perception, behavior trees
     ├── inventory/                  Per-user file/folder stash window, world drag in/out
     ├── voice/                      WebRTC voice, VAD, spatial audio
     └── console/                    In-world console and module commands
@@ -138,7 +143,7 @@ Core load order is defined explicitly in `Engine.js`: foundation (`storage`,
 `crypto`, `console`, `users`, `input`), rendering (`scene`, `audio`, `assets`,
 `ui`), collaboration (`network`, `chat`, `permissions`, `entities`, `spaces`,
 `presence`), creator/content systems (`files`, `components`, `physics`,
-`inventory`), voice, then installed external modules. Do not reorder it casually.
+`navigation`, `inventory`), voice, then installed external modules. Do not reorder it casually.
 
 Supported lifecycle hooks are:
 
@@ -324,6 +329,10 @@ Choose tests based on the changed surface, and report what was not exercised.
 | Help/manual page | `npm run test:help`; links/history/search, owner unload, UI reload, placed-window restore |
 | Files/models/media | Fresh local bytes, persisted blob restore, remote/transfer path, cleanup |
 | Components/Prefabs/VFX | `npm run test:components` and/or `npm run test:prefabs`; edit, persist/reload, duplicate, sync, cleanup |
+| Runtime replication | `npm run test:replication`; two profiles, reconnect/late join, authority transfer, rejection and budget diagnostics |
+| Cameras/animation/timelines | `npm run test:cinematics`; activate/consent, blend, scrub/restore, reverse/loop/seek, missing-target fallback |
+| Navigation/AI | `npm run test:navigation` and `npm run test:physics`; rebuild/cancel, path invalidation, agent budgets, authority fail-closed |
+| Audio/rendering/World UI | `npm run test:rendering`; accessibility fallbacks, renderer/audio budgets, focus/navigation, dependency reload and cleanup |
 | PDF or Electron loading | `npm run build`; packaged/static HTTP path; real image-bearing PDF and fallback |
 | Multiplayer/permissions | At least two isolated profiles; owner and visitor behavior; reconnect/reload |
 | Profiles/identity/chat signing | Create, wrong-password rejection, unlock, switch/lock, password change, backup/import, legacy migration, and signed-message reload |

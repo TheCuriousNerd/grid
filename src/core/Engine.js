@@ -13,6 +13,7 @@ import CorePresence from '../modules/core/presence/index.js';
 import CoreFiles from '../modules/core/files/index.js';
 import CoreComponents from '../modules/core/components/index.js';
 import CorePhysics from '../modules/core/physics/index.js';
+import CoreNavigation from '../modules/core/navigation/index.js';
 import CoreInventory from '../modules/core/inventory/index.js';
 import CoreVoice from '../modules/core/voice/index.js';
 import CoreChat from '../modules/core/chat/index.js';
@@ -52,6 +53,7 @@ if (import.meta.hot) {
         ['core.files', '../modules/core/files/index.js'],
         ['core.components', '../modules/core/components/index.js'],
         ['core.physics', '../modules/core/physics/index.js'],
+        ['core.navigation', '../modules/core/navigation/index.js'],
         ['core.inventory', '../modules/core/inventory/index.js'],
         ['core.voice', '../modules/core/voice/index.js'],
     ];
@@ -124,6 +126,7 @@ export class Engine {
         await this.modules.loadModule('core.files', CoreFiles);
         await this.modules.loadModule('core.components', CoreComponents);
         await this.modules.loadModule('core.physics', CorePhysics);
+        await this.modules.loadModule('core.navigation', CoreNavigation);
         await this.modules.loadModule('core.inventory', CoreInventory);
 
         // Phase 5: Voice

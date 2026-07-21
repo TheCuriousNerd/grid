@@ -1,7 +1,21 @@
 import * as THREE from 'three';
 import { splitSerializedColor } from '../../../core/color.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
-import { PostProcessManager } from './PostProcessManager.js';
+import {
+    normalizeCameraEffectConfig,
+    PostProcessManager
+} from './PostProcessManager.js';
+import {
+    CameraDirector,
+    setLayerAwareRaycasterFromCamera
+} from './CameraDirector.js';
+import { RenderFeatureManager } from './RenderFeatureManager.js';
+import {
+    PostProcessStack,
+    PostProcessAssetManager,
+    ShaderAssetManager,
+    compileShaderAssetPlan
+} from './ShaderAssetManager.js';
 
 export const DEFAULT_CAMERA_FOV = 75;
 export const MIN_CAMERA_FOV = 30;
@@ -903,6 +917,8 @@ export default {
             0.1,
             1000
         );
+        this.navigationCamera = this.camera;
+        this.renderCamera = this.camera;
         this.renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
 
         // Setup. Filmic tone mapping and soft shadow maps are renderer
@@ -940,6 +956,43 @@ export default {
         } catch { /* retain the safe default */ }
         this.postProcessManager.setAllowCustomShaders(allowCustomShaders);
         this.postProcessManager.setEnabled(allowSpaceCameraEffects);
+        this.renderFeatureManager = new RenderFeatureManager();
+        this.shaderAssetManager = new ShaderAssetManager({
+            compiler: async (asset, context = {}) => {
+                const hasAuthoredSource = !!(
+                    String(asset?.vertexBody || '').trim()
+                    || String(asset?.fragmentBody || '').trim()
+                );
+                if (hasAuthoredSource && this.postProcessManager?.allowCustomShaders !== true) {
+                    throw new Error(
+                        'This shader asset is blocked by your local Custom shaders setting'
+                    );
+                }
+                if (context.target && context.target !== 'surface-material') {
+                    throw new Error(`Unsupported shader compilation target '${context.target}'`);
+                }
+                return compileShaderAssetPlan(asset);
+            }
+        });
+        this.postProcessStack = new PostProcessStack();
+        this.postProcessAssetManager = new PostProcessAssetManager();
+        this._postProcessStackOwner = null;
+        this._postProcessStackHandles = [];
+        this._cameraEffectState = null;
+        this._postProcessCompositeOwner = Symbol('core.scene:post-process-composite');
+        this.cameraDirector = new CameraDirector({
+            navigationCamera: this.navigationCamera,
+            automaticConsent: initialUserSettings?.allowAuthoredCameras === true,
+            onCameraChange: (camera, state) => {
+                this.renderCamera = camera || this.navigationCamera;
+                this.postProcessManager?.setCamera?.(this.renderCamera);
+                this.grid.modules.emit('camera:active-changed', {
+                    ...state,
+                    camera: this.renderCamera
+                });
+            },
+            onStateChange: (state) => this.grid.modules.emit('camera:director-state', state)
+        });
 
         // Environment state deliberately starts from the legacy defaults on
         // every scene load. Space component runtimes reapply their authored
@@ -1229,6 +1282,12 @@ export default {
                     enabled: value !== false
                 });
             }
+            if (key === 'allowAuthoredCameras') {
+                const enabled = this.api.setAuthoredCameraConsent(value === true, {
+                    persist: false
+                });
+                this.grid.modules.emit('camera:authored-enabled-changed', { enabled });
+            }
             if (key === 'allowCustomShaders') {
                 this.postProcessManager?.setAllowCustomShaders?.(value === true);
                 this.grid.modules.emit('camera:custom-shaders-enabled-changed', {
@@ -1331,6 +1390,22 @@ export default {
         this.directionalLight?.shadow?.map?.dispose?.();
         this.postProcessManager?.destroy?.();
         this.postProcessManager = null;
+        this.cameraDirector?.destroy?.();
+        this.cameraDirector = null;
+        this.renderCamera = null;
+        this.navigationCamera = null;
+        this.renderFeatureManager?.destroy?.();
+        this.renderFeatureManager = null;
+        this.shaderAssetManager?.destroy?.();
+        this.shaderAssetManager = null;
+        this.postProcessStack?.destroy?.();
+        this.postProcessStack = null;
+        this.postProcessAssetManager?.destroy?.();
+        this.postProcessAssetManager = null;
+        this._postProcessStackHandles = [];
+        this._postProcessStackOwner = null;
+        this._cameraEffectState = null;
+        this._postProcessCompositeOwner = null;
         this.renderer?.dispose();
         // Give the GPU context back — browsers only allow a handful.
         this.renderer?.forceContextLoss?.();
@@ -1368,7 +1443,130 @@ export default {
         }
     },
 
+    _syncPostProcessPipeline() {
+        const manager = this.postProcessManager;
+        const ownerToken = this._postProcessCompositeOwner;
+        if (!manager || ownerToken === null || ownerToken === undefined) return false;
+        const passes = [];
+        const cameraEffect = this._cameraEffectState;
+        if (cameraEffect?.config?.active) {
+            passes.push({
+                id: 'space-camera-effects',
+                order: -100000,
+                preset: cameraEffect.config.preset,
+                intensity: cameraEffect.config.intensity,
+                fragmentBody: cameraEffect.config.fragmentBody
+            });
+        }
+        passes.push(...(this.postProcessStack?.list?.() || []));
+        if (!passes.length) {
+            if (manager.ownerToken === ownerToken) manager.reset(ownerToken);
+            cameraEffect?.onStatus?.('ready', '');
+            return true;
+        }
+        return manager.applyStack(ownerToken, passes, {
+            onStatus: cameraEffect?.onStatus || null
+        }) === true;
+    },
+
     api: {
+        getNavigationCamera() {
+            return this.navigationCamera || this.camera || null;
+        },
+
+        getRenderCamera() {
+            return this.renderCamera || this.navigationCamera || this.camera || null;
+        },
+
+        getInteractionCamera() {
+            return this.renderCamera || this.navigationCamera || this.camera || null;
+        },
+
+        getCameraDirector() {
+            return this.cameraDirector || null;
+        },
+
+        setAuthoredCameraConsent(enabled, { persist = true } = {}) {
+            const value = this.cameraDirector?.setAutomaticConsent?.(enabled === true) || false;
+            if (persist) {
+                this.grid.modules.get('core.storage')?.api
+                    ?.setUserSetting?.('allowAuthoredCameras', value);
+            }
+            return value;
+        },
+
+        getRenderFeatureManager() {
+            return this.renderFeatureManager || null;
+        },
+
+        getRenderFeatureDiagnostics() {
+            return this.renderFeatureManager?.getDiagnostics?.() || null;
+        },
+
+        async registerShaderAsset(asset, options = {}) {
+            return await this.shaderAssetManager?.register?.(asset, options) || null;
+        },
+
+        getShaderDiagnostics() {
+            return this.shaderAssetManager?.getDiagnostics?.() || null;
+        },
+
+        async registerPostProcessAsset(asset, options = {}) {
+            return await this.postProcessAssetManager?.register?.(asset, options) || null;
+        },
+
+        getPostProcessAssetDiagnostics() {
+            return this.postProcessAssetManager?.getDiagnostics?.() || [];
+        },
+
+        applyPostProcessStack(ownerToken, passes = []) {
+            if (ownerToken === null || ownerToken === undefined || !this.postProcessStack) {
+                return null;
+            }
+            if (this._postProcessStackOwner !== ownerToken) {
+                for (const handle of this._postProcessStackHandles || []) handle.destroy?.();
+                this._postProcessStackHandles = [];
+                this._postProcessStackOwner = ownerToken;
+            } else {
+                for (const handle of this._postProcessStackHandles || []) handle.destroy?.();
+                this._postProcessStackHandles = [];
+            }
+            const failures = [];
+            for (const [index, pass] of (Array.isArray(passes) ? passes : []).entries()) {
+                try {
+                    this._postProcessStackHandles.push(this.postProcessStack.register(
+                        ownerToken,
+                        { ...pass, id: pass?.id || `pass-${index}` }
+                    ));
+                } catch (error) {
+                    failures.push({
+                        id: pass?.id || `pass-${index}`,
+                        error: String(error?.message || error)
+                    });
+                }
+            }
+            const active = this.postProcessStack.list();
+            this._syncPostProcessPipeline();
+            return { total: passes?.length || 0, active: active.length, failures };
+        },
+
+        resetPostProcessStack(ownerToken) {
+            if (this._postProcessStackOwner !== ownerToken) return false;
+            for (const handle of this._postProcessStackHandles || []) handle.destroy?.();
+            this._postProcessStackHandles = [];
+            this._postProcessStackOwner = null;
+            this._syncPostProcessPipeline();
+            return true;
+        },
+
+        getPostProcessStackStatus() {
+            return {
+                passes: this.postProcessStack?.diagnostics?.() || [],
+                requirements: this.postProcessStack?.requirements?.() || [],
+                renderer: this.postProcessManager?.getStatus?.() || null
+            };
+        },
+
         getCameraMode() {
             return this.cameraMode;
         },
@@ -1587,13 +1785,36 @@ export default {
 
         renderFrame(deltaTime = 0) {
             const render = (frame = null) => {
-                if (!this.renderer || !this.scene || !this.camera) return;
+                const camera = this.renderCamera || this.navigationCamera || this.camera;
+                if (!this.renderer || !this.scene || !camera) return;
                 const scheduledDelta = Number(frame?.delta);
                 const renderDelta = frame && Number.isFinite(scheduledDelta)
                     ? scheduledDelta
                     : deltaTime;
-                if (this.postProcessManager) this.postProcessManager.render(renderDelta);
-                else this.renderer.render(this.scene, this.camera);
+                this.postProcessManager?.setCamera?.(camera);
+                const clear = this.cameraDirector?.getClearSettings?.() || { mode: 'space' };
+                const previousBackground = this.scene.background;
+                const previousColor = this.renderer.getClearColor?.(new THREE.Color())?.clone?.();
+                const previousAlpha = this.renderer.getClearAlpha?.();
+                if (clear.mode === 'color' || clear.mode === 'transparent') {
+                    this.scene.background = null;
+                    this.renderer.setClearColor?.(
+                        clear.color || '#000000',
+                        clear.mode === 'transparent' ? 0 : clear.alpha
+                    );
+                }
+                try {
+                    if (this.postProcessManager) this.postProcessManager.render(renderDelta);
+                    else this.renderer.render(this.scene, camera);
+                } finally {
+                    if (clear.mode === 'color' || clear.mode === 'transparent') {
+                        this.scene.background = previousBackground;
+                        if (previousColor) this.renderer.setClearColor?.(
+                            previousColor,
+                            Number.isFinite(previousAlpha) ? previousAlpha : 1
+                        );
+                    }
+                }
             };
             // Component simulation runs at core.components' ordinary module
             // update slot. Complete only the render-side phases here, after all
@@ -1607,12 +1828,14 @@ export default {
         // Rendering and framebuffer access stay scene-owned; callers receive
         // only the pixels they need for thumbnails or other local UI.
         captureCameraFrame({ width = 640, height = 360 } = {}) {
-            if (!this.renderer || !this.scene || !this.camera) return null;
+            const camera = this.renderCamera || this.navigationCamera || this.camera;
+            if (!this.renderer || !this.scene || !camera) return null;
             const outputWidth = Math.round(THREE.MathUtils.clamp(Number(width) || 640, 1, 1920));
             const outputHeight = Math.round(THREE.MathUtils.clamp(Number(height) || 360, 1, 1080));
 
+            this.postProcessManager?.setCamera?.(camera);
             if (this.postProcessManager) this.postProcessManager.render(0);
-            else this.renderer.render(this.scene, this.camera);
+            else this.renderer.render(this.scene, camera);
 
             const source = this.renderer.domElement;
             const sourceWidth = Number(source?.width);
@@ -1665,11 +1888,30 @@ export default {
         },
 
         applyCameraEffects(ownerToken, value = {}, options = {}) {
-            return this.postProcessManager?.apply?.(ownerToken, value, options) === true;
+            if (ownerToken === null || ownerToken === undefined || !this.postProcessManager) {
+                return false;
+            }
+            let config;
+            try {
+                config = normalizeCameraEffectConfig(value);
+            } catch (error) {
+                options.onStatus?.('error', String(error?.message || error));
+                return false;
+            }
+            this._cameraEffectState = {
+                ownerToken,
+                config,
+                onStatus: typeof options.onStatus === 'function' ? options.onStatus : null
+            };
+            return this._syncPostProcessPipeline();
         },
 
         resetCameraEffects(ownerToken) {
-            return this.postProcessManager?.reset?.(ownerToken) === true;
+            if (!this._cameraEffectState || this._cameraEffectState.ownerToken !== ownerToken) {
+                return false;
+            }
+            this._cameraEffectState = null;
+            return this._syncPostProcessPipeline();
         },
 
         getCameraEffectsStatus() {
@@ -2163,6 +2405,7 @@ export default {
     },
 
     onUpdate(deltaTime) {
+        this.cameraDirector?.update?.(deltaTime);
         this._updateCameraModeTransition?.(deltaTime);
         this.handleInput(deltaTime);
         this.updateHover();
@@ -2173,7 +2416,8 @@ export default {
     },
 
     updateHover() {
-        if (!this._hoverDirty || !this.camera) return;
+        const interactionCamera = this.renderCamera || this.navigationCamera || this.camera;
+        if (!this._hoverDirty || !interactionCamera) return;
         this._hoverDirty = false;
 
         let entityId = null;
@@ -2185,7 +2429,7 @@ export default {
                 this.mouse.x = (this._hoverX / window.innerWidth) * 2 - 1;
                 this.mouse.y = -(this._hoverY / window.innerHeight) * 2 + 1;
             }
-            this.raycaster.setFromCamera(this.mouse, this.camera);
+            setLayerAwareRaycasterFromCamera(this.raycaster, this.mouse, interactionCamera);
 
             // Unlike clicks, hover also hits name-tag sprites so mousing
             // over a label reveals its full text.
@@ -2492,6 +2736,16 @@ export default {
         const input = this.grid.modules.has('core.input')
             ? this.grid.modules.get('core.input')
             : null;
+        if (this.cameraDirector?.isNavigationSuspended?.()) {
+            // A consented authored camera owns presentation only. Keep the
+            // navigation rig parked so releasing the camera restores the exact
+            // user pose instead of revealing motion accumulated off-screen.
+            input?.getMouseDelta?.();
+            this.velocity?.set?.(0, 0, 0);
+            this.freeLookDelta.x = 0;
+            this.freeLookDelta.y = 0;
+            return;
+        }
         if (!input) {
             this._updateWalkVertical(deltaTime);
             if (this.cameraMode === 'third') this._syncThirdPersonCamera?.();
@@ -2723,6 +2977,10 @@ export default {
         return computeWalkGroundY(this.walkColliders?.values?.() || [], x, z, maxY);
     },
 
+    _getInteractionCamera() {
+        return this.renderCamera || this.navigationCamera || this.camera || null;
+    },
+
     onCanvasMouseDown(event) {
         if (event.target !== this.renderer.domElement) return;
 
@@ -2743,7 +3001,11 @@ export default {
             this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
             this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
         }
-        this.raycaster.setFromCamera(this.mouse, this.camera);
+        setLayerAwareRaycasterFromCamera(
+            this.raycaster,
+            this.mouse,
+            this._getInteractionCamera()
+        );
 
         const clickableObjects = [];
         this.scene.traverseVisible((object) => {
@@ -2789,7 +3051,11 @@ export default {
         }
 
         // Update the raycaster
-        this.raycaster.setFromCamera(this.mouse, this.camera);
+        setLayerAwareRaycasterFromCamera(
+            this.raycaster,
+            this.mouse,
+            this._getInteractionCamera()
+        );
 
         // Get all clickable objects in the scene (skip hidden layers)
         const clickableObjects = [];
@@ -2829,7 +3095,11 @@ export default {
             this.mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
             this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
         }
-        this.raycaster.setFromCamera(this.mouse, this.camera);
+        setLayerAwareRaycasterFromCamera(
+            this.raycaster,
+            this.mouse,
+            this._getInteractionCamera()
+        );
 
         const clickableObjects = [];
         this.scene.traverseVisible((object) => {
@@ -2922,7 +3192,11 @@ export default {
         this.mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
 
         // Update the raycaster
-        this.raycaster.setFromCamera(this.mouse, this.camera);
+        setLayerAwareRaycasterFromCamera(
+            this.raycaster,
+            this.mouse,
+            this._getInteractionCamera()
+        );
 
         // Get all clickable objects in the scene (skip hidden layers)
         const clickableObjects = [];
