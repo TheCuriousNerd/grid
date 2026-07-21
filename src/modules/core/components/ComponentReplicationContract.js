@@ -688,14 +688,14 @@ export function interpolateReplicationState(from, to, rawAlpha) {
 }
 
 /**
- * The bounded Tier 12 policy deliberately enables no subsystem merely by
- * declaring its future mode. Integration must opt a concrete runtime in.
+ * The bounded Tier 12 policy enables a subsystem only after a concrete runtime
+ * adapter and its authority/permission/reconnect tests land.
  */
 export const SUBSYSTEM_REPLICATION_POLICIES = deepFreeze({
     'state-machine': {
         mode: ReplicationMode.AUTHORITATIVE_STATE,
         authority: RuntimeAuthorityPolicy.LAYER_OWNER,
-        enabled: false,
+        enabled: true,
         reconnect: 'authoritative baseline restores current state and variables',
         events: 'only the authority executes transition action lists'
     },

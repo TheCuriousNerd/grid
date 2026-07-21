@@ -20,6 +20,7 @@ import {
 import {
     ComponentReplicationManager
 } from './ComponentReplicationManager.js';
+import { RuntimeAuthorityPolicy } from './ComponentReplicationContract.js';
 import { ComponentAuthorityProviderRegistry } from './ComponentAuthorityProviderRegistry.js';
 import { createModelComponentDefinition } from './builtins/ModelComponent.js';
 import { createAudioSourceComponentDefinition } from './builtins/AudioSourceComponent.js';
@@ -246,9 +247,10 @@ function normalizeTarget(target, grid) {
 
 /**
  * Adapt the existing signed direct-message route without granting runtime
- * replication any unsigned fallback or implicit world authority. Interest
- * fan-out, permissioned commands, and authority handoff all remain closed
- * until their world-layer services expose explicit validated decisions.
+ * replication any unsigned fallback. Fixed layer/object owners come from
+ * authored world identity, while designated handoff remains provider-owned.
+ * The first built-in command policy activates State Machine actions through
+ * the same object/space mutation permissions used by authored edits.
  */
 export function createComponentReplicationAdapter(grid, options = {}) {
     const networkApi = () => grid.modules.get('core.network')?.api || null;
@@ -275,6 +277,58 @@ export function createComponentReplicationAdapter(grid, options = {}) {
         const peer = api?.getPeerByPublicKey?.(String(publicKey)) || null;
         if (!peerAllowed(peer) || api?.isPeerVerified?.(peer.publicKey) !== true) return null;
         return { peerId: peer.id, publicKey: peer.publicKey };
+    };
+    const sameIdentity = (left, right) => !!left && !!right
+        && left.version === right.version
+        && left.layerOwner === right.layerOwner
+        && Number(left.layerId) === Number(right.layerId)
+        && left.targetKind === right.targetKind
+        && String(left.targetId) === String(right.targetId)
+        && String(left.componentId) === String(right.componentId);
+    const validateBuiltInCommandPermission = (details = {}) => {
+        const identity = details.identity;
+        const components = grid.modules.get('core.components');
+        const runtimeRecord = components?.runtime?.getRecord?.(identity?.componentId);
+        const liveIdentity = components?.runtime?.getReplicationIdentity?.(
+            identity?.componentId);
+        if (runtimeRecord?.definition?.type !== 'state-machine'
+            || !sameIdentity(identity, liveIdentity)) return null;
+        const signer = String(details.signer || '');
+        const permissions = grid.modules.get('core.permissions')?.api;
+        if (!signer || !permissions?.canUser) return false;
+        if (identity.targetKind === 'space') {
+            return permissions.canUser(signer, 'space:modify', {
+                layerId: Number(identity.layerId)
+            }) === true;
+        }
+        const object = runtimeRecord.host?.object;
+        if (!object?.data) return false;
+        return permissions.canUser(signer, 'entity:modify', {
+            layerId: Number(identity.layerId),
+            targetOwnerId: object.data.owner || null,
+            targetAccess: object.data.mutationAccess || null
+        }) === true;
+    };
+    const validateBuiltInAuthorityTransition = (details = {}) => {
+        const identity = details.identity;
+        const components = grid.modules.get('core.components');
+        const runtimeRecord = components?.runtime?.getRecord?.(identity?.componentId);
+        const liveIdentity = components?.runtime?.getReplicationIdentity?.(
+            identity?.componentId);
+        if (!runtimeRecord || !sameIdentity(identity, liveIdentity)) return null;
+        const policy = runtimeRecord.definition?.replication?.runtime?.authority;
+        if (policy === RuntimeAuthorityPolicy.DESIGNATED) return null;
+        const fixedAuthority = policy === RuntimeAuthorityPolicy.OBJECT_OWNER
+            ? runtimeRecord.host?.object?.data?.owner || null
+            : policy === RuntimeAuthorityPolicy.LAYER_OWNER
+                ? identity.layerOwner
+                : null;
+        const packetAuthority = details.packet?.authority;
+        return !!fixedAuthority
+            && details.currentAuthority === fixedAuthority
+            && packetAuthority?.publicKey === fixedAuthority
+            && details.provenance?.signer === fixedAuthority
+            && Number(packetAuthority.epoch) > Number(details.currentEpoch);
     };
 
     return {
@@ -366,12 +420,16 @@ export function createComponentReplicationAdapter(grid, options = {}) {
                 && peer.publicKey === provenance?.signer;
         },
         validateAuthorityTransition(details = {}) {
+            const builtInDecision = validateBuiltInAuthorityTransition(details);
+            if (builtInDecision !== null) return builtInDecision;
             return authorityProviders()?.validate?.(
                 'validateAuthorityTransition', details.identity, details
             ) || false;
         },
-        validateCommandPermission(details = {}) {
-            return authorityProviders()?.validate?.(
+        async validateCommandPermission(details = {}) {
+            const builtInDecision = validateBuiltInCommandPermission(details);
+            if (builtInDecision !== null) return builtInDecision;
+            return await authorityProviders()?.validate?.(
                 'validateCommandPermission', details.identity, details
             ) || false;
         },
@@ -385,6 +443,7 @@ export default {
     async onLoad(grid, ctx) {
         this.grid = grid;
         this._unloading = false;
+        this._pendingReplicationReloadState = null;
         console.log('core.components loading...');
         const previous = ctx?.previousState || {};
         this.registry = new ComponentRegistry(previous.definitions);
@@ -392,11 +451,12 @@ export default {
         this.authorityProviders = new ComponentAuthorityProviderRegistry(
             previous.authorityProviders
         );
-        this.replication = new ComponentReplicationManager(
-            createComponentReplicationAdapter(grid, {
+        this.replication = new ComponentReplicationManager({
+            ...createComponentReplicationAdapter(grid, {
                 authorityProviders: () => this.authorityProviders
-            })
-        );
+            }),
+            reloadState: previous.replicationState
+        });
         this.replication.start();
         this.runtime = new ComponentRuntimeManager(grid, this.registry, this.behaviors, this, {
             scheduledTasks: previous.scheduledTasks,
@@ -459,6 +519,11 @@ export default {
         const syncTargets = () => {
             this.runtime?.syncActiveObjects();
             this.runtime?.syncActiveSpace();
+            // Remote snapshots construct component runtimes before the visiting
+            // context and stable wire-id map are committed. Rebind after each
+            // context/world transition so those runtimes acquire their final
+            // replication identity without needing an authored edit.
+            this.runtime?.refreshReplicationRegistrations?.();
         };
         for (const event of ['context:changed', 'space:components-changed', 'world:replaced']) {
             grid.modules.on(event, syncTargets);
@@ -497,6 +562,13 @@ export default {
             if (removedBehaviors.length) this.runtime?.refreshBehaviorTypes(removedBehaviors);
         });
         grid.modules.on('module:before-unload', ({ id }) => {
+            // This module owns every built-in component definition. Its normal
+            // dependency-unload path suspends those runtimes before onUnload,
+            // so capture transient authority state at the last live boundary.
+            if (id === 'core.components') {
+                this._pendingReplicationReloadState =
+                    this.replication?.exportReloadState?.() || [];
+            }
             this.runtime?.unregisterScheduledOwner?.(id);
             this.authorityProviders?.purgeOwner?.(id);
             if (id === 'core.network') this.replication?.unbindTransport?.();
@@ -636,6 +708,12 @@ export default {
         const authorityProviders = reloading
             ? this.authorityProviders?.exportRecords?.() || new Map()
             : null;
+        const replicationState = reloading
+            ? this._pendingReplicationReloadState
+                || this.replication?.exportReloadState?.()
+                || []
+            : [];
+        this._pendingReplicationReloadState = null;
         this.runtime?.destroy();
         this.runtime = null;
         this.replication?.destroy?.();
@@ -647,7 +725,8 @@ export default {
                 definitions: this.registry?.definitions || new Map(),
                 behaviors: this.behaviors?.definitions || new Map(),
                 scheduledTasks,
-                authorityProviders
+                authorityProviders,
+                replicationState
             };
         }
         this.registry = null;

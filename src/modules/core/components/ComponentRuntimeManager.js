@@ -556,6 +556,24 @@ export class ComponentRuntimeManager {
         );
     }
 
+    refreshReplicationRegistrations() {
+        if (this._destroyed) return 0;
+        let refreshed = 0;
+        for (const record of this.componentIndex.values()) {
+            if (!record || record.destroyed || record.staging
+                || record.component?.enabled === false
+                || !record.definition?.replication
+                || ['disabled', 'error', 'unknown', 'unsupported'].includes(record.status?.state)
+                || (!record.runtime && typeof record.definition.createRuntime === 'function')) continue;
+            const nextIdentity = this._replicationIdentity(record);
+            const currentIdentity = record.replicationIdentity;
+            if (JSON.stringify(nextIdentity) === JSON.stringify(currentIdentity)) continue;
+            this._registerReplicationRuntime(record, record.runtime);
+            refreshed++;
+        }
+        return refreshed;
+    }
+
     getStatus(target, componentId) {
         const host = this.getHost(target);
         const record = host?.records.get(componentId);
@@ -590,7 +608,45 @@ export class ComponentRuntimeManager {
     }
 
     getProfilerSnapshot() {
-        return this.scheduler?.getProfilerSnapshot?.() || null;
+        const snapshot = this.scheduler?.getProfilerSnapshot?.();
+        if (!snapshot) return null;
+        const instances = Array.isArray(snapshot.instances)
+            ? snapshot.instances.map((entry) => ({ ...entry }))
+            : [];
+        const byId = new Map(instances.map((entry) => [String(entry.id), entry]));
+        const replication = this.replication?.getProfilerSnapshot?.();
+        for (const diagnostics of replication?.runtimes || []) {
+            if (!diagnostics?.registered) continue;
+            const componentId = String(diagnostics.identity?.componentId || '');
+            const record = componentId ? this.componentIndex.get(componentId) : null;
+            if (!record || record.destroyed) continue;
+            const existing = byId.get(componentId);
+            if (existing) {
+                existing.replication = cloneJSON(diagnostics, null);
+                continue;
+            }
+            const entry = {
+                id: componentId,
+                type: record.component?.type || 'component-runtime',
+                phases: [],
+                status: record.status?.state || diagnostics.status || 'ready',
+                timing: { lastMs: 0, averageMs: 0 },
+                assetLeases: record.assetReferenceIds?.size || 0,
+                particles: 0,
+                drawCalls: 0,
+                events: { queued: 0, dropped: 0 },
+                network: {
+                    messages: Number(diagnostics.bandwidth?.sentMessages || 0)
+                        + Number(diagnostics.bandwidth?.receivedMessages || 0),
+                    bytes: Number(diagnostics.bandwidth?.sentBytes || 0)
+                        + Number(diagnostics.bandwidth?.receivedBytes || 0)
+                },
+                replication: cloneJSON(diagnostics, null)
+            };
+            instances.push(entry);
+            byId.set(componentId, entry);
+        }
+        return { ...snapshot, instances };
     }
 
     getProfile(componentId) {
@@ -1095,6 +1151,25 @@ export class ComponentRuntimeManager {
                 === RuntimeAuthorityPolicy.OBJECT_OWNER && !objectOwnerPublicKey) {
                 throw new Error('Object-owner replication requires an authored object owner');
             }
+            const runtimeMode = record.definition.replication.runtime.mode;
+            const authorityPolicy = record.definition.replication.runtime.authority;
+            const fixedAuthorityPublicKey = authorityPolicy === RuntimeAuthorityPolicy.OBJECT_OWNER
+                ? objectOwnerPublicKey
+                : authorityPolicy === RuntimeAuthorityPolicy.LAYER_OWNER
+                    ? identity.layerOwner
+                    : null;
+            const localPublicKey = this.grid.modules.get('core.users')?.api
+                ?.getCurrentUser?.()?.publicKey
+                || this.grid.modules.get('core.users')?.api?.getPublicKey?.()
+                || null;
+            // Layer/object ownership is already durable authored state. Once a
+            // trusted definition opts into a fixed-owner shared runtime, the
+            // matching local signer can activate it without an ambient or
+            // peer-inferred authority grant. Designated authority remains an
+            // explicit provider-managed handoff.
+            const acquireFixedAuthority = runtimeMode !== 'local-only'
+                && !!fixedAuthorityPublicKey
+                && fixedAuthorityPublicKey === localPublicKey;
             const disposer = this.replication.registerRuntime({
                 identity,
                 definition: record.definition,
@@ -1103,15 +1178,20 @@ export class ComponentRuntimeManager {
                     ? objectOwnerPublicKey
                     : identity.layerOwner,
                 objectOwnerPublicKey,
-                // No implicit authority acquisition: a shared runtime must be
-                // activated through a separately validated authored handoff.
-                acquire: false,
+                acquire: acquireFixedAuthority,
                 reportUsage: (metrics) =>
                     record.scheduleHandle?.reportMetrics?.(metrics) || false
             });
             if (typeof disposer === 'function') {
                 record.replicationDisposer = disposer;
                 record.replicationIdentity = identity;
+                if (runtime && typeof runtime.onReplicationRegistered === 'function') {
+                    this._runRecordTask(record, 'replication-initializing', async () => {
+                        const restored = await this.replication
+                            ?.restoreRegisteredRuntime?.(identity) === true;
+                        await runtime.onReplicationRegistered({ restored });
+                    });
+                }
             }
             return true;
         } catch (error) {
@@ -1152,6 +1232,9 @@ export class ComponentRuntimeManager {
             isStaging: record.staging === true,
             signal: record.lifecycleController?.signal || AbortSignal.abort('runtime-unavailable'),
             replication: Object.freeze({
+                isEnabled() {
+                    return !!manager.replication;
+                },
                 getIdentity() {
                     return cloneJSON(identity(), null);
                 },

@@ -20,6 +20,22 @@ function normalizeName(value) {
     return typeof value === 'string' ? value.trim() : '';
 }
 
+const REPLICATED_COMMAND_METHODS = Object.freeze({
+    'set-state': 'setState',
+    toggle: 'toggle',
+    reset: 'reset',
+    'set-variable': 'setVariable',
+    trigger: 'trigger'
+});
+
+function validReplicatedState(state) {
+    return isRecord(state)
+        && typeof state.state === 'string'
+        && state.state.length > 0
+        && state.state.length <= 256
+        && isRecord(state.variables);
+}
+
 export class StateMachineComponentRuntime {
     constructor(context) {
         this.context = context;
@@ -37,24 +53,48 @@ export class StateMachineComponentRuntime {
         this.activeTransitionToken = null;
         this.activeTransitionController = null;
         this.transitionTokenSequence = 0;
+        this.replicationInitialized = false;
     }
 
     async start() {
         this._configure(this.context.getComponent());
-        if (this.context.getComponent().properties.runInitialActions) {
-            const controller = new AbortController();
-            this.activeTransitionController = controller;
-            try {
-                await this._runActions(this.states.get(this.currentState)?.onEnter, {
-                    type: 'state-initialized'
-                }, null, controller.signal);
-            } finally {
-                if (this.activeTransitionController === controller) {
-                    this.activeTransitionController = null;
-                }
-            }
+        // Unit/local harnesses without the replication service retain the
+        // original single-client behavior. Production shared runtimes defer
+        // initial actions until fixed layer-owner authority is registered.
+        if (!this.context.replication?.isEnabled?.()) {
+            await this._runInitialActions();
         }
         this._setStatus();
+    }
+
+    async onReplicationRegistered({ restored = false } = {}) {
+        if (this.destroyed || this.replicationInitialized) return false;
+        this.replicationInitialized = true;
+        if (!this.context.replication.isAuthority()) {
+            this._setStatus();
+            return true;
+        }
+        if (!restored) await this._runInitialActions();
+        await this.context.replication.publishBaseline(
+            this.captureReplicatedState(),
+            restored ? { preserveRevision: true } : {}
+        );
+        return true;
+    }
+
+    async _runInitialActions() {
+        if (!this.context.getComponent().properties.runInitialActions) return true;
+        const controller = new AbortController();
+        this.activeTransitionController = controller;
+        try {
+            return await this._runActions(this.states.get(this.currentState)?.onEnter, {
+                type: 'state-initialized'
+            }, null, controller.signal);
+        } finally {
+            if (this.activeTransitionController === controller) {
+                this.activeTransitionController = null;
+            }
+        }
     }
 
     _configure(component) {
@@ -245,6 +285,113 @@ export class StateMachineComponentRuntime {
         return true;
     }
 
+    captureReplicatedState() {
+        return {
+            state: this.currentState,
+            variables: cloneJSON(this.variables, {})
+        };
+    }
+
+    validateReplicatedCommand(name, args = {}) {
+        if (!Object.prototype.hasOwnProperty.call(REPLICATED_COMMAND_METHODS, name)) return false;
+        const input = isRecord(args) ? args : {};
+        if (name === 'set-state') {
+            return this.states.has(normalizeName(input.state));
+        }
+        if (name === 'toggle') {
+            const first = normalizeName(input.first) || this.stateOrder[0];
+            const second = normalizeName(input.second) || this.stateOrder[1];
+            return !!first && !!second && first !== second
+                && this.states.has(first) && this.states.has(second);
+        }
+        if (name === 'set-variable') {
+            const variable = normalizeName(input.name);
+            return variable.length > 0 && variable.length <= 256;
+        }
+        if (name === 'trigger') {
+            const event = normalizeName(input.event || input.name);
+            return event.length > 0 && event.length <= 256;
+        }
+        return true;
+    }
+
+    async executeReplicatedCommand(name, args = {}, source = null) {
+        if (!this.validateReplicatedCommand(name, args)) return false;
+        const method = REPLICATED_COMMAND_METHODS[name];
+        const reentrant = !!this.activeTransitionToken
+            && traceFrom(source).includes(this.activeTransitionToken);
+        const result = await this[method](args, source);
+        // A top-level replicated command publishes one authoritative snapshot
+        // after its complete transition chain. A same-machine command queued
+        // from an active action must not await its own drain or it deadlocks.
+        if (result && !reentrant && this.transitionTask) await this.transitionTask;
+        return result;
+    }
+
+    async requestCommand(name, args = {}, source = null) {
+        if (this.destroyed || !this.validateReplicatedCommand(name, args)) return false;
+        if (!this.context.replication?.isEnabled?.()) {
+            return await this.executeReplicatedCommand(name, args, source);
+        }
+        try {
+            const result = await this.context.replication.sendCommand(name, args, {
+                // This never enters the wire packet. It only preserves the local
+                // bounded action trace when the authority invokes itself.
+                localContext: source
+            });
+            return result?.sent === true && result?.accepted !== false;
+        } catch (error) {
+            // Authority absence is an expected fail-closed result for visitors,
+            // offline owners, and Plaza. It must not poison the component's
+            // lifecycle status as though its runtime implementation failed.
+            if (error?.code === 'COMPONENT_AUTHORITY_UNREACHABLE') return false;
+            throw error;
+        }
+    }
+
+    applyReplicatedState(state, replicationContext = {}) {
+        if (this.destroyed || !validReplicatedState(state)
+            || !this.states.has(normalizeName(state.state))) {
+            throw new Error('Replicated State Machine state is incompatible with this definition');
+        }
+        this.activeTransitionController?.abort();
+        return this._enqueueTransition(() => {
+            const previousState = this.currentState;
+            const previousVariables = this.variables;
+            this.currentState = normalizeName(state.state);
+            this.variables = cloneJSON(state.variables, {});
+            this._setStatus();
+            if (previousState !== this.currentState) {
+                this.context.grid.modules.emit('component:state-changed', {
+                    target: { ...this.context.target },
+                    componentId: this.context.getComponent().id,
+                    previousState,
+                    state: this.currentState,
+                    variables: cloneJSON(this.variables, {}),
+                    replicated: true,
+                    revision: replicationContext.revision ?? null
+                });
+            }
+            const variableNames = new Set([
+                ...Object.keys(previousVariables || {}),
+                ...Object.keys(this.variables || {})
+            ]);
+            for (const name of variableNames) {
+                if (JSON.stringify(previousVariables?.[name])
+                    === JSON.stringify(this.variables?.[name])) continue;
+                this.context.grid.modules.emit('component:state-variable-changed', {
+                    target: { ...this.context.target },
+                    componentId: this.context.getComponent().id,
+                    name,
+                    value: cloneJSON(this.variables[name], null),
+                    replicated: true,
+                    revision: replicationContext.revision ?? null
+                });
+            }
+            return true;
+        }, { type: 'replicated-state' });
+    }
+
     trigger(args = {}, source = null) {
         const eventName = normalizeName(typeof args === 'string' ? args : args.event || args.name);
         if (this.destroyed || !eventName) return false;
@@ -271,7 +418,7 @@ export class StateMachineComponentRuntime {
         const transitionEvent = eventName === 'message' && normalizeName(event?.name)
             ? event.name
             : eventName;
-        return this.trigger({ event: transitionEvent }, event);
+        return this.requestCommand('trigger', { event: transitionEvent }, event);
     }
 
     update(nextComponent) {
@@ -281,12 +428,17 @@ export class StateMachineComponentRuntime {
         this.activeTransitionController?.abort();
         return this._enqueueTransition(async (transitionToken, actionSignal) => {
             this._configure(nextComponent);
-            if (nextComponent.properties.runInitialActions) {
+            const runsLocally = !this.context.replication?.isEnabled?.();
+            const isAuthority = this.context.replication?.isAuthority?.() === true;
+            if (nextComponent.properties.runInitialActions && (runsLocally || isAuthority)) {
                 await this._runActions(this.states.get(this.currentState)?.onEnter, {
                     type: 'state-initialized'
                 }, transitionToken, actionSignal);
             }
             this._setStatus();
+            if (isAuthority) {
+                await this.context.replication.publishBaseline(this.captureReplicatedState());
+            }
             return true;
         });
     }
@@ -370,17 +522,17 @@ function validateStateMachine(component) {
 }
 
 export function createStateMachineComponentDefinition() {
-    const action = (displayName, method) => ({
+    const action = (displayName, command) => ({
         displayName,
         execute(runtime, args, _context, source) {
-            return runtime[method](args, source);
+            return runtime.requestCommand(command, args, source);
         }
     });
     return {
         type: 'state-machine',
         version: 1,
         displayName: 'State Machine',
-        description: 'Keeps local named state and variables, then runs conditional authored transitions.',
+        description: 'Runs layer-owner-authoritative named state, variables, and conditional transitions.',
         category: 'Logic',
         targets: ['object', 'space'],
         allowMultiple: true,
@@ -414,24 +566,64 @@ export function createStateMachineComponentDefinition() {
             }
         },
         actions: {
-            'set-state': action('Set state', 'setState'),
+            'set-state': action('Set state', 'set-state'),
             toggle: action('Toggle between two states', 'toggle'),
             reset: action('Reset state and variables', 'reset'),
-            'set-variable': action('Set variable', 'setVariable'),
+            'set-variable': action('Set variable', 'set-variable'),
             trigger: action('Run a named transition', 'trigger')
         },
-        // State transitions can execute arbitrary authored action chains. Keep
-        // them local until commands have a durable layer-authority handoff and
-        // permission proof instead of inferring trust from peer connectivity.
         replication: {
-            runtime: 'local-only',
+            version: 1,
             fields: { '*': 'authored-configuration' },
+            runtime: {
+                mode: 'authoritative-state',
+                authority: 'layer-owner',
+                stateVersion: 1,
+                snapshotHz: 1,
+                interpolationDelayMs: 0,
+                budgets: {
+                    maxStateBytes: 32 * 1024,
+                    maxDeltaBytes: 16 * 1024,
+                    maxCommandBytes: 8 * 1024,
+                    maxPacketBytes: 64 * 1024,
+                    maxMessagesPerSecond: 20,
+                    maxBytesPerSecond: 128 * 1024
+                },
+                captureState(runtime) {
+                    return runtime.captureReplicatedState();
+                },
+                validateState(state) {
+                    return validReplicatedState(state);
+                },
+                applyState(runtime, state, context) {
+                    return runtime.applyReplicatedState(state, context);
+                },
+                validateCommand(runtime, name, args) {
+                    return runtime.validateReplicatedCommand(name, args);
+                },
+                async executeCommand(runtime, name, args, context) {
+                    const source = context.localContext || {
+                        type: 'replicated-command',
+                        signer: context.signer || null,
+                        commandId: context.commandId || null
+                    };
+                    const accepted = await runtime.executeReplicatedCommand(name, args, source);
+                    return accepted
+                        ? { accepted: true, state: runtime.captureReplicatedState() }
+                        : {
+                            accepted: false,
+                            code: 'STATE_MACHINE_COMMAND_REJECTED',
+                            reason: 'The State Machine command was not valid in its current state',
+                            authoritativeState: runtime.captureReplicatedState()
+                        };
+                }
+            },
             commands: {
-                'set-state': 'local-only',
-                toggle: 'local-only',
-                reset: 'local-only',
-                'set-variable': 'local-only',
-                trigger: 'local-only'
+                'set-state': { mode: 'owner-authored-command', allow: 'permitted' },
+                toggle: { mode: 'owner-authored-command', allow: 'permitted' },
+                reset: { mode: 'owner-authored-command', allow: 'permitted' },
+                'set-variable': { mode: 'owner-authored-command', allow: 'permitted' },
+                trigger: { mode: 'owner-authored-command', allow: 'permitted' }
             }
         },
         validate: validateStateMachine,
