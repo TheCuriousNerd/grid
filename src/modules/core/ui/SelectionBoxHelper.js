@@ -19,7 +19,10 @@ const BOX_EDGES = Object.freeze([
  * outlines use Three's screen-space line implementation instead.
  */
 export class SelectionBoxHelper extends LineSegments2 {
-    constructor(object, color = 0x44aaff, { lineWidth = SELECTION_BOX_LINE_WIDTH } = {}) {
+    constructor(object, color = 0x44aaff, {
+        lineWidth = SELECTION_BOX_LINE_WIDTH,
+        entityId = null
+    } = {}) {
         const geometry = new LineSegmentsGeometry();
         geometry.setPositions(new Float32Array(BOX_EDGES.length * 6));
         geometry.instanceCount = BOX_EDGES.length;
@@ -41,6 +44,12 @@ export class SelectionBoxHelper extends LineSegments2 {
         this.matrixAutoUpdate = false;
         this.frustumCulled = false;
         this.renderOrder = 1000;
+        if (entityId !== null && entityId !== undefined) {
+            // Kept separate from the ordinary entityId marker so selection
+            // chrome is only considered by the pickup fallback. It must not
+            // steal clicks, double-clicks, or hover from the object itself.
+            this.userData.selectionEntityId = String(entityId);
+        }
         this.update();
     }
 
@@ -87,11 +96,21 @@ export class SelectionBoxHelper extends LineSegments2 {
             positions[offset++] = end.z;
         }
         instanceBuffer.needsUpdate = true;
+        // setPositions() initializes bounds from the constructor's zeroed
+        // buffer. Invalidate them after every in-place update so an
+        // interactive outline raycast uses the current box edges.
+        this.geometry.boundingBox = null;
+        this.geometry.boundingSphere = null;
         this.visible = true;
     }
 
-    // Selection chrome should never become a raycast target itself.
-    raycast() {}
+    // Only deliberately interactive selection outlines participate in
+    // raycasting. Hover and drop-target outlines keep the old pass-through
+    // behavior because they have no selectionEntityId marker.
+    raycast(raycaster, intersects) {
+        if (!this.userData.selectionEntityId) return;
+        super.raycast(raycaster, intersects);
+    }
 
     dispose() {
         this.geometry.dispose();
