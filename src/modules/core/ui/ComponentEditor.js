@@ -40,6 +40,7 @@ const ACTION_TYPES = [
 ];
 
 export const COMPONENT_DRAG_MIME = 'application/x-grid-component';
+export const COMPONENT_TARGET_DRAG_MIME = 'application/x-grid-component-target';
 const INVENTORY_DRAG_MIME = 'application/x-grid-inventory';
 const LOCAL_FILE_DRAG_MIME = 'application/x-grid-local-file';
 
@@ -167,6 +168,36 @@ function cloneJSON(value, fallback = null) {
 function componentId() {
     return globalThis.crypto?.randomUUID?.() ||
         `action-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+}
+
+function componentDragPayload(dataTransfer, fallbackComponentId = '') {
+    const encoded = dataTransfer?.getData?.(COMPONENT_TARGET_DRAG_MIME);
+    if (encoded) {
+        try {
+            const parsed = JSON.parse(encoded);
+            const draggedComponentId = typeof parsed?.componentId === 'string'
+                ? parsed.componentId.trim()
+                : '';
+            const targetKind = parsed?.target?.kind;
+            const targetId = typeof parsed?.target?.id === 'string'
+                ? parsed.target.id.trim()
+                : '';
+            if (draggedComponentId) {
+                return {
+                    componentId: draggedComponentId,
+                    target: ['object', 'space'].includes(targetKind) && targetId
+                        ? { kind: targetKind, id: targetId }
+                        : null
+                };
+            }
+        } catch {
+            // Fall through to the legacy component-ID-only MIME payload.
+        }
+    }
+    const draggedComponentId = String(fallbackComponentId
+        || dataTransfer?.getData?.(COMPONENT_DRAG_MIME)
+        || '').trim();
+    return draggedComponentId ? { componentId: draggedComponentId, target: null } : null;
 }
 
 function descriptorEntries(definition) {
@@ -909,6 +940,13 @@ export class ComponentEditor {
             if (event.dataTransfer) {
                 event.dataTransfer.effectAllowed = 'move';
                 event.dataTransfer.setData(COMPONENT_DRAG_MIME, component.id);
+                event.dataTransfer.setData(COMPONENT_TARGET_DRAG_MIME, JSON.stringify({
+                    componentId: component.id,
+                    target: {
+                        kind: this.target?.kind,
+                        id: String(this.target?.id ?? '')
+                    }
+                }));
                 event.dataTransfer.setData('text/plain', component.id);
             }
         });
@@ -4145,45 +4183,66 @@ export class ComponentEditor {
                 select.value = action.target?.componentId || '';
                 select.disabled = this.readOnly;
                 select.addEventListener('change', () => replaceTarget({ componentId: select.value }));
-                const componentDragId = (event) => this._draggedComponentId
-                    || event.dataTransfer?.getData?.(COMPONENT_DRAG_MIME)
-                    || '';
                 select.addEventListener('dragover', (event) => {
-                    const draggedId = componentDragId(event);
-                    if (!draggedId) return;
+                    const payload = componentDragPayload(event.dataTransfer, this._draggedComponentId);
+                    if (this.readOnly || !payload) return;
                     event.preventDefault();
                     event.stopPropagation();
-                    const compatible = candidates.some((candidate) => candidate.id === draggedId);
+                    const compatible = candidates.some((candidate) =>
+                        candidate.id === payload.componentId);
                     if (event.dataTransfer) event.dataTransfer.dropEffect = compatible ? 'copy' : 'none';
                     select.classList.toggle('drop-ready', compatible);
                 });
                 select.addEventListener('dragleave', () => select.classList.remove('drop-ready'));
                 select.addEventListener('drop', (event) => {
-                    const draggedId = componentDragId(event);
-                    if (!draggedId) return;
+                    const payload = componentDragPayload(event.dataTransfer, this._draggedComponentId);
+                    if (this.readOnly || !payload) return;
                     event.preventDefault();
                     event.stopPropagation();
                     select.classList.remove('drop-ready');
-                    if (!candidates.some((candidate) => candidate.id === draggedId)) {
+                    if (!candidates.some((candidate) => candidate.id === payload.componentId)) {
                         this.grid.modules.get('core.ui')?.api?.showNotification?.(
                             'That component is not compatible with this action.',
                             2200
                         );
                         return;
                     }
-                    replaceTarget({ componentId: draggedId });
+                    replaceTarget({ componentId: payload.componentId });
                 });
                 addRow('Component', select);
                 targetComponent = components.find((candidate) => candidate.id === select.value) || null;
             } else {
                 const input = document.createElement('input');
-                input.className = 'ce-input';
+                input.className = 'ce-input ce-component-target';
                 input.type = 'text';
-                input.placeholder = 'Stable component ID';
+                input.placeholder = 'Stable component ID or drop component';
+                input.title = 'Enter a stable component ID or drag a component here';
                 input.value = action.target?.componentId || '';
                 input.disabled = this.readOnly;
                 input.addEventListener('keydown', (event) => event.stopPropagation());
                 input.addEventListener('change', () => replaceTarget({ componentId: input.value.trim() }));
+                input.addEventListener('dragover', (event) => {
+                    const payload = componentDragPayload(event.dataTransfer);
+                    if (this.readOnly || !payload) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+                    input.classList.add('drop-ready');
+                });
+                input.addEventListener('dragleave', () => input.classList.remove('drop-ready'));
+                input.addEventListener('drop', (event) => {
+                    const payload = componentDragPayload(event.dataTransfer);
+                    if (this.readOnly || !payload) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    input.classList.remove('drop-ready');
+                    replaceTarget({
+                        componentId: payload.componentId,
+                        ...(payload.target?.kind === 'object'
+                            ? { objectId: payload.target.id }
+                            : {})
+                    });
+                });
                 addRow('Component ID', input);
             }
         }
