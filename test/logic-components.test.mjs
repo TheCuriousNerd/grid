@@ -808,6 +808,72 @@ test('shared Transform Animator advances by monotonic wall time rather than a st
     runtime.destroy();
 });
 
+test('Transform Animator rolls back a failed prediction before its first baseline', async () => {
+    const mesh = new THREE.Object3D();
+    const object = {
+        id: 'failed-transform-prediction',
+        position: mesh.position,
+        rotation: mesh.rotation,
+        scale: mesh.scale,
+        mesh,
+        data: {
+            position: { x: 0, y: 0, z: 0 },
+            rotation: { x: 0, y: 0, z: 0 },
+            scale: { x: 1, y: 1, z: 1 }
+        }
+    };
+    const component = {
+        id: 'failed-transform-prediction-component',
+        properties: {
+            transformMode: 'relative',
+            positionX: 10, positionY: 0, positionZ: 0,
+            rotationX: 0, rotationY: 0, rotationZ: 0,
+            scaleX: 1, scaleY: 1, scaleZ: 1,
+            duration: 1, easing: 'linear', loop: true, pingPong: false,
+            autoplay: false, syncPlayback: true, waypoints: [], onComplete: []
+        }
+    };
+    const context = {
+        object,
+        component,
+        target: { kind: 'object', id: object.id },
+        host: { target: { kind: 'object', id: object.id } },
+        manager: { executeTriggerAction: () => true, emitMessage: () => true },
+        getComponent: () => component,
+        setStatus() {},
+        replication: {
+            isEnabled: () => true,
+            isShared: () => true,
+            isAuthority: () => false
+        },
+        grid: { modules: {
+            get(id) {
+                if (id === 'core.spaces') {
+                    return { api: { getContext: () => ({ type: 'visiting' }) } };
+                }
+                return null;
+            },
+            emit() {}
+        } }
+    };
+    const runtime = new TransformAnimatorComponentRuntime(context);
+    runtime.start();
+    await runtime.onReplicationRegistered();
+
+    const predicted = await runtime.predictReplicatedCommand('play');
+    assert.equal(predicted.accepted, true);
+    assert.equal(runtime.playing, true);
+
+    assert.equal(runtime.reconcileReplicatedPrediction(
+        { value: predicted },
+        { accepted: false, authoritativeState: null }
+    ), true);
+    assert.equal(runtime.playing, false);
+    assert.equal(runtime.progress, 0);
+    assert.equal(object.position.x, 0);
+    runtime.destroy();
+});
+
 test('Transform Animator updates locally per frame and commits only at deliberate endpoints', async () => {
     const registry = new ComponentRegistry();
     registry.register(createTransformAnimatorComponentDefinition());
