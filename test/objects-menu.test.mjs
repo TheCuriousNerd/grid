@@ -30,6 +30,7 @@ import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import {
     COMPONENT_DRAG_MIME,
+    COMPONENT_TARGET_DRAG_MIME,
     ComponentEditor,
     directionFromYawPitch,
     formatMediaTime,
@@ -1586,6 +1587,10 @@ test('component reorder controls require stable IDs and retain keyboard focus', 
         setData: (type, value) => dragData.set(type, value)
     } });
     assert.equal(dragData.get(COMPONENT_DRAG_MIME), 'first-trigger');
+    assert.deepEqual(JSON.parse(dragData.get(COMPONENT_TARGET_DRAG_MIME)), {
+        componentId: 'first-trigger',
+        target: { kind: 'object', id: 'component-host' }
+    });
     handles[0].dispatch('dragend');
 
     handles[1].dispatch('keydown', { key: 'ArrowUp' });
@@ -1659,7 +1664,7 @@ test('trigger action editing starts valid and accepts dropped component targets'
     editor.destroy();
 });
 
-test('trigger action drafts keep external component targets reachable without local candidates', (t) => {
+test('external trigger targets accept cross-object component drops without local candidates', (t) => {
     const harness = createHarness(t);
     const previousOption = globalThis.Option;
     globalThis.Option = function Option(text, value) {
@@ -1707,15 +1712,17 @@ test('trigger action drafts keep external component targets reachable without lo
     scope.dispatch('change');
 
     control = editor._buildActionsControl(owner, 'actions', actions, components, update);
-    let inputs = control.querySelector('.ce-action-grid').querySelectorAll('input');
-    inputs[0].value = 'remote-object';
-    inputs[0].dispatch('change');
+    const inputs = control.querySelector('.ce-action-grid').querySelectorAll('input');
     assert.equal(actions[0].type, 'wait');
-
-    control = editor._buildActionsControl(owner, 'actions', actions, components, update);
-    inputs = control.querySelector('.ce-action-grid').querySelectorAll('input');
-    inputs[1].value = 'remote-audio';
-    inputs[1].dispatch('change');
+    inputs[1].dispatch('drop', { dataTransfer: {
+        getData(mime) {
+            if (mime !== COMPONENT_TARGET_DRAG_MIME) return '';
+            return JSON.stringify({
+                componentId: 'remote-audio',
+                target: { kind: 'object', id: 'remote-object' }
+            });
+        }
+    } });
     assert.deepEqual(actions[0], {
         id: 'external-action',
         type: 'play-audio',
