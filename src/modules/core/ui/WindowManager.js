@@ -6,6 +6,35 @@ export const PRIVATE_WINDOW_ANCHOR_KIND = 'core:private-window';
 const PRIVATE_WINDOW_RECORDS_KEY = 'privateWindowPlacements:v1';
 const MIN_WINDOW_PLACEMENT_DISTANCE = 3.5;
 const WINDOW_PLACEMENT_MARGIN = 1.15;
+const DESKTOP_WINDOW_MARGIN = 20;
+
+export function clampDesktopWindowPosition({
+    x,
+    y,
+    width,
+    height,
+    viewportWidth = window.innerWidth,
+    viewportHeight = window.innerHeight,
+    margin = DESKTOP_WINDOW_MARGIN
+} = {}) {
+    const finite = (value, fallback) => Number.isFinite(Number(value))
+        ? Number(value)
+        : fallback;
+    const safeMargin = Math.max(0, finite(margin, DESKTOP_WINDOW_MARGIN));
+    const panelWidth = Math.max(1, finite(width, 260));
+    const panelHeight = Math.max(1, finite(height, 200));
+    const screenWidth = Math.max(1, finite(viewportWidth, panelWidth));
+    const screenHeight = Math.max(1, finite(viewportHeight, panelHeight));
+    const minX = Math.min(safeMargin, Math.max(0, screenWidth - panelWidth));
+    const minY = Math.min(safeMargin, Math.max(0, screenHeight - panelHeight));
+    const maxX = Math.max(minX, screenWidth - panelWidth - safeMargin);
+    const maxY = Math.max(minY, screenHeight - panelHeight - safeMargin);
+
+    return {
+        x: THREE.MathUtils.clamp(finite(x, minX), minX, maxX),
+        y: THREE.MathUtils.clamp(finite(y, minY), minY, maxY)
+    };
+}
 
 function placedWindowDistance(rect, camera) {
     const width = Math.max(1, Number(rect?.width) || 260) * WINDOW_WORLD_SCALE;
@@ -124,6 +153,7 @@ export class WindowManager {
 
         this._onResize = () => {
             this.cssRenderer?.setSize(window.innerWidth, window.innerHeight);
+            for (const win of this.windows) this._clampDesktopWindow(win);
         };
         window.addEventListener('resize', this._onResize);
 
@@ -470,14 +500,27 @@ export class WindowManager {
 
         const el = document.createElement('div');
         el.className = 'grid-window';
+        const maxDesktopHeight = Math.max(80, window.innerHeight - DESKTOP_WINDOW_MARGIN * 2);
+        const initialPosition = clampDesktopWindowPosition({
+            x,
+            y,
+            width,
+            height: Math.min(height || 200, maxDesktopHeight)
+        });
         el.style.cssText =
             'position:fixed;' +
             'background:rgba(20,20,30,0.95);border:1px solid #444;border-radius:6px;' +
             'color:#eee;font:13px system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.5);' +
+            'box-sizing:border-box;' +
             `width:${width}px;${height ? `height:${height}px;` : ''}` +
-            `max-height:${Math.max(200, window.innerHeight - 40)}px;` +
-            `left:${Math.min(x, window.innerWidth - width - 20)}px;` +
-            `top:${Math.min(y, window.innerHeight - 200)}px;z-index:${++this.zCounter};`;
+            `max-width:${Math.max(80, window.innerWidth - DESKTOP_WINDOW_MARGIN * 2)}px;` +
+            `max-height:${maxDesktopHeight}px;` +
+            `left:${initialPosition.x}px;` +
+            `top:${initialPosition.y}px;z-index:${++this.zCounter};`;
+        // Keep the resolved coordinates directly addressable in lightweight
+        // DOM harnesses as well as in the browser's parsed CSS declaration.
+        el.style.left = `${initialPosition.x}px`;
+        el.style.top = `${initialPosition.y}px`;
 
         // Title bar: title, world-placement status/move controls, place-in-world
         // toggle, privacy toggle, minimize, close. Privacy is managed here
@@ -565,6 +608,8 @@ export class WindowManager {
 
         const win = {
             el, body, header, titleEl, title, resizable, kind, params,
+            desktopWidth: width,
+            desktopHeight: height || 200,
             privatePlacement: isPrivatePlacement,
             entityId: null,
             ownsEntity: false,
@@ -700,6 +745,7 @@ export class WindowManager {
             const up = () => {
                 window.removeEventListener('mousemove', move);
                 window.removeEventListener('mouseup', up);
+                this._clampDesktopWindow(win);
             };
             window.addEventListener('mousemove', move);
             window.addEventListener('mouseup', up);
@@ -736,7 +782,33 @@ export class WindowManager {
 
         document.body.appendChild(el);
         this.windows.add(win);
+        this._clampDesktopWindow(win);
         return win;
+    }
+
+    _clampDesktopWindow(win) {
+        if (!win?.el || win.entityId || win.minimized) return false;
+        const maxWidth = Math.max(80, window.innerWidth - DESKTOP_WINDOW_MARGIN * 2);
+        const maxHeight = Math.max(80, window.innerHeight - DESKTOP_WINDOW_MARGIN * 2);
+        win.el.style.maxWidth = `${maxWidth}px`;
+        win.el.style.maxHeight = `${maxHeight}px`;
+
+        const rect = win.el.getBoundingClientRect?.();
+        const measuredWidth = Number(rect?.width) > 0
+            ? Number(rect.width)
+            : Math.min(Number(win.desktopWidth) || 260, maxWidth);
+        const measuredHeight = Number(rect?.height) > 0
+            ? Number(rect.height)
+            : Math.min(Number(win.desktopHeight) || 200, maxHeight);
+        const position = clampDesktopWindowPosition({
+            x: Number.parseFloat(win.el.style.left),
+            y: Number.parseFloat(win.el.style.top),
+            width: measuredWidth,
+            height: measuredHeight
+        });
+        win.el.style.left = `${position.x}px`;
+        win.el.style.top = `${position.y}px`;
+        return true;
     }
 
     _ensureStyles() {
@@ -890,7 +962,10 @@ export class WindowManager {
         if (!this.windows.has(win)) return false;
 
         if (win.minimized) this._restoreMinimized(win);
-        else win.el.style.zIndex = `${++this.zCounter}`;
+        else {
+            this._clampDesktopWindow(win);
+            win.el.style.zIndex = `${++this.zCounter}`;
+        }
         return true;
     }
 
@@ -933,6 +1008,7 @@ export class WindowManager {
 
         this._removeMinimizedEntry(win);
         win.el.hidden = false;
+        this._clampDesktopWindow(win);
         win.el.style.zIndex = `${++this.zCounter}`;
         if (focus) win.minimizeBtn?.focus();
     }
@@ -1240,5 +1316,6 @@ export class WindowManager {
         win.privacyBtn.hidden = false;
         win.privacyBtn.disabled = false;
         win.minimizeBtn.hidden = false;
+        this._clampDesktopWindow(win);
     }
 }

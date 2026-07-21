@@ -374,7 +374,8 @@ export class ComponentEditor {
         target,
         targetKind = target?.kind || 'object',
         readOnly = false,
-        intro = null
+        intro = null,
+        viewState = null
     } = {}) {
         this.grid = grid;
         this.target = target;
@@ -382,9 +383,11 @@ export class ComponentEditor {
         this.readOnly = readOnly;
         this.intro = intro;
         this.root = null;
-        this.expanded = new Set();
-        this.addOpen = false;
-        this.addQuery = '';
+        this.expanded = new Set(
+            Array.isArray(viewState?.expanded) ? viewState.expanded.map(String) : []
+        );
+        this.addOpen = viewState?.addOpen === true;
+        this.addQuery = typeof viewState?.addQuery === 'string' ? viewState.addQuery : '';
         this.inlineError = null;
         this.mutationError = null;
         this._destroyed = false;
@@ -623,6 +626,14 @@ export class ComponentEditor {
             this._onSpaceComponentsChanged = null;
         }
         this.root = null;
+    }
+
+    getViewState() {
+        return {
+            expanded: [...this.expanded],
+            addOpen: this.addOpen,
+            addQuery: this.addQuery
+        };
     }
 
     _api() {
@@ -4238,6 +4249,7 @@ export class ComponentEditor {
         const before = this._components();
         const expectedRevision = this._revision;
         this._mutationExpectedRevision = expectedRevision;
+        this._suppressComponentRender++;
         try {
             const result = await operation(expectedRevision);
             if (result === false || result === null) throw new Error('The component change was rejected.');
@@ -4259,8 +4271,11 @@ export class ComponentEditor {
             console.error('[ComponentEditor] Component change failed:', error);
             this.mutationError = error?.message || 'The component change could not be applied.';
             this.grid.modules.get('core.ui')?.api?.showNotification?.(this.mutationError, 3000);
+        } finally {
+            this._mutationExpectedRevision = null;
+            this._suppressComponentRender--;
+            this._deferredExternalRender = false;
         }
-        this._mutationExpectedRevision = null;
         this.render();
         if (focusComponentId) {
             for (const handle of this.root?.querySelectorAll?.('.ce-drag-handle') || []) {

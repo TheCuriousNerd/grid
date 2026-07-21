@@ -1210,7 +1210,10 @@ Properties windows are pinned to the object they inspect. Opening Properties
 for another object creates another independently draggable/placeable managed
 window; reopening the same object focuses its existing window. If an inspected
 object is deleted, that window shows an unavailable state and reconnects if the
-same stable object ID returns through undo or restore.
+same stable object ID returns through undo or restore. Component disclosure,
+add-panel, and search state survive an in-place Properties refresh, and local
+component commits coalesce their change notification into one editor render so
+editing a value does not flash or collapse the active section.
 
 The Space Map includes a Components tab for the active space. It uses the same
 registry, schema controls, statuses, and asset picker. Space permission checks

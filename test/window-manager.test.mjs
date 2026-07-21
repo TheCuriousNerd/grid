@@ -16,6 +16,7 @@ import { NetworkPanel } from '../src/modules/core/ui/NetworkPanel.js';
 import { ObjectsMenu } from '../src/modules/core/ui/ObjectsMenu.js';
 import { SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
 import {
+    clampDesktopWindowPosition,
     PRIVATE_WINDOW_ANCHOR_KIND,
     WindowManager
 } from '../src/modules/core/ui/WindowManager.js';
@@ -201,6 +202,39 @@ function createHarness(t) {
 
     return { document, grid, manager };
 }
+
+test('desktop windows open fully inside the viewport near screen edges', () => {
+    assert.deepEqual(clampDesktopWindowPosition({
+        x: 1180,
+        y: 690,
+        width: 390,
+        height: 480,
+        viewportWidth: 1280,
+        viewportHeight: 720
+    }), { x: 870, y: 220 });
+    assert.deepEqual(clampDesktopWindowPosition({
+        x: -80,
+        y: -50,
+        width: 390,
+        height: 480,
+        viewportWidth: 1280,
+        viewportHeight: 720
+    }), { x: 20, y: 20 });
+});
+
+test('managed window creation clamps click-positioned panels to the viewport', (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({
+        title: 'Properties',
+        x: 1200,
+        y: 700,
+        width: 390,
+        height: 480
+    });
+
+    assert.equal(win.el.style.left, '870px');
+    assert.equal(win.el.style.top, '220px');
+});
 
 test('placed-window wheel controls receive their own wheel gesture', (t) => {
     const { document, manager } = createHarness(t);
