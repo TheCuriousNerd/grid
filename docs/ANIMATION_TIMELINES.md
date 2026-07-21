@@ -1,8 +1,9 @@
 # Camera, Animation, and Timeline Runtime
 
-Tier 13 adds local cinematic cameras and a bounded, reversible animation
-presentation layer. It does not let authored content replace the user's
-navigation rig, write persistence during playback, or claim network authority.
+Tier 13 adds cinematic cameras and a bounded, reversible animation presentation
+layer. The bounded Tier 17 slice can align selected playback to a fixed layer
+owner, but it does not let authored content replace the user's navigation rig,
+write persistence during playback, or bypass local camera consent.
 
 ## Camera ownership and consent
 
@@ -50,11 +51,33 @@ to a compatible leaf in that component's property schema and the target runtime
 must expose a reversible presentation adapter.
 
 The supported local clocks are scaled simulation time, fixed simulation time,
-and real time. A timeline can also accept a versioned replicated clock sample,
-but only after `replicateClock` is explicitly authored and only through a Tier
-12 validated authority adapter. Revision, session, and tick ordering fail
-closed. Timeline runtime remains declared `local-only`; accepting a validated
-clock is not itself a replication transport.
+and real time. A timeline uses the Tier 12 playback adapter only when both
+`clock: "replicated"` and `replicateClock: true` are explicitly authored.
+Revision, epoch, session, and tick ordering fail closed. Every other timeline
+continues to use its selected local clock. The adapter sends sparse playhead /
+transport samples resolved against `core.network`'s aligned clock; it never
+sends evaluated property frames.
+
+Each backend process exposes one stable clock ID for its lifetime. Clients keep
+at most 20 valid four-timestamp latency observations, select the lowest-round-
+trip observation, and stop treating the estimate as synchronized after 20
+seconds without a valid sample. Presentation advances with monotonic elapsed
+time between renders, so replacing the filtered offset cannot jump animation.
+When a hidden or background authority publishes maintenance state without
+rendering, the sample carries a bounded `phaseAge` measured since its last
+presented frame. Matching clock IDs can use aligned absolute time; foreign,
+cross-server, stale, or missing clock domains use that phase age instead of
+comparing unrelated wall clocks, then continue with monotonic local progress.
+
+Transform Animator and Model Animation use the same sparse clock record. The
+former is `predicted-presentation` for play, pause, and reverse, with explicit
+reconciliation; reset and finish remain authoritative. Model Animation is
+`authoritative-state` and restores clip, play state, phase, direction/rate, and
+cycle after its model is ready. Shared Model Animation changes are deterministic
+hard cuts because sparse state cannot reconstruct Three.js blend weights and
+warp schedules. With `syncPlayback: false`, playback stays local and retains the
+authored cross-fades. Both components expose `syncPlayback`; disabling it retains
+their previous local runtime behavior.
 
 ## Sequencer evaluation
 
@@ -76,8 +99,12 @@ Playback evaluates into two side-effect boundaries:
    part of each cue identity, and large resume deltas advance the clock
    analytically after the bounded cue segment budget is exhausted.
 
-Camera cuts still pass through local consent. A missing clip, timeline, target,
-or camera produces a bounded diagnostic and does not invalidate other tracks.
+For a shared timeline, only the authority dispatches cues, action tracks, and
+completion side effects. Followers apply presentation at the resolved playhead
+without replaying crossed segments. Camera cuts still pass through local consent,
+so synchronized time never forces an authored camera on another user. A missing
+clip, timeline, target, or camera produces a bounded diagnostic and does not
+invalidate other tracks.
 Reappearing targets are acquired on a later evaluation without changing the
 authored asset.
 
@@ -94,9 +121,10 @@ component property write at that boundary. No record or scrub sample performs a
 persistence or network write by itself.
 
 Saving serializes only component configuration and the two authored asset
-records. Reload creates fresh transient playback at a deterministic boundary.
-Reverse, loop, seek, preview restore, missing-target recovery, and replicated
-clock ordering are covered by the focused camera, animation, and binding tests.
+records. Reload creates fresh local playback or, for opted-in shared playback,
+waits for a validated authority baseline. Reverse, loop, seek, preview restore,
+missing-target recovery, and replicated clock ordering remain focused camera,
+animation, binding, and runtime-replication test surfaces.
 
 ## Diagnostics and focused verification
 
@@ -114,5 +142,11 @@ node --test test/camera-director.test.mjs \
   test/animation-binding-manager.test.mjs \
   test/animation-timeline.test.mjs
 npm run test:components
+npm run test:replication
 npm run build
 ```
+
+The synchronized-playback release gate also requires two isolated profiles,
+late join and reconnect without a later mutation, repeated `core.network` and
+`core.components` reloads, authority-only cue/completion behavior, and profiler
+budget inspection.

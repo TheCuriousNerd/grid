@@ -253,6 +253,13 @@ function normalizeTarget(target, grid) {
  * the same object/space mutation permissions used by authored edits.
  */
 export function createComponentReplicationAdapter(grid, options = {}) {
+    const builtInPermissionedRuntimes = new Set([
+        'state-machine',
+        'transform-animator',
+        'model-animation',
+        'audio-source',
+        'timeline'
+    ]);
     const networkApi = () => grid.modules.get('core.network')?.api || null;
     const usersApi = () => grid.modules.get('core.users')?.api || null;
     const spacesApi = () => grid.modules.get('core.spaces')?.api || null;
@@ -291,7 +298,7 @@ export function createComponentReplicationAdapter(grid, options = {}) {
         const runtimeRecord = components?.runtime?.getRecord?.(identity?.componentId);
         const liveIdentity = components?.runtime?.getReplicationIdentity?.(
             identity?.componentId);
-        if (runtimeRecord?.definition?.type !== 'state-machine'
+        if (!builtInPermissionedRuntimes.has(runtimeRecord?.definition?.type)
             || !sameIdentity(identity, liveIdentity)) return null;
         const signer = String(details.signer || '');
         const permissions = grid.modules.get('core.permissions')?.api;
@@ -332,6 +339,12 @@ export function createComponentReplicationAdapter(grid, options = {}) {
     };
 
     return {
+        networkNow() {
+            return networkApi()?.getNetworkTime?.() ?? Date.now();
+        },
+        getNetworkClockId() {
+            return networkApi()?.getNetworkClockId?.() || null;
+        },
         getLocalPublicKey() {
             return usersApi()?.getPublicKey?.()
                 || usersApi()?.getCurrentUser?.()?.publicKey

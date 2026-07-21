@@ -1,4 +1,16 @@
 import * as THREE from 'three';
+import {
+    createSharedPlaybackReplication,
+    createSharedPlaybackState,
+    mayRunSharedPlaybackSideEffects,
+    requestSharedPlaybackCommand,
+    reanchorSharedPlaybackDelta,
+    resolveSharedPlaybackState,
+    sharedPlaybackDelta,
+    sharedPlaybackResolveNow,
+    sharedPlaybackSampleClock,
+    usesSharedPlayback
+} from '../SharedPlaybackReplication.js';
 import { SUPPORTED_TRIGGER_ACTIONS, validateComponentActions } from './TriggerComponent.js';
 
 const LOOP_MODES = {
@@ -8,6 +20,7 @@ const LOOP_MODES = {
 };
 
 const MAX_PLAYBACK_SPEED = 8;
+const MAX_PENDING_PLAYBACK_SECONDS = 365 * 24 * 60 * 60;
 
 function finiteNumber(value, fallback, min = -Infinity, max = Infinity) {
     const numeric = value === null || (typeof value === 'string' && value.trim() === '')
@@ -52,6 +65,15 @@ export class ModelAnimationComponentRuntime {
         // matching property clears its override.
         this.transientClip = null;
         this.transientSpeed = null;
+        this.playbackTime = 0;
+        this.playbackCycle = 0;
+        this.transportRevision = 0;
+        this.pendingReplicatedState = null;
+        this.replicationInitialized = false;
+        this.hasReplicatedState = false;
+        this.sharedClockTracker = {};
+        this.pendingSourceDistance = 0;
+        this.pendingReplicatedStateAnchored = false;
         this._searchElapsed = 0;
         // Bumped on every config change so an in-flight onFinished action
         // sequence cancels instead of executing a stale action list — the
@@ -61,7 +83,10 @@ export class ModelAnimationComponentRuntime {
         this._onMixerFinished = (event) => {
             if (this.destroyed || event?.action !== this.action) return;
             this.playbackState = 'finished';
+            this.playbackTime = Number(event.action?.time) || 0;
+            this.transportRevision++;
             this._setStatus();
+            if (!this._mayRunFinishedActions()) return;
             void this._handleFinished(event).catch((error) => {
                 if (!this.destroyed) {
                     this.context.setStatus('error', error?.message || String(error));
@@ -72,10 +97,231 @@ export class ModelAnimationComponentRuntime {
 
     start() {
         if (!this.object?.mesh) throw new Error('This object has no visual root for model animation');
-        this.playbackState = this.context.getComponent()?.properties?.autoplay === true
+        this.playbackState = !this.usesSharedPlayback()
+            && this.context.getComponent()?.properties?.autoplay === true
             ? 'playing'
             : 'stopped';
         this._refreshSource(true);
+    }
+
+    usesSharedPlayback() {
+        return usesSharedPlayback(
+            this.context,
+            this.context.getComponent()?.properties?.syncPlayback !== false
+        );
+    }
+
+    _mayRunFinishedActions() {
+        return mayRunSharedPlaybackSideEffects(
+            this.context,
+            this.context.getComponent()?.properties?.syncPlayback !== false
+        );
+    }
+
+    async onReplicationRegistered({ restored = false } = {}) {
+        if (this.destroyed || this.replicationInitialized) return false;
+        this.replicationInitialized = true;
+        if (!this.usesSharedPlayback()) return true;
+        if (!this.context.replication.isAuthority()) {
+            if (restored || this.hasReplicatedState) {
+                this._setStatus();
+                return true;
+            }
+            this.playbackState = 'stopped';
+            this.action?.stop?.();
+            this._setStatus();
+            return true;
+        }
+        if (!restored && this.context.getComponent()?.properties?.autoplay === true) this.play();
+        await this.context.replication.publishBaseline(
+            this.captureReplicatedState(),
+            restored ? { preserveRevision: true } : {}
+        );
+        return true;
+    }
+
+    captureReplicatedState() {
+        const speed = this._speedFor();
+        const mixerCycle = Number(this.action?._loopCount);
+        const clock = sharedPlaybackSampleClock(this.context, this.sharedClockTracker);
+        return createSharedPlaybackState({
+            enabled: this.context.getComponent()?.properties?.syncPlayback !== false,
+            time: Number(this.action?.time ?? this.playbackTime) || 0,
+            playing: this.playbackState === 'playing',
+            direction: speed < 0 ? -1 : 1,
+            rate: Math.abs(speed),
+            cycle: Number.isSafeInteger(mixerCycle) && mixerCycle >= 0
+                ? mixerCycle : this.playbackCycle,
+            transportRevision: this.transportRevision,
+            sampledAt: clock.now,
+            clockSynchronized: clock.synchronized,
+            clockId: clock.id,
+            phaseAge: clock.phaseAge,
+            sourcePending: !this.action,
+            pendingDistance: !this.action
+                ? Math.min(MAX_PENDING_PLAYBACK_SECONDS, this.pendingSourceDistance)
+                : 0,
+            status: this.playbackState,
+            clip: this.action?.getClip?.()?.name
+                || this.transientClip
+                || this.context.getComponent()?.properties?.clip
+                || ''
+        });
+    }
+
+    applyReplicatedState(state) {
+        if (this.destroyed || !this.usesSharedPlayback() || state?.enabled !== true) return false;
+        this.hasReplicatedState = true;
+        this.pendingReplicatedState = { ...state };
+        this.pendingReplicatedStateAnchored = false;
+        this.transportRevision = Math.max(this.transportRevision, state.transportRevision || 0);
+        this.transientClip = typeof state.clip === 'string' ? state.clip : null;
+        const properties = this.context.getComponent()?.properties || {};
+        const duration = Math.max(0, Number(this.action?.getClip?.()?.duration) || 0);
+        const resolved = this._resolveReplicatedState(state, duration, properties);
+        this.playbackTime = resolved.time;
+        this.playbackCycle = resolved.cycle;
+        if (!this.mixer) {
+            const sampleAge = state.playing === true
+                ? Math.max(0, (sharedPlaybackResolveNow(this.context, state)
+                    - Number(state.sampledAt || 0)) / 1000)
+                : 0;
+            this.pendingSourceDistance = Math.min(
+                MAX_PENDING_PLAYBACK_SECONDS,
+                (state.sourcePending === true
+                    ? Math.max(0, Number(state.pendingDistance) || 0)
+                    : 0)
+                    + sampleAge * Math.abs(Number(state.rate) || 0)
+            );
+            // Re-anchor the wire sample at receipt. Matching clocks contribute
+            // transit age here; foreign/stale clocks contribute their explicit
+            // phaseAge. Subsequent source-loading delay accumulates locally in
+            // updateFrame, so readiness never has to compare clock domains a
+            // second time or discard time spent waiting for the model.
+            this.playbackTime = Math.max(0, Number(state.time) || 0);
+            this.pendingReplicatedStateAnchored = true;
+        }
+        this.transientSpeed = resolved.direction * resolved.rate;
+        this.playbackState = resolved.playing
+            ? 'playing'
+            : ['stopped', 'finished'].includes(state.status) ? state.status : 'paused';
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
+        this._applyPendingReplicatedState();
+        this._setStatus();
+        return true;
+    }
+
+    _applyPendingReplicatedState() {
+        const wireState = this.pendingReplicatedState;
+        if (!wireState || !this.mixer) return false;
+        const state = this.pendingReplicatedStateAnchored
+            ? {
+                ...wireState,
+                sourcePending: true,
+                pendingDistance: this.pendingSourceDistance,
+                // pendingDistance already contains all elapsed phase through
+                // this receiver's source-ready boundary.
+                sampledAt: 0,
+                clockSynchronized: false,
+                clockId: '',
+                phaseAge: 0
+            }
+            : wireState;
+        const properties = this.context.getComponent()?.properties || {};
+        // A Three.js cross-fade is a local mixer schedule: clip and phase are
+        // not enough to reconstruct its two action weights, warp state, and
+        // start instant on a late follower. Shared playback therefore uses a
+        // deterministic hard cut on authority and followers. This also clears
+        // stale blend state left by an older sample before applying the exact
+        // replicated phase below.
+        if (!this._selectClip(properties, false)) return false;
+        const duration = Math.max(0, Number(this.action?.getClip?.()?.duration) || 0);
+        const resolved = this._resolveReplicatedState(state, duration, properties);
+        this.playbackTime = resolved.time;
+        this.playbackCycle = resolved.cycle;
+        this.transientSpeed = resolved.direction * resolved.rate;
+        if (this.mixer) this.mixer.timeScale = this._speedFor();
+        this.playbackState = resolved.playing
+            ? 'playing'
+            : state.status === 'stopped' || state.status === 'finished'
+                ? state.status : 'paused';
+        if (this.action) {
+            this.action.time = resolved.time;
+            if ('_loopCount' in this.action) this.action._loopCount = resolved.cycle;
+            this.action.enabled = true;
+            if (this.playbackState === 'stopped') {
+                this.action.stop();
+            } else {
+                // A paused late join still needs an active action so the
+                // authority's exact pose is sampled immediately.
+                this.action.play();
+                this.action.paused = this.playbackState !== 'playing';
+            }
+            if (this.playbackState !== 'playing') this.mixer.update(0);
+        }
+        this.pendingReplicatedState = null;
+        this.pendingReplicatedStateAnchored = false;
+        this.pendingSourceDistance = 0;
+        return true;
+    }
+
+    _resolveReplicatedState(state, duration, properties) {
+        const mode = properties.loop === 'once' ? 'once' : 'repeat';
+        let prepared = state;
+        if (state?.sourcePending === true && duration > 0) {
+            const pendingDistance = Math.max(0,
+                Math.min(MAX_PENDING_PLAYBACK_SECONDS, Number(state.pendingDistance) || 0));
+            let startTime = Math.max(0, Number(state.time) || 0);
+            if (state.direction === -1 && startTime <= 1e-10) startTime = duration;
+            const advanced = resolveSharedPlaybackState({
+                ...state,
+                time: startTime,
+                playing: true,
+                rate: 1,
+                sampledAt: 0
+            }, {
+                now: pendingDistance * 1000,
+                duration,
+                mode
+            });
+            prepared = {
+                ...state,
+                time: advanced.time,
+                cycle: advanced.cycle,
+                sourcePending: false,
+                pendingDistance: 0
+            };
+        }
+        return resolveSharedPlaybackState(prepared, {
+            now: sharedPlaybackResolveNow(this.context, state),
+            duration,
+            // Three stores PingPong action.time as a repeating raw clock and
+            // mirrors its sampled clip time on odd loop counts. Resolve that
+            // raw clock here, then restore the loop parity below.
+            mode
+        });
+    }
+
+    validateReplicatedCommand(name, args = {}) {
+        if (!['play', 'pause', 'stop', 'toggle', 'restart'].includes(String(name || ''))) {
+            return false;
+        }
+        if (!isRecord(args)) return false;
+        if (args.clip !== undefined && (typeof args.clip !== 'string' || args.clip.length > 512)) {
+            return false;
+        }
+        const speed = args.speed;
+        return speed === undefined || Number.isFinite(Number(speed))
+            && Math.abs(Number(speed)) <= MAX_PLAYBACK_SPEED;
+    }
+
+    executeReplicatedCommand(name, args = {}) {
+        if (!this.validateReplicatedCommand(name, args)) return false;
+        return this[name](args);
+    }
+
+    requestCommand(name, args = {}, source = null) {
+        return requestSharedPlaybackCommand(this, name, args, source);
     }
 
     update(component, previousSnapshot) {
@@ -94,14 +340,22 @@ export class ModelAnimationComponentRuntime {
             this._configureAction(this.action, properties);
         }
         if (before.autoplay !== properties.autoplay) {
-            if (properties.autoplay === true) this.play();
-            else this.stop();
+            if (properties.autoplay === true) {
+                if (!this.usesSharedPlayback()
+                    || this.context.replication?.isAuthority?.() === true) this.play();
+            } else {
+                this.stop();
+            }
         }
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this._setStatus();
     }
 
     updateFrame(deltaTime) {
         if (this.destroyed) return;
+        const elapsed = this.usesSharedPlayback()
+            ? sharedPlaybackDelta(this.context, this.sharedClockTracker, deltaTime)
+            : finiteNumber(deltaTime, 0, 0, 0.25);
         this._searchElapsed += finiteNumber(deltaTime, 0, 0, 0.25);
         const detached = this.source && !isDescendantOf(this.source, this.object?.mesh);
         if (detached || !this.source || this._searchElapsed >= 0.25) {
@@ -110,7 +364,18 @@ export class ModelAnimationComponentRuntime {
         }
         if (this.mixer && this.playbackState === 'playing') {
             this.mixer.timeScale = this._speedFor();
-            this.mixer.update(finiteNumber(deltaTime, 0, 0, 0.25));
+            this.mixer.update(Math.max(0, Number(elapsed) || 0));
+            this.playbackTime = Number(this.action?.time) || 0;
+            const mixerCycle = Number(this.action?._loopCount);
+            if (Number.isSafeInteger(mixerCycle) && mixerCycle >= 0) {
+                this.playbackCycle = mixerCycle;
+            }
+        } else if (this.playbackState === 'playing') {
+            this.pendingSourceDistance = Math.min(
+                MAX_PENDING_PLAYBACK_SECONDS,
+                this.pendingSourceDistance
+                    + Math.abs(this._speedFor()) * Math.max(0, Number(elapsed) || 0)
+            );
         }
     }
 
@@ -156,6 +421,13 @@ export class ModelAnimationComponentRuntime {
         if (!changed && !force) return true;
 
         const desiredState = this.playbackState;
+        const desiredTime = Number(this.action?.time ?? this.playbackTime) || 0;
+        const mixerCycle = Number(this.action?._loopCount);
+        const desiredCycle = Number.isSafeInteger(mixerCycle) && mixerCycle >= 0
+            ? mixerCycle : this.playbackCycle;
+        const pendingDistance = this.pendingSourceDistance;
+        this.playbackTime = desiredTime;
+        this.playbackCycle = desiredCycle;
         this._disposeMixer();
         this.source = source;
         this.clips = clips;
@@ -163,8 +435,32 @@ export class ModelAnimationComponentRuntime {
         this.mixer.addEventListener('finished', this._onMixerFinished);
         this.playbackState = desiredState === 'finished' ? 'stopped' : desiredState;
         this._selectClip(this.context.getComponent()?.properties || {}, false);
-        if (desiredState === 'playing') this.play();
-        else if (desiredState === 'paused') this.pause();
+        if (this.pendingReplicatedState) this._applyPendingReplicatedState();
+        else if (this.action && ['playing', 'paused'].includes(desiredState)) {
+            const duration = Math.max(0, Number(this.action.getClip?.()?.duration) || 0);
+            const properties = this.context.getComponent()?.properties || {};
+            const speed = this._speedFor(properties);
+            const resolved = this._resolveReplicatedState({
+                time: desiredTime,
+                playing: false,
+                direction: speed < 0 ? -1 : 1,
+                rate: Math.abs(speed),
+                cycle: desiredCycle,
+                sampledAt: 0,
+                sourcePending: true,
+                pendingDistance
+            }, duration, properties);
+            this.action.enabled = true;
+            this.action.play();
+            this.action.time = resolved.time;
+            if ('_loopCount' in this.action) this.action._loopCount = resolved.cycle;
+            this.action.paused = desiredState !== 'playing';
+            this.playbackState = desiredState;
+            this.playbackTime = resolved.time;
+            this.playbackCycle = resolved.cycle;
+            this.mixer.update(0);
+        }
+        this.pendingSourceDistance = 0;
         this._setStatus();
         return true;
     }
@@ -187,7 +483,11 @@ export class ModelAnimationComponentRuntime {
         }
         const next = this.mixer.clipAction(clip, this.source);
         this._configureAction(next, properties);
-        if (next === this.action) return true;
+        const allowCrossFade = crossFade === true && !this.usesSharedPlayback();
+        if (next === this.action) {
+            if (!allowCrossFade) this._hardCutToAction(next);
+            return true;
+        }
 
         const previous = this.action;
         this.action = next;
@@ -195,16 +495,48 @@ export class ModelAnimationComponentRuntime {
         if (this.playbackState === 'playing') {
             next.reset().play();
             this._alignReversedOnce(next, properties);
+            const clipDuration = Math.max(0, Number(clip.duration) || 0);
+            if (clipDuration > 0 && this.playbackTime > 0) {
+                if (properties.loop === 'once') {
+                    next.time = Math.min(clipDuration, this.playbackTime);
+                } else if (properties.loop === 'ping-pong') {
+                    const phase = this.playbackTime % (clipDuration * 2);
+                    next.time = phase <= clipDuration
+                        ? phase : clipDuration * 2 - phase;
+                } else {
+                    next.time = this.playbackTime % clipDuration;
+                }
+            }
             const duration = finiteNumber(fadeSeconds ?? properties.crossFade, 0.2, 0, 10);
-            if (crossFade && previous && duration > 0) {
+            if (allowCrossFade && previous && duration > 0) {
                 previous.crossFadeTo(next, duration, true);
             } else {
-                previous?.stop?.();
+                this._hardCutToAction(next);
             }
         } else {
-            previous?.stop?.();
+            this._hardCutToAction(next);
         }
         return true;
+    }
+
+    _hardCutToAction(selected) {
+        if (!selected || !this.mixer) return;
+        // stopFading/stopWarping are important when a replicated baseline
+        // supersedes blend state that was already scheduled locally. stop()
+        // alone deactivates the old action, but the selected action could keep
+        // a partial weight or warped time scale from that stale transition.
+        for (const clip of this.clips) {
+            const candidate = this.mixer.existingAction?.(clip, this.source);
+            if (!candidate) continue;
+            candidate.stopFading?.();
+            candidate.stopWarping?.();
+            if (candidate !== selected) candidate.stop();
+        }
+        selected.stopFading?.();
+        selected.stopWarping?.();
+        selected.enabled = true;
+        selected.setEffectiveWeight?.(1);
+        selected.setEffectiveTimeScale?.(1);
     }
 
     _configureAction(action, properties) {
@@ -214,15 +546,20 @@ export class ModelAnimationComponentRuntime {
         if (this.mixer) this.mixer.timeScale = this._speedFor(properties);
     }
 
-    // A reversed one-shot must start from the clip's end: three clamps a
-    // LoopOnce action sitting at time 0 to zero progress when timeScale is
-    // negative and dispatches 'finished' on the first mixer update, so
-    // nothing would ever play.
+    // Reversed one-shots and ping-pong clips must start from the clip's end.
+    // In particular, Three leaves a new reverse PingPong action at the private
+    // -1 loop sentinel until its first update. Serializing that sentinel as
+    // cycle zero makes a late join choose the opposite ping-pong leg. Starting
+    // at the end with an explicit zero loop count gives authority and follower
+    // the same raw-clock/parity representation from the command baseline on.
     _alignReversedOnce(action, properties = this.context.getComponent()?.properties || {}) {
         if (!action) return;
         const loopName = LOOP_MODES[properties.loop] ? properties.loop : 'repeat';
-        if (loopName !== 'once' || this._speedFor(properties) >= 0) return;
-        if (action.time === 0) action.time = action.getClip?.()?.duration || 0;
+        if (!['once', 'ping-pong'].includes(loopName) || this._speedFor(properties) >= 0) return;
+        if (action.time === 0) {
+            action.time = action.getClip?.()?.duration || 0;
+            if (loopName === 'ping-pong' && '_loopCount' in action) action._loopCount = 0;
+        }
     }
 
     play(args = {}) {
@@ -238,6 +575,8 @@ export class ModelAnimationComponentRuntime {
         // honors the user's most recent action instead of reverting to autoplay.
         const restartFromEnd = this.playbackState === 'finished';
         this.playbackState = 'playing';
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         if (!this.source && !this._refreshSource(false)) {
             this._setStatus();
             return true;
@@ -254,6 +593,7 @@ export class ModelAnimationComponentRuntime {
         this.action.enabled = true;
         this.action.paused = false;
         this.action.play();
+        this.playbackTime = Number(this.action.time) || 0;
         this.playbackState = 'playing';
         this._setStatus();
         return true;
@@ -263,6 +603,9 @@ export class ModelAnimationComponentRuntime {
         if (this.destroyed) return false;
         this.playbackState = 'paused';
         if (this.action) this.action.paused = true;
+        this.playbackTime = Number(this.action?.time ?? this.playbackTime) || 0;
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this._setStatus();
         return true;
     }
@@ -271,6 +614,11 @@ export class ModelAnimationComponentRuntime {
         if (this.destroyed) return false;
         this.action?.stop?.();
         this.playbackState = 'stopped';
+        this.playbackTime = 0;
+        this.playbackCycle = 0;
+        this.pendingSourceDistance = 0;
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this._setStatus();
         return true;
     }
@@ -283,6 +631,9 @@ export class ModelAnimationComponentRuntime {
         if (this.destroyed) return false;
         const request = isRecord(args) ? args : {};
         const requestedClip = typeof request.clip === 'string' ? request.clip.trim() : '';
+        this.playbackTime = 0;
+        this.playbackCycle = 0;
+        this.pendingSourceDistance = 0;
         if (requestedClip) {
             this.transientClip = requestedClip;
             if (this.mixer) {
@@ -300,7 +651,11 @@ export class ModelAnimationComponentRuntime {
         this.action.paused = false;
         this.action.enabled = true;
         this.action.play();
+        this.playbackTime = Number(this.action.time) || 0;
+        this.playbackCycle = 0;
+        this.transportRevision++;
         this.playbackState = 'playing';
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this._setStatus();
         return true;
     }
@@ -369,11 +724,11 @@ export class ModelAnimationComponentRuntime {
     }
 }
 
-function animationAction(displayName, method) {
+function animationAction(displayName, command) {
     return {
         displayName,
-        execute(runtime, args) {
-            return runtime[method](args);
+        execute(runtime, args, _context, source) {
+            return runtime.requestCommand(command, args, source);
         }
     };
 }
@@ -399,6 +754,7 @@ export function createModelAnimationComponentDefinition() {
             speed: 1,
             loop: 'repeat',
             autoplay: true,
+            syncPlayback: true,
             crossFade: 0.2,
             onFinished: []
         },
@@ -425,6 +781,11 @@ export function createModelAnimationComponentDefinition() {
                 ]
             },
             autoplay: { type: 'boolean', label: 'Autoplay' },
+            syncPlayback: {
+                type: 'boolean',
+                label: 'Synchronize playback',
+                description: 'Aligns clip, play state, and phase for visitors without sending animation frames.'
+            },
             crossFade: { type: 'number', label: 'Cross-fade seconds', min: 0, max: 10, step: 0.05 },
             onFinished: {
                 type: 'actions',
@@ -443,6 +804,20 @@ export function createModelAnimationComponentDefinition() {
             toggle: animationAction('Toggle animation', 'toggle'),
             restart: animationAction('Restart animation', 'restart')
         },
+        replication: createSharedPlaybackReplication({
+            commands: ['play', 'pause', 'stop', 'toggle', 'restart'],
+            snapshotHz: 2,
+            validateState: (state) => typeof state.status === 'string'
+                && ['playing', 'paused', 'stopped', 'finished'].includes(state.status)
+                && typeof state.clip === 'string'
+                && state.clip.length <= 512
+                && (state.sourcePending === undefined || typeof state.sourcePending === 'boolean')
+                && (state.pendingDistance === undefined
+                    || Number.isFinite(state.pendingDistance)
+                        && state.pendingDistance >= 0
+                        && state.pendingDistance <= MAX_PENDING_PLAYBACK_SECONDS)
+                && state.playing === (state.status === 'playing')
+        }),
         validate: validateModelAnimation,
         createRuntime: (context) => new ModelAnimationComponentRuntime(context)
     };

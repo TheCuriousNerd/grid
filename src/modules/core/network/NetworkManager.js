@@ -1,4 +1,63 @@
 import { NetworkPanel } from '../ui/NetworkPanel.js';
+
+export const NETWORK_CLOCK_LIMITS = Object.freeze({
+    maxSamples: 20,
+    maxRoundTripMs: 10_000,
+    maxAbsOffsetMs: 5 * 60_000,
+    maxClockIdLength: 128,
+    maxSampleAgeMs: 20_000
+});
+
+function monotonicNow() {
+    const value = globalThis.performance?.now?.();
+    return Number.isFinite(value) ? value : Date.now();
+}
+
+function normalizeClockId(value) {
+    if (typeof value !== 'string') return null;
+    const id = value.trim();
+    return id && id.length <= NETWORK_CLOCK_LIMITS.maxClockIdLength
+        && /^[A-Za-z0-9._:-]+$/.test(id)
+        ? id
+        : null;
+}
+
+/**
+ * Calculate one NTP-style server-clock sample. Timestamps are milliseconds:
+ * t0/t3 use the client's clock and t1/t2 use the server's clock.
+ * Invalid or implausible wire timestamps are rejected instead of moving the
+ * shared playback clock by an unbounded amount.
+ */
+export function computeNetworkClockSample({
+    clientSentAt,
+    serverReceivedAt,
+    serverSentAt,
+    clientReceivedAt
+}, limits = NETWORK_CLOCK_LIMITS) {
+    const timestamps = [clientSentAt, serverReceivedAt, serverSentAt, clientReceivedAt];
+    if (!timestamps.every(Number.isFinite)) return null;
+    if (clientReceivedAt < clientSentAt || serverSentAt < serverReceivedAt) return null;
+
+    const roundTripMs = clientReceivedAt - clientSentAt;
+    const serverProcessingMs = serverSentAt - serverReceivedAt;
+    const rttMs = roundTripMs - serverProcessingMs;
+    const offsetMs = (
+        (serverReceivedAt - clientSentAt) +
+        (serverSentAt - clientReceivedAt)
+    ) / 2;
+    const maxRoundTripMs = Number.isFinite(limits?.maxRoundTripMs)
+        ? Math.max(0, limits.maxRoundTripMs)
+        : NETWORK_CLOCK_LIMITS.maxRoundTripMs;
+    const maxAbsOffsetMs = Number.isFinite(limits?.maxAbsOffsetMs)
+        ? Math.max(0, limits.maxAbsOffsetMs)
+        : NETWORK_CLOCK_LIMITS.maxAbsOffsetMs;
+
+    if (!Number.isFinite(rttMs) || rttMs < 0 || roundTripMs > maxRoundTripMs) return null;
+    if (!Number.isFinite(offsetMs) || Math.abs(offsetMs) > maxAbsOffsetMs) return null;
+
+    return { offsetMs, rttMs, roundTripMs, serverProcessingMs };
+}
+
 export class NetworkManager {
     // Live module lookups (never cached): hot-swapped modules are always current.
     get ui() { return this.grid.modules.get('core.ui'); }
@@ -45,6 +104,12 @@ export class NetworkManager {
         this.pingInterval = null;
         this.pingFrequencyMs = 5000;
         this.pingTimeoutMs = 4000;
+        this.clockSamples = [];
+        this.clockOffsetMs = 0;
+        this.clockRttMs = null;
+        this.clockLastSampleAt = null;
+        this.clockLastSampleMonotonicAt = null;
+        this.clockId = null;
 
         // Reconnect/backoff
         this.reconnectTimer = null;
@@ -101,6 +166,7 @@ export class NetworkManager {
 
         this.ws.onmessage = (event) => {
             if (!this._acceptingMessages) return;
+            const receivedAt = Date.now();
             let msg;
             try {
                 msg = JSON.parse(event.data);
@@ -110,7 +176,7 @@ export class NetworkManager {
             }
 
             this._messageQueue = this._messageQueue
-                .then(() => this._handleMessage(msg))
+                .then(() => this._handleMessage(msg, receivedAt))
                 .catch((err) => console.error('Network error:', err));
         };
 
@@ -120,6 +186,7 @@ export class NetworkManager {
             this._updateRemoteUsers();
             this._renderPeerList();
             this._stopLatencySampling();
+            this._resetNetworkClock();
             this._setStatus('disconnected');
             this.metrics.lastDisconnect = Date.now();
             this._logDiagnostic('disconnected', { code: event?.code, reason: event?.reason });
@@ -248,7 +315,12 @@ export class NetworkManager {
     async sendSignedToPeer(peerId, type, payload) {
         if (!this.crypto || !peerId) return false;
 
-        const messageData = { type, payload, timestamp: Date.now() };
+        const messageData = {
+            type,
+            payload,
+            timestamp: this.getNetworkTime(),
+            clockId: this.getNetworkClockId()
+        };
         const signed = await this.crypto.api.sign(messageData);
         this.sendMessage(peerId, {
             signed: true,
@@ -399,7 +471,28 @@ export class NetworkManager {
         return this.verifiedPeers.has(publicKey);
     }
 
-    async _handleMessage(msg) {
+    _verifiedTypedEvent(data, {
+        fromPeerId,
+        signer,
+        signature
+    }, receivedAt = Date.now()) {
+        const localReceivedAt = Number.isFinite(receivedAt) ? receivedAt : Date.now();
+        return {
+            ...data,
+            fromPeerId,
+            signer,
+            signature,
+            verified: true,
+            // These fields are appended after the signed payload is expanded,
+            // so a remote signer cannot spoof the receiver's local freshness
+            // boundary or active server clock domain.
+            receivedAt: localReceivedAt,
+            receivedNetworkAt: this.getNetworkTime(localReceivedAt),
+            receiverClockId: this.getNetworkClockId()
+        };
+    }
+
+    async _handleMessage(msg, receivedAt = Date.now()) {
         const ui = this.ui?.api;
 
         switch (msg.type) {
@@ -476,13 +569,15 @@ export class NetworkManager {
                     };
                     this._emit('signed-message', signedPayload);
                     if (direct.data?.type && typeof direct.data.type === 'string') {
-                        await this._emitAsync(direct.data.type, {
-                            ...direct.data,
-                            fromPeerId: msg.from,
-                            signer: direct.signer,
-                            signature: direct.signature,
-                            verified: true
-                        });
+                        await this._emitAsync(direct.data.type, this._verifiedTypedEvent(
+                            direct.data,
+                            {
+                                fromPeerId: msg.from,
+                                signer: direct.signer,
+                                signature: direct.signature
+                            },
+                            receivedAt
+                        ));
                     }
                     break;
                 }
@@ -517,13 +612,15 @@ export class NetworkManager {
                     if (result.verified) {
                         this._emit('broadcast', { from: msg.from, data: result.data, signer: result.signer, verified: true });
                         if (result.data?.type && typeof result.data.type === 'string') {
-                            await this._emitAsync(result.data.type, {
-                                ...result.data,
-                                fromPeerId: msg.from,
-                                signer: result.signer,
-                                signature: result.signature,
-                                verified: true
-                            });
+                            await this._emitAsync(result.data.type, this._verifiedTypedEvent(
+                                result.data,
+                                {
+                                    fromPeerId: msg.from,
+                                    signer: result.signer,
+                                    signature: result.signature
+                                },
+                                receivedAt
+                            ));
                         }
                     } else {
                         console.warn('[Network] Received broadcast with invalid signature from', msg.from);
@@ -547,13 +644,15 @@ export class NetworkManager {
                     }
                     this._emit('signed-message', payload);
                     if (verified.data?.type && typeof verified.data.type === 'string') {
-                        await this._emitAsync(verified.data.type, {
-                            ...verified.data,
-                            fromPeerId: msg.from,
-                            signer: verified.signer,
-                            signature: verified.signature,
-                            verified: true
-                        });
+                        await this._emitAsync(verified.data.type, this._verifiedTypedEvent(
+                            verified.data,
+                            {
+                                fromPeerId: msg.from,
+                                signer: verified.signer,
+                                signature: verified.signature
+                            },
+                            receivedAt
+                        ));
                     }
                 } else {
                     console.warn('[Network] Received message with invalid signature from', msg.from);
@@ -562,7 +661,7 @@ export class NetworkManager {
                 break;
 
             case 'latency-pong':
-                this._handleLatencyPong(msg);
+                this._handleLatencyPong(msg, receivedAt);
                 break;
         }
     }
@@ -759,6 +858,15 @@ export class NetworkManager {
         }
     }
 
+    _resetNetworkClock() {
+        this.clockSamples = [];
+        this.clockOffsetMs = 0;
+        this.clockRttMs = null;
+        this.clockLastSampleAt = null;
+        this.clockLastSampleMonotonicAt = null;
+        this.clockId = null;
+    }
+
     _resetReconnectState() {
         this.reconnectAttempts = 0;
         this.metrics.reconnectAttempts = 0;
@@ -770,6 +878,7 @@ export class NetworkManager {
         this.metrics.latencyMs = null;
         this.metrics.jitterMs = 0;
         this.metrics.packetLoss = 0;
+        this._resetNetworkClock();
         this._renderDiagnostics();
     }
 
@@ -841,7 +950,7 @@ export class NetworkManager {
         });
     }
 
-    _handleLatencyPong(msg) {
+    _handleLatencyPong(msg, receivedAt = Date.now()) {
         const record = this.inflightPings.get(msg.id);
         if (record) {
             clearTimeout(record.timeout);
@@ -850,10 +959,29 @@ export class NetworkManager {
 
         if (!record) return;
 
-        const latency = Math.max(0, Date.now() - msg.sentAt);
+        const latency = Math.max(0, receivedAt - record.sentAt);
         this.metrics.latencyMs = latency;
         this.latencySamples.push(latency);
         if (this.latencySamples.length > 20) this.latencySamples.shift();
+
+        const nextClockId = normalizeClockId(msg.clockId);
+        if (this.clockId && this.clockId !== nextClockId) {
+            // Never blend samples from two server lifetimes or LAN servers.
+            this._resetNetworkClock();
+        }
+        const clockSample = nextClockId && computeNetworkClockSample({
+            clientSentAt: record.sentAt,
+            serverReceivedAt: msg.serverReceivedAt,
+            serverSentAt: msg.serverSentAt,
+            clientReceivedAt: receivedAt
+        }, {
+            maxRoundTripMs: this.pingTimeoutMs,
+            maxAbsOffsetMs: NETWORK_CLOCK_LIMITS.maxAbsOffsetMs
+        });
+        if (clockSample) {
+            this.clockId = nextClockId;
+            this._recordClockSample(clockSample, receivedAt);
+        }
 
         // Calculate jitter as average delta between samples
         if (this.latencySamples.length > 1) {
@@ -869,6 +997,52 @@ export class NetworkManager {
             : 0;
 
         this._updateHealthFromMetrics();
+    }
+
+    _recordClockSample(sample, receivedAt = Date.now()) {
+        this.clockSamples.push({ ...sample, receivedAt });
+        if (this.clockSamples.length > NETWORK_CLOCK_LIMITS.maxSamples) {
+            this.clockSamples.splice(0, this.clockSamples.length - NETWORK_CLOCK_LIMITS.maxSamples);
+        }
+
+        // The lowest-delay observation has the smallest unknown asymmetric
+        // network component, matching the clock-filter step used by NTP.
+        const best = this.clockSamples.reduce((selected, candidate) => (
+            !selected || candidate.rttMs <= selected.rttMs ? candidate : selected
+        ), null);
+        this.clockOffsetMs = best?.offsetMs ?? 0;
+        this.clockRttMs = best?.rttMs ?? null;
+        this.clockLastSampleAt = receivedAt;
+        this.clockLastSampleMonotonicAt = monotonicNow();
+    }
+
+    _hasFreshNetworkClock() {
+        return this.clockSamples.length > 0
+            && Number.isFinite(this.clockLastSampleMonotonicAt)
+            && monotonicNow() - this.clockLastSampleMonotonicAt
+                <= NETWORK_CLOCK_LIMITS.maxSampleAgeMs;
+    }
+
+    getNetworkTime(localNow = Date.now()) {
+        if (!Number.isFinite(localNow)) return null;
+        if (!this._hasFreshNetworkClock()) return localNow;
+        return localNow + this.clockOffsetMs;
+    }
+
+    getNetworkClockId() {
+        return this._hasFreshNetworkClock() ? this.clockId : null;
+    }
+
+    getClockDiagnostics() {
+        const synchronized = this._hasFreshNetworkClock();
+        return {
+            synchronized,
+            clockId: this.getNetworkClockId(),
+            offsetMs: synchronized ? this.clockOffsetMs : 0,
+            rttMs: synchronized ? this.clockRttMs : null,
+            sampleCount: this.clockSamples.length,
+            lastSampleAt: this.clockLastSampleAt
+        };
     }
 
     _handlePingTimeout(id) {

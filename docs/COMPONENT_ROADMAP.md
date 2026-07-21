@@ -726,6 +726,46 @@ one authority, one follower, and exactly-once actions across reconnect and
 `core.network`/`core.components` reload. Transform Animator prediction is the
 next separate slice; it is not implied by State Machine activation.
 
+## Tier 17 — Network-aligned synchronized playback
+
+**Bounded slice complete:** align presentation clocks for visitors without
+streaming animation transforms, mixer nodes, or media frames. The layer owner
+remains the fixed runtime authority, authored configuration still follows the
+ordinary signed component path, and Plaza remains fail-closed. Focused
+replication/cinematic/rendering suites, a two-profile late-join exercise,
+dependency reloads, and the build gate cover this bounded contract.
+
+- [x] Derive a bounded network-aligned wall clock from server latency
+      probes with stable server-lifetime clock IDs, expose offset/round-trip
+      diagnostics, expire stale samples, and bridge hidden or foreign-clock
+      playback with bounded monotonic phase age
+- [x] Have a newly registered follower proactively request its first baseline,
+      then retry through the rate-limited maintenance path until one arrives
+- [x] Activate Transform Animator as `predicted-presentation`: predict safe
+      play/pause/reverse controls, reconcile to sparse authority samples, and
+      keep completion actions authority-only
+- [x] Activate Model Animation and Audio Source as sparse
+      `authoritative-state` clocks, including delayed asset readiness and local
+      browser audio-consent recovery; synchronized model changes hard-cut while
+      local opt-out retains cross-fades, and hydrated audio joins current gain
+      without suppressing fades on later play edges
+- [x] Make Timeline sharing explicitly opt-in through `clock: "replicated"`
+      plus `replicateClock: true`; followers present the authority playhead but
+      do not replay cues, action lists, or bypass local camera consent
+- [x] Cover permission rejection, pause/seek/reverse/loop convergence, late
+      join/reconnect, missing assets, autoplay blocking, hot reload, profiler
+      budgets, and two isolated profiles before calling the slice complete
+
+Acceptance and ordering: synchronized playback sends sparse versioned transport
+state (`time`, play state, direction/rate, cycle, transport revision, and a
+network-aligned sample time), not per-frame presentation data or persistent
+property patches. `syncPlayback: false` keeps Transform Animator, Model
+Animation, or Audio Source local. FileEntity audio/video, Media Screen video,
+video skyboxes, physics/controller simulation and collision/trigger events,
+navigation/AI runtime, particles/VFX state, Creator runtime state, remaining
+rendering presentation state, and World UI runtime/input events remain separate
+future adapters rather than being implied by this tier.
+
 ## Cross-tier release rule
 
 A checked box in these tiers should identify a tested runtime contract, not only

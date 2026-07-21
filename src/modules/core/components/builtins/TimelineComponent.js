@@ -14,6 +14,18 @@ import {
     validateAnimationSourceLibrary,
     validateTimelineAsset
 } from '../AnimationAssets.js';
+import {
+    createSharedPlaybackReplication,
+    createSharedPlaybackState,
+    mayRunSharedPlaybackSideEffects,
+    requestSharedPlaybackCommand,
+    reanchorSharedPlaybackDelta,
+    resolveSharedPlaybackState,
+    sharedPlaybackDelta,
+    sharedPlaybackResolveNow,
+    sharedPlaybackSampleClock,
+    usesSharedPlayback
+} from '../SharedPlaybackReplication.js';
 import { validateComponentActions } from './TriggerComponent.js';
 
 export const TIMELINE_COMPONENT_TYPE = 'timeline';
@@ -157,6 +169,11 @@ export class TimelineComponentRuntime {
         this.recordSampleAccumulator = 0;
         this.replicatedClock = null;
         this.lastReplicatedClock = null;
+        this.transportRevision = 0;
+        this.replicationInitialized = false;
+        this.playbackState = 'stopped';
+        this.hasReplicatedState = false;
+        this.sharedClockTracker = {};
         this.destroyed = false;
         this.scheduleTasks = [
             {
@@ -191,10 +208,130 @@ export class TimelineComponentRuntime {
             this.context.getComponent()?.properties || {}
         );
         this.playhead = this.direction > 0 ? 0 : this.properties.timelineAsset.duration;
-        this.playing = this.properties.autoplay;
+        this.playing = this.usesSharedPlayback() ? false : this.properties.autoplay;
+        this.playbackState = this.playing ? 'playing' : 'stopped';
         this.needsPresentation = this.playing;
         if (this.playing) this._presentPlayback([], { fireCues: false });
         this._setStatus();
+    }
+
+    usesSharedPlayback() {
+        return usesSharedPlayback(
+            this.context,
+            this.properties?.clock === 'replicated' && this.properties?.replicateClock === true
+        );
+    }
+
+    _mayRunPlaybackSideEffects() {
+        return mayRunSharedPlaybackSideEffects(
+            this.context,
+            this.properties?.clock === 'replicated' && this.properties?.replicateClock === true
+        );
+    }
+
+    async onReplicationRegistered({ restored = false } = {}) {
+        if (this.destroyed || this.replicationInitialized) return false;
+        this.replicationInitialized = true;
+        if (!this.usesSharedPlayback()) return true;
+        if (!this.context.replication.isAuthority()) {
+            if (restored || this.hasReplicatedState) {
+                this._setStatus();
+                return true;
+            }
+            this.playing = false;
+            this.playbackState = 'stopped';
+            this.pendingSegments.length = 0;
+            this._setStatus();
+            return true;
+        }
+        if (!restored && this.properties.autoplay) this.play();
+        await this.context.replication.publishBaseline(
+            this.captureReplicatedState(),
+            restored ? { preserveRevision: true } : {}
+        );
+        return true;
+    }
+
+    captureReplicatedState() {
+        const enabled = this.properties?.clock === 'replicated'
+            && this.properties?.replicateClock === true;
+        const clock = sharedPlaybackSampleClock(this.context, this.sharedClockTracker);
+        return createSharedPlaybackState({
+            enabled,
+            time: this.playhead,
+            playing: this.playing,
+            direction: this.direction,
+            rate: this.properties?.speed || 1,
+            cycle: this.cycle,
+            transportRevision: this.transportRevision,
+            sampledAt: clock.now,
+            clockSynchronized: clock.synchronized,
+            clockId: clock.id,
+            phaseAge: clock.phaseAge,
+            status: this.playbackState
+        });
+    }
+
+    applyReplicatedState(state) {
+        if (this.destroyed || !this.usesSharedPlayback() || state?.enabled !== true) return false;
+        this.hasReplicatedState = true;
+        const resolved = resolveSharedPlaybackState(state, {
+            now: sharedPlaybackResolveNow(this.context, state),
+            duration: this.properties.timelineAsset.duration,
+            mode: this.properties.loopMode
+        });
+        this.playhead = resolved.time;
+        this.direction = resolved.direction;
+        this.cycle = resolved.cycle;
+        this.playing = resolved.playing;
+        this.ended = !resolved.playing && state.status === 'ended';
+        this.playbackState = resolved.playing
+            ? 'playing'
+            : state.status === 'stopped' || state.status === 'ended'
+                ? state.status : 'paused';
+        this.started = state.status !== 'stopped';
+        this.transportRevision = Math.max(this.transportRevision, state.transportRevision || 0);
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
+        this.pendingSegments.length = 0;
+        this.dispatchedCueKeys.clear();
+        this.needsPresentation = this.playbackState !== 'stopped';
+        if (this.playbackState === 'stopped') {
+            this._clearContributions(this.playbackOwner);
+            if (this.playbackCameraId) {
+                cameraDirectorFor(this.context)?.release?.({
+                    cameraId: this.playbackCameraId,
+                    reason: 'timeline-stopped',
+                    immediate: true
+                });
+                this.playbackCameraId = null;
+            }
+        } else {
+            this._presentPlayback([], { fireCues: false });
+        }
+        this._setStatus();
+        return true;
+    }
+
+    validateReplicatedCommand(name, args = {}) {
+        if (!['play', 'pause', 'stop', 'reverse', 'seek'].includes(String(name || ''))) {
+            return false;
+        }
+        if (typeof args === 'number') return name === 'seek' && Number.isFinite(args);
+        if (!isRecord(args)) return false;
+        if (name === 'seek') return Number.isFinite(readSeekTime(args, NaN));
+        if (name === 'play' && args?.from !== undefined
+            && !Number.isFinite(Number(args.from))) return false;
+        return true;
+    }
+
+    executeReplicatedCommand(name, args = {}) {
+        if (!this.validateReplicatedCommand(name, args)) return false;
+        if (name === 'seek') return this._seekPlayback(args);
+        return this[name](args);
+    }
+
+    requestCommand(name, args = {}, source = null) {
+        return requestSharedPlaybackCommand(this, name, args, source);
     }
 
     update(nextComponent) {
@@ -210,7 +347,13 @@ export class TimelineComponentRuntime {
         this.dispatchedCueKeys.clear();
         this.started = false;
         this.ended = false;
-        if (next.autoplay && !this.playing) this.playing = true;
+        if (!this.playing && this.playbackState === 'ended') this.playbackState = 'paused';
+        if (next.autoplay && !this.playing && (!this.usesSharedPlayback()
+            || this.context.replication?.isAuthority?.() === true)) {
+            this.playing = true;
+            this.playbackState = 'playing';
+        }
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this.needsPresentation = true;
         if (this.previewing) this.seekPreview({ seconds: this.previewTime });
         this._setStatus();
@@ -226,8 +369,16 @@ export class TimelineComponentRuntime {
             this._advance(deltaTime);
         } else if (this.properties?.clock === 'real') {
             this._advance(frame.acceptedRealDelta ?? frame.realDelta ?? deltaTime);
-        } else if (this.properties?.clock === 'replicated' && this.replicatedClock) {
-            this._consumeReplicatedClock();
+        } else if (this.properties?.clock === 'replicated') {
+            if (this.replicatedClock) {
+                this._consumeReplicatedClock();
+                if (this.usesSharedPlayback()) {
+                    reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
+                }
+            }
+            this._advance(this.usesSharedPlayback()
+                ? sharedPlaybackDelta(this.context, this.sharedClockTracker, deltaTime)
+                : deltaTime);
         }
     }
 
@@ -236,7 +387,7 @@ export class TimelineComponentRuntime {
         if (this.needsPresentation || this.playing) {
             const segments = this.pendingSegments.splice(0, this.pendingSegments.length);
             this.needsPresentation = false;
-            this._presentPlayback(segments, { fireCues: true });
+            this._presentPlayback(segments, { fireCues: this._mayRunPlaybackSideEffects() });
         }
         if (this.recording) this._sampleRecording(Math.max(0, finite(deltaTime, 0)));
     }
@@ -260,6 +411,9 @@ export class TimelineComponentRuntime {
         this.playing = advanced.playing;
         this.started = advanced.started;
         this.ended = advanced.ended;
+        this.playbackState = advanced.ended
+            ? 'ended'
+            : advanced.playing ? 'playing' : this.playbackState;
         this.pendingSegments.push(...advanced.segments);
         if (advanced.truncatedSegments > 0) {
             this._diagnostic(
@@ -276,7 +430,7 @@ export class TimelineComponentRuntime {
             this._diagnostic('warning', 'Timeline segment budget was exhausted', 'segment-budget');
         }
         this.needsPresentation = true;
-        if (advanced.ended) {
+        if (advanced.ended && this._mayRunPlaybackSideEffects()) {
             this.context.grid.modules.emit('component:timeline-complete', {
                 target: { ...this.context.target },
                 componentId: this.context.getComponent()?.id,
@@ -299,6 +453,7 @@ export class TimelineComponentRuntime {
         this.direction = direction;
         this.cycle = Math.max(this.cycle, Math.floor(finite(sample.cycle, this.cycle)));
         this.playing = sample.playing !== false;
+        this.playbackState = this.playing ? 'playing' : 'paused';
         this.started = true;
         this.pendingSegments.length = 0;
         this.needsPresentation = Math.abs(previous - next) > 1e-10 || sample.force === true;
@@ -583,6 +738,9 @@ export class TimelineComponentRuntime {
         }
         this.playing = true;
         this.ended = false;
+        this.playbackState = 'playing';
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this.needsPresentation = true;
         this._setStatus();
         return true;
@@ -591,6 +749,9 @@ export class TimelineComponentRuntime {
     pause() {
         if (this.destroyed) return false;
         this.playing = false;
+        this.playbackState = 'paused';
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this._setStatus();
         return true;
     }
@@ -599,9 +760,12 @@ export class TimelineComponentRuntime {
         if (this.destroyed) return false;
         this.playing = false;
         this.ended = false;
+        this.playbackState = 'stopped';
         this.playhead = this.direction > 0 ? 0 : this.properties.timelineAsset.duration;
         this.cycle = 0;
         this.started = false;
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this.pendingSegments.length = 0;
         this.dispatchedCueKeys.clear();
         this._clearContributions(this.playbackOwner);
@@ -631,6 +795,9 @@ export class TimelineComponentRuntime {
         this.dispatchedCueKeys.clear();
         this.playing = true;
         this.ended = false;
+        this.playbackState = 'playing';
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this._setStatus();
         return true;
     }
@@ -643,12 +810,25 @@ export class TimelineComponentRuntime {
             this.properties.timelineAsset.duration
         );
         if (this.previewing) return this.seekPreview({ seconds: time });
+        return this._seekPlayback({ seconds: time });
+    }
+
+    _seekPlayback(args = {}) {
+        if (this.destroyed) return false;
+        const time = clamp(
+            readSeekTime(args, this.playhead),
+            0,
+            this.properties.timelineAsset.duration
+        );
         this.playhead = time;
         this.started = true;
         this.ended = false;
+        if (!this.playing) this.playbackState = 'paused';
         this.pendingSegments.length = 0;
         this.dispatchedCueKeys.clear();
         this.needsPresentation = false;
+        this.transportRevision++;
+        reanchorSharedPlaybackDelta(this.context, this.sharedClockTracker);
         this._presentPlayback([], { fireCues: false });
         return true;
     }
@@ -979,7 +1159,9 @@ export class TimelineComponentRuntime {
             ? 'Preview'
             : this.recording
                 ? 'Recording'
-                : this.playing ? 'Playing' : this.ended ? 'Ended' : 'Paused';
+                : this.playbackState === 'stopped'
+                    ? 'Stopped'
+                    : this.playing ? 'Playing' : this.ended ? 'Ended' : 'Paused';
         const diagnostic = this.diagnostics.at(-1);
         this.context.setStatus(
             diagnostic?.level === 'error' ? 'error' : 'ready',
@@ -1014,6 +1196,15 @@ function timelineAction(displayName, method) {
         displayName,
         execute(runtime, args) {
             return runtime[method](args);
+        }
+    };
+}
+
+function timelinePlaybackAction(displayName, command) {
+    return {
+        displayName,
+        execute(runtime, args, _context, source) {
+            return runtime.requestCommand(command, args, source);
         }
     };
 }
@@ -1153,11 +1344,11 @@ export function createTimelineComponentDefinition() {
             { type: 'button', action: 'cancel-record', label: 'Cancel recording' }
         ],
         actions: {
-            play: timelineAction('Play timeline', 'play'),
-            pause: timelineAction('Pause timeline', 'pause'),
-            stop: timelineAction('Stop timeline and restore authored state', 'stop'),
-            reverse: timelineAction('Reverse timeline', 'reverse'),
-            seek: timelineAction('Seek timeline without firing cues', 'seek'),
+            play: timelinePlaybackAction('Play timeline', 'play'),
+            pause: timelinePlaybackAction('Pause timeline', 'pause'),
+            stop: timelinePlaybackAction('Stop timeline and restore authored state', 'stop'),
+            reverse: timelinePlaybackAction('Reverse timeline', 'reverse'),
+            seek: timelinePlaybackAction('Seek timeline without firing cues', 'seek'),
             'begin-preview': timelineAction('Begin reversible timeline preview', 'beginPreview'),
             'seek-preview': timelineAction('Scrub reversible timeline preview', 'seekPreview'),
             'end-preview': timelineAction('End timeline preview and restore', 'endPreview'),
@@ -1167,14 +1358,13 @@ export function createTimelineComponentDefinition() {
             'cancel-record': timelineAction('Discard recording draft', 'cancelRecord'),
             'apply-replicated-clock': timelineAction('Apply validated replicated clock sample', 'applyReplicatedClock')
         },
-        // The runtime stays explicitly local-only until Tier 12 supplies an
-        // authority adapter. `replicateClock` merely opts the instance into
-        // accepting already validated monotonic samples through the action.
-        replication: {
-            version: 1,
-            fields: { '*': 'authored-configuration' },
-            runtime: { mode: 'local-only', stateVersion: TIMELINE_CLOCK_STATE_VERSION }
-        },
+        replication: createSharedPlaybackReplication({
+            commands: ['play', 'pause', 'stop', 'reverse', 'seek'],
+            snapshotHz: 2,
+            validateState: (state) => typeof state.status === 'string'
+                && ['playing', 'paused', 'stopped', 'ended'].includes(state.status)
+                && state.playing === (state.status === 'playing')
+        }),
         validate: validateTimelineComponent,
         createRuntime: (context) => new TimelineComponentRuntime(context)
     };

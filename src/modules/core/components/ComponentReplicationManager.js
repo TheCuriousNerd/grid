@@ -120,6 +120,15 @@ function normalizedReason(value, fallback) {
     return (text || fallback).slice(0, 1024);
 }
 
+function normalizedClockId(value) {
+    if (value === undefined || value === null || value === '') return null;
+    if (typeof value !== 'string') return false;
+    const id = value.trim();
+    return id && id.length <= 128 && /^[A-Za-z0-9._:-]+$/.test(id)
+        ? id
+        : false;
+}
+
 function randomId(randomUUID, prefix = 'rep') {
     try {
         const value = randomUUID?.();
@@ -235,6 +244,13 @@ export class ComponentReplicationError extends Error {
 export class ComponentReplicationManager {
     constructor(options = {}) {
         this.now = typeof options.now === 'function' ? options.now : () => Date.now();
+        // Wire timestamps use the server-aligned clock when available. Keep
+        // budgets, TTLs, and maintenance on the local clock so acquiring a
+        // clock sample cannot discontinuously refill or stall token buckets.
+        this.networkNow = typeof options.networkNow === 'function'
+            ? options.networkNow : this.now;
+        this.getNetworkClockId = typeof options.getNetworkClockId === 'function'
+            ? options.getNetworkClockId : () => null;
         this.randomUUID = typeof options.randomUUID === 'function'
             ? options.randomUUID
             : () => globalThis.crypto?.randomUUID?.();
@@ -353,7 +369,42 @@ export class ComponentReplicationManager {
     rebindTransport() {
         if (this.destroyed || !this.started) return false;
         this.unbindTransport();
-        return this._bindTransport();
+        const rebound = this._bindTransport();
+        if (rebound) this._rebaselineFollowersAfterTransportChange();
+        return rebound;
+    }
+
+    _rebaselineFollowersAfterTransportChange() {
+        for (const record of this.records.values()) {
+            if (!record.registered || !record.runtime
+                || record.role !== 'follower'
+                || record.replication?.runtime?.mode === ReplicationMode.LOCAL_ONLY) continue;
+
+            // A network-module reload can assign either endpoint a new peer id
+            // and clears the replacement manager's verified-signer cache. Keep
+            // presenting the last applied state, but make the ordered stream
+            // accept one fresh authority baseline (including a sequence that
+            // restarted for a new peer id) and let maintenance retry until the
+            // replacement socket has finished identifying.
+            const previousStream = record.incoming;
+            record.incoming = {
+                epoch: record.epoch,
+                lastSequence: 0,
+                hasBaseline: false,
+                revision: 0
+            };
+            record.gapBuffer = [];
+            record.interpolationBuffer = [];
+            record.lastBaselineRequestAt = -Infinity;
+            record.diagnostics.status = 'awaiting-baseline';
+            record.diagnostics.updatedAt = this.now();
+            this._diagnostic(record, 'transport-rebaseline-requested', {
+                lastSequence: previousStream.lastSequence,
+                revision: previousStream.revision
+            });
+            void this._requestBaseline(record).catch((error) =>
+                this._recordError(record, error, 'transport-rebaseline-failed'));
+        }
     }
 
     registerRuntime(options = {}) {
@@ -390,6 +441,7 @@ export class ComponentReplicationManager {
         }
         const now = this.now();
         const previous = this.records.get(key);
+        const replacementHasState = !!previous && previous.currentState !== null;
         const carried = previous ? null : this.reloadState.get(key) || null;
         if (carried) this.reloadState.delete(key);
         const generation = (previous?.generation || 0) + 1;
@@ -419,6 +471,14 @@ export class ComponentReplicationManager {
             record.incoming = isPlainObject(carried.incoming)
                 ? cloneValue(carried.incoming, record.incoming)
                 : record.incoming;
+        } else if (replacementHasState) {
+            // Space snapshot reconciliation can replace an object runtime while
+            // the replication manager (and its same-identity record) remains
+            // live. Restore the last validated authority state into the new
+            // runtime just like a core.components hot reload; otherwise the
+            // rebuilt object stays at authored defaults while the record still
+            // believes its old runtime already consumed the baseline.
+            record.pendingReloadState = true;
         }
         record.generation = generation;
         record.registered = true;
@@ -449,6 +509,17 @@ export class ComponentReplicationManager {
         queueMicrotask(() => {
             if (!this.destroyed && this.records.get(key)?.generation === generation) {
                 void this.replayOpaque(identity);
+                // A fresh follower may be the first signed message the owner
+                // sees from a visiting peer. Proactively requesting a baseline
+                // both proves that peer's signer and avoids waiting for an
+                // unrelated runtime mutation before late-join convergence.
+                if (this.started
+                    && record.replication?.runtime?.mode !== ReplicationMode.LOCAL_ONLY
+                    && record.role !== 'authority'
+                    && record.incoming?.hasBaseline !== true) {
+                    void this._requestBaseline(record).catch((error) =>
+                        this._recordError(record, error, 'initial-baseline-request-failed'));
+                }
             }
         });
 
@@ -1646,7 +1717,7 @@ export class ComponentReplicationManager {
         record.diagnostics.updatedAt = this.now();
     }
 
-    async update(now = this.now()) {
+    async update(now = this.networkNow()) {
         if (this.destroyed) return false;
         const pending = [];
         for (const record of this.records.values()) {
@@ -1921,7 +1992,7 @@ export class ComponentReplicationManager {
             tick: nonNegativeSafeInteger(options.tick, record.tick),
             sequence: nonNegativeSafeInteger(options.sequence, 0),
             revision: nonNegativeSafeInteger(options.revision, record.stateRevision),
-            sentAt: this.now(),
+            sentAt: this.networkNow(),
             ...(options.commandSessionId ? { commandSessionId: options.commandSessionId } : {}),
             payload: cloneValue(payload, payload)
         };
@@ -2041,14 +2112,52 @@ export class ComponentReplicationManager {
         const peerId = String(provenance.peerId || provenance.fromPeerId || '');
         const peerPublicKey = peerId ? await this.getPeerPublicKey(peerId) : null;
         const signedAt = Number(provenance.timestamp ?? provenance.signedAt);
-        const now = this.now();
+        const senderClockId = normalizedClockId(provenance.clockId);
+        const receiverClockId = normalizedClockId(provenance.receiverClockId);
+        let localClockId;
+        try {
+            localClockId = normalizedClockId(this.getNetworkClockId());
+        } catch {
+            return { valid: false, reason: 'Local clock domain is unavailable' };
+        }
+        const networkNow = this.networkNow();
+        const localNow = this.now();
         if (!verified) return { valid: false, reason: 'Signature was not verified' };
         if (!signer || !peerId || !peerPublicKey || peerPublicKey !== signer) {
             return { valid: false, reason: 'Signer does not match an identified peer' };
         }
-        if (!Number.isFinite(signedAt)
-            || signedAt < now - this.limits.maxPacketAgeMs
-            || signedAt > now + this.limits.maxClockSkewMs) {
+        if (senderClockId === false || receiverClockId === false || localClockId === false) {
+            return { valid: false, reason: 'Clock provenance is malformed' };
+        }
+        if (!Number.isFinite(signedAt)) {
+            return { valid: false, reason: 'Signed provenance timestamp is malformed' };
+        }
+
+        const matchingClockDomain = !!senderClockId
+            && !!localClockId
+            && senderClockId === localClockId;
+        const receivedAt = Number(provenance.receivedAt);
+        let freshnessSource;
+        let latencyMs;
+        if (matchingClockDomain) {
+            if (!Number.isFinite(networkNow)
+                || signedAt < networkNow - this.limits.maxPacketAgeMs
+                || signedAt > networkNow + this.limits.maxClockSkewMs) {
+                return { valid: false, reason: 'Signed provenance is stale or future-dated' };
+            }
+            freshnessSource = 'signed-clock';
+            latencyMs = Math.max(0, networkNow - signedAt);
+        } else if (!Number.isFinite(receivedAt)
+            || !Number.isFinite(localNow)
+            || receiverClockId !== localClockId
+            || receivedAt < localNow - this.limits.maxPacketAgeMs
+            || receivedAt > localNow + this.limits.maxClockSkewMs) {
+            return { valid: false, reason: 'Local receipt provenance is stale or unavailable' };
+        } else {
+            freshnessSource = 'local-receipt';
+            latencyMs = Math.max(0, localNow - receivedAt);
+        }
+        if (!Number.isFinite(latencyMs)) {
             return { valid: false, reason: 'Signed provenance is stale or future-dated' };
         }
         if (AUTHORITY_PACKET_KINDS.has(packet.kind)
@@ -2058,7 +2167,17 @@ export class ComponentReplicationManager {
         if (this.validateProvenanceHook) {
             const result = await this.validateProvenanceHook({
                 packet,
-                provenance: { ...provenance, signer, peerId, peerPublicKey, signedAt }
+                provenance: {
+                    ...provenance,
+                    signer,
+                    peerId,
+                    peerPublicKey,
+                    signedAt,
+                    senderClockId,
+                    receiverClockId,
+                    localClockId,
+                    freshnessSource
+                }
             });
             if (result !== true) {
                 return {
@@ -2073,8 +2192,12 @@ export class ComponentReplicationManager {
             peerId,
             peerPublicKey,
             signedAt,
+            senderClockId,
+            receiverClockId,
+            localClockId,
+            freshnessSource,
             signature: provenance.signature || null,
-            latencyMs: Math.max(0, now - signedAt)
+            latencyMs
         };
     }
 
@@ -2285,6 +2408,17 @@ export class ComponentReplicationManager {
     }
 
     _recordError(record, error, type) {
+        if (error?.code === 'COMPONENT_RUNTIME_REPLACED') {
+            // Queued authority/command work captures its runtime generation.
+            // Snapshot reconciliation and hot reload intentionally invalidate
+            // that work when they install a replacement, so this is lifecycle
+            // cancellation rather than a replication fault.
+            this._emitDiagnostic(record, 'lifecycle-operation-cancelled', {
+                operation: type,
+                code: error.code
+            });
+            return false;
+        }
         const message = safeError(error);
         if (record) {
             record.diagnostics.lastError = message;
@@ -2293,6 +2427,7 @@ export class ComponentReplicationManager {
         this.globalDiagnostics.lastError = message;
         this.globalDiagnostics.updatedAt = this.now();
         this._emitDiagnostic(record, type, { message });
+        return true;
     }
 
     _recordGlobalError(error) {
@@ -2386,6 +2521,15 @@ export class ComponentReplicationManager {
                     record.snapshotPublishPending = false;
                 });
                 pendingSnapshots.push(publish);
+            }
+            if (record.registered && record.runtime
+                && record.replication?.runtime?.mode !== ReplicationMode.LOCAL_ONLY
+                && record.role !== 'authority'
+                && record.incoming?.hasBaseline !== true) {
+                pendingSnapshots.push(this._requestBaseline(record).catch((error) => {
+                    this._recordError(record, error, 'baseline-retry-failed');
+                    return false;
+                }));
             }
             for (const [commandId, prediction] of record.pendingPredictions) {
                 if (now - prediction.createdAt <= this.limits.predictionTtlMs) continue;

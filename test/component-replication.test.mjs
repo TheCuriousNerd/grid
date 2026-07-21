@@ -172,6 +172,8 @@ function createNetwork({ autoDelivery = false, now = 1_000 } = {}) {
             let id = 0;
             const manager = new ComponentReplicationManager({
                 now: () => clock.value,
+                networkNow: () => clock.value,
+                getNetworkClockId: () => 'clock-server-default',
                 randomUUID: () => `${peerId}-uuid-${++id}`,
                 getLocalPublicKey: () => publicKey,
                 getPeerPublicKey: (candidateId) =>
@@ -229,6 +231,9 @@ function createNetwork({ autoDelivery = false, now = 1_000 } = {}) {
                     signer: sender.publicKey,
                     peerId: sender.peerId,
                     timestamp: clock.value,
+                    clockId: sender.manager.getNetworkClockId(),
+                    receivedAt: clock.value,
+                    receiverClockId: receiver.manager.getNetworkClockId(),
                     ...provenance
                 }
             );
@@ -328,14 +333,20 @@ test('simulation identity is stable, owner-wire based, and collision safe', () =
     }), /targetId must equal its layerId/);
 });
 
-test('subsystem policy enables only tested State Machine and authored Prefab paths', () => {
+test('subsystem policy enables tested shared playback and authored Prefab paths', () => {
     assert.equal(SUBSYSTEM_REPLICATION_POLICIES['state-machine'].mode,
         ReplicationMode.AUTHORITATIVE_STATE);
     assert.equal(SUBSYSTEM_REPLICATION_POLICIES['state-machine'].enabled, true);
     assert.equal(SUBSYSTEM_REPLICATION_POLICIES['transform-animator'].mode,
         ReplicationMode.PREDICTED_PRESENTATION);
+    assert.equal(SUBSYSTEM_REPLICATION_POLICIES['transform-animator'].enabled, true);
+    for (const name of ['timelines', 'model-animation', 'audio-source']) {
+        assert.equal(SUBSYSTEM_REPLICATION_POLICIES[name].mode,
+            ReplicationMode.AUTHORITATIVE_STATE);
+        assert.equal(SUBSYSTEM_REPLICATION_POLICIES[name].enabled, true);
+    }
     for (const name of [
-        'physics', 'ai', 'timelines', 'media-audio', 'particles', 'creator-runtime'
+        'physics', 'ai', 'particles', 'creator-runtime', 'media-audio'
     ]) {
         assert.equal(SUBSYSTEM_REPLICATION_POLICIES[name].mode, ReplicationMode.LOCAL_ONLY);
         assert.equal(SUBSYSTEM_REPLICATION_POLICIES[name].enabled, false);
@@ -450,7 +461,7 @@ test('signed baseline, delta, and event streams converge and deduplicate', async
     follower.manager.destroy();
 });
 
-test('State Machine commands execute once on the authority and converge followers', async () => {
+test('State Machine commands execute once, converge followers, and restore replacement runtimes', async () => {
     const network = createNetwork({ autoDelivery: true });
     const authority = network.add('a', 'key-a', {
         validateCommandPermission: () => true
@@ -492,7 +503,8 @@ test('State Machine commands execute once on the authority and converge follower
     await followerRuntime.start();
     const definition = createStateMachineComponentDefinition();
     register(authority.manager, authorityRuntime, { acquire: true, definition });
-    register(follower.manager, followerRuntime, { definition });
+    const disposeFollowerRegistration = register(
+        follower.manager, followerRuntime, { definition });
 
     await authority.manager.publishBaseline(identity());
     assert.deepEqual(followerRuntime.captureReplicatedState(), {
@@ -518,8 +530,28 @@ test('State Machine commands execute once on the authority and converge follower
         && entry.payload.replicated === true), true);
     assert.equal(authority.manager.getDiagnostics(identity()).diagnostics.acceptedCommands, 2);
 
-    authorityRuntime.destroy();
+    disposeFollowerRegistration();
     followerRuntime.destroy();
+    const replacementOperations = [];
+    const replacementEvents = [];
+    const replacementRuntime = stateMachineRuntime(
+        component, replacementOperations, replacementEvents);
+    await replacementRuntime.start();
+    register(follower.manager, replacementRuntime, { definition });
+    assert.deepEqual(replacementRuntime.captureReplicatedState(), {
+        state: 'closed', variables: { unlocked: false }
+    }, 'the replacement starts from its authored defaults');
+    assert.equal(await follower.manager.restoreRegisteredRuntime(identity()), true);
+    assert.deepEqual(replacementRuntime.captureReplicatedState(), {
+        state: 'open', variables: { unlocked: true }
+    }, 'the same-identity runtime immediately restores the last validated baseline');
+    assert.equal(replacementOperations.length, 0,
+        'restoring follower state never replays authority-owned onEnter actions');
+    assert.equal(follower.manager.getRecord(identity()).incoming.hasBaseline, true,
+        'runtime replacement does not discard the live ordered transport stream');
+
+    authorityRuntime.destroy();
+    replacementRuntime.destroy();
     authority.manager.destroy();
     follower.manager.destroy();
 });
@@ -552,6 +584,43 @@ test('periodic authority baselines recover late join and reconnect without a new
     assert.equal(authority.manager.getDiagnostics(identity()).revision, 1,
         'catch-up snapshots do not manufacture persistent runtime revisions');
 
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('a started late follower requests its first baseline and retries after presence interest arrives', async () => {
+    const network = createNetwork({ now: 1_000 });
+    const authority = network.add('a', 'key-a');
+    const follower = network.add('b', 'key-b');
+    const followerRuntime = runtimeState(-1);
+    register(authority.manager, runtimeState(7), { acquire: true });
+    network.setInterest('a', []);
+    follower.manager.start();
+    register(follower.manager, followerRuntime);
+
+    await new Promise((resolve) => setImmediate(resolve));
+    const initialRequest = network.take()[0];
+    assert.equal(initialRequest?.packet?.payload?.name,
+        INTERNAL_BASELINE_REQUEST_COMMAND);
+    assert.equal(await network.deliver(initialRequest), false,
+        'the authority fails closed until the visitor is in its interest set');
+    assert.deepEqual(followerRuntime.state, { value: -1 });
+
+    network.setInterest('a', ['b']);
+    network.clock.value += 1_001;
+    await follower.manager._maintenance();
+    const retry = network.take()[0];
+    assert.equal(retry?.packet?.payload?.name, INTERNAL_BASELINE_REQUEST_COMMAND);
+    assert.equal(await network.deliver(retry), true);
+    const baseline = network.take()[0];
+    assert.equal(baseline?.packet?.kind, ReplicationPacketKind.BASELINE);
+    assert.equal(await network.deliver(baseline), true);
+    assert.deepEqual(followerRuntime.state, { value: 7 });
+
+    network.clock.value += 1_001;
+    await follower.manager._maintenance();
+    assert.deepEqual(network.take(), [],
+        'maintenance stops requesting once the first baseline is applied');
     authority.manager.destroy();
     follower.manager.destroy();
 });
@@ -613,6 +682,70 @@ test('provenance fails closed and a validation hook can tighten signed transport
     assert.equal(await network.deliver(message), true);
     assert.equal(hookCalls, 1);
     assert.deepEqual(followerRuntime.state, { value: 1, allowed: true });
+    authority.manager.destroy();
+    follower.manager.destroy();
+});
+
+test('provenance uses signed time only inside one clock domain and local receipt time across servers', async () => {
+    const network = createNetwork({ now: 500_000 });
+    const authority = network.add('a', 'key-a', {
+        networkNow: () => 900_000,
+        getNetworkClockId: () => 'clock-server-a'
+    });
+    const follower = network.add('b', 'key-b', {
+        networkNow: () => 500_000,
+        getNetworkClockId: () => 'clock-server-b'
+    });
+    register(authority.manager, runtimeState(4), { acquire: true });
+    const followerRuntime = runtimeState(-1);
+    register(follower.manager, followerRuntime);
+
+    await authority.manager.publishBaseline(identity(), { value: 4 });
+    const [crossDomain] = network.take();
+    assert.equal(await network.deliver(crossDomain, {
+        timestamp: -50_000_000,
+        clockId: 'clock-server-a',
+        receivedAt: 500_000,
+        receiverClockId: 'clock-server-b'
+    }), true, 'foreign signed clocks use the fresh trusted local receipt boundary');
+    assert.deepEqual(followerRuntime.state, { value: 4 });
+    assert.equal(follower.manager.getDiagnostics(identity()).diagnostics.latencyMs, 0);
+
+    await authority.manager.publishBaseline(identity(), { value: 5 });
+    const [sameDomainStale] = network.take();
+    assert.equal(await network.deliver(sameDomainStale, {
+        timestamp: -50_000_000,
+        clockId: 'clock-server-b',
+        receivedAt: 500_000,
+        receiverClockId: 'clock-server-b'
+    }), false, 'matching domains compare the signed timestamp even with a fresh receipt');
+
+    await authority.manager.publishBaseline(identity(), { value: 6 });
+    const [staleReceipt] = network.take();
+    assert.equal(await network.deliver(staleReceipt, {
+        timestamp: 900_000,
+        clockId: 'clock-server-a',
+        receivedAt: 1,
+        receiverClockId: 'clock-server-b'
+    }), false, 'foreign domains fail closed when local receipt time is stale');
+
+    await authority.manager.publishBaseline(identity(), { value: 7 });
+    const [wrongReceiverDomain] = network.take();
+    assert.equal(await network.deliver(wrongReceiverDomain, {
+        timestamp: 900_000,
+        clockId: 'clock-server-a',
+        receivedAt: 500_000,
+        receiverClockId: 'clock-server-old'
+    }), false, 'queued receipt metadata from another local domain is rejected');
+
+    await authority.manager.publishBaseline(identity(), { value: 8 });
+    const [malformedDomain] = network.take();
+    assert.equal(await network.deliver(malformedDomain, {
+        timestamp: 900_000,
+        clockId: { forged: true },
+        receivedAt: 500_000,
+        receiverClockId: 'clock-server-b'
+    }), false, 'malformed signed clock metadata is rejected');
     authority.manager.destroy();
     follower.manager.destroy();
 });

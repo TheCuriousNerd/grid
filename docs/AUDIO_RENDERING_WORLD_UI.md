@@ -9,7 +9,7 @@ runtime allocation has one owner, and unsupported backends degrade explicitly.
 
 | Surface | Authored and persisted | Transient and local | Runtime replicated now |
 |---|---|---|---|
-| Audio | mixer buses, sends, snapshots, zones, source routing | Web Audio nodes, voice allocation, meters, schedules, occlusion, listener policy | none; runtime is `local-only` |
+| Audio | mixer buses, sends, snapshots, zones, source routing, Audio Source sync opt-out | Web Audio nodes, voice allocation, meters, schedules, occlusion, listener/accessibility/browser consent | Audio Source sparse transport through the Tier 17 candidate adapter; release gate pending |
 | Rendering | mesh/slot policy, LOD, lights, decals, probes, visibility, shader/post/VFX assets | materials, targets, compiled hooks, probe textures, particles, presentation layers | none; runtime is `local-only` |
 | World UI | bounded document/layout, asset references, labels and event names | DOM, focus, input values, scroll, throttling and emitted events | none; events are `local-only` |
 
@@ -28,6 +28,24 @@ allocation, global/per-bus limits, meters, dynamic-range presets, and a local
 listener policy. Audio Source registers through that mixer while preserving its
 existing media lifecycle and deterministic cleanup.
 
+With `syncPlayback` enabled, the layer owner publishes sparse Audio Source
+transport state: play/pause/stop, position, loop cycle, transport revision, and
+a `core.network`-aligned sample time. Visitors advance that state to their local
+aligned time instead of receiving audio frames. Play, pause, stop, toggle, and
+seek are permission-checked authority commands. The desired shared state remains
+valid even when the audio asset is still loading.
+
+Audible playback remains subject to each user's browser and accessibility
+policy. An autoplay rejection does not abort component registration or discard
+the shared clock; Grid reports that audio is synchronized but blocked, then
+retries after a local user gesture. Local mute, mixer allocation, spatialization,
+occlusion, listener policy, and volume remain local presentation decisions.
+When a late join or reconnect hydrates an already-playing source, the follower
+seeks to the resolved position and joins at the current authored gain rather
+than replaying `fadeIn` from zero. A later authoritative transition from paused
+or stopped to playing still uses the authored fade, while repeated maintenance
+samples do not restart it.
+
 Scheduling exposes Web Audio time when that backend exists. A compatible
 buffer-backed transport with `start(when)` can honor sample-accurate starts;
 the built-in HTML media Audio Source uses best-effort timers and does not claim
@@ -35,6 +53,13 @@ sample accuracy. Delayed starts and fades are cancellable; the fallback backend
 retains ordering, voice stealing, snapshot, and diagnostic behavior. Reverb
 uses one shared bounded convolution path, and the optional compressor implements
 the reduced and night dynamic-range modes.
+
+This slice covers the Audio Source component only. FileEntity audio/video,
+Media Screen video, and video skybox transports remain local and restart from
+their authored autoplay settings. Rendering presentation state and World UI
+runtime/input events also remain local. They require separate authority,
+permission/consent, late-join, and budget adapters before they can claim
+synchronized runtime state.
 
 Audio Environment Zone components declare sphere or box regions with priority,
 gain, low-pass obstruction, and reverb send. The environment evaluates at most
@@ -142,6 +167,7 @@ Run the focused family suite and adjacent integration suites:
 ```bash
 npm run test:rendering
 npm run test:components
+npm run test:replication
 npm run test:input
 npm run test:windows
 npm run build
