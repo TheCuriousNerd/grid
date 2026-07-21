@@ -129,6 +129,22 @@ async function main() {
         const bobSawAlice = bobWelcome.payload.peers.some((peer) => peer.publicKey === 'smoke-public-key-a');
         assert(bobSawAlice, 'Bob did not receive Alice in initial peer list');
 
+        // Clock-domain smoke check. Every client attached to this server must
+        // observe one stable server-lifetime identifier in latency probes.
+        alice.send({ type: 'latency-ping', id: 'clock-1', sentAt: Date.now() });
+        const firstClock = await alice.waitFor((msg) =>
+            msg.type === 'latency-pong' && msg.id === 'clock-1');
+        alice.send({ type: 'latency-ping', id: 'clock-2', sentAt: Date.now() });
+        const secondClock = await alice.waitFor((msg) =>
+            msg.type === 'latency-pong' && msg.id === 'clock-2');
+        assert(typeof firstClock.clockId === 'string' && firstClock.clockId.length > 0,
+            'Latency pong missing server clock id');
+        assert(secondClock.clockId === firstClock.clockId,
+            'Server clock id changed during one server lifetime');
+        assert(Number.isFinite(firstClock.serverReceivedAt)
+            && Number.isFinite(firstClock.serverSentAt),
+        'Latency pong missing server clock timestamps');
+
         // Broadcast smoke check (chat room sync path).
         alice.send({
             type: 'broadcast',

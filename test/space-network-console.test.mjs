@@ -3,7 +3,11 @@ import test from 'node:test';
 
 import spacesModule, { registerSpaceConsoleCommands } from '../src/modules/core/spaces/index.js';
 import networkModule, { registerNetworkConsoleCommands } from '../src/modules/core/network/index.js';
-import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
+import {
+    NETWORK_CLOCK_LIMITS,
+    NetworkManager,
+    computeNetworkClockSample
+} from '../src/modules/core/network/NetworkManager.js';
 
 function createConsoleHarness(moduleId, modules = {}) {
     const commands = new Map();
@@ -299,4 +303,220 @@ test('manual network retry does not replace a live WebSocket', () => {
     manager.ws = { readyState: 3 };
     assert.equal(manager.retryConnection(), true);
     assert.equal(connectCalls, 1);
+});
+
+test('network clock samples use NTP timestamps and reject malformed or extreme values', () => {
+    assert.deepEqual(computeNetworkClockSample({
+        clientSentAt: 1_000,
+        serverReceivedAt: 1_520,
+        serverSentAt: 1_525,
+        clientReceivedAt: 1_045
+    }), {
+        offsetMs: 500,
+        rttMs: 40,
+        roundTripMs: 45,
+        serverProcessingMs: 5
+    });
+
+    assert.equal(computeNetworkClockSample({
+        clientSentAt: 1_000,
+        serverReceivedAt: 1_020,
+        serverSentAt: 1_100,
+        clientReceivedAt: 1_050
+    }), null, 'server processing cannot exceed the observed client round trip');
+    assert.equal(computeNetworkClockSample({
+        clientSentAt: 1_000,
+        serverReceivedAt: 1_000 + NETWORK_CLOCK_LIMITS.maxAbsOffsetMs + 1,
+        serverSentAt: 1_001 + NETWORK_CLOCK_LIMITS.maxAbsOffsetMs + 1,
+        clientReceivedAt: 1_002
+    }), null, 'an extreme offset is rejected');
+    assert.equal(computeNetworkClockSample({
+        clientSentAt: Number.NaN,
+        serverReceivedAt: 1_020,
+        serverSentAt: 1_021,
+        clientReceivedAt: 1_040
+    }), null, 'non-finite timestamps are rejected');
+});
+
+test('network manager keeps a bounded lowest-RTT clock and preserves latency metrics', () => {
+    const manager = new NetworkManager({ modules: { get: () => null } });
+    assert.equal(manager.getNetworkTime(12_345), 12_345);
+    assert.deepEqual(manager.getClockDiagnostics(), {
+        synchronized: false,
+        clockId: null,
+        offsetMs: 0,
+        rttMs: null,
+        sampleCount: 0,
+        lastSampleAt: null
+    });
+
+    for (let index = 0; index < NETWORK_CLOCK_LIMITS.maxSamples + 3; index++) {
+        const id = `clock-${index}`;
+        const sentAt = 10_000 + (index * 100);
+        const rttMs = index === 1 ? 20 : 40 + index;
+        const offsetMs = index === 1 ? 250 : 500 + index;
+        const oneWayMs = rttMs / 2;
+        manager.inflightPings.set(id, { sentAt, timeout: null });
+        manager._handleLatencyPong({
+            id,
+            sentAt,
+            clockId: 'clock-server-a',
+            serverReceivedAt: sentAt + oneWayMs + offsetMs,
+            serverSentAt: sentAt + oneWayMs + offsetMs
+        }, sentAt + rttMs);
+    }
+
+    const diagnostics = manager.getClockDiagnostics();
+    assert.equal(diagnostics.synchronized, true);
+    assert.equal(diagnostics.clockId, 'clock-server-a');
+    assert.equal(diagnostics.sampleCount, NETWORK_CLOCK_LIMITS.maxSamples);
+    assert.equal(diagnostics.offsetMs, 503,
+        'once the oldest low-delay sample rolls out, the best retained RTT wins');
+    assert.equal(diagnostics.rttMs, 43);
+    assert.equal(manager.getNetworkTime(20_000), 20_503);
+    assert.equal(manager.metrics.latencyMs, 62,
+        'the existing latency metric remains the full client round trip');
+    assert.equal(manager.latencySamples.length, NETWORK_CLOCK_LIMITS.maxSamples);
+});
+
+test('network public API exposes aligned time and clock diagnostics', () => {
+    const clock = {
+        synchronized: true,
+        clockId: 'clock-server-a',
+        offsetMs: 25,
+        rttMs: 8,
+        sampleCount: 3,
+        lastSampleAt: 4_000
+    };
+    const networkContext = {
+        manager: {
+            getNetworkTime: (localNow) => localNow + 25,
+            getNetworkClockId: () => clock.clockId,
+            getClockDiagnostics: () => ({ ...clock }),
+            metrics: {},
+            connectionHealth: 'good',
+            diagnosticsLog: []
+        }
+    };
+
+    assert.equal(networkModule.api.getNetworkTime.call(networkContext, 1_000), 1_025);
+    assert.equal(networkModule.api.getNetworkClockId.call(networkContext), 'clock-server-a');
+    assert.deepEqual(networkModule.api.getClockDiagnostics.call(networkContext), clock);
+    assert.deepEqual(networkModule.api.getDiagnostics.call(networkContext).clock, clock);
+});
+
+test('network clock samples reset instead of blending when the server clock id changes', () => {
+    const manager = new NetworkManager({ modules: { get: () => null } });
+    const sample = (id, clockId, sentAt, offsetMs, rttMs) => {
+        manager.inflightPings.set(id, { sentAt, timeout: null });
+        manager._handleLatencyPong({
+            id,
+            sentAt,
+            clockId,
+            serverReceivedAt: sentAt + (rttMs / 2) + offsetMs,
+            serverSentAt: sentAt + (rttMs / 2) + offsetMs
+        }, sentAt + rttMs);
+    };
+
+    sample('a', 'clock-server-a', 1_000, 100, 20);
+    sample('b', 'clock-server-a', 2_000, 200, 40);
+    assert.equal(manager.getClockDiagnostics().sampleCount, 2);
+    assert.equal(manager.getNetworkTime(3_000), 3_100);
+
+    sample('c', 'clock-server-b', 3_000, -50, 30);
+    assert.deepEqual(manager.getClockDiagnostics(), {
+        synchronized: true,
+        clockId: 'clock-server-b',
+        offsetMs: -50,
+        rttMs: 30,
+        sampleCount: 1,
+        lastSampleAt: 3_030
+    });
+    assert.equal(manager.getNetworkTime(4_000), 3_950);
+
+    sample('invalid', 'not a valid clock id', 4_000, 300, 20);
+    assert.equal(manager.getClockDiagnostics().synchronized, false,
+        'a malformed replacement domain clears the stale clock without accepting a sample');
+    assert.equal(manager.getNetworkClockId(), null);
+});
+
+test('signed targeted messages cover the sender clock id and verified events add trusted receipt metadata', async () => {
+    let signedInput = null;
+    let directMessage = null;
+    const cryptoModule = {
+        api: {
+            async sign(value) {
+                signedInput = structuredClone(value);
+                return { data: value, signature: 'signature', signer: 'local-key' };
+            },
+            async verify() { return true; }
+        }
+    };
+    const manager = new NetworkManager({
+        modules: {
+            get(id) {
+                return id === 'core.crypto' ? cryptoModule : null;
+            }
+        }
+    });
+    manager.clockId = 'clock-server-local';
+    manager.clockSamples = [{ offsetMs: 25, rttMs: 4, receivedAt: 1_000 }];
+    manager.clockOffsetMs = 25;
+    manager.clockLastSampleMonotonicAt = performance.now();
+    manager.sendMessage = (peerId, data) => { directMessage = { peerId, data }; };
+
+    await manager.sendSignedToPeer('peer-1', 'component-runtime-v1', { packet: 1 });
+    assert.deepEqual(signedInput, {
+        type: 'component-runtime-v1',
+        payload: { packet: 1 },
+        timestamp: signedInput.timestamp,
+        clockId: 'clock-server-local'
+    });
+    assert.equal(Number.isFinite(signedInput.timestamp), true);
+    assert.equal(directMessage.peerId, 'peer-1');
+
+    manager.peers = [{ id: 'peer-1', publicKey: 'peer-key' }];
+    let typedEvent = null;
+    manager.on('component-runtime-v1', (event) => { typedEvent = event; });
+    await manager._handleMessage({
+        type: 'direct-message',
+        from: 'peer-1',
+        data: {
+            signed: true,
+            data: {
+                type: 'component-runtime-v1',
+                payload: { packet: 2 },
+                timestamp: 50,
+                clockId: 'clock-server-remote',
+                receivedAt: -1,
+                receiverClockId: 'spoofed-clock'
+            },
+            signature: 'peer-signature',
+            signer: 'peer-key'
+        }
+    }, 5_000);
+
+    assert.equal(typedEvent.clockId, 'clock-server-remote',
+        'the signed sender domain remains intact');
+    assert.equal(typedEvent.receivedAt, 5_000,
+        'the local transport overwrites spoofed receipt metadata');
+    assert.equal(typedEvent.receivedNetworkAt, 5_025);
+    assert.equal(typedEvent.receiverClockId, 'clock-server-local');
+    assert.equal(typedEvent.verified, true);
+    assert.equal(typedEvent.signer, 'peer-key');
+});
+
+test('network clock falls back when its last valid sample is stale', () => {
+    const manager = new NetworkManager({ modules: { get: () => null } });
+    manager.clockId = 'clock-server-local';
+    manager.clockSamples = [{ offsetMs: 250, rttMs: 5, receivedAt: 1_000 }];
+    manager.clockOffsetMs = 250;
+    manager.clockRttMs = 5;
+    manager.clockLastSampleAt = 1_000;
+    manager.clockLastSampleMonotonicAt = performance.now()
+        - NETWORK_CLOCK_LIMITS.maxSampleAgeMs - 1;
+
+    assert.equal(manager.getNetworkTime(5_000), 5_000);
+    assert.equal(manager.getNetworkClockId(), null);
+    assert.equal(manager.getClockDiagnostics().synchronized, false);
 });
