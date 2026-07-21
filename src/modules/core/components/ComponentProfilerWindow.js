@@ -17,6 +17,74 @@ function html(value) {
     }[character]));
 }
 
+function object(value) {
+    return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+}
+
+function text(value, fallback = '—') {
+    if (typeof value === 'string') return value.trim() || fallback;
+    if (typeof value === 'number' || typeof value === 'bigint' || typeof value === 'boolean') {
+        return String(value);
+    }
+    return fallback;
+}
+
+function metric(value) {
+    return typeof value === 'number' && Number.isFinite(value) && value >= 0
+        ? String(Math.round(value)) : '—';
+}
+
+function decimalMetric(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '—';
+    return Number.isInteger(value) ? String(value) : value.toFixed(2);
+}
+
+function bytes(value) {
+    if (typeof value !== 'number' || !Number.isFinite(value) || value < 0) return '—';
+    if (value < 1024) return `${Math.round(value)} B`;
+    const units = ['KB', 'MB', 'GB'];
+    let scaled = value / 1024;
+    let unit = units[0];
+    for (let index = 1; index < units.length && scaled >= 1024; index += 1) {
+        scaled /= 1024;
+        unit = units[index];
+    }
+    return `${scaled >= 10 ? scaled.toFixed(0) : scaled.toFixed(1)} ${unit}`;
+}
+
+function short(value, maximum = 22) {
+    const normalized = text(value);
+    return normalized.length > maximum ? `${normalized.slice(0, maximum - 1)}…` : normalized;
+}
+
+function codeUnitCompare(left, right) {
+    const a = String(left);
+    const b = String(right);
+    if (a === b) return 0;
+    return a < b ? -1 : 1;
+}
+
+function replicationSortKey(entry) {
+    const identity = object(entry?.identity);
+    return [
+        text(identity.targetKind, ''),
+        text(identity.targetId, ''),
+        text(identity.componentId, ''),
+        text(identity.layerOwner, ''),
+        text(identity.layerId, ''),
+        text(entry?.key, '')
+    ].join('\u0000');
+}
+
+function replicationEntries(snapshot) {
+    if (!Array.isArray(snapshot?.runtimes)) return [];
+    return snapshot.runtimes
+        .filter((entry) => entry && typeof entry === 'object' && !Array.isArray(entry))
+        .map((entry, index) => ({ entry, index, key: replicationSortKey(entry) }))
+        .sort((left, right) => codeUnitCompare(left.key, right.key) || left.index - right.index)
+        .map(({ entry }) => entry);
+}
+
 export class ComponentProfilerWindow {
     constructor(grid, getSnapshot) {
         this.grid = grid;
@@ -119,7 +187,22 @@ export class ComponentProfilerWindow {
 
     _render(root) {
         if (!root?.isConnected && !this.roots.has(root)) return;
-        const snapshot = this.getSnapshot?.() || {};
+        const components = this.grid.modules.get('core.components');
+        let snapshot = null;
+        let replicationSnapshot = null;
+        try {
+            snapshot = components?.api?.getComponentProfilerSnapshot?.() || null;
+        } catch { /* a reload in flight should not stop future refreshes */ }
+        if (!snapshot) {
+            try {
+                snapshot = this.getSnapshot?.() || {};
+            } catch {
+                snapshot = {};
+            }
+        }
+        try {
+            replicationSnapshot = components?.api?.getReplicationDiagnostics?.() || null;
+        } catch { /* malformed or replacing APIs render as an empty snapshot */ }
         const { pause, scale, summary, body } = root._parts || {};
         if (!body) return;
         pause.checked = snapshot.clock?.paused === true;
@@ -153,14 +236,47 @@ export class ComponentProfilerWindow {
                     : '—'}</td>
             </tr>
         `).join('');
+        const replicationRows = replicationEntries(replicationSnapshot).map((entry) => {
+            const identity = object(entry.identity);
+            const bandwidth = object(entry.bandwidth);
+            const queues = object(entry.queues);
+            const diagnostics = object(entry.diagnostics);
+            const componentId = text(identity.componentId, 'Unknown component');
+            const targetKind = text(identity.targetKind, 'unknown target');
+            const targetId = text(identity.targetId, 'unknown');
+            const layer = Number.isSafeInteger(identity.layerId)
+                ? `layer ${identity.layerId}` : 'unknown layer';
+            const authorityOwner = text(entry.authorityOwner, 'Unassigned');
+            const latestError = text(diagnostics.lastError);
+            return `
+                <tr data-runtime-replication-row>
+                    <td title="${html(text(entry.key, componentId))}">${html(short(componentId))}
+                        <small title="${html(`${targetKind}:${targetId}`)}">${html(targetKind)} ${html(short(targetId))} · ${html(layer)}</small></td>
+                    <td>${html(text(entry.mode))}<small>${html(text(entry.role))} · ${html(text(entry.status))}</small></td>
+                    <td title="${html(authorityOwner)}">${html(short(authorityOwner))}<small>e${html(metric(entry.authorityEpoch))} · t${html(metric(entry.tick))} · r${html(metric(entry.revision))}</small></td>
+                    <td>${html(metric(entry.latencyMs))}${metric(entry.latencyMs) === '—' ? '' : ' ms'}</td>
+                    <td>${html(metric(bandwidth.sentMessages))} / ${html(metric(bandwidth.receivedMessages))}</td>
+                    <td>${html(bytes(bandwidth.sentBytes))} / ${html(bytes(bandwidth.receivedBytes))}</td>
+                    <td>${html(metric(entry.rejectedCommands))} / ${html(decimalMetric(entry.divergence))}</td>
+                    <td>${html(metric(queues.gaps))} / ${html(metric(queues.interpolation))} / ${html(metric(queues.predictions))}</td>
+                    <td class="cp-diagnostic-error" title="${html(latestError)}"><span>${html(latestError)}</span></td>
+                </tr>
+            `;
+        }).join('');
         body.innerHTML = `
-            <section><h3>Frame phases</h3><table><thead><tr><th>Phase</th><th>CPU ms</th>
-                <th>Runs</th><th>Skipped</th></tr></thead><tbody>${phaseRows}</tbody></table></section>
-            <section><h3>Instances</h3><table><thead><tr><th>Type / ID</th><th>Phases</th>
+            <section><h3>Frame phases</h3><div class="cp-table-scroll"><table><thead><tr><th>Phase</th><th>CPU ms</th>
+                <th>Runs</th><th>Skipped</th></tr></thead><tbody>${phaseRows}</tbody></table></div></section>
+            <section><h3>Instances</h3><div class="cp-table-scroll"><table><thead><tr><th>Type / ID</th><th>Phases</th>
                 <th>Status</th><th>Last / avg ms</th><th>Assets / particles / draws</th>
                 <th>Events queued / dropped</th><th>Network msgs / bytes</th>
                 <th>Replication</th></tr></thead>
-                <tbody>${instanceRows || '<tr><td colspan="8">No scheduled component work.</td></tr>'}</tbody></table></section>
+                <tbody>${instanceRows || '<tr><td colspan="8">No scheduled component work.</td></tr>'}</tbody></table></div></section>
+            <section><h3>Runtime replication</h3><div class="cp-table-scroll"><table class="cp-replication-table"><thead><tr>
+                <th>Component / target</th><th>Mode / role · status</th><th>Authority owner / epoch · tick · rev</th>
+                <th>Latency</th><th>Messages sent / received</th><th>Bytes sent / received</th>
+                <th>Rejected / divergence</th><th>Queues gap / interp / predict</th><th>Latest error</th>
+                </tr></thead><tbody>${replicationRows
+                    || '<tr><td colspan="9" class="cp-empty">No replicated component runtimes.</td></tr>'}</tbody></table></div></section>
         `;
     }
 
@@ -172,8 +288,8 @@ export class ComponentProfilerWindow {
             .component-profiler{height:100%;box-sizing:border-box;display:flex;flex-direction:column;background:#080d19;color:#e2e8f0;font:11px/1.35 Inter,system-ui,sans-serif}
             .cp-controls{display:flex;align-items:center;gap:14px;padding:9px;border-bottom:1px solid rgba(255,255,255,.1)}
             .cp-controls label{display:flex;align-items:center;gap:5px;color:#cbd5e1}.cp-controls input[type=number]{width:58px;background:#111827;border:1px solid #334155;border-radius:5px;color:#f8fafc;padding:4px}
-            .cp-summary{margin-left:auto;color:#94a3b8}.cp-body{padding:10px;overflow:auto}.cp-body section+section{margin-top:14px}.cp-body h3{margin:0 0 6px;color:#a5b4fc;font-size:11px;text-transform:uppercase;letter-spacing:.07em}
-            .cp-body table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}.cp-body th,.cp-body td{padding:5px 6px;border-bottom:1px solid rgba(255,255,255,.08);text-align:left;white-space:nowrap}.cp-body th{position:sticky;top:0;background:#111827;color:#94a3b8;font-size:9px}.cp-body small{display:block;color:#64748b}.cp-body .status-error,.cp-body .status-disabled{color:#fca5a5}.cp-body .status-throttled{color:#fde68a}
+            .cp-summary{margin-left:auto;color:#94a3b8}.cp-body{flex:1;min-height:0;padding:10px;overflow:auto}.cp-body section+section{margin-top:14px}.cp-body h3{margin:0 0 6px;color:#a5b4fc;font-size:11px;text-transform:uppercase;letter-spacing:.07em}
+            .cp-table-scroll{max-width:100%;overflow-x:auto}.cp-body table{width:max-content;min-width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}.cp-body th,.cp-body td{padding:5px 6px;border-bottom:1px solid rgba(255,255,255,.08);text-align:left;white-space:nowrap}.cp-body th{position:sticky;top:0;background:#111827;color:#94a3b8;font-size:9px}.cp-body small{display:block;color:#64748b}.cp-body .status-error,.cp-body .status-disabled{color:#fca5a5}.cp-body .status-throttled{color:#fde68a}.cp-empty{color:#64748b}.cp-diagnostic-error{max-width:240px}.cp-diagnostic-error span{display:block;overflow:hidden;text-overflow:ellipsis}
         `;
         document.head.appendChild(style);
     }
