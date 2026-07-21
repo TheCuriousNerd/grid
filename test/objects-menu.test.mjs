@@ -1600,6 +1600,65 @@ test('component reorder controls require stable IDs and retain keyboard focus', 
     editor.destroy();
 });
 
+test('trigger action editing starts valid and accepts dropped component targets', (t) => {
+    const harness = createHarness(t);
+    const previousOption = globalThis.Option;
+    globalThis.Option = function Option(text, value) {
+        const option = harness.document.createElement('option');
+        option.textContent = text;
+        option.value = String(value);
+        return option;
+    };
+    t.after(() => {
+        if (previousOption === undefined) delete globalThis.Option;
+        else globalThis.Option = previousOption;
+    });
+
+    const definition = createTriggerComponentDefinition();
+    harness.modulesById.set('core.components', { api: {
+        listDefinitions: () => [definition]
+    } });
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'object', id: 'trigger-host' },
+        targetKind: 'object'
+    });
+    const owner = {
+        id: 'trigger-owner', type: 'trigger', version: 1, enabled: true,
+        properties: { event: 'interact', actions: [] }
+    };
+    const target = {
+        id: 'trigger-target', type: 'trigger', version: 1, enabled: true,
+        properties: { event: 'message', actions: [] }
+    };
+    const components = [owner, target];
+    let actions = [];
+    const update = (next) => { actions = next; };
+
+    let control = editor._buildActionsControl(owner, 'actions', actions, components, update);
+    control.children.at(-1).dispatch('click');
+    assert.equal(actions.length, 1);
+    assert.equal(actions[0].type, 'wait');
+    assert.deepEqual(definition.validate({ properties: { actions } }), [],
+        'adding an action must not save a component target with an empty ID');
+
+    control = editor._buildActionsControl(owner, 'actions', actions, components, update);
+    const type = control.querySelector('.ce-action-head').children[0];
+    type.value = 'toggle-component';
+    type.dispatch('change');
+    assert.equal(actions[0].target.componentId, target.id,
+        'choosing a component operation seeds a valid target');
+    assert.deepEqual(definition.validate({ properties: { actions } }), []);
+
+    control = editor._buildActionsControl(owner, 'actions', actions, components, update);
+    const componentTarget = control.querySelector('.ce-component-target');
+    componentTarget.dispatch('drop', { dataTransfer: {
+        getData: (mime) => mime === COMPONENT_DRAG_MIME ? owner.id : ''
+    } });
+    assert.equal(actions[0].target.componentId, owner.id,
+        'dropping a component into the target control stores its stable ID');
+    editor.destroy();
+});
+
 test('component color fields pair native color controls with persisted alpha', async (t) => {
     const harness = createHarness(t);
     const changes = [];

@@ -544,6 +544,7 @@ export class ComponentEditor {
             .ce-action-head .ce-select { flex:1; }
             .ce-action-grid { display:grid;grid-template-columns:86px 1fr;align-items:center;gap:5px 7px; }
             .ce-action-label { color:#94a3b8;font-size:10px; }
+            .ce-component-target.drop-ready { outline:2px solid rgba(129,140,248,.75);outline-offset:1px; }
             .ce-empty { color:#64748b;padding:10px;text-align:center;border:1px dashed rgba(255,255,255,.12);border-radius:7px; }
         `;
         document.head.appendChild(style);
@@ -3887,15 +3888,10 @@ export class ComponentEditor {
         add.textContent = '+ Add Action';
         add.disabled = this.readOnly;
         add.addEventListener('click', () => {
-            const audio = components.find((candidate) => candidate.type === 'audio-source');
             const next = [...actions, {
                 id: componentId(),
-                type: 'toggle-audio',
-                target: {
-                    kind: 'component',
-                    objectId: 'self',
-                    componentId: audio?.id || ''
-                }
+                type: 'wait',
+                seconds: 1
             }];
             if (onChange) onChange(next);
             else this._setProperty(component, key, next);
@@ -3918,6 +3914,80 @@ export class ComponentEditor {
         const replaceTarget = (patch) => replaceAction({
             target: { ...(action.target || {}), ...patch }
         });
+        const definitions = new Map(this._definitions()
+            .map((definition) => [definition.type, definition]));
+        const candidatesForType = (actionType) => {
+            let candidates = components.filter((candidate) =>
+                typeof candidate?.id === 'string' && candidate.id);
+            if (AUDIO_ACTIONS.has(actionType)) {
+                candidates = candidates.filter((candidate) => candidate.type === 'audio-source');
+            } else if (actionType === 'set-property') {
+                candidates = candidates.filter((candidate) => descriptorEntries(
+                    definitions.get(candidate.type)).some(([, schema]) =>
+                    !['actions', 'asset', 'curve', 'gradient', 'vector2', 'vector3', 'componentRef']
+                        .includes(fieldType(schema))));
+            } else if (actionType === 'invoke-component-action') {
+                candidates = candidates.filter((candidate) =>
+                    Object.keys(definitions.get(candidate.type)?.actions || {}).length > 0);
+            }
+            return candidates;
+        };
+        const preferredTarget = (actionType) => {
+            const candidates = candidatesForType(actionType);
+            return candidates.find((candidate) => candidate.id === action.target?.componentId)
+                || candidates.find((candidate) => candidate.id !== ownerComponent.id)
+                || candidates[0]
+                || null;
+        };
+        const patchForType = (actionType) => {
+            if (actionType === 'wait') {
+                return {
+                    type: actionType,
+                    seconds: Number.isFinite(Number(action.seconds)) ? Number(action.seconds) : 1,
+                    target: undefined
+                };
+            }
+            if (actionType === 'emit-message') {
+                return {
+                    type: actionType,
+                    message: typeof action.message === 'string' && action.message.trim()
+                        ? action.message.trim()
+                        : 'message',
+                    target: {
+                        ...(action.target || {}),
+                        kind: 'object',
+                        objectId: action.target?.objectId || 'self',
+                        componentId: undefined
+                    }
+                };
+            }
+            const targetComponent = preferredTarget(actionType);
+            const patch = {
+                type: actionType,
+                target: {
+                    ...(action.target || {}),
+                    kind: 'component',
+                    objectId: action.target?.objectId || 'self',
+                    componentId: targetComponent?.id || ''
+                }
+            };
+            const definition = targetComponent ? definitions.get(targetComponent.type) : null;
+            if (actionType === 'set-property') {
+                const properties = descriptorEntries(definition).filter(([, schema]) =>
+                    !['actions', 'asset', 'curve', 'gradient', 'vector2', 'vector3', 'componentRef']
+                        .includes(fieldType(schema)));
+                patch.property = properties.some(([property]) => property === action.property)
+                    ? action.property
+                    : properties[0]?.[0] || '';
+            } else if (actionType === 'invoke-component-action') {
+                const availableActions = Object.keys(definition?.actions || {});
+                patch.actionName = availableActions.includes(action.actionName)
+                    ? action.actionName
+                    : availableActions[0] || '';
+                patch.args = isPlainRecord(action.args) ? action.args : {};
+            }
+            return patch;
+        };
 
         const head = document.createElement('div');
         head.className = 'ce-action-head';
@@ -3926,7 +3996,9 @@ export class ComponentEditor {
         for (const [value, label] of ACTION_TYPES) {
             const option = document.createElement('option');
             option.value = value;
-            option.textContent = label;
+            const unavailable = COMPONENT_ACTIONS.has(value) && candidatesForType(value).length === 0;
+            option.disabled = unavailable && action.type !== value;
+            option.textContent = unavailable ? `${label} (add a target component first)` : label;
             type.appendChild(option);
         }
         if (action.type && !ACTION_TYPES.some(([value]) => value === action.type)) {
@@ -3938,21 +4010,7 @@ export class ComponentEditor {
         type.value = action.type || 'toggle-audio';
         type.disabled = this.readOnly;
         type.addEventListener('change', () => {
-            const componentTarget = COMPONENT_ACTIONS.has(type.value);
-            replaceAction({
-                type: type.value,
-                ...(type.value === 'wait' ? {
-                    seconds: Number.isFinite(Number(action.seconds)) ? Number(action.seconds) : 1,
-                    target: undefined
-                } : {
-                    target: {
-                        ...(action.target || {}),
-                        kind: componentTarget ? 'component' : 'object',
-                        objectId: action.target?.objectId || 'self',
-                        ...(componentTarget ? {} : { componentId: undefined })
-                    }
-                })
-            });
+            replaceAction(patchForType(type.value));
         });
         const remove = document.createElement('button');
         remove.type = 'button';
@@ -4027,17 +4085,14 @@ export class ComponentEditor {
         const usesComponent = COMPONENT_ACTIONS.has(action.type);
         let targetComponent = null;
         if (usesComponent) {
-            const candidates = AUDIO_ACTIONS.has(action.type)
-                ? components.filter((candidate) => candidate.type === 'audio-source')
-                : components;
+            const candidates = candidatesForType(action.type);
             if (scope.value === 'self') {
                 const select = document.createElement('select');
-                select.className = 'ce-select';
+                select.className = 'ce-select ce-component-target';
                 const empty = document.createElement('option');
                 empty.value = '';
                 empty.textContent = candidates.length ? 'Choose a component' : 'No compatible component';
                 select.appendChild(empty);
-                const definitions = new Map(this._definitions().map((definition) => [definition.type, definition]));
                 for (const candidate of candidates) {
                     const option = document.createElement('option');
                     option.value = candidate.id;
@@ -4054,6 +4109,34 @@ export class ComponentEditor {
                 select.value = action.target?.componentId || '';
                 select.disabled = this.readOnly;
                 select.addEventListener('change', () => replaceTarget({ componentId: select.value }));
+                const componentDragId = (event) => this._draggedComponentId
+                    || event.dataTransfer?.getData?.(COMPONENT_DRAG_MIME)
+                    || '';
+                select.addEventListener('dragover', (event) => {
+                    const draggedId = componentDragId(event);
+                    if (!draggedId) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const compatible = candidates.some((candidate) => candidate.id === draggedId);
+                    if (event.dataTransfer) event.dataTransfer.dropEffect = compatible ? 'copy' : 'none';
+                    select.classList.toggle('drop-ready', compatible);
+                });
+                select.addEventListener('dragleave', () => select.classList.remove('drop-ready'));
+                select.addEventListener('drop', (event) => {
+                    const draggedId = componentDragId(event);
+                    if (!draggedId) return;
+                    event.preventDefault();
+                    event.stopPropagation();
+                    select.classList.remove('drop-ready');
+                    if (!candidates.some((candidate) => candidate.id === draggedId)) {
+                        this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                            'That component is not compatible with this action.',
+                            2200
+                        );
+                        return;
+                    }
+                    replaceTarget({ componentId: draggedId });
+                });
                 addRow('Component', select);
                 targetComponent = components.find((candidate) => candidate.id === select.value) || null;
             } else {
