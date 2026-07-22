@@ -15,9 +15,10 @@ const MAX_THREADS_PER_SESSION = 6;
 const MAX_EVENTS_PER_THREAD = 500;
 const MAX_EVENT_BYTES_PER_THREAD = 1024 * 1024;
 const MAX_PROMPT_CHARS = 64 * 1024;
+const MAX_PENDING_ATTACHMENTS = 20;
+const MAX_ATTACHMENT_BYTES_HARD = 25 * 1024 * 1024;
 const SESSION_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
 const DISCONNECT_GRACE_MS = 15_000;
-const APPROVAL_TIMEOUT_MS = 2 * 60 * 1000;
 const SPACE_TOOL_TIMEOUT_MS = 30_000;
 const MAX_SPACE_TOOL_ARGUMENT_BYTES = 16 * 1024;
 const MAX_SPACE_TOOL_RESULT_BYTES = 64 * 1024;
@@ -27,6 +28,37 @@ const REPO_AUTH_PURPOSE = 'grid-ai-dev-repo-v1';
 const BOOTSTRAP_TTL_MS = 30_000;
 const PAIRING_TTL_MS = 10 * 60 * 1000;
 const MAX_BOOTSTRAP_ATTEMPTS = 4;
+
+export const DEFAULT_AI_DEV_LIMITS = Object.freeze({
+    approvalTimeoutSeconds: 120,
+    turnTimeoutMinutes: 0,
+    maxSpaceActionsPerTurn: MAX_SPACE_TOOL_CALLS_PER_TURN,
+    maxAttachmentsPerTurn: 5,
+    maxAttachmentSizeMb: 10
+});
+
+export const AI_DEV_LIMIT_RANGES = Object.freeze({
+    approvalTimeoutSeconds: Object.freeze({ min: 30, max: 600 }),
+    turnTimeoutMinutes: Object.freeze({ min: 0, max: 120 }),
+    maxSpaceActionsPerTurn: Object.freeze({ min: 1, max: 100 }),
+    maxAttachmentsPerTurn: Object.freeze({ min: 1, max: 10 }),
+    maxAttachmentSizeMb: Object.freeze({ min: 1, max: 25 })
+});
+
+function boundedInteger(value, fallback, { min, max }) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return fallback;
+    return Math.max(min, Math.min(max, Math.round(number)));
+}
+
+export function normalizeAiDevLimits(value = {}, fallback = DEFAULT_AI_DEV_LIMITS) {
+    const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    const base = fallback && typeof fallback === 'object' ? fallback : DEFAULT_AI_DEV_LIMITS;
+    return Object.fromEntries(Object.entries(AI_DEV_LIMIT_RANGES).map(([key, range]) => [
+        key,
+        boundedInteger(source[key], base[key] ?? DEFAULT_AI_DEV_LIMITS[key], range)
+    ]));
+}
 
 const APPROVAL_METHODS = new Set([
     'item/commandExecution/requestApproval',
@@ -352,6 +384,24 @@ function looksLikeGridRepository(candidate) {
     }
 }
 
+function safeAttachmentName(value) {
+    const basename = path.basename(String(value || 'attachment'))
+        .replace(/[\u0000-\u001f\u007f]/g, '')
+        .replace(/[^a-zA-Z0-9._() -]/g, '_')
+        .trim()
+        .slice(0, 140);
+    return basename && basename !== '.' && basename !== '..' ? basename : 'attachment';
+}
+
+function publicAttachment(attachment) {
+    return {
+        attachmentId: attachment.id,
+        name: attachment.name,
+        mimeType: attachment.mimeType,
+        size: attachment.size
+    };
+}
+
 export class AgentHost {
     constructor({
         dataDir,
@@ -490,13 +540,13 @@ export class AgentHost {
 
         ws.on('error', () => { /* close handler owns cleanup */ });
         ws.on('message', (raw) => {
-            if (raw.length > 256 * 1024) {
-                ws.close(1009, 'Message is too large');
-                return;
-            }
             let message;
             try { message = JSON.parse(raw.toString('utf8')); } catch {
                 ws.close(1008, 'Malformed AI Dev message');
+                return;
+            }
+            if (raw.length > 256 * 1024 && message?.type !== 'attachment/upload') {
+                ws.close(1009, 'Message is too large');
                 return;
             }
             if (!ws.aiSession) {
@@ -664,13 +714,17 @@ export class AgentHost {
                 createdAt: Date.now(),
                 lastSeenAt: Date.now(),
                 disconnectTimer: null,
-                workspace: null
+                workspace: null,
+                attachments: new Map(),
+                limits: { ...DEFAULT_AI_DEV_LIMITS }
             };
             this.sessions.set(sessionId, session);
         }
 
         clearTimeout(session.disconnectTimer);
         session.disconnectTimer = null;
+        if (!(session.attachments instanceof Map)) session.attachments = new Map();
+        session.limits = normalizeAiDevLimits(session.limits);
         session.sockets.add(ws);
         session.lastSeenAt = Date.now();
         ws.aiSession = session;
@@ -690,6 +744,8 @@ export class AgentHost {
                 ownerPublicKey: session.ownerPublicKey,
                 adapter: this.adapterName,
                 repoAvailable: !!this.repoDir,
+                limits: session.limits,
+                limitRanges: AI_DEV_LIMIT_RANGES,
                 threads: [...session.threads].map((id) => {
                     const thread = this.threads.get(id);
                     return thread ? {
@@ -746,6 +802,16 @@ export class AgentHost {
                 this._result(ws, message.requestId, true, { models: await adapter.listModels() });
                 break;
             }
+            case 'limits/update':
+                session.limits = normalizeAiDevLimits(payload.limits, session.limits);
+                this._result(ws, message.requestId, true, { limits: session.limits });
+                break;
+            case 'attachment/upload':
+                this._result(ws, message.requestId, true, await this._uploadAttachment(session, payload));
+                break;
+            case 'attachment/remove':
+                this._result(ws, message.requestId, true, await this._removeAttachment(session, payload));
+                break;
             case 'thread/start':
                 this._result(ws, message.requestId, true, await this._startThread(session, payload, ws));
                 break;
@@ -819,6 +885,71 @@ export class AgentHost {
         }
     }
 
+    async _uploadAttachment(session, payload) {
+        if (!(session.attachments instanceof Map)) session.attachments = new Map();
+        session.limits = normalizeAiDevLimits(session.limits);
+        if (session.attachments.size >= MAX_PENDING_ATTACHMENTS) {
+            throw new Error('Remove or send pending AI Dev attachments before adding more');
+        }
+        const encoded = typeof payload.data === 'string' ? payload.data : null;
+        if (encoded == null || !/^[a-zA-Z0-9+/]*={0,2}$/.test(encoded)) {
+            throw new Error('The dropped file payload is invalid');
+        }
+        const estimatedBytes = Math.floor(encoded.length * 3 / 4);
+        const configuredBytes = session.limits.maxAttachmentSizeMb * 1024 * 1024;
+        const allowedBytes = Math.min(configuredBytes, MAX_ATTACHMENT_BYTES_HARD);
+        if (estimatedBytes > allowedBytes + 2) {
+            throw new Error(`Dropped files are limited to ${session.limits.maxAttachmentSizeMb} MB each`);
+        }
+        const bytes = Buffer.from(encoded, 'base64');
+        const declaredSize = Number(payload.size);
+        if (bytes.length > allowedBytes || bytes.toString('base64') !== encoded ||
+            !Number.isSafeInteger(declaredSize) || declaredSize !== bytes.length) {
+            throw new Error(`Dropped files are limited to ${session.limits.maxAttachmentSizeMb} MB each`);
+        }
+        const name = safeAttachmentName(payload.name);
+        const mimeType = typeof payload.mimeType === 'string'
+            ? boundedText(payload.mimeType.trim().toLowerCase(), 200)
+            : '';
+        const workspace = this._ensureWorkspace(session);
+        const imports = path.join(workspace, 'imports');
+        fs.mkdirSync(imports, { recursive: true, mode: 0o700 });
+        const id = crypto.randomUUID();
+        const filename = path.join(imports, `${Date.now()}-${id.slice(0, 8)}-${name}`);
+        fs.writeFileSync(filename, bytes, { flag: 'wx', mode: 0o600 });
+        const attachment = { id, name, mimeType, size: bytes.length, path: filename };
+        session.attachments.set(id, attachment);
+        return publicAttachment(attachment);
+    }
+
+    async _removeAttachment(session, payload) {
+        const id = typeof payload.attachmentId === 'string' ? payload.attachmentId : '';
+        const attachment = session.attachments?.get(id);
+        if (!attachment) return { removed: false };
+        session.attachments.delete(id);
+        try { fs.unlinkSync(attachment.path); } catch (error) {
+            if (error?.code !== 'ENOENT') throw error;
+        }
+        return { removed: true };
+    }
+
+    _takeTurnAttachments(session, payload) {
+        const ids = Array.isArray(payload.attachmentIds)
+            ? payload.attachmentIds.filter((id) => typeof id === 'string')
+            : [];
+        session.limits = normalizeAiDevLimits(session.limits);
+        if (ids.length > session.limits.maxAttachmentsPerTurn) {
+            throw new Error(`A turn can include at most ${session.limits.maxAttachmentsPerTurn} attachments`);
+        }
+        if (new Set(ids).size !== ids.length) throw new Error('Duplicate AI Dev attachment');
+        const attachments = ids.map((id) => session.attachments?.get(id));
+        if (attachments.some((attachment) => !attachment)) {
+            throw new Error('One of the dropped files is no longer available');
+        }
+        for (const attachment of attachments) session.attachments.delete(attachment.id);
+        return attachments;
+    }
+
     async _startThread(session, payload, controllerSocket = null) {
         if (session.threads.size + (session.pendingThreadStarts || 0) >= MAX_THREADS_PER_SESSION) {
             throw new Error('Close an AI Dev thread before starting another');
@@ -831,11 +962,14 @@ export class AgentHost {
             }
             if (mode === 'repo') await this._consumeRepoAuthorization(session, payload.repoProof);
             const cwd = mode === 'repo' ? this.repoDir : this._ensureWorkspace(session);
+            const attachmentRoot = this._ensureWorkspace(session);
+            const runtimeWorkspaceRoots = [...new Set([cwd, attachmentRoot])];
             const adapter = await this._getAdapter();
             const started = await adapter.startThread({
                 cwd,
                 model: typeof payload.model === 'string' ? payload.model : null,
-                mode
+                mode,
+                runtimeWorkspaceRoots
             });
             if (!started?.threadId) throw new Error('Codex did not return a thread id');
             const thread = {
@@ -843,6 +977,7 @@ export class AgentHost {
                 sessionId: session.id,
                 mode,
                 cwd,
+                runtimeWorkspaceRoots,
                 model: started.model || null,
                 effort: started.effort || null,
                 activeTurnId: null,
@@ -853,6 +988,7 @@ export class AgentHost {
                 spaceToolCallsByTurn: new Map(),
                 events: [],
                 eventBytes: 0,
+                turnTimeout: null,
                 createdAt: Date.now()
             };
             this.threads.set(thread.id, thread);
@@ -870,6 +1006,7 @@ export class AgentHost {
 
     async _closeThread(session, payload) {
         const thread = this._ownedThread(session, payload.threadId);
+        this._clearTurnTimeout(thread);
         if (thread.activeTurnId) {
             const adapter = await this._getAdapter();
             await adapter.interruptTurn(thread.id, thread.activeTurnId);
@@ -891,12 +1028,17 @@ export class AgentHost {
         const prompt = typeof payload.prompt === 'string' ? payload.prompt.trim() : '';
         if (!prompt) throw new Error('Enter a prompt for Codex');
         if (prompt.length > MAX_PROMPT_CHARS) throw new Error('Prompt is too large');
+        const attachments = this._takeTurnAttachments(session, payload);
         // The Grid window that starts a turn owns its world-action callbacks.
         // This safely recovers a thread after its original window disconnects,
         // even when other same-profile windows remain connected, without ever
         // broadcasting a tool request across tabs.
         if (controllerSocket) thread.controllerSocket = controllerSocket;
-        this._appendEvent(thread, { kind: 'user-message', text: prompt });
+        this._appendEvent(thread, {
+            kind: 'user-message',
+            text: prompt,
+            attachments: attachments.map(publicAttachment)
+        });
         thread.turnStarting = true;
         thread.completedUnknownTurnWhileStarting = false;
         try {
@@ -907,7 +1049,9 @@ export class AgentHost {
                 cwd: thread.cwd,
                 mode: thread.mode,
                 model: typeof payload.model === 'string' ? payload.model : thread.model,
-                effort: typeof payload.effort === 'string' ? payload.effort : null
+                effort: typeof payload.effort === 'string' ? payload.effort : null,
+                attachments,
+                runtimeWorkspaceRoots: thread.runtimeWorkspaceRoots || [thread.cwd]
             });
             if (!started?.turnId) throw new Error('Codex did not return a turn id');
 
@@ -916,8 +1060,17 @@ export class AgentHost {
             // do not resurrect it as active after that completion was handled.
             const alreadyCompleted = thread.completedTurnIds.has(started.turnId) ||
                 thread.completedUnknownTurnWhileStarting;
-            if (!alreadyCompleted) thread.activeTurnId = started.turnId;
+            if (!alreadyCompleted) {
+                thread.activeTurnId = started.turnId;
+                this._scheduleTurnTimeout(thread, started.turnId, session.limits);
+            }
             return { threadId: thread.id, turnId: started.turnId, status: started.status };
+        } catch (error) {
+            if (!(session.attachments instanceof Map)) session.attachments = new Map();
+            for (const attachment of attachments) {
+                if (fs.existsSync(attachment.path)) session.attachments.set(attachment.id, attachment);
+            }
+            throw error;
         } finally {
             thread.turnStarting = false;
             thread.completedUnknownTurnWhileStarting = false;
@@ -928,9 +1081,40 @@ export class AgentHost {
         const thread = this._ownedThread(session, payload.threadId);
         const turnId = payload.turnId || thread.activeTurnId;
         if (!turnId) throw new Error('No active turn to stop');
+        this._clearTurnTimeout(thread);
         this._clearThreadSpaceTools(thread.id, 'The user stopped the Codex turn');
         const adapter = await this._getAdapter();
         return await adapter.interruptTurn(thread.id, turnId);
+    }
+
+    _scheduleTurnTimeout(thread, turnId, limits) {
+        this._clearTurnTimeout(thread);
+        const minutes = normalizeAiDevLimits(limits).turnTimeoutMinutes;
+        if (!minutes) return;
+        thread.turnTimeout = setTimeout(() => {
+            thread.turnTimeout = null;
+            if (thread.activeTurnId !== turnId) return;
+            this._appendEvent(thread, {
+                kind: 'turn-limit-reached',
+                turnId,
+                reason: `Turn stopped after the configured ${minutes} minute limit`
+            });
+            void this.adapter?.interruptTurn?.(thread.id, turnId).catch((error) => {
+                this._appendEvent(thread, {
+                    kind: 'turn-completed',
+                    turnId,
+                    status: 'failed',
+                    error: boundedText(error?.message || 'Codex could not be stopped', 2_000)
+                });
+            });
+        }, minutes * 60 * 1000);
+        thread.turnTimeout.unref?.();
+    }
+
+    _clearTurnTimeout(thread) {
+        if (!thread?.turnTimeout) return;
+        clearTimeout(thread.turnTimeout);
+        thread.turnTimeout = null;
     }
 
     async _respondApproval(session, payload) {
@@ -1120,6 +1304,7 @@ export class AgentHost {
         if (!thread) return;
         if (event.kind === 'turn-started' && event.turnId) thread.activeTurnId = event.turnId;
         if (event.kind === 'turn-completed' && (!event.turnId || thread.activeTurnId === event.turnId)) {
+            this._clearTurnTimeout(thread);
             thread.activeTurnId = null;
             this._clearThreadApprovals(thread.id, 'cancel');
             this._clearThreadSpaceTools(thread.id, 'The Codex turn ended before Grid completed the action');
@@ -1199,7 +1384,7 @@ export class AgentHost {
             this.pendingApprovals.delete(publicId);
             this._denyUpstreamRequest(request);
             this._appendEvent(thread, { kind: 'approval-expired', requestId: publicId });
-        }, APPROVAL_TIMEOUT_MS);
+        }, normalizeAiDevLimits(session.limits).approvalTimeoutSeconds * 1000);
         pending.timer.unref?.();
         this.pendingApprovals.set(publicId, pending);
         if (asksForExpandedAuthority && pending.availableDecisions) {
@@ -1287,9 +1472,10 @@ export class AgentHost {
         }
         const turnId = request.params?.turnId || thread.activeTurnId || 'unknown';
         const used = thread.spaceToolCallsByTurn?.get(turnId) || 0;
-        if (used >= MAX_SPACE_TOOL_CALLS_PER_TURN) {
+        const maxActions = normalizeAiDevLimits(session.limits).maxSpaceActionsPerTurn;
+        if (used >= maxActions) {
             this._respondSpaceToolUpstream(request.id, false, {
-                error: 'Grid stopped this turn after too many world actions'
+                error: `Grid stopped this turn after ${maxActions} world actions`
             });
             return;
         }
@@ -1371,9 +1557,10 @@ export class AgentHost {
             timer: null
         };
         const requestedTimeout = Number(request.params?.autoResolutionMs);
+        const approvalTimeoutMs = normalizeAiDevLimits(session.limits).approvalTimeoutSeconds * 1000;
         const timeoutMs = Number.isSafeInteger(requestedTimeout) && requestedTimeout >= 1_000
-            ? Math.min(APPROVAL_TIMEOUT_MS, requestedTimeout)
-            : APPROVAL_TIMEOUT_MS;
+            ? Math.min(approvalTimeoutMs, requestedTimeout)
+            : approvalTimeoutMs;
         pending.timer = setTimeout(() => {
             if (!this.pendingApprovals.has(publicId)) return;
             this.pendingApprovals.delete(publicId);
@@ -1501,11 +1688,16 @@ export class AgentHost {
     _removeSession(session) {
         clearTimeout(session.disconnectTimer);
         for (const threadId of session.threads) {
+            this._clearTurnTimeout(this.threads.get(threadId));
             this._clearThreadApprovals(threadId, 'cancel');
             this._clearThreadSpaceTools(threadId, 'The Grid session ended');
             this.threads.delete(threadId);
             void this.adapter?.closeThread?.(threadId).catch(() => {});
         }
+        for (const attachment of session.attachments?.values?.() || []) {
+            try { fs.unlinkSync(attachment.path); } catch { /* best-effort cleanup of unsent copies */ }
+        }
+        session.attachments?.clear?.();
         session.threads.clear();
         this.sessions.delete(session.id);
     }
@@ -1562,6 +1754,7 @@ export class AgentHost {
                 [...this.threads.keys()].map((threadId) => this.adapter.closeThread(threadId))
             );
         }
+        for (const thread of this.threads.values()) this._clearTurnTimeout(thread);
         this.threads.clear();
         await this.adapter?.stop?.();
     }
@@ -1569,7 +1762,9 @@ export class AgentHost {
 
 export function createAgentHost(options) {
     const host = new AgentHost(options);
-    const wss = new WebSocketServer({ noServer: true, maxPayload: 256 * 1024 });
+    // Base64 expands the largest allowed 25 MB attachment to about 34 MB.
+    // The host validates the decoded size again before retaining any bytes.
+    const wss = new WebSocketServer({ noServer: true, maxPayload: 36 * 1024 * 1024 });
     wss.on('connection', (ws) => host.attachSocket(ws));
     host.wss = wss;
 

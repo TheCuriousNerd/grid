@@ -47,6 +47,12 @@ Then type normally. Enter sends; Shift+Enter adds a line. Transport events such
 as turn start/completion are not shown as messages. Commands and file activity
 stay in an optional collapsed Activity row.
 
+Drop files anywhere on the DEV window or use **+ File** beside the composer.
+Grid copies each bounded attachment into the paired profile's private AI Dev
+workspace. Source/doc files are passed to Codex as workspace mentions and
+images use the app-server's local-image input; raw local paths never enter the
+renderer or shared world state.
+
 Examples of things you can ask:
 
 - “Look around this space and tell me what you see.”
@@ -67,7 +73,14 @@ less-frequent controls:
 
 - **Workspace** selects the isolated sandbox or the Grid repository.
 - **Model** and **Reasoning** choose supported Codex settings.
+- **Safety limits** controls approval wait time, optional turn time, world
+  actions per turn, files per turn, and per-file size. Values are profile-local
+  preferences and remain bounded by server hard ceilings.
 - **Close current thread** releases the ephemeral app-server thread.
+
+Approval requests now open a blocking card over the DEV conversation and also
+remain in the transcript. **Review later** dismisses only the popup; the request
+stays visible until it is answered or expires.
 
 The sandbox is the default. Each paired profile gets a stable server-owned
 directory under:

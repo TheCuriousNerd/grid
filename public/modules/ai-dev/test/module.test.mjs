@@ -17,6 +17,7 @@ import aiDev, {
     ensureAiDevEmbodimentComponents,
     manifest,
     parseMessageBlocks,
+    pendingApprovalEvents,
     projectTranscriptEvents,
     resolveAgentWebSocketURL
 } from '../index.js';
@@ -65,6 +66,8 @@ test('AI Dev embodiment components link an interact trigger to the custom launch
     ]);
     const launcher = components[1];
     const trigger = components[2];
+    assert.equal(components[0].properties.backgroundOpacity, 0);
+    assert.equal(components[0].properties.offsetY, 0.85);
     assert.equal(trigger.properties.event, 'interact');
     assert.equal(trigger.properties.prompt, 'Open DEV window');
     assert.equal(trigger.properties.audience, 'owner');
@@ -83,8 +86,12 @@ test('AI Dev embodiment components link an interact trigger to the custom launch
     assert.equal(ensureAiDevEmbodimentComponents(entity, () => 'unexpected-id'), false);
     assert.equal(entity.data.components.length, 3, 'reloads do not duplicate launcher records');
 
+    components[0].properties.backgroundOpacity = 0.78;
+    components[0].properties.offsetY = 1.1;
     delete trigger.properties.audience;
     assert.equal(ensureAiDevEmbodimentComponents(entity, () => 'unexpected-id'), true);
+    assert.equal(components[0].properties.backgroundOpacity, 0);
+    assert.equal(components[0].properties.offsetY, 0.85);
     assert.equal(trigger.properties.audience, 'owner',
         'existing capsules migrate to the owner-only interaction audience');
     assert.equal(entity.data.components.length, 3);
@@ -399,14 +406,87 @@ test('AI Dev registers an owned command and rejects foreign private-window adopt
     assert.ok(disposables.length >= 4);
 });
 
-test('AI Dev managed windows request private 3D placement', () => {
+test('AI Dev managed windows request private 3D placement and dispose their view', async () => {
+    let disposedView = null;
     const instance = Object.assign({}, aiDev, {
         views: new Set(),
-        _buildView: () => ({ root: {} })
+        _buildView: () => ({ root: {} }),
+        _disposeView: async (view) => { disposedView = view; }
     });
     const options = instance._buildWindowOptions({});
     assert.equal(options.privatePlacement, true);
     assert.equal(options.title, 'Codex');
+    options.onDispose();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(disposedView.root, options.content);
+});
+
+test('AI Dev disposes unsent attachments and waits for in-flight uploads', async () => {
+    let finishUpload;
+    const removals = [];
+    const view = {
+        attachments: [{ attachmentId: 'already-uploaded' }],
+        uploadingFiles: 0,
+        fileTasks: new Set(),
+        disposed: false,
+        disposePromise: null
+    };
+    const instance = Object.assign({}, aiDev, {
+        busy: false,
+        disposed: false,
+        limits: { maxAttachmentsPerTurn: 5, maxAttachmentSizeMb: 10 },
+        views: new Set([view]),
+        viewDisposals: new Set(),
+        _renderView() {},
+        _notify() {},
+        async _request(type, payload) {
+            if (type === 'attachment/upload') {
+                return await new Promise((resolve) => { finishUpload = resolve; });
+            }
+            if (type === 'attachment/remove') removals.push(payload.attachmentId);
+            return {};
+        }
+    });
+    instance._queueFiles(view, [{
+        name: 'pending.txt',
+        type: 'text/plain',
+        size: 7,
+        async arrayBuffer() { return new TextEncoder().encode('pending').buffer; }
+    }]);
+    await new Promise((resolve) => setImmediate(resolve));
+    const disposal = instance._disposeView(view);
+    finishUpload({ attachmentId: 'upload-in-flight' });
+    await disposal;
+
+    assert.equal(view.disposed, true);
+    assert.equal(instance.views.size, 0);
+    assert.deepEqual(view.attachments, []);
+    assert.deepEqual(removals.sort(), ['already-uploaded', 'upload-in-flight']);
+});
+
+test('AI Dev unload cleans pending view attachments before closing its socket', async () => {
+    const order = [];
+    const view = {
+        attachments: [{ attachmentId: 'pending-on-reload' }],
+        fileTasks: new Set(),
+        disposed: false,
+        disposePromise: null
+    };
+    const instance = Object.assign({}, aiDev, {
+        disposed: false,
+        views: new Set([view]),
+        viewDisposals: new Set(),
+        embodimentId: 'dev-capsule',
+        async _request(type, payload) {
+            order.push(`${type}:${payload.attachmentId}`);
+            return {};
+        },
+        _closeSocket() { order.push('socket:close'); }
+    });
+
+    const state = await instance.onUnload({}, { reloading: true });
+    assert.deepEqual(order, ['attachment/remove:pending-on-reload', 'socket:close']);
+    assert.deepEqual(state, { embodimentId: 'dev-capsule' });
 });
 
 test('AI Dev projects lifecycle and tool events into a clean conversation', () => {
@@ -451,6 +531,37 @@ test('AI Dev keeps only unresolved interactions in the transcript', () => {
     assert.deepEqual(items.map((item) => item.type), ['question', 'error']);
     assert.equal(items[0].event.requestId, 'question-1');
     assert.match(items[1].text, /allowed workspace/);
+});
+
+test('AI Dev finds unresolved approvals across threads for the blocking popup', () => {
+    const events = new Map([
+        ['thread-a', [
+            { kind: 'approval-requested', requestId: 'old', sequence: 2 },
+            { kind: 'approval-resolved', requestId: 'old', sequence: 3 }
+        ]],
+        ['thread-b', [
+            { kind: 'approval-requested', requestId: 'pending-2', sequence: 8 },
+            { kind: 'approval-requested', requestId: 'pending-1', sequence: 6 }
+        ]]
+    ]);
+
+    assert.deepEqual(
+        pendingApprovalEvents(events).map((event) => event.requestId),
+        ['pending-1', 'pending-2']
+    );
+});
+
+test('AI Dev preserves safe attachment metadata on user transcript messages', () => {
+    const [item] = projectTranscriptEvents([{
+        kind: 'user-message',
+        text: 'Review this',
+        attachments: [{ attachmentId: 'a1', name: 'notes.txt', size: 12 }]
+    }]);
+
+    assert.equal(item.type, 'message');
+    assert.deepEqual(item.attachments, [
+        { attachmentId: 'a1', name: 'notes.txt', size: 12 }
+    ]);
 });
 
 test('AI Dev hides successful completion and surfaces turn failures', () => {
