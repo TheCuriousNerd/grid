@@ -555,14 +555,21 @@ the source's fade-in; a later shared play edge still applies the authored fade.
 
 ### Space Lighting
 
-The `space-lighting` component configures one space's hemisphere fill and
-directional key light. New attachments use the exact colors, intensities, and
-key position that legacy spaces receive without a component, so attaching it
-does not unexpectedly change the world's appearance. The schema exposes sky,
-ground, and key colors; fill and key intensities; and the key light's XYZ
-position. It is space-only and single-instance. Shadows and object-owned
-lights remain outside this component; attach `light` components to objects for
-those local sources.
+The `space-lighting` component is the space's world-lighting panel. Its ambient
+sky and ground colors provide orientation-aware fill, while its directional sun
+illuminates the whole space from one authorable yaw/pitch direction. Ambient
+intensity, sun intensity, and exposure use linked sliders with live preview;
+color fields also preview while the native picker is being dragged. Lowering
+ambient intensity makes the sun tint and shadows more pronounced. The sun can
+be disabled without losing its authored color, intensity, or direction.
+
+New attachments preserve the exact lighting direction and appearance that
+legacy spaces receive without a component. Version 1 components are migrated
+from the former key-light XYZ position into an equivalent normalized sun-ray
+direction, so existing spaces do not rotate their lighting. The component also
+controls tone mapping, sun shadows, the ground shadow catcher, and distance
+fog. It is space-only and single-instance. Attach `light` components to objects
+for local point, spot, or additional directional sources.
 
 `core.scene` owns the actual lights and publishes token-guarded apply/reset
 operations. Each component runtime uses an opaque owner identity, so cleanup
@@ -1459,8 +1466,8 @@ Trusted behavior types use `components.api.registerBehavior(definition,
 
 ## Current limitations and next steps
 
-- Space Lighting intentionally controls only the hemisphere fill and directional
-  key. Object Light exposes point, spot, and directional lights plus bounded
+- Space Lighting controls ambient world fill and one global directional sun.
+  Object Light exposes point, spot, and additional directional lights plus bounded
   shadow-map size and bias controls, but area lights, cookies, temperature/IES,
   volumetrics, light layers/probes, cascades, and renderer-wide budgets remain.
 - Space Skybox supports browser-decodable still/animated equirectangular images,

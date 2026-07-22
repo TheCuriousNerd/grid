@@ -474,6 +474,8 @@ const BUILT_IN_HELP_PAGES = [
             Grid &amp; Floor can independently show or hide the lines, recolor ordinary and center lines, add a
             solid underlay, resize or retile the footprint, switch it between square and circle, or tile an image
             beneath the lines (or use the image by itself). Space Skybox accepts animated images and videos.
+            Space Lighting provides ambient sky/ground fill, a global directional sun with yaw and pitch,
+            sun and ambient intensity, exposure, shadows, and fog; its main lighting sliders and colors preview live.
             Directional, emitting, and volume components can show non-selectable authoring gizmos, and component
             color controls include alpha, as do ordinary object and avatar color pickers. Visitors can inspect these settings; an administrator or owner is
             required to change them, and Plaza-wide components are currently read-only.</p>

@@ -265,6 +265,24 @@ test('scene lighting normalization accepts safe inputs and contains invalid valu
         directionalPosition: { x: 3.5, y: 14, z: 10000 }
     });
 
+    const overheadSun = normalizeSceneLighting({
+        directionalDirection: { x: 0, y: -1, z: 0 }
+    });
+    assert.ok(Math.abs(overheadSun.directionalPosition.x) < 1e-9);
+    assert.ok(Math.abs(overheadSun.directionalPosition.z) < 1e-9);
+    assert.ok(Math.abs(
+        overheadSun.directionalPosition.y - Math.hypot(8, 14, 6)
+    ) < 1e-9, 'sun direction is converted to a fixed-distance directional-light position');
+    const zeroDirection = normalizeSceneLighting({
+        directionalDirection: { x: 0, y: 0, z: 0 }
+    }).directionalPosition;
+    assert.ok(new THREE.Vector3(
+        zeroDirection.x,
+        zeroDirection.y,
+        zeroDirection.z
+    ).distanceTo(new THREE.Vector3(8, 14, 6)) < 1e-9,
+    'a zero sun direction safely restores the legacy direction');
+
     assert.deepEqual(normalizeSceneGrid({
         showGrid: false,
         centerLineColor: '#abc',
@@ -312,11 +330,13 @@ test('lighting ownership prevents stale cleanup from resetting a newer runtime',
         hemisphereIntensity: 2,
         directionalColor: '#778899',
         directionalIntensity: 3,
-        directionalPosition: { x: 4, y: 5, z: 6 }
+        directionalDirection: { x: 1, y: 0, z: 0 }
     }), true);
     assert.equal(SceneModule.api.resetLighting.call(scene, oldOwner), false);
     assert.equal(colorHex(scene.hemisphereLight.color), '#445566');
-    assert.deepEqual(scene.directionalLight.position.toArray(), [4, 5, 6]);
+    assert.ok(Math.abs(scene.directionalLight.position.x + Math.hypot(8, 14, 6)) < 1e-9);
+    assert.ok(Math.abs(scene.directionalLight.position.y) < 1e-9);
+    assert.ok(Math.abs(scene.directionalLight.position.z) < 1e-9);
 
     assert.equal(SceneModule.api.resetLighting.call(scene, newOwner), true);
     assert.equal(colorHex(scene.hemisphereLight.color),
