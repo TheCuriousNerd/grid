@@ -1288,8 +1288,8 @@ export class CyberdeckWindow {
         camHint.textContent = 'Third person keeps your avatar at your player position. Scroll over ' +
             'the world to move the camera closer or farther away, including smooth first-person ' +
             'handoffs at the near limit; scroll back to pull out into third person. Hold Ctrl while ' +
-            'scrolling to raise or lower it. Position X and Y are measured from the active viewing ' +
-            'origin (disc center in Fly Mode, eye height in Walk Mode); their reset value is 0. ' +
+            'scrolling to raise or lower it. Position X and Y are measured from the avatar disc ' +
+            'center in both Fly and Walk Mode; their reset value is 0. ' +
             'Walk Mode adds gravity: press your Jump/Fly Up key once to jump, or double-press ' +
             'it to switch between Walk and Fly (Space by default). FOV changes how wide the ' +
             'world appears in both camera modes.';
