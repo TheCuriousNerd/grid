@@ -6,10 +6,13 @@ import sceneModule, {
     DEFAULT_WALK_EYE_HEIGHT,
     computeWalkCeilingY,
     computeWalkGroundY,
+    getFirstPersonCameraHeight,
     normalizeWalkCollider,
     resolveWalkHorizontalMovement,
     walkColliderPhysicsDescriptor
 } from '../src/modules/core/scene/index.js';
+
+const WALK_CAMERA_HEIGHT = getFirstPersonCameraHeight(true);
 import {
     ColliderWalkableComponentRuntime,
     computeObjectWalkCollider,
@@ -185,16 +188,16 @@ test('walk vertical integration lands on authored platforms and steps down to th
         walkMode: true,
         walkGrounded: false,
         walkVerticalVelocity: -5,
-        camera: { position: new THREE.Vector3(0, 4, 0) },
+        camera: { position: new THREE.Vector3(0, 2.3 + WALK_CAMERA_HEIGHT, 0) },
         walkColliders: new Map([['platform', platform]]),
         _getWalkGroundY: sceneModule._getWalkGroundY
     };
     sceneModule._updateWalkVertical.call(scene, 0.1);
     assert.equal(scene.walkGrounded, true);
     assert.equal(scene.walkVerticalVelocity, 0);
-    assert.equal(scene.camera.position.y, 2 + DEFAULT_WALK_EYE_HEIGHT);
+    assert.equal(scene.camera.position.y, 2 + WALK_CAMERA_HEIGHT);
 
-    scene.camera.position.set(3, 2 + DEFAULT_WALK_EYE_HEIGHT, 0);
+    scene.camera.position.set(3, 2 + WALK_CAMERA_HEIGHT, 0);
     scene.walkGrounded = true;
     sceneModule._updateWalkVertical.call(scene, 0.1);
     assert.equal(scene.walkGrounded, false, 'a drop larger than the step height starts a fall');
@@ -223,19 +226,20 @@ test('solid ceilings stop jumps while non-solid walkable surfaces remain one-way
         walkMode: true,
         walkGrounded: false,
         walkVerticalVelocity: 5.5,
-        camera: { position: new THREE.Vector3(0, DEFAULT_WALK_EYE_HEIGHT, 0) },
+        camera: { position: new THREE.Vector3(0, WALK_CAMERA_HEIGHT, 0) },
         walkColliders: new Map([['slab', collider]])
     });
     const blocked = makeScene(solidSlab);
     sceneModule._updateWalkVertical.call(blocked, 0.1);
-    assert.ok(Math.abs(blocked.camera.position.y - 2) < 1e-9,
+    const cameraAtCeiling = 2 - DEFAULT_WALK_EYE_HEIGHT + WALK_CAMERA_HEIGHT;
+    assert.ok(Math.abs(blocked.camera.position.y - cameraAtCeiling) < 1e-9,
         'the player head stops at the solid underside');
     assert.equal(blocked.walkVerticalVelocity, 0);
     assert.equal(blocked.walkGrounded, false);
 
     const passedThrough = makeScene(oneWaySlab);
     sceneModule._updateWalkVertical.call(passedThrough, 0.1);
-    assert.ok(passedThrough.camera.position.y > 2,
+    assert.ok(passedThrough.camera.position.y > cameraAtCeiling,
         'a walkable-only surface does not become an unintended ceiling');
     assert.ok(passedThrough.walkVerticalVelocity > 0);
 });
