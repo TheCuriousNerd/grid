@@ -526,6 +526,7 @@ export class ComponentEditor {
             .ce-color { box-sizing:border-box;width:100%;height:32px;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:#111827;padding:3px;cursor:pointer; }
             .ce-color:disabled { opacity:.45;cursor:not-allowed; }
             .ce-color-control { display:grid;grid-template-columns:minmax(56px,.65fr) auto minmax(70px,1fr) 50px;gap:5px;align-items:center;min-width:0; }
+            .ce-color-control.no-alpha { grid-template-columns:1fr; }
             .ce-alpha-label { color:#94a3b8;font-size:11px; }
             .ce-alpha-range { width:100%;accent-color:#818cf8; }
             .ce-alpha-number { box-sizing:border-box;width:100%;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:#111827;color:#f8fafc;padding:6px 4px;font:inherit;text-align:right; }
@@ -1328,7 +1329,9 @@ export class ComponentEditor {
         } else if (type === 'color') {
             control = this._buildColorControl(
                 value,
-                (nextValue) => this._setProperty(component, key, nextValue)
+                (nextValue) => this._previewProperty(component, key, nextValue, { final: true }),
+                (nextValue) => this._previewProperty(component, key, nextValue),
+                { alpha: schema.alpha !== false }
             );
         } else if (type === 'range-number') {
             control = this._buildRangeNumberControl(
@@ -2028,7 +2031,12 @@ export class ComponentEditor {
             return readOnly ? this._disableSchemaControl(control) : control;
         }
         if (type === 'color') {
-            const control = this._buildColorControl(current, emit);
+            const control = this._buildColorControl(
+                current,
+                emit,
+                null,
+                { alpha: schema.alpha !== false }
+            );
             return readOnly ? this._disableSchemaControl(control) : control;
         }
         if (type === 'curve') {
@@ -2481,10 +2489,10 @@ export class ComponentEditor {
         return container;
     }
 
-    _buildColorControl(value, onChange) {
+    _buildColorControl(value, onChange, onInput = null, { alpha = true } = {}) {
         const color = splitSerializedColor(value, '#000000');
         const container = document.createElement('span');
-        container.className = 'ce-color-control';
+        container.className = `ce-color-control${alpha ? '' : ' no-alpha'}`;
         const picker = document.createElement('input');
         picker.type = 'color';
         picker.className = 'ce-color';
@@ -2514,60 +2522,74 @@ export class ComponentEditor {
         alphaNumber.disabled = this.readOnly;
         alphaNumber.setAttribute('aria-label', 'Color alpha percent');
         alphaNumber.title = 'Alpha %';
-        const emit = () => {
+        const colorValue = () => {
+            if (!alpha) return picker.value;
             const percent = Math.min(100, Math.max(0, Number(alphaNumber.value) || 0));
-            onChange(serializeColor(picker.value, percent / 100));
+            return serializeColor(picker.value, percent / 100);
         };
-        picker.addEventListener('change', emit);
-        alphaRange.addEventListener('input', () => { alphaNumber.value = alphaRange.value; });
+        picker.addEventListener('input', () => onInput?.(colorValue()));
+        picker.addEventListener('change', () => onChange(colorValue()));
+        alphaRange.addEventListener('input', () => {
+            alphaNumber.value = alphaRange.value;
+            onInput?.(colorValue());
+        });
         alphaRange.addEventListener('change', () => {
             alphaNumber.value = alphaRange.value;
-            emit();
+            onChange(colorValue());
         });
         alphaNumber.addEventListener('input', () => {
             const numeric = Math.min(100, Math.max(0, Number(alphaNumber.value) || 0));
             alphaRange.value = String(numeric);
+            onInput?.(colorValue());
         });
         alphaNumber.addEventListener('change', () => {
             const numeric = Math.min(100, Math.max(0, Number(alphaNumber.value) || 0));
             alphaNumber.value = String(numeric);
             alphaRange.value = String(numeric);
-            emit();
+            onChange(colorValue());
         });
-        container.append(picker, alphaLabel, alphaRange, alphaNumber);
+        if (alpha) container.append(picker, alphaLabel, alphaRange, alphaNumber);
+        else container.appendChild(picker);
         return container;
     }
 
     _buildRangeNumberControl(value, schema, onChange, onInput = null) {
         const container = document.createElement('span');
         container.className = 'ce-range-number';
+        const authoredMin = Number(schema.min ?? 0);
+        const authoredMax = Number(schema.max ?? 100);
+        const sliderMin = Number(schema.sliderMin ?? authoredMin);
+        const sliderMax = Number(schema.sliderMax ?? authoredMax);
         const range = document.createElement('input');
         range.type = 'range';
-        range.min = String(schema.min ?? 0);
-        range.max = String(schema.max ?? 100);
+        range.min = String(Math.max(authoredMin, Math.min(authoredMax, sliderMin)));
+        range.max = String(Math.max(Number(range.min), Math.min(authoredMax, sliderMax)));
         range.step = String(schema.step ?? (schema.type === 'integer' ? 1 : 0.1));
-        range.value = Number.isFinite(Number(value)) ? String(value) : range.min;
+        const initial = Number.isFinite(Number(value))
+            ? Math.min(authoredMax, Math.max(authoredMin, Number(value)))
+            : authoredMin;
+        range.value = String(Math.min(Number(range.max), Math.max(Number(range.min), initial)));
         range.disabled = this.readOnly;
         range.setAttribute('aria-label', `${schema.label || 'Value'} slider`);
         const number = document.createElement('input');
         number.type = 'number';
         number.className = 'ce-input';
-        number.min = range.min;
-        number.max = range.max;
+        number.min = String(authoredMin);
+        number.max = String(authoredMax);
         number.step = range.step;
-        number.value = range.value;
+        number.value = String(initial);
         number.disabled = this.readOnly;
         number.setAttribute('aria-label', `${schema.label || 'Value'} number`);
         const normalize = (raw) => {
             const numeric = Number(raw);
             if (!Number.isFinite(numeric)) return null;
-            const bounded = Math.min(Number(range.max), Math.max(Number(range.min), numeric));
+            const bounded = Math.min(authoredMax, Math.max(authoredMin, numeric));
             return schema.type === 'integer' ? Math.round(bounded) : bounded;
         };
         const emit = (raw) => {
             const next = normalize(raw);
             if (next === null) return;
-            range.value = String(next);
+            range.value = String(Math.min(Number(range.max), Math.max(Number(range.min), next)));
             number.value = String(next);
             onChange(next);
         };
@@ -2579,7 +2601,9 @@ export class ComponentEditor {
         range.addEventListener('change', () => emit(range.value));
         number.addEventListener('input', () => {
             const next = normalize(number.value);
-            if (next !== null) range.value = String(next);
+            if (next !== null) {
+                range.value = String(Math.min(Number(range.max), Math.max(Number(range.min), next)));
+            }
         });
         number.addEventListener('change', () => emit(number.value));
         container.append(range, number);
@@ -4384,7 +4408,12 @@ export class ComponentEditor {
             control.checked = value === true;
             control.addEventListener('change', () => onChange(control.checked));
         } else if (type === 'color') {
-            return this._buildColorControl(value, onChange);
+            return this._buildColorControl(
+                value,
+                onChange,
+                null,
+                { alpha: schema.alpha !== false }
+            );
         } else if (type === 'range-number') {
             return this._buildRangeNumberControl(value, schema, onChange);
         } else if (type === 'number' || type === 'integer' || type === 'direction3d') {
