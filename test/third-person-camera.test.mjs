@@ -7,6 +7,7 @@ import SceneModule, {
     CAMERA_MODE_TRANSITION_DURATION,
     DEFAULT_THIRD_PERSON_POSITION_OFFSET,
     DEFAULT_THIRD_PERSON_ROTATION_OFFSET,
+    DEFAULT_WALK_EYE_HEIGHT,
     MAX_THIRD_PERSON_DISTANCE,
     MAX_THIRD_PERSON_POSITION_OFFSET,
     MAX_THIRD_PERSON_ROTATION_OFFSET,
@@ -128,34 +129,34 @@ test('third-person offset normalization clamps unsafe values and preserves defau
     });
 });
 
-test('guest profiles migrate the former Y default to the disc-centered zero', () => {
+test('profiles migrate the former Y default to the camera-origin zero', () => {
     assert.deepEqual(normalizeProfileThirdPersonPositionOffset({
         x: 0,
         y: 1.7,
         z: 4.25
-    }, { isGuest: true }), {
+    }), {
         x: 0,
         y: 0,
         z: 4.25
     });
     assert.deepEqual(normalizeProfileThirdPersonPositionOffset({
-        x: 0,
-        y: 1.7,
+        x: 0.5,
+        y: 2.25,
         z: 4.25
-    }, { isGuest: false }), {
-        x: 0,
-        y: 1.7,
+    }), {
+        x: 0.5,
+        y: 2.25,
         z: 4.25
-    });
+    }, 'authored Y offsets remain intact');
     assert.deepEqual(normalizeProfileThirdPersonPositionOffset({
         x: 0.5,
         y: 1.7,
         z: 4.25
-    }, { isGuest: true }), {
+    }), {
         x: 0.5,
         y: 0,
         z: 4.25
-    }, 'guest migration preserves independently authored X and Z offsets');
+    }, 'migration preserves independently authored X and Z offsets');
 });
 
 test('entering third person anchors the avatar without changing the camera rotation', () => {
@@ -194,7 +195,7 @@ test('Walk Mode anchors the third-person avatar at the grounded body root', () =
     scene.api.setCameraMode('third', { persist: false });
 
     assert.deepEqual(scene.api.getPlayerPose().position, { x: 2, y: 0, z: 4 });
-    assert.deepEqual(scene.camera.position.toArray(), [2, AVATAR_DISC_CENTER_HEIGHT, 8]);
+    assert.deepEqual(scene.camera.position.toArray(), [2, DEFAULT_WALK_EYE_HEIGHT, 8]);
 });
 
 test('explicit third-person entry restores a visible distance from a zero transition origin', () => {
@@ -204,7 +205,7 @@ test('explicit third-person entry restores a visible distance from a zero transi
     scene.api.setCameraMode('third');
 
     assert.equal(scene.thirdPersonPositionOffset.z, DEFAULT_THIRD_PERSON_POSITION_OFFSET.z);
-    assert.deepEqual(scene.camera.position.toArray(), [2, AVATAR_DISC_CENTER_HEIGHT, 8]);
+    assert.deepEqual(scene.camera.position.toArray(), [2, DEFAULT_WALK_EYE_HEIGHT, 8]);
     assert.deepEqual(storageWrites, [
         {
             key: 'thirdPersonPositionOffset',
@@ -300,11 +301,11 @@ test('wheel zoom crosses at Z 0.4 without changing camera rotation or FOV', () =
     assert.equal(scene.camera.fov, 103);
     assert.ok(1 - Math.abs(scene.camera.quaternion.dot(zoomInRotation)) < 1e-12,
         'entering first person preserves the handoff rotation');
-    assert.deepEqual(storageWrites.at(-2), {
+    assert.deepEqual(storageWrites.at(-1), {
         key: 'thirdPersonPositionOffset',
         value: { x: 0, y: 0, z: 0 }
     });
-    assert.deepEqual(storageWrites.at(-1), { key: 'cameraMode', value: 'first' });
+    assert.deepEqual(storageWrites.at(-2), { key: 'cameraMode', value: 'first' });
 
     const zoomOutRotation = scene.camera.quaternion.setFromEuler(
         new THREE.Euler(0.18, -0.43, 0, 'YXZ')
@@ -342,6 +343,73 @@ test('wheel zoom crosses at Z 0.4 without changing camera rotation or FOV', () =
     assert.equal(scene.camera.fov, 103);
     assert.ok(1 - Math.abs(scene.camera.quaternion.dot(zoomOutRotation)) < 1e-12,
         'entering third person preserves the handoff rotation');
+});
+
+test('Walk Mode wheel zoom uses the same camera origin on both sides of the handoff', () => {
+    const { scene } = createHarness({ walkMode: true });
+    scene.camera.quaternion.setFromEuler(new THREE.Euler(0, 0.58, 0, 'YXZ'));
+    scene.api.setCameraMode('third', { persist: false });
+    scene.api.setThirdPersonPositionOffset({ z: THIRD_PERSON_FIRST_PERSON_DISTANCE }, {
+        persist: false
+    });
+    const anchor = scene.thirdPersonPlayerPosition.clone();
+    const facing = scene.camera.quaternion.clone();
+
+    scene.onCanvasWheel({
+        deltaY: -100,
+        deltaMode: 0,
+        ctrlKey: false,
+        defaultPrevented: false,
+        preventDefault() {}
+    });
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION / 2);
+
+    assert.ok(Math.abs(
+        scene.camera.position.y - anchor.y - DEFAULT_WALK_EYE_HEIGHT
+    ) < 1e-9, 'Walk Mode zoom does not introduce a vertical camera offset');
+    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(facing)) < 1e-12);
+
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION / 2);
+    assert.equal(scene.cameraMode, 'first');
+    assert.ok(Math.abs(
+        scene.camera.position.y - anchor.y - DEFAULT_WALK_EYE_HEIGHT
+    ) < 1e-9);
+
+    scene.onCanvasWheel({
+        deltaY: 20,
+        deltaMode: 0,
+        ctrlKey: false,
+        defaultPrevented: false,
+        preventDefault() {}
+    });
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION / 2);
+    assert.ok(Math.abs(
+        scene.camera.position.y - anchor.y - DEFAULT_WALK_EYE_HEIGHT
+    ) < 1e-9, 'reverse zoom stays on the same Walk Mode camera origin');
+});
+
+test('zooming into first person preserves facing after look input clears the handoff', () => {
+    const { scene } = createHarness({ walkMode: true });
+    scene.camera.quaternion.setFromEuler(new THREE.Euler(-0.19, 1.14, 0, 'YXZ'));
+    scene.api.setCameraMode('third', { persist: false });
+    scene.api.setThirdPersonPositionOffset({ z: THIRD_PERSON_FIRST_PERSON_DISTANCE }, {
+        persist: false
+    });
+    const facing = scene.camera.quaternion.clone();
+
+    scene.onCanvasWheel({
+        deltaY: -100,
+        deltaMode: 0,
+        ctrlKey: false,
+        defaultPrevented: false,
+        preventDefault() {}
+    });
+    scene._thirdPersonHandoffQuaternion = null;
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION);
+
+    assert.equal(scene.cameraMode, 'first');
+    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(facing)) < 1e-12,
+        'the visible handoff direction is retained instead of recomputing a zero-length look-at');
 });
 
 test('position and rotation settings move only the third-person camera and persist', () => {
@@ -431,7 +499,7 @@ test('third-person movement translates the player anchor and camera together', (
     });
 });
 
-test('third-person orbit target stays fixed at the disc center height', () => {
+test('Walk Mode third-person orbit target stays fixed at eye height', () => {
     const { scene } = createHarness({ walkMode: true });
     scene.api.setCameraMode('third', { persist: false });
     scene._thirdPersonHandoffQuaternion = null;
@@ -447,16 +515,16 @@ test('third-person orbit target stays fixed at the disc center height', () => {
         'repeated frame sync never inherits the avatar visual hover bob');
     assert.ok(Math.abs(
         scene.camera.position.y - playerPosition.y
-            - AVATAR_DISC_CENTER_HEIGHT
+            - DEFAULT_WALK_EYE_HEIGHT
             - DEFAULT_THIRD_PERSON_POSITION_OFFSET.y
     ) < 1e-12);
-    const stableDiscCenter = playerPosition.clone();
-    stableDiscCenter.y += AVATAR_DISC_CENTER_HEIGHT;
-    const directionToDisc = stableDiscCenter.sub(scene.camera.position).normalize();
+    const stableCameraOrigin = playerPosition.clone();
+    stableCameraOrigin.y += DEFAULT_WALK_EYE_HEIGHT;
+    const directionToOrigin = stableCameraOrigin.sub(scene.camera.position).normalize();
     const viewDirection = new THREE.Vector3();
     scene.camera.getWorldDirection(viewDirection);
-    assert.ok(viewDirection.dot(directionToDisc) > 1 - 1e-9,
-        'the camera looks at the stable disc center rather than the name label');
+    assert.ok(viewDirection.dot(directionToOrigin) > 1 - 1e-9,
+        'the camera looks at the stable eye-height origin rather than the name label');
 });
 
 test('third-person vertical look orbits the camera around the stable disc center', () => {

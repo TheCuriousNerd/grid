@@ -792,7 +792,7 @@ export class StorageManager {
             doubleClickMouseLook: true,
             cameraFov: 75,
             cameraMode: 'first',
-            thirdPersonPositionOffset: { x: 0, y: 1.7, z: 4 },
+            thirdPersonPositionOffset: { x: 0, y: 0, z: 4 },
             thirdPersonRotationOffset: { x: 0, y: 0, z: 0 },
             walkMode: false,
             allowSpaceCameraEffects: true,
