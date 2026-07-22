@@ -1705,10 +1705,12 @@ export class ObjectsMenu {
             && entity.data?.transient !== true;
     }
 
-    _createSelectionHelper(entity, color = 0x44aaff) {
+    _createSelectionHelper(entity, color = 0x44aaff, { interactive = false } = {}) {
         const scene = this.grid.modules.get('core.scene')?.scene;
         if (entity?.mesh?.isObject3D && scene?.add) {
-            const helper = new SelectionBoxHelper(entity.mesh, color);
+            const helper = new SelectionBoxHelper(entity.mesh, color, {
+                entityId: interactive ? entity.id : null
+            });
             scene.add(helper);
             return helper;
         }
@@ -1752,7 +1754,9 @@ export class ObjectsMenu {
             if (!entity) continue;
             selection.set(id, {
                 entity,
-                helper: this._createSelectionHelper(entity)
+                helper: this._createSelectionHelper(entity, 0x44aaff, {
+                    interactive: true
+                })
             });
         }
         if (this._hoverHighlight && wanted.has(this._hoverHighlight.entityId)) {

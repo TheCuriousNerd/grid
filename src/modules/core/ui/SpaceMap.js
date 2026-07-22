@@ -92,7 +92,15 @@ export class SpaceMap {
         this.grid.modules.on('context:changed', refresh);
         this.grid.modules.on('permissions:changed', refresh);
         this.grid.modules.on('space:loaded', refresh);
-        this.grid.modules.on('space:components-changed', refresh);
+        // ComponentEditor owns live component refreshes and deliberately
+        // suppresses DOM replacement while a slider/color gesture is active.
+        // Rebuilding the whole Space Map here would bypass that protection,
+        // detach the active control, and make lighting previews feel inert.
+        // Other tabs still refresh because Map derives its Go To Spawn action
+        // from the active space's component graph.
+        this.grid.modules.on('space:components-changed', () => {
+            this._refreshAll({ skipComponentsTab: true });
+        });
         this.grid.modules.on('world-save:created', refresh);
         this.grid.modules.on('world-save:imported', refresh);
         this.grid.modules.on('world-save:overwritten', refresh);
@@ -205,9 +213,10 @@ export class SpaceMap {
         });
     }
 
-    _refreshAll() {
+    _refreshAll({ skipComponentsTab = false } = {}) {
         if (this._destroyed) return;
         for (const body of document.querySelectorAll('.space-map-body')) {
+            if (skipComponentsTab && body.dataset.tab === 'components') continue;
             const active = document.activeElement;
             const activeWasInside = !!active && body.contains(active);
             const restoreSaveInputFocus = activeWasInside

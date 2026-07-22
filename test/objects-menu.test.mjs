@@ -25,6 +25,7 @@ import {
     normalizeFileViewerTarget
 } from '../src/modules/core/ui/WorldInteractions.js';
 import CoreUI from '../src/modules/core/ui/index.js';
+import { intersectEntityPickupTarget } from '../src/modules/core/scene/index.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
@@ -127,6 +128,62 @@ test('selection outlines use thick screen-space lines and follow object bounds',
     });
     assert.deepEqual(helper.material.resolution.toArray(), [1600, 900]);
     helper.dispose();
+
+    const interactiveMesh = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 2));
+    const interactive = new SelectionBoxHelper(interactiveMesh, 0x44aaff, {
+        entityId: 'cube'
+    });
+    interactive.material.resolution.set(1000, 1000);
+    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 100);
+    camera.position.set(0, 0, 5);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+    const edge = new THREE.Vector3(1, 1, 1).project(camera);
+    const raycaster = new THREE.Raycaster();
+    raycaster.setFromCamera(new THREE.Vector2(edge.x, edge.y), camera);
+    assert.equal(interactive.userData.selectionEntityId, 'cube');
+    assert.ok(raycaster.intersectObject(interactive, false).length > 0,
+        'interactive selection chrome can be picked along a visible edge');
+    interactive.dispose();
+    interactiveMesh.geometry.dispose();
+});
+
+test('entity pickup falls back to an interactive selection outline', () => {
+    const entityMesh = { isMesh: true, userData: { entityId: 'cube' } };
+    const passiveOutline = { isMesh: true, userData: {} };
+    const selectionOutline = {
+        isMesh: true,
+        userData: { selectionEntityId: 'cube' }
+    };
+    const scene = {
+        traverseVisible(visitor) {
+            visitor(entityMesh);
+            visitor(passiveOutline);
+            visitor(selectionOutline);
+        }
+    };
+    const selectionHit = { object: selectionOutline, point: new THREE.Vector3() };
+    const calls = [];
+    const raycaster = {
+        intersectObjects(objects) {
+            calls.push(objects);
+            return objects.includes(selectionOutline) ? [selectionHit] : [];
+        }
+    };
+
+    assert.equal(intersectEntityPickupTarget(raycaster, scene), selectionHit);
+    assert.deepEqual(calls, [[entityMesh], [selectionOutline]],
+        'passive chrome is ignored and the outline is only tested after entity surfaces miss');
+
+    const entityHit = { object: entityMesh, point: new THREE.Vector3() };
+    calls.length = 0;
+    raycaster.intersectObjects = (objects) => {
+        calls.push(objects);
+        return objects.includes(entityMesh) ? [entityHit] : [selectionHit];
+    };
+    assert.equal(intersectEntityPickupTarget(raycaster, scene), entityHit);
+    assert.deepEqual(calls, [[entityMesh]], 'the outline never steals a direct entity hit');
 });
 
 class FakeClassList {
@@ -1882,6 +1939,14 @@ test('component color fields pair native color controls with persisted alpha', a
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(changes.at(-1).value, '#abcdef40');
 
+    propertyPicker.value = '#fedcba';
+    propertyPicker.dispatch('input');
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(changes.at(-1).value, '#fedcba40',
+        'native color-picker input debounces a live world preview');
+    propertyPicker.dispatch('change');
+    await new Promise((resolve) => setImmediate(resolve));
+
     let actionValue = null;
     const actionControl = editor._buildActionValueControl(
         '#01020380',
@@ -1894,6 +1959,19 @@ test('component color fields pair native color controls with persisted alpha', a
     actionPicker.value = '#fedcba';
     actionPicker.dispatch('change');
     assert.equal(actionValue, '#fedcba80');
+
+    const opaqueControl = editor._buildColorControl(
+        '#11223380',
+        (value) => { actionValue = value; },
+        null,
+        { alpha: false }
+    );
+    assert.equal(opaqueControl.className, 'ce-color-control no-alpha');
+    assert.equal(opaqueControl.children.length, 1,
+        'opaque world-light colors do not show a misleading alpha control');
+    opaqueControl.children[0].value = '#aabbcc';
+    opaqueControl.children[0].dispatch('change');
+    assert.equal(actionValue, '#aabbcc');
     editor.destroy();
 });
 
@@ -1935,6 +2013,31 @@ test('component range-number and direction controls keep linked authored values'
     rangeControl.children[0].dispatch('change');
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(changes.at(-1), { key: 'size', value: 125 });
+
+    const extendedRangeSchema = {
+        type: 'number', editor: 'range-number', label: 'Intensity',
+        min: 0, max: 100, sliderMax: 10, step: 0.1
+    };
+    const extendedRangeComponent = {
+        id: 'extended-range', properties: { intensity: 50 }
+    };
+    const extendedRangeField = editor._buildField(
+        extendedRangeComponent,
+        { defaultProperties: {}, propertySchema: { intensity: extendedRangeSchema } },
+        'intensity',
+        extendedRangeSchema,
+        [extendedRangeComponent]
+    );
+    const extendedRange = extendedRangeField.children[1];
+    assert.equal(extendedRange.children[0].max, '10');
+    assert.equal(extendedRange.children[0].value, '10');
+    assert.equal(extendedRange.children[1].max, '100');
+    assert.equal(extendedRange.children[1].value, '50');
+    extendedRange.children[1].value = '75';
+    extendedRange.children[1].dispatch('change');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(changes.at(-1), { key: 'intensity', value: 75 },
+        'the number input preserves legacy values beyond the ergonomic slider range');
 
     assert.ok(Math.abs(directionFromYawPitch(90, 0).x - 1) < 1e-9);
     assert.ok(Math.abs(yawPitchFromDirection(1, 0, 0).yaw - 90) < 1e-9);
@@ -3562,6 +3665,11 @@ test('shift box selection toggles selected objects while adding unselected objec
 
     interactions._selectInRect(screenX(left) - 2, 0, screenX(middle) + 2, 100);
     assert.deepEqual([...interactions.selection.keys()], ['left', 'middle']);
+    assert.equal(
+        interactions.selection.get('left').helper.userData.selectionEntityId,
+        'left',
+        'a box-selected outline is an interactive pickup target'
+    );
 
     // The gesture remembers Shift from mouse-down, so releasing the key just
     // before mouse-up still applies toggle semantics to the completed box.
