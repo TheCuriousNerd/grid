@@ -334,6 +334,7 @@ export class WorldInteractions {
         this.selectionDragColor = DEFAULT_SELECTION_DRAG_COLOR;
         this.selectionHighlightColor = DEFAULT_SELECTION_HIGHLIGHT_COLOR;
         this._selectionSettingsRevision = 0;
+        this._destroyed = false;
         this.transformClipboard = null; // { position, rotation, scale } plain objects
         this.freeTransform = null; // { entity, controls, hud }
         this.entityPick = null; // { resolve, excludeIds }
@@ -447,6 +448,8 @@ export class WorldInteractions {
     }
 
     destroy() {
+        this._destroyed = true;
+
         // End any active gesture so its capture-phase window listeners and
         // scene-graph helpers (gizmos, outlines) don't outlive the module.
         const enders = [
@@ -510,14 +513,18 @@ export class WorldInteractions {
         const revision = this._selectionSettingsRevision;
         try {
             const settings = await this.grid.modules.get('core.storage')?.api?.getUserSettings?.();
-            if (!settings || revision !== this._selectionSettingsRevision) return;
+            if (this._destroyed || !settings || revision !== this._selectionSettingsRevision) {
+                return;
+            }
             this._applySelectionAppearance(settings);
         } catch (error) {
+            if (this._destroyed) return;
             console.warn('[UI] Could not load selection appearance settings:', error);
         }
     }
 
     _applySelectionAppearance(settings = {}) {
+        if (this._destroyed) return;
         if (Object.prototype.hasOwnProperty.call(settings, SELECTION_DRAG_COLOR_SETTING)) {
             this.selectionDragColor = normalizeSelectionColor(
                 settings[SELECTION_DRAG_COLOR_SETTING],
