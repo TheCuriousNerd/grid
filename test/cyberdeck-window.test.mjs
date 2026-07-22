@@ -1000,7 +1000,7 @@ test('Cyberdeck avatar picker previews alpha live and persists only at gesture b
     assert.deepEqual(commits.at(-1), { color: '#ff0000' });
 });
 
-test('avatar disc controls compose body, accent, detail, and motion at commit boundaries', (t) => {
+test('avatar disc controls compose shell, glow, marker, detail, and motion at commit boundaries', (t) => {
     const harness = createHarness(t);
     const commits = [];
     harness.cyberdeck._commit = (value) => commits.push(value);
@@ -1016,6 +1016,7 @@ test('avatar disc controls compose body, accent, detail, and motion at commit bo
                 style: 'data',
                 body: '#112233',
                 accent: '#00ffaa',
+                marker: '#ff00ff',
                 detail: 44,
                 motion: 12
             }
@@ -1035,6 +1036,7 @@ test('avatar disc controls compose body, accent, detail, and motion at commit bo
             style: 'orbit',
             body: '#112233',
             accent: '#00ffaa',
+            marker: '#ff00ff',
             detail: 62,
             motion: 58
         }
@@ -1060,10 +1062,19 @@ test('avatar disc controls compose body, accent, detail, and motion at commit bo
     accent.dispatch('change');
     assert.equal(commits.at(-1).avatarDisc.accent, '#ff8800');
 
+    const marker = pane.querySelector('.cyb-disc-marker');
+    assert.equal(marker.getAttribute('aria-label'), 'Avatar disc forward marker color');
+    marker.value = '#abcdef';
+    marker.dispatch('input');
+    assert.equal(commits.length, 3, 'marker drags only repaint the preview');
+    assert.match(pane.querySelector('.cyb-avatar').innerHTML, /#abcdef/);
+    marker.dispatch('change');
+    assert.equal(commits.at(-1).avatarDisc.marker, '#abcdef');
+
     const detail = pane.querySelector('.cyb-disc-detail').querySelector('input');
     detail.value = '91';
     detail.dispatch('input');
-    assert.equal(commits.length, 3, 'detail drags only repaint the preview');
+    assert.equal(commits.length, 4, 'detail drags only repaint the preview');
     detail.dispatch('change');
     assert.equal(commits.at(-1).avatarDisc.detail, 91);
 
@@ -1074,7 +1085,7 @@ test('avatar disc controls compose body, accent, detail, and motion at commit bo
     assert.equal(commits.at(-1).avatarDisc.motion, 0);
 
     assert.match(pane.querySelector('.cyb-disc-default-copy').textContent,
-        /Default: Relay .* graphite shell #252936 .* secondary derived from Identity glow/);
+        /Default: Relay .* graphite shell #252936 .* secondary derived from Identity glow .* forward marker matches Identity glow/);
     const reset = pane.querySelector('.cyb-disc-reset');
     assert.equal(reset.textContent, '↺ Reset disc signature');
     assert.match(reset.title, /76% detail, and 34% motion/);
@@ -1085,12 +1096,14 @@ test('avatar disc schema normalizes untrusted profile and presence values', () =
         style: 'unknown',
         body: 'not-a-color',
         accent: 'javascript:bad',
+        marker: 'transparent',
         detail: 999,
         motion: -12
     }, '#336699'), {
         style: 'relay',
         body: '#252936',
         accent: '#a6c489',
+        marker: '#336699',
         detail: 100,
         motion: 0
     });
@@ -1163,6 +1176,7 @@ test('presence broadcasts and remote avatars keep one normalized disc palette', 
         style: 'relay',
         body: '#123456',
         accent: '#00ffaa',
+        marker: '#ff00ff',
         detail: 76,
         motion: 34
     }, '#aa2244');
@@ -1228,6 +1242,7 @@ test('presence broadcasts and remote avatars keep one normalized disc palette', 
     });
     assert.ok(remoteAccent.length > 0);
     assert.ok(remoteAccent.every((hex) => hex === 0x00ffaa));
+    assert.equal(remoteAvatar.notch.material.color.getHex(), 0xff00ff);
 
     const updatedPresence = {
         ...broadcast.payload,
@@ -1235,7 +1250,8 @@ test('presence broadcasts and remote avatars keep one normalized disc palette', 
             ...authoredDisc,
             style: 'orbit',
             body: '#654321',
-            accent: '#ff8800'
+            accent: '#ff8800',
+            marker: '#abcdef'
         }
     };
     receiver.remotePresences.set('04sender', updatedPresence);
@@ -1249,6 +1265,7 @@ test('presence broadcasts and remote avatars keep one normalized disc palette', 
         }
     });
     assert.ok(updatedAccent.every((hex) => hex === 0xff8800));
+    assert.equal(remoteAvatar.notch.material.color.getHex(), 0xabcdef);
 
     receiver._handlePresenceUpdate({
         ...updatedPresence,
@@ -1256,12 +1273,14 @@ test('presence broadcasts and remote avatars keep one normalized disc palette', 
             style: 'data',
             body: 'invalid',
             accent: '#3366ff',
+            marker: 'invalid',
             detail: 52,
             motion: 18
         }
     }, 'peer-sender');
     assert.equal(receiver.remotePresences.get('04sender').avatarDisc.body, '#252936',
         'the receiver stores the same normalized fallback that it renders');
+    assert.equal(receiver.remotePresences.get('04sender').avatarDisc.marker, '#aa2244');
     assert.equal(remoteAvatar.discBody.material.color.getHex(), 0x252936);
 });
 
@@ -1377,6 +1396,7 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     assert.equal(avatar.discBody.material.envMapIntensity, 0.25,
         'the shell keeps scene lighting with a restrained reflection');
     assert.equal(avatar.ring.material.color.getHex(), 0x336699);
+    assert.equal(avatar.notch.material.color.getHex(), 0x336699);
     avatar.applyStoredAppearance();
     assert.equal(avatar.discBody.material.color.getHex(), 0x252936,
         'the generic post-spawn appearance pass must not tint the body');
@@ -1399,6 +1419,8 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     assert.equal(avatar.data.avatarDisc.accent, '#6b6bff',
         'legacy profiles keep an identity-derived accent when their primary color changes');
     assert.equal(avatar.ring.material.color.getHex(), 0xff0000);
+    assert.equal(avatar.notch.material.color.getHex(), 0xff0000,
+        'an unauthored marker continues to follow the Identity glow');
     assert.ok(Math.abs(avatar.ring.material.opacity - 0.4 * nextAlpha) < 1e-9);
     assert.ok(Math.abs(avatar.notch.material.opacity - nextAlpha) < 1e-9);
     assert.ok(Math.abs(avatar.videoBorder.material.opacity - nextAlpha) < 1e-9);
@@ -1420,6 +1442,7 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
             style: 'orbit',
             body: '#123456',
             accent: '#00ffaa',
+            marker: '#ff00ff',
             detail: 68,
             motion: 100
         }
@@ -1431,6 +1454,7 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     assert.equal(avatar.data.avatarDisc.style, 'orbit');
     assert.equal(avatar.data.avatarDisc.body, '#123456');
     assert.equal(avatar.discBody.material.color.getHex(), 0x123456);
+    assert.equal(avatar.notch.material.color.getHex(), 0xff00ff);
     avatar.applyStoredAppearance();
     assert.equal(avatar.discBody.material.color.getHex(), 0x123456,
         'camera-mode respawns preserve the independently authored body');
@@ -1445,6 +1469,8 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     avatar.setColor('#00ff00');
     assert.equal(avatar.data.avatarDisc.accent, '#00ffaa',
         'an explicitly authored accent stays independent from the primary color');
+    assert.equal(avatar.notch.material.color.getHex(), 0xff00ff,
+        'an explicitly authored forward marker stays independent from Identity glow');
     let animatedLayer = null;
     avatar._discFaceVisuals.traverse((child) => {
         if (!animatedLayer && child.userData.avatarDiscRotation) animatedLayer = child;
@@ -1463,6 +1489,7 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
         style: 'orbit',
         body: '#123456',
         accent: '#00ffaa',
+        marker: '#ff00ff',
         detail: 68,
         motion: 0
     });
