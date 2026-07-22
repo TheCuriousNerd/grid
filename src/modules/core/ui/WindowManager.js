@@ -521,7 +521,7 @@ export class WindowManager {
         title = 'Window', content = null, x = 120, y = 120, width = 260,
         height = null, resizable = true, minWidth = 180, minHeight = 80,
         kind = null, params = null, privatePlacement = false,
-        onDispose = null, refresh = null, setTab = null
+        onDispose = null, onPlacementChange = null, refresh = null, setTab = null
     } = {}) {
         // Flex column so the body is the part that gives when the window is
         // resized smaller than its content — it scrolls instead of clipping.
@@ -651,6 +651,9 @@ export class WindowManager {
             minimized: false,
             minimizedEl: null,
             onDispose: typeof onDispose === 'function' ? onDispose : null,
+            onPlacementChange: typeof onPlacementChange === 'function'
+                ? onPlacementChange
+                : null,
             setTitle: (nextTitle) => {
                 if (!this.windows.has(win)) return false;
                 const next = String(nextTitle || 'Window');
@@ -1355,6 +1358,7 @@ export class WindowManager {
             entity,
             this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.()
         );
+        win.onPlacementChange?.('world', win);
     }
 
     // Wheel-scrolling for placed windows and interactive world surfaces.
@@ -1451,5 +1455,6 @@ export class WindowManager {
         win.privacyBtn.disabled = false;
         win.minimizeBtn.hidden = false;
         this._clampDesktopWindow(win);
+        win.onPlacementChange?.('desktop', win);
     }
 }

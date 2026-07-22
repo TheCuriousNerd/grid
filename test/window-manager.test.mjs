@@ -1725,6 +1725,36 @@ test('managed window disposal hooks run exactly once on terminal teardown', (t) 
     assert.equal(destroyed, 1);
 });
 
+test('managed windows notify producers when moving between desktop and world', (t) => {
+    const { manager } = createHarness(t);
+    const placements = [];
+    const win = manager.create({
+        title: 'Chat',
+        onPlacementChange: (placement, handle) => {
+            placements.push([placement, handle === win]);
+        }
+    });
+    const entity = {
+        id: 'chat-anchor',
+        data: {},
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= { add() {}, remove() {} };
+    };
+
+    manager._attachTo3D(win, entity);
+    manager._restoreTo2D(win);
+
+    assert.deepEqual(placements, [
+        ['world', true],
+        ['desktop', true]
+    ]);
+});
+
 test('closing Space Map disposes its active component editor', (t) => {
     const { manager } = createHarness(t);
     const options = new SpaceMap(manager.grid, manager)._buildOptions();
