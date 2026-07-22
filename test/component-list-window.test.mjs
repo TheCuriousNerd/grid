@@ -460,6 +460,70 @@ test('cross-editor component drops copy at the indicated destination position', 
     assert.equal(editor.expanded.has('copied-component'), true);
 });
 
+test('template-only card drops preserve the highlighted insertion position', async (t) => {
+    installMinimalDOM(t);
+    const motion = definition();
+    const anchorDefinition = definition({
+        type: 'test:anchor',
+        displayName: 'Anchor',
+        allowMultiple: true,
+        defaultProperties: {},
+        propertySchema: {}
+    });
+    const anchor = {
+        id: 'anchor-component',
+        type: anchorDefinition.type,
+        version: 1,
+        enabled: true,
+        properties: {}
+    };
+    const draft = {
+        id: 'temporary-draft-id',
+        type: motion.type,
+        version: 1,
+        enabled: true,
+        properties: { speed: 9, axis: 'z' }
+    };
+    let pasteCall = null;
+    const { grid } = gridWithComponents({
+        listDefinitions: () => [anchorDefinition, motion],
+        getComponents: () => [anchor],
+        async pasteComponent(target, payload, options) {
+            pasteCall = { target, payload, options };
+            return { ...payload.component, id: 'inserted-component' };
+        }
+    });
+    const editor = new ComponentEditor(grid, {
+        target: { kind: 'object', id: 'object-1' },
+        targetKind: 'object'
+    });
+    editor.root = document.createElement('div');
+    editor.render = () => {};
+    let mutationPromise = null;
+    editor._mutate = (operation) => {
+        mutationPromise = operation('revision-3');
+        return mutationPromise;
+    };
+    const card = editor._buildCard(anchor, anchorDefinition, [anchor]);
+    editor.root.appendChild(card);
+    const serialized = JSON.stringify(createComponentClipboardPayload(draft));
+    const dataTransfer = {
+        types: [COMPONENT_TEMPLATE_DRAG_MIME],
+        getData: (type) => type === COMPONENT_TEMPLATE_DRAG_MIME ? serialized : ''
+    };
+
+    card.dispatch('dragover', { dataTransfer, clientY: 0 });
+    assert.equal(card.dataset.dropPosition, 'before');
+    card.dispatch('drop', { dataTransfer });
+    await mutationPromise;
+
+    assert.deepEqual(pasteCall, {
+        target: { kind: 'object', id: 'object-1' },
+        payload: createComponentClipboardPayload(draft),
+        options: { expectedRevision: 'revision-3', index: 0 }
+    });
+});
+
 test('dropping a draft rejects incompatible targets before mutation', () => {
     const motion = definition();
     let pasteCalls = 0;

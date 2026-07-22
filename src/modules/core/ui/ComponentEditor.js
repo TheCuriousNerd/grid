@@ -1173,16 +1173,19 @@ export class ComponentEditor {
         });
         card.addEventListener('drop', (event) => {
             const source = componentDragPayload(event.dataTransfer, this._draggedComponentId);
-            if (!canTarget || !source?.componentId) return;
-            const sameTarget = sameComponentTarget(source.target, this.target)
-                || (!source.target && !!this._draggedComponentId);
+            const hasTemplate = this._hasTemplateDrag(event.dataTransfer);
+            if (!canTarget || (!source?.componentId && !hasTemplate)) return;
+            const sameTarget = !!source?.componentId && (
+                sameComponentTarget(source.target, this.target)
+                || (!source.target && !!this._draggedComponentId)
+            );
             if (sameTarget && source.componentId === component.id) {
                 event.preventDefault();
                 event.stopPropagation();
                 this._clearDragState();
                 return;
             }
-            if (!sameTarget && !this._hasTemplateDrag(event.dataTransfer)) return;
+            if (!sameTarget && !hasTemplate) return;
             event.preventDefault();
             event.stopPropagation();
             const after = card.dataset.dropPosition === 'after';
