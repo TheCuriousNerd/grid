@@ -1097,6 +1097,122 @@ test('first-person removal preserves the authored disc body on third-person resp
     assert.deepEqual(spawned[1].data.avatarDisc, spawned[0].data.avatarDisc);
 });
 
+test('presence broadcasts and remote avatars keep one normalized disc palette', async (t) => {
+    const previousDocument = globalThis.document;
+    const document = new FakeDocument();
+    globalThis.document = document;
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    let broadcast = null;
+    const authoredDisc = normalizeAvatarDisc({
+        style: 'relay',
+        body: '#123456',
+        accent: '#00ffaa',
+        detail: 76,
+        motion: 34
+    }, '#aa2244');
+    const sender = new PresenceManager({
+        modules: {
+            get: (id) => id === 'core.network' ? {
+                api: {
+                    getConnectionStatus: () => 'connected',
+                    broadcast: (message) => { broadcast = structuredClone(message); }
+                }
+            } : null
+        }
+    });
+    sender.localPresence = {
+        publicKey: '04sender',
+        userId: 'sender',
+        name: 'Sender',
+        color: '#aa2244',
+        avatarDisc: authoredDisc,
+        availability: 'online',
+        position: { x: 1, y: 0.3, z: 2 },
+        rotation: { y: 0 },
+        gaze: {},
+        speaking: false,
+        audioLevel: 0
+    };
+    sender._updateLocalPositionFromCamera = () => {};
+    sender._getLayerListSnapshot = () => [];
+    sender._broadcastPresence();
+    assert.deepEqual(broadcast.payload.avatarDisc, authoredDisc);
+
+    const receiverGrid = {
+        modules: {
+            get: (id) => id === 'core.entities' ? {
+                api: {
+                    async spawn(type, data) {
+                        const avatar = new AvatarEntity(data.id, type, data, receiverGrid);
+                        await avatar.onCreate();
+                        avatar.applyStoredAppearance();
+                        return avatar;
+                    }
+                }
+            } : id === 'core.users' ? {
+                api: {
+                    getCurrentUser: () => ({ publicKey: '04receiver' }),
+                    getRemoteUser: () => null,
+                    getRemoteUsers: () => []
+                }
+            } : id === 'core.network' ? {
+                manager: { blockedPeers: new Set() }
+            } : null
+        }
+    };
+    const receiver = new PresenceManager(receiverGrid);
+    await receiver._spawnAvatar(broadcast.payload);
+    const remoteAvatar = receiver.avatarEntities.get('04sender');
+    assert.equal(remoteAvatar.discBody.material.color.getHex(), 0x123456);
+    const remoteAccent = [];
+    remoteAvatar._discVisuals.traverse((object) => {
+        if (object.material?.userData?.avatarDiscRole === 'accent') {
+            remoteAccent.push(object.material.color.getHex());
+        }
+    });
+    assert.ok(remoteAccent.length > 0);
+    assert.ok(remoteAccent.every((hex) => hex === 0x00ffaa));
+
+    const updatedPresence = {
+        ...broadcast.payload,
+        avatarDisc: {
+            ...authoredDisc,
+            style: 'orbit',
+            body: '#654321',
+            accent: '#ff8800'
+        }
+    };
+    receiver.remotePresences.set('04sender', updatedPresence);
+    receiver._updateAvatar('04sender', updatedPresence);
+    assert.equal(remoteAvatar.data.avatarDisc.style, 'orbit');
+    assert.equal(remoteAvatar.discBody.material.color.getHex(), 0x654321);
+    const updatedAccent = [];
+    remoteAvatar._discVisuals.traverse((object) => {
+        if (object.material?.userData?.avatarDiscRole === 'accent') {
+            updatedAccent.push(object.material.color.getHex());
+        }
+    });
+    assert.ok(updatedAccent.every((hex) => hex === 0xff8800));
+
+    receiver._handlePresenceUpdate({
+        ...updatedPresence,
+        avatarDisc: {
+            style: 'data',
+            body: 'invalid',
+            accent: '#3366ff',
+            detail: 52,
+            motion: 18
+        }
+    }, 'peer-sender');
+    assert.equal(receiver.remotePresences.get('04sender').avatarDisc.body, '#252936',
+        'the receiver stores the same normalized fallback that it renders');
+    assert.equal(remoteAvatar.discBody.material.color.getHex(), 0x252936);
+});
+
 test('Cyberdeck profile security section exposes password rotation and encrypted backup', (t) => {
     const harness = createHarness(t);
     harness.grid.profileManager = {
@@ -1192,6 +1308,11 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     assert.equal(avatar.discBody.material.color.getHex(), 0x252936);
     assert.equal(avatar.discBody.material.metalness, 0.58);
     assert.equal(avatar.ring.material.color.getHex(), 0x336699);
+    avatar.applyStoredAppearance();
+    assert.equal(avatar.discBody.material.color.getHex(), 0x252936,
+        'the generic post-spawn appearance pass must not tint the body');
+    assert.equal(avatar.ring.material.color.getHex(), 0x336699,
+        'the post-spawn appearance pass keeps the primary identity track');
     assert.ok(Math.abs(avatar.ring.material.opacity - 0.9 * initialAlpha) < 1e-9);
     assert.ok(Math.abs(avatar.notch.material.opacity - initialAlpha) < 1e-9);
     assert.ok(Math.abs(avatar.gazeRay.material.opacity - 0.6 * initialAlpha) < 1e-9);
@@ -1241,6 +1362,17 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     assert.equal(avatar.data.avatarDisc.style, 'orbit');
     assert.equal(avatar.data.avatarDisc.body, '#123456');
     assert.equal(avatar.discBody.material.color.getHex(), 0x123456);
+    avatar.applyStoredAppearance();
+    assert.equal(avatar.discBody.material.color.getHex(), 0x123456,
+        'camera-mode respawns preserve the independently authored body');
+    const authoredAccentMaterial = [];
+    avatar._discVisuals.traverse((object) => {
+        if (object.material?.userData?.avatarDiscRole === 'accent') {
+            authoredAccentMaterial.push(object.material);
+        }
+    });
+    assert.equal(authoredAccentMaterial[0].color.getHex(), 0x00ffaa,
+        'camera-mode respawns preserve the independently authored accent');
     avatar.setColor('#00ff00');
     assert.equal(avatar.data.avatarDisc.accent, '#00ffaa',
         'an explicitly authored accent stays independent from the primary color');

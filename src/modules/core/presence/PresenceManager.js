@@ -363,6 +363,20 @@ export class PresenceManager {
 
         const publicKey = presence.publicKey;
         const previous = this.remotePresences.get(publicKey);
+        if (presence.avatarDisc && typeof presence.avatarDisc === 'object') {
+            // Normalize once at the network boundary so the stored presence,
+            // roster/profile preview, initial avatar spawn, and later updates
+            // all consume the exact same complete palette. AvatarEntity still
+            // validates defensively, but it should not be the only place that
+            // supplies defaults for older or partially authored peers.
+            presence = {
+                ...presence,
+                avatarDisc: normalizeAvatarDisc(
+                    presence.avatarDisc,
+                    presence.color || previous?.color || '#6366f1'
+                )
+            };
+        }
         const availability = presence.availability || presence.status || 'online';
         presence.availability = availability;
 

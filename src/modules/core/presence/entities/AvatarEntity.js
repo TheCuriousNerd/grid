@@ -191,6 +191,19 @@ export class AvatarEntity extends Entity {
         this._buildDiscVisuals(new THREE.Color(splitSerializedColor(this._color, '#6366f1').rgb));
     }
 
+    // EntityManager invokes this after onCreate for ordinary world objects.
+    // The base implementation treats data.color as one universal material
+    // tint, but an avatar uses that field only for its primary identity track;
+    // its body, accent, and glass are independently authored. Reapply the
+    // role-aware palette so a camera-mode respawn cannot flatten the whole
+    // disc back to the identity color.
+    applyStoredAppearance() {
+        this._refreshDiscMaterials(new THREE.Color(
+            splitSerializedColor(this._color, '#6366f1').rgb
+        ));
+        return true;
+    }
+
     _discMaterial(role, color, opacity) {
         const material = new THREE.MeshBasicMaterial({
             color,
