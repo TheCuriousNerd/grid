@@ -94,6 +94,8 @@ function createHarness({ walkMode = false, input = null } = {}) {
         setThirdPersonRotationOffset:
             SceneModule.api.setThirdPersonRotationOffset.bind(scene),
         resetThirdPersonOffsets: SceneModule.api.resetThirdPersonOffsets.bind(scene),
+        getWalkMode: SceneModule.api.getWalkMode.bind(scene),
+        setWalkMode: SceneModule.api.setWalkMode.bind(scene),
         resetMovement: SceneModule.api.resetMovement.bind(scene),
         getPlayerPose: SceneModule.api.getPlayerPose.bind(scene)
     };
@@ -196,6 +198,28 @@ test('Walk Mode anchors the third-person avatar at the grounded body root', () =
 
     assert.deepEqual(scene.api.getPlayerPose().position, { x: 2, y: 0, z: 4 });
     assert.deepEqual(scene.camera.position.toArray(), [2, DEFAULT_WALK_EYE_HEIGHT, 8]);
+});
+
+test('third-person camera stays in place when toggling between Fly and Walk Mode', () => {
+    const { scene } = createHarness();
+    scene.api.setCameraMode('third', { persist: false });
+    const flyCameraPosition = scene.camera.position.clone();
+    const flyPlayerPosition = scene.thirdPersonPlayerPosition.clone();
+    const originDelta = DEFAULT_WALK_EYE_HEIGHT - AVATAR_DISC_CENTER_HEIGHT;
+
+    scene.api.setWalkMode(true, { persist: false });
+
+    assert.ok(scene.camera.position.distanceTo(flyCameraPosition) < 1e-9,
+        'enabling Walk Mode does not add eye height to the rendered camera');
+    assert.ok(Math.abs(
+        scene.thirdPersonPlayerPosition.y - flyPlayerPosition.y + originDelta
+    ) < 1e-9, 'the body root absorbs the change in viewing origin');
+
+    scene.api.setWalkMode(false, { persist: false });
+
+    assert.ok(scene.camera.position.distanceTo(flyCameraPosition) < 1e-9,
+        'returning to Fly Mode also preserves the rendered camera');
+    assert.ok(scene.thirdPersonPlayerPosition.distanceTo(flyPlayerPosition) < 1e-9);
 });
 
 test('explicit third-person entry restores a visible distance from a zero transition origin', () => {

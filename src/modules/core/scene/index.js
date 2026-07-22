@@ -1760,12 +1760,13 @@ export default {
             updatePreference = true
         } = {}) {
             const next = enabled === true;
+            const previousWalkMode = this.walkMode === true;
             this._resetWalkTapGesture();
             if (updatePreference) {
                 if (!this._restoringWalkPreference) this._walkSettingTouched = true;
                 this._preferredWalkMode = next;
             }
-            if (next === (this.walkMode === true)) {
+            if (next === previousWalkMode) {
                 const position = this._getMovementPosition?.() || this.camera?.position;
                 if (next && position) this._teleportWalkPhysicsController?.(position);
                 else if (!next) this._removeWalkPhysicsController?.();
@@ -1776,6 +1777,14 @@ export default {
             if (this.velocity) this.velocity.y = 0;
             this.walkVerticalVelocity = 0;
             const movementPosition = this._getMovementPosition?.() || this.camera?.position;
+            if (this.cameraMode === 'third' && movementPosition) {
+                // Fly and Walk Mode use different first-person origins above
+                // the shared body root. Rebase that root during a locomotion
+                // toggle so the rendered third-person camera and orbit target
+                // stay exactly where the user left them.
+                movementPosition.y += getFirstPersonCameraHeight(previousWalkMode)
+                    - getFirstPersonCameraHeight(next);
+            }
             if (next && movementPosition) {
                 const isThirdPerson = this.cameraMode === 'third';
                 const feetY = isThirdPerson
