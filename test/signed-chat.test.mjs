@@ -189,7 +189,9 @@ test('party chat targets current members, rejects outsiders, and restores verifi
             set: (key, value) => stored.set(key, structuredClone(value))
         } }],
         ['core.crypto', { api: { verify: async ({ data, signature, signer }) =>
-            data?.type === 'party-chat' && Boolean(signature) && Boolean(signer) } }],
+            data?.type === 'party-chat' && Boolean(signature) && Boolean(signer)
+                && (data.payload?.id !== 'member-message-null-clock'
+                    || (Object.hasOwn(data, 'clockId') && data.clockId === null)) } }],
         ['core.presence', { api: presenceApi }],
         ['core.ui', { api: { showNotification() {} } }]
     ]);
@@ -238,12 +240,29 @@ test('party chat targets current members, rejects outsiders, and restores verifi
             timestamp: incomingTimestamp
         }
     });
-    assert.equal(manager.getPartyMessages('party-1').length, 2);
+    receive({
+        verified: true,
+        signer: 'member-key',
+        signature: 'member-null-clock-signature',
+        timestamp: incomingTimestamp + 2,
+        clockId: null,
+        fromPeerId: 'member-peer',
+        payload: {
+            id: 'member-message-null-clock',
+            partyId: 'party-1',
+            from: 'member-key',
+            text: 'authenticated before clock sync',
+            timestamp: incomingTimestamp + 1
+        }
+    });
+    assert.equal(manager.getPartyMessages('party-1').length, 3);
+    assert.equal(manager.getPartyMessages('party-1')[2].envelope.clockId, null);
+    assert.equal(Object.hasOwn(manager.getPartyMessages('party-1')[2].envelope, 'clockId'), true);
     manager.destroy();
 
     const reopened = new PartyManager(grid);
     await reopened.init();
-    assert.equal(reopened.getPartyMessages('party-1').length, 2);
+    assert.equal(reopened.getPartyMessages('party-1').length, 3);
     assert.ok(reopened.getPartyMessages('party-1').every((message) => message.verified));
     reopened.destroy();
 });
