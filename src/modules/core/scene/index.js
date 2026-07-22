@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
 import {
@@ -34,7 +35,7 @@ export const WALK_PLAYER_HALF_HEIGHT = Math.max(
 
 export const DEFAULT_THIRD_PERSON_POSITION_OFFSET = Object.freeze({
     x: 0,
-    y: DEFAULT_WALK_EYE_HEIGHT,
+    y: 0,
     z: 4
 });
 export const DEFAULT_THIRD_PERSON_ROTATION_OFFSET = Object.freeze({
@@ -43,12 +44,16 @@ export const DEFAULT_THIRD_PERSON_ROTATION_OFFSET = Object.freeze({
     z: 0
 });
 export const MIN_THIRD_PERSON_DISTANCE = 0;
-export const THIRD_PERSON_FIRST_PERSON_DISTANCE = 0.3;
+export const THIRD_PERSON_FIRST_PERSON_DISTANCE = 0.4;
 export const CAMERA_MODE_TRANSITION_DURATION = 0.2;
 export const THIRD_PERSON_WHEEL_OFFSET_SCALE = 0.0025;
 export const MAX_THIRD_PERSON_DISTANCE = 50;
 export const MAX_THIRD_PERSON_POSITION_OFFSET = 50;
 export const MAX_THIRD_PERSON_ROTATION_OFFSET = 180;
+
+export function getFirstPersonCameraHeight(walkMode = false) {
+    return walkMode ? DEFAULT_WALK_EYE_HEIGHT : AVATAR_DISC_CENTER_HEIGHT;
+}
 
 /**
  * Find the nearest ordinary entity surface, falling back to interactive
@@ -939,6 +944,20 @@ export function normalizeThirdPersonPositionOffset(
     };
 }
 
+export function normalizeProfileThirdPersonPositionOffset(
+    value,
+    { isGuest = false } = {}
+) {
+    const normalized = normalizeThirdPersonPositionOffset(value);
+    // Guest profiles created while the avatar camera used the name/body root
+    // inherited Y=1.7 as an implicit default. Move only that legacy default to
+    // the new disc-centered zero while preserving X/Z and authored values.
+    if (isGuest && normalized.y === DEFAULT_WALK_EYE_HEIGHT) {
+        return { ...normalized, y: 0 };
+    }
+    return normalized;
+}
+
 export function normalizeThirdPersonRotationOffset(
     value,
     fallback = DEFAULT_THIRD_PERSON_ROTATION_OFFSET
@@ -1004,8 +1023,9 @@ export default {
         let allowSpaceCameraEffects = true;
         let allowCustomShaders = false;
         let initialUserSettings = null;
+        const storageApi = this.grid.modules.get('core.storage')?.api;
         try {
-            initialUserSettings = await this.grid.modules.get('core.storage')?.api?.getUserSettings?.();
+            initialUserSettings = await storageApi?.getUserSettings?.();
             allowSpaceCameraEffects = initialUserSettings?.allowSpaceCameraEffects !== false;
             allowCustomShaders = initialUserSettings?.allowCustomShaders === true;
         } catch { /* retain the safe default */ }
@@ -1201,10 +1221,25 @@ export default {
             ? 'third'
             : 'first';
         this.cameraMode = previousState?.cameraMode || persistedCameraMode;
-        this.thirdPersonPositionOffset = normalizeThirdPersonPositionOffset(
-            previousState?.thirdPersonPositionOffset
-                || initialUserSettings?.thirdPersonPositionOffset
+        const thirdPersonPositionSource = previousState?.thirdPersonPositionOffset
+            || initialUserSettings?.thirdPersonPositionOffset;
+        const normalizedThirdPersonPosition = normalizeThirdPersonPositionOffset(
+            thirdPersonPositionSource
         );
+        const isGuestProfile = this.grid.profileManager?.getSession?.()?.isGuest === true;
+        this.thirdPersonPositionOffset = normalizeProfileThirdPersonPositionOffset(
+            thirdPersonPositionSource,
+            { isGuest: isGuestProfile }
+        );
+        if (isGuestProfile
+            && normalizedThirdPersonPosition.y !== this.thirdPersonPositionOffset.y) {
+            try {
+                await storageApi?.setUserSetting?.(
+                    'thirdPersonPositionOffset',
+                    { ...this.thirdPersonPositionOffset }
+                );
+            } catch { /* retry the legacy guest migration on the next load */ }
+        }
         this.thirdPersonRotationOffset = normalizeThirdPersonRotationOffset(
             previousState?.thirdPersonRotationOffset
                 || initialUserSettings?.thirdPersonRotationOffset
@@ -1260,6 +1295,16 @@ export default {
         this._thirdPersonOffsetQuaternionValue = new THREE.Quaternion();
         this._thirdPersonCameraOffset = new THREE.Vector3();
         this._thirdPersonFirstPersonOffset = new THREE.Vector3();
+        this._thirdPersonOrbitTarget = new THREE.Vector3();
+        this._thirdPersonCameraPosition = new THREE.Vector3();
+        this._thirdPersonLookAtMatrix = new THREE.Matrix4();
+        this._thirdPersonCenteredQuaternion = new THREE.Quaternion();
+        this._thirdPersonInputQuaternion = new THREE.Quaternion();
+        this._thirdPersonWorldUp = new THREE.Vector3(0, 1, 0);
+        this._thirdPersonLocalX = new THREE.Vector3(1, 0, 0);
+        this._thirdPersonHandoffQuaternion = previousState?.thirdPersonHandoffQuaternion
+            ? new THREE.Quaternion().copy(previousState.thirdPersonHandoffQuaternion)
+            : null;
 
         if (this.cameraMode === 'third') {
             const retainedPosition = previousState?.thirdPersonPlayerPosition;
@@ -1270,8 +1315,8 @@ export default {
                 this._syncThirdPersonCamera();
             } else {
                 // Cold boot and upgrades from the former "avatar ahead of the
-                // camera" implementation both start the avatar at the exact
-                // current user position, then move the camera to its offset.
+                // camera" implementation derive the avatar body root from the
+                // current first-person height, then apply the camera offset.
                 this.cameraMode = 'first';
                 this._enterThirdPerson();
             }
@@ -1488,6 +1533,8 @@ export default {
                 thirdPersonRotationOffset: { ...this.thirdPersonRotationOffset },
                 thirdPersonPlayerPosition: this.thirdPersonPlayerPosition?.clone?.() || null,
                 thirdPersonPlayerQuaternion: this.thirdPersonPlayerQuaternion?.clone?.() || null,
+                thirdPersonHandoffQuaternion:
+                    this._thirdPersonHandoffQuaternion?.clone?.() || null,
                 walkMode: this.walkMode === true,
                 preferredWalkMode: this._preferredWalkMode === true,
                 walkVerticalVelocity: Number.isFinite(this.walkVerticalVelocity)
@@ -1633,8 +1680,14 @@ export default {
             if (mode !== 'first' && mode !== 'third') return this.cameraMode;
             if (mode === this.cameraMode) return mode;
             this._cameraModeTransition = null;
-            if (mode === 'third') this._enterThirdPerson({ persistDistance: persist });
-            else this._exitThirdPerson();
+            if (mode === 'third') {
+                this._enterThirdPerson({
+                    persistDistance: persist,
+                    preserveRotation: true
+                });
+            } else {
+                this._exitThirdPerson({ preserveRotation: true });
+            }
             if (persist) {
                 this.grid.modules.get('core.storage')?.api?.setUserSetting?.('cameraMode', mode);
             }
@@ -1682,6 +1735,7 @@ export default {
                 (axis) => next[axis] !== this.thirdPersonRotationOffset?.[axis]
             );
             this.thirdPersonRotationOffset = next;
+            if (changed) this._thirdPersonHandoffQuaternion = null;
             if (this.cameraMode === 'third') this._syncThirdPersonCamera();
             if (persist) {
                 this.grid.modules.get('core.storage')?.api?.setUserSetting?.(
@@ -2122,7 +2176,7 @@ export default {
 
         // Where the player "is" for presence, avatars, trigger volumes, and
         // other spatial features. Third person returns its stable avatar
-        // anchor; first-person Walk Mode converts eye height to a body root.
+        // root; first person converts its camera height back to that root.
         getPlayerPose() {
             if (!this.camera) return null;
             if (this.cameraMode === 'third' && this.thirdPersonPlayerPosition) {
@@ -2142,19 +2196,15 @@ export default {
                 'YXZ'
             );
             const rotation = { x: orientation.x, y: orientation.y, z: orientation.z };
-            if (this.walkMode) {
-                const position = this.camera.position.clone();
-                // Presence/avatar positions are body roots. The camera remains
-                // at eye height while a grounded avatar sits exactly on y=0;
-                // jumps lift both by the same amount.
-                position.y = this.camera.position.y - DEFAULT_WALK_EYE_HEIGHT;
-                return {
-                    position: { x: position.x, y: position.y, z: position.z },
-                    rotation
-                };
-            }
-            const p = this.camera.position;
-            return { position: { x: p.x, y: p.y, z: p.z }, rotation };
+            const position = this.camera.position.clone();
+            // Fly mode places the camera at the disc center; Walk Mode keeps
+            // it at eye height. Presence always publishes the body root so a
+            // first/third-person handoff cannot move peers to the name label.
+            position.y -= getFirstPersonCameraHeight(this.walkMode);
+            return {
+                position: { x: position.x, y: position.y, z: position.z },
+                rotation
+            };
         }
     },
 
@@ -2173,8 +2223,14 @@ export default {
         return quaternion.setFromEuler(euler);
     },
 
-    _enterThirdPerson({ persistDistance = true } = {}) {
+    _enterThirdPerson({
+        persistDistance = true,
+        preserveRotation = false
+    } = {}) {
         if (!this.camera) return false;
+        const handoffRotation = preserveRotation
+            ? this.camera.quaternion.clone()
+            : null;
         // Z=0 is the first-person transition origin. An explicit camera-mode
         // toggle still needs to produce a visibly third-person view; wheel
         // pull-back sets a distance above the handoff threshold before it
@@ -2185,25 +2241,31 @@ export default {
             }, { persist: persistDistance });
         }
         const playerPosition = this.camera.position.clone();
-        if (this.walkMode) playerPosition.y -= DEFAULT_WALK_EYE_HEIGHT;
+        playerPosition.y -= getFirstPersonCameraHeight(this.walkMode);
 
         const inverseOffset = this._thirdPersonOffsetQuaternion().invert();
         this.thirdPersonPlayerPosition = playerPosition;
         this.thirdPersonPlayerQuaternion = this.camera.quaternion.clone()
             .multiply(inverseOffset)
             .normalize();
+        this._thirdPersonHandoffQuaternion = handoffRotation;
         this.cameraMode = 'third';
         this._syncThirdPersonCamera();
         return true;
     },
 
-    _exitThirdPerson() {
+    _exitThirdPerson({ preserveRotation = false } = {}) {
         if (!this.camera) return false;
+        const handoffRotation = preserveRotation
+            ? this.camera.quaternion.clone()
+            : null;
         if (this.thirdPersonPlayerPosition) {
             this.camera.position.copy(this.thirdPersonPlayerPosition);
-            if (this.walkMode) this.camera.position.y += DEFAULT_WALK_EYE_HEIGHT;
+            this.camera.position.y += getFirstPersonCameraHeight(this.walkMode);
         }
-        if (this.thirdPersonPlayerQuaternion) {
+        if (handoffRotation) {
+            this.camera.quaternion.copy(handoffRotation);
+        } else if (this.thirdPersonPlayerQuaternion) {
             this.camera.quaternion.copy(this.thirdPersonPlayerQuaternion)
                 .multiply(this._thirdPersonOffsetQuaternion())
                 .normalize();
@@ -2213,6 +2275,7 @@ export default {
         this.thirdPersonPlayerQuaternion = null;
         this._thirdPersonSyncedCameraPosition = null;
         this._thirdPersonSyncedCameraQuaternion = null;
+        this._thirdPersonHandoffQuaternion = null;
         this.camera.updateMatrixWorld?.(true);
         return true;
     },
@@ -2226,32 +2289,52 @@ export default {
             || DEFAULT_THIRD_PERSON_POSITION_OFFSET;
         // Orbit the side/distance offset with the full view rotation so pitch
         // moves the camera over/under the avatar instead of rotating in place.
-        // The explicit Y offset remains world-up, so Ctrl-wheel still raises
-        // and lowers the rig consistently at every viewing angle.
+        // The explicit Y offset remains world-up and is measured from the
+        // stable disc center, so X=0/Y=0 is the natural centered default.
         const cameraOffset = (this._thirdPersonCameraOffset || new THREE.Vector3())
             .set(offset.x, 0, offset.z)
             .applyQuaternion(this.thirdPersonPlayerQuaternion);
-        cameraOffset.y += offset.y;
+        cameraOffset.y += AVATAR_DISC_CENTER_HEIGHT + offset.y;
 
-        // Wheel transitions blend the camera rig itself rather than lerping a
-        // stale world-space position. The camera therefore stays attached to
-        // a moving player throughout the first/third-person handoff. FOV is
-        // intentionally untouched: both modes use the configured perspective
-        // projection while only the rig offset changes.
+        // Presence, movement, and physics retain the grounded body root, while
+        // the camera looks around the disc's stable center above it. Never read
+        // discGroup.position here: its cosmetic hover bob must not make the
+        // camera bob with it.
+        const orbitTarget = (this._thirdPersonOrbitTarget || new THREE.Vector3())
+            .copy(this.thirdPersonPlayerPosition);
+        orbitTarget.y += AVATAR_DISC_CENTER_HEIGHT;
+        const thirdPersonCameraPosition = (
+            this._thirdPersonCameraPosition || new THREE.Vector3()
+        ).copy(this.thirdPersonPlayerPosition).add(cameraOffset);
+
+        // Wheel transitions blend only the camera position. The quaternion at
+        // the start of a first/third-person handoff is held exactly, avoiding
+        // an unwanted tilt or turn while the rig moves into or out of center.
+        // FOV is intentionally untouched in both modes.
         const thirdPersonBlend = this._getCameraModeTransitionBlend?.() ?? 1;
         if (thirdPersonBlend < 1) {
             const firstPersonOffset = (this._thirdPersonFirstPersonOffset
                 || new THREE.Vector3()).set(
                 0,
-                this.walkMode ? DEFAULT_WALK_EYE_HEIGHT : 0,
+                getFirstPersonCameraHeight(this.walkMode),
                 0
             );
             cameraOffset.lerp(firstPersonOffset, 1 - thirdPersonBlend);
         }
         this.camera.position.copy(this.thirdPersonPlayerPosition).add(cameraOffset);
-        this.camera.quaternion.copy(this.thirdPersonPlayerQuaternion)
-            .multiply(this._thirdPersonOffsetQuaternion())
-            .normalize();
+        const authoredRotation = this._thirdPersonOffsetQuaternion();
+        const centeredQuaternion = (
+            this._thirdPersonCenteredQuaternion || new THREE.Quaternion()
+        ).setFromRotationMatrix(
+            (this._thirdPersonLookAtMatrix || new THREE.Matrix4()).lookAt(
+                thirdPersonCameraPosition,
+                orbitTarget,
+                this.camera.up
+            )
+        ).multiply(authoredRotation).normalize();
+        const lockedRotation = this._cameraModeTransition?.quaternion
+            || this._thirdPersonHandoffQuaternion;
+        this.camera.quaternion.copy(lockedRotation || centeredQuaternion);
         this.camera.updateMatrixWorld?.(true);
         if (!this._thirdPersonSyncedCameraPosition) {
             this._thirdPersonSyncedCameraPosition = new THREE.Vector3();
@@ -2280,6 +2363,7 @@ export default {
         if (mode !== 'first' && mode !== 'third') return false;
         const fromBlend = this._getCameraModeTransitionBlend();
         const toBlend = mode === 'third' ? 1 : 0;
+        const quaternion = this.camera?.quaternion?.clone?.() || null;
 
         if (mode === 'third' && this.cameraMode !== 'third') {
             this.api.setCameraMode('third');
@@ -2287,12 +2371,15 @@ export default {
             return false;
         }
 
+        if (quaternion) this._thirdPersonHandoffQuaternion = quaternion.clone();
+
         this._cameraModeTransition = {
             mode,
             elapsed: 0,
             duration: CAMERA_MODE_TRANSITION_DURATION,
             fromBlend,
-            toBlend
+            toBlend,
+            quaternion
         };
         this._syncThirdPersonCamera();
         return true;
@@ -2327,6 +2414,31 @@ export default {
         this.thirdPersonPlayerQuaternion = this.camera.quaternion.clone()
             .multiply(this._thirdPersonOffsetQuaternion().invert())
             .normalize();
+        this._thirdPersonHandoffQuaternion = null;
+        return true;
+    },
+
+    _rotateThirdPersonOrbitOnWorldY(angle) {
+        if (this.cameraMode !== 'third' || !this.thirdPersonPlayerQuaternion) return false;
+        this._thirdPersonHandoffQuaternion = null;
+        const inputRotation = this._thirdPersonInputQuaternion || new THREE.Quaternion();
+        inputRotation.setFromAxisAngle(
+            this._thirdPersonWorldUp || new THREE.Vector3(0, 1, 0),
+            angle
+        );
+        this.thirdPersonPlayerQuaternion.premultiply(inputRotation).normalize();
+        return true;
+    },
+
+    _rotateThirdPersonOrbitOnLocalX(angle) {
+        if (this.cameraMode !== 'third' || !this.thirdPersonPlayerQuaternion) return false;
+        this._thirdPersonHandoffQuaternion = null;
+        const inputRotation = this._thirdPersonInputQuaternion || new THREE.Quaternion();
+        inputRotation.setFromAxisAngle(
+            this._thirdPersonLocalX || new THREE.Vector3(1, 0, 0),
+            angle
+        );
+        this.thirdPersonPlayerQuaternion.multiply(inputRotation).normalize();
         return true;
     },
 
@@ -2872,41 +2984,47 @@ export default {
             movementPosition.addScaledVector(this.velocity, deltaTime);
         }
 
-        let viewRotated = false;
         if (rotateLeft) {
-            this.camera.rotateOnWorldAxis(
-                new THREE.Vector3(0, 1, 0),
-                this.rotateSpeed * deltaTime
-            );
-            viewRotated = true;
+            const angle = this.rotateSpeed * deltaTime;
+            if (!this._rotateThirdPersonOrbitOnWorldY?.(angle)) {
+                this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), angle);
+            }
         }
         if (rotateRight) {
-            this.camera.rotateOnWorldAxis(
-                new THREE.Vector3(0, 1, 0),
-                -this.rotateSpeed * deltaTime
-            );
-            viewRotated = true;
+            const angle = -this.rotateSpeed * deltaTime;
+            if (!this._rotateThirdPersonOrbitOnWorldY?.(angle)) {
+                this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), angle);
+            }
         }
 
         // Mouse Look
         const mouseDelta = input.getMouseDelta();
         if (mouseDelta.x !== 0 || mouseDelta.y !== 0) {
-            this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), -mouseDelta.x * this.lookSpeed);
-            this.camera.rotateX(-mouseDelta.y * this.lookSpeed);
-            viewRotated = true;
+            const yaw = -mouseDelta.x * this.lookSpeed;
+            const pitch = -mouseDelta.y * this.lookSpeed;
+            if (!this._rotateThirdPersonOrbitOnWorldY?.(yaw)) {
+                this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), yaw);
+            }
+            if (!this._rotateThirdPersonOrbitOnLocalX?.(pitch)) {
+                this.camera.rotateX(pitch);
+            }
         }
 
         // Free look (double-click mouse look)
         if (this.freeLookDelta.x !== 0 || this.freeLookDelta.y !== 0) {
-            this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), -this.freeLookDelta.x * this.lookSpeed);
-            this.camera.rotateX(-this.freeLookDelta.y * this.lookSpeed);
+            const yaw = -this.freeLookDelta.x * this.lookSpeed;
+            const pitch = -this.freeLookDelta.y * this.lookSpeed;
+            if (!this._rotateThirdPersonOrbitOnWorldY?.(yaw)) {
+                this.camera.rotateOnWorldAxis(new THREE.Vector3(0, 1, 0), yaw);
+            }
+            if (!this._rotateThirdPersonOrbitOnLocalX?.(pitch)) {
+                this.camera.rotateX(pitch);
+            }
             this.freeLookDelta.x = 0;
             this.freeLookDelta.y = 0;
-            viewRotated = true;
         }
 
         if (this.cameraMode === 'third') {
-            if (viewRotated) this._captureThirdPersonViewRotation?.();
             this._syncThirdPersonCamera?.();
         }
     },

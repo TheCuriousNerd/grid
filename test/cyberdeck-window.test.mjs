@@ -2,9 +2,14 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 
+import {
+    AVATAR_DISC_CENTER_HEIGHT,
+    normalizeAvatarDisc
+} from '../src/core/avatarDisc.js';
 import { CyberdeckWindow, MODULE_MIME } from '../src/modules/core/ui/CyberdeckWindow.js';
 import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
+import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
 
 test('module chip drag-outs spawn three metres in front of the camera', () => {
     const camera = new THREE.PerspectiveCamera();
@@ -74,6 +79,7 @@ class FakeElement {
         this.title = '';
         this.disabled = false;
         this.hidden = false;
+        this.scrollTop = 0;
         this._innerHTML = '';
     }
 
@@ -174,6 +180,8 @@ class FakeElement {
 
     set innerHTML(value) {
         this._innerHTML = String(value);
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
     }
 
     get innerHTML() {
@@ -669,6 +677,42 @@ test('Cyberdeck defers refreshes while a module drag is in flight and flushes on
     assert.equal(renders, 1, 'the deferred refresh re-renders once the drag is over');
 });
 
+test('Cyberdeck preserves pane scroll across same-tab live refreshes', (t) => {
+    const harness = createHarness(t);
+    const root = harness.document.createElement('div');
+    root.className = 'cyb-root';
+    root._cyb = { user: 'peer', tab: 'profile', privateTabs: false };
+    root._cybRenderedTab = 'profile';
+    const oldPane = harness.document.createElement('div');
+    oldPane.className = 'cyb-pane';
+    oldPane.scrollTop = 173;
+    root.appendChild(oldPane);
+
+    harness.cyberdeck._resolveUser = () => ({
+        isSelf: false,
+        key: 'peer',
+        name: 'Peer',
+        profile: null,
+        presence: null,
+        online: false
+    });
+    harness.cyberdeck._renderProfilePane = (pane) => {
+        pane.appendChild(harness.document.createElement('div'));
+    };
+    harness.cyberdeck._render(root);
+
+    const refreshedPane = root.querySelector('.cyb-pane');
+    assert.notEqual(refreshedPane, oldPane);
+    assert.equal(refreshedPane.scrollTop, 173,
+        'profile/presence commits keep the user at the same place in the active tab');
+
+    refreshedPane.scrollTop = 91;
+    root._cybRenderedTab = 'avatar';
+    harness.cyberdeck._render(root);
+    assert.equal(root.querySelector('.cyb-pane').scrollTop, 0,
+        'switching to a different tab starts that tab at the top');
+});
+
 test('Cyberdeck safe mode requires an explicit confirm before entering', async (t) => {
     const harness = createHarness(t);
     const menus = [];
@@ -856,6 +900,10 @@ test('Cyberdeck exposes live XYZ third-person position and rotation offsets', (t
     assert.equal(positionZ.min, '0');
     assert.equal(positionX.getAttribute('aria-label'), 'Third person position X offset');
     assert.equal(rotationY.getAttribute('aria-label'), 'Third person rotation Y offset');
+    const cameraHint = pane.querySelectorAll('.cyb-hint').find((element) =>
+        element.textContent.includes('Position X and Y are measured'));
+    assert.match(cameraHint?.textContent || '',
+        /Position X and Y are measured from the avatar disc center; their reset value is 0/);
 
     positionX.value = '2.5';
     positionX.dispatch('input');
@@ -931,7 +979,7 @@ test('Cyberdeck avatar picker previews alpha live and persists only at gesture b
     const alpha = pane.querySelector('.cyb-color-alpha');
     const alphaNumber = pane.querySelector('.cyb-color-alpha-number');
     assert.equal(picker.value, '#336699');
-    assert.equal(picker.getAttribute('aria-label'), 'Avatar color');
+    assert.equal(picker.getAttribute('aria-label'), 'Avatar identity glow color');
     assert.equal(alpha.value, '50');
     assert.equal(alphaNumber.value, '50');
     assert.equal(alpha.getAttribute('aria-label'), 'Avatar color alpha percent');
@@ -954,6 +1002,290 @@ test('Cyberdeck avatar picker previews alpha live and persists only at gesture b
     alphaNumber.dispatch('change');
     assert.equal(alphaNumber.value, '100');
     assert.deepEqual(commits.at(-1), { color: '#ff0000' });
+});
+
+test('avatar disc controls compose shell, glow, marker, detail, and motion at commit boundaries', (t) => {
+    const harness = createHarness(t);
+    const commits = [];
+    harness.cyberdeck._commit = (value) => commits.push(value);
+    const pane = harness.document.createElement('div');
+    harness.cyberdeck._renderAvatarPane(pane, {
+        isSelf: true,
+        name: 'Local User',
+        profile: {
+            name: 'Local User',
+            publicKey: '04abc123',
+            color: '#336699',
+            avatarDisc: {
+                style: 'data',
+                body: '#112233',
+                accent: '#00ffaa',
+                marker: '#ff00ff',
+                detail: 44,
+                motion: 12
+            }
+        }
+    });
+
+    assert.deepEqual(
+        pane.querySelectorAll('.cyb-disc-pattern').map((button) => button.dataset.discStyle),
+        ['classic', 'data', 'relay', 'orbit']
+    );
+    assert.equal(pane.querySelector('.cyb-avatar').dataset.discStyle, 'data');
+
+    const orbit = pane.querySelectorAll('.cyb-disc-pattern')[3];
+    orbit.onclick();
+    assert.deepEqual(commits.at(-1), {
+        avatarDisc: {
+            style: 'orbit',
+            body: '#112233',
+            accent: '#00ffaa',
+            marker: '#ff00ff',
+            detail: 62,
+            motion: 58
+        }
+    });
+    assert.equal(pane.querySelector('.cyb-avatar').dataset.discStyle, 'orbit');
+
+    const body = pane.querySelector('.cyb-disc-body');
+    assert.equal(body.value, '#112233');
+    assert.equal(body.getAttribute('aria-label'), 'Avatar disc shell color');
+    assert.equal(body.parentNode.querySelector('output').textContent, '#112233');
+    body.value = '#445566';
+    body.dispatch('input');
+    assert.equal(body.parentNode.querySelector('output').textContent, '#445566');
+    assert.equal(commits.length, 1, 'body drags only repaint the preview');
+    body.dispatch('change');
+    assert.equal(commits.at(-1).avatarDisc.body, '#445566');
+
+    const accent = pane.querySelector('.cyb-disc-accent');
+    assert.equal(accent.getAttribute('aria-label'), 'Avatar disc secondary glow color');
+    accent.value = '#ff8800';
+    accent.dispatch('input');
+    assert.equal(commits.length, 2, 'accent drags only repaint the preview');
+    accent.dispatch('change');
+    assert.equal(commits.at(-1).avatarDisc.accent, '#ff8800');
+
+    const marker = pane.querySelector('.cyb-disc-marker');
+    assert.equal(marker.getAttribute('aria-label'), 'Avatar disc forward marker color');
+    marker.value = '#abcdef';
+    marker.dispatch('input');
+    assert.equal(commits.length, 3, 'marker drags only repaint the preview');
+    assert.match(pane.querySelector('.cyb-avatar').innerHTML, /#abcdef/);
+    marker.dispatch('change');
+    assert.equal(commits.at(-1).avatarDisc.marker, '#abcdef');
+
+    const detail = pane.querySelector('.cyb-disc-detail').querySelector('input');
+    detail.value = '91';
+    detail.dispatch('input');
+    assert.equal(commits.length, 4, 'detail drags only repaint the preview');
+    detail.dispatch('change');
+    assert.equal(commits.at(-1).avatarDisc.detail, 91);
+
+    const motion = pane.querySelector('.cyb-disc-motion').querySelector('input');
+    motion.value = '0';
+    motion.dispatch('input');
+    motion.dispatch('change');
+    assert.equal(commits.at(-1).avatarDisc.motion, 0);
+
+    assert.match(pane.querySelector('.cyb-disc-default-copy').textContent,
+        /Default: Relay .* graphite shell #252936 .* secondary derived from Identity glow .* forward marker matches Identity glow/);
+    const reset = pane.querySelector('.cyb-disc-reset');
+    assert.equal(reset.textContent, '↺ Reset disc signature');
+    assert.match(reset.title, /76% detail, and 34% motion/);
+});
+
+test('avatar disc schema normalizes untrusted profile and presence values', () => {
+    assert.deepEqual(normalizeAvatarDisc({
+        style: 'unknown',
+        body: 'not-a-color',
+        accent: 'javascript:bad',
+        marker: 'transparent',
+        detail: 999,
+        motion: -12
+    }, '#336699'), {
+        style: 'relay',
+        body: '#252936',
+        accent: '#a6c489',
+        marker: '#336699',
+        detail: 100,
+        motion: 0
+    });
+});
+
+test('first-person removal preserves the authored disc body on third-person respawn', async () => {
+    const spawned = [];
+    const removed = [];
+    const entities = {
+        api: {
+            async spawn(type, data) {
+                spawned.push({ type, data: structuredClone(data) });
+                return { id: data.id, mesh: new THREE.Group() };
+            },
+            remove(id) {
+                removed.push(id);
+            }
+        }
+    };
+    const scene = {
+        api: {
+            getCameraMode: () => 'third',
+            getPlayerPose: () => ({
+                position: { x: 1, y: 2, z: 3 },
+                rotation: { y: 0.4 }
+            })
+        }
+    };
+    const manager = new PresenceManager({
+        modules: {
+            get: (id) => id === 'core.entities' ? entities
+                : id === 'core.scene' ? scene : null
+        }
+    });
+    manager.localPresence = {
+        userId: 'local',
+        publicKey: '04local',
+        name: 'Local',
+        color: '#336699',
+        avatarDisc: normalizeAvatarDisc({
+            style: 'data',
+            body: '#123456',
+            accent: '#00ffaa',
+            detail: 44,
+            motion: 12
+        }, '#336699')
+    };
+
+    await manager._ensureSelfAvatar();
+    manager._removeSelfAvatar();
+    await manager._ensureSelfAvatar();
+
+    assert.equal(removed.length, 1);
+    assert.equal(spawned.length, 2);
+    assert.equal(spawned[0].data.avatarDisc.body, '#123456');
+    assert.deepEqual(spawned[1].data.avatarDisc, spawned[0].data.avatarDisc);
+});
+
+test('presence broadcasts and remote avatars keep one normalized disc palette', async (t) => {
+    const previousDocument = globalThis.document;
+    const document = new FakeDocument();
+    globalThis.document = document;
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    let broadcast = null;
+    const authoredDisc = normalizeAvatarDisc({
+        style: 'relay',
+        body: '#123456',
+        accent: '#00ffaa',
+        marker: '#ff00ff',
+        detail: 76,
+        motion: 34
+    }, '#aa2244');
+    const sender = new PresenceManager({
+        modules: {
+            get: (id) => id === 'core.network' ? {
+                api: {
+                    getConnectionStatus: () => 'connected',
+                    broadcast: (message) => { broadcast = structuredClone(message); }
+                }
+            } : null
+        }
+    });
+    sender.localPresence = {
+        publicKey: '04sender',
+        userId: 'sender',
+        name: 'Sender',
+        color: '#aa2244',
+        avatarDisc: authoredDisc,
+        availability: 'online',
+        position: { x: 1, y: 0.3, z: 2 },
+        rotation: { y: 0 },
+        gaze: {},
+        speaking: false,
+        audioLevel: 0
+    };
+    sender._updateLocalPositionFromCamera = () => {};
+    sender._getLayerListSnapshot = () => [];
+    sender._broadcastPresence();
+    assert.deepEqual(broadcast.payload.avatarDisc, authoredDisc);
+
+    const receiverGrid = {
+        modules: {
+            get: (id) => id === 'core.entities' ? {
+                api: {
+                    async spawn(type, data) {
+                        const avatar = new AvatarEntity(data.id, type, data, receiverGrid);
+                        await avatar.onCreate();
+                        avatar.applyStoredAppearance();
+                        return avatar;
+                    }
+                }
+            } : id === 'core.users' ? {
+                api: {
+                    getCurrentUser: () => ({ publicKey: '04receiver' }),
+                    getRemoteUser: () => null,
+                    getRemoteUsers: () => []
+                }
+            } : id === 'core.network' ? {
+                manager: { blockedPeers: new Set() }
+            } : null
+        }
+    };
+    const receiver = new PresenceManager(receiverGrid);
+    await receiver._spawnAvatar(broadcast.payload);
+    const remoteAvatar = receiver.avatarEntities.get('04sender');
+    assert.equal(remoteAvatar.discBody.material.color.getHex(), 0x123456);
+    const remoteAccent = [];
+    remoteAvatar._discVisuals.traverse((object) => {
+        if (object.material?.userData?.avatarDiscRole === 'accent') {
+            remoteAccent.push(object.material.color.getHex());
+        }
+    });
+    assert.ok(remoteAccent.length > 0);
+    assert.ok(remoteAccent.every((hex) => hex === 0x00ffaa));
+    assert.equal(remoteAvatar.notch.material.color.getHex(), 0xff00ff);
+
+    const updatedPresence = {
+        ...broadcast.payload,
+        avatarDisc: {
+            ...authoredDisc,
+            style: 'orbit',
+            body: '#654321',
+            accent: '#ff8800',
+            marker: '#abcdef'
+        }
+    };
+    receiver.remotePresences.set('04sender', updatedPresence);
+    receiver._updateAvatar('04sender', updatedPresence);
+    assert.equal(remoteAvatar.data.avatarDisc.style, 'orbit');
+    assert.equal(remoteAvatar.discBody.material.color.getHex(), 0x654321);
+    const updatedAccent = [];
+    remoteAvatar._discVisuals.traverse((object) => {
+        if (object.material?.userData?.avatarDiscRole === 'accent') {
+            updatedAccent.push(object.material.color.getHex());
+        }
+    });
+    assert.ok(updatedAccent.every((hex) => hex === 0xff8800));
+    assert.equal(remoteAvatar.notch.material.color.getHex(), 0xabcdef);
+
+    receiver._handlePresenceUpdate({
+        ...updatedPresence,
+        avatarDisc: {
+            style: 'data',
+            body: 'invalid',
+            accent: '#3366ff',
+            marker: 'invalid',
+            detail: 52,
+            motion: 18
+        }
+    }, 'peer-sender');
+    assert.equal(receiver.remotePresences.get('04sender').avatarDisc.body, '#252936',
+        'the receiver stores the same normalized fallback that it renders');
+    assert.equal(receiver.remotePresences.get('04sender').avatarDisc.marker, '#aa2244');
+    assert.equal(remoteAvatar.discBody.material.color.getHex(), 0x252936);
 });
 
 test('Cyberdeck profile security section exposes password rotation and encrypted backup', (t) => {
@@ -1044,8 +1376,46 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     await avatar.onCreate();
 
     const initialAlpha = 128 / 255;
+    assert.equal(avatar.discGroup.position.y, AVATAR_DISC_CENTER_HEIGHT,
+        'the disc starts at the shared stable camera-orbit target');
     assert.equal(avatar.data.color, '#33669980');
+    assert.equal(avatar.data.avatarDisc.style, 'relay');
+    assert.equal(avatar.data.avatarDisc.body, '#252936');
+    assert.equal(avatar.discBody.geometry.type, 'CylinderGeometry');
+    assert.equal(avatar.discBody.geometry.parameters.openEnded, true,
+        'the physical shell has no solid cap that can hide the signature from below');
+    assert.ok(avatar._discBackFace,
+        'the complete signature is mirrored onto the underside');
+    assert.equal(avatar._discBackFace.rotation.y, Math.PI,
+        'the complete underside signature receives the requested half-turn');
+    const undersideRoles = new Set();
+    let undersideMarker = null;
+    avatar._discBackFace.traverse((object) => {
+        const role = object.material?.userData?.avatarDiscRole;
+        if (role) undersideRoles.add(role);
+        if (role === 'direction') undersideMarker = object;
+    });
+    assert.deepEqual([...undersideRoles].sort(),
+        ['accent', 'body', 'direction', 'glass', 'primary']);
+    avatar._discVisuals.updateMatrixWorld(true);
+    const frontMarkerPosition = avatar.notch.getWorldPosition(new THREE.Vector3());
+    const undersideMarkerPosition = undersideMarker.getWorldPosition(new THREE.Vector3());
+    assert.ok(Math.abs(frontMarkerPosition.z - undersideMarkerPosition.z) < 1e-9,
+        'the underside half-turn keeps its dot on the same physical forward edge');
+    assert.ok(Math.abs(frontMarkerPosition.x - undersideMarkerPosition.x) < 1e-9);
+    assert.equal(avatar.discBody.material.color.getHex(), 0x252936);
+    assert.equal(avatar.discBody.material.type, 'MeshStandardMaterial');
+    assert.equal(avatar.discBody.material.metalness, 0.18);
+    assert.equal(avatar.discBody.material.roughness, 0.72);
+    assert.equal(avatar.discBody.material.envMapIntensity, 0.25,
+        'the shell keeps scene lighting with a restrained reflection');
     assert.equal(avatar.ring.material.color.getHex(), 0x336699);
+    assert.equal(avatar.notch.material.color.getHex(), 0x336699);
+    avatar.applyStoredAppearance();
+    assert.equal(avatar.discBody.material.color.getHex(), 0x252936,
+        'the generic post-spawn appearance pass must not tint the body');
+    assert.equal(avatar.ring.material.color.getHex(), 0x336699,
+        'the post-spawn appearance pass keeps the primary identity track');
     assert.ok(Math.abs(avatar.ring.material.opacity - 0.9 * initialAlpha) < 1e-9);
     assert.ok(Math.abs(avatar.notch.material.opacity - initialAlpha) < 1e-9);
     assert.ok(Math.abs(avatar.gazeRay.material.opacity - 0.6 * initialAlpha) < 1e-9);
@@ -1060,7 +1430,11 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     avatar.setColor('#ff000040');
     const nextAlpha = 64 / 255;
     assert.equal(avatar.data.color, '#ff000040');
+    assert.equal(avatar.data.avatarDisc.accent, '#6b6bff',
+        'legacy profiles keep an identity-derived accent when their primary color changes');
     assert.equal(avatar.ring.material.color.getHex(), 0xff0000);
+    assert.equal(avatar.notch.material.color.getHex(), 0xff0000,
+        'an unauthored marker continues to follow the Identity glow');
     assert.ok(Math.abs(avatar.ring.material.opacity - 0.4 * nextAlpha) < 1e-9);
     assert.ok(Math.abs(avatar.notch.material.opacity - nextAlpha) < 1e-9);
     assert.ok(Math.abs(avatar.videoBorder.material.opacity - nextAlpha) < 1e-9);
@@ -1077,10 +1451,114 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
 
     avatar.setPresence({
         position: { x: 4, y: 2, z: -3 },
-        rotation: { y: Math.PI / 3 }
+        rotation: { y: Math.PI / 3 },
+        avatarDisc: {
+            style: 'orbit',
+            body: '#123456',
+            accent: '#00ffaa',
+            marker: '#ff00ff',
+            detail: 68,
+            motion: 100
+        }
     }, { immediate: true });
     assert.deepEqual(avatar.position.toArray(), [4, 2, -3]);
     assert.deepEqual(avatar.targetPosition.toArray(), [4, 2, -3]);
     assert.deepEqual(avatar.mesh.position.toArray(), [4, 2, -3]);
     assert.equal(avatar.discGroup.rotation.y, Math.PI / 3);
+    assert.equal(avatar.data.avatarDisc.style, 'orbit');
+    assert.equal(avatar.data.avatarDisc.body, '#123456');
+    assert.equal(avatar.discBody.material.color.getHex(), 0x123456);
+    assert.equal(avatar.notch.material.color.getHex(), 0xff00ff);
+    avatar.applyStoredAppearance();
+    assert.equal(avatar.discBody.material.color.getHex(), 0x123456,
+        'camera-mode respawns preserve the independently authored body');
+    const authoredAccentMaterial = [];
+    avatar._discVisuals.traverse((object) => {
+        if (object.material?.userData?.avatarDiscRole === 'accent') {
+            authoredAccentMaterial.push(object.material);
+        }
+    });
+    assert.equal(authoredAccentMaterial[0].color.getHex(), 0x00ffaa,
+        'camera-mode respawns preserve the independently authored accent');
+    avatar.setColor('#00ff00');
+    assert.equal(avatar.data.avatarDisc.accent, '#00ffaa',
+        'an explicitly authored accent stays independent from the primary color');
+    assert.equal(avatar.notch.material.color.getHex(), 0xff00ff,
+        'an explicitly authored forward marker stays independent from Identity glow');
+    let animatedLayer = null;
+    avatar._discFaceVisuals.traverse((child) => {
+        if (!animatedLayer && child.userData.avatarDiscRotation) animatedLayer = child;
+    });
+    const beforeRotation = animatedLayer.rotation.y;
+    avatar.onUpdate(0.5);
+    assert.notEqual(avatar.discGroup.position.y, AVATAR_DISC_CENTER_HEIGHT,
+        'hover animation remains a visual child offset, not the camera anchor');
+    assert.ok(Math.abs(
+        avatar.discGroup.position.y - AVATAR_DISC_CENTER_HEIGHT
+    ) <= 0.02);
+    assert.notEqual(animatedLayer.rotation.y, beforeRotation,
+        'authored motion rotates only the patterned data layer');
+
+    avatar.setAvatarDisc({
+        style: 'orbit',
+        body: '#123456',
+        accent: '#00ffaa',
+        marker: '#ff00ff',
+        detail: 68,
+        motion: 0
+    });
+    let frozenLayer = null;
+    avatar._discFaceVisuals.traverse((child) => {
+        if (!frozenLayer && child.userData.avatarDiscRotation) frozenLayer = child;
+    });
+    const frozenRotation = frozenLayer.rotation.y;
+    avatar.onUpdate(0.5);
+    assert.equal(frozenLayer.rotation.y, frozenRotation,
+        'motion zero leaves the authored disc completely still');
+});
+
+test('local self avatar stays non-pickable after a live disc rebuild', async (t) => {
+    const previousDocument = globalThis.document;
+    const document = new FakeDocument();
+    globalThis.document = document;
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const avatar = new AvatarEntity('avatar-local-self', 'core:avatar', {
+        name: 'Local',
+        color: '#336699',
+        localUser: true
+    }, { modules: { get: () => null } });
+    await avatar.onCreate();
+
+    // EntityManager applies its generic tags after onCreate; PresenceManager
+    // then disables picking for the local camera-rig avatar.
+    avatar.mesh.traverse((object) => {
+        if (object.isMesh) object.userData.entityId = avatar.id;
+    });
+    avatar.setRaycastEnabled(false);
+    const findTaggedObject = () => {
+        let taggedObject = null;
+        avatar.mesh.traverse((object) => {
+            if (object.userData?.entityId) taggedObject = object;
+        });
+        return taggedObject;
+    };
+    assert.equal(findTaggedObject(), null);
+
+    avatar.setPresence({
+        avatarDisc: {
+            style: 'orbit',
+            body: '#123456',
+            accent: '#00ffaa',
+            marker: '#ff00ff',
+            detail: 68,
+            motion: 20
+        }
+    });
+
+    assert.equal(findTaggedObject(), null,
+        'pattern changes do not make the local avatar intercept world raycasts');
 });
