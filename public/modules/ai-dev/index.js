@@ -646,6 +646,7 @@ const aiDev = {
         this.sessionOwnerKey = null;
         this.spaceToolInFlight = new Set();
         this.views = new Set();
+        this.viewDisposals = new Set();
         this.status = {
             connected: false,
             authenticated: false,
@@ -747,6 +748,8 @@ const aiDev = {
 
     async onUnload(grid, { reloading } = {}) {
         this.disposed = true;
+        const viewDisposals = [...this.views].map((view) => this._disposeView(view));
+        await Promise.allSettled([...viewDisposals, ...this.viewDisposals]);
         this._closeSocket();
         this.views.clear();
         if (!reloading) {
@@ -786,7 +789,7 @@ const aiDev = {
             minHeight: 420,
             resizable: true,
             privatePlacement: true,
-            onDispose: () => this.views.delete(view)
+            onDispose: () => void this._disposeView(view)
         };
     },
 
@@ -929,6 +932,7 @@ const aiDev = {
             root, status, mode, model, effort, newThread, threadSelect, closeThread, login, stop,
             transcript, busyIndicator, prompt, send, loginInfo, attach, fileInput, attachmentTray,
             dropHint, approvalPopup, attachments: [], uploadingFiles: 0, dismissedApprovals: new Set(),
+            disposed: false, disposePromise: null, fileTasks: new Set(),
             approvalTimeout, turnTimeout, maxSpaceActions, maxAttachments, maxAttachmentSize,
             saveLimits, limitsRevision: -1,
             pairingInfo, pairingLabel, pairingInput, pair
@@ -938,7 +942,7 @@ const aiDev = {
         send.onclick = () => void this._sendPrompt(view);
         attach.onclick = () => fileInput.click();
         fileInput.onchange = () => {
-            void this._addFiles(view, fileInput.files);
+            void this._queueFiles(view, fileInput.files);
             fileInput.value = '';
         };
         prompt.onkeydown = (event) => {
@@ -989,7 +993,7 @@ const aiDev = {
             event.preventDefault();
             event.stopPropagation();
             dropHint.style.display = 'none';
-            void this._addFiles(view, event.dataTransfer.files);
+            void this._queueFiles(view, event.dataTransfer.files);
         };
         pair.onclick = () => {
             if (this.pairingMode === 'code') {
@@ -1420,7 +1424,9 @@ const aiDev = {
     },
 
     async _request(type, payload = {}) {
-        await this._connect();
+        if (!this.socketReady || this.socket?.readyState !== WebSocket.OPEN) {
+            await this._connect();
+        }
         if (!this.socketReady || this.socket?.readyState !== WebSocket.OPEN) {
             throw new Error('AI Dev is not connected');
         }
@@ -1469,7 +1475,42 @@ const aiDev = {
         });
     },
 
+    _queueFiles(view, fileList) {
+        if (view.disposed) return Promise.resolve();
+        const task = this._addFiles(view, fileList);
+        view.fileTasks.add(task);
+        void task.finally(() => view.fileTasks.delete(task));
+        return task;
+    },
+
+    _disposeView(view) {
+        if (!view || view.disposePromise) return view?.disposePromise || Promise.resolve();
+        view.disposed = true;
+        this.views.delete(view);
+        const attachments = view.attachments.splice(0);
+        const task = Promise.allSettled([
+            ...attachments.map((attachment) =>
+                this._discardAttachment(attachment.attachmentId)),
+            ...view.fileTasks
+        ]).then(() => undefined);
+        view.disposePromise = task;
+        this.viewDisposals.add(task);
+        void task.finally(() => this.viewDisposals.delete(task));
+        return task;
+    },
+
+    async _discardAttachment(attachmentId) {
+        if (!attachmentId) return;
+        try {
+            await this._request('attachment/remove', { attachmentId });
+        } catch {
+            // Closing the socket also bounds the private session. Cleanup is best-effort
+            // when the local host disappears while a window or module is being disposed.
+        }
+    },
+
     async _addFiles(view, fileList) {
+        if (view.disposed) return;
         if (this.busy) {
             this._notify('Wait for the active Codex turn to finish before attaching files');
             return;
@@ -1496,12 +1537,16 @@ const aiDev = {
                     size: file.size,
                     data: bytesToBase64(await file.arrayBuffer())
                 });
-                view.attachments.push(uploaded);
+                if (view.disposed || this.disposed) {
+                    await this._discardAttachment(uploaded.attachmentId);
+                } else {
+                    view.attachments.push(uploaded);
+                }
             } catch (error) {
                 this._notify(`${file.name}: ${error.message}`);
             } finally {
                 view.uploadingFiles -= 1;
-                this._renderView(view);
+                if (!view.disposed) this._renderView(view);
             }
         }
     },
