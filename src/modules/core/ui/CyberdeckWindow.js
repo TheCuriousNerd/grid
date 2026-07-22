@@ -394,6 +394,11 @@ export class CyberdeckWindow {
     _render(root) {
         const state = root._cyb;
         if (!state) return;
+        const previousPane = root.querySelector('.cyb-pane');
+        const previousScrollTop = root._cybRenderedTab === state.tab
+            && Number.isFinite(previousPane?.scrollTop)
+            ? previousPane.scrollTop
+            : 0;
         const info = this._resolveUser(state.user);
 
         const tabs = info.isSelf && state.privateTabs
@@ -452,6 +457,8 @@ export class CyberdeckWindow {
         } else {
             this._renderProfilePane(pane, info);
         }
+        root._cybRenderedTab = state.tab;
+        pane.scrollTop = previousScrollTop;
     }
 
     _syncParams(root) {
@@ -887,6 +894,16 @@ export class CyberdeckWindow {
         let currentRgb = color.rgb;
         let currentAlpha = color.alpha;
         let currentDisc = normalizeAvatarDisc(info.profile?.avatarDisc, color.serialized);
+        let defaultCopy = null;
+
+        const updateDefaultCopy = () => {
+            if (!defaultCopy) return;
+            const defaults = normalizeAvatarDisc(null,
+                serializeColor(currentRgb, currentAlpha));
+            defaultCopy.textContent = `Default: Relay · graphite shell ${defaults.body.toUpperCase()} · ` +
+                `secondary derived from Identity glow (${defaults.accent.toUpperCase()}) · ` +
+                `${defaults.detail}% detail · ${defaults.motion}% motion`;
+        };
 
         // Live preview: swatch clicks and picker drags update it before commit.
         const preview = document.createElement('div');
@@ -906,6 +923,7 @@ export class CyberdeckWindow {
             const refreshed = this._avatarPreview(resolved.serialized, 96, currentDisc);
             previewAvatar.innerHTML = refreshed.innerHTML;
             previewAvatar.dataset.discStyle = refreshed.dataset.discStyle;
+            updateDefaultCopy();
         };
 
         const repaintDisc = (value) => {
@@ -951,31 +969,42 @@ export class CyberdeckWindow {
         patternRow.appendChild(patterns);
         form.appendChild(patternRow);
 
-        const designRow = this._fieldRow('Disc signature');
+        const designRow = this._fieldRow('Disc materials & signal');
+        const designHelp = document.createElement('div');
+        designHelp.className = 'cyb-disc-explainer';
+        designHelp.textContent = 'Identity glow colors the primary tracks and facing marker. ' +
+            'Shell colors the physical rim. Secondary glow colors the supporting data tracks.';
+        designRow.appendChild(designHelp);
         const designGrid = document.createElement('div');
         designGrid.className = 'cyb-disc-design';
 
         const colorControl = (label, className, value, field) => {
             const control = document.createElement('label');
             control.className = `cyb-disc-control ${className}-control`;
+            const line = document.createElement('span');
             const text = document.createElement('span');
             text.textContent = label;
+            const output = document.createElement('output');
+            output.textContent = value.toUpperCase();
+            line.append(text, output);
             const picker = document.createElement('input');
             picker.type = 'color';
             picker.className = className;
             picker.value = value;
             picker.setAttribute('aria-label', `Avatar disc ${label.toLowerCase()} color`);
-            picker.addEventListener('input', () =>
-                repaintDisc({ ...currentDisc, [field]: picker.value }));
+            picker.addEventListener('input', () => {
+                output.textContent = picker.value.toUpperCase();
+                repaintDisc({ ...currentDisc, [field]: picker.value });
+            });
             picker.addEventListener('change', () =>
                 commitDisc({ ...currentDisc, [field]: picker.value }));
-            control.append(text, picker);
+            control.append(line, picker);
             return control;
         };
         const bodyControl = colorControl(
-            'Body', 'cyb-disc-body', currentDisc.body, 'body');
+            'Shell', 'cyb-disc-body', currentDisc.body, 'body');
         const accentControl = colorControl(
-            'Accent', 'cyb-disc-accent', currentDisc.accent, 'accent');
+            'Secondary glow', 'cyb-disc-accent', currentDisc.accent, 'accent');
 
         const rangeControl = (label, className, value, onInput, onChange) => {
             const control = document.createElement('label');
@@ -1011,16 +1040,25 @@ export class CyberdeckWindow {
         const resetDisc = document.createElement('button');
         resetDisc.type = 'button';
         resetDisc.className = 'cyb-btn cyb-btn-small cyb-disc-reset';
-        resetDisc.textContent = '↺ Signature default';
-        resetDisc.title = 'Restore the layered identity-derived disc';
+        resetDisc.textContent = '↺ Reset disc signature';
+        resetDisc.title = 'Restore Relay, graphite shell, identity-derived secondary glow, 76% detail, and 34% motion';
         resetDisc.onclick = () => commitDisc(null);
 
         designGrid.append(bodyControl, accentControl, detailControl, motionControl, resetDisc);
         designRow.appendChild(designGrid);
+        defaultCopy = document.createElement('div');
+        defaultCopy.className = 'cyb-disc-default-copy';
+        updateDefaultCopy();
+        designRow.appendChild(defaultCopy);
         form.appendChild(designRow);
 
         // Color: preset swatches + free picker + identity reset.
-        const colorRow = this._fieldRow('Avatar color');
+        const colorRow = this._fieldRow('Identity glow');
+        const identityHelp = document.createElement('div');
+        identityHelp.className = 'cyb-disc-explainer';
+        identityHelp.textContent = 'Your primary luminous tracks, facing marker, and public profile color. ' +
+            'Transparency applies to the luminous tracks, not the physical shell.';
+        colorRow.appendChild(identityHelp);
 
         const swatches = document.createElement('div');
         swatches.className = 'cyb-swatches';
@@ -1046,8 +1084,8 @@ export class CyberdeckWindow {
         picker.type = 'color';
         picker.className = 'cyb-color-picker';
         picker.value = color.rgb;
-        picker.title = 'Pick a custom color';
-        picker.setAttribute('aria-label', 'Avatar color');
+        picker.title = 'Pick the primary identity glow color';
+        picker.setAttribute('aria-label', 'Avatar identity glow color');
         picker.addEventListener('input', () =>
             repaint(serializeColor(picker.value, currentAlpha))); // live preview while dragging
         picker.addEventListener('change', () =>
@@ -2438,9 +2476,19 @@ export class CyberdeckWindow {
             }
             .cyb-disc-design {
                 display: grid;
-                grid-template-columns: 72px 72px minmax(70px, 1fr) minmax(70px, 1fr);
+                grid-template-columns: minmax(92px, 1fr) minmax(112px, 1fr) minmax(70px, 1fr) minmax(70px, 1fr);
                 gap: 10px;
                 align-items: end;
+            }
+            .cyb-disc-explainer,
+            .cyb-disc-default-copy {
+                color: rgba(255,255,255,0.46);
+                font-size: 10px;
+                line-height: 1.45;
+            }
+            .cyb-disc-default-copy {
+                margin-top: 1px;
+                color: rgba(165,243,252,0.58);
             }
             .cyb-disc-reset { grid-column: 1 / -1; }
             .cyb-disc-control {

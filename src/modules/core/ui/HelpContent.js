@@ -287,8 +287,11 @@ const BUILT_IN_HELP_PAGES = [
                 <li><strong>Profile</strong> — edit your display name and bio, inspect your public identity,
                     upgrade a passwordless guest, change your password, or export an encrypted profile backup.</li>
                 <li><strong>Avatar</strong> — shape your identity disc with Classic, Data, Relay, or Orbit
-                    patterns; tune its body, accent, detail, motion, and identity color; switch first- or
-                    third-person camera;
+                    patterns; tune its shell, secondary glow, detail, motion, and Identity glow. Identity glow
+                    colors the primary tracks, facing marker, and public profile color; Shell colors the physical
+                    rim; Secondary glow colors supporting data tracks. Reset disc signature restores Relay with
+                    a graphite shell, an Identity-glow-derived secondary, 76% detail, and 34% motion. Switch first-
+                    or third-person camera;
                     tune third-person position/rotation offsets; toggle Walk/Fly Mode; and adjust the camera
                     field of view. Disc changes are part of your public presence, so other people in the space
                     see the same design.</li>
