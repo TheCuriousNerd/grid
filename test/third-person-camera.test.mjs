@@ -129,34 +129,34 @@ test('third-person offset normalization clamps unsafe values and preserves defau
     });
 });
 
-test('guest profiles migrate the former Y default to the camera-origin zero', () => {
+test('profiles migrate the former Y default to the camera-origin zero', () => {
     assert.deepEqual(normalizeProfileThirdPersonPositionOffset({
         x: 0,
         y: 1.7,
         z: 4.25
-    }, { isGuest: true }), {
+    }), {
         x: 0,
         y: 0,
         z: 4.25
     });
     assert.deepEqual(normalizeProfileThirdPersonPositionOffset({
-        x: 0,
-        y: 1.7,
+        x: 0.5,
+        y: 2.25,
         z: 4.25
-    }, { isGuest: false }), {
-        x: 0,
-        y: 1.7,
+    }), {
+        x: 0.5,
+        y: 2.25,
         z: 4.25
-    });
+    }, 'authored Y offsets remain intact');
     assert.deepEqual(normalizeProfileThirdPersonPositionOffset({
         x: 0.5,
         y: 1.7,
         z: 4.25
-    }, { isGuest: true }), {
+    }), {
         x: 0.5,
         y: 0,
         z: 4.25
-    }, 'guest migration preserves independently authored X and Z offsets');
+    }, 'migration preserves independently authored X and Z offsets');
 });
 
 test('entering third person anchors the avatar without changing the camera rotation', () => {
