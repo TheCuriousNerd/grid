@@ -33,6 +33,11 @@ export class AvatarEntity extends Entity {
     static name = 'User Avatar';
 
     async onCreate() {
+        // The local third-person avatar is part of the camera rig rather than
+        // an interactive world target. Keep that distinction as entity state
+        // so rebuilding the disc cannot accidentally restore raycast tags.
+        this._raycastEnabled = this.data.localUser !== true;
+
         // Current appearance; setName/setColor keep these in sync so live
         // profile edits can be diffed against them.
         this._name = this.data.name || 'User';
@@ -250,9 +255,26 @@ export class AvatarEntity extends Entity {
         mesh.rotation.x = -Math.PI / 2;
         mesh.position.y = y;
         mesh.renderOrder = this._discRenderOrder(material);
-        mesh.userData.entityId = this.id;
+        this._tagRaycastObject(mesh);
         (this._discFaceVisuals || this._discVisuals).add(mesh);
         return mesh;
+    }
+
+    _tagRaycastObject(object) {
+        if (this._raycastEnabled) object.userData.entityId = this.id;
+        else delete object.userData.entityId;
+    }
+
+    setRaycastEnabled(enabled) {
+        this._raycastEnabled = enabled !== false;
+        this.mesh?.traverse?.((object) => {
+            if (!object.userData) return;
+            if (!this._raycastEnabled) {
+                delete object.userData.entityId;
+            } else if (object.isMesh) {
+                object.userData.entityId = this.id;
+            }
+        });
     }
 
     _discRenderOrder(material) {
@@ -272,7 +294,7 @@ export class AvatarEntity extends Entity {
         mesh.rotation.x = -Math.PI / 2;
         mesh.position.y = y;
         mesh.renderOrder = this._discRenderOrder(material);
-        mesh.userData.entityId = this.id;
+        this._tagRaycastObject(mesh);
         parent.add(mesh);
         return mesh;
     }
@@ -321,7 +343,7 @@ export class AvatarEntity extends Entity {
         );
         this.discBody.position.y = -0.008;
         this.discBody.renderOrder = 0;
-        this.discBody.userData.entityId = this.id;
+        this._tagRaycastObject(this.discBody);
         this._discVisuals.add(this.discBody);
         this.discRim = this._ring(
             0.181, 0.2, this._bodyMaterial(bodyColor), 0.001);
