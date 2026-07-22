@@ -201,9 +201,13 @@ export class WindowManager {
         this.placedWindowLocalDirection = new THREE.Vector3();
         this.placedWindowLocalPoint = new THREE.Vector3();
         this.placedWindowWorldPoint = new THREE.Vector3();
+        this.placedWindowTextureSampleUv = new THREE.Vector2();
         this.placedWindowOcclusionCandidates = [];
         this.placedWindowOcclusionHits = [];
         this.placedWindowTraversalStack = [];
+        this.placedWindowOcclusionSampleCanvas = null;
+        this.placedWindowOcclusionSampleContext = null;
+        this.placedWindowUnsampleableTextureSources = new WeakSet();
         this.fallbackCanvas = null;
         this.fallbackCanvasListeners = null;
         this.forwardingPlacedWindowEvent = false;
@@ -307,6 +311,9 @@ export class WindowManager {
         this.placedWindowOcclusionCandidates.length = 0;
         this.placedWindowOcclusionHits.length = 0;
         this.placedWindowTraversalStack.length = 0;
+        this.placedWindowOcclusionSampleCanvas = null;
+        this.placedWindowOcclusionSampleContext = null;
+        this.placedWindowUnsampleableTextureSources = new WeakSet();
         this.minimizedDock?.remove();
         this.minimizedDock = null;
         this.styleEl?.remove();
@@ -597,10 +604,7 @@ export class WindowManager {
             if (current.visible === false) return false;
             current = current.parent;
         }
-        const source = hit?.object?.material;
-        const material = Array.isArray(source)
-            ? source[Number(hit?.face?.materialIndex) || 0]
-            : source;
+        const material = this._placedWindowMaterialForHit(hit);
         if (!material || material.visible === false || material.colorWrite === false) return false;
         const opacity = THREE.MathUtils.clamp(
             Number.isFinite(Number(material.opacity)) ? Number(material.opacity) : 1,
@@ -609,7 +613,144 @@ export class WindowManager {
         );
         if (material.transparent === true
             && opacity <= PLACED_WINDOW_OCCLUSION_ALPHA_EPSILON) return false;
-        return true;
+
+        let effectiveAlpha = opacity;
+        const usesFragmentAlpha = material.transparent === true || Number(material.alphaTest) > 0;
+        if (material.map && usesFragmentAlpha) {
+            const sampledAlpha = this._samplePlacedWindowTextureChannel(
+                material.map,
+                hit,
+                'alpha'
+            );
+            // Cross-origin and unsupported sources stay conservative: hiding
+            // DOM behind a rendered texel is safer than leaking it through a
+            // surface whose alpha Chromium will not let us inspect.
+            if (sampledAlpha !== null) effectiveAlpha *= sampledAlpha;
+        }
+        if (material.alphaMap && usesFragmentAlpha) {
+            // Three consumes the alpha map's green channel, with a UV
+            // transform independent from the color map.
+            const sampledAlphaMap = this._samplePlacedWindowTextureChannel(
+                material.alphaMap,
+                hit,
+                'green'
+            );
+            if (sampledAlphaMap !== null) effectiveAlpha *= sampledAlphaMap;
+        }
+        const alphaTest = THREE.MathUtils.clamp(
+            Number.isFinite(Number(material.alphaTest)) ? Number(material.alphaTest) : 0,
+            0,
+            1
+        );
+        if (alphaTest > 0 && effectiveAlpha < alphaTest) return false;
+        return material.transparent !== true
+            || effectiveAlpha > PLACED_WINDOW_OCCLUSION_ALPHA_EPSILON;
+    }
+
+    _placedWindowMaterialForHit(hit) {
+        const material = hit?.object?.material;
+        if (!Array.isArray(material)) return material || null;
+        const index = Number(hit?.face?.materialIndex);
+        return material[Number.isInteger(index) ? index : 0] || null;
+    }
+
+    _samplePlacedWindowTextureChannel(texture, hit, channel) {
+        const source = texture?.image;
+        const uvChannel = Math.max(0, Math.floor(Number(texture?.channel) || 0));
+        const sourceUv = uvChannel > 0
+            ? (hit?.[`uv${uvChannel}`] || (uvChannel === 1 ? hit?.uv2 : null) || hit?.uv)
+            : hit?.uv;
+        if (!source || !sourceUv || !texture?.transformUv) return null;
+        this.placedWindowTextureSampleUv.copy(sourceUv);
+        if (texture.matrixAutoUpdate !== false) texture.updateMatrix?.();
+        texture.transformUv(this.placedWindowTextureSampleUv);
+        if (!Number.isFinite(this.placedWindowTextureSampleUv.x)
+            || !Number.isFinite(this.placedWindowTextureSampleUv.y)) return null;
+
+        const width = Math.floor(Number(source.naturalWidth || source.videoWidth || source.width));
+        const height = Math.floor(Number(source.naturalHeight || source.videoHeight || source.height));
+        if (!Number.isFinite(width) || width <= 0 || !Number.isFinite(height) || height <= 0) {
+            return null;
+        }
+        const x = THREE.MathUtils.clamp(
+            Math.floor(this.placedWindowTextureSampleUv.x * width),
+            0,
+            width - 1
+        );
+        const y = THREE.MathUtils.clamp(
+            Math.floor(this.placedWindowTextureSampleUv.y * height),
+            0,
+            height - 1
+        );
+        if (ArrayBuffer.isView(source.data)) {
+            return this._samplePlacedWindowDataTextureChannel(
+                texture,
+                source.data,
+                width,
+                height,
+                x,
+                y,
+                channel
+            );
+        }
+        if ((typeof source !== 'object' && typeof source !== 'function')
+            || this.placedWindowUnsampleableTextureSources.has(source)) return null;
+        const context = this._getPlacedWindowOcclusionSampleContext();
+        if (!context) return null;
+        try {
+            context.clearRect(0, 0, 1, 1);
+            context.drawImage(source, x, y, 1, 1, 0, 0, 1, 1);
+            const data = context.getImageData(0, 0, 1, 1).data;
+            return data[channel === 'green' ? 1 : 3] / 255;
+        } catch {
+            this.placedWindowUnsampleableTextureSources.add(source);
+            return null;
+        }
+    }
+
+    _samplePlacedWindowDataTextureChannel(texture, data, width, height, x, y, channel) {
+        const pixels = width * height;
+        const channels = pixels > 0 ? data.length / pixels : 0;
+        if (!Number.isInteger(channels) || channels <= 0) return null;
+        const component = channel === 'green' ? 1 : 3;
+        if (component >= channels) return channel === 'alpha' ? 1 : null;
+        const value = Number(data[(y * width + x) * channels + component]);
+        if (!Number.isFinite(value)) return null;
+        if (data instanceof Uint8Array || data instanceof Uint8ClampedArray) {
+            return THREE.MathUtils.clamp(value / 255, 0, 1);
+        }
+        if (data instanceof Float32Array && texture.type === THREE.FloatType) {
+            return THREE.MathUtils.clamp(value, 0, 1);
+        }
+        if (texture.type === THREE.UnsignedShortType) {
+            return THREE.MathUtils.clamp(value / 65535, 0, 1);
+        }
+        if (texture.type === THREE.UnsignedIntType) {
+            return THREE.MathUtils.clamp(value / 4294967295, 0, 1);
+        }
+        return null;
+    }
+
+    _getPlacedWindowOcclusionSampleContext() {
+        if (this.placedWindowOcclusionSampleContext) {
+            return this.placedWindowOcclusionSampleContext;
+        }
+        try {
+            const canvas = typeof globalThis.OffscreenCanvas === 'function'
+                ? new globalThis.OffscreenCanvas(1, 1)
+                : globalThis.document?.createElement?.('canvas');
+            if (!canvas) return null;
+            canvas.width = 1;
+            canvas.height = 1;
+            const context = canvas.getContext?.('2d', { willReadFrequently: true });
+            if (!context?.drawImage || !context?.getImageData || !context?.clearRect) return null;
+            context.imageSmoothingEnabled = false;
+            this.placedWindowOcclusionSampleCanvas = canvas;
+            this.placedWindowOcclusionSampleContext = context;
+            return context;
+        } catch {
+            return null;
+        }
     }
 
     _applyPlacedWindowOcclusionMask(win, mask, width, height) {
