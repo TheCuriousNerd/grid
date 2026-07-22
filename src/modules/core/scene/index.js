@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
+import { PLACED_WINDOW_PUNCH_LAYER } from '../ui/WindowManager.js';
 import {
     normalizeCameraEffectConfig,
     PostProcessManager
@@ -1579,6 +1580,13 @@ export default {
             return this.renderCamera || this.navigationCamera || this.camera || null;
         },
 
+        // WindowManager uses this final pre-render seam so CSS3D surfaces and
+        // their punch meshes adopt transforms after every ordinary module
+        // (including components, physics, and navigation) has updated.
+        usesPlacedDomRenderSeam() {
+            return true;
+        },
+
         getInteractionCamera() {
             return this.renderCamera || this.navigationCamera || this.camera || null;
         },
@@ -1897,10 +1905,21 @@ export default {
             const render = (frame = null) => {
                 const camera = this.renderCamera || this.navigationCamera || this.camera;
                 if (!this.renderer || !this.scene || !camera) return;
+                // Placed-window punch meshes clear canvas pixels to alpha 0
+                // and belong only in the frame the user composites with the
+                // DOM underlay. Only the main render camera enables their
+                // layer; probes, minimap, and capture paths keep real pixels.
+                camera.layers?.enable?.(PLACED_WINDOW_PUNCH_LAYER);
                 const scheduledDelta = Number(frame?.delta);
                 const renderDelta = frame && Number.isFinite(scheduledDelta)
                     ? scheduledDelta
                     : deltaTime;
+                this.grid.modules.emit?.('scene:before-render', {
+                    scene: this.scene,
+                    renderer: this.renderer,
+                    camera,
+                    deltaTime: renderDelta
+                });
                 this.postProcessManager?.setCamera?.(camera);
                 const clear = this.cameraDirector?.getClearSettings?.() || { mode: 'space' };
                 const previousBackground = this.scene.background;
@@ -1944,40 +1963,64 @@ export default {
             const outputHeight = Math.round(THREE.MathUtils.clamp(Number(height) || 360, 1, 1080));
 
             this.postProcessManager?.setCamera?.(camera);
-            if (this.postProcessManager) this.postProcessManager.render(0);
-            else this.renderer.render(this.scene, camera);
+            // Thumbnails must show real scene pixels, not the alpha-0 holes
+            // punched for the DOM window underlay (the DOM is not part of
+            // this canvas), so the capture render skips the punch layer.
+            const punchLayerEnabled = camera.layers?.isEnabled?.(PLACED_WINDOW_PUNCH_LAYER) === true;
+            camera.layers?.disable?.(PLACED_WINDOW_PUNCH_LAYER);
+            try {
+                if (this.postProcessManager) this.postProcessManager.render(0);
+                else this.renderer.render(this.scene, camera);
+                const source = this.renderer.domElement;
+                const sourceWidth = Number(source?.width);
+                const sourceHeight = Number(source?.height);
+                if (!source || !sourceWidth || !sourceHeight) return null;
 
-            const source = this.renderer.domElement;
-            const sourceWidth = Number(source?.width);
-            const sourceHeight = Number(source?.height);
-            if (!source || !sourceWidth || !sourceHeight) return null;
+                const output = document.createElement('canvas');
+                output.width = outputWidth;
+                output.height = outputHeight;
+                const context = output.getContext('2d', { alpha: false });
+                if (!context) return null;
 
-            const output = document.createElement('canvas');
-            output.width = outputWidth;
-            output.height = outputHeight;
-            const context = output.getContext('2d', { alpha: false });
-            if (!context) return null;
+                const sourceAspect = sourceWidth / sourceHeight;
+                const targetAspect = outputWidth / outputHeight;
+                let sx = 0;
+                let sy = 0;
+                let sw = sourceWidth;
+                let sh = sourceHeight;
+                if (sourceAspect > targetAspect) {
+                    sw = sourceHeight * targetAspect;
+                    sx = (sourceWidth - sw) / 2;
+                } else if (sourceAspect < targetAspect) {
+                    sh = sourceWidth / targetAspect;
+                    sy = (sourceHeight - sh) / 2;
+                }
 
-            const sourceAspect = sourceWidth / sourceHeight;
-            const targetAspect = outputWidth / outputHeight;
-            let sx = 0;
-            let sy = 0;
-            let sw = sourceWidth;
-            let sh = sourceHeight;
-            if (sourceAspect > targetAspect) {
-                sw = sourceHeight * targetAspect;
-                sx = (sourceWidth - sw) / 2;
-            } else if (sourceAspect < targetAspect) {
-                sh = sourceWidth / targetAspect;
-                sy = (sourceHeight - sh) / 2;
+                context.fillStyle = '#111111';
+                context.fillRect(0, 0, outputWidth, outputHeight);
+                context.imageSmoothingEnabled = true;
+                context.imageSmoothingQuality = 'high';
+                context.drawImage(source, sx, sy, sw, sh, 0, 0, outputWidth, outputHeight);
+                return output;
+            } finally {
+                if (punchLayerEnabled) {
+                    camera.layers.enable(PLACED_WINDOW_PUNCH_LAYER);
+                    // The capture rendered into the visible canvas. Restore
+                    // the punched composite synchronously so Chromium never
+                    // presents a portal-free flash, including early returns
+                    // and failed capture renders.
+                    try {
+                        this.grid?.modules?.emit?.('scene:before-render', {
+                            scene: this.scene,
+                            renderer: this.renderer,
+                            camera,
+                            deltaTime: 0
+                        });
+                        if (this.postProcessManager) this.postProcessManager.render(0);
+                        else this.renderer.render(this.scene, camera);
+                    } catch { /* the next scheduled frame remains authoritative */ }
+                }
             }
-
-            context.fillStyle = '#111111';
-            context.fillRect(0, 0, outputWidth, outputHeight);
-            context.imageSmoothingEnabled = true;
-            context.imageSmoothingQuality = 'high';
-            context.drawImage(source, sx, sy, sw, sh, 0, 0, outputWidth, outputHeight);
-            return output;
         },
 
         // Apply FOV immediately so sliders can preview without queuing a

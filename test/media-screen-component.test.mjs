@@ -8,6 +8,7 @@ import {
     createMediaScreenComponentDefinition,
     fitMediaScreenTextureSize,
     MEDIA_SCREEN_MAX_TEXTURE_DIMENSION,
+    mediaScreenWebCompositingMode,
     MediaScreenComponentRuntime,
     normalizeMediaScreenWebUrl
 } from '../src/modules/core/components/builtins/MediaScreenComponent.js';
@@ -352,6 +353,25 @@ test('media screen web URLs reject blank and relative app-recursive sources', ()
     }
 });
 
+test('web screens punch only when their outer frame is fully opaque', () => {
+    assert.equal(mediaScreenWebCompositingMode({
+        opacity: 1,
+        backgroundColor: '#05070a'
+    }), 'opaque-punch');
+    assert.equal(mediaScreenWebCompositingMode({
+        opacity: 0.5,
+        backgroundColor: '#05070a'
+    }), 'overlay');
+    assert.equal(mediaScreenWebCompositingMode({
+        opacity: 1,
+        backgroundColor: '#05070a80'
+    }), 'overlay');
+    assert.equal(mediaScreenWebCompositingMode({
+        opacity: 0,
+        backgroundColor: '#05070a'
+    }), 'overlay', 'a hidden screen must never leave a canvas hole');
+});
+
 test('web screens require local activation before making a request', async () => {
     const previousDocument = globalThis.document;
     globalThis.document = {
@@ -360,6 +380,7 @@ test('web screens require local activation before making a request', async () =>
     };
     const statuses = [];
     const surfaceCalls = [];
+    const compositingModes = [];
     const definition = createMediaScreenComponentDefinition();
     const component = {
         id: 'web-screen',
@@ -381,6 +402,7 @@ test('web screens require local activation before making a request', async () =>
                     element: options.element,
                     setInteractive() {},
                     setDoubleSided() {},
+                    setCompositingMode(mode) { compositingModes.push(mode); },
                     destroy() { options.element.remove(); }
                 };
             } } };
@@ -391,6 +413,7 @@ test('web screens require local activation before making a request', async () =>
     try {
         await runtime.start();
         assert.equal(surfaceCalls.length, 1);
+        assert.equal(surfaceCalls[0].compositingMode, 'opaque-punch');
         assert.equal(runtime.iframe, null, 'serialized URL does not create a requesting iframe');
         assert.match(statuses.at(-1).message, /Load website/);
         const button = runtime.webConsent.children[2];
@@ -400,6 +423,15 @@ test('web screens require local activation before making a request', async () =>
         assert.equal(runtime.iframe.referrerPolicy, 'no-referrer');
         assert.equal(runtime.iframe.attributes.get('sandbox'), '', 'scripts default to disabled');
         assert.equal(runtime.iframe.attributes.get('credentialless'), '');
+
+        let previousSnapshot = JSON.stringify(component);
+        component.properties.opacity = 0.5;
+        await runtime.update(component, previousSnapshot);
+        previousSnapshot = JSON.stringify(component);
+        component.properties.opacity = 1;
+        await runtime.update(component, previousSnapshot);
+        assert.deepEqual(compositingModes, ['overlay', 'opaque-punch'],
+            'live opacity updates migrate the existing web surface between compositing paths');
         await runtime.destroy();
     } finally {
         globalThis.document = previousDocument;
@@ -437,33 +469,14 @@ test('blank web source creates no managed surface', async () => {
     }
 });
 
-test('web rebuild and destroy release cached scene and camera references', async () => {
+test('web rebuild and destroy tear down the managed world surface', async () => {
     const previousDocument = globalThis.document;
     globalThis.document = {
         baseURI: 'http://localhost:5173/index.html',
         createElement: (tagName) => new FakeElement(tagName)
     };
-    const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 100);
-    camera.position.set(0, 0, 5);
-    camera.lookAt(0, 0, 0);
-    camera.updateMatrixWorld(true);
     const hostMesh = new THREE.Group();
-    scene.add(hostMesh);
-    const occluderMaterial = new THREE.MeshBasicMaterial();
-    const occluder = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 0.5), occluderMaterial);
-    occluder.position.z = 2;
-    scene.add(occluder);
-    const particleGeometry = new THREE.BufferGeometry();
-    particleGeometry.setAttribute('position', new THREE.Float32BufferAttribute([10, 0, 2], 3));
-    particleGeometry.setAttribute('aSize', new THREE.Float32BufferAttribute([0.08], 1));
-    particleGeometry.setAttribute('aAlpha', new THREE.Float32BufferAttribute([1], 1));
-    particleGeometry.setDrawRange(0, 1);
-    const particleMaterial = new THREE.ShaderMaterial({ transparent: true });
-    const particles = new THREE.Points(particleGeometry, particleMaterial);
-    particles.name = 'grid-particle-effect:teardown-test';
-    scene.add(particles);
-    scene.updateMatrixWorld(true);
+    const surfaces = [];
     const defaults = createMediaScreenComponentDefinition().defaultProperties;
     let component = {
         id: 'teardown-web-screen',
@@ -479,35 +492,30 @@ test('web rebuild and destroy release cached scene and camera references', async
         setStatus() {},
         releaseAsset() {},
         grid: { modules: { get(id) {
-            if (id === 'core.scene') return {
-                scene,
-                camera,
-                renderer: { domElement: { width: 1000, height: 1000 } }
-            };
             if (id === 'core.ui') return { api: { createWorldSurface(options) {
-                return {
+                const surface = {
                     element: options.element,
+                    anchor: options.anchor,
+                    destroyed: false,
                     setInteractive() {},
                     setDoubleSided() {},
-                    destroy() { options.element.remove(); }
+                    destroy() {
+                        surface.destroyed = true;
+                        options.element.remove();
+                    }
                 };
+                surfaces.push(surface);
+                return surface;
             } } };
             return null;
         } } }
     });
-    const assertOcclusionReferencesReleased = () => {
-        assert.equal(runtime.occlusionCandidates.length, 0);
-        assert.equal(runtime.occlusionPointObjects.length, 0);
-        assert.equal(runtime.occlusionTraversalStack.length, 0);
-        assert.equal(runtime.occlusionHits.length, 0);
-        assert.equal(runtime.raycaster.camera, null);
-    };
     try {
         await runtime.start();
-        assert.equal(runtime.raycaster.camera, camera);
-        assert.ok(runtime.occlusionCandidates.includes(occluder));
-        assert.ok(runtime.occlusionPointObjects.includes(particles));
-        runtime.occlusionTraversalStack.push(occluder);
+        assert.equal(surfaces.length, 1);
+        assert.equal(surfaces[0].anchor, runtime.webAnchor,
+            'the punch-through surface follows the screen anchor');
+        assert.equal(runtime.webAnchor.parent, runtime.root);
 
         const webSnapshot = JSON.stringify(component);
         component = {
@@ -515,7 +523,10 @@ test('web rebuild and destroy release cached scene and camera references', async
             properties: { ...component.properties, sourceMode: 'asset', asset: null }
         };
         await runtime.update(component, webSnapshot);
-        assertOcclusionReferencesReleased();
+        assert.equal(surfaces[0].destroyed, true,
+            'leaving web mode destroys the managed surface handle');
+        assert.equal(runtime.webSurface, null);
+        assert.equal(runtime.webAnchor, null);
 
         const assetSnapshot = JSON.stringify(component);
         component = {
@@ -527,17 +538,12 @@ test('web rebuild and destroy release cached scene and camera references', async
             }
         };
         await runtime.update(component, assetSnapshot);
-        assert.equal(runtime.raycaster.camera, camera);
-        assert.ok(runtime.occlusionCandidates.includes(occluder));
-        runtime.occlusionTraversalStack.push(occluder);
+        assert.equal(surfaces.length, 2);
+        assert.equal(surfaces[1].destroyed, false);
         await runtime.destroy();
-        assertOcclusionReferencesReleased();
+        assert.equal(surfaces[1].destroyed, true);
     } finally {
         await runtime.destroy();
-        occluder.geometry.dispose();
-        occluderMaterial.dispose();
-        particleGeometry.dispose();
-        particleMaterial.dispose();
         if (previousDocument === undefined) delete globalThis.document;
         else globalThis.document = previousDocument;
     }
@@ -688,7 +694,7 @@ test('overlapping media screens keep a replaced base hidden until the final owne
     }
 });
 
-test('web media screens hide when world geometry is closer to the camera', async () => {
+test('web media screens delegate occlusion to the punch-through underlay', async () => {
     const previousDocument = globalThis.document;
     globalThis.document = {
         baseURI: 'http://localhost:5173/index.html',
@@ -697,25 +703,15 @@ test('web media screens hide when world geometry is closer to the camera', async
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 100);
     camera.position.set(0, 0, 5);
-    camera.lookAt(0, 0, 0);
     camera.updateMatrixWorld(true);
     const hostMaterial = new THREE.MeshBasicMaterial();
     const hostMesh = new THREE.Mesh(new THREE.BoxGeometry(), hostMaterial);
     scene.add(hostMesh);
-    const occluderMaterial = new THREE.MeshBasicMaterial({
-        transparent: true,
-        opacity: 0.5,
-        depthWrite: false
-    });
+    const occluderMaterial = new THREE.MeshBasicMaterial();
     const occluder = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 0.5), occluderMaterial);
     occluder.position.z = 2;
     scene.add(occluder);
-    const spriteMaterial = new THREE.SpriteMaterial();
-    const sprite = new THREE.Sprite(spriteMaterial);
-    sprite.position.x = 10;
-    scene.add(sprite);
     scene.updateMatrixWorld(true);
-    const entities = [{ mesh: hostMesh }, { mesh: occluder }, { mesh: sprite }];
     const definition = createMediaScreenComponentDefinition();
     const component = {
         id: 'occluded-web-screen',
@@ -725,7 +721,8 @@ test('web media screens hide when world geometry is closer to the camera', async
             url: 'https://example.com/dashboard'
         }
     };
-    const context = {
+    const surfaceCalls = [];
+    const runtime = new MediaScreenComponentRuntime({
         object: { id: 'occluded-web-host', mesh: hostMesh },
         getComponent: () => component,
         setStatus() {},
@@ -736,8 +733,8 @@ test('web media screens hide when world geometry is closer to the camera', async
                 camera,
                 renderer: { domElement: { width: 1000, height: 1000 } }
             };
-            if (id === 'core.entities') return { api: { getAll: () => entities } };
             if (id === 'core.ui') return { api: { createWorldSurface(options) {
+                surfaceCalls.push(options);
                 return {
                     element: options.element,
                     setInteractive() {},
@@ -747,228 +744,29 @@ test('web media screens hide when world geometry is closer to the camera', async
             } } };
             return null;
         } } }
-    };
-    const runtime = new MediaScreenComponentRuntime(context);
+    });
     try {
         await runtime.start();
-        assert.equal(runtime.needsUpdate, true);
-        assert.equal(runtime.raycaster.camera, camera,
-            'sprite raycasts receive the active camera instead of reading null.matrixWorld');
-        assert.equal(runtime.webFrame.style.visibility, 'hidden');
-
-        entities.splice(1, 1);
-        occluder.removeFromParent();
-        runtime.updateFrame(0.1);
-        assert.equal(runtime.webFrame.style.visibility, '');
-        assert.equal(runtime.webFrame.style.maskImage, '');
-
-        const partialMaterial = new THREE.MeshBasicMaterial();
-        const partial = new THREE.Mesh(new THREE.BoxGeometry(0.3, 2, 0.5), partialMaterial);
-        partial.position.set(0.5, 0, 2);
-        scene.add(partial);
-        scene.updateMatrixWorld(true);
-        runtime.updateFrame(0.1);
-        assert.equal(runtime.webFrame.style.visibility, '');
-        assert.match(runtime.webFrame.style.maskImage, /data:image\/svg\+xml/,
-            'a scene-root visual outside the entity roster receives a partial occlusion mask');
-        partial.removeFromParent();
-        runtime.updateFrame(0.1);
-        assert.equal(runtime.webFrame.style.maskImage, '');
-        partial.geometry.dispose();
-        partialMaterial.dispose();
+        // The managed surface renders behind the punched canvas: the GPU
+        // depth test hides it behind foreground geometry, so the runtime
+        // neither polls per frame nor rewrites CSS masks anymore.
+        assert.equal(surfaceCalls.length, 1);
+        assert.equal(surfaceCalls[0].anchor, runtime.webAnchor);
+        assert.equal(runtime.needsUpdate, false,
+            'web surfaces no longer request continuous CPU occlusion updates');
+        runtime.updateFrame(0.5);
+        assert.equal(runtime.webFrame.style.visibility ?? '', '',
+            'occlusion never hides the frame through CSS visibility');
+        assert.equal(runtime.webFrame.style.maskImage ?? '', '',
+            'occlusion never applies an SVG sample mask');
         await runtime.destroy();
-        assert.equal(runtime.needsUpdate, false);
     } finally {
         await runtime.destroy();
         hostMesh.geometry.dispose();
         hostMaterial.dispose();
         occluder.geometry.dispose();
         occluderMaterial.dispose();
-        spriteMaterial.dispose();
         if (previousDocument === undefined) delete globalThis.document;
         else globalThis.document = previousDocument;
     }
-});
-
-test('web media occlusion projects scaled-parent particles once without Points raycasts', async () => {
-    const previousDocument = globalThis.document;
-    globalThis.document = {
-        baseURI: 'http://localhost:5173/index.html',
-        createElement: (tagName) => new FakeElement(tagName)
-    };
-    const camera = new THREE.PerspectiveCamera(75, 1, 0.1, 100);
-    camera.position.set(0, 0, 5);
-    camera.lookAt(0, 0, 0);
-    camera.updateMatrixWorld(true);
-    const scene = new THREE.Scene();
-    const hostMesh = new THREE.Group();
-    scene.add(hostMesh);
-    const geometry = new THREE.BufferGeometry();
-    // The inherited 0.01 scale places this particle at world (0.01, 0, 2).
-    // Three's Points.raycast divides its threshold by points.scale instead of
-    // matrixWorld scale, which misses this visible particle.
-    geometry.setAttribute('position', new THREE.Float32BufferAttribute([1, 0, 200], 3));
-    geometry.setAttribute('aSize', new THREE.Float32BufferAttribute([0.08], 1));
-    geometry.setAttribute('aAlpha', new THREE.Float32BufferAttribute([1], 1));
-    geometry.setDrawRange(0, 1);
-    const material = new THREE.ShaderMaterial({ transparent: true });
-    const points = new THREE.Points(geometry, material);
-    points.name = 'grid-particle-effect:scaled-parent-test';
-    let pointRaycastCalls = 0;
-    const originalRaycast = points.raycast.bind(points);
-    points.raycast = (...args) => {
-        pointRaycastCalls++;
-        return originalRaycast(...args);
-    };
-    const scaledParent = new THREE.Group();
-    scaledParent.scale.setScalar(0.01);
-    scaledParent.add(points);
-    scene.add(scaledParent);
-    const unknownGeometry = new THREE.BufferGeometry();
-    unknownGeometry.setAttribute('position', new THREE.Float32BufferAttribute([0, 0, 2], 3));
-    const unknownMaterial = new THREE.PointsMaterial({ size: 100, sizeAttenuation: false });
-    const unknownPoints = new THREE.Points(unknownGeometry, unknownMaterial);
-    let unknownPointRaycastCalls = 0;
-    const originalUnknownRaycast = unknownPoints.raycast.bind(unknownPoints);
-    unknownPoints.raycast = (...args) => {
-        unknownPointRaycastCalls++;
-        return originalUnknownRaycast(...args);
-    };
-    scene.add(unknownPoints);
-    scene.updateMatrixWorld(true);
-    const component = {
-        id: 'particle-occluded-web-screen',
-        properties: {
-            ...createMediaScreenComponentDefinition().defaultProperties,
-            sourceMode: 'url',
-            url: 'https://example.com/particles'
-        }
-    };
-    const runtime = new MediaScreenComponentRuntime({
-        object: { id: 'particle-screen-host', mesh: hostMesh },
-        getComponent: () => component,
-        setStatus() {},
-        releaseAsset() {},
-        grid: { modules: { get(id) {
-            if (id === 'core.scene') return {
-                scene,
-                camera,
-                renderer: { domElement: { width: 1000, height: 1000 } }
-            };
-            if (id === 'core.ui') return { api: { createWorldSurface(options) {
-                return {
-                    element: options.element,
-                    setInteractive() {},
-                    setDoubleSided() {},
-                    destroy() { options.element.remove(); }
-                };
-            } } };
-            return null;
-        } } }
-    });
-    try {
-        await runtime.start();
-        assert.equal(pointRaycastCalls, 0,
-            'known Grid points are projected once instead of recursively raycast 45 times');
-        assert.equal(unknownPointRaycastCalls, 0, 'unknown Points remain non-occluding');
-        assert.equal(runtime.webFrame.style.visibility, '');
-        assert.match(runtime.webFrame.style.maskImage, /data:image\/svg\+xml/,
-            'the inherited-scale particle covers the center sample');
-        assert.match(runtime.webOcclusionSignature, /1/);
-        assert.match(runtime.webOcclusionSignature, /0/);
-
-        geometry.attributes.aAlpha.setX(0, 0);
-        geometry.attributes.aAlpha.needsUpdate = true;
-        runtime.updateFrame(0.1);
-        assert.equal(runtime.webFrame.style.maskImage, '',
-            'particles discarded by live aAlpha do not mask the web surface');
-        assert.equal(pointRaycastCalls, 0);
-        assert.equal(unknownPointRaycastCalls, 0);
-    } finally {
-        await runtime.destroy();
-        geometry.dispose();
-        material.dispose();
-        unknownGeometry.dispose();
-        unknownMaterial.dispose();
-        if (previousDocument === undefined) delete globalThis.document;
-        else globalThis.document = previousDocument;
-    }
-});
-
-test('web media occlusion respects face materials and transformed texture alpha', () => {
-    const texture = new THREE.DataTexture(
-        new Uint8Array([
-            255, 255, 255, 0,
-            255, 255, 255, 255
-        ]),
-        2,
-        1,
-        THREE.RGBAFormat,
-        THREE.UnsignedByteType
-    );
-    texture.flipY = false;
-    texture.needsUpdate = true;
-    const alphaMap = new THREE.DataTexture(
-        new Uint8Array([
-            255, 0, 255, 255,
-            255, 255, 255, 255
-        ]),
-        2,
-        1,
-        THREE.RGBAFormat,
-        THREE.UnsignedByteType
-    );
-    alphaMap.flipY = false;
-    alphaMap.needsUpdate = true;
-    const opaqueMaterial = new THREE.MeshBasicMaterial();
-    const cutoutMaterial = new THREE.MeshBasicMaterial({
-        map: texture,
-        transparent: true,
-        alphaTest: 0.001
-    });
-    const mesh = new THREE.Mesh(new THREE.PlaneGeometry(), [opaqueMaterial, cutoutMaterial]);
-    const runtime = new MediaScreenComponentRuntime({ object: {} });
-    runtime.root = new THREE.Group();
-    const hit = {
-        object: mesh,
-        face: { materialIndex: 1 },
-        uv: new THREE.Vector2(0.25, 0.5)
-    };
-
-    assert.equal(runtime._isOccludingHit(hit), false,
-        'the hit face uses its cutout material instead of another opaque group material');
-    hit.uv.x = 0.75;
-    assert.equal(runtime._isOccludingHit(hit), true, 'an opaque map texel still occludes');
-
-    hit.uv.x = 0.25;
-    texture.offset.x = 0.5;
-    assert.equal(runtime._isOccludingHit(hit), true,
-        'the color-map transform is applied before alpha sampling');
-
-    texture.offset.x = 0;
-    hit.uv.x = 0.25;
-    cutoutMaterial.map = null;
-    cutoutMaterial.alphaMap = alphaMap;
-    assert.equal(runtime._isOccludingHit(hit), false,
-        'Three alphaMap green-channel transparency participates in occlusion');
-    hit.uv.x = 0.75;
-    assert.equal(runtime._isOccludingHit(hit), true,
-        'an opaque alphaMap green channel still occludes');
-    hit.uv.x = 0.25;
-    alphaMap.offset.x = 0.5;
-    assert.equal(runtime._isOccludingHit(hit), true,
-        'the alphaMap applies its own UV transform');
-
-    cutoutMaterial.alphaMap = null;
-    cutoutMaterial.map = new THREE.Texture({ width: 1, height: 1 });
-    cutoutMaterial.map.flipY = false;
-    assert.equal(runtime._isOccludingHit(hit), true,
-        'an unsupported image source remains a conservative occluder');
-
-    cutoutMaterial.map.dispose();
-    mesh.geometry.dispose();
-    opaqueMaterial.dispose();
-    cutoutMaterial.dispose();
-    texture.dispose();
-    alphaMap.dispose();
 });

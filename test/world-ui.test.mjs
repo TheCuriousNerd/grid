@@ -270,11 +270,13 @@ test('World UI runtime remounts authored documents and disposes its local surfac
             }
         };
         let destroyedSurfaces = 0;
+        const compositingModes = [];
         const messages = [];
         const localizationRequests = [];
         const ui = {
             api: {
-                createWorldSurface({ element, anchor, interactive }) {
+                createWorldSurface({ element, anchor, interactive, compositingMode }) {
+                    compositingModes.push(compositingMode);
                     return {
                         element,
                         anchor,
@@ -311,6 +313,8 @@ test('World UI runtime remounts authored documents and disposes its local surfac
         };
         const runtime = new WorldUIComponentRuntime(context);
         runtime.start();
+        assert.deepEqual(compositingModes, ['overlay'],
+            'authored DOM alpha stays above the canvas instead of exposing a full punch');
         assert.equal(context.object.mesh.children.length, 1);
         assert.deepEqual(runtime.anchor.position.toArray(), [1, 2, 3]);
         assert.equal(runtime.setValue('name', 'local-edit'), true);
@@ -341,6 +345,7 @@ test('World UI runtime remounts authored documents and disposes its local surfac
             }
         };
         runtime.update();
+        assert.deepEqual(compositingModes, ['overlay', 'overlay']);
         assert.equal(runtime.model.width, 900);
         assert.equal(runtime.view.nodes.get('name').value, 'local-edit');
         assert.equal(runtime.view.diagnostics.activeNodeId, 'name');
