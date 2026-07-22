@@ -209,7 +209,10 @@ export class AvatarEntity extends Entity {
             color,
             side: THREE.DoubleSide,
             transparent: true,
-            depthWrite: false,
+            // The dark face plate writes depth so the mirrored underside does
+            // not bleed through it. Luminous tracks sit slightly above the
+            // plate and keep depthWrite disabled.
+            depthWrite: role === 'glass',
             opacity
         });
         material.userData.avatarDiscRole = role;
@@ -219,12 +222,15 @@ export class AvatarEntity extends Entity {
 
     _bodyMaterial(color) {
         const bodyColor = new THREE.Color(color);
-        const material = new THREE.MeshStandardMaterial({
+        // The shell color is authored identity data, so it must not shift with
+        // scene lights or viewing angle. Geometry supplies the physical rim;
+        // an unlit material keeps the picker value visually trustworthy.
+        const material = new THREE.MeshBasicMaterial({
             color: bodyColor,
-            emissive: bodyColor.clone().multiplyScalar(0.14),
-            metalness: 0.58,
-            roughness: 0.34,
+            side: THREE.DoubleSide,
             transparent: true,
+            depthWrite: true,
+            toneMapped: false,
             opacity: 0.96
         });
         material.userData.avatarDiscRole = 'body';
@@ -236,19 +242,29 @@ export class AvatarEntity extends Entity {
         const mesh = new THREE.Mesh(geometry, material);
         mesh.rotation.x = -Math.PI / 2;
         mesh.position.y = y;
+        mesh.renderOrder = this._discRenderOrder(material);
         mesh.userData.entityId = this.id;
-        this._discVisuals.add(mesh);
+        (this._discFaceVisuals || this._discVisuals).add(mesh);
         return mesh;
     }
 
+    _discRenderOrder(material) {
+        const role = material?.userData?.avatarDiscRole;
+        if (role === 'glass') return 1;
+        if (role === 'primary' || role === 'accent') return 2;
+        if (role === 'direction') return 3;
+        return 0;
+    }
+
     _ring(inner, outer, material, y, thetaStart = 0, thetaLength = Math.PI * 2,
-        parent = this._discVisuals) {
+        parent = this._discFaceVisuals || this._discVisuals) {
         const mesh = new THREE.Mesh(
             new THREE.RingGeometry(inner, outer, 48, 1, thetaStart, thetaLength),
             material
         );
         mesh.rotation.x = -Math.PI / 2;
         mesh.position.y = y;
+        mesh.renderOrder = this._discRenderOrder(material);
         mesh.userData.entityId = this.id;
         parent.add(mesh);
         return mesh;
@@ -258,7 +274,7 @@ export class AvatarEntity extends Entity {
         rotationFactor = 0) {
         const group = new THREE.Group();
         group.userData.avatarDiscRotation = rotationFactor;
-        this._discVisuals.add(group);
+        (this._discFaceVisuals || this._discVisuals).add(group);
         const step = Math.PI * 2 / count;
         const length = Math.max(0.025, step - gap);
         for (let i = 0; i < count; i++) {
@@ -274,6 +290,13 @@ export class AvatarEntity extends Entity {
         this._discVisuals.name = 'avatar-disc-visuals';
         this.discGroup.add(this._discVisuals);
 
+        // The patterned face is cloned onto the underside after construction.
+        // Keeping it separate from the physical side wall makes the complete
+        // signature readable from either side of the horizontal avatar.
+        this._discFaceVisuals = new THREE.Group();
+        this._discFaceVisuals.name = 'avatar-disc-face-front';
+        this._discVisuals.add(this._discFaceVisuals);
+
         const appearance = this._discAppearance;
         const bodyColor = new THREE.Color(appearance.body);
         const accentColor = new THREE.Color(appearance.accent);
@@ -282,53 +305,65 @@ export class AvatarEntity extends Entity {
         const accent = (opacity = 1) => this._discMaterial('accent', accentColor, opacity);
         const glass = (opacity = 0.82) => this._discMaterial('glass', 0x090b18, opacity);
 
-        // Tron-like physical body beneath the luminous face: a slim metallic
-        // puck rather than a floating decal. The dark top plate keeps every
-        // pattern legible against a bright world.
+        // Tron-like physical shell beneath the luminous face. The cylinder is
+        // deliberately open-ended: closed caps become a solid-color avatar
+        // whenever the camera crosses beneath the disc.
         this.discBody = new THREE.Mesh(
-            new THREE.CylinderGeometry(0.2, 0.2, 0.018, 48),
+            new THREE.CylinderGeometry(0.2, 0.2, 0.018, 48, 1, true),
             this._bodyMaterial(bodyColor)
         );
         this.discBody.position.y = -0.008;
+        this.discBody.renderOrder = 0;
         this.discBody.userData.entityId = this.id;
         this._discVisuals.add(this.discBody);
+        this.discRim = this._ring(
+            0.181, 0.2, this._bodyMaterial(bodyColor), 0.001);
         this.disc = this._discMesh(new THREE.CircleGeometry(0.181, 48), glass(0.9), 0.002);
 
         if (appearance.style === 'classic') {
-            this.ring = this._ring(0.18, 0.2, primary(0.9), 0.002);
+            this.ring = this._ring(0.18, 0.2, primary(0.9), 0.004);
         } else if (appearance.style === 'data') {
-            this.ring = this._ring(0.184, 0.2, primary(0.92), 0.002);
-            this._ring(0.105, 0.118, accent(0.82), 0.003);
+            this.ring = this._ring(0.184, 0.2, primary(0.92), 0.004);
+            this._ring(0.105, 0.118, accent(0.82), 0.005);
             const segments = 5 + Math.round(detail * 7);
             this._segmentedRing(0.139, 0.166, segments, 0.055,
                 (index) => index % 3 === 0 ? accent(0.9) : primary(0.72),
-                0.004, 0, 0.34);
+                0.006, 0, 0.34);
         } else if (appearance.style === 'orbit') {
-            this.ring = this._ring(0.187, 0.2, primary(0.72), 0.002,
+            this.ring = this._ring(0.187, 0.2, primary(0.72), 0.004,
                 0.18, Math.PI * 1.42);
-            this._ring(0.151, 0.169, accent(0.9), 0.004,
+            this._ring(0.151, 0.169, accent(0.9), 0.006,
                 Math.PI * 0.92, Math.PI * 0.86);
-            this._ring(0.116, 0.13, primary(0.86), 0.005,
+            this._ring(0.116, 0.13, primary(0.86), 0.007,
                 Math.PI * 1.58, Math.PI * 0.72);
             this._segmentedRing(0.174, 0.181, 3 + Math.round(detail * 4), 0.22,
-                () => accent(0.74), 0.003, 0.4, -0.54);
+                () => accent(0.74), 0.005, 0.4, -0.54);
         } else {
             const outerSegments = 7 + Math.round(detail * 8);
             const innerSegments = 5 + Math.round(detail * 6);
             const outer = this._segmentedRing(0.181, 0.2, outerSegments, 0.045,
                 (index) => index % 4 === 3 ? accent(0.96) : primary(0.9),
-                0.002, 0, 0.46);
+                0.004, 0, 0.46);
             this.ring = outer.children[0];
             this._segmentedRing(0.143, 0.169, innerSegments, 0.075,
                 (index) => index % 3 === 1 ? primary(0.72) : accent(0.86),
-                0.004, Math.PI / innerSegments, -0.31);
-            this._ring(0.101, 0.116, primary(0.86), 0.005);
+                0.006, Math.PI / innerSegments, -0.31);
+            this._ring(0.101, 0.116, primary(0.86), 0.007);
         }
 
         // Facing marker stays fixed while the data tracks rotate beneath it.
         const notchMaterial = this._discMaterial('direction', primaryColor, 1);
-        this.notch = this._discMesh(new THREE.CircleGeometry(0.021, 16), notchMaterial, 0.009);
+        this.notch = this._discMesh(new THREE.CircleGeometry(0.021, 16), notchMaterial, 0.011);
         this.notch.position.z = -0.16;
+
+        // Mirror the fully composed signature below the open shell. The
+        // vertical offset places every cloned layer just outside the lower
+        // edge of the 18 mm body while preserving its layer spacing.
+        this._discBackFace = this._discFaceVisuals.clone(true);
+        this._discBackFace.name = 'avatar-disc-face-back';
+        this._discBackFace.position.y = -0.016;
+        this._discBackFace.rotation.x = Math.PI;
+        this._discVisuals.add(this._discBackFace);
         this._refreshDiscMaterials(primaryColor);
     }
 
@@ -358,15 +393,19 @@ export class AvatarEntity extends Entity {
 
     _disposeDiscVisuals() {
         if (!this._discVisuals) return;
+        const geometries = new Set();
         const materials = new Set();
         this._discVisuals.traverse((object) => {
-            object.geometry?.dispose?.();
+            if (object.geometry) geometries.add(object.geometry);
             const list = Array.isArray(object.material) ? object.material : [object.material];
             for (const material of list) if (material) materials.add(material);
         });
+        for (const geometry of geometries) geometry.dispose?.();
         for (const material of materials) material.dispose?.();
         this.discGroup?.remove?.(this._discVisuals);
         this._discVisuals = null;
+        this._discFaceVisuals = null;
+        this._discBackFace = null;
     }
 
     createGazeRay(color) {
@@ -585,7 +624,7 @@ export class AvatarEntity extends Entity {
         // completely without changing its authored detail.
         const motionSpeed = this._discAppearance.motion / 100;
         if (motionSpeed > 0 && this._discVisuals) {
-            this._discVisuals.children.forEach((child) => {
+            this._discVisuals.traverse((child) => {
                 const factor = child.userData?.avatarDiscRotation;
                 if (factor) child.rotation.y += deltaTime * motionSpeed * factor;
             });

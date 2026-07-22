@@ -76,6 +76,7 @@ class FakeElement {
         this.title = '';
         this.disabled = false;
         this.hidden = false;
+        this.scrollTop = 0;
         this._innerHTML = '';
     }
 
@@ -176,6 +177,8 @@ class FakeElement {
 
     set innerHTML(value) {
         this._innerHTML = String(value);
+        for (const child of this.children) child.parentNode = null;
+        this.children = [];
     }
 
     get innerHTML() {
@@ -671,6 +674,42 @@ test('Cyberdeck defers refreshes while a module drag is in flight and flushes on
     assert.equal(renders, 1, 'the deferred refresh re-renders once the drag is over');
 });
 
+test('Cyberdeck preserves pane scroll across same-tab live refreshes', (t) => {
+    const harness = createHarness(t);
+    const root = harness.document.createElement('div');
+    root.className = 'cyb-root';
+    root._cyb = { user: 'peer', tab: 'profile', privateTabs: false };
+    root._cybRenderedTab = 'profile';
+    const oldPane = harness.document.createElement('div');
+    oldPane.className = 'cyb-pane';
+    oldPane.scrollTop = 173;
+    root.appendChild(oldPane);
+
+    harness.cyberdeck._resolveUser = () => ({
+        isSelf: false,
+        key: 'peer',
+        name: 'Peer',
+        profile: null,
+        presence: null,
+        online: false
+    });
+    harness.cyberdeck._renderProfilePane = (pane) => {
+        pane.appendChild(harness.document.createElement('div'));
+    };
+    harness.cyberdeck._render(root);
+
+    const refreshedPane = root.querySelector('.cyb-pane');
+    assert.notEqual(refreshedPane, oldPane);
+    assert.equal(refreshedPane.scrollTop, 173,
+        'profile/presence commits keep the user at the same place in the active tab');
+
+    refreshedPane.scrollTop = 91;
+    root._cybRenderedTab = 'avatar';
+    harness.cyberdeck._render(root);
+    assert.equal(root.querySelector('.cyb-pane').scrollTop, 0,
+        'switching to a different tab starts that tab at the top');
+});
+
 test('Cyberdeck safe mode requires an explicit confirm before entering', async (t) => {
     const harness = createHarness(t);
     const menus = [];
@@ -933,7 +972,7 @@ test('Cyberdeck avatar picker previews alpha live and persists only at gesture b
     const alpha = pane.querySelector('.cyb-color-alpha');
     const alphaNumber = pane.querySelector('.cyb-color-alpha-number');
     assert.equal(picker.value, '#336699');
-    assert.equal(picker.getAttribute('aria-label'), 'Avatar color');
+    assert.equal(picker.getAttribute('aria-label'), 'Avatar identity glow color');
     assert.equal(alpha.value, '50');
     assert.equal(alphaNumber.value, '50');
     assert.equal(alpha.getAttribute('aria-label'), 'Avatar color alpha percent');
@@ -1001,13 +1040,17 @@ test('avatar disc controls compose body, accent, detail, and motion at commit bo
 
     const body = pane.querySelector('.cyb-disc-body');
     assert.equal(body.value, '#112233');
+    assert.equal(body.getAttribute('aria-label'), 'Avatar disc shell color');
+    assert.equal(body.parentNode.querySelector('output').textContent, '#112233');
     body.value = '#445566';
     body.dispatch('input');
+    assert.equal(body.parentNode.querySelector('output').textContent, '#445566');
     assert.equal(commits.length, 1, 'body drags only repaint the preview');
     body.dispatch('change');
     assert.equal(commits.at(-1).avatarDisc.body, '#445566');
 
     const accent = pane.querySelector('.cyb-disc-accent');
+    assert.equal(accent.getAttribute('aria-label'), 'Avatar disc secondary glow color');
     accent.value = '#ff8800';
     accent.dispatch('input');
     assert.equal(commits.length, 2, 'accent drags only repaint the preview');
@@ -1026,6 +1069,12 @@ test('avatar disc controls compose body, accent, detail, and motion at commit bo
     motion.dispatch('input');
     motion.dispatch('change');
     assert.equal(commits.at(-1).avatarDisc.motion, 0);
+
+    assert.match(pane.querySelector('.cyb-disc-default-copy').textContent,
+        /Default: Relay .* graphite shell #252936 .* secondary derived from Identity glow/);
+    const reset = pane.querySelector('.cyb-disc-reset');
+    assert.equal(reset.textContent, '↺ Reset disc signature');
+    assert.match(reset.title, /76% detail, and 34% motion/);
 });
 
 test('avatar disc schema normalizes untrusted profile and presence values', () => {
@@ -1305,8 +1354,21 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     assert.equal(avatar.data.avatarDisc.style, 'relay');
     assert.equal(avatar.data.avatarDisc.body, '#252936');
     assert.equal(avatar.discBody.geometry.type, 'CylinderGeometry');
+    assert.equal(avatar.discBody.geometry.parameters.openEnded, true,
+        'the physical shell has no solid cap that can hide the signature from below');
+    assert.ok(avatar._discBackFace,
+        'the complete signature is mirrored onto the underside');
+    const undersideRoles = new Set();
+    avatar._discBackFace.traverse((object) => {
+        const role = object.material?.userData?.avatarDiscRole;
+        if (role) undersideRoles.add(role);
+    });
+    assert.deepEqual([...undersideRoles].sort(),
+        ['accent', 'body', 'direction', 'glass', 'primary']);
     assert.equal(avatar.discBody.material.color.getHex(), 0x252936);
-    assert.equal(avatar.discBody.material.metalness, 0.58);
+    assert.equal(avatar.discBody.material.type, 'MeshBasicMaterial');
+    assert.equal(avatar.discBody.material.toneMapped, false,
+        'the authored shell color does not change with lighting or viewing angle');
     assert.equal(avatar.ring.material.color.getHex(), 0x336699);
     avatar.applyStoredAppearance();
     assert.equal(avatar.discBody.material.color.getHex(), 0x252936,
@@ -1376,8 +1438,10 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     avatar.setColor('#00ff00');
     assert.equal(avatar.data.avatarDisc.accent, '#00ffaa',
         'an explicitly authored accent stays independent from the primary color');
-    const animatedLayer = avatar._discVisuals.children.find(
-        (child) => child.userData.avatarDiscRotation);
+    let animatedLayer = null;
+    avatar._discFaceVisuals.traverse((child) => {
+        if (!animatedLayer && child.userData.avatarDiscRotation) animatedLayer = child;
+    });
     const beforeRotation = animatedLayer.rotation.y;
     avatar.onUpdate(0.5);
     assert.notEqual(animatedLayer.rotation.y, beforeRotation,
@@ -1390,8 +1454,10 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
         detail: 68,
         motion: 0
     });
-    const frozenLayer = avatar._discVisuals.children.find(
-        (child) => child.userData.avatarDiscRotation);
+    let frozenLayer = null;
+    avatar._discFaceVisuals.traverse((child) => {
+        if (!frozenLayer && child.userData.avatarDiscRotation) frozenLayer = child;
+    });
     const frozenRotation = frozenLayer.rotation.y;
     avatar.onUpdate(0.5);
     assert.equal(frozenLayer.rotation.y, frozenRotation,
