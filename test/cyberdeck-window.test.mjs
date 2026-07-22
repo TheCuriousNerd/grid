@@ -903,7 +903,7 @@ test('Cyberdeck exposes live XYZ third-person position and rotation offsets', (t
     const cameraHint = pane.querySelectorAll('.cyb-hint').find((element) =>
         element.textContent.includes('Position X and Y are measured'));
     assert.match(cameraHint?.textContent || '',
-        /Position X and Y are measured from the avatar disc center; their reset value is 0/);
+        /Position X and Y are measured from the active viewing origin \(disc center in Fly Mode, eye height in Walk Mode\); their reset value is 0/);
 
     positionX.value = '2.5';
     positionX.dispatch('input');
