@@ -1341,7 +1341,9 @@ export class WorldInteractions {
         const scene = this.grid.modules.get('core.scene');
         for (const copy of spawned) {
             if (!copy.mesh || !scene?.scene) continue;
-            const helper = new SelectionBoxHelper(copy.mesh, 0x44aaff);
+            const helper = new SelectionBoxHelper(copy.mesh, 0x44aaff, {
+                entityId: copy.id
+            });
             scene.scene.add(helper);
             this.selection.set(copy.id, { entity: copy, helper });
         }
@@ -6314,7 +6316,9 @@ export class WorldInteractions {
                 continue;
             }
 
-            const helper = new SelectionBoxHelper(entity.mesh, 0x44aaff);
+            const helper = new SelectionBoxHelper(entity.mesh, 0x44aaff, {
+                entityId: entity.id
+            });
             scene.scene.add(helper);
             this.selection.set(entity.id, { entity, helper });
         }
