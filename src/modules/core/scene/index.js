@@ -50,6 +50,27 @@ export const MAX_THIRD_PERSON_DISTANCE = 50;
 export const MAX_THIRD_PERSON_POSITION_OFFSET = 50;
 export const MAX_THIRD_PERSON_ROTATION_OFFSET = 180;
 
+/**
+ * Find the nearest ordinary entity surface, falling back to interactive
+ * selection chrome only when the cursor did not hit an entity itself.
+ */
+export function intersectEntityPickupTarget(raycaster, scene) {
+    const clickableObjects = [];
+    const selectionOutlines = [];
+    scene?.traverseVisible?.((object) => {
+        if (!object.isMesh) return;
+        if (object.userData.entityId) {
+            clickableObjects.push(object);
+        } else if (object.userData.selectionEntityId) {
+            selectionOutlines.push(object);
+        }
+    });
+
+    const entityHit = raycaster.intersectObjects(clickableObjects, false)[0];
+    if (entityHit) return entityHit;
+    return raycaster.intersectObjects(selectionOutlines, false)[0] || null;
+}
+
 export const DEFAULT_SCENE_BACKGROUND_COLOR = '#111111';
 export const DEFAULT_SCENE_LIGHTING = Object.freeze({
     hemisphereSkyColor: '#dde4ff',
@@ -3007,22 +3028,16 @@ export default {
             this._getInteractionCamera()
         );
 
-        const clickableObjects = [];
-        this.scene.traverseVisible((object) => {
-            if (object.isMesh && object.userData.entityId) {
-                clickableObjects.push(object);
-            }
-        });
-
         const screenX = this.freeLookActive ? window.innerWidth / 2 : event.clientX;
         const screenY = this.freeLookActive ? window.innerHeight / 2 : event.clientY;
 
-        const intersects = this.raycaster.intersectObjects(clickableObjects, false);
-        if (intersects.length > 0) {
+        const hit = intersectEntityPickupTarget(this.raycaster, this.scene);
+        if (hit) {
             this.grid.modules.emit('entity:mousedown', {
-                entityId: intersects[0].object.userData.entityId,
-                object: intersects[0].object,
-                point: intersects[0].point,
+                entityId: hit.object.userData.entityId
+                    || hit.object.userData.selectionEntityId,
+                object: hit.object,
+                point: hit.point,
                 screenX,
                 screenY,
                 alt: event.altKey
