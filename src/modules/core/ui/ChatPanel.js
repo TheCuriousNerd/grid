@@ -211,6 +211,22 @@ export class ChatPanel {
         if (target) this._openTab(target, { activate: true });
         this._ensureDefaultTab();
         const existing = this._findWindow();
+        if (existing?.entityId) {
+            // The launcher is visible while chat lives in the world. Make it
+            // useful by retracting that singleton surface back to the desktop
+            // instead of focusing a composer that may be off-camera.
+            const restoring = existing.toggle3D();
+            if (this.toggleButton) this.toggleButton.hidden = true;
+            void Promise.resolve(restoring).finally(() => {
+                const desktop = this._findWindow();
+                if (desktop && !desktop.entityId) {
+                    desktop.activate();
+                    this._focusComposer();
+                }
+                this._syncToggle();
+            });
+            return existing;
+        }
         if (existing) {
             existing.activate();
             this._focusComposer();
@@ -258,6 +274,7 @@ export class ChatPanel {
             height: 440,
             minWidth: 360,
             minHeight: 260,
+            onPlacementChange: () => this._syncToggle(),
             onDispose: () => {
                 this.views.delete(root);
                 this._persistState();
@@ -747,7 +764,8 @@ export class ChatPanel {
 
     _syncToggle() {
         if (!this.toggleButton) return;
-        this.toggleButton.hidden = !!this._findWindow();
+        const chatWindow = this._findWindow();
+        this.toggleButton.hidden = Boolean(chatWindow && !chatWindow.entityId);
         const count = [...this.unread.values()].reduce((sum, value) => sum + value, 0);
         const badge = this.toggleButton.querySelector('.chat-unread');
         if (!badge) return;
@@ -761,6 +779,7 @@ export class ChatPanel {
         style.id = 'chat-panel-styles';
         style.textContent = `
             .chat-toggle{position:absolute;right:20px;bottom:20px;width:48px;height:48px;display:grid;place-items:center;font-size:20px;background:rgba(19,22,30,.92);border:1px solid rgba(255,255,255,.14);border-radius:50%;cursor:pointer;z-index:9600;color:#fff;box-shadow:0 6px 24px rgba(0,0,0,.35)}
+            .chat-toggle[hidden]{display:none}
             .chat-toggle:hover{border-color:rgba(255,255,255,.34);transform:translateY(-1px)}
             .chat-unread,.chat-tab-unread{display:inline-grid;place-items:center;min-width:18px;height:18px;padding:0 4px;background:#ef4444;color:#fff;border-radius:999px;font-size:10px;font-weight:700;box-sizing:border-box}
             .chat-unread{position:absolute;top:-4px;right:-4px}.chat-unread[hidden]{display:none}
