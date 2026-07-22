@@ -340,6 +340,7 @@ test('Space Map and Settings controls synchronize the same minimap widget id', (
     const eventListeners = new Map();
     const widget = { visible: false };
     let spaceMapRefreshes = 0;
+    const spaceMapRefreshOptions = [];
     const grid = {
         modules: {
             get(id) {
@@ -367,7 +368,10 @@ test('Space Map and Settings controls synchronize the same minimap widget id', (
 
     const spaceMap = new SpaceMap(grid, { registerKind() {} });
     spaceMap._injectStyles = () => {};
-    spaceMap._refreshAll = () => { spaceMapRefreshes += 1; };
+    spaceMap._refreshAll = (options) => {
+        spaceMapRefreshes += 1;
+        spaceMapRefreshOptions.push(options);
+    };
     spaceMap.init();
 
     const minimapBox = { dataset: { widgetId: MINIMAP_WIDGET_ID }, checked: false };
@@ -398,6 +402,25 @@ test('Space Map and Settings controls synchronize the same minimap widget id', (
     grid.modules.emit('space:components-changed', { layerId: 0 });
     assert.equal(spaceMapRefreshes, 3,
         'an open Map tab refreshes when its Spawn Point component changes');
+    assert.deepEqual(spaceMapRefreshOptions.at(-1), { skipComponentsTab: true },
+        'the Components tab keeps its live editor DOM during component previews');
+});
+
+test('Space Map preserves a live Components editor during component refreshes', (t) => {
+    const { document } = installFakeDOM(t);
+    const componentBody = { dataset: { tab: 'components' } };
+    const mapBody = { dataset: { tab: 'map' } };
+    document.querySelectorAll = (selector) => selector === '.space-map-body'
+        ? [componentBody, mapBody]
+        : [];
+    const rendered = [];
+    const spaceMap = new SpaceMap({ modules: {} }, null);
+    spaceMap._destroyed = false;
+    spaceMap._renderBody = (body) => rendered.push(body);
+
+    spaceMap._refreshAll({ skipComponentsTab: true });
+
+    assert.deepEqual(rendered, [mapBody]);
 });
 
 test('Space Map can jump to the active layer spawn component', async (t) => {

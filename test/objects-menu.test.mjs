@@ -1939,6 +1939,14 @@ test('component color fields pair native color controls with persisted alpha', a
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(changes.at(-1).value, '#abcdef40');
 
+    propertyPicker.value = '#fedcba';
+    propertyPicker.dispatch('input');
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    assert.equal(changes.at(-1).value, '#fedcba40',
+        'native color-picker input debounces a live world preview');
+    propertyPicker.dispatch('change');
+    await new Promise((resolve) => setImmediate(resolve));
+
     let actionValue = null;
     const actionControl = editor._buildActionValueControl(
         '#01020380',
@@ -1951,6 +1959,19 @@ test('component color fields pair native color controls with persisted alpha', a
     actionPicker.value = '#fedcba';
     actionPicker.dispatch('change');
     assert.equal(actionValue, '#fedcba80');
+
+    const opaqueControl = editor._buildColorControl(
+        '#11223380',
+        (value) => { actionValue = value; },
+        null,
+        { alpha: false }
+    );
+    assert.equal(opaqueControl.className, 'ce-color-control no-alpha');
+    assert.equal(opaqueControl.children.length, 1,
+        'opaque world-light colors do not show a misleading alpha control');
+    opaqueControl.children[0].value = '#aabbcc';
+    opaqueControl.children[0].dispatch('change');
+    assert.equal(actionValue, '#aabbcc');
     editor.destroy();
 });
 
@@ -1992,6 +2013,31 @@ test('component range-number and direction controls keep linked authored values'
     rangeControl.children[0].dispatch('change');
     await new Promise((resolve) => setImmediate(resolve));
     assert.deepEqual(changes.at(-1), { key: 'size', value: 125 });
+
+    const extendedRangeSchema = {
+        type: 'number', editor: 'range-number', label: 'Intensity',
+        min: 0, max: 100, sliderMax: 10, step: 0.1
+    };
+    const extendedRangeComponent = {
+        id: 'extended-range', properties: { intensity: 50 }
+    };
+    const extendedRangeField = editor._buildField(
+        extendedRangeComponent,
+        { defaultProperties: {}, propertySchema: { intensity: extendedRangeSchema } },
+        'intensity',
+        extendedRangeSchema,
+        [extendedRangeComponent]
+    );
+    const extendedRange = extendedRangeField.children[1];
+    assert.equal(extendedRange.children[0].max, '10');
+    assert.equal(extendedRange.children[0].value, '10');
+    assert.equal(extendedRange.children[1].max, '100');
+    assert.equal(extendedRange.children[1].value, '50');
+    extendedRange.children[1].value = '75';
+    extendedRange.children[1].dispatch('change');
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(changes.at(-1), { key: 'intensity', value: 75 },
+        'the number input preserves legacy values beyond the ergonomic slider range');
 
     assert.ok(Math.abs(directionFromYawPitch(90, 0).x - 1) < 1e-9);
     assert.ok(Math.abs(yawPitchFromDirection(1, 0, 0).yaw - 90) < 1e-9);
