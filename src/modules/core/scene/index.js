@@ -2,6 +2,7 @@ import * as THREE from 'three';
 import { AVATAR_DISC_CENTER_HEIGHT } from '../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../core/color.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
+import { PLACED_WINDOW_PUNCH_LAYER } from '../ui/WindowManager.js';
 import {
     normalizeCameraEffectConfig,
     PostProcessManager
@@ -1897,6 +1898,11 @@ export default {
             const render = (frame = null) => {
                 const camera = this.renderCamera || this.navigationCamera || this.camera;
                 if (!this.renderer || !this.scene || !camera) return;
+                // Placed-window punch meshes clear canvas pixels to alpha 0
+                // and belong only in the frame the user composites with the
+                // DOM underlay. Only the main render camera enables their
+                // layer; probes, minimap, and capture paths keep real pixels.
+                camera.layers?.enable?.(PLACED_WINDOW_PUNCH_LAYER);
                 const scheduledDelta = Number(frame?.delta);
                 const renderDelta = frame && Number.isFinite(scheduledDelta)
                     ? scheduledDelta
@@ -1944,8 +1950,17 @@ export default {
             const outputHeight = Math.round(THREE.MathUtils.clamp(Number(height) || 360, 1, 1080));
 
             this.postProcessManager?.setCamera?.(camera);
-            if (this.postProcessManager) this.postProcessManager.render(0);
-            else this.renderer.render(this.scene, camera);
+            // Thumbnails must show real scene pixels, not the alpha-0 holes
+            // punched for the DOM window underlay (the DOM is not part of
+            // this canvas), so the capture render skips the punch layer.
+            const punchLayerEnabled = camera.layers?.isEnabled?.(PLACED_WINDOW_PUNCH_LAYER) === true;
+            camera.layers?.disable?.(PLACED_WINDOW_PUNCH_LAYER);
+            try {
+                if (this.postProcessManager) this.postProcessManager.render(0);
+                else this.renderer.render(this.scene, camera);
+            } finally {
+                if (punchLayerEnabled) camera.layers.enable(PLACED_WINDOW_PUNCH_LAYER);
+            }
 
             const source = this.renderer.domElement;
             const sourceWidth = Number(source?.width);

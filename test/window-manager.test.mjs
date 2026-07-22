@@ -17,6 +17,7 @@ import { ObjectsMenu } from '../src/modules/core/ui/ObjectsMenu.js';
 import { SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
 import {
     clampDesktopWindowPosition,
+    PLACED_WINDOW_PUNCH_LAYER,
     PRIVATE_WINDOW_ANCHOR_KIND,
     WindowManager
 } from '../src/modules/core/ui/WindowManager.js';
@@ -1649,16 +1650,14 @@ test('placed window DOM follows authored visibility and active-layer membership'
         'per-frame layer reconciliation does not reveal the placeholder');
 });
 
-test('placed windows are clipped by scene geometry and stop intercepting input when hidden', (t) => {
-    const { grid, manager } = createHarness(t);
+function createPunchHarnessScene() {
     const camera = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 100);
     camera.position.set(0, 0, 5);
     camera.lookAt(0, 0, 0);
     camera.updateMatrixWorld(true);
     const scene = new THREE.Scene();
     const occluderMaterial = new THREE.MeshBasicMaterial();
-    const occluderGeometry = new THREE.BoxGeometry(0.8, 2, 0.5);
-    const occluder = new THREE.Mesh(occluderGeometry, occluderMaterial);
+    const occluder = new THREE.Mesh(new THREE.BoxGeometry(0.8, 2, 0.5), occluderMaterial);
     occluder.position.set(0.6, 0, 2);
     scene.add(occluder);
     const entity = {
@@ -1669,63 +1668,107 @@ test('placed windows are clipped by scene geometry and stop intercepting input w
         rotation: new THREE.Euler(),
         scale: new THREE.Vector3(1, 1, 1)
     };
-    const canvas = { addEventListener() {}, removeEventListener() {} };
+    const canvas = {
+        style: {},
+        addEventListener() {},
+        removeEventListener() {},
+        getBoundingClientRect() {
+            return { left: 0, top: 0, width: 1280, height: 720 };
+        }
+    };
+    const project = (world) => {
+        const point = world.clone().project(camera);
+        return { x: (point.x + 1) * 1280 / 2, y: (1 - point.y) * 720 / 2 };
+    };
+    return { camera, scene, occluder, occluderMaterial, entity, canvas, project };
+}
+
+function installPunchHarness(grid, manager, parts, sceneModuleExtras = {}) {
     grid.modules.get = (id) => {
-        if (id === 'core.scene') return { scene, camera, renderer: { domElement: canvas } };
+        if (id === 'core.scene') {
+            return {
+                scene: parts.scene,
+                camera: parts.camera,
+                renderer: { domElement: parts.canvas },
+                ...sceneModuleExtras
+            };
+        }
         if (id === 'core.entities') {
-            return { api: { get: (entityId) => entityId === entity.id ? entity : null } };
+            return { api: { get: (entityId) => entityId === parts.entity.id ? parts.entity : null } };
         }
         if (id === 'core.spaces') return { api: { getActiveEntityIds: () => null } };
         return null;
     };
     manager._ensureCss3d = () => {
+        manager.cssUnderlayScene ||= new THREE.Scene();
+        manager.cssUnderlayRenderer ||= { render() {}, domElement: { style: {}, remove() {} } };
         manager.cssScene ||= new THREE.Scene();
         manager.cssRenderer ||= { render() {}, domElement: { remove() {} } };
     };
+}
+
+test('placed windows punch a depth-tested hole instead of CSS clip masks', (t) => {
+    const { grid, manager } = createHarness(t);
+    const parts = createPunchHarnessScene();
+    const { occluder, occluderMaterial, entity, scene, project } = parts;
+    installPunchHarness(grid, manager, parts);
     const win = manager.create({ title: 'Depth tested' });
     manager._attachTo3D(win, entity);
+    manager.onUpdate(0.3);
 
-    let occlusionRayCount = 0;
-    const raycastOcclusion = manager._raycastPlacedWindowOcclusion.bind(manager);
-    manager._raycastPlacedWindowOcclusion = () => {
-        occlusionRayCount++;
-        return raycastOcclusion();
-    };
-    manager.onUpdate(0.1);
-    assert.equal(win.el.style.visibility, '');
-    assert.match(win.el.style.clipPath, /^path\(evenodd,/,
-        'a partial foreground object clips a vector contour from the sampled cells');
-    assert.equal(win.el.style.maskImage, '',
-        'the interaction-aware clip is also the sole visual mask');
-    assert.ok(win.placedWindowOcclusion.mask.some(Boolean));
-    assert.ok(win.placedWindowOcclusion.mask.some((occluded) => !occluded));
-    assert.ok(win.placedWindowOcclusion.columns > 9);
-    assert.ok(win.placedWindowOcclusion.rows > 5);
-    assert.ok(260 / win.placedWindowOcclusion.columns <= 6,
-        'occlusion cells stay fine enough to avoid block-scale horizontal cuts');
-    assert.ok(180 / win.placedWindowOcclusion.rows <= 6,
-        'occlusion cells stay fine enough to avoid block-scale vertical cuts');
-    assert.ok((win.el.style.clipPath.match(/L/g) || []).length
-        < win.placedWindowOcclusion.columns / 2,
-        'sampled stair steps are simplified into a compact vector boundary');
-    assert.ok(occlusionRayCount < win.placedWindowOcclusion.mask.length,
-        'uniform regions reuse block probes instead of raycasting every fine cell');
-    assert.equal(win.el.style.pointerEvents, 'auto');
+    // Occlusion is per pixel on the GPU: the DOM never carries a clip-path
+    // or visibility mask, and the punch mesh mirrors the window transform.
+    assert.equal(win.el.style.clipPath ?? '', '');
+    assert.equal(win.el.style.visibility ?? '', '');
+    const punch = win.punchMesh;
+    assert.ok(punch?.isMesh, 'a placed window owns a punch-through mesh');
+    assert.equal(punch.parent, scene);
+    assert.equal(punch.visible, true);
+    assert.equal(punch.material.blending, THREE.NoBlending);
+    assert.equal(punch.material.opacity, 0);
+    assert.equal(punch.material.transparent, false);
+    assert.equal(punch.material.depthWrite, true);
+    assert.equal(punch.material.depthTest, true);
+    assert.equal(punch.castShadow, false);
+    assert.equal(punch.receiveShadow, false);
+    assert.equal(punch.layers.mask, 1 << PLACED_WINDOW_PUNCH_LAYER,
+        'punches render only for the main camera, never in probe/preview captures');
+    punch.geometry.computeBoundingBox();
+    const bounds = punch.geometry.boundingBox;
+    assert.ok(Math.abs((bounds.max.x - bounds.min.x) - 260) < 1e-6,
+        'the punch silhouette matches the window pixel width');
+    assert.ok(Math.abs((bounds.max.y - bounds.min.y) - 180) < 1e-6,
+        'the punch silhouette matches the window pixel height');
+    assert.ok(Math.abs(punch.scale.x - WINDOW_WORLD_SCALE) < 1e-9);
+    assert.deepEqual(manager.placedWindowOcclusionCandidates, [occluder],
+        'the punch mesh never becomes an input occluder for its own window');
 
-    occluder.geometry.dispose();
-    occluder.geometry = new THREE.BoxGeometry(10, 10, 0.5);
-    manager.onUpdate(0.1);
-    assert.equal(win.el.style.visibility, 'hidden');
-    assert.equal(win.el.style.pointerEvents, 'none',
-        'a fully hidden window cannot steal input from the foreground object');
+    const coveredPoint = project(new THREE.Vector3(0.6, 0, 0));
+    const visiblePoint = project(new THREE.Vector3(-0.9, 0, 0));
+    assert.equal(manager._hitTestPlacedWindowAtScreen(visiblePoint.x, visiblePoint.y)?.win, win,
+        'visible window pixels keep their interactivity');
+    assert.equal(manager._hitTestPlacedWindowAtScreen(coveredPoint.x, coveredPoint.y), null,
+        'pixels behind foreground geometry route input to the world');
 
     occluderMaterial.transparent = true;
     occluderMaterial.opacity = 0;
-    manager.onUpdate(0.1);
-    assert.equal(win.el.style.visibility, '');
-    assert.equal(win.el.style.clipPath, '');
-    assert.equal(win.el.style.maskImage, '');
-    assert.equal(win.el.style.pointerEvents, 'auto');
+    assert.equal(manager._hitTestPlacedWindowAtScreen(coveredPoint.x, coveredPoint.y)?.win, win,
+        'a fully transparent occluder neither hides the window nor eats its input');
+
+    occluderMaterial.transparent = false;
+    occluderMaterial.opacity = 1;
+    occluder.geometry.dispose();
+    occluder.geometry = new THREE.BoxGeometry(10, 10, 0.5);
+    manager.onUpdate(0.3);
+    assert.equal(manager._hitTestPlacedWindowAtScreen(640, 360), null,
+        'a fully covered window stops receiving input');
+    assert.equal(win.el.style.visibility ?? '', '',
+        'full cover needs no CSS hiding: the punched hole is simply overdrawn');
+
+    manager._restoreTo2D(win);
+    assert.equal(win.punchMesh, null);
+    assert.equal(punch.parent, null,
+        'retracting a window removes its punch mesh from the scene');
 
     t.after(() => {
         occluder.geometry.dispose();
@@ -1733,138 +1776,189 @@ test('placed windows are clipped by scene geometry and stop intercepting input w
     });
 });
 
-test('placed-window GPU depth sampling keeps fine masks off the triangle raycast path', (t) => {
-    const { manager } = createHarness(t);
-    const camera = new THREE.PerspectiveCamera(75, 4 / 3, 0.1, 100);
-    camera.position.set(0, 0, 5);
-    camera.lookAt(0, 0, 0);
-    camera.updateMatrixWorld(true);
-    camera.updateProjectionMatrix();
-    const scene = new THREE.Scene();
-    const geometry = new THREE.TorusGeometry(0.8, 0.2, 8, 16);
-    const material = new THREE.MeshBasicMaterial();
-    const occluder = new THREE.Mesh(geometry, material);
-    occluder.position.z = 2;
-    scene.add(occluder);
-    const helperGeometry = new THREE.BoxGeometry(1, 1, 1);
-    const helperMaterial = new THREE.MeshBasicMaterial();
-    const selectionHelper = new THREE.Mesh(helperGeometry, helperMaterial);
-    selectionHelper.type = 'SelectionBoxHelper';
-    selectionHelper.userData.selectionEntityId = 'selected';
-    scene.add(selectionHelper);
-    scene.updateMatrixWorld(true);
+test('the canvas yields native pointer events over visible window pixels only', (t) => {
+    const { grid, manager } = createHarness(t);
+    const parts = createPunchHarnessScene();
+    const { occluder, entity, canvas, project } = parts;
+    installPunchHarness(grid, manager, parts);
+    const win = manager.create({ title: 'Hover target' });
+    manager._attachTo3D(win, entity);
+    manager.onUpdate(0.3);
 
-    let currentTarget = null;
-    let clearAlpha = 1;
-    const clearColor = new THREE.Color(0x123456);
-    let renderedMaterial = null;
-    const renderer = {
-        domElement: { clientWidth: 160, clientHeight: 120 },
-        autoClear: false,
-        xr: { enabled: true },
-        shadowMap: { autoUpdate: true },
-        getRenderTarget: () => currentTarget,
-        setRenderTarget: (target) => { currentTarget = target; },
-        getClearAlpha: () => clearAlpha,
-        getClearColor: (target) => target.copy(clearColor),
-        setClearColor(value, alpha) {
-            clearColor.set(value);
-            clearAlpha = alpha;
-        },
-        getScissorTest: () => true,
-        setScissorTest() {},
-        getViewport: (target) => target.set(0, 0, 160, 120),
-        setViewport() {},
-        getScissor: (target) => target.set(0, 0, 160, 120),
-        setScissor() {},
-        clear() {},
-        render() {
-            renderedMaterial = occluder.material;
-        },
-        readRenderTargetPixels(target, x, y, width, height, pixels) {
-            assert.equal(target, currentTarget);
-            for (let index = 0; index < width * height; index++) {
-                pixels[index * 4] = 0;
-                pixels[index * 4 + 1] = 0;
-                pixels[index * 4 + 2] = 0;
-                pixels[index * 4 + 3] = 128;
-            }
-        }
-    };
+    const coveredPoint = project(new THREE.Vector3(0.6, 0, 0));
+    const visiblePoint = project(new THREE.Vector3(-0.9, 0, 0));
+    manager._updatePlacedWindowHover(visiblePoint.x, visiblePoint.y);
+    assert.equal(canvas.style.pointerEvents, 'none',
+        'native DOM input reaches the window stacked under the transparent canvas');
+    manager._updatePlacedWindowHover(coveredPoint.x, coveredPoint.y);
+    assert.equal(canvas.style.pointerEvents, '',
+        'covered pixels give input back to the world');
+    manager._updatePlacedWindowHover(visiblePoint.x, visiblePoint.y);
+    assert.equal(canvas.style.pointerEvents, 'none');
 
-    manager._collectPlacedWindowOcclusionCandidates(scene, camera);
-    assert.deepEqual(manager.placedWindowOcclusionCandidates, [occluder],
-        'selection-helper meshes stay out of the depth silhouette');
-    assert.equal(manager._renderPlacedWindowOcclusionDepth(scene, camera, renderer), true);
-    assert.equal(renderedMaterial.isMeshDepthMaterial, true);
-    assert.equal(occluder.material, material,
-        'the scene material is restored after the private depth pass');
-    assert.equal(renderer.autoClear, false);
-    assert.equal(renderer.xr.enabled, true);
-    assert.equal(renderer.shadowMap.autoUpdate, true);
+    // The world can change under a stationary pointer; the per-frame sync
+    // must re-route input without any pointer movement.
+    occluder.geometry.dispose();
+    occluder.geometry = new THREE.BoxGeometry(10, 10, 0.5);
+    manager.onUpdate(0.3);
+    assert.equal(canvas.style.pointerEvents, '',
+        'a world change under a stationary pointer restores canvas input');
 
-    manager.cssScene = { remove() {} };
-    const win = manager.create({ title: 'GPU depth window' });
-    win.cssObj = {
-        matrixWorld: new THREE.Matrix4().makeScale(
-            WINDOW_WORLD_SCALE,
-            WINDOW_WORLD_SCALE,
-            WINDOW_WORLD_SCALE
-        )
-    };
-    const entity = { data: { width: 96, height: 72 } };
-    let raycasts = 0;
-    manager._raycastPlacedWindowOcclusion = () => {
-        raycasts++;
-        return false;
-    };
-    manager._syncPlacedWindowOcclusion(win, entity, camera);
-    assert.equal(raycasts, 0);
-    assert.ok(win.placedWindowOcclusion.mask.every(Boolean));
-    assert.equal(win.el.style.visibility, 'hidden');
-    assert.equal(win.el.style.pointerEvents, 'none');
+    occluder.geometry.dispose();
+    occluder.geometry = new THREE.BoxGeometry(0.8, 2, 0.5);
+    manager.onUpdate(0.3);
+    assert.equal(canvas.style.pointerEvents, 'none');
+
+    // A touch gesture ends with the pointer ceasing to exist; its parked
+    // coordinate must not freeze the canvas at pointer-events:none.
+    manager._updatePlacedWindowHover(visiblePoint.x, visiblePoint.y);
+    assert.equal(canvas.style.pointerEvents, 'none');
+    manager._handlePlacedWindowGlobalEvent('pointerup', {
+        pointerType: 'touch',
+        clientX: visiblePoint.x,
+        clientY: visiblePoint.y,
+        target: {}
+    });
+    assert.equal(canvas.style.pointerEvents, '',
+        'a finished touch pointer releases the canvas for the next world tap');
+
+    // While suppression is active, a Chromium transformed-DOM miss lands the
+    // event on the page itself; the forwarding backstop must still run.
+    manager._updatePlacedWindowHover(visiblePoint.x, visiblePoint.y);
+    let forwarded = 0;
+    const originalForward = manager._forwardPlacedWindowCanvasEvent.bind(manager);
+    manager._forwardPlacedWindowCanvasEvent = (event) => { forwarded++; return originalForward(event); };
+    manager._handlePlacedWindowGlobalEvent('mousedown', {
+        clientX: visiblePoint.x,
+        clientY: visiblePoint.y,
+        target: document.body
+    });
+    assert.equal(forwarded, 1,
+        'fall-through events reach the backstop while the canvas is suppressed');
+    manager._handlePlacedWindowGlobalEvent('mousedown', {
+        clientX: visiblePoint.x,
+        clientY: visiblePoint.y,
+        target: { unrelated: true }
+    });
+    assert.equal(forwarded, 1,
+        'events targeting unrelated DOM are left alone');
+
+    // A pointerup that never reaches the canvas (pointer capture, release
+    // over other DOM) still clears the active press record.
+    manager.activeFallbackTarget = { win: null, target: {}, localX: 0, localY: 0 };
+    manager._handlePlacedWindowGlobalEvent('pointerup', { pointerType: 'mouse', target: {} });
+    assert.equal(manager.activeFallbackTarget, null,
+        'stale press records cannot reroute the next world click into a window');
+
+    manager.destroy();
+    assert.equal(canvas.style.pointerEvents, '',
+        'destroying the manager restores the canvas pointer-events style');
 
     t.after(() => {
-        geometry.dispose();
-        material.dispose();
-        helperGeometry.dispose();
-        helperMaterial.dispose();
+        occluder.geometry.dispose();
     });
 });
 
-test('placed-window depth materials preserve translucent cutout thresholds', (t) => {
-    const { manager } = createHarness(t);
-    const texture = new THREE.DataTexture(
-        new Uint8Array([255, 255, 255, 255]),
-        1,
-        1,
-        THREE.RGBAFormat
-    );
-    texture.needsUpdate = true;
-    const transparent = new THREE.MeshBasicMaterial({
-        map: texture,
-        transparent: true,
-        opacity: 0.5
+test('post-processing and XR stack the window layer above the canvas and back', (t) => {
+    const { grid, manager } = createHarness(t);
+    const parts = createPunchHarnessScene();
+    const { entity, project } = parts;
+    let compositing = false;
+    const xr = { isPresenting: false };
+    parts.canvas.xr = undefined;
+    installPunchHarness(grid, manager, parts, {
+        postProcessManager: { isCompositing: () => compositing }
     });
-    const depth = manager._getPlacedWindowDepthMaterial(transparent);
-    assert.equal(depth.map, texture);
-    assert.equal(depth.alphaTest, 0.02,
-        'the packed-depth shader folds source opacity into its alpha threshold');
+    const baseGet = grid.modules.get;
+    grid.modules.get = (id) => {
+        const module = baseGet(id);
+        if (id === 'core.scene' && module) module.renderer.xr = xr;
+        return module;
+    };
+    const win = manager.create({ title: 'Layer mode' });
+    manager._attachTo3D(win, entity);
+    manager.onUpdate(0.3);
 
-    transparent.opacity = 0;
-    assert.equal(manager._getPlacedWindowDepthMaterial(transparent).visible, false);
+    assert.equal(manager.windowLayerMode, 'behind');
+    assert.equal(win.punchMesh.visible, true);
+    const coveredPoint = project(new THREE.Vector3(0.6, 0, 0));
+    assert.equal(manager._hitTestPlacedWindowAtScreen(coveredPoint.x, coveredPoint.y), null);
 
-    const opaque = new THREE.MeshBasicMaterial({ map: texture });
-    const opaqueDepth = manager._getPlacedWindowDepthMaterial(opaque);
-    assert.equal(opaqueDepth.map, null,
-        'opaque materials do not accidentally inherit texture alpha');
-    assert.equal(opaqueDepth.alphaTest, 0);
+    compositing = true;
+    manager.onUpdate(0.016);
+    assert.equal(manager.windowLayerMode, 'overlay');
+    assert.equal(manager.cssUnderlayRenderer.domElement.style.zIndex, '4',
+        'while the composer owns the frame the window layer rises above the canvas but stays below world surfaces');
+    assert.equal(win.punchMesh.visible, false,
+        'no hole is punched while the composer may discard destination alpha');
+    assert.equal(manager._hitTestPlacedWindowAtScreen(coveredPoint.x, coveredPoint.y)?.win, win,
+        'overlay-mode windows draw unoccluded, so their whole surface stays interactive');
 
-    t.after(() => {
-        transparent.dispose();
-        opaque.dispose();
-        texture.dispose();
-    });
+    compositing = false;
+    xr.isPresenting = true;
+    manager.onUpdate(0.016);
+    assert.equal(manager.windowLayerMode, 'overlay',
+        'WebXR presentation also keeps the window layer above the canvas');
+
+    xr.isPresenting = false;
+    manager.onUpdate(0.016);
+    assert.equal(manager.windowLayerMode, 'behind');
+    assert.equal(manager.cssUnderlayRenderer.domElement.style.zIndex, '1',
+        'behind mode keeps the underlay at a positive z under the raised canvas (negative z would defeat Chromium hit testing)');
+    assert.equal(win.punchMesh.visible, true);
+});
+
+test('punch meshes track window size and keep the rounded chrome silhouette', (t) => {
+    const { grid, manager } = createHarness(t);
+    const parts = createPunchHarnessScene();
+    const { entity } = parts;
+    installPunchHarness(grid, manager, parts);
+    const win = manager.create({ title: 'Resize me' });
+    manager._attachTo3D(win, entity);
+    manager.onUpdate(0.3);
+
+    const punch = win.punchMesh;
+    assert.ok(punch.geometry.getAttribute('position').count > 4,
+        'rounded corners give the silhouette more vertices than a plain quad');
+
+    const firstGeometry = punch.geometry;
+    entity.data.width = 320;
+    manager.onUpdate(0.016);
+    assert.notEqual(win.punchMesh.geometry, firstGeometry,
+        'a resized window rebuilds its punch silhouette');
+    win.punchMesh.geometry.computeBoundingBox();
+    const bounds = win.punchMesh.geometry.boundingBox;
+    assert.ok(Math.abs((bounds.max.x - bounds.min.x) - 320) < 1e-6);
+    assert.deepEqual(win.punchSize, { width: 320, height: 180 });
+
+    const second = manager.create({ title: 'Shares material' });
+    const secondEntity = {
+        ...entity,
+        id: 'second-window',
+        data: { width: 120, height: 90, visible: true },
+        position: new THREE.Vector3(3, 0, 0),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    const firstModulesGet = grid.modules.get;
+    grid.modules.get = (id) => {
+        if (id === 'core.entities') {
+            return {
+                api: {
+                    get: (entityId) => {
+                        if (entityId === entity.id) return entity;
+                        if (entityId === secondEntity.id) return secondEntity;
+                        return null;
+                    }
+                }
+            };
+        }
+        return firstModulesGet(id);
+    };
+    manager._attachTo3D(second, secondEntity);
+    manager.onUpdate(0.016);
+    assert.equal(second.punchMesh.material, win.punchMesh.material,
+        'all punch meshes share one alpha-clearing material');
 });
 
 test('placed-window occlusion respects face materials and transformed cutout alpha', (t) => {
