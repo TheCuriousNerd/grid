@@ -584,6 +584,9 @@ const BUILT_IN_HELP_PAGES = [
                     Settings (<kbd>ESC</kbd>) — then a normal drag places a copy and <kbd>ALT</kbd>-drag
                     moves the item out.</li>
                 <li><strong>Place in World</strong> in the right-click menu always moves the item out.</li>
+                <li><strong>Properties</strong> in a stored file's right-click menu sets optional spawn
+                    position, rotation, scale, file behavior, Access, and Components. Blank transform axes
+                    keep their normal placement value.</li>
             </ul>
             <p class="help-note">While visiting another user's layer, placed items always stay in your
             inventory (the layer owner still has to accept them), and only objects you own can be
@@ -609,6 +612,9 @@ const BUILT_IN_HELP_PAGES = [
             while links inside the saved hierarchy follow the new copies. Prefab cards show the object count,
             warn about excluded descendants, and flag links that still target an outside object's stable ID.
             Outside links are preserved by default and may be unresolved in another space.</p>
+            <p>Right-click a Prefab and choose <strong>Properties</strong> to configure its root object's
+            spawn defaults, Access policy, and Components. These settings affect future placements; leaving
+            a transform axis blank preserves the Prefab's ordinary placement on that axis.</p>
             <p><strong>Place Linked</strong> creates a <strong>Linked Prefab Instance</strong> that tracks the
             definition and its revision. Local edits become inspectable property or structural
             <strong>Overrides</strong>. Right-click any linked member to inspect them, <strong>Apply</strong>

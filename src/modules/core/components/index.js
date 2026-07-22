@@ -2058,6 +2058,34 @@ export default {
 
         cloneComponents(components) {
             return cloneComponentInstances(components, undefined, this.registry);
+        },
+
+        /**
+         * Validate and prepare component edits for a detached authored graph
+         * such as an Inventory item or Prefab. The returned list is isolated;
+         * no runtime target is resolved, reconciled, or committed here.
+         */
+        async prepareDetachedComponents(currentComponents, operations, options = {}) {
+            const targetKind = options.targetKind === 'space' ? 'space' : 'object';
+            const current = cloneJSON(currentComponents, null);
+            if (!Array.isArray(current)) {
+                throw new Error('Detached components must be an array');
+            }
+            const prepared = await this._prepareTransactionOperations({
+                operations,
+                resolved: {
+                    target: { kind: targetKind, id: 'detached' },
+                    components: current
+                },
+                targetKind,
+                signal: options.signal,
+                idFactory: options.idFactory || createStableId
+            });
+            return applyComponentOperations(current, prepared, {
+                registry: this.registry,
+                targetKind,
+                idFactory: options.idFactory || createStableId
+            });
         }
     }
 };

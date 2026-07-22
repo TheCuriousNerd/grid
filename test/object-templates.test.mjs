@@ -322,6 +322,49 @@ function prefabDefinition(id, name, {
     });
 }
 
+test('Prefab spawn defaults override only authored axes and root configuration', async () => {
+    const { grid, calls } = managerHarness();
+    const manager = new PrefabManager(grid);
+    await manager.init();
+    const definition = prefabDefinition('spawn-defaults', 'Spawn Defaults');
+    manager.templates = [definition];
+
+    assert.equal(await manager.setSpawnDefaults(definition.id, {
+        transform: {
+            position: { x: 12 },
+            rotation: { y: Math.PI / 2 },
+            scale: { z: 2 }
+        },
+        data: {
+            visible: false,
+            mutationAccess: { mode: 'owner', users: [] },
+            components: [{
+                id: 'root-note',
+                type: 'text-sign',
+                version: 1,
+                enabled: true,
+                properties: { text: 'Spawned from Prefab defaults' }
+            }]
+        }
+    }), true);
+
+    const descriptor = manager.getSpawnDescriptor(definition.id);
+    assert.deepEqual(descriptor.spawnDefaults.transform.position, { x: 12 });
+    assert.equal(calls.saved.at(-1).value.prefabs[0].spawnDefaults.data.visible, false);
+    assert.equal(calls.saved.at(-1).value.templates[0].spawnDefaults.data.visible, false,
+        'rollback-safe projections retain spawn defaults');
+
+    await manager.instantiate(definition.id, { x: 3, y: 4, z: 5 });
+    const root = calls.graphs[0].records[0].data;
+    assert.deepEqual(root.position, { x: 12, y: 4, z: 5 });
+    assert.ok(Math.abs(root.rotation.y - Math.PI / 2) < 1e-9);
+    assert.deepEqual(root.scale, { x: 1, y: 1, z: 2 });
+    assert.equal(root.visible, false);
+    assert.deepEqual(root.mutationAccess, { mode: 'owner', users: [] });
+    assert.equal(root.components[0].properties.text, 'Spawned from Prefab defaults');
+    assert.notEqual(root.components[0].id, 'root-note');
+});
+
 test('multi-object Prefabs capture a parent-first local graph and keep a rollback-safe projection', async () => {
     const root = hierarchyEntity('root-object', 'Robot', {
         position: { x: 4, y: 1, z: -2 },

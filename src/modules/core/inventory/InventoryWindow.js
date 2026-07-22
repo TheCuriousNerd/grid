@@ -4,6 +4,7 @@ import {
     worldSaveDescriptorToFile
 } from '../spaces/WorldSaveFile.js';
 import { PrefabPane } from './ObjectTemplatePane.js';
+import { StoredItemProperties } from './StoredItemProperties.js';
 
 export const INVENTORY_MIME = 'application/x-grid-inventory';
 export const LOCAL_FILE_MIME = 'application/x-grid-local-file';
@@ -73,7 +74,14 @@ export class InventoryWindow {
         this.manager = manager;
         this.templateManager = templateManager;
         this.templatePane = templateManager
-            ? new PrefabPane(grid, templateManager)
+            ? new PrefabPane(grid, templateManager, {
+                openProperties: (template, x, y) => this.openStoredProperties({
+                    source: 'prefab',
+                    prefabId: template.id,
+                    x,
+                    y
+                })
+            })
             : null;
     }
 
@@ -92,6 +100,11 @@ export class InventoryWindow {
         // a disposer that closes this kind's windows on unload.
         this._disposeKind = this.grid.modules.get('core.ui')?.api?.registerWindowKind?.(
             'inventory', (params) => this._buildOptions(params));
+        this._disposeStoredPropertiesKind = this.grid.modules.get('core.ui')?.api
+            ?.registerWindowKind?.(
+                'stored-item-properties',
+                (params) => this._buildStoredPropertiesOptions(params)
+            );
 
         // Module bus registrations are auto-removed when this module unloads.
         this.grid.modules.on('inventory:changed', () => this._refreshAll());
@@ -141,6 +154,8 @@ export class InventoryWindow {
         }
         this._disposeKind?.();
         this._disposeKind = null;
+        this._disposeStoredPropertiesKind?.();
+        this._disposeStoredPropertiesKind = null;
         document.removeEventListener('dragover', this._onDocDragOver);
         document.removeEventListener('drop', this._onDocDrop);
         document.getElementById('grid-inventory-styles')?.remove();
@@ -199,6 +214,72 @@ export class InventoryWindow {
             minWidth: 260,
             minHeight: 220
         };
+    }
+
+    _buildStoredPropertiesOptions(params) {
+        const myKey = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
+        if (params?.owner && myKey && params.owner !== myKey) return null;
+        if (params?.source === 'prefab') {
+            const inspector = new StoredItemProperties(this.grid, {
+                source: 'prefab',
+                owner: params.key,
+                getDescriptor: () => this.grid.modules.get('core.inventory')
+                    ?.templateManager?.getSpawnDescriptor?.(params.prefabId),
+                setSpawnDefaults: (defaults) => this.grid.modules.get('core.inventory')
+                    ?.templateManager
+                    ?.setSpawnDefaults?.(params.prefabId, defaults)
+            });
+            return inspector.buildOptions(params);
+        }
+        if (params?.source !== 'inventory') return null;
+        const path = Array.isArray(params.path) ? params.path : [];
+        const inspector = new StoredItemProperties(this.grid, {
+            source: 'inventory',
+            owner: params.key,
+            getDescriptor: () => this.grid.modules.get('core.inventory')
+                ?.manager?.getSpawnDescriptor?.(params.cid, path),
+            setSpawnDefaults: (defaults) => this.grid.modules.get('core.inventory')
+                ?.manager
+                ?.setSpawnDefaults?.(params.cid, path, defaults)
+        });
+        return inspector.buildOptions(params);
+    }
+
+    openStoredProperties({ source, cid = null, path = [], prefabId = null, x = 40, y = 60 }) {
+        const ui = this.grid.modules.get('core.ui');
+        const windowManager = ui?.windowManager;
+        if (!windowManager) return null;
+        const key = source === 'prefab'
+            ? String(prefabId || '')
+            : `${JSON.stringify(path || [])}:${String(cid || '')}`;
+        if (!key || key === '[]:') return null;
+        const existing = [...windowManager.windows].find((win) =>
+            win.kind === 'stored-item-properties'
+            && win.params?.source === source
+            && win.params?.key === key);
+        if (existing) {
+            existing.activate?.();
+            return existing;
+        }
+        const owner = this.grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey || null;
+        const params = {
+            owner,
+            source,
+            key,
+            tab: 'Properties',
+            ...(source === 'prefab'
+                ? { prefabId }
+                : { cid, path: [...(path || [])] })
+        };
+        const options = this._buildStoredPropertiesOptions(params);
+        if (!options) return null;
+        return ui.api?.createWindow?.({
+            ...options,
+            x,
+            y,
+            kind: 'stored-item-properties',
+            params
+        });
     }
 
     _injectStyles() {
@@ -1201,7 +1282,18 @@ export class InventoryWindow {
             items.push(
                 { header: 'File' },
                 { label: 'Open', icon: '📄', action: () => this.manager.openItem(meta) },
-                { label: 'Save to Disk', icon: '💾', action: () => this.manager.saveToDisk(meta) }
+                { label: 'Save to Disk', icon: '💾', action: () => this.manager.saveToDisk(meta) },
+                {
+                    label: 'Properties',
+                    icon: '⚙️',
+                    action: () => this.openStoredProperties({
+                        source: 'inventory',
+                        cid: meta.cid,
+                        path: itemPath,
+                        x: e.clientX,
+                        y: e.clientY
+                    })
+                }
             );
         }
 
