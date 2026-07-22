@@ -35,6 +35,7 @@ const STYLE_IDS = new Set(AVATAR_DISC_STYLES.map((style) => style.id));
 
 export const DEFAULT_AVATAR_DISC = Object.freeze({
     style: 'relay',
+    body: '#252936',
     accent: null,
     detail: 76,
     motion: 34
@@ -79,8 +80,12 @@ export function normalizeAvatarDisc(value, primaryColor = '#6366f1') {
     const accent = typeof raw.accent === 'string' && /^#[0-9a-f]{6}$/i.test(raw.accent)
         ? raw.accent.toLowerCase()
         : deriveAvatarDiscAccent(primaryColor);
+    const body = typeof raw.body === 'string' && /^#[0-9a-f]{6}$/i.test(raw.body)
+        ? raw.body.toLowerCase()
+        : DEFAULT_AVATAR_DISC.body;
     return {
         style,
+        body,
         accent,
         detail: boundedPercent(raw.detail, styleDefaults.detail),
         motion: boundedPercent(raw.motion, styleDefaults.motion)

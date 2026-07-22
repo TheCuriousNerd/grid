@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import { normalizeAvatarDisc } from '../../../core/avatarDisc.js';
 
 export class PresenceManager {
     constructor(grid) {
@@ -19,12 +20,15 @@ export class PresenceManager {
         const currentUser = users?.api?.getCurrentUser?.();
 
         // Initialize local presence
+        const color = currentUser?.color || '#6366f1';
         this.localPresence = {
             userId: currentUser?.id || null,
             publicKey: currentUser?.publicKey || null,
             name: currentUser?.name || 'Unknown',
-            color: currentUser?.color || '#6366f1',
-            avatarDisc: currentUser?.avatarDisc || null,
+            color,
+            avatarDisc: currentUser?.avatarDisc
+                ? normalizeAvatarDisc(currentUser.avatarDisc, color)
+                : null,
             bio: currentUser?.bio || '',
             availability: 'online',
             position: { x: 0, y: 0.3, z: 0 },
@@ -73,7 +77,12 @@ export class PresenceManager {
         if (!profile || !this.localPresence) return;
         if (profile.name) this.localPresence.name = profile.name;
         if (profile.color) this.localPresence.color = profile.color;
-        if (profile.avatarDisc) this.localPresence.avatarDisc = profile.avatarDisc;
+        if (profile.avatarDisc) {
+            this.localPresence.avatarDisc = normalizeAvatarDisc(
+                profile.avatarDisc,
+                this.localPresence.color
+            );
+        }
         if (profile.bio !== undefined) this.localPresence.bio = profile.bio;
         this.localPresence.lastUpdate = Date.now();
         // Peers pick the change up from the 10 Hz broadcast; the local

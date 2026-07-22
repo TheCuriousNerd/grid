@@ -214,6 +214,7 @@ test('encrypted profile backups import without exposing or changing the identity
     await source.updateProfile({
         avatarDisc: {
             style: 'orbit',
+            body: '#123456',
             accent: '#00ffaa',
             detail: 120,
             motion: -4
@@ -231,6 +232,7 @@ test('encrypted profile backups import without exposing or changing the identity
     assert.equal(restored.profile.publicKey, original.profile.publicKey);
     assert.deepEqual(restored.profile.avatarDisc, {
         style: 'orbit',
+        body: '#123456',
         accent: '#00ffaa',
         detail: 100,
         motion: 0
