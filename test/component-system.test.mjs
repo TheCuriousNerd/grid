@@ -29,6 +29,7 @@ import {
 } from '../src/modules/core/components/PropertyValues.js';
 import { ComponentEditor } from '../src/modules/core/ui/ComponentEditor.js';
 import CoreComponents from '../src/modules/core/components/index.js';
+import { createStoredComponentApi } from '../src/modules/core/inventory/StoredItemProperties.js';
 import { BehaviorRegistry } from '../src/modules/core/components/BehaviorRegistry.js';
 import { createInteractionComponentDefinition } from '../src/modules/core/components/builtins/InteractionComponent.js';
 import { createTriggerComponentDefinition } from '../src/modules/core/components/builtins/TriggerComponent.js';
@@ -198,6 +199,87 @@ test('component registry applies defaults and validates schema metadata', () => 
 
     const wrongTarget = registry.prepare(component, 'space');
     assert.match(wrongTarget.errors[0].message, /cannot be attached to a space/);
+});
+
+test('detached component preparation validates stored Prefab and Inventory edits without a runtime target', async () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'stored-note',
+        version: 1,
+        displayName: 'Stored Note',
+        targets: ['object'],
+        allowMultiple: false,
+        defaultProperties: { text: 'Hello' },
+        propertySchema: { text: { type: 'string', required: true } }
+    }, { owner: 'test' });
+    const module = {
+        registry,
+        grid: { modules: { get: () => null } },
+        _prepareTransactionOperations: CoreComponents._prepareTransactionOperations,
+        _prepareSchemaAssets: CoreComponents._prepareSchemaAssets
+    };
+
+    const added = await CoreComponents.api.prepareDetachedComponents.call(
+        module,
+        [],
+        [{ op: 'add', type: 'stored-note', id: 'note-1', properties: { text: 'Spawn me' } }],
+        { targetKind: 'object' }
+    );
+    assert.deepEqual(added, [{
+        id: 'note-1',
+        type: 'stored-note',
+        version: 1,
+        enabled: true,
+        properties: { text: 'Spawn me' }
+    }]);
+    await assert.rejects(
+        CoreComponents.api.prepareDetachedComponents.call(
+            module,
+            added,
+            [{ op: 'set-properties', componentId: 'note-1', updates: { text: '' } }]
+        ),
+        /required/i
+    );
+});
+
+test('stored component adapters resolve the current Components API after a reload', async () => {
+    const modules = new Map();
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    let stored = [];
+    let staleCalls = 0;
+    let currentCalls = 0;
+    modules.set('core.components', { api: {
+        prepareDetachedComponents: async () => {
+            staleCalls++;
+            return [];
+        },
+        listDefinitions: () => ['stale']
+    } });
+    const adapter = createStoredComponentApi(grid, {
+        getComponents: () => stored,
+        saveComponents: async (next) => { stored = next; }
+    });
+
+    modules.set('core.components', { api: {
+        prepareDetachedComponents: async (_components, operations) => {
+            currentCalls++;
+            const operation = operations[0];
+            return [{
+                id: operation.id,
+                type: operation.type,
+                version: 1,
+                enabled: true,
+                properties: operation.properties
+            }];
+        },
+        listDefinitions: () => ['current']
+    } });
+
+    await adapter.addComponent(null, 'stored-note', { text: 'Reload safe' }, { id: 'note-1' });
+    assert.equal(staleCalls, 0);
+    assert.equal(currentCalls, 1);
+    assert.deepEqual(adapter.listDefinitions(), ['current']);
+    assert.equal(stored[0].properties.text, 'Reload safe');
 });
 
 test('Resizable is an enabled, bounded planar resize capability', () => {

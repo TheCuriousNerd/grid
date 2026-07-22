@@ -13,9 +13,10 @@ function templateIcon(type) {
 }
 
 export class ObjectTemplatePane {
-    constructor(grid, manager) {
+    constructor(grid, manager, { openProperties = null } = {}) {
         this.grid = grid;
         this.manager = manager;
+        this.openProperties = openProperties;
         this.placements = new Set();
     }
 
@@ -178,6 +179,15 @@ export class ObjectTemplatePane {
                         label: 'Inspect Dependencies',
                         icon: '⌘',
                         action: () => this._inspectDependencies(template)
+                    },
+                    {
+                        label: 'Properties',
+                        icon: '⚙️',
+                        action: () => this.openProperties?.(
+                            template,
+                            event.clientX,
+                            event.clientY
+                        )
                     },
                     { label: 'Rename', icon: '✏️', action: () => this._beginRename(card, template) },
                     { separator: true },
