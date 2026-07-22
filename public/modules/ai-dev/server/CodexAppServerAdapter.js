@@ -255,7 +255,7 @@ export class CodexAppServerAdapter extends EventEmitter {
             clientInfo: {
                 name: 'grid_ai_dev',
                 title: 'Grid AI Dev',
-                version: '0.1.0'
+                version: '0.2.0'
             },
             capabilities: { experimentalApi: true }
         }, 15_000, { skipStart: true });
@@ -504,7 +504,7 @@ export class CodexAppServerAdapter extends EventEmitter {
         })).filter((model) => model.id);
     }
 
-    async startThread({ cwd, model = null, mode = 'module' } = {}) {
+    async startThread({ cwd, model = null, mode = 'module', runtimeWorkspaceRoots = [cwd] } = {}) {
         if (!this.permissionProfileId) {
             throw new Error('AI Dev restricted-read permissions are unavailable');
         }
@@ -513,7 +513,7 @@ export class CodexAppServerAdapter extends EventEmitter {
             approvalPolicy: 'on-request',
             approvalsReviewer: 'user',
             permissions: this.permissionProfileId,
-            runtimeWorkspaceRoots: [cwd],
+            runtimeWorkspaceRoots,
             ephemeral: true,
             dynamicTools: GRID_SPACE_DYNAMIC_TOOLS,
             developerInstructions: mode === 'module'
@@ -530,19 +530,40 @@ export class CodexAppServerAdapter extends EventEmitter {
         };
     }
 
-    async startTurn({ threadId, prompt, cwd, model = null, effort = null } = {}) {
+    async startTurn({
+        threadId,
+        prompt,
+        cwd,
+        model = null,
+        effort = null,
+        attachments = [],
+        runtimeWorkspaceRoots = [cwd]
+    } = {}) {
         if (!this.permissionProfileId) {
             throw new Error('AI Dev restricted-read permissions are unavailable');
         }
+        const input = [{ type: 'text', text: prompt, text_elements: [] }];
+        for (const attachment of attachments) {
+            if (!attachment?.path) continue;
+            if (String(attachment.mimeType || '').startsWith('image/')) {
+                input.push({ type: 'localImage', path: attachment.path, detail: 'original' });
+            } else {
+                input.push({
+                    type: 'mention',
+                    name: attachment.name || 'attachment',
+                    path: attachment.path
+                });
+            }
+        }
         const params = {
             threadId,
-            input: [{ type: 'text', text: prompt, text_elements: [] }],
+            input,
             cwd,
             approvalPolicy: 'on-request',
             approvalsReviewer: 'user',
             summary: 'concise',
             permissions: this.permissionProfileId,
-            runtimeWorkspaceRoots: [cwd]
+            runtimeWorkspaceRoots
         };
         if (model) params.model = model;
         if (effort) params.effort = effort;

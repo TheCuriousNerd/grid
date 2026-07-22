@@ -17,6 +17,7 @@ import aiDev, {
     ensureAiDevEmbodimentComponents,
     manifest,
     parseMessageBlocks,
+    pendingApprovalEvents,
     projectTranscriptEvents,
     resolveAgentWebSocketURL
 } from '../index.js';
@@ -65,6 +66,8 @@ test('AI Dev embodiment components link an interact trigger to the custom launch
     ]);
     const launcher = components[1];
     const trigger = components[2];
+    assert.equal(components[0].properties.backgroundOpacity, 0);
+    assert.equal(components[0].properties.offsetY, 0.85);
     assert.equal(trigger.properties.event, 'interact');
     assert.equal(trigger.properties.prompt, 'Open DEV window');
     assert.equal(trigger.properties.audience, 'owner');
@@ -83,8 +86,12 @@ test('AI Dev embodiment components link an interact trigger to the custom launch
     assert.equal(ensureAiDevEmbodimentComponents(entity, () => 'unexpected-id'), false);
     assert.equal(entity.data.components.length, 3, 'reloads do not duplicate launcher records');
 
+    components[0].properties.backgroundOpacity = 0.78;
+    components[0].properties.offsetY = 1.1;
     delete trigger.properties.audience;
     assert.equal(ensureAiDevEmbodimentComponents(entity, () => 'unexpected-id'), true);
+    assert.equal(components[0].properties.backgroundOpacity, 0);
+    assert.equal(components[0].properties.offsetY, 0.85);
     assert.equal(trigger.properties.audience, 'owner',
         'existing capsules migrate to the owner-only interaction audience');
     assert.equal(entity.data.components.length, 3);
@@ -451,6 +458,37 @@ test('AI Dev keeps only unresolved interactions in the transcript', () => {
     assert.deepEqual(items.map((item) => item.type), ['question', 'error']);
     assert.equal(items[0].event.requestId, 'question-1');
     assert.match(items[1].text, /allowed workspace/);
+});
+
+test('AI Dev finds unresolved approvals across threads for the blocking popup', () => {
+    const events = new Map([
+        ['thread-a', [
+            { kind: 'approval-requested', requestId: 'old', sequence: 2 },
+            { kind: 'approval-resolved', requestId: 'old', sequence: 3 }
+        ]],
+        ['thread-b', [
+            { kind: 'approval-requested', requestId: 'pending-2', sequence: 8 },
+            { kind: 'approval-requested', requestId: 'pending-1', sequence: 6 }
+        ]]
+    ]);
+
+    assert.deepEqual(
+        pendingApprovalEvents(events).map((event) => event.requestId),
+        ['pending-1', 'pending-2']
+    );
+});
+
+test('AI Dev preserves safe attachment metadata on user transcript messages', () => {
+    const [item] = projectTranscriptEvents([{
+        kind: 'user-message',
+        text: 'Review this',
+        attachments: [{ attachmentId: 'a1', name: 'notes.txt', size: 12 }]
+    }]);
+
+    assert.equal(item.type, 'message');
+    assert.deepEqual(item.attachments, [
+        { attachmentId: 'a1', name: 'notes.txt', size: 12 }
+    ]);
 });
 
 test('AI Dev hides successful completion and surfaces turn failures', () => {
