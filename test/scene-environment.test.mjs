@@ -10,7 +10,6 @@ import SceneModule, {
     DEFAULT_SCENE_BACKGROUND_COLOR,
     DEFAULT_SCENE_GRID,
     DEFAULT_SCENE_LIGHTING,
-    DEFAULT_WALK_EYE_HEIGHT,
     getFirstPersonCameraHeight,
     normalizeSceneColor,
     normalizeSceneGrid,
@@ -20,6 +19,8 @@ import SceneModule, {
     WALK_JUMP_SPEED,
     WALK_MAX_PHYSICS_DELTA
 } from '../src/modules/core/scene/index.js';
+
+const WALK_CAMERA_HEIGHT = getFirstPersonCameraHeight(true);
 
 function createHarness() {
     const lighting = normalizeSceneLighting();
@@ -94,7 +95,7 @@ function gridVertexAlpha(gridHelper, index) {
     return gridHelper.geometry.getAttribute('alpha').getX(index);
 }
 
-function createWalkHarness({ walkMode = false, y = DEFAULT_WALK_EYE_HEIGHT } = {}) {
+function createWalkHarness({ walkMode = false, y = WALK_CAMERA_HEIGHT } = {}) {
     const keys = {
         forward: false,
         backward: false,
@@ -151,7 +152,7 @@ function createWalkHarness({ walkMode = false, y = DEFAULT_WALK_EYE_HEIGHT } = {
         thirdPersonDistance: 4,
         walkMode,
         _preferredWalkMode: walkMode,
-        walkGrounded: walkMode && y === DEFAULT_WALK_EYE_HEIGHT,
+        walkGrounded: walkMode && y === WALK_CAMERA_HEIGHT,
         walkVerticalVelocity: 0,
         velocity: new THREE.Vector3(),
         moveSpeed: 6,
@@ -588,7 +589,7 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
     scene.crosshair = { remove() {} };
     scene.hoveredEntityId = null;
     scene.camera = new THREE.PerspectiveCamera();
-    scene.camera.position.y = DEFAULT_WALK_EYE_HEIGHT;
+    scene.camera.position.y = WALK_CAMERA_HEIGHT;
     scene.cameraMode = 'first';
     scene.walkMode = true;
     scene.walkVerticalVelocity = WALK_JUMP_SPEED;
@@ -618,7 +619,7 @@ test('scene teardown disposes owned environment surfaces but not borrowed textur
     assert.equal(scene.liveEquirectangularBackground, null);
     assert.equal(reloadState.walkMode, true);
     assert.equal(reloadState.walkVerticalVelocity, WALK_JUMP_SPEED);
-    assert.equal(reloadState.camera.position.y, DEFAULT_WALK_EYE_HEIGHT);
+    assert.equal(reloadState.camera.position.y, WALK_CAMERA_HEIGHT);
 });
 
 test('Walk Mode persists, falls naturally, ignores flight axes, and clamps below ground', () => {
@@ -650,7 +651,7 @@ test('Walk Mode persists, falls naturally, ignores flight axes, and clamps below
         harness.handleInput(0.05);
     }
     assert.equal(scene.walkGrounded, true);
-    assert.equal(scene.camera.position.y, DEFAULT_WALK_EYE_HEIGHT);
+    assert.equal(scene.camera.position.y, WALK_CAMERA_HEIGHT);
 
     scene.walkVerticalVelocity = WALK_JUMP_SPEED;
     scene.velocity.y = 3;
@@ -662,7 +663,7 @@ test('Walk Mode persists, falls naturally, ignores flight axes, and clamps below
 
     const belowGround = createWalkHarness({ y: -4 });
     belowGround.scene.api.setWalkMode(true, { persist: false });
-    assert.equal(belowGround.scene.camera.position.y, DEFAULT_WALK_EYE_HEIGHT);
+    assert.equal(belowGround.scene.camera.position.y, WALK_CAMERA_HEIGHT);
     assert.equal(belowGround.scene.walkGrounded, true);
     assert.deepEqual(belowGround.storageWrites, []);
 });
@@ -677,11 +678,11 @@ test('Walk jump uses capped gravity and only the same rapid Up key toggles fligh
     assert.equal(jump.scene.walkGrounded, false);
 
     jump.scene._updateWalkVertical(10);
-    assert.ok(jump.scene.camera.position.y > DEFAULT_WALK_EYE_HEIGHT,
+    assert.ok(jump.scene.camera.position.y > WALK_CAMERA_HEIGHT,
         'a stalled frame is capped instead of consuming the complete jump');
     assert.ok(Math.abs(
         jump.scene.camera.position.y
-        - (DEFAULT_WALK_EYE_HEIGHT
+        - (WALK_CAMERA_HEIGHT
             + (WALK_JUMP_SPEED + (WALK_GRAVITY * WALK_MAX_PHYSICS_DELTA))
                 * WALK_MAX_PHYSICS_DELTA)
     ) < 1e-9);
@@ -689,7 +690,7 @@ test('Walk jump uses capped gravity and only the same rapid Up key toggles fligh
         jump.scene._updateWalkVertical(0.05);
     }
     assert.equal(jump.scene.walkGrounded, true);
-    assert.equal(jump.scene.camera.position.y, DEFAULT_WALK_EYE_HEIGHT);
+    assert.equal(jump.scene.camera.position.y, WALK_CAMERA_HEIGHT);
 
     const toggle = createWalkHarness({ walkMode: true });
     assert.equal(toggle.scene._onWalkUpAction({
@@ -739,7 +740,7 @@ test('Walk jump uses capped gravity and only the same rapid Up key toggles fligh
 
 test('player pose uses a grounded first-person root and the stable third-person anchor', () => {
     const walk = createWalkHarness({ walkMode: true });
-    walk.scene.camera.position.set(2, DEFAULT_WALK_EYE_HEIGHT, 3);
+    walk.scene.camera.position.set(2, WALK_CAMERA_HEIGHT, 3);
     assert.deepEqual(walk.scene.api.getPlayerPose().position, { x: 2, y: 0, z: 3 });
 
     walk.scene.cameraMode = 'third';
@@ -759,23 +760,23 @@ test('player pose uses a grounded first-person root and the stable third-person 
     assert.deepEqual(fly.scene.api.getPlayerPose().position, { x: -4, y: 6, z: 8 });
 });
 
-test('Walk reload state preserves a jump launched at exact eye height', () => {
+test('Walk reload state preserves a jump launched at the camera origin', () => {
     const restored = resolveWalkRuntimeState({
         walkMode: true,
         walkVerticalVelocity: WALK_JUMP_SPEED
-    }, DEFAULT_WALK_EYE_HEIGHT);
+    }, WALK_CAMERA_HEIGHT);
     assert.deepEqual(restored, {
         hasPreviousWalkMode: true,
         walkMode: true,
         walkVerticalVelocity: WALK_JUMP_SPEED,
         walkGrounded: false,
-        cameraY: DEFAULT_WALK_EYE_HEIGHT
+        cameraY: WALK_CAMERA_HEIGHT
     });
 
     const falling = resolveWalkRuntimeState({
         walkMode: true,
         walkVerticalVelocity: -2
-    }, DEFAULT_WALK_EYE_HEIGHT);
+    }, WALK_CAMERA_HEIGHT);
     assert.equal(falling.walkGrounded, true);
     assert.equal(falling.walkVerticalVelocity, 0);
 
@@ -783,7 +784,7 @@ test('Walk reload state preserves a jump launched at exact eye height', () => {
         walkMode: true,
         walkVerticalVelocity: -3
     }, -4);
-    assert.equal(belowFloor.cameraY, DEFAULT_WALK_EYE_HEIGHT);
+    assert.equal(belowFloor.cameraY, WALK_CAMERA_HEIGHT);
     assert.equal(belowFloor.walkGrounded, true);
     assert.equal(belowFloor.walkVerticalVelocity, 0);
 });
@@ -804,7 +805,7 @@ test('resetMovement clears walk physics, tap state, and recomputes the ground co
 
     scene.camera.position.y = -2;
     scene.api.resetMovement();
-    assert.equal(scene.camera.position.y, DEFAULT_WALK_EYE_HEIGHT);
+    assert.equal(scene.camera.position.y, WALK_CAMERA_HEIGHT);
     assert.equal(scene.walkGrounded, true);
 });
 

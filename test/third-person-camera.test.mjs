@@ -7,13 +7,13 @@ import SceneModule, {
     CAMERA_MODE_TRANSITION_DURATION,
     DEFAULT_THIRD_PERSON_POSITION_OFFSET,
     DEFAULT_THIRD_PERSON_ROTATION_OFFSET,
-    DEFAULT_WALK_EYE_HEIGHT,
     MAX_THIRD_PERSON_DISTANCE,
     MAX_THIRD_PERSON_POSITION_OFFSET,
     MAX_THIRD_PERSON_ROTATION_OFFSET,
     MIN_THIRD_PERSON_DISTANCE,
     THIRD_PERSON_FIRST_PERSON_DISTANCE,
     THIRD_PERSON_WHEEL_OFFSET_SCALE,
+    getFirstPersonCameraHeight,
     normalizeProfileThirdPersonPositionOffset,
     normalizeThirdPersonPositionOffset,
     normalizeThirdPersonRotationOffset
@@ -40,7 +40,7 @@ const MODULE_METHODS = [
 
 function createHarness({ walkMode = false, input = null } = {}) {
     const camera = new THREE.PerspectiveCamera();
-    camera.position.set(2, walkMode ? 1.7 : 3, 4);
+    camera.position.set(2, walkMode ? getFirstPersonCameraHeight(true) : 3, 4);
     camera.quaternion.identity();
     camera.updateMatrixWorld(true);
 
@@ -193,11 +193,16 @@ test('entering third person anchors the avatar without changing the camera rotat
 
 test('Walk Mode anchors the third-person avatar at the grounded body root', () => {
     const { scene } = createHarness({ walkMode: true });
+    const firstPersonPosition = scene.camera.position.clone();
 
     scene.api.setCameraMode('third', { persist: false });
 
     assert.deepEqual(scene.api.getPlayerPose().position, { x: 2, y: 0, z: 4 });
     assert.deepEqual(scene.camera.position.toArray(), [2, AVATAR_DISC_CENTER_HEIGHT, 8]);
+
+    scene.api.setCameraMode('first', { persist: false });
+    assert.ok(scene.camera.position.distanceTo(firstPersonPosition) < 1e-9,
+        'returning to first person does not add Walk Mode capsule height');
 });
 
 test('Walk Mode preserves the third-person body and camera before gravity takes over', () => {
@@ -380,7 +385,7 @@ test('wheel zoom crosses at Z 0.4 without changing camera rotation or FOV', () =
         'entering third person preserves the handoff rotation');
 });
 
-test('Walk Mode wheel zoom blends from the body-centered orbit to first-person eye height', () => {
+test('Walk Mode wheel zoom remains at the body-centered first-person origin', () => {
     const { scene } = createHarness({ walkMode: true });
     scene.camera.quaternion.setFromEuler(new THREE.Euler(0, 0.58, 0, 'YXZ'));
     scene.api.setCameraMode('third', { persist: false });
@@ -400,15 +405,14 @@ test('Walk Mode wheel zoom blends from the body-centered orbit to first-person e
     scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION / 2);
 
     assert.ok(Math.abs(
-        scene.camera.position.y - anchor.y
-            - (AVATAR_DISC_CENTER_HEIGHT + DEFAULT_WALK_EYE_HEIGHT) / 2
-    ) < 1e-9, 'Walk Mode zoom smoothly approaches first-person eye height');
+        scene.camera.position.y - anchor.y - AVATAR_DISC_CENTER_HEIGHT
+    ) < 1e-9, 'Walk Mode zoom does not introduce a vertical camera offset');
     assert.ok(1 - Math.abs(scene.camera.quaternion.dot(facing)) < 1e-12);
 
     scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION / 2);
     assert.equal(scene.cameraMode, 'first');
     assert.ok(Math.abs(
-        scene.camera.position.y - anchor.y - DEFAULT_WALK_EYE_HEIGHT
+        scene.camera.position.y - anchor.y - AVATAR_DISC_CENTER_HEIGHT
     ) < 1e-9);
 
     scene.onCanvasWheel({
@@ -420,9 +424,8 @@ test('Walk Mode wheel zoom blends from the body-centered orbit to first-person e
     });
     scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION / 2);
     assert.ok(Math.abs(
-        scene.camera.position.y - anchor.y
-            - (AVATAR_DISC_CENTER_HEIGHT + DEFAULT_WALK_EYE_HEIGHT) / 2
-    ) < 1e-9, 'reverse zoom smoothly returns toward the body-centered orbit');
+        scene.camera.position.y - anchor.y - AVATAR_DISC_CENTER_HEIGHT
+    ) < 1e-9, 'reverse zoom stays on the body-centered origin');
 });
 
 test('zooming into first person preserves facing after look input clears the handoff', () => {
