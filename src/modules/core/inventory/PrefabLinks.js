@@ -1,3 +1,5 @@
+import { mergeSpawnDefaults } from './SpawnDefaults.js';
+
 export const PREFAB_LINK_VERSION = 1;
 export const PREFAB_MAX_NESTING_DEPTH = 8;
 export const PREFAB_MAX_OBJECTS = 256;
@@ -267,6 +269,10 @@ export function expandPrefabGraph(rootDefinition, getDefinition, {
         effective.variantBaseDefinitionId = baseId;
         effective.variantBaseRevision = normalizePrefabRevision(base.revision, 1);
         effective.revisionHistory = clonePrefabValue(selected.revisionHistory, []);
+        effective.spawnDefaults = mergeSpawnDefaults(
+            effective.spawnDefaults,
+            selected.spawnDefaults
+        ) || undefined;
         return effective;
     };
 
@@ -286,6 +292,13 @@ export function expandPrefabGraph(rootDefinition, getDefinition, {
         }
         const nextStack = [...stack, definition.id];
         const effective = resolveEffective(definition, nextStack);
+        if (!mountPath.length) {
+            if (effective.spawnDefaults) {
+                result.spawnDefaults = clonePrefabValue(effective.spawnDefaults);
+            } else {
+                delete result.spawnDefaults;
+            }
+        }
         applyPrefabNodePatches(effective.nodes, mountOverrides);
         result.sourceRevisions[definition.id] = normalizePrefabRevision(effective.revision, 1);
         if (!result.dependencyPath.includes(definition.id)) result.dependencyPath.push(definition.id);

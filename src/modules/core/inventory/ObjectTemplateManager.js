@@ -19,6 +19,12 @@ import {
     recordPrefabRevision,
     setPrefabValueAtPath
 } from './PrefabLinks.js';
+import {
+    applySpawnData,
+    applySpawnVector,
+    hasSpawnVector,
+    normalizeSpawnDefaults
+} from './SpawnDefaults.js';
 
 export {
     PREFAB_LINK_VERSION,
@@ -340,6 +346,7 @@ export function normalizeObjectTemplate(raw) {
     const data = cloneJSON(raw.data, null);
     if (!data) return null;
     stripStaleCapabilities(data);
+    const spawnDefaults = normalizeSpawnDefaults(raw.spawnDefaults);
     return {
         version: 1,
         id: raw.id,
@@ -352,7 +359,8 @@ export function normalizeObjectTemplate(raw) {
             ? [...new Set(raw.externalTargets.filter((value) =>
                 typeof value === 'string' && value && value !== 'self'))]
             : findExternalTemplateTargets(data.components),
-        data
+        data,
+        ...(spawnDefaults ? { spawnDefaults } : {})
     };
 }
 
@@ -381,6 +389,7 @@ export function normalizePrefabDefinition(raw) {
     const variant = normalizePrefabVariant(raw.variant);
     if (variant) {
         const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now();
+        const spawnDefaults = normalizeSpawnDefaults(raw.spawnDefaults);
         return {
             version: PREFAB_DEFINITION_VERSION,
             id: raw.id,
@@ -400,6 +409,7 @@ export function normalizePrefabDefinition(raw) {
             excludedObjects: [],
             nestedPrefabs: [],
             variant,
+            ...(spawnDefaults ? { spawnDefaults } : {}),
             revisionHistory: normalizeRevisionHistory(raw.revisionHistory, raw.id),
             preview: {
                 rootType: typeof raw.type === 'string' && raw.type ? raw.type : 'core:cube',
@@ -466,6 +476,7 @@ export function normalizePrefabDefinition(raw) {
     const createdAt = Number.isFinite(Number(raw.createdAt)) ? Number(raw.createdAt) : Date.now();
     const updatedAt = Number.isFinite(Number(raw.updatedAt)) ? Number(raw.updatedAt) : createdAt;
     const root = nodes.find((node) => node.id === raw.rootNodeId);
+    const spawnDefaults = normalizeSpawnDefaults(raw.spawnDefaults);
     const normalizedInternalReferences = Array.isArray(raw.internalReferences)
         ? raw.internalReferences.filter((reference) =>
             isPlainObject(reference) && ids.has(reference.nodeId)
@@ -535,6 +546,7 @@ export function normalizePrefabDefinition(raw) {
                 }))
             : [],
         nestedPrefabs,
+        ...(spawnDefaults ? { spawnDefaults } : {}),
         revisionHistory: normalizeRevisionHistory(raw.revisionHistory, raw.id),
         preview: {
             rootType: root.type,
@@ -582,7 +594,8 @@ function legacyProjection(definition, resolveDefinition = null) {
         createdAt: definition.createdAt,
         updatedAt: definition.updatedAt,
         externalTargets: definition.externalTargets,
-        data
+        data,
+        spawnDefaults: definition.spawnDefaults
     });
 }
 
@@ -706,6 +719,49 @@ export class ObjectTemplateManager {
 
     get(id) {
         return this.templates.find((template) => template.id === id) || null;
+    }
+
+    getSpawnDescriptor(id) {
+        const template = this.get(id);
+        if (!template) return null;
+        if (template.version !== PREFAB_DEFINITION_VERSION) {
+            return {
+                id: template.id,
+                name: template.name,
+                type: template.type,
+                data: cloneJSON(template.data, {}),
+                transform: {
+                    rotation: vectorRecord(template.data?.rotation, { x: 0, y: 0, z: 0 }),
+                    scale: vectorRecord(template.data?.scale, { x: 1, y: 1, z: 1 })
+                },
+                spawnDefaults: normalizeSpawnDefaults(template.spawnDefaults)
+            };
+        }
+        const expanded = this._expandDefinition(template);
+        const root = expanded?.nodes?.find?.((node) => node.id === expanded.rootNodeId);
+        if (!root) return null;
+        return {
+            id: template.id,
+            name: template.name,
+            type: root.type,
+            data: cloneJSON(root.data, {}),
+            transform: {
+                rotation: vectorRecord(root.transform?.rotation, { x: 0, y: 0, z: 0 }),
+                scale: vectorRecord(root.transform?.scale, { x: 1, y: 1, z: 1 })
+            },
+            spawnDefaults: normalizeSpawnDefaults(expanded.spawnDefaults)
+        };
+    }
+
+    async setSpawnDefaults(id, rawDefaults) {
+        const template = this.get(id);
+        if (!template) return false;
+        const next = normalizeSpawnDefaults(rawDefaults);
+        if (next) template.spawnDefaults = next;
+        else delete template.spawnDefaults;
+        template.updatedAt = Date.now();
+        await this._changed();
+        return true;
     }
 
     _expandDefinition(definition, options = {}) {
@@ -1242,12 +1298,31 @@ export class ObjectTemplateManager {
             throw new Error(`The object type '${template.type}' is not installed`);
         }
 
-        let data = cloneJSON(template.data, {});
+        let data = applySpawnData(template.data, template.spawnDefaults);
         data = await this.grid.modules.get('core.files')?.api
             ?.prepareManifestForCurrentSpace?.(data) || data;
         delete data.id;
         delete data.owner;
-        data.position = position || this._positionInFront();
+        const transformDefaults = template.spawnDefaults?.transform || {};
+        data.position = applySpawnVector(
+            position || this._positionInFront(),
+            transformDefaults.position,
+            { x: 0, y: 1, z: -3 }
+        );
+        if (hasSpawnVector(transformDefaults.rotation)) {
+            data.rotation = applySpawnVector(
+                template.data?.rotation,
+                transformDefaults.rotation,
+                { x: 0, y: 0, z: 0 }
+            );
+        }
+        if (hasSpawnVector(transformDefaults.scale)) {
+            data.scale = applySpawnVector(
+                template.data?.scale,
+                transformDefaults.scale,
+                { x: 1, y: 1, z: 1 }
+            );
+        }
         if (Array.isArray(data.components)) {
             data.components = this.grid.modules.get('core.components')?.api
                 ?.cloneComponents?.(data.components) || cloneJSON(data.components, []);
@@ -1274,6 +1349,9 @@ export class ObjectTemplateManager {
         definition = options.expandedDefinition || this._expandDefinition(definition, {
             sourceRevisions: options.sourceRevisions || null
         });
+        const placementDefaults = options.applySpawnDefaults === false
+            ? null
+            : definition.spawnDefaults;
         const entities = this.grid.modules.get('core.entities')?.api;
         const installedTypes = new Set(entities?.getTypes?.() || []);
         const missingTypes = [...new Set(definition.nodes
@@ -1318,7 +1396,10 @@ export class ObjectTemplateManager {
         for (const node of definition.nodes) {
             const byOld = new Map();
             const byIndex = [];
-            for (const component of node.data?.components || []) {
+            const authoredData = node.id === definition.rootNodeId
+                ? applySpawnData(node.data, placementDefaults)
+                : node.data;
+            for (const component of authoredData?.components || []) {
                 if (!isPlainObject(component)) {
                     byIndex.push(null);
                     continue;
@@ -1354,7 +1435,9 @@ export class ObjectTemplateManager {
             overridesByNode.get(override.nodeId).push(override);
         }
         for (const node of definition.nodes) {
-            const data = cloneJSON(node.data, {});
+            const isRoot = node.id === definition.rootNodeId;
+            const spawnDefaults = isRoot ? placementDefaults : null;
+            const data = applySpawnData(node.data, spawnDefaults);
             stripStaleCapabilities(data);
             for (const override of overridesByNode.get(node.sourceKey) || []) {
                 const path = override.path[0] === 'data'
@@ -1450,10 +1533,31 @@ export class ObjectTemplateManager {
             const parentWorld = node.parentNodeId
                 ? worldMatrixByNodeId.get(node.parentNodeId)
                 : null;
-            const localMatrix = transformMatrix(node.transform);
+            const effectiveTransform = isRoot ? {
+                ...node.transform,
+                rotation: applySpawnVector(
+                    node.transform?.rotation,
+                    spawnDefaults?.transform?.rotation,
+                    { x: 0, y: 0, z: 0 }
+                ),
+                scale: applySpawnVector(
+                    node.transform?.scale,
+                    spawnDefaults?.transform?.scale,
+                    { x: 1, y: 1, z: 1 }
+                )
+            } : node.transform;
+            const localMatrix = transformMatrix(effectiveTransform);
+            const ordinaryRootPosition = position || this._positionInFront();
+            const rootPosition = isRoot
+                ? applySpawnVector(
+                    ordinaryRootPosition,
+                    spawnDefaults?.transform?.position,
+                    { x: 0, y: 1, z: -3 }
+                )
+                : ordinaryRootPosition;
             const worldMatrix = parentWorld
                 ? parentWorld.clone().multiply(localMatrix)
-                : transformMatrix(node.transform, position || this._positionInFront());
+                : transformMatrix(effectiveTransform, rootPosition);
             worldMatrixByNodeId.set(node.id, worldMatrix);
             const worldTransform = matrixTransform(worldMatrix);
             data.id = worldIdByNodeId.get(node.id);
@@ -1809,6 +1913,7 @@ export class ObjectTemplateManager {
             componentMap: context.instance.componentMap,
             instanceOverrides: overrides,
             structural,
+            applySpawnDefaults: false,
             returnRecords: true
         });
         const entities = this.grid.modules.get('core.entities')?.api;

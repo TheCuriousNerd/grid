@@ -439,13 +439,17 @@ export class ComponentEditor {
         targetKind = target?.kind || 'object',
         readOnly = false,
         intro = null,
-        viewState = null
+        viewState = null,
+        api = null,
+        showRuntimeControls = true
     } = {}) {
         this.grid = grid;
         this.target = target;
         this.targetKind = targetKind;
         this.readOnly = readOnly;
         this.intro = intro;
+        this.apiOverride = api;
+        this.showRuntimeControls = showRuntimeControls !== false;
         this.root = null;
         this.expanded = new Set(
             Array.isArray(viewState?.expanded) ? viewState.expanded.map(String) : []
@@ -723,7 +727,7 @@ export class ComponentEditor {
     }
 
     _api() {
-        return this.grid.modules.get('core.components')?.api || null;
+        return this.apiOverride || this.grid.modules.get('core.components')?.api || null;
     }
 
     _definitions(targetKind = this.targetKind) {
@@ -1393,8 +1397,10 @@ export class ComponentEditor {
         };
         const entries = descriptorEntries(definition).filter(([, schema]) =>
             fieldIsVisible(schema, visibleProperties));
-        const runtimeControls = asArray(definition.runtimeControls).filter((descriptor) =>
-            runtimeControlIsVisible(descriptor, visibleProperties, component));
+        const runtimeControls = this.showRuntimeControls
+            ? asArray(definition.runtimeControls).filter((descriptor) =>
+                runtimeControlIsVisible(descriptor, visibleProperties, component))
+            : [];
         if (!entries.length && !runtimeControls.length) {
             const empty = document.createElement('div');
             empty.className = 'ce-empty';
@@ -4709,9 +4715,11 @@ export class ComponentEditor {
     } = {}) {
         if (!Array.isArray(before) || !Array.isArray(after)
             || JSON.stringify(before) === JSON.stringify(after)) return false;
-        const components = this.grid.modules.get('core.components');
+        const componentsApi = typeof this._api === 'function'
+            ? this._api()
+            : this.apiOverride || this.grid.modules.get('core.components')?.api;
         const ui = this.grid.modules.get('core.ui');
-        if (typeof components?.api?.restoreComponentsSnapshot !== 'function'
+        if (typeof componentsApi?.restoreComponentsSnapshot !== 'function'
             || typeof ui?.api?.registerUndo !== 'function') return false;
         const target = cloneJSON(this.target, this.target);
         const beforeSnapshot = cloneJSON(before, []);
@@ -4719,7 +4727,7 @@ export class ComponentEditor {
         let undoExpectedRevision = afterRevision;
         let redoExpectedRevision = null;
         const restore = async (snapshot, expectedRevision) => {
-            const currentRevision = components.api.getComponentRevision?.(target) || null;
+            const currentRevision = componentsApi.getComponentRevision?.(target) || null;
             if (expectedRevision && currentRevision !== expectedRevision) {
                 const error = new Error(
                     'The component graph changed after this history entry was recorded.'
@@ -4727,7 +4735,7 @@ export class ComponentEditor {
                 error.code = 'COMPONENT_REVISION_CONFLICT';
                 throw error;
             }
-            const restored = await components.api.restoreComponentsSnapshot(
+            const restored = await componentsApi.restoreComponentsSnapshot(
                 target,
                 snapshot,
                 expectedRevision ? { expectedRevision } : {}
@@ -4735,7 +4743,7 @@ export class ComponentEditor {
             if (restored === false || restored === null) {
                 throw new Error('The component history snapshot was rejected.');
             }
-            return components.api.getComponentRevision?.(target) || null;
+            return componentsApi.getComponentRevision?.(target) || null;
         };
         return ui.api.registerUndo({
             label,
