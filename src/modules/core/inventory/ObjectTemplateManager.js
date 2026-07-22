@@ -1349,6 +1349,9 @@ export class ObjectTemplateManager {
         definition = options.expandedDefinition || this._expandDefinition(definition, {
             sourceRevisions: options.sourceRevisions || null
         });
+        const placementDefaults = options.applySpawnDefaults === false
+            ? null
+            : definition.spawnDefaults;
         const entities = this.grid.modules.get('core.entities')?.api;
         const installedTypes = new Set(entities?.getTypes?.() || []);
         const missingTypes = [...new Set(definition.nodes
@@ -1394,7 +1397,7 @@ export class ObjectTemplateManager {
             const byOld = new Map();
             const byIndex = [];
             const authoredData = node.id === definition.rootNodeId
-                ? applySpawnData(node.data, definition.spawnDefaults)
+                ? applySpawnData(node.data, placementDefaults)
                 : node.data;
             for (const component of authoredData?.components || []) {
                 if (!isPlainObject(component)) {
@@ -1433,7 +1436,7 @@ export class ObjectTemplateManager {
         }
         for (const node of definition.nodes) {
             const isRoot = node.id === definition.rootNodeId;
-            const spawnDefaults = isRoot ? definition.spawnDefaults : null;
+            const spawnDefaults = isRoot ? placementDefaults : null;
             const data = applySpawnData(node.data, spawnDefaults);
             stripStaleCapabilities(data);
             for (const override of overridesByNode.get(node.sourceKey) || []) {
@@ -1910,6 +1913,7 @@ export class ObjectTemplateManager {
             componentMap: context.instance.componentMap,
             instanceOverrides: overrides,
             structural,
+            applySpawnDefaults: false,
             returnRecords: true
         });
         const entities = this.grid.modules.get('core.entities')?.api;

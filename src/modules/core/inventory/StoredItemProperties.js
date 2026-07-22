@@ -31,8 +31,8 @@ export function createStoredComponentApi(grid, {
     getComponents,
     saveComponents
 }) {
-    const live = grid.modules.get('core.components')?.api;
-    if (!live?.prepareDetachedComponents) return null;
+    const liveApi = () => grid.modules.get('core.components')?.api;
+    if (!liveApi()?.prepareDetachedComponents) return null;
 
     const read = () => cloneJSON(getComponents(), []) || [];
     const revision = () => componentRevision(read());
@@ -44,7 +44,11 @@ export function createStoredComponentApi(grid, {
     };
     const apply = async (operations, options = {}) => {
         assertRevision(options.expectedRevision);
-        const next = await live.prepareDetachedComponents(read(), operations, {
+        const api = liveApi();
+        if (!api?.prepareDetachedComponents) {
+            throw new Error('The Components module is temporarily unavailable.');
+        }
+        const next = await api.prepareDetachedComponents(read(), operations, {
             targetKind: 'object',
             signal: options.signal
         });
@@ -122,7 +126,7 @@ export function createStoredComponentApi(grid, {
     return new Proxy(adapter, {
         get(target, property, receiver) {
             if (Reflect.has(target, property)) return Reflect.get(target, property, receiver);
-            return live?.[property];
+            return liveApi()?.[property];
         }
     });
 }
