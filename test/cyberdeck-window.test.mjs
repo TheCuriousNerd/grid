@@ -1366,9 +1366,11 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     assert.deepEqual([...undersideRoles].sort(),
         ['accent', 'body', 'direction', 'glass', 'primary']);
     assert.equal(avatar.discBody.material.color.getHex(), 0x252936);
-    assert.equal(avatar.discBody.material.type, 'MeshBasicMaterial');
-    assert.equal(avatar.discBody.material.toneMapped, false,
-        'the authored shell color does not change with lighting or viewing angle');
+    assert.equal(avatar.discBody.material.type, 'MeshStandardMaterial');
+    assert.equal(avatar.discBody.material.metalness, 0.18);
+    assert.equal(avatar.discBody.material.roughness, 0.72);
+    assert.equal(avatar.discBody.material.envMapIntensity, 0.25,
+        'the shell keeps scene lighting with a restrained reflection');
     assert.equal(avatar.ring.material.color.getHex(), 0x336699);
     avatar.applyStoredAppearance();
     assert.equal(avatar.discBody.material.color.getHex(), 0x252936,

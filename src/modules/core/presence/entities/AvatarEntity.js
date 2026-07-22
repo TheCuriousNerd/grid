@@ -222,15 +222,19 @@ export class AvatarEntity extends Entity {
 
     _bodyMaterial(color) {
         const bodyColor = new THREE.Color(color);
-        // The shell color is authored identity data, so it must not shift with
-        // scene lights or viewing angle. Geometry supplies the physical rim;
-        // an unlit material keeps the picker value visually trustworthy.
-        const material = new THREE.MeshBasicMaterial({
+        // Keep the shell physically present in the scene lighting, but make
+        // its reflection broad and restrained. The earlier high-metalness,
+        // low-roughness surface could flare into a nearly solid highlight at
+        // particular camera angles.
+        const material = new THREE.MeshStandardMaterial({
             color: bodyColor,
+            emissive: bodyColor.clone().multiplyScalar(0.08),
+            metalness: 0.18,
+            roughness: 0.72,
+            envMapIntensity: 0.25,
             side: THREE.DoubleSide,
             transparent: true,
             depthWrite: true,
-            toneMapped: false,
             opacity: 0.96
         });
         material.userData.avatarDiscRole = 'body';
