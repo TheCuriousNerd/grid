@@ -911,14 +911,21 @@ export class PostProcessManager {
         this._updateUniforms(0);
     }
 
+    // True when the next render() will go through the EffectComposer instead
+    // of drawing straight to the canvas. Consumers that depend on default-
+    // framebuffer guarantees (for example the placed-window punch-through
+    // compositing, which needs destination alpha preserved) use this to fall
+    // back while any post-process stack is active.
+    isCompositing() {
+        return !this.destroyed && !!this.renderer && !!this.scene && !!this.camera
+            && !this.renderer.xr?.isPresenting
+            && this.enabled && !!(this.config?.active || this.stackConfigs?.length)
+            && !!this.composer && this.effectPasses.length > 0;
+    }
+
     render(deltaTime = 0) {
         if (this.destroyed || !this.renderer || !this.scene || !this.camera) return false;
-        if (this.renderer.xr?.isPresenting) {
-            this.renderer.render(this.scene, this.camera);
-            return false;
-        }
-        if (!this.enabled || !(this.config?.active || this.stackConfigs?.length)
-            || !this.composer || !this.effectPasses.length) {
+        if (!this.isCompositing()) {
             this.renderer.render(this.scene, this.camera);
             return false;
         }
