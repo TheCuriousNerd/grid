@@ -944,15 +944,12 @@ export function normalizeThirdPersonPositionOffset(
     };
 }
 
-export function normalizeProfileThirdPersonPositionOffset(
-    value,
-    { isGuest = false } = {}
-) {
+export function normalizeProfileThirdPersonPositionOffset(value) {
     const normalized = normalizeThirdPersonPositionOffset(value);
-    // Guest profiles created while the avatar camera used the name/body root
-    // inherited Y=1.7 as an implicit default. Move only that legacy default to
-    // the new camera-origin zero while preserving X/Z and authored values.
-    if (isGuest && normalized.y === DEFAULT_WALK_EYE_HEIGHT) {
+    // Profiles created before the camera-origin offset semantics inherited
+    // Y=1.7 as an implicit default. Reinterpret that legacy value as zero while
+    // preserving independently authored X/Z offsets.
+    if (normalized.y === DEFAULT_WALK_EYE_HEIGHT) {
         return { ...normalized, y: 0 };
     }
     return normalized;
@@ -1226,19 +1223,16 @@ export default {
         const normalizedThirdPersonPosition = normalizeThirdPersonPositionOffset(
             thirdPersonPositionSource
         );
-        const isGuestProfile = this.grid.profileManager?.getSession?.()?.isGuest === true;
         this.thirdPersonPositionOffset = normalizeProfileThirdPersonPositionOffset(
-            thirdPersonPositionSource,
-            { isGuest: isGuestProfile }
+            thirdPersonPositionSource
         );
-        if (isGuestProfile
-            && normalizedThirdPersonPosition.y !== this.thirdPersonPositionOffset.y) {
+        if (normalizedThirdPersonPosition.y !== this.thirdPersonPositionOffset.y) {
             try {
                 await storageApi?.setUserSetting?.(
                     'thirdPersonPositionOffset',
                     { ...this.thirdPersonPositionOffset }
                 );
-            } catch { /* retry the legacy guest migration on the next load */ }
+            } catch { /* retry the legacy offset migration on the next load */ }
         }
         this.thirdPersonRotationOffset = normalizeThirdPersonRotationOffset(
             previousState?.thirdPersonRotationOffset
