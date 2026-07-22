@@ -1685,14 +1685,31 @@ test('placed windows are clipped by scene geometry and stop intercepting input w
     const win = manager.create({ title: 'Depth tested' });
     manager._attachTo3D(win, entity);
 
+    let occlusionRayCount = 0;
+    const raycastOcclusion = manager._raycastPlacedWindowOcclusion.bind(manager);
+    manager._raycastPlacedWindowOcclusion = () => {
+        occlusionRayCount++;
+        return raycastOcclusion();
+    };
     manager.onUpdate(0.1);
     assert.equal(win.el.style.visibility, '');
-    assert.match(win.el.style.clipPath, /^path\(/,
-        'a partial foreground object clips the corresponding DOM cells');
+    assert.match(win.el.style.clipPath, /^path\(evenodd,/,
+        'a partial foreground object clips a vector contour from the sampled cells');
     assert.equal(win.el.style.maskImage, '',
         'the interaction-aware clip is also the sole visual mask');
     assert.ok(win.placedWindowOcclusion.mask.some(Boolean));
     assert.ok(win.placedWindowOcclusion.mask.some((occluded) => !occluded));
+    assert.ok(win.placedWindowOcclusion.columns > 9);
+    assert.ok(win.placedWindowOcclusion.rows > 5);
+    assert.ok(260 / win.placedWindowOcclusion.columns <= 6,
+        'occlusion cells stay fine enough to avoid block-scale horizontal cuts');
+    assert.ok(180 / win.placedWindowOcclusion.rows <= 6,
+        'occlusion cells stay fine enough to avoid block-scale vertical cuts');
+    assert.ok((win.el.style.clipPath.match(/L/g) || []).length
+        < win.placedWindowOcclusion.columns / 2,
+        'sampled stair steps are simplified into a compact vector boundary');
+    assert.ok(occlusionRayCount < win.placedWindowOcclusion.mask.length,
+        'uniform regions reuse block probes instead of raycasting every fine cell');
     assert.equal(win.el.style.pointerEvents, 'auto');
 
     occluder.geometry.dispose();

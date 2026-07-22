@@ -10,8 +10,12 @@ const DESKTOP_WINDOW_MARGIN = 20;
 const PLACED_WINDOW_HEADER_GAP = 8;
 const PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS = 0.1;
 const PLACED_WINDOW_OCCLUSION_EPSILON = 0.001;
-const PLACED_WINDOW_OCCLUSION_COLUMNS = 9;
-const PLACED_WINDOW_OCCLUSION_ROWS = 5;
+const PLACED_WINDOW_OCCLUSION_TARGET_CELL_PIXELS = 6;
+const PLACED_WINDOW_OCCLUSION_MIN_COLUMNS = 12;
+const PLACED_WINDOW_OCCLUSION_MIN_ROWS = 8;
+const PLACED_WINDOW_OCCLUSION_MAX_COLUMNS = 64;
+const PLACED_WINDOW_OCCLUSION_MAX_ROWS = 48;
+const PLACED_WINDOW_OCCLUSION_BLOCK_SIZE = 4;
 const PLACED_WINDOW_OCCLUSION_ALPHA_EPSILON = 0.01;
 
 function finiteDimension(...values) {
@@ -41,22 +45,209 @@ function placedWindowPixelSize(win, entity) {
     };
 }
 
+function placedWindowOcclusionGrid(width, height) {
+    return {
+        columns: THREE.MathUtils.clamp(
+            Math.ceil(width / PLACED_WINDOW_OCCLUSION_TARGET_CELL_PIXELS),
+            PLACED_WINDOW_OCCLUSION_MIN_COLUMNS,
+            PLACED_WINDOW_OCCLUSION_MAX_COLUMNS
+        ),
+        rows: THREE.MathUtils.clamp(
+            Math.ceil(height / PLACED_WINDOW_OCCLUSION_TARGET_CELL_PIXELS),
+            PLACED_WINDOW_OCCLUSION_MIN_ROWS,
+            PLACED_WINDOW_OCCLUSION_MAX_ROWS
+        )
+    };
+}
+
 function createPlacedWindowOcclusionState() {
     return {
         signature: null,
         fullyOccluded: false,
-        mask: Array(PLACED_WINDOW_OCCLUSION_COLUMNS * PLACED_WINDOW_OCCLUSION_ROWS)
-            .fill(false),
-        samples: Array.from(
-            { length: PLACED_WINDOW_OCCLUSION_COLUMNS * PLACED_WINDOW_OCCLUSION_ROWS },
-            () => ({
-                worldPosition: new THREE.Vector3(),
-                direction: new THREE.Vector3(),
-                distance: 0,
-                occluded: false
-            })
-        )
+        columns: 0,
+        rows: 0,
+        mask: [],
+        samples: []
     };
+}
+
+function resizePlacedWindowOcclusionState(state, columns, rows) {
+    const sampleCount = columns * rows;
+    state.columns = columns;
+    state.rows = rows;
+    if (state.samples.length !== sampleCount) {
+        state.samples = Array.from({ length: sampleCount }, () => ({
+            worldPosition: new THREE.Vector3(),
+            direction: new THREE.Vector3(),
+            distance: 0,
+            occluded: false,
+            evaluated: false
+        }));
+        state.mask = Array(sampleCount).fill(false);
+        state.signature = null;
+    }
+    return state;
+}
+
+const PLACED_WINDOW_CONTOUR_SEGMENTS = Object.freeze([
+    [],
+    [[3, 0]],
+    [[0, 1]],
+    [[3, 1]],
+    [[1, 2]],
+    [[3, 0], [1, 2]],
+    [[0, 2]],
+    [[3, 2]],
+    [[2, 3]],
+    [[0, 2]],
+    [[0, 1], [2, 3]],
+    [[1, 2]],
+    [[3, 1]],
+    [[0, 1]],
+    [[3, 0]],
+    []
+]);
+
+function placedWindowOcclusionContours(mask, columns, rows) {
+    const adjacency = new Map();
+    const points = new Map();
+    const pointKey = (point) => `${point.x},${point.y}`;
+    const connect = (from, to) => {
+        const fromKey = pointKey(from);
+        const toKey = pointKey(to);
+        points.set(fromKey, from);
+        points.set(toKey, to);
+        if (!adjacency.has(fromKey)) adjacency.set(fromKey, new Set());
+        if (!adjacency.has(toKey)) adjacency.set(toKey, new Set());
+        adjacency.get(fromKey).add(toKey);
+        adjacency.get(toKey).add(fromKey);
+    };
+    const sample = (column, row) => column >= 0 && column < columns
+        && row >= 0 && row < rows
+        && mask[row * columns + column] === true;
+
+    // March between sample centers. The one-sample false border closes holes
+    // that reach a window edge exactly on that edge instead of outside it.
+    for (let row = -1; row < rows; row++) {
+        for (let column = -1; column < columns; column++) {
+            const state = Number(sample(column, row))
+                | Number(sample(column + 1, row)) << 1
+                | Number(sample(column + 1, row + 1)) << 2
+                | Number(sample(column, row + 1)) << 3;
+            const edges = [
+                { x: 2 * (column + 1), y: 2 * row + 1 },
+                { x: 2 * column + 3, y: 2 * (row + 1) },
+                { x: 2 * (column + 1), y: 2 * row + 3 },
+                { x: 2 * column + 1, y: 2 * (row + 1) }
+            ];
+            for (const [from, to] of PLACED_WINDOW_CONTOUR_SEGMENTS[state]) {
+                connect(edges[from], edges[to]);
+            }
+        }
+    }
+
+    const edgeKey = (from, to) => from < to ? `${from}|${to}` : `${to}|${from}`;
+    const visited = new Set();
+    const contours = [];
+    for (const [start, neighbors] of adjacency) {
+        for (const first of neighbors) {
+            if (visited.has(edgeKey(start, first))) continue;
+            const contour = [points.get(start)];
+            let previous = start;
+            let current = first;
+            visited.add(edgeKey(previous, current));
+            while (current !== start) {
+                contour.push(points.get(current));
+                const next = [...(adjacency.get(current) || [])].find((candidate) => (
+                    candidate !== previous && !visited.has(edgeKey(current, candidate))
+                ));
+                if (!next) break;
+                previous = current;
+                current = next;
+                visited.add(edgeKey(previous, current));
+            }
+            if (current === start && contour.length >= 3) contours.push(contour);
+        }
+    }
+    return contours;
+}
+
+function pointSegmentDistance(point, start, end) {
+    const dx = end.x - start.x;
+    const dy = end.y - start.y;
+    const lengthSquared = dx * dx + dy * dy;
+    if (lengthSquared <= Number.EPSILON) return Math.hypot(
+        point.x - start.x,
+        point.y - start.y
+    );
+    const amount = THREE.MathUtils.clamp(
+        ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared,
+        0,
+        1
+    );
+    return Math.hypot(
+        point.x - (start.x + dx * amount),
+        point.y - (start.y + dy * amount)
+    );
+}
+
+function simplifyOpenPlacedWindowContour(points, tolerance) {
+    if (points.length <= 2) return points;
+    let farthestIndex = -1;
+    let farthestDistance = tolerance;
+    for (let index = 1; index < points.length - 1; index++) {
+        const distance = pointSegmentDistance(
+            points[index],
+            points[0],
+            points[points.length - 1]
+        );
+        if (distance <= farthestDistance) continue;
+        farthestDistance = distance;
+        farthestIndex = index;
+    }
+    if (farthestIndex < 0) return [points[0], points[points.length - 1]];
+    const before = simplifyOpenPlacedWindowContour(
+        points.slice(0, farthestIndex + 1),
+        tolerance
+    );
+    const after = simplifyOpenPlacedWindowContour(points.slice(farthestIndex), tolerance);
+    return [...before.slice(0, -1), ...after];
+}
+
+function simplifyPlacedWindowContour(contour, tolerance) {
+    if (contour.length <= 3) return contour;
+    let firstIndex = 0;
+    let secondIndex = 1;
+    let farthestDistanceSquared = -1;
+    for (let first = 0; first < contour.length - 1; first++) {
+        for (let second = first + 1; second < contour.length; second++) {
+            const dx = contour[second].x - contour[first].x;
+            const dy = contour[second].y - contour[first].y;
+            const distanceSquared = dx * dx + dy * dy;
+            if (distanceSquared <= farthestDistanceSquared) continue;
+            farthestDistanceSquared = distanceSquared;
+            firstIndex = first;
+            secondIndex = second;
+        }
+    }
+    const arc = (from, to) => {
+        const points = [];
+        let index = from;
+        while (true) {
+            points.push(contour[index]);
+            if (index === to) return points;
+            index = (index + 1) % contour.length;
+        }
+    };
+    const firstArc = simplifyOpenPlacedWindowContour(
+        arc(firstIndex, secondIndex),
+        tolerance
+    );
+    const secondArc = simplifyOpenPlacedWindowContour(
+        arc(secondIndex, firstIndex),
+        tolerance
+    );
+    return [...firstArc.slice(0, -1), ...secondArc.slice(0, -1)];
 }
 
 export function clampDesktopWindowPosition({
@@ -542,34 +733,73 @@ export class WindowManager {
         if (!win?.cssObj || !win?.el || !entity || !camera) return false;
         const state = win.placedWindowOcclusion ||= createPlacedWindowOcclusionState();
         const { width, height } = placedWindowPixelSize(win, entity);
+        const { columns, rows } = placedWindowOcclusionGrid(width, height);
+        resizePlacedWindowOcclusionState(state, columns, rows);
         const matrix = win.cssObj.matrixWorld;
-        let index = 0;
-        for (let row = 0; row < PLACED_WINDOW_OCCLUSION_ROWS; row++) {
-            const localY = height * (0.5 - (row + 0.5) / PLACED_WINDOW_OCCLUSION_ROWS);
-            for (let column = 0; column < PLACED_WINDOW_OCCLUSION_COLUMNS; column++) {
-                const localX = width * (
-                    (column + 0.5) / PLACED_WINDOW_OCCLUSION_COLUMNS - 0.5
+        for (const sample of state.samples) sample.evaluated = false;
+        const evaluateSample = (column, row) => {
+            const sample = state.samples[row * columns + column];
+            if (sample.evaluated) return sample.occluded;
+            sample.evaluated = true;
+            const localY = height * (0.5 - (row + 0.5) / rows);
+            const localX = width * ((column + 0.5) / columns - 0.5);
+            sample.worldPosition.set(localX, localY, 0).applyMatrix4(matrix);
+            sample.direction.subVectors(
+                sample.worldPosition,
+                this.placedWindowCameraPosition
+            );
+            sample.distance = sample.direction.length();
+            sample.occluded = false;
+            if (!(sample.distance > PLACED_WINDOW_OCCLUSION_EPSILON)) {
+                return sample.occluded;
+            }
+            sample.direction.multiplyScalar(1 / sample.distance);
+            this.placedWindowRaycaster.set(
+                this.placedWindowCameraPosition,
+                sample.direction
+            );
+            this.placedWindowRaycaster.near = Math.max(0, Number(camera.near) || 0);
+            this.placedWindowRaycaster.far = Math.max(
+                0,
+                sample.distance - PLACED_WINDOW_OCCLUSION_EPSILON
+            );
+            sample.occluded = this._raycastPlacedWindowOcclusion();
+            return sample.occluded;
+        };
+
+        // Most of a window is uniformly visible or covered. Probe each small
+        // block at its corners and center, then raycast every fine cell only
+        // when those probes disagree. The resulting mask retains the fine
+        // contour grid while avoiding thousands of redundant rays through a
+        // solid interior on every 100 ms update.
+        for (let top = 0; top < rows; top += PLACED_WINDOW_OCCLUSION_BLOCK_SIZE) {
+            const bottom = Math.min(rows - 1, top + PLACED_WINDOW_OCCLUSION_BLOCK_SIZE - 1);
+            for (let left = 0; left < columns; left += PLACED_WINDOW_OCCLUSION_BLOCK_SIZE) {
+                const right = Math.min(
+                    columns - 1,
+                    left + PLACED_WINDOW_OCCLUSION_BLOCK_SIZE - 1
                 );
-                const sample = state.samples[index++];
-                sample.worldPosition.set(localX, localY, 0).applyMatrix4(matrix);
-                sample.direction.subVectors(
-                    sample.worldPosition,
-                    this.placedWindowCameraPosition
-                );
-                sample.distance = sample.direction.length();
-                sample.occluded = false;
-                if (!(sample.distance > PLACED_WINDOW_OCCLUSION_EPSILON)) continue;
-                sample.direction.multiplyScalar(1 / sample.distance);
-                this.placedWindowRaycaster.set(
-                    this.placedWindowCameraPosition,
-                    sample.direction
-                );
-                this.placedWindowRaycaster.near = Math.max(0, Number(camera.near) || 0);
-                this.placedWindowRaycaster.far = Math.max(
-                    0,
-                    sample.distance - PLACED_WINDOW_OCCLUSION_EPSILON
-                );
-                sample.occluded = this._raycastPlacedWindowOcclusion();
+                const middleColumn = Math.round((left + right) / 2);
+                const middleRow = Math.round((top + bottom) / 2);
+                const probeIndices = new Set([
+                    top * columns + left,
+                    top * columns + right,
+                    bottom * columns + right,
+                    bottom * columns + left,
+                    middleRow * columns + middleColumn
+                ]);
+                const values = [...probeIndices].map((sampleIndex) => evaluateSample(
+                    sampleIndex % columns,
+                    Math.floor(sampleIndex / columns)
+                ));
+                const uniform = values.every((value) => value === values[0]);
+                for (let row = top; row <= bottom; row++) {
+                    for (let column = left; column <= right; column++) {
+                        const sample = state.samples[row * columns + column];
+                        if (uniform) sample.occluded = values[0];
+                        else evaluateSample(column, row);
+                    }
+                }
             }
         }
 
@@ -579,21 +809,22 @@ export class WindowManager {
     }
 
     _raycastPlacedWindowOcclusion() {
-        this.placedWindowOcclusionHits.length = 0;
-        try {
-            this.placedWindowRaycaster.intersectObjects(
-                this.placedWindowOcclusionCandidates,
-                false,
-                this.placedWindowOcclusionHits
-            );
-        } catch {
-            return false;
-        }
-        for (const hit of this.placedWindowOcclusionHits) {
-            if (!Number.isFinite(hit?.distance)
-                || hit.distance < this.placedWindowRaycaster.near
-                || hit.distance > this.placedWindowRaycaster.far) continue;
-            if (this._isPlacedWindowOccludingHit(hit)) return true;
+        // Test candidates individually so the first qualifying foreground hit
+        // can stop the fine-grid ray. intersectObjects() gathers and sorts
+        // every hit, which becomes unnecessarily expensive at this resolution.
+        for (const object of this.placedWindowOcclusionCandidates) {
+            this.placedWindowOcclusionHits.length = 0;
+            try {
+                object.raycast(this.placedWindowRaycaster, this.placedWindowOcclusionHits);
+            } catch {
+                continue;
+            }
+            for (const hit of this.placedWindowOcclusionHits) {
+                if (!Number.isFinite(hit?.distance)
+                    || hit.distance < this.placedWindowRaycaster.near
+                    || hit.distance > this.placedWindowRaycaster.far) continue;
+                if (this._isPlacedWindowOccludingHit(hit)) return true;
+            }
         }
         return false;
     }
@@ -757,7 +988,8 @@ export class WindowManager {
         if (!win?.el?.style) return;
         const state = win.placedWindowOcclusion ||= createPlacedWindowOcclusionState();
         const signature = Array.isArray(mask)
-            ? `${width}x${height}:` + mask.map((occluded) => occluded ? '1' : '0').join('')
+            ? `${width}x${height}@${state.columns}x${state.rows}:`
+                + mask.map((occluded) => occluded ? '1' : '0').join('')
             : '';
         if (signature === state.signature) return;
         state.signature = signature;
@@ -787,23 +1019,32 @@ export class WindowManager {
             return;
         }
 
-        const cellWidth = width / PLACED_WINDOW_OCCLUSION_COLUMNS;
-        const cellHeight = height / PLACED_WINDOW_OCCLUSION_ROWS;
-        const path = [];
-        mask.forEach((occluded, cellIndex) => {
-            if (occluded) return;
-            const column = cellIndex % PLACED_WINDOW_OCCLUSION_COLUMNS;
-            const row = Math.floor(cellIndex / PLACED_WINDOW_OCCLUSION_COLUMNS);
-            const left = Math.max(0, column * cellWidth - 0.5);
-            const top = Math.max(0, row * cellHeight - 0.5);
-            const right = Math.min(width, (column + 1) * cellWidth + 0.5);
-            const bottom = Math.min(height, (row + 1) * cellHeight + 0.5);
-            path.push(`M${left} ${top}H${right}V${bottom}H${left}Z`);
-        });
-        const clip = `path("${path.join('')}")`;
+        const columns = Math.max(1, state.columns);
+        const rows = Math.max(1, state.rows);
+        const cellWidth = width / columns;
+        const cellHeight = height / rows;
+        // One cell is the sampler's positional uncertainty. Simplifying within
+        // that envelope removes the center-to-center stair steps without
+        // discarding a silhouette detail the grid could actually resolve.
+        const tolerance = Math.max(1, Math.max(cellWidth, cellHeight) * 1.1);
+        const format = (value) => `${Number(value.toFixed(2))}`;
+        const contourPaths = placedWindowOcclusionContours(mask, columns, rows)
+            .map((contour) => simplifyPlacedWindowContour(
+                contour.map((point) => ({
+                    x: point.x * cellWidth / 2,
+                    y: point.y * cellHeight / 2
+                })),
+                tolerance
+            ))
+            .filter((contour) => contour.length >= 3)
+            .map((contour) => `M${contour.map((point) => (
+                `${format(point.x)} ${format(point.y)}`
+            )).join('L')}Z`);
+        const outerPath = `M0 0H${format(width)}V${format(height)}H0Z`;
+        const clip = `path(evenodd, "${outerPath}${contourPaths.join('')}")`;
         style.visibility = '';
-        // clip-path participates in Chromium hit testing, so hidden cells no
-        // longer steal clicks from the WebGL object that actually covers them.
+        // Even-odd contour holes provide vector silhouettes and participate in
+        // Chromium hit testing, so covered regions do not steal WebGL input.
         style.clipPath = clip;
         style.webkitClipPath = clip;
         style.maskImage = '';
@@ -973,17 +1214,19 @@ export class WindowManager {
             const localX = this.placedWindowLocalPoint.x + size.width / 2;
             const localY = size.height / 2 - this.placedWindowLocalPoint.y;
             if (localX < 0 || localX > size.width || localY < 0 || localY > size.height) continue;
+            const columns = Math.max(1, win.placedWindowOcclusion?.columns || 1);
+            const rows = Math.max(1, win.placedWindowOcclusion?.rows || 1);
             const column = THREE.MathUtils.clamp(
-                Math.floor(localX / size.width * PLACED_WINDOW_OCCLUSION_COLUMNS),
+                Math.floor(localX / size.width * columns),
                 0,
-                PLACED_WINDOW_OCCLUSION_COLUMNS - 1
+                columns - 1
             );
             const row = THREE.MathUtils.clamp(
-                Math.floor(localY / size.height * PLACED_WINDOW_OCCLUSION_ROWS),
+                Math.floor(localY / size.height * rows),
                 0,
-                PLACED_WINDOW_OCCLUSION_ROWS - 1
+                rows - 1
             );
-            const cellIndex = row * PLACED_WINDOW_OCCLUSION_COLUMNS + column;
+            const cellIndex = row * columns + column;
             if (win.placedWindowOcclusion?.mask?.[cellIndex]) continue;
             this.placedWindowWorldPoint.copy(this.placedWindowLocalPoint).applyMatrix4(matrix);
             const distance = this.placedWindowRaycaster.ray.origin
