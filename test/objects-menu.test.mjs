@@ -48,6 +48,36 @@ import {
     SELECTION_BOX_LINE_WIDTH,
     SelectionBoxHelper
 } from '../src/modules/core/ui/SelectionBoxHelper.js';
+import {
+    normalizeSelectionColor,
+    selectionColorNumber,
+    selectionColorRgba
+} from '../src/modules/core/ui/SelectionAppearance.js';
+
+test('selection appearance colors normalize for storage, Three, and marquee CSS', () => {
+    assert.equal(normalizeSelectionColor('#AbC'), '#aabbcc');
+    assert.equal(normalizeSelectionColor('not-a-color', '#123456'), '#123456');
+    assert.equal(selectionColorNumber('#12abef'), 0x12abef);
+    assert.equal(selectionColorRgba('#12abef', 0.16), 'rgba(18,171,239,0.16)');
+});
+
+test('selection appearance ignores a settings load that finishes after UI teardown', async (t) => {
+    const harness = createHarness(t);
+    let resolveSettings;
+    harness.modulesById.get('core.storage').api.getUserSettings = () =>
+        new Promise((resolve) => { resolveSettings = resolve; });
+
+    const interactions = new WorldInteractions(harness.grid);
+    let applied = 0;
+    interactions._applySelectionAppearance = () => { applied++; };
+    const loading = interactions._loadSelectionAppearance();
+
+    interactions.destroy();
+    resolveSettings({ selectionHighlightColor: '#ff00aa' });
+    await loading;
+
+    assert.equal(applied, 0);
+});
 
 test('module chips with stable ids are eligible for inventory storage', () => {
     const interactions = Object.create(WorldInteractions.prototype);
@@ -3735,6 +3765,10 @@ test('shift box selection toggles selected objects while adding unselected objec
 
     const screenX = (entity) => (entity.position.clone().project(camera).x + 1) * 50;
     const interactions = new WorldInteractions(harness.grid);
+    interactions._applySelectionAppearance({
+        selectionDragColor: '#123456',
+        selectionHighlightColor: '#ff00aa'
+    });
     globalThis.window.addEventListener = () => {};
     globalThis.window.removeEventListener = () => {};
 
@@ -3745,6 +3779,7 @@ test('shift box selection toggles selected objects while adding unselected objec
         'left',
         'a box-selected outline is an interactive pickup target'
     );
+    assert.equal(interactions.selection.get('left').helper.material.color.getHex(), 0xff00aa);
 
     // The gesture remembers Shift from mouse-down, so releasing the key just
     // before mouse-up still applies toggle semantics to the completed box.
@@ -3754,6 +3789,8 @@ test('shift box selection toggles selected objects while adding unselected objec
         shift: true
     });
     interactions._onBoxMouseMove({ clientX: screenX(right) + 2, clientY: 100 });
+    assert.equal(interactions.boxState.el.style.border, '1px dashed #123456');
+    assert.equal(interactions.boxState.el.style.background, 'rgba(18,52,86,0.12)');
     interactions._onBoxMouseUp({ button: 0, shiftKey: false });
     assert.deepEqual([...interactions.selection.keys()], ['left', 'right'],
         'the marquee ignores movement-locked objects inside its bounds');

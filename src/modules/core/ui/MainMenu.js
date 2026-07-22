@@ -1,3 +1,11 @@
+import {
+    DEFAULT_SELECTION_DRAG_COLOR,
+    DEFAULT_SELECTION_HIGHLIGHT_COLOR,
+    SELECTION_DRAG_COLOR_SETTING,
+    SELECTION_HIGHLIGHT_COLOR_SETTING,
+    normalizeSelectionColor
+} from './SelectionAppearance.js';
+
 export class MainMenu {
     // Live module lookups (never cached): hot-swapped modules are always current.
     get ui() { return this.grid.modules.get('core.ui'); }
@@ -270,6 +278,38 @@ export class MainMenu {
             return section;
         };
 
+        const colorRow = (section, key, label, description, defaultValue) => {
+            const row = document.createElement('label');
+            row.className = 'mm-list-item mm-color-setting';
+
+            const text = document.createElement('div');
+            const name = document.createElement('div');
+            name.textContent = label;
+            const desc = document.createElement('div');
+            desc.textContent = description;
+            desc.className = 'mm-setting-description';
+            text.append(name, desc);
+
+            const picker = document.createElement('input');
+            picker.type = 'color';
+            picker.value = normalizeSelectionColor(settings[key], defaultValue);
+            picker.title = label;
+            picker.setAttribute('aria-label', label);
+            picker.addEventListener('input', () => {
+                const value = normalizeSelectionColor(picker.value, defaultValue);
+                this.grid.modules.emit('settings:changed', { key, value });
+            });
+            picker.addEventListener('change', async () => {
+                const value = normalizeSelectionColor(picker.value, defaultValue);
+                picker.value = value;
+                await storage?.api?.setUserSetting?.(key, value);
+                this.grid.modules.emit('settings:changed', { key, value });
+            });
+
+            row.append(text, picker);
+            section.appendChild(row);
+        };
+
         const controls = makeSection('Controls');
         toggleRow(
             controls,
@@ -285,6 +325,7 @@ export class MainMenu {
             'Space camera effects',
             'Allow the active space to color and stylize the 3D world. Grid windows and controls remain unaffected.'
         );
+
         toggleRow(
             visualEffects,
             'allowAuthoredCameras',
@@ -298,6 +339,22 @@ export class MainMenu {
             'Custom shaders',
             'Allow spaces to run authored material and camera GLSL on this device. Keep this off unless you trust the space.',
             { defaultValue: false }
+        );
+
+        const selectionAppearance = makeSection('Selection Appearance');
+        colorRow(
+            selectionAppearance,
+            SELECTION_DRAG_COLOR_SETTING,
+            'Box selection drag',
+            'Color of the marquee drawn while selecting objects by dragging.',
+            DEFAULT_SELECTION_DRAG_COLOR
+        );
+        colorRow(
+            selectionAppearance,
+            SELECTION_HIGHLIGHT_COLOR_SETTING,
+            'Selected object outline',
+            'Color used to highlight selected and hovered objects.',
+            DEFAULT_SELECTION_HIGHLIGHT_COLOR
         );
 
         const placement = makeSection('Placement');
@@ -806,6 +863,29 @@ export class MainMenu {
             }
             .mm-section .mm-list-item + .mm-list-item {
                 margin-top: 10px;
+            }
+            .mm-color-setting {
+                display: flex;
+                align-items: center;
+                justify-content: space-between;
+                gap: 12px;
+                cursor: pointer;
+            }
+            .mm-color-setting > div { min-width: 0; }
+            .mm-setting-description {
+                font-size: 12px;
+                opacity: 0.6;
+                margin-top: 2px;
+            }
+            .mm-color-setting input[type="color"] {
+                width: 42px;
+                height: 32px;
+                flex: 0 0 auto;
+                padding: 2px;
+                border: 1px solid rgba(255,255,255,0.2);
+                border-radius: 6px;
+                background: rgba(255,255,255,0.08);
+                cursor: pointer;
             }
             .mm-empty {
                 text-align: center;
