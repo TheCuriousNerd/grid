@@ -44,7 +44,7 @@ export const DEFAULT_THIRD_PERSON_ROTATION_OFFSET = Object.freeze({
     z: 0
 });
 export const MIN_THIRD_PERSON_DISTANCE = 0;
-export const THIRD_PERSON_FIRST_PERSON_DISTANCE = 0.3;
+export const THIRD_PERSON_FIRST_PERSON_DISTANCE = 0.4;
 export const CAMERA_MODE_TRANSITION_DURATION = 0.2;
 export const THIRD_PERSON_WHEEL_OFFSET_SCALE = 0.0025;
 export const MAX_THIRD_PERSON_DISTANCE = 50;
@@ -1210,10 +1210,12 @@ export default {
         this._thirdPersonCameraPosition = new THREE.Vector3();
         this._thirdPersonLookAtMatrix = new THREE.Matrix4();
         this._thirdPersonCenteredQuaternion = new THREE.Quaternion();
-        this._thirdPersonFirstPersonQuaternion = new THREE.Quaternion();
         this._thirdPersonInputQuaternion = new THREE.Quaternion();
         this._thirdPersonWorldUp = new THREE.Vector3(0, 1, 0);
         this._thirdPersonLocalX = new THREE.Vector3(1, 0, 0);
+        this._thirdPersonHandoffQuaternion = previousState?.thirdPersonHandoffQuaternion
+            ? new THREE.Quaternion().copy(previousState.thirdPersonHandoffQuaternion)
+            : null;
 
         if (this.cameraMode === 'third') {
             const retainedPosition = previousState?.thirdPersonPlayerPosition;
@@ -1442,6 +1444,8 @@ export default {
                 thirdPersonRotationOffset: { ...this.thirdPersonRotationOffset },
                 thirdPersonPlayerPosition: this.thirdPersonPlayerPosition?.clone?.() || null,
                 thirdPersonPlayerQuaternion: this.thirdPersonPlayerQuaternion?.clone?.() || null,
+                thirdPersonHandoffQuaternion:
+                    this._thirdPersonHandoffQuaternion?.clone?.() || null,
                 walkMode: this.walkMode === true,
                 preferredWalkMode: this._preferredWalkMode === true,
                 walkVerticalVelocity: Number.isFinite(this.walkVerticalVelocity)
@@ -1587,8 +1591,14 @@ export default {
             if (mode !== 'first' && mode !== 'third') return this.cameraMode;
             if (mode === this.cameraMode) return mode;
             this._cameraModeTransition = null;
-            if (mode === 'third') this._enterThirdPerson({ persistDistance: persist });
-            else this._exitThirdPerson();
+            if (mode === 'third') {
+                this._enterThirdPerson({
+                    persistDistance: persist,
+                    preserveRotation: true
+                });
+            } else {
+                this._exitThirdPerson({ preserveRotation: true });
+            }
             if (persist) {
                 this.grid.modules.get('core.storage')?.api?.setUserSetting?.('cameraMode', mode);
             }
@@ -1636,6 +1646,7 @@ export default {
                 (axis) => next[axis] !== this.thirdPersonRotationOffset?.[axis]
             );
             this.thirdPersonRotationOffset = next;
+            if (changed) this._thirdPersonHandoffQuaternion = null;
             if (this.cameraMode === 'third') this._syncThirdPersonCamera();
             if (persist) {
                 this.grid.modules.get('core.storage')?.api?.setUserSetting?.(
@@ -2125,8 +2136,14 @@ export default {
         return quaternion.setFromEuler(euler);
     },
 
-    _enterThirdPerson({ persistDistance = true } = {}) {
+    _enterThirdPerson({
+        persistDistance = true,
+        preserveRotation = false
+    } = {}) {
         if (!this.camera) return false;
+        const handoffRotation = preserveRotation
+            ? this.camera.quaternion.clone()
+            : null;
         // Z=0 is the first-person transition origin. An explicit camera-mode
         // toggle still needs to produce a visibly third-person view; wheel
         // pull-back sets a distance above the handoff threshold before it
@@ -2144,18 +2161,24 @@ export default {
         this.thirdPersonPlayerQuaternion = this.camera.quaternion.clone()
             .multiply(inverseOffset)
             .normalize();
+        this._thirdPersonHandoffQuaternion = handoffRotation;
         this.cameraMode = 'third';
         this._syncThirdPersonCamera();
         return true;
     },
 
-    _exitThirdPerson() {
+    _exitThirdPerson({ preserveRotation = false } = {}) {
         if (!this.camera) return false;
+        const handoffRotation = preserveRotation
+            ? this.camera.quaternion.clone()
+            : null;
         if (this.thirdPersonPlayerPosition) {
             this.camera.position.copy(this.thirdPersonPlayerPosition);
             if (this.walkMode) this.camera.position.y += DEFAULT_WALK_EYE_HEIGHT;
         }
-        if (this.thirdPersonPlayerQuaternion) {
+        if (handoffRotation) {
+            this.camera.quaternion.copy(handoffRotation);
+        } else if (this.thirdPersonPlayerQuaternion) {
             this.camera.quaternion.copy(this.thirdPersonPlayerQuaternion)
                 .multiply(this._thirdPersonOffsetQuaternion())
                 .normalize();
@@ -2165,6 +2188,7 @@ export default {
         this.thirdPersonPlayerQuaternion = null;
         this._thirdPersonSyncedCameraPosition = null;
         this._thirdPersonSyncedCameraQuaternion = null;
+        this._thirdPersonHandoffQuaternion = null;
         this.camera.updateMatrixWorld?.(true);
         return true;
     },
@@ -2196,11 +2220,10 @@ export default {
             this._thirdPersonCameraPosition || new THREE.Vector3()
         ).copy(this.thirdPersonPlayerPosition).add(cameraOffset);
 
-        // Wheel transitions blend the camera rig itself rather than lerping a
-        // stale world-space position. The camera therefore stays attached to
-        // a moving player throughout the first/third-person handoff. FOV is
-        // intentionally untouched: both modes use the configured perspective
-        // projection while only the rig offset changes.
+        // Wheel transitions blend only the camera position. The quaternion at
+        // the start of a first/third-person handoff is held exactly, avoiding
+        // an unwanted tilt or turn while the rig moves into or out of center.
+        // FOV is intentionally untouched in both modes.
         const thirdPersonBlend = this._getCameraModeTransitionBlend?.() ?? 1;
         if (thirdPersonBlend < 1) {
             const firstPersonOffset = (this._thirdPersonFirstPersonOffset
@@ -2222,18 +2245,9 @@ export default {
                 this.camera.up
             )
         ).multiply(authoredRotation).normalize();
-        if (thirdPersonBlend < 1) {
-            const firstPersonQuaternion = (
-                this._thirdPersonFirstPersonQuaternion || new THREE.Quaternion()
-            ).copy(this.thirdPersonPlayerQuaternion)
-                .multiply(authoredRotation)
-                .normalize();
-            this.camera.quaternion.copy(firstPersonQuaternion)
-                .slerp(centeredQuaternion, thirdPersonBlend)
-                .normalize();
-        } else {
-            this.camera.quaternion.copy(centeredQuaternion);
-        }
+        const lockedRotation = this._cameraModeTransition?.quaternion
+            || this._thirdPersonHandoffQuaternion;
+        this.camera.quaternion.copy(lockedRotation || centeredQuaternion);
         this.camera.updateMatrixWorld?.(true);
         if (!this._thirdPersonSyncedCameraPosition) {
             this._thirdPersonSyncedCameraPosition = new THREE.Vector3();
@@ -2262,6 +2276,7 @@ export default {
         if (mode !== 'first' && mode !== 'third') return false;
         const fromBlend = this._getCameraModeTransitionBlend();
         const toBlend = mode === 'third' ? 1 : 0;
+        const quaternion = this.camera?.quaternion?.clone?.() || null;
 
         if (mode === 'third' && this.cameraMode !== 'third') {
             this.api.setCameraMode('third');
@@ -2269,12 +2284,15 @@ export default {
             return false;
         }
 
+        if (quaternion) this._thirdPersonHandoffQuaternion = quaternion.clone();
+
         this._cameraModeTransition = {
             mode,
             elapsed: 0,
             duration: CAMERA_MODE_TRANSITION_DURATION,
             fromBlend,
-            toBlend
+            toBlend,
+            quaternion
         };
         this._syncThirdPersonCamera();
         return true;
@@ -2309,11 +2327,13 @@ export default {
         this.thirdPersonPlayerQuaternion = this.camera.quaternion.clone()
             .multiply(this._thirdPersonOffsetQuaternion().invert())
             .normalize();
+        this._thirdPersonHandoffQuaternion = null;
         return true;
     },
 
     _rotateThirdPersonOrbitOnWorldY(angle) {
         if (this.cameraMode !== 'third' || !this.thirdPersonPlayerQuaternion) return false;
+        this._thirdPersonHandoffQuaternion = null;
         const inputRotation = this._thirdPersonInputQuaternion || new THREE.Quaternion();
         inputRotation.setFromAxisAngle(
             this._thirdPersonWorldUp || new THREE.Vector3(0, 1, 0),
@@ -2325,6 +2345,7 @@ export default {
 
     _rotateThirdPersonOrbitOnLocalX(angle) {
         if (this.cameraMode !== 'third' || !this.thirdPersonPlayerQuaternion) return false;
+        this._thirdPersonHandoffQuaternion = null;
         const inputRotation = this._thirdPersonInputQuaternion || new THREE.Quaternion();
         inputRotation.setFromAxisAngle(
             this._thirdPersonLocalX || new THREE.Vector3(1, 0, 0),

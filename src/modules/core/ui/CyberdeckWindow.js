@@ -571,6 +571,7 @@ export class CyberdeckWindow {
         const appearance = normalizeAvatarDisc(avatarDisc, safe);
         const body = appearance.body;
         const accent = appearance.accent;
+        const marker = appearance.marker;
         const detail = appearance.detail / 100;
         const wrap = document.createElement('div');
         wrap.className = 'cyb-avatar';
@@ -604,7 +605,7 @@ export class CyberdeckWindow {
             `<ellipse cx="60" cy="66" rx="49" ry="20" fill="${body}" opacity="0.96"/>` +
             '<ellipse cx="60" cy="66" rx="43" ry="16.5" fill="#090b18" opacity="0.88"/>' +
             tracks +
-            `<circle cx="60" cy="48" r="4.5" fill="${safe}"/>` +
+            `<circle cx="60" cy="48" r="4.5" fill="${marker}"/>` +
             '</svg>';
         return wrap;
     }
@@ -902,6 +903,7 @@ export class CyberdeckWindow {
                 serializeColor(currentRgb, currentAlpha));
             defaultCopy.textContent = `Default: Relay · graphite shell ${defaults.body.toUpperCase()} · ` +
                 `secondary derived from Identity glow (${defaults.accent.toUpperCase()}) · ` +
+                `forward marker matches Identity glow (${defaults.marker.toUpperCase()}) · ` +
                 `${defaults.detail}% detail · ${defaults.motion}% motion`;
         };
 
@@ -942,8 +944,8 @@ export class CyberdeckWindow {
 
         form.appendChild(this._buildNameField(info));
 
-        // Four readable starting points share the same compact schema. Detail,
-        // accent, and motion remain independently adjustable after selection.
+        // Four readable starting points share the same compact schema. Colors,
+        // detail, and motion remain independently adjustable after selection.
         const patternRow = this._fieldRow('Disc pattern');
         const patterns = document.createElement('div');
         patterns.className = 'cyb-disc-patterns';
@@ -972,8 +974,9 @@ export class CyberdeckWindow {
         const designRow = this._fieldRow('Disc materials & signal');
         const designHelp = document.createElement('div');
         designHelp.className = 'cyb-disc-explainer';
-        designHelp.textContent = 'Identity glow colors the primary tracks and facing marker. ' +
-            'Shell colors the physical rim. Secondary glow colors the supporting data tracks.';
+        designHelp.textContent = 'Identity glow colors the primary tracks. Shell colors the ' +
+            'physical rim. Secondary glow colors the supporting data tracks. Forward marker ' +
+            'colors the small dot that shows which way your avatar is facing.';
         designRow.appendChild(designHelp);
         const designGrid = document.createElement('div');
         designGrid.className = 'cyb-disc-design';
@@ -1005,6 +1008,8 @@ export class CyberdeckWindow {
             'Shell', 'cyb-disc-body', currentDisc.body, 'body');
         const accentControl = colorControl(
             'Secondary glow', 'cyb-disc-accent', currentDisc.accent, 'accent');
+        const markerControl = colorControl(
+            'Forward marker', 'cyb-disc-marker', currentDisc.marker, 'marker');
 
         const rangeControl = (label, className, value, onInput, onChange) => {
             const control = document.createElement('label');
@@ -1041,10 +1046,18 @@ export class CyberdeckWindow {
         resetDisc.type = 'button';
         resetDisc.className = 'cyb-btn cyb-btn-small cyb-disc-reset';
         resetDisc.textContent = '↺ Reset disc signature';
-        resetDisc.title = 'Restore Relay, graphite shell, identity-derived secondary glow, 76% detail, and 34% motion';
+        resetDisc.title = 'Restore Relay, graphite shell, identity-derived secondary glow, ' +
+            'an Identity-glow forward marker, 76% detail, and 34% motion';
         resetDisc.onclick = () => commitDisc(null);
 
-        designGrid.append(bodyControl, accentControl, detailControl, motionControl, resetDisc);
+        designGrid.append(
+            bodyControl,
+            accentControl,
+            markerControl,
+            detailControl,
+            motionControl,
+            resetDisc
+        );
         designRow.appendChild(designGrid);
         defaultCopy = document.createElement('div');
         defaultCopy.className = 'cyb-disc-default-copy';
@@ -1056,7 +1069,7 @@ export class CyberdeckWindow {
         const colorRow = this._fieldRow('Identity glow');
         const identityHelp = document.createElement('div');
         identityHelp.className = 'cyb-disc-explainer';
-        identityHelp.textContent = 'Your primary luminous tracks, facing marker, and public profile color. ' +
+        identityHelp.textContent = 'Your primary luminous tracks and public profile color. ' +
             'Transparency applies to the luminous tracks, not the physical shell.';
         colorRow.appendChild(identityHelp);
 
@@ -2476,7 +2489,7 @@ export class CyberdeckWindow {
             }
             .cyb-disc-design {
                 display: grid;
-                grid-template-columns: minmax(92px, 1fr) minmax(112px, 1fr) minmax(70px, 1fr) minmax(70px, 1fr);
+                grid-template-columns: repeat(3, minmax(92px, 1fr));
                 gap: 10px;
                 align-items: end;
             }
@@ -2514,7 +2527,8 @@ export class CyberdeckWindow {
                 accent-color: #67e8f9;
             }
             .cyb-disc-body,
-            .cyb-disc-accent {
+            .cyb-disc-accent,
+            .cyb-disc-marker {
                 width: 100%;
                 height: 28px;
                 padding: 0;

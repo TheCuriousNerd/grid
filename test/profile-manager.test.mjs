@@ -216,6 +216,7 @@ test('encrypted profile backups import without exposing or changing the identity
             style: 'orbit',
             body: '#123456',
             accent: '#00ffaa',
+            marker: '#ff00ff',
             detail: 120,
             motion: -4
         }
@@ -234,6 +235,7 @@ test('encrypted profile backups import without exposing or changing the identity
         style: 'orbit',
         body: '#123456',
         accent: '#00ffaa',
+        marker: '#ff00ff',
         detail: 100,
         motion: 0
     });

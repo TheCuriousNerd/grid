@@ -170,7 +170,7 @@ export class AvatarEntity extends Entity {
         };
         this._discAppearance = normalizeAvatarDisc({
             ...this._discAppearance,
-            ...(!this._discAppearanceAuthored ? { accent: null } : {})
+            ...(!this._discAppearanceAuthored ? { accent: null, marker: null } : {})
         }, this._color);
         this.data.avatarDisc = { ...this._discAppearance };
         this._refreshDiscMaterials(c);
@@ -359,7 +359,8 @@ export class AvatarEntity extends Entity {
         }
 
         // Facing marker stays fixed while the data tracks rotate beneath it.
-        const notchMaterial = this._discMaterial('direction', primaryColor, 1);
+        const notchMaterial = this._discMaterial(
+            'direction', new THREE.Color(appearance.marker), 1);
         this.notch = this._discMesh(new THREE.CircleGeometry(0.021, 16), notchMaterial, 0.011);
         this.notch.position.z = -0.16;
 
@@ -381,8 +382,9 @@ export class AvatarEntity extends Entity {
             const material = object.material;
             const role = material?.userData?.avatarDiscRole;
             if (!role) return;
-            if (role === 'primary' || role === 'direction') material.color.copy(primaryColor);
+            if (role === 'primary') material.color.copy(primaryColor);
             if (role === 'accent') material.color.copy(accentColor);
+            if (role === 'direction') material.color.set(this._discAppearance.marker);
             if (role === 'body') {
                 material.color.copy(bodyColor);
                 material.emissive?.copy(bodyColor).multiplyScalar(0.14);
