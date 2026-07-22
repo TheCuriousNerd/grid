@@ -1442,6 +1442,12 @@ export class WorldInteractions {
 
         const canSpawn = this._canLocally('entity:spawn');
         const items = [
+            {
+                label: 'Go To',
+                icon: '➜',
+                action: () => this.goToPoint(point)
+            },
+            { separator: true },
             { header: 'Spawn Object' },
             {
                 label: 'Shapes',
@@ -1866,11 +1872,6 @@ export class WorldInteractions {
                 icon: '⚙',
                 action: () => this._showProperties(entity, screenX, screenY)
             },
-            {
-                label: 'Get Info',
-                icon: 'ℹ️',
-                action: () => this._showProperties(entity, screenX, screenY, 'Info')
-            },
             { separator: true },
             {
                 label: 'Delete',
@@ -1978,6 +1979,24 @@ export class WorldInteractions {
     }
 
     // --- Actions ---
+    goToPoint(point) {
+        const scene = this.grid.modules.get('core.scene');
+        const cameraPosition = scene?.camera?.position;
+        const thirdPersonPosition = scene?.api?.getCameraMode?.() === 'third'
+            ? scene.api.getPlayerPose?.()?.position
+            : null;
+        const x = Number(point?.x);
+        const y = Number(thirdPersonPosition?.y ?? cameraPosition?.y);
+        const z = Number(point?.z);
+        if (![x, y, z].every(Number.isFinite)) return false;
+
+        // Empty-world clicks are projected onto the y=0 ground plane. Keep
+        // the player's current height so Go To cannot place the camera inside
+        // that plane. Third-person teleports target the player anchor rather
+        // than its offset render camera; coordinate teleports preserve facing.
+        return this.teleportTo({ x, y, z });
+    }
+
     goToEntity(entityId) {
         // Resolve at activation time: entities (especially avatars) can move
         // while their context menu is open.
