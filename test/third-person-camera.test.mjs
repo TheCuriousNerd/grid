@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 
+import { AVATAR_DISC_CENTER_HEIGHT } from '../src/core/avatarDisc.js';
 import SceneModule, {
     CAMERA_MODE_TRANSITION_DURATION,
     DEFAULT_THIRD_PERSON_POSITION_OFFSET,
@@ -25,6 +26,8 @@ const MODULE_METHODS = [
     '_beginCameraModeTransition',
     '_updateCameraModeTransition',
     '_captureThirdPersonViewRotation',
+    '_rotateThirdPersonOrbitOnWorldY',
+    '_rotateThirdPersonOrbitOnLocalX',
     '_reconcileExternalThirdPersonCameraChange',
     '_getMovementPosition',
     '_emitThirdPersonOffsetsChanged',
@@ -137,10 +140,16 @@ test('entering third person anchors the avatar exactly at the current user posit
     assert.ok(scene.camera.position.distanceTo(
         originalPosition.clone().add(new THREE.Vector3(0, 1.7, 4))
     ) < 1e-9);
-    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(originalQuaternion)) < 1e-9);
+    const stableDiscCenter = originalPosition.clone();
+    stableDiscCenter.y += AVATAR_DISC_CENTER_HEIGHT;
+    const directionToDisc = stableDiscCenter.sub(scene.camera.position).normalize();
+    const viewDirection = new THREE.Vector3();
+    scene.camera.getWorldDirection(viewDirection);
+    assert.ok(viewDirection.dot(directionToDisc) > 1 - 1e-9);
 
     scene.api.setCameraMode('first', { persist: false });
     assert.ok(scene.camera.position.distanceTo(originalPosition) < 1e-9);
+    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(originalQuaternion)) < 1e-9);
     assert.equal(scene.thirdPersonPlayerPosition, null);
 });
 
@@ -295,7 +304,19 @@ test('position and rotation settings move only the third-person camera and persi
         THREE.MathUtils.degToRad(30),
         'YXZ'
     ));
-    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(expectedRotation)) < 1e-9);
+    const stableDiscCenter = anchor.clone();
+    stableDiscCenter.y += AVATAR_DISC_CENTER_HEIGHT;
+    const expectedCameraRotation = new THREE.Quaternion()
+        .setFromRotationMatrix(new THREE.Matrix4().lookAt(
+            scene.camera.position,
+            stableDiscCenter,
+            scene.camera.up
+        ))
+        .multiply(expectedRotation)
+        .normalize();
+    assert.ok(1 - Math.abs(
+        scene.camera.quaternion.dot(expectedCameraRotation)
+    ) < 1e-9);
     assert.deepEqual(storageWrites.map(({ key }) => key), [
         'thirdPersonPositionOffset',
         'thirdPersonRotationOffset'
@@ -338,7 +359,32 @@ test('third-person movement translates the player anchor and camera together', (
     });
 });
 
-test('third-person vertical look orbits the camera around the avatar anchor', () => {
+test('third-person orbit target stays fixed at the disc center height', () => {
+    const { scene } = createHarness({ walkMode: true });
+    scene.api.setCameraMode('third', { persist: false });
+    const cameraPosition = scene.camera.position.clone();
+    const playerPosition = scene.thirdPersonPlayerPosition.clone();
+
+    for (let frame = 0; frame < 120; frame++) {
+        scene._syncThirdPersonCamera();
+    }
+
+    assert.ok(scene.camera.position.distanceTo(cameraPosition) < 1e-12,
+        'repeated frame sync never inherits the avatar visual hover bob');
+    assert.ok(Math.abs(
+        scene.camera.position.y - playerPosition.y
+            - DEFAULT_THIRD_PERSON_POSITION_OFFSET.y
+    ) < 1e-12);
+    const stableDiscCenter = playerPosition.clone();
+    stableDiscCenter.y += AVATAR_DISC_CENTER_HEIGHT;
+    const directionToDisc = stableDiscCenter.sub(scene.camera.position).normalize();
+    const viewDirection = new THREE.Vector3();
+    scene.camera.getWorldDirection(viewDirection);
+    assert.ok(viewDirection.dot(directionToDisc) > 1 - 1e-9,
+        'the camera looks at the stable disc center rather than the name label');
+});
+
+test('third-person vertical look orbits the camera around the stable disc center', () => {
     const input = {
         getKeys: () => ({
             forward: false,
@@ -370,7 +416,9 @@ test('third-person vertical look orbits the camera around the avatar anchor', ()
             - DEFAULT_THIRD_PERSON_POSITION_OFFSET.y
             - DEFAULT_THIRD_PERSON_POSITION_OFFSET.z
     ) < 1e-9);
-    const directionToAvatar = anchor.clone().sub(scene.camera.position).normalize();
+    const directionToAvatar = anchor.clone();
+    directionToAvatar.y += AVATAR_DISC_CENTER_HEIGHT;
+    directionToAvatar.sub(scene.camera.position).normalize();
     const viewDirection = new THREE.Vector3();
     scene.camera.getWorldDirection(viewDirection);
     assert.ok(viewDirection.dot(directionToAvatar) > 1 - 1e-9);

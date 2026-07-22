@@ -1,5 +1,10 @@
 import { splitSerializedColor } from './color.js';
 
+// Avatar positions are body roots shared by presence, physics, and movement.
+// The disc itself rests above that root and adds a small visual-only hover bob.
+// Camera rigs must use this stable center height rather than the animated child.
+export const AVATAR_DISC_CENTER_HEIGHT = 0.3;
+
 export const AVATAR_DISC_STYLES = Object.freeze([
     Object.freeze({
         id: 'classic',
