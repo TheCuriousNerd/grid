@@ -1,5 +1,8 @@
 import * as THREE from 'three';
-import { normalizeAvatarDisc } from '../../../../core/avatarDisc.js';
+import {
+    AVATAR_DISC_CENTER_HEIGHT,
+    normalizeAvatarDisc
+} from '../../../../core/avatarDisc.js';
 import { splitSerializedColor } from '../../../../core/color.js';
 import { Entity } from '../../entities/Entity.js';
 
@@ -55,7 +58,7 @@ export class AvatarEntity extends Entity {
         this._buildDiscVisuals(color);
 
         // Set disc hover height
-        this.discGroup.position.y = 0.3;
+        this.discGroup.position.y = AVATAR_DISC_CENTER_HEIGHT;
 
         // Create name label
         this.nameLabel = this.createNameLabel(this.data.name || 'User');
@@ -622,7 +625,8 @@ export class AvatarEntity extends Entity {
 
         // Subtle hover bob
         this.hoverOffset += deltaTime * 2;
-        this.discGroup.position.y = 0.3 + Math.sin(this.hoverOffset) * 0.02;
+        this.discGroup.position.y = AVATAR_DISC_CENTER_HEIGHT
+            + Math.sin(this.hoverOffset) * 0.02;
 
         // Pattern layers rotate at different rates; motion=0 freezes the disc
         // completely without changing its authored detail.

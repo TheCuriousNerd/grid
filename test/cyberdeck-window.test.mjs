@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 
-import { normalizeAvatarDisc } from '../src/core/avatarDisc.js';
+import {
+    AVATAR_DISC_CENTER_HEIGHT,
+    normalizeAvatarDisc
+} from '../src/core/avatarDisc.js';
 import { CyberdeckWindow, MODULE_MIME } from '../src/modules/core/ui/CyberdeckWindow.js';
 import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
@@ -1350,6 +1353,8 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     await avatar.onCreate();
 
     const initialAlpha = 128 / 255;
+    assert.equal(avatar.discGroup.position.y, AVATAR_DISC_CENTER_HEIGHT,
+        'the disc starts at the shared stable camera-orbit target');
     assert.equal(avatar.data.color, '#33669980');
     assert.equal(avatar.data.avatarDisc.style, 'relay');
     assert.equal(avatar.data.avatarDisc.body, '#252936');
@@ -1446,6 +1451,11 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     });
     const beforeRotation = animatedLayer.rotation.y;
     avatar.onUpdate(0.5);
+    assert.notEqual(avatar.discGroup.position.y, AVATAR_DISC_CENTER_HEIGHT,
+        'hover animation remains a visual child offset, not the camera anchor');
+    assert.ok(Math.abs(
+        avatar.discGroup.position.y - AVATAR_DISC_CENTER_HEIGHT
+    ) <= 0.02);
     assert.notEqual(animatedLayer.rotation.y, beforeRotation,
         'authored motion rotates only the patterned data layer');
 
