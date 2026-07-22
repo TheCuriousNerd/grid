@@ -511,7 +511,7 @@ export class PartyManager {
                 type: 'party-chat',
                 payload: structuredClone(payload),
                 timestamp: event.timestamp || payload.timestamp,
-                ...(event.clockId ? { clockId: event.clockId } : {})
+                ...(event.clockId !== undefined ? { clockId: event.clockId } : {})
             }
         };
         if (!this._storePartyMessage(payload.partyId, message)) return;
