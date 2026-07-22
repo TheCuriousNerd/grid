@@ -679,6 +679,7 @@ test('the empty-world menu can teleport to its point and groups primitive shapes
         camera: { position: { x: 8, y: 4.5, z: 9 } },
         api: {
             getCameraMode: () => 'third',
+            getWalkMode: () => true,
             getPlayerPose: () => ({ position: { x: 8, y: 1.25, z: 5 } })
         }
     });
@@ -704,7 +705,7 @@ test('the empty-world menu can teleport to its point and groups primitive shapes
         ['Go To', 'Shapes', 'New Folder', 'Paste From Clipboard', 'Prefabs…']
     );
     items.find((item) => item.label === 'Go To').action();
-    assert.deepEqual(teleportCalls, [{ x: 1, y: 1.25, z: 3 }]);
+    assert.deepEqual(teleportCalls, [{ x: 1, y: 1.55, z: 3 }]);
     items.find((item) => item.label === 'Prefabs…').action();
     assert.equal(prefabLibraryOpens, 1);
 

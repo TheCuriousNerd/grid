@@ -35,6 +35,7 @@ import {
     ObjectMutationMode,
     normalizeObjectMutationAccess
 } from '../permissions/PermissionManager.js';
+import { getFirstPersonCameraHeight } from '../scene/index.js';
 import {
     applyModelOrientationToEntity,
     getModelOrientationCorrection,
@@ -1982,18 +1983,26 @@ export class WorldInteractions {
     goToPoint(point) {
         const scene = this.grid.modules.get('core.scene');
         const cameraPosition = scene?.camera?.position;
-        const thirdPersonPosition = scene?.api?.getCameraMode?.() === 'third'
+        const isThirdPerson = scene?.api?.getCameraMode?.() === 'third';
+        const thirdPersonPosition = isThirdPerson
             ? scene.api.getPlayerPose?.()?.position
             : null;
+        const thirdPersonWalkHeight = isThirdPerson
+            && (scene.api.getWalkMode?.() ?? scene.walkMode) === true
+            ? getFirstPersonCameraHeight(true)
+            : 0;
         const x = Number(point?.x);
-        const y = Number(thirdPersonPosition?.y ?? cameraPosition?.y);
+        const y = thirdPersonPosition
+            ? Number(thirdPersonPosition.y) + thirdPersonWalkHeight
+            : Number(cameraPosition?.y);
         const z = Number(point?.z);
         if (![x, y, z].every(Number.isFinite)) return false;
 
         // Empty-world clicks are projected onto the y=0 ground plane. Keep
         // the player's current height so Go To cannot place the camera inside
-        // that plane. Third-person teleports target the player anchor rather
-        // than its offset render camera; coordinate teleports preserve facing.
+        // that plane. Third-person Walk Mode reconciles direct camera writes
+        // back to the player anchor by subtracting its camera-origin height,
+        // so include that height here. Coordinate teleports preserve facing.
         return this.teleportTo({ x, y, z });
     }
 
