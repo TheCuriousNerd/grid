@@ -53,6 +53,7 @@ function buildControlsPage(grid) {
         toggleInventory: 'Inventory window',
         toggleCyberdeck: 'Cyberdeck (profile, avatar, modules, data)',
         toggleFriends: 'Friends list',
+        toggleParty: 'Party list',
         toggleNetworkPanel: 'Network panel',
         toggleConsole: 'Console'
     };
@@ -133,7 +134,7 @@ const BUILT_IN_HELP_PAGES = [
             <h3>Your first five minutes</h3>
             <ul>
                 <li><strong>Move around</strong> — <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> to move,
-                    <kbd>SPACE</kbd> to fly up, <kbd>L-CTRL</kbd> or <kbd>Z</kbd> to fly down,
+                    <kbd>SPACE</kbd> to fly up, <kbd>Z</kbd> to fly down,
                     and hold <kbd>L-SHIFT</kbd> to sprint. Double-tap <kbd>SPACE</kbd> to switch to
                     Walk Mode, where a single press jumps. Hold the right mouse button and drag to look around.</li>
                 <li><strong>Open the main menu</strong> — press <kbd>ESC</kbd> for spaces, settings, keybinds,
@@ -178,7 +179,7 @@ const BUILT_IN_HELP_PAGES = [
                 <li><kbd>W</kbd> / <kbd>S</kbd> — forward / backward</li>
                 <li><kbd>A</kbd> / <kbd>D</kbd> — strafe left / right</li>
                 <li><kbd>SPACE</kbd> (default) — fly up in Fly Mode; jump in Walk Mode</li>
-                <li><kbd>L-CTRL</kbd> or <kbd>Z</kbd> — fly down in Fly Mode</li>
+                <li><kbd>Z</kbd> — fly down in Fly Mode</li>
                 <li>Double-tap the same Jump/Fly Up key — switch between Walk and Fly modes</li>
                 <li><kbd>L-SHIFT</kbd> (hold) — sprint</li>
             </ul>
@@ -240,6 +241,7 @@ const BUILT_IN_HELP_PAGES = [
                 <tr><td class="help-keys-cell"><kbd>I</kbd></td><td>Inventory</td></tr>
                 <tr><td class="help-keys-cell"><kbd>C</kbd></td><td>Cyberdeck</td></tr>
                 <tr><td class="help-keys-cell"><kbd>F</kbd></td><td>Friends list</td></tr>
+                <tr><td class="help-keys-cell"><kbd>P</kbd></td><td>Party list</td></tr>
                 <tr><td class="help-keys-cell"><kbd>N</kbd></td><td>Network panel</td></tr>
                 <tr><td class="help-keys-cell"><kbd>\`</kbd></td><td>Console</td></tr>
             </table>
@@ -730,11 +732,14 @@ const BUILT_IN_HELP_PAGES = [
             <p>Other users in your space appear as avatars that move in real time. Their name follows
             them, so you always know who is around.</p>
             <h3>Chat</h3>
-            <p>Use the chat panel to message people in your current space. Click the message box, type,
-            and press <kbd>ENTER</kbd>.</p>
-            <h3>Friends (<kbd>F</kbd>) and parties</h3>
+            <p>Chat opens as a managed, movable window. Use separate tabs for any available layer, your
+            current party, or a direct message (whisper). Click <strong>+</strong> to add a conversation,
+            type in the message box, and press <kbd>ENTER</kbd>. Your open tabs and drafts are saved to
+            the current profile.</p>
+            <h3>Friends (<kbd>F</kbd>) and parties (<kbd>P</kbd>)</h3>
             <p>The friends list shows people you have connected with. Form a party to stick together as a
-            group — the party HUD keeps your group visible on screen.</p>
+            group — the party list keeps your group visible on screen and party chat is available as a
+            chat tab. A friend's <strong>DM</strong> action opens their direct-message tab.</p>
             <h3>Network panel (<kbd>N</kbd>)</h3>
             <p>Shows your connection status. Direct and room chat messages are cryptographically signed with
             the unlocked identity key and retain their signature with local history.</p>

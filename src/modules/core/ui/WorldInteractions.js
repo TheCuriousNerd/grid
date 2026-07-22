@@ -41,6 +41,7 @@ import {
 const SNAP_POSITION = 0.5;
 const SNAP_ROTATION = 15; // degrees
 const SNAP_SCALE = 0.1;
+const DISPLAY_LABEL_MAX_LENGTH = 128;
 
 const GO_TO_MIN_DISTANCE = 2.25;
 const GO_TO_FRAME_PADDING = 1.15;
@@ -2111,6 +2112,80 @@ export class WorldInteractions {
         return true;
     }
 
+    _normalizeDisplayLabel(value) {
+        return typeof value === 'string'
+            ? value.trim().slice(0, DISPLAY_LABEL_MAX_LENGTH)
+            : '';
+    }
+
+    _applyDisplayLabel(entity, value) {
+        if (!entity?.data) return false;
+        const displayLabel = this._normalizeDisplayLabel(value);
+        if (displayLabel) entity.data.displayLabel = displayLabel;
+        else delete entity.data.displayLabel;
+
+        // Expanded-folder children are transient projections of their durable
+        // metadata. Store the label on that record just like their other
+        // editable properties so collapse/re-expand does not discard it.
+        const entities = this.grid.modules.get('core.entities');
+        const parent = entity.data.parentDir
+            ? entities?.api?.get?.(entity.data.parentDir)
+            : null;
+        const meta = parent?.children?.find?.((child) => child.cid === entity.data.childId);
+        if (meta) {
+            if (displayLabel) meta.displayLabel = displayLabel;
+            else delete meta.displayLabel;
+            parent._commitRoot?.();
+            this.grid.modules.emit?.('entity:changed', {
+                id: entity.id,
+                entity,
+                reason: 'display-label'
+            });
+        } else {
+            const committed = this.grid.modules.get('core.spaces')?.api
+                ?.commitEntityTransform?.(entity.id, {
+                    // An empty value explicitly removes a label on peers.
+                    propertyOverrides: { displayLabel }
+                });
+            if (committed !== true) {
+                this.grid.modules.emit?.('entity:changed', {
+                    id: entity.id,
+                    entity,
+                    reason: 'display-label'
+                });
+            }
+        }
+
+        this._syncPropertiesWindowTitles(entity.id, entity);
+        this._refreshPropertiesWindows(entity.id, 'Properties');
+        return true;
+    }
+
+    _setEntityDisplayLabel(entity, value, historyLabel = 'label object') {
+        if (!entity?.data || !this._canLocally(
+            'entity:modify', entity.data.owner, entity.data.mutationAccess
+        )) return false;
+        const before = this._normalizeDisplayLabel(entity.data.displayLabel);
+        const after = this._normalizeDisplayLabel(value);
+        if (before === after) return false;
+        if (!this._applyDisplayLabel(entity, after)) return false;
+
+        const entities = this.grid.modules.get('core.entities');
+        const id = entity.id;
+        this.history.push({
+            label: historyLabel,
+            undo: () => {
+                const current = entities?.api?.get?.(id);
+                if (current) this._applyDisplayLabel(current, before);
+            },
+            redo: () => {
+                const current = entities?.api?.get?.(id);
+                if (current) this._applyDisplayLabel(current, after);
+            }
+        });
+        return true;
+    }
+
     _beginRename(entity, x, y) {
         this._renamePopup?.close?.();
 
@@ -2971,7 +3046,8 @@ export class WorldInteractions {
         const rawType = String(entity.type || 'object');
         const typeName = rawType.split(':')[1] || rawType;
         const fallback = typeName.charAt(0).toUpperCase() + typeName.slice(1);
-        const name = String(entity.data?.name || entity.data?.title || '').trim();
+        const name = this._normalizeDisplayLabel(entity.data?.displayLabel)
+            || String(entity.data?.name || entity.data?.title || '').trim();
         return `Properties — ${name || fallback}`;
     }
 
@@ -3374,7 +3450,6 @@ export class WorldInteractions {
             targetKind: 'object',
             readOnly: !this._canLocally(
                 'entity:modify', entity.data?.owner, entity.data?.mutationAccess),
-            intro: 'Attach reusable capabilities to this object. Configuration is saved with the object; playback and other runtime state are not.',
             viewState
         });
         const pane = editor.build();
@@ -3576,6 +3651,34 @@ export class WorldInteractions {
             });
             return input;
         };
+
+        const displayLabel = document.createElement('input');
+        displayLabel.className = 'entity-properties-display-label';
+        displayLabel.type = 'text';
+        displayLabel.value = this._normalizeDisplayLabel(entity.data?.displayLabel);
+        displayLabel.maxLength = DISPLAY_LABEL_MAX_LENGTH;
+        displayLabel.placeholder = 'Optional object label';
+        displayLabel.disabled = !canModify;
+        displayLabel.title = canModify
+            ? 'Custom label used by the Objects window and creator scripts'
+            : 'You do not have permission to label this object';
+        displayLabel.setAttribute('aria-label', 'Custom object label');
+        displayLabel.style.cssText =
+            'flex:1;min-width:0;box-sizing:border-box;background:#222;color:#eee;' +
+            'border:1px solid #555;border-radius:3px;padding:2px 6px;font:inherit;';
+        displayLabel.addEventListener('change', () => {
+            const next = this._normalizeDisplayLabel(displayLabel.value);
+            if (!this._setEntityDisplayLabel(entity, next)) {
+                displayLabel.value = this._normalizeDisplayLabel(entity.data?.displayLabel);
+                return;
+            }
+            displayLabel.value = next;
+        });
+        displayLabel.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') displayLabel.blur();
+            event.stopPropagation();
+        });
+        addRow('Label', displayLabel);
 
         // Position
         addRow('Position', ...['x', 'y', 'z'].map((axis) =>

@@ -2,8 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 
 import { DirectMessageManager } from '../src/modules/core/chat/DirectMessageManager.js';
-import { RoomChatManager } from '../src/modules/core/network/RoomChatManager.js';
+import { RoomChatManager, getLayerChatRoomId } from '../src/modules/core/network/RoomChatManager.js';
 import { CryptoManager } from '../src/modules/core/crypto/CryptoManager.js';
+import { PartyManager } from '../src/modules/core/spaces/PartyManager.js';
+import { ChatPanel, normalizeChatTab } from '../src/modules/core/ui/ChatPanel.js';
 
 function eventBusApi(extra = {}) {
     const handlers = new Map();
@@ -16,6 +18,60 @@ function eventBusApi(extra = {}) {
         ...extra
     };
 }
+
+test('chat tabs normalize layer, party, and whisper targets and persist unique tabs', () => {
+    assert.equal(getLayerChatRoomId('OWNER-KEY', -1), 'layer--1');
+    assert.equal(getLayerChatRoomId('OWNER-KEY', 3), 'layer-owner-key-3');
+    const roomFor = (context, currentKey, activeLayer) => new RoomChatManager({
+        modules: { get: (id) => id === 'core.spaces'
+            ? { api: { getContext: () => context, getActiveLayer: () => activeLayer } }
+            : id === 'core.users'
+                ? { api: { getCurrentUser: () => ({ publicKey: currentKey }) } }
+                : null }
+    }).getActiveRoomId();
+    assert.equal(roomFor({ type: 'personal', targetLayer: 3 }, 'owner-key', 3),
+        roomFor({ type: 'visiting', owner: 'owner-key', targetLayer: 3 }, 'visitor-key', -2),
+        'the layer owner and a visitor resolve the same channel');
+    assert.deepEqual(normalizeChatTab({ type: 'whisper', target: 'peer-key', title: 'Peer' }), {
+        id: 'dm:peer-key',
+        type: 'dm',
+        publicKey: 'peer-key',
+        title: 'Peer',
+        draft: ''
+    });
+
+    const persisted = new Map();
+    const windowManager = {
+        kinds: new Map(),
+        windows: new Set(),
+        registerKind(kind, builder) {
+            this.kinds.set(kind, builder);
+            return () => this.kinds.delete(kind);
+        }
+    };
+    const ui = { api: {}, manager: {}, windowManager };
+    const modules = new Map([
+        ['core.ui', ui],
+        ['core.storage', { api: {
+            get: (key, fallback) => structuredClone(persisted.get(key) ?? fallback),
+            set: (key, value) => persisted.set(key, structuredClone(value))
+        } }]
+    ]);
+    const panel = new ChatPanel({ modules: { get: (id) => modules.get(id) } });
+    panel._renderAll = () => {};
+    panel._registerWindowKind();
+    panel._installApi();
+    assert.equal(typeof ui.api.openChat, 'function');
+    assert.ok(windowManager.kinds.has('chat'));
+
+    panel._openTab({ type: 'layer', roomId: 'layer-owner-key-3', title: 'Studio' });
+    panel._openTab({ type: 'party', partyId: 'party-1', title: 'Party' });
+    panel._openTab({ type: 'whisper', target: 'peer-key', title: 'Peer' });
+    panel._openTab({ type: 'dm', publicKey: 'peer-key', title: 'Peer renamed' });
+    assert.equal(panel.tabs.length, 3, 'the same DM and whisper share one tab');
+    assert.equal(panel.activeTabId, 'dm:peer-key');
+    assert.equal(persisted.get('chatWindow:v1').tabs.length, 3);
+});
 
 test('crypto signatures verify the original envelope and reject tampering', async () => {
     const cryptoManager = new CryptoManager({ modules: { get: () => null } });
@@ -54,6 +110,7 @@ test('direct messages use signed transport, reject unsigned input, and persist s
         ['core.crypto', { api: {
             verify: async ({ data, signature, signer }) =>
                 data?.type === 'direct-chat' && Boolean(signature) && Boolean(signer)
+                    && (data.payload?.id !== 'incoming' || data.clockId === 'remote-clock')
         } }],
         ['core.storage', { api: {
             get: () => null,
@@ -80,6 +137,7 @@ test('direct messages use signed transport, reject unsigned input, and persist s
         signer: 'peer-key',
         signature: 'in-signature',
         timestamp: Date.now(),
+        clockId: 'remote-clock',
         fromPeerId: 'peer-1',
         payload: {
             id: 'incoming',
@@ -103,13 +161,106 @@ test('direct messages use signed transport, reject unsigned input, and persist s
     assert.equal(reopened.getThread('peer-key')[1].verified, true);
 });
 
-test('room chat broadcasts and accepts only signed room deltas', async () => {
-    const broadcasts = [];
+test('party chat targets current members, rejects outsiders, and restores verified history', async () => {
+    const sent = [];
     const stored = new Map();
+    const member = { id: 'member-peer', publicKey: 'member-key', name: 'Member' };
+    const outsider = { id: 'outsider-peer', publicKey: 'outsider-key', name: 'Outsider' };
+    const networkApi = eventBusApi({
+        getPeers: () => [member, outsider],
+        async sendSignedToPeer(peerId, type, payload) {
+            sent.push({ peerId, type, payload });
+            return {
+                signer: 'own-key',
+                signature: 'party-signature',
+                data: { type, payload, timestamp: payload.timestamp + 1, clockId: 'clock-1' }
+            };
+        },
+        async broadcastSigned() {
+            return { signer: 'own-key', signature: 'party-state-signature' };
+        }
+    });
+    const presenceApi = eventBusApi();
+    const modules = new Map([
+        ['core.network', { api: networkApi }],
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'own-key', name: 'Own' }) } }],
+        ['core.storage', { api: {
+            get: (key) => structuredClone(stored.get(key) || null),
+            set: (key, value) => stored.set(key, structuredClone(value))
+        } }],
+        ['core.crypto', { api: { verify: async ({ data, signature, signer }) =>
+            data?.type === 'party-chat' && Boolean(signature) && Boolean(signer) } }],
+        ['core.presence', { api: presenceApi }],
+        ['core.ui', { api: { showNotification() {} } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) } };
+    const manager = new PartyManager(grid);
+    await manager.init();
+    manager.createParty({ id: 'party-1' });
+    manager._addOrUpdateMember(member, { role: 'member' });
+
+    const outgoing = await manager.sendPartyMessage('hello party');
+    assert.equal(outgoing.verified, true);
+    assert.deepEqual(sent.map(({ peerId, type }) => ({ peerId, type })), [
+        { peerId: 'member-peer', type: 'party-chat' }
+    ], 'party chat is sent only to connected members');
+
+    const receive = networkApi.handlers.get('party-chat');
+    receive({
+        verified: true,
+        signer: 'outsider-key',
+        signature: 'outsider-signature',
+        timestamp: Date.now(),
+        fromPeerId: 'outsider-peer',
+        payload: {
+            id: 'outsider-message',
+            partyId: 'party-1',
+            from: 'outsider-key',
+            text: 'not allowed',
+            timestamp: Date.now()
+        }
+    });
+    assert.equal(manager.getPartyMessages('party-1').length, 1);
+
+    const incomingTimestamp = Date.now();
+    receive({
+        verified: true,
+        signer: 'member-key',
+        signature: 'member-signature',
+        timestamp: incomingTimestamp + 1,
+        clockId: 'clock-2',
+        fromPeerId: 'member-peer',
+        payload: {
+            id: 'member-message',
+            partyId: 'party-1',
+            from: 'member-key',
+            text: 'authenticated reply',
+            timestamp: incomingTimestamp
+        }
+    });
+    assert.equal(manager.getPartyMessages('party-1').length, 2);
+    manager.destroy();
+
+    const reopened = new PartyManager(grid);
+    await reopened.init();
+    assert.equal(reopened.getPartyMessages('party-1').length, 2);
+    assert.ok(reopened.getPartyMessages('party-1').every((message) => message.verified));
+    reopened.destroy();
+});
+
+test('layer chat targets only authorized visitors and rejects unauthorized room injection', async () => {
+    const deliveries = [];
+    const stored = new Map();
+    const visitor = { id: 'visitor-peer', publicKey: 'visitor-key', name: 'Visitor' };
+    const outsider = { id: 'outsider-peer', publicKey: 'outsider-key', name: 'Outsider' };
+    const peers = [visitor, outsider];
+    const roomId = getLayerChatRoomId('own-key', 3);
     const networkApi = eventBusApi({
         getConnectionStatus: () => 'connected',
-        async broadcastSigned(type, payload) {
-            broadcasts.push({ type, payload });
+        getPeers: () => peers,
+        getPeerById: (peerId) => peers.find((peer) => peer.id === peerId) || null,
+        async sendSignedToPeer(peerId, type, payload) {
+            deliveries.push({ peerId, type, payload });
             return {
                 signer: 'own-key',
                 signature: 'room-signature',
@@ -124,57 +275,107 @@ test('room chat broadcasts and accepts only signed room deltas', async () => {
             set: (key, value) => stored.set(key, structuredClone(value)),
             saveFile: async () => ({ success: true })
         } }],
-        ['core.crypto', { api: { verify: async ({ signature, signer }) =>
-            Boolean(signature) && Boolean(signer) } }],
+        ['core.crypto', { api: { verify: async ({ data, signature, signer }) =>
+            Boolean(signature) && Boolean(signer)
+                && (data?.payload?.delta?.message?.id !== 'remote-message'
+                    || data.clockId === 'remote-room-clock') } }],
         ['core.users', { api: { getCurrentUser: () => ({
             id: 'own-id', publicKey: 'own-key', name: 'Own User', color: '#fff'
         }) } }],
-        ['core.presence', { api: { getLocalPresence: () => ({ status: 'active' }) } }],
-        ['core.spaces', { api: { getContext: () => ({ spaceId: 'room-one' }) } }]
+        ['core.presence', { api: {
+            getLocalPresence: () => ({ status: 'active' }),
+            getPresence: (publicKey) => publicKey === visitor.publicKey
+                ? { publicKey, activity: { context: 'visiting', owner: 'own-key', layerId: 3 } }
+                : { publicKey, activity: { context: 'visiting', owner: 'own-key', layerId: 3 } }
+        } }],
+        ['core.permissions', { api: {
+            canUserVisitLayer: (publicKey, layerId) => publicKey === visitor.publicKey && layerId === 3
+        } }],
+        ['core.spaces', { api: {
+            getContext: () => ({ type: 'personal', owner: 'own-key', targetLayer: 3 }),
+            getActiveLayer: () => 3,
+            listLayers: () => [{ id: 3, loaded: true }]
+        } }]
     ]);
     const manager = new RoomChatManager({ modules: { get: (id) => modules.get(id) } });
     await manager.init();
 
     const outgoing = manager.sendMessage('signed room hello');
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(broadcasts[0].type, 'room-chat');
+    assert.deepEqual(deliveries.map(({ peerId, type }) => ({ peerId, type })), [
+        { peerId: visitor.id, type: 'room-chat' }
+    ], 'an unrelated connected peer never receives a private layer delta');
     assert.equal(outgoing.authentication.verified, true);
     assert.equal(outgoing.authentication.signature, 'room-signature');
 
     const receive = networkApi.handlers.get('room-chat');
     const remoteMessage = {
         id: 'remote-message',
-        roomId: 'room-one',
+        roomId,
         text: 'remote signed room hello',
         createdAt: Date.now(),
-        author: { id: 'remote-id', publicKey: 'remote-key', name: 'Remote' }
+        author: { id: 'visitor-id', publicKey: visitor.publicKey, name: 'Visitor' }
     };
     receive({ verified: false, payload: { delta: { kind: 'message', message: remoteMessage } } });
-    assert.equal(manager.getRoomState('room-one').messages.length, 1);
+    assert.equal(manager.getRoomState(roomId).messages.length, 1);
+
     receive({
         verified: true,
-        signer: 'remote-key',
+        signer: outsider.publicKey,
+        signature: 'outsider-room-signature',
+        timestamp: Date.now(),
+        fromPeerId: outsider.id,
+        payload: { delta: { kind: 'message', message: {
+            ...remoteMessage,
+            id: 'outsider-message',
+            author: { id: 'outsider-id', publicKey: outsider.publicKey, name: 'Outsider' }
+        } } }
+    });
+    assert.equal(manager.getRoomState(roomId).messages.length, 1,
+        'a signed peer without layer access cannot inject into the room');
+
+    receive({
+        verified: true,
+        signer: visitor.publicKey,
+        signature: 'arbitrary-room-signature',
+        timestamp: Date.now(),
+        fromPeerId: visitor.id,
+        payload: { delta: { kind: 'message', message: {
+            ...remoteMessage,
+            id: 'arbitrary-room-message',
+            roomId: 'layer-someone-else-99'
+        } } }
+    });
+    assert.equal(manager.rooms.has('layer-someone-else-99'), false,
+        'a signed arbitrary room id is not materialized locally');
+
+    receive({
+        verified: true,
+        signer: visitor.publicKey,
         signature: 'remote-room-signature',
         timestamp: Date.now(),
-        fromPeerId: 'peer-remote',
+        clockId: 'remote-room-clock',
+        fromPeerId: visitor.id,
         payload: { delta: { kind: 'message', message: remoteMessage } }
     });
-    const storedRemote = manager.getRoomState('room-one').messages[1];
+    const storedRemote = manager.getRoomState(roomId).messages[1];
     assert.equal(storedRemote.authentication.verified, true);
-    assert.equal(storedRemote.authentication.signer, 'remote-key');
+    assert.equal(storedRemote.authentication.signer, visitor.publicKey);
 
     manager.destroy();
     const reopened = new RoomChatManager({ modules: { get: (id) => modules.get(id) } });
     await reopened.init();
-    assert.equal(reopened.getRoomState('room-one').messages[0].authentication.verified, true);
+    assert.equal(reopened.getRoomState(roomId).messages[0].authentication.verified, true);
+    assert.equal(reopened.getRoomState(roomId).messages[1].authentication.verified, true,
+        'targeted envelopes retain their signed clock domain in cached history');
 
     const tamperedCache = stored.get('chatCache');
-    tamperedCache.rooms['room-one'].messages[0].text = 'tampered after signing';
+    tamperedCache.rooms[roomId].messages[0].text = 'tampered after signing';
     stored.set('chatCache', tamperedCache);
     reopened.destroy();
     const tampered = new RoomChatManager({ modules: { get: (id) => modules.get(id) } });
     await tampered.init();
-    assert.equal(tampered.getRoomState('room-one').messages[0].authentication, undefined);
+    assert.equal(tampered.getRoomState(roomId).messages[0].authentication, undefined);
 });
 
 test('signed non-message room deltas do not get requeued or block offline chat', async () => {
@@ -204,18 +405,22 @@ test('signed non-message room deltas do not get requeued or block offline chat',
             id: 'own-id', publicKey: 'own-key', name: 'Own User', color: '#fff'
         }) } }],
         ['core.presence', { api: { getLocalPresence: () => ({ status: 'active' }) } }],
-        ['core.spaces', { api: { getContext: () => ({ spaceId: 'room-one' }) } }]
+        ['core.spaces', { api: {
+            getContext: () => ({ type: 'plaza', targetLayer: -1 }),
+            getActiveLayer: () => -1
+        } }]
     ]);
     const manager = new RoomChatManager({ modules: { get: (id) => modules.get(id) } });
     await manager.init();
 
-    manager.updatePlanItem('room-one', 'agenda', 'online plan change');
+    const plazaRoomId = getLayerChatRoomId(null, -1);
+    manager.updatePlanItem(plazaRoomId, 'agenda', 'online plan change');
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(manager.offlineQueue.length, 0);
     assert.equal(broadcasts[0].payload.delta.kind, 'plan');
 
     connected = false;
-    manager.pinToPlan('room-one', { id: 'queued-pin', label: 'queued plan change' });
+    manager.pinToPlan(plazaRoomId, { id: 'queued-pin', label: 'queued plan change' });
     const queuedMessage = manager.sendMessage('queued after plan delta');
     assert.deepEqual(manager.offlineQueue.map((delta) => delta.kind), ['plan', 'message']);
 

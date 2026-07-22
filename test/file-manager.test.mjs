@@ -36,6 +36,7 @@ test('OS file drop handling ignores every GRID-internal drag type', () => {
         'application/x-grid-world-save',
         'application/x-grid-module',
         'application/x-grid-component',
+        'application/x-grid-component-template',
         'application/x-grid-object-hierarchy'
     ]) {
         assert.equal(isGridInternalDrag(event(['text/plain', type])), true, type);

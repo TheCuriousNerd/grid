@@ -89,9 +89,13 @@ export class SpaceMap {
         this.grid.modules.on('layer:created', refresh);
         this.grid.modules.on('layer:deleted', refresh);
         this.grid.modules.on('layer:renamed', refresh);
+        this.grid.modules.on('layer:runtime-loaded', refresh);
+        this.grid.modules.on('layer:runtime-released', refresh);
+        this.grid.modules.on('layer:runtime-backgrounded', refresh);
         this.grid.modules.on('context:changed', refresh);
         this.grid.modules.on('permissions:changed', refresh);
         this.grid.modules.on('space:loaded', refresh);
+        this.grid.modules.on('space:definitions-changed', refresh);
         // ComponentEditor owns live component refreshes and deliberately
         // suppresses DOM replacement while a slider/color gesture is active.
         // Rebuilding the whole Space Map here would bypass that protection,
@@ -471,32 +475,6 @@ export class SpaceMap {
         }
         root.appendChild(this._buildSection('Layers', layerList));
 
-        // Available spaces -> load into a layer
-        const spaceList = document.createElement('div');
-        spaceList.className = 'sm-list';
-        for (const spaceId of spacesModule.api.getSpaces() || []) {
-            const row = document.createElement('div');
-            row.className = 'sm-space-item';
-
-            const name = document.createElement('span');
-            name.className = 'sm-space-name';
-            name.textContent = spaceId;
-
-            const select = document.createElement('select');
-            select.className = 'sm-load-select';
-            select.innerHTML = `<option value="">Load to layer...</option>`
-                + layers.map(l => `<option value="${l.id}">${l.name}</option>`).join('');
-            select.onchange = async () => {
-                const layerId = parseInt(select.value);
-                if (Number.isNaN(layerId)) return;
-                await spacesModule.api.load(spaceId, layerId);
-                this._refreshAll();
-            };
-
-            row.append(name, select);
-            spaceList.appendChild(row);
-        }
-        root.appendChild(this._buildSection('Available Spaces', spaceList));
     }
 
     _buildVisitingLayerList(spacesModule, context) {
@@ -577,10 +555,44 @@ export class SpaceMap {
                 actions.appendChild(renameBtn);
             }
 
+            if (!layer.active) {
+                const runtimeBtn = document.createElement('button');
+                runtimeBtn.className = 'sm-btn';
+                runtimeBtn.textContent = layer.retained ? 'Stop' : 'Load';
+                runtimeBtn.title = layer.retained
+                    ? 'Stop this hidden layer runtime after saving its current state'
+                    : 'Load this layer in the background so compatible components keep running';
+                runtimeBtn.onclick = async () => {
+                    runtimeBtn.disabled = true;
+                    try {
+                        const ok = await spacesModule.api.setLayerRuntimeLoaded?.(
+                            layer.id,
+                            !layer.retained
+                        );
+                        if (!ok) {
+                            this._notify(layer.retained
+                                ? 'Could not stop this layer runtime'
+                                : 'Could not load this layer runtime');
+                        }
+                    } catch (error) {
+                        console.warn('[SpaceMap] Could not change layer runtime state:', error);
+                        this._notify('Could not change this layer runtime');
+                    } finally {
+                        this._refreshAll();
+                    }
+                };
+                actions.appendChild(runtimeBtn);
+            }
+
             if (layer.active) {
                 const badge = document.createElement('span');
                 badge.className = 'sm-active-badge';
                 badge.textContent = 'Active';
+                actions.appendChild(badge);
+            } else if (layer.retained) {
+                const badge = document.createElement('span');
+                badge.className = 'sm-running-badge';
+                badge.textContent = layer.running ? 'Running' : 'Selected';
                 actions.appendChild(badge);
             } else {
                 const deleteBtn = document.createElement('button');
@@ -1047,8 +1059,7 @@ export class SpaceMap {
         const editor = new ComponentEditor(this.grid, {
             target: { kind: 'space', id: String(layerId) },
             targetKind: 'space',
-            readOnly: !canModify,
-            intro: 'Configure capabilities owned by this space, such as ambient audio, lighting, skyboxes, and user movement rules.'
+            readOnly: !canModify
         });
         root._componentEditor = editor;
         const content = editor.build();
@@ -1246,10 +1257,90 @@ export class SpaceMap {
             : 'Only the owner of the current space can load a save here. You can still create and delete your saves.';
         root.appendChild(ownerNote);
 
+        const libraryControls = document.createElement('div');
+        libraryControls.className = 'sm-save-library-controls';
+        const sortSelect = document.createElement('select');
+        sortSelect.className = 'sm-save-sort';
+        sortSelect.setAttribute('aria-label', 'Sort worlds');
+        sortSelect.innerHTML = `
+            <option value="date">Date</option>
+            <option value="name">Name</option>
+            <option value="objects">Object count</option>
+            <option value="type">Type</option>
+        `;
+        sortSelect.value = root.dataset.saveSort || 'date';
+        const directionBtn = document.createElement('button');
+        directionBtn.className = 'sm-btn sm-save-direction';
+        directionBtn.type = 'button';
+        directionBtn.dataset.direction = root.dataset.saveDirection || 'desc';
+        const updateDirectionLabel = () => {
+            const ascending = directionBtn.dataset.direction === 'asc';
+            directionBtn.textContent = ascending ? '↑' : '↓';
+            directionBtn.title = ascending ? 'Ascending' : 'Descending';
+            directionBtn.setAttribute('aria-label', directionBtn.title);
+        };
+        updateDirectionLabel();
+        const viewGroup = document.createElement('div');
+        viewGroup.className = 'sm-save-view-group';
+        viewGroup.setAttribute('aria-label', 'World library view');
+        const requestedView = ['cards', 'compact', 'grid'].includes(root.dataset.saveView)
+            ? root.dataset.saveView
+            : 'cards';
+        root.dataset.saveView = requestedView;
+        const rerender = () => this._renderBody(root);
+        sortSelect.onchange = () => {
+            root.dataset.saveSort = sortSelect.value;
+            rerender();
+        };
+        directionBtn.onclick = () => {
+            root.dataset.saveDirection = directionBtn.dataset.direction === 'asc' ? 'desc' : 'asc';
+            rerender();
+        };
+        for (const [view, label, title] of [
+            ['cards', '▤', 'Cards'],
+            ['compact', '☷', 'Compact list'],
+            ['grid', '▦', 'Grid']
+        ]) {
+            const button = document.createElement('button');
+            button.className = `sm-btn sm-save-view ${requestedView === view ? 'active' : ''}`;
+            button.type = 'button';
+            button.textContent = label;
+            button.title = title;
+            button.setAttribute('aria-label', `${title} view`);
+            button.setAttribute('aria-pressed', requestedView === view ? 'true' : 'false');
+            button.onclick = () => {
+                root.dataset.saveView = view;
+                rerender();
+            };
+            viewGroup.appendChild(button);
+        }
+        libraryControls.append(sortSelect, directionBtn, viewGroup);
+        root.appendChild(libraryControls);
+
         const list = document.createElement('div');
-        list.className = 'sm-list sm-save-drop-target';
+        list.className = `sm-list sm-save-drop-target sm-save-list-scroll ${requestedView}`;
         this._installSaveListDropHandlers(list);
-        const saves = spacesModule.api.listWorldSaves?.() || [];
+        const saves = spacesModule.api.listWorldEntries?.()
+            || spacesModule.api.listWorldSaves?.()
+            || [];
+        const direction = (root.dataset.saveDirection || 'desc') === 'asc' ? 1 : -1;
+        const sortMode = root.dataset.saveSort || 'date';
+        const compare = (left, right) => {
+            let result = 0;
+            if (sortMode === 'name') {
+                result = String(left.name || '').localeCompare(String(right.name || ''));
+            } else if (sortMode === 'objects') {
+                result = Number(left.objectCount || 0) - Number(right.objectCount || 0);
+            } else if (sortMode === 'type') {
+                result = String(left.kind || 'world-save').localeCompare(
+                    String(right.kind || 'world-save')
+                );
+            } else {
+                result = Number(left.createdAt || 0) - Number(right.createdAt || 0);
+            }
+            return (result || String(left.id).localeCompare(String(right.id))) * direction;
+        };
+        saves.sort(compare);
 
         if (!saves.length) {
             const empty = document.createElement('div');
@@ -1259,12 +1350,20 @@ export class SpaceMap {
         }
 
         for (const save of saves) {
+            const isBuiltInTemplate = save.kind === 'space-template' && save.builtIn === true;
+            const templateOwner = typeof save.owner === 'string' && save.owner
+                ? save.owner
+                : 'an extension';
             const row = document.createElement('div');
-            row.className = 'sm-save-item';
-            row.draggable = true;
-            row.title = `Drag ${save.name} into the world or Inventory`;
+            row.className = `sm-save-item${save.protected ? ' protected' : ''}`;
+            row.draggable = !save.protected;
+            row.title = save.protected
+                ? isBuiltInTemplate
+                    ? `${save.name} is a protected built-in world template`
+                    : `${save.name} is a protected module template from ${templateOwner}`
+                : `Drag ${save.name} into the world or Inventory`;
             row.addEventListener('dragstart', (event) => {
-                if (!event.dataTransfer) {
+                if (save.protected || !event.dataTransfer) {
                     event.preventDefault();
                     return;
                 }
@@ -1280,8 +1379,17 @@ export class SpaceMap {
             previewBtn.className = `sm-save-preview${save.preview ? ' has-preview' : ''}`;
             previewBtn.type = 'button';
             previewBtn.draggable = false;
-            previewBtn.setAttribute('aria-label', `${save.preview ? 'Change' : 'Add'} preview for ${save.name}`);
-            previewBtn.title = save.preview
+            previewBtn.disabled = save.protected;
+            previewBtn.setAttribute('aria-label', save.protected
+                ? isBuiltInTemplate
+                    ? `Built-in template ${save.name}`
+                    : `Module template ${save.name} from ${templateOwner}`
+                : `${save.preview ? 'Change' : 'Add'} preview for ${save.name}`);
+            previewBtn.title = save.protected
+                ? isBuiltInTemplate
+                    ? 'Built-in world template'
+                    : `World template provided by ${templateOwner}`
+                : save.preview
                 ? 'Preview options (right-click to clear)'
                 : 'Add a preview from your camera or an image';
             if (save.preview) {
@@ -1294,15 +1402,19 @@ export class SpaceMap {
             } else {
                 const placeholder = document.createElement('span');
                 placeholder.className = 'sm-save-preview-empty';
-                placeholder.textContent = 'Add preview';
+                placeholder.textContent = save.protected
+                    ? isBuiltInTemplate ? 'Built in' : 'Module'
+                    : 'Add preview';
                 previewBtn.appendChild(placeholder);
             }
             const showPreviewMenu = (x, y) => this._showWorldSavePreviewMenu(save, x, y);
             previewBtn.onclick = () => {
+                if (save.protected) return;
                 const rect = previewBtn.getBoundingClientRect();
                 showPreviewMenu(rect.left, rect.bottom + 4);
             };
             previewBtn.addEventListener('contextmenu', (event) => {
+                if (save.protected) return;
                 event.preventDefault();
                 event.stopPropagation();
                 showPreviewMenu(event.clientX, event.clientY);
@@ -1317,7 +1429,10 @@ export class SpaceMap {
             meta.className = 'sm-save-meta';
             const count = save.objectCount || 0;
             const source = save.source?.layerName || 'World';
-            meta.textContent = `${count} object${count === 1 ? '' : 's'} · ${source} · ${new Date(save.createdAt).toLocaleString()}`;
+            const date = save.createdAt
+                ? new Date(save.createdAt).toLocaleString()
+                : 'Always available';
+            meta.textContent = `${count} object${count === 1 ? '' : 's'} · ${source} · ${date}`;
             info.append(title, meta);
 
             const actions = document.createElement('div');
@@ -1438,12 +1553,13 @@ export class SpaceMap {
                 this._refreshAll();
             };
 
-            actions.append(overwriteBtn, loadBtn, deleteBtn);
+            if (save.protected) actions.append(loadBtn);
+            else actions.append(overwriteBtn, loadBtn, deleteBtn);
             row.append(previewBtn, info, actions);
             list.appendChild(row);
         }
 
-        root.appendChild(this._buildSection('Your Saves', list));
+        root.appendChild(this._buildSection('World Library', list));
     }
 
     _buildMinimapToggle() {
@@ -1734,6 +1850,15 @@ export class SpaceMap {
                 font-size: 10px;
                 font-weight: 600;
             }
+            .sm-running-badge {
+                background: rgba(34,197,94,0.18);
+                border: 1px solid rgba(34,197,94,0.32);
+                color: #bbf7d0;
+                padding: 3px 9px;
+                border-radius: 20px;
+                font-size: 10px;
+                font-weight: 600;
+            }
             .sm-locked-badge {
                 background: rgba(255,255,255,0.05);
                 padding: 3px 10px;
@@ -1969,6 +2094,53 @@ export class SpaceMap {
                 border-color: rgba(99,102,241,0.45);
                 white-space: nowrap;
             }
+            .sm-save-library-controls {
+                display: flex;
+                align-items: center;
+                gap: 6px;
+            }
+            .sm-save-sort {
+                flex: 1;
+                min-width: 0;
+                padding: 5px 8px;
+                border: 1px solid rgba(255,255,255,0.15);
+                border-radius: 6px;
+                background: rgba(255,255,255,0.08);
+                color: #fff;
+                font: inherit;
+                font-size: 12px;
+            }
+            .sm-save-view-group { display: flex; gap: 3px; }
+            .sm-save-view.active {
+                border-color: rgba(129,140,248,0.8);
+                background: rgba(99,102,241,0.3);
+            }
+            .sm-save-list-scroll {
+                max-height: 420px;
+                min-height: 0;
+                overflow-y: auto;
+                overscroll-behavior: contain;
+                padding-right: 3px;
+            }
+            .sm-save-list-scroll.compact .sm-save-preview { display: none; }
+            .sm-save-list-scroll.compact .sm-save-item { padding-block: 6px; }
+            .sm-save-list-scroll.grid {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                align-items: stretch;
+            }
+            .sm-save-list-scroll.grid .sm-save-item {
+                flex-direction: column;
+                align-items: stretch;
+            }
+            .sm-save-list-scroll.grid .sm-save-preview {
+                width: 100%;
+                height: auto;
+                aspect-ratio: 16 / 9;
+            }
+            .sm-save-list-scroll.grid .sm-layer-actions {
+                flex-wrap: wrap;
+            }
             .sm-restore-note {
                 padding: 8px 10px;
                 border-radius: 7px;
@@ -1994,6 +2166,11 @@ export class SpaceMap {
             }
             .sm-save-item:active { cursor: grabbing; }
             .sm-save-item.sm-save-dragging { opacity: 0.55; }
+            .sm-save-item.protected {
+                cursor: default;
+                border: 1px solid rgba(129,140,248,0.18);
+                background: rgba(99,102,241,0.07);
+            }
             .sm-save-preview {
                 position: relative;
                 display: flex;

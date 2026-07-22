@@ -1384,6 +1384,14 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     assert.equal(avatar.discBody.geometry.type, 'CylinderGeometry');
     assert.equal(avatar.discBody.geometry.parameters.openEnded, true,
         'the physical shell has no solid cap that can hide the signature from below');
+    assert.equal(avatar.discBody.castShadow, true,
+        'the physical shell casts onto the world');
+    assert.equal(avatar.disc.castShadow, true,
+        'the open shell face completes the overhead shadow silhouette');
+    assert.equal(avatar.discRim.castShadow, false);
+    assert.equal(avatar.ring.castShadow, false,
+        'decorative identity tracks do not multiply the avatar shadow');
+    assert.equal(avatar.notch.castShadow, false);
     assert.ok(avatar._discBackFace,
         'the complete signature is mirrored onto the underside');
     assert.equal(avatar._discBackFace.rotation.y, Math.PI,
@@ -1507,6 +1515,11 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
         detail: 68,
         motion: 0
     });
+    assert.equal(avatar.discBody.castShadow, true,
+        'live appearance rebuilds preserve physical shadow casting');
+    assert.equal(avatar.disc.castShadow, true);
+    assert.equal(avatar.ring.castShadow, false);
+    assert.equal(avatar.notch.castShadow, false);
     let frozenLayer = null;
     avatar._discFaceVisuals.traverse((child) => {
         if (!frozenLayer && child.userData.avatarDiscRotation) frozenLayer = child;

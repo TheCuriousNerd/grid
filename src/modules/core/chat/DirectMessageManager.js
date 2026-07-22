@@ -87,6 +87,22 @@ export class DirectMessageManager {
         return this.threads.get(publicKey) || [];
     }
 
+    listThreads() {
+        return Array.from(this.threads, ([publicKey, messages]) => ({
+            publicKey,
+            messageCount: messages.length,
+            lastMessageAt: messages.at(-1)?.timestamp || 0
+        })).sort((a, b) => b.lastMessageAt - a.lastMessageAt);
+    }
+
+    clearThread(publicKey) {
+        if (!publicKey || !this.threads.has(publicKey)) return false;
+        this.threads.delete(publicKey);
+        this._persistThreads();
+        this._emit('message', { publicKey, cleared: true });
+        return true;
+    }
+
     _resolvePeer(targetPublicKeyOrId) {
         if (!this.network?.api || !targetPublicKeyOrId) return null;
         const peers = this.network.api.getPeers?.() || [];
@@ -125,7 +141,8 @@ export class DirectMessageManager {
             envelope: {
                 type: 'direct-chat',
                 payload: structuredClone(payload),
-                timestamp: event.timestamp || payload.timestamp
+                timestamp: event.timestamp || payload.timestamp,
+                ...(event.clockId ? { clockId: event.clockId } : {})
             }
         };
 
