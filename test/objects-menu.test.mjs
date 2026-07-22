@@ -61,6 +61,24 @@ test('selection appearance colors normalize for storage, Three, and marquee CSS'
     assert.equal(selectionColorRgba('#12abef', 0.16), 'rgba(18,171,239,0.16)');
 });
 
+test('selection appearance ignores a settings load that finishes after UI teardown', async (t) => {
+    const harness = createHarness(t);
+    let resolveSettings;
+    harness.modulesById.get('core.storage').api.getUserSettings = () =>
+        new Promise((resolve) => { resolveSettings = resolve; });
+
+    const interactions = new WorldInteractions(harness.grid);
+    let applied = 0;
+    interactions._applySelectionAppearance = () => { applied++; };
+    const loading = interactions._loadSelectionAppearance();
+
+    interactions.destroy();
+    resolveSettings({ selectionHighlightColor: '#ff00aa' });
+    await loading;
+
+    assert.equal(applied, 0);
+});
+
 test('module chips with stable ids are eligible for inventory storage', () => {
     const interactions = Object.create(WorldInteractions.prototype);
     assert.equal(interactions._isInventoryDroppable({
