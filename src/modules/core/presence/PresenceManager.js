@@ -119,8 +119,12 @@ export class PresenceManager {
                 // Your own avatar is scenery, not an interactive target:
                 // without entityId markers, click/hover raycasts pass
                 // straight through it instead of hitting you in the back.
+                // AvatarEntity retains this flag across visual rebuilds;
+                // traversal remains as a compatibility fallback for a type
+                // supplied by an older or external implementation.
+                entity.setRaycastEnabled?.(false);
                 entity.mesh.traverse((object) => {
-                    if (object.userData?.entityId) delete object.userData.entityId;
+                    if (object.userData) delete object.userData.entityId;
                 });
             }
             this.selfAvatar = entity || null;

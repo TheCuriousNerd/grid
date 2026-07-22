@@ -900,7 +900,9 @@ test('Cyberdeck exposes live XYZ third-person position and rotation offsets', (t
     assert.equal(positionZ.min, '0');
     assert.equal(positionX.getAttribute('aria-label'), 'Third person position X offset');
     assert.equal(rotationY.getAttribute('aria-label'), 'Third person rotation Y offset');
-    assert.match(pane.textContent,
+    const cameraHint = pane.querySelectorAll('.cyb-hint').find((element) =>
+        element.textContent.includes('Position X and Y are measured'));
+    assert.match(cameraHint?.textContent || '',
         /Position X and Y are measured from the avatar disc center; their reset value is 0/);
 
     positionX.value = '2.5';
@@ -1513,4 +1515,50 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     avatar.onUpdate(0.5);
     assert.equal(frozenLayer.rotation.y, frozenRotation,
         'motion zero leaves the authored disc completely still');
+});
+
+test('local self avatar stays non-pickable after a live disc rebuild', async (t) => {
+    const previousDocument = globalThis.document;
+    const document = new FakeDocument();
+    globalThis.document = document;
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const avatar = new AvatarEntity('avatar-local-self', 'core:avatar', {
+        name: 'Local',
+        color: '#336699',
+        localUser: true
+    }, { modules: { get: () => null } });
+    await avatar.onCreate();
+
+    // EntityManager applies its generic tags after onCreate; PresenceManager
+    // then disables picking for the local camera-rig avatar.
+    avatar.mesh.traverse((object) => {
+        if (object.isMesh) object.userData.entityId = avatar.id;
+    });
+    avatar.setRaycastEnabled(false);
+    const findTaggedObject = () => {
+        let taggedObject = null;
+        avatar.mesh.traverse((object) => {
+            if (object.userData?.entityId) taggedObject = object;
+        });
+        return taggedObject;
+    };
+    assert.equal(findTaggedObject(), null);
+
+    avatar.setPresence({
+        avatarDisc: {
+            style: 'orbit',
+            body: '#123456',
+            accent: '#00ffaa',
+            marker: '#ff00ff',
+            detail: 68,
+            motion: 20
+        }
+    });
+
+    assert.equal(findTaggedObject(), null,
+        'pattern changes do not make the local avatar intercept world raycasts');
 });
