@@ -103,6 +103,53 @@ test('chat toggle is hidden only while the chat window is on the desktop', () =>
     assert.equal(panel.toggleButton.hidden, false);
 });
 
+test('chat launcher retracts a placed chat window back to the desktop', async () => {
+    const windows = new Set();
+    const windowManager = {
+        windows,
+        registerKind() { return () => {}; }
+    };
+    const panel = new ChatPanel({
+        modules: {
+            get: (id) => id === 'core.ui' ? { windowManager } : null
+        }
+    });
+    panel._ensureDefaultTab = () => {};
+    let focused = 0;
+    panel._focusComposer = () => { focused++; };
+    const badge = { hidden: false, textContent: '' };
+    panel.toggleButton = {
+        hidden: false,
+        querySelector: () => badge
+    };
+    let activated = 0;
+    let retracted = 0;
+    const chatWindow = {
+        kind: 'chat',
+        entityId: 'chat-anchor',
+        activate() { activated++; },
+        async toggle3D() {
+            retracted++;
+            this.entityId = null;
+        }
+    };
+    windows.add(chatWindow);
+
+    const opened = panel.open();
+    assert.equal(opened, chatWindow);
+    assert.equal(retracted, 1);
+    assert.equal(panel.toggleButton.hidden, true,
+        'the launcher stays hidden while the placed window is retracting');
+
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(chatWindow.entityId, null);
+    assert.equal(activated, 1);
+    assert.equal(focused, 1);
+    assert.equal(panel.toggleButton.hidden, true,
+        'the launcher remains hidden once chat is usable on the desktop');
+});
+
 test('crypto signatures verify the original envelope and reject tampering', async () => {
     const cryptoManager = new CryptoManager({ modules: { get: () => null } });
     await cryptoManager.generateKeyPair();
