@@ -24,6 +24,7 @@ export class PresenceManager {
             publicKey: currentUser?.publicKey || null,
             name: currentUser?.name || 'Unknown',
             color: currentUser?.color || '#6366f1',
+            avatarDisc: currentUser?.avatarDisc || null,
             bio: currentUser?.bio || '',
             availability: 'online',
             position: { x: 0, y: 0.3, z: 0 },
@@ -72,13 +73,15 @@ export class PresenceManager {
         if (!profile || !this.localPresence) return;
         if (profile.name) this.localPresence.name = profile.name;
         if (profile.color) this.localPresence.color = profile.color;
+        if (profile.avatarDisc) this.localPresence.avatarDisc = profile.avatarDisc;
         if (profile.bio !== undefined) this.localPresence.bio = profile.bio;
         this.localPresence.lastUpdate = Date.now();
         // Peers pick the change up from the 10 Hz broadcast; the local
         // self avatar updates immediately.
         this.selfAvatar?.setPresence?.({
             name: this.localPresence.name,
-            color: this.localPresence.color
+            color: this.localPresence.color,
+            avatarDisc: this.localPresence.avatarDisc
         });
     }
 
@@ -100,6 +103,7 @@ export class PresenceManager {
                 publicKey: this.localPresence.publicKey,
                 name: this.localPresence.name,
                 color: this.localPresence.color,
+                avatarDisc: this.localPresence.avatarDisc,
                 localUser: true
             });
             if (entity?.mesh) {
@@ -400,11 +404,14 @@ export class PresenceManager {
             if (known && (
                 (presence.name && known.name !== presence.name) ||
                 (presence.color && known.color !== presence.color) ||
+                (presence.avatarDisc && JSON.stringify(known.avatarDisc) !==
+                    JSON.stringify(presence.avatarDisc)) ||
                 (presence.bio !== undefined && known.bio !== presence.bio))) {
                 users.api.addRemoteUser({
                     ...known,
                     name: presence.name || known.name,
                     color: presence.color || known.color,
+                    avatarDisc: presence.avatarDisc || known.avatarDisc,
                     bio: presence.bio !== undefined ? presence.bio : known.bio
                 });
                 // The peer record feeds roster reconciliation on every
@@ -413,6 +420,7 @@ export class PresenceManager {
                 if (peerRecord) {
                     if (presence.name) peerRecord.name = presence.name;
                     if (presence.color) peerRecord.color = presence.color;
+                    if (presence.avatarDisc) peerRecord.avatarDisc = presence.avatarDisc;
                 }
             }
         }
@@ -462,7 +470,8 @@ export class PresenceManager {
                 userId: presence.userId,
                 publicKey: presence.publicKey,
                 name: presence.name,
-                color: presence.color
+                color: presence.color,
+                avatarDisc: presence.avatarDisc
             });
 
             if (entity) {

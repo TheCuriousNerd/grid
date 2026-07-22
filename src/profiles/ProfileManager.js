@@ -1,5 +1,6 @@
 import { argon2id } from 'hash-wasm';
 
+import { normalizeAvatarDisc } from '../core/avatarDisc.js';
 import { ProfileGate } from './ProfileGate.js';
 
 const INDEX_FILE = 'profiles_index.json';
@@ -72,6 +73,7 @@ function profileFromDescriptor(descriptor) {
         publicKey: descriptor.publicKey,
         name: descriptor.name,
         color: descriptor.color,
+        ...(descriptor.avatarDisc ? { avatarDisc: clone(descriptor.avatarDisc) } : {}),
         bio: descriptor.bio || '',
         created: descriptor.created
     };
@@ -85,12 +87,16 @@ function normalizeDescriptor(raw) {
     const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 32) : '';
     if (!/^[a-zA-Z0-9-]{8,64}$/.test(id) || !/^04[0-9a-f]{128}$/.test(publicKey) ||
         !/^[a-zA-Z0-9-]{8,64}$/.test(userId) || !name) return null;
+    const color = normalizeColor(raw.color, colorFromPublicKey(publicKey));
     return {
         id,
         userId,
         publicKey,
         name,
-        color: normalizeColor(raw.color, colorFromPublicKey(publicKey)),
+        color,
+        ...(raw.avatarDisc && typeof raw.avatarDisc === 'object'
+            ? { avatarDisc: normalizeAvatarDisc(raw.avatarDisc, color) }
+            : {}),
         bio: typeof raw.bio === 'string' ? raw.bio.slice(0, 200) : '',
         created: Number.isFinite(raw.created) ? raw.created : Date.now(),
         lastUsed: Number.isFinite(raw.lastUsed) ? raw.lastUsed : null,
@@ -376,6 +382,12 @@ export class ProfileManager {
         if (typeof fields.color === 'string') {
             const color = normalizeColor(fields.color, null);
             if (color) allowed.color = color;
+        }
+        if (fields.avatarDisc && typeof fields.avatarDisc === 'object') {
+            allowed.avatarDisc = normalizeAvatarDisc(
+                fields.avatarDisc,
+                allowed.color || this.session.profile.color
+            );
         }
         const descriptor = this.index.profiles.find((profile) => profile.id === this.session.profileId);
         if (!descriptor) return null;

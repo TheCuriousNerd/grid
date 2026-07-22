@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 
+import { normalizeAvatarDisc } from '../src/core/avatarDisc.js';
 import { CyberdeckWindow, MODULE_MIME } from '../src/modules/core/ui/CyberdeckWindow.js';
 import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
@@ -956,6 +957,80 @@ test('Cyberdeck avatar picker previews alpha live and persists only at gesture b
     assert.deepEqual(commits.at(-1), { color: '#ff0000' });
 });
 
+test('avatar disc controls compose pattern, accent, detail, and motion at commit boundaries', (t) => {
+    const harness = createHarness(t);
+    const commits = [];
+    harness.cyberdeck._commit = (value) => commits.push(value);
+    const pane = harness.document.createElement('div');
+    harness.cyberdeck._renderAvatarPane(pane, {
+        isSelf: true,
+        name: 'Local User',
+        profile: {
+            name: 'Local User',
+            publicKey: '04abc123',
+            color: '#336699',
+            avatarDisc: {
+                style: 'data',
+                accent: '#00ffaa',
+                detail: 44,
+                motion: 12
+            }
+        }
+    });
+
+    assert.deepEqual(
+        pane.querySelectorAll('.cyb-disc-pattern').map((button) => button.dataset.discStyle),
+        ['classic', 'data', 'relay', 'orbit']
+    );
+    assert.equal(pane.querySelector('.cyb-avatar').dataset.discStyle, 'data');
+
+    const orbit = pane.querySelectorAll('.cyb-disc-pattern')[3];
+    orbit.onclick();
+    assert.deepEqual(commits.at(-1), {
+        avatarDisc: {
+            style: 'orbit',
+            accent: '#00ffaa',
+            detail: 62,
+            motion: 58
+        }
+    });
+    assert.equal(pane.querySelector('.cyb-avatar').dataset.discStyle, 'orbit');
+
+    const accent = pane.querySelector('.cyb-disc-accent');
+    accent.value = '#ff8800';
+    accent.dispatch('input');
+    assert.equal(commits.length, 1, 'accent drags only repaint the preview');
+    accent.dispatch('change');
+    assert.equal(commits.at(-1).avatarDisc.accent, '#ff8800');
+
+    const detail = pane.querySelector('.cyb-disc-detail').querySelector('input');
+    detail.value = '91';
+    detail.dispatch('input');
+    assert.equal(commits.length, 2, 'detail drags only repaint the preview');
+    detail.dispatch('change');
+    assert.equal(commits.at(-1).avatarDisc.detail, 91);
+
+    const motion = pane.querySelector('.cyb-disc-motion').querySelector('input');
+    motion.value = '0';
+    motion.dispatch('input');
+    motion.dispatch('change');
+    assert.equal(commits.at(-1).avatarDisc.motion, 0);
+});
+
+test('avatar disc schema normalizes untrusted profile and presence values', () => {
+    assert.deepEqual(normalizeAvatarDisc({
+        style: 'unknown',
+        accent: 'javascript:bad',
+        detail: 999,
+        motion: -12
+    }, '#336699'), {
+        style: 'relay',
+        accent: '#a6c489',
+        detail: 100,
+        motion: 0
+    });
+});
+
 test('Cyberdeck profile security section exposes password rotation and encrypted backup', (t) => {
     const harness = createHarness(t);
     harness.grid.profileManager = {
@@ -1045,6 +1120,9 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
 
     const initialAlpha = 128 / 255;
     assert.equal(avatar.data.color, '#33669980');
+    assert.equal(avatar.data.avatarDisc.style, 'relay');
+    assert.equal(avatar.discBody.geometry.type, 'CylinderGeometry');
+    assert.equal(avatar.discBody.material.metalness, 0.58);
     assert.equal(avatar.ring.material.color.getHex(), 0x336699);
     assert.ok(Math.abs(avatar.ring.material.opacity - 0.9 * initialAlpha) < 1e-9);
     assert.ok(Math.abs(avatar.notch.material.opacity - initialAlpha) < 1e-9);
@@ -1060,6 +1138,8 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
     avatar.setColor('#ff000040');
     const nextAlpha = 64 / 255;
     assert.equal(avatar.data.color, '#ff000040');
+    assert.equal(avatar.data.avatarDisc.accent, '#6b6bff',
+        'legacy profiles keep an identity-derived accent when their primary color changes');
     assert.equal(avatar.ring.material.color.getHex(), 0xff0000);
     assert.ok(Math.abs(avatar.ring.material.opacity - 0.4 * nextAlpha) < 1e-9);
     assert.ok(Math.abs(avatar.notch.material.opacity - nextAlpha) < 1e-9);
@@ -1077,10 +1157,39 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
 
     avatar.setPresence({
         position: { x: 4, y: 2, z: -3 },
-        rotation: { y: Math.PI / 3 }
+        rotation: { y: Math.PI / 3 },
+        avatarDisc: {
+            style: 'orbit',
+            accent: '#00ffaa',
+            detail: 68,
+            motion: 100
+        }
     }, { immediate: true });
     assert.deepEqual(avatar.position.toArray(), [4, 2, -3]);
     assert.deepEqual(avatar.targetPosition.toArray(), [4, 2, -3]);
     assert.deepEqual(avatar.mesh.position.toArray(), [4, 2, -3]);
     assert.equal(avatar.discGroup.rotation.y, Math.PI / 3);
+    assert.equal(avatar.data.avatarDisc.style, 'orbit');
+    avatar.setColor('#00ff00');
+    assert.equal(avatar.data.avatarDisc.accent, '#00ffaa',
+        'an explicitly authored accent stays independent from the primary color');
+    const animatedLayer = avatar._discVisuals.children.find(
+        (child) => child.userData.avatarDiscRotation);
+    const beforeRotation = animatedLayer.rotation.y;
+    avatar.onUpdate(0.5);
+    assert.notEqual(animatedLayer.rotation.y, beforeRotation,
+        'authored motion rotates only the patterned data layer');
+
+    avatar.setAvatarDisc({
+        style: 'orbit',
+        accent: '#00ffaa',
+        detail: 68,
+        motion: 0
+    });
+    const frozenLayer = avatar._discVisuals.children.find(
+        (child) => child.userData.avatarDiscRotation);
+    const frozenRotation = frozenLayer.rotation.y;
+    avatar.onUpdate(0.5);
+    assert.equal(frozenLayer.rotation.y, frozenRotation,
+        'motion zero leaves the authored disc completely still');
 });
