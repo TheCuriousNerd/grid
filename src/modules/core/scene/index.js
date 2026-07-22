@@ -2288,11 +2288,11 @@ export default {
         const offset = this.thirdPersonPositionOffset
             || DEFAULT_THIRD_PERSON_POSITION_OFFSET;
         // Orbit the side/distance offset with the full view rotation so pitch
-        // moves the camera over/under the avatar instead of rotating in place.
-        // The explicit Y offset remains world-up and is measured from the
-        // avatar's stable disc center in both locomotion modes. Walk Mode may
-        // change the first-person eye height, but it must not move the avatar
-        // root or detach a third-person orbit from the visible body.
+        // moves the camera over/under the authored orbit center instead of
+        // rotating in place. The explicit Y offset moves that center in
+        // world-up and carries the camera with it. Walk Mode may change the
+        // first-person eye height, but it must not move the avatar root or
+        // detach a third-person orbit from the visible body.
         const cameraOriginHeight = AVATAR_DISC_CENTER_HEIGHT;
         const firstPersonOriginHeight = getFirstPersonCameraHeight(this.walkMode);
         const cameraOffset = (this._thirdPersonCameraOffset || new THREE.Vector3())
@@ -2306,7 +2306,7 @@ export default {
         // make the camera bob with it.
         const orbitTarget = (this._thirdPersonOrbitTarget || new THREE.Vector3())
             .copy(this.thirdPersonPlayerPosition);
-        orbitTarget.y += cameraOriginHeight;
+        orbitTarget.y += cameraOriginHeight + offset.y;
         const thirdPersonCameraPosition = (
             this._thirdPersonCameraPosition || new THREE.Vector3()
         ).copy(this.thirdPersonPlayerPosition).add(cameraOffset);
