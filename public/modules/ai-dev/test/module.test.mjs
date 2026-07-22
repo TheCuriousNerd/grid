@@ -406,14 +406,87 @@ test('AI Dev registers an owned command and rejects foreign private-window adopt
     assert.ok(disposables.length >= 4);
 });
 
-test('AI Dev managed windows request private 3D placement', () => {
+test('AI Dev managed windows request private 3D placement and dispose their view', async () => {
+    let disposedView = null;
     const instance = Object.assign({}, aiDev, {
         views: new Set(),
-        _buildView: () => ({ root: {} })
+        _buildView: () => ({ root: {} }),
+        _disposeView: async (view) => { disposedView = view; }
     });
     const options = instance._buildWindowOptions({});
     assert.equal(options.privatePlacement, true);
     assert.equal(options.title, 'Codex');
+    options.onDispose();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(disposedView.root, options.content);
+});
+
+test('AI Dev disposes unsent attachments and waits for in-flight uploads', async () => {
+    let finishUpload;
+    const removals = [];
+    const view = {
+        attachments: [{ attachmentId: 'already-uploaded' }],
+        uploadingFiles: 0,
+        fileTasks: new Set(),
+        disposed: false,
+        disposePromise: null
+    };
+    const instance = Object.assign({}, aiDev, {
+        busy: false,
+        disposed: false,
+        limits: { maxAttachmentsPerTurn: 5, maxAttachmentSizeMb: 10 },
+        views: new Set([view]),
+        viewDisposals: new Set(),
+        _renderView() {},
+        _notify() {},
+        async _request(type, payload) {
+            if (type === 'attachment/upload') {
+                return await new Promise((resolve) => { finishUpload = resolve; });
+            }
+            if (type === 'attachment/remove') removals.push(payload.attachmentId);
+            return {};
+        }
+    });
+    instance._queueFiles(view, [{
+        name: 'pending.txt',
+        type: 'text/plain',
+        size: 7,
+        async arrayBuffer() { return new TextEncoder().encode('pending').buffer; }
+    }]);
+    await new Promise((resolve) => setImmediate(resolve));
+    const disposal = instance._disposeView(view);
+    finishUpload({ attachmentId: 'upload-in-flight' });
+    await disposal;
+
+    assert.equal(view.disposed, true);
+    assert.equal(instance.views.size, 0);
+    assert.deepEqual(view.attachments, []);
+    assert.deepEqual(removals.sort(), ['already-uploaded', 'upload-in-flight']);
+});
+
+test('AI Dev unload cleans pending view attachments before closing its socket', async () => {
+    const order = [];
+    const view = {
+        attachments: [{ attachmentId: 'pending-on-reload' }],
+        fileTasks: new Set(),
+        disposed: false,
+        disposePromise: null
+    };
+    const instance = Object.assign({}, aiDev, {
+        disposed: false,
+        views: new Set([view]),
+        viewDisposals: new Set(),
+        embodimentId: 'dev-capsule',
+        async _request(type, payload) {
+            order.push(`${type}:${payload.attachmentId}`);
+            return {};
+        },
+        _closeSocket() { order.push('socket:close'); }
+    });
+
+    const state = await instance.onUnload({}, { reloading: true });
+    assert.deepEqual(order, ['attachment/remove:pending-on-reload', 'socket:close']);
+    assert.deepEqual(state, { embodimentId: 'dev-capsule' });
 });
 
 test('AI Dev projects lifecycle and tool events into a clean conversation', () => {
