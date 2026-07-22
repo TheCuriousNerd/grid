@@ -51,8 +51,11 @@ export const MAX_THIRD_PERSON_DISTANCE = 50;
 export const MAX_THIRD_PERSON_POSITION_OFFSET = 50;
 export const MAX_THIRD_PERSON_ROTATION_OFFSET = 180;
 
-export function getFirstPersonCameraHeight(walkMode = false) {
-    return walkMode ? DEFAULT_WALK_EYE_HEIGHT : AVATAR_DISC_CENTER_HEIGHT;
+export function getFirstPersonCameraHeight(_walkMode = false) {
+    // Camera-mode handoffs share the avatar disc center in both locomotion
+    // modes. Walk Mode's taller capsule is a collision boundary, not an
+    // additional rendered-camera offset.
+    return AVATAR_DISC_CENTER_HEIGHT;
 }
 
 /**
@@ -508,13 +511,14 @@ export function resolveWalkRuntimeState(previousState, cameraY) {
     let walkVerticalVelocity = Number.isFinite(previousState?.walkVerticalVelocity)
         ? previousState.walkVerticalVelocity
         : 0;
-    let resolvedCameraY = Number.isFinite(cameraY) ? cameraY : DEFAULT_WALK_EYE_HEIGHT;
+    const cameraHeight = getFirstPersonCameraHeight(true);
+    let resolvedCameraY = Number.isFinite(cameraY) ? cameraY : cameraHeight;
     let walkGrounded = false;
     if (!walkMode) {
         walkVerticalVelocity = 0;
-    } else if (resolvedCameraY < DEFAULT_WALK_EYE_HEIGHT
-        || (resolvedCameraY <= DEFAULT_WALK_EYE_HEIGHT && walkVerticalVelocity <= 0)) {
-        resolvedCameraY = DEFAULT_WALK_EYE_HEIGHT;
+    } else if (resolvedCameraY < cameraHeight
+        || (resolvedCameraY <= cameraHeight && walkVerticalVelocity <= 0)) {
+        resolvedCameraY = cameraHeight;
         walkVerticalVelocity = 0;
         walkGrounded = true;
     }
@@ -1778,16 +1782,17 @@ export default {
             const movementPosition = this._getMovementPosition?.() || this.camera?.position;
             if (next && movementPosition) {
                 const isThirdPerson = this.cameraMode === 'third';
+                const cameraHeight = getFirstPersonCameraHeight(true);
                 const feetY = isThirdPerson
                     ? movementPosition.y
-                    : movementPosition.y - DEFAULT_WALK_EYE_HEIGHT;
+                    : movementPosition.y - cameraHeight;
                 const groundY = computeWalkGroundY(
                     this.walkColliders?.values?.() || [],
                     movementPosition.x,
                     movementPosition.z,
                     feetY + WALK_STEP_HEIGHT
                 );
-                const groundedY = groundY + (isThirdPerson ? 0 : DEFAULT_WALK_EYE_HEIGHT);
+                const groundedY = groundY + (isThirdPerson ? 0 : cameraHeight);
                 if (movementPosition.y <= groundedY) {
                     movementPosition.y = groundedY;
                     this.walkGrounded = true;
@@ -1827,16 +1832,17 @@ export default {
             const movementPosition = this._getMovementPosition?.() || this.camera?.position;
             if (this.walkMode && movementPosition) {
                 const isThirdPerson = this.cameraMode === 'third';
+                const cameraHeight = getFirstPersonCameraHeight(true);
                 const feetY = isThirdPerson
                     ? movementPosition.y
-                    : movementPosition.y - DEFAULT_WALK_EYE_HEIGHT;
+                    : movementPosition.y - cameraHeight;
                 const groundY = computeWalkGroundY(
                     this.walkColliders?.values?.() || [],
                     movementPosition.x,
                     movementPosition.z,
                     feetY + WALK_STEP_HEIGHT
                 );
-                const groundedY = groundY + (isThirdPerson ? 0 : DEFAULT_WALK_EYE_HEIGHT);
+                const groundedY = groundY + (isThirdPerson ? 0 : cameraHeight);
                 if (movementPosition.y <= groundedY) {
                     movementPosition.y = groundedY;
                     this.walkGrounded = true;
@@ -2191,9 +2197,9 @@ export default {
             );
             const rotation = { x: orientation.x, y: orientation.y, z: orientation.z };
             const position = this.camera.position.clone();
-            // Fly mode places the camera at the disc center; Walk Mode keeps
-            // it at eye height. Presence always publishes the body root so a
-            // first/third-person handoff cannot move peers to the name label.
+            // Both locomotion modes place the camera at the disc center.
+            // Presence publishes the body root so a first/third-person
+            // handoff cannot move peers to the name label.
             position.y -= getFirstPersonCameraHeight(this.walkMode);
             return {
                 position: { x: position.x, y: position.y, z: position.z },
@@ -2464,7 +2470,7 @@ export default {
         if (positionChanged) {
             this.thirdPersonPlayerPosition.copy(this.camera.position);
             if (this.walkMode) {
-                this.thirdPersonPlayerPosition.y -= DEFAULT_WALK_EYE_HEIGHT;
+                this.thirdPersonPlayerPosition.y -= getFirstPersonCameraHeight(true);
             }
         }
         if (rotationChanged) this._captureThirdPersonViewRotation();
@@ -2731,9 +2737,10 @@ export default {
     },
 
     _walkPhysicsCenter(position) {
+        const cameraHeight = getFirstPersonCameraHeight(true);
         const feetY = Number(position?.y) - (this.cameraMode === 'third'
             ? 0
-            : DEFAULT_WALK_EYE_HEIGHT);
+            : cameraHeight);
         return {
             x: Number(position?.x) || 0,
             y: (Number.isFinite(feetY) ? feetY : 0)
@@ -2883,7 +2890,9 @@ export default {
         position.z = Number(result.position.z) || 0;
         const feetY = (Number(result.position.y) || 0)
             - WALK_PLAYER_HALF_HEIGHT - WALK_PLAYER_RADIUS;
-        position.y = feetY + (this.cameraMode === 'third' ? 0 : DEFAULT_WALK_EYE_HEIGHT);
+        position.y = feetY + (this.cameraMode === 'third'
+            ? 0
+            : getFirstPersonCameraHeight(true));
         const movement = result.movement || {};
         if (Math.abs(desired.x) > WALK_COLLISION_EPSILON
             && Math.abs(Number(movement.x) || 0) + WALK_COLLISION_EPSILON < Math.abs(desired.x)) {
@@ -2974,7 +2983,7 @@ export default {
                     desired: movementPosition,
                     feetY: this.cameraMode === 'third'
                         ? previousPosition.y
-                        : previousPosition.y - DEFAULT_WALK_EYE_HEIGHT
+                        : previousPosition.y - getFirstPersonCameraHeight(true)
                 }, this.walkColliders?.values?.() || []);
                 movementPosition.x = resolved.x;
                 movementPosition.z = resolved.z;
@@ -3098,7 +3107,8 @@ export default {
         if (!this.walkMode || !position) return;
         if (usePhysics && this._moveWalkWithPhysics?.(deltaTime, { x: 0, z: 0 })) return;
         const isThirdPerson = this.cameraMode === 'third';
-        const feetY = position.y - (isThirdPerson ? 0 : DEFAULT_WALK_EYE_HEIGHT);
+        const cameraHeight = getFirstPersonCameraHeight(true);
+        const feetY = position.y - (isThirdPerson ? 0 : cameraHeight);
         const groundedCeiling = feetY + (this.walkGrounded ? WALK_STEP_HEIGHT : 0);
         const groundY = computeWalkGroundY(
             this.walkColliders?.values?.() || [],
@@ -3106,7 +3116,7 @@ export default {
             position.z,
             groundedCeiling
         );
-        const groundedPositionY = groundY + (isThirdPerson ? 0 : DEFAULT_WALK_EYE_HEIGHT);
+        const groundedPositionY = groundY + (isThirdPerson ? 0 : cameraHeight);
         if (this.walkGrounded && Math.abs(groundY - feetY) <= WALK_STEP_HEIGHT) {
             position.y = groundedPositionY;
             this.walkVerticalVelocity = 0;
@@ -3127,7 +3137,9 @@ export default {
         if (dt === 0) return;
         this.walkGrounded = false;
         this.walkVerticalVelocity += WALK_GRAVITY * dt;
-        const headOffset = isThirdPerson ? DEFAULT_WALK_EYE_HEIGHT : 0;
+        const headOffset = isThirdPerson
+            ? DEFAULT_WALK_EYE_HEIGHT
+            : DEFAULT_WALK_EYE_HEIGHT - cameraHeight;
         const previousHeadY = position.y + headOffset;
         const nextHeadY = previousHeadY + this.walkVerticalVelocity * dt;
         const ceilingY = computeWalkCeilingY(
