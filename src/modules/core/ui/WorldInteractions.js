@@ -35,6 +35,7 @@ import {
     ObjectMutationMode,
     normalizeObjectMutationAccess
 } from '../permissions/PermissionManager.js';
+import { getFirstPersonCameraHeight } from '../scene/index.js';
 import {
     applyModelOrientationToEntity,
     getModelOrientationCorrection,
@@ -1442,6 +1443,12 @@ export class WorldInteractions {
 
         const canSpawn = this._canLocally('entity:spawn');
         const items = [
+            {
+                label: 'Go To',
+                icon: '➜',
+                action: () => this.goToPoint(point)
+            },
+            { separator: true },
             { header: 'Spawn Object' },
             {
                 label: 'Shapes',
@@ -1866,11 +1873,6 @@ export class WorldInteractions {
                 icon: '⚙',
                 action: () => this._showProperties(entity, screenX, screenY)
             },
-            {
-                label: 'Get Info',
-                icon: 'ℹ️',
-                action: () => this._showProperties(entity, screenX, screenY, 'Info')
-            },
             { separator: true },
             {
                 label: 'Delete',
@@ -1978,6 +1980,32 @@ export class WorldInteractions {
     }
 
     // --- Actions ---
+    goToPoint(point) {
+        const scene = this.grid.modules.get('core.scene');
+        const cameraPosition = scene?.camera?.position;
+        const isThirdPerson = scene?.api?.getCameraMode?.() === 'third';
+        const thirdPersonPosition = isThirdPerson
+            ? scene.api.getPlayerPose?.()?.position
+            : null;
+        const thirdPersonWalkHeight = isThirdPerson
+            && (scene.api.getWalkMode?.() ?? scene.walkMode) === true
+            ? getFirstPersonCameraHeight(true)
+            : 0;
+        const x = Number(point?.x);
+        const y = thirdPersonPosition
+            ? Number(thirdPersonPosition.y) + thirdPersonWalkHeight
+            : Number(cameraPosition?.y);
+        const z = Number(point?.z);
+        if (![x, y, z].every(Number.isFinite)) return false;
+
+        // Empty-world clicks are projected onto the y=0 ground plane. Keep
+        // the player's current height so Go To cannot place the camera inside
+        // that plane. Third-person Walk Mode reconciles direct camera writes
+        // back to the player anchor by subtracting its camera-origin height,
+        // so include that height here. Coordinate teleports preserve facing.
+        return this.teleportTo({ x, y, z });
+    }
+
     goToEntity(entityId) {
         // Resolve at activation time: entities (especially avatars) can move
         // while their context menu is open.
