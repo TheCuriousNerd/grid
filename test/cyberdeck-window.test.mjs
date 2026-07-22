@@ -900,6 +900,8 @@ test('Cyberdeck exposes live XYZ third-person position and rotation offsets', (t
     assert.equal(positionZ.min, '0');
     assert.equal(positionX.getAttribute('aria-label'), 'Third person position X offset');
     assert.equal(rotationY.getAttribute('aria-label'), 'Third person rotation Y offset');
+    assert.match(pane.textContent,
+        /Position X and Y are measured from the avatar disc center; their reset value is 0/);
 
     positionX.value = '2.5';
     positionX.dispatch('input');
@@ -1382,13 +1384,23 @@ test('AvatarEntity multiplies authored alpha through live, away, speaking, and b
         'the physical shell has no solid cap that can hide the signature from below');
     assert.ok(avatar._discBackFace,
         'the complete signature is mirrored onto the underside');
+    assert.equal(avatar._discBackFace.rotation.y, Math.PI,
+        'the complete underside signature receives the requested half-turn');
     const undersideRoles = new Set();
+    let undersideMarker = null;
     avatar._discBackFace.traverse((object) => {
         const role = object.material?.userData?.avatarDiscRole;
         if (role) undersideRoles.add(role);
+        if (role === 'direction') undersideMarker = object;
     });
     assert.deepEqual([...undersideRoles].sort(),
         ['accent', 'body', 'direction', 'glass', 'primary']);
+    avatar._discVisuals.updateMatrixWorld(true);
+    const frontMarkerPosition = avatar.notch.getWorldPosition(new THREE.Vector3());
+    const undersideMarkerPosition = undersideMarker.getWorldPosition(new THREE.Vector3());
+    assert.ok(Math.abs(frontMarkerPosition.z - undersideMarkerPosition.z) < 1e-9,
+        'the underside half-turn keeps its dot on the same physical forward edge');
+    assert.ok(Math.abs(frontMarkerPosition.x - undersideMarkerPosition.x) < 1e-9);
     assert.equal(avatar.discBody.material.color.getHex(), 0x252936);
     assert.equal(avatar.discBody.material.type, 'MeshStandardMaterial');
     assert.equal(avatar.discBody.material.metalness, 0.18);

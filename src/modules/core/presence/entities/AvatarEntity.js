@@ -371,6 +371,10 @@ export class AvatarEntity extends Entity {
         this._discBackFace.name = 'avatar-disc-face-back';
         this._discBackFace.position.y = -0.016;
         this._discBackFace.rotation.x = Math.PI;
+        // The underside is viewed through the opposite face orientation. A
+        // half-turn around the disc axis keeps its marker on the same physical
+        // forward edge instead of making it read as a backwards-facing dot.
+        this._discBackFace.rotation.y = Math.PI;
         this._discVisuals.add(this._discBackFace);
         this._refreshDiscMaterials(primaryColor);
     }

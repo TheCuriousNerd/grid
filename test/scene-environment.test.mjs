@@ -11,6 +11,7 @@ import SceneModule, {
     DEFAULT_SCENE_GRID,
     DEFAULT_SCENE_LIGHTING,
     DEFAULT_WALK_EYE_HEIGHT,
+    getFirstPersonCameraHeight,
     normalizeSceneColor,
     normalizeSceneGrid,
     normalizeSceneLighting,
@@ -727,6 +728,11 @@ test('player pose uses a grounded first-person root and the stable third-person 
     assert.deepEqual(walk.scene.api.getPlayerPose().position, { x: 2, y: 1, z: 3 });
 
     const fly = createWalkHarness({ walkMode: false, y: 5 });
+    assert.deepEqual(fly.scene.api.getPlayerPose().position, {
+        x: 0,
+        y: 5 - getFirstPersonCameraHeight(false),
+        z: 0
+    }, 'Fly Mode publishes the body root below its disc-centered camera');
     fly.scene.cameraMode = 'third';
     fly.scene.thirdPersonPlayerPosition = new THREE.Vector3(-4, 6, 8);
     fly.scene.thirdPersonPlayerQuaternion = new THREE.Quaternion();
