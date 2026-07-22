@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
+import { Engine } from '../src/core/Engine.js';
 import entitiesModuleDefinition from '../src/modules/core/entities/index.js';
 import { setEntityPersistenceTransform } from '../src/modules/core/entities/Entity.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
@@ -1775,6 +1776,137 @@ test('retained personal layers stay instantiated in the background and stop non-
     assert.ok(harness.manager._getPersistedLayerSnapshot(backgroundLayer)?.entities
         ?.some((entry) => entry.id === 'background-cube'));
     assert.equal(harness.manager.backgroundLoadedLayers.has(backgroundLayer), false);
+});
+
+test('cold startup restores every personal layer marked loaded before any user switch', async () => {
+    const backgroundLayer = PERSONAL_LAYER + 1;
+    const activeInfo = {
+        id: PERSONAL_LAYER,
+        name: 'Home automation',
+        owner: OWNER_KEY,
+        spaceId: 'home',
+        created: 12345
+    };
+    const backgroundInfo = {
+        id: backgroundLayer,
+        name: 'Background automation',
+        owner: OWNER_KEY,
+        spaceId: 'home',
+        created: 12346
+    };
+    const persisted = {
+        version: 1,
+        savedAt: 1,
+        activeLayer: PERSONAL_LAYER,
+        backgroundLoadedLayers: [backgroundLayer],
+        layers: {
+            [PERSONAL_LAYER]: {
+                spaceId: 'home',
+                layerInfo: clone(activeInfo),
+                components: [],
+                entities: [makeSavedEntity('startup-active-cube')]
+            },
+            [backgroundLayer]: {
+                spaceId: 'home',
+                layerInfo: clone(backgroundInfo),
+                components: [{
+                    id: 'startup-timer', type: 'timer-sequence', version: 1,
+                    enabled: true, properties: { autostart: true }
+                }],
+                entities: [makeSavedEntity('startup-background-cube')]
+            }
+        }
+    };
+    const harness = createHarness();
+    harness.grid.modules.get('core.storage').api.readFile = async (filename) => (
+        filename === 'space_state.json' ? clone(persisted) : null
+    );
+    const manager = new SpaceManager(harness.grid);
+    manager._schedulePersist = () => {};
+
+    await manager._loadPersistedState();
+    await manager.loadPersonalLayer(manager.getSavedActiveLayer());
+    const restored = await manager.restoreBackgroundLayers();
+
+    assert.deepEqual(restored, [backgroundLayer]);
+    assert.equal(manager.activeLayer, PERSONAL_LAYER);
+    assert.equal(harness.entities.get('startup-active-cube')?.mesh?.visible, true);
+    assert.equal(harness.entities.get('startup-background-cube')?.mesh?.visible, false);
+    assert.deepEqual(manager.getSpaceComponents(backgroundLayer), [
+        {
+            id: 'startup-timer', type: 'timer-sequence', version: 1,
+            enabled: true, properties: { autostart: true }
+        }
+    ]);
+    assert.deepEqual(
+        manager.listLayers().find((layer) => layer.id === backgroundLayer),
+        {
+            ...backgroundInfo,
+            loaded: true,
+            running: true,
+            retained: true,
+            selected: true,
+            active: false
+        }
+    );
+    assert.ok(harness.events.some(({ event, payload }) =>
+        event === 'layer:runtime-loaded' && payload.layerId === backgroundLayer));
+});
+
+test('engine startup restores marked background layers after the active layer is stable', async () => {
+    const calls = [];
+    const spacesModule = {
+        api: {
+            async getStartupPreference() {
+                calls.push('startup-preference');
+                return 'layer0';
+            },
+            async restoreBackgroundLayers(options) {
+                calls.push(['background-layers', options]);
+                return [3, 4];
+            }
+        },
+        manager: {
+            getSavedActiveLayer() {
+                return PERSONAL_LAYER;
+            },
+            async loadPersonalLayer(layerId) {
+                calls.push(['active-layer', layerId]);
+                return true;
+            }
+        }
+    };
+    const engine = Object.create(Engine.prototype);
+    engine.modules = {
+        async loadModule(id) {
+            return id === 'core.spaces' ? spacesModule : null;
+        },
+        get() {
+            return null;
+        },
+        async loadInstalled() {
+            calls.push('installed-modules');
+        },
+        async ready() {
+            calls.push('modules-ready');
+        },
+        async applyPersistedDisabled() {
+            calls.push('disabled-modules');
+        }
+    };
+    engine.animate = () => calls.push('animate');
+
+    await engine.init();
+
+    assert.deepEqual(calls, [
+        'installed-modules',
+        'modules-ready',
+        'disabled-modules',
+        'startup-preference',
+        ['active-layer', PERSONAL_LAYER],
+        ['background-layers', { enabled: true }],
+        'animate'
+    ]);
 });
 
 test('safe boot suppresses persisted background layers until explicitly loaded', async () => {
