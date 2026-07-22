@@ -82,7 +82,11 @@ export function resolveCommandTarget(items, query, {
 
 export function getEntityDisplayName(entity) {
     const typeName = clean(entity?.type || 'entity').split(':').pop() || 'entity';
-    return clean(entity?.data?.name)
+    const displayLabel = typeof entity?.data?.displayLabel === 'string'
+        ? clean(entity.data.displayLabel).slice(0, 128)
+        : '';
+    return displayLabel
+        || clean(entity?.data?.name)
         || clean(entity?.data?.title)
         || typeName.charAt(0).toUpperCase() + typeName.slice(1);
 }

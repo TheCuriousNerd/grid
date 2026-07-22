@@ -343,11 +343,16 @@ export class AvatarEntity extends Entity {
         );
         this.discBody.position.y = -0.008;
         this.discBody.renderOrder = 0;
+        this.discBody.castShadow = true;
         this._tagRaycastObject(this.discBody);
         this._discVisuals.add(this.discBody);
         this.discRim = this._ring(
             0.181, 0.2, this._bodyMaterial(bodyColor), 0.001);
         this.disc = this._discMesh(new THREE.CircleGeometry(0.181, 48), glass(0.9), 0.002);
+        // The open-ended shell has no top cap, so its solid face completes the
+        // physical silhouette for overhead lights. Decorative tracks, status
+        // rings, labels, and video surfaces intentionally remain non-casters.
+        this.disc.castShadow = true;
 
         if (appearance.style === 'classic') {
             this.ring = this._ring(0.18, 0.2, primary(0.9), 0.004);

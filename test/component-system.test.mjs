@@ -1565,6 +1565,157 @@ test('an object activates components after its active-space membership is establ
     harness.runtime.destroy();
 });
 
+test('background-scoped runtimes continue in a loaded inactive layer and stop on release', async () => {
+    const registry = new ComponentRegistry();
+    const entities = new Map();
+    const loadedEntityIds = new Set(['retained-object']);
+    const loadedLayerIds = new Set([1, 2]);
+    const entityLayers = new Map([['retained-object', 2]]);
+    const spaceComponents = new Map();
+    let activeLayer = 2;
+    const lifecycle = {
+        background: { starts: [], frames: [], destroys: [] },
+        active: { starts: [], frames: [], destroys: [] }
+    };
+
+    const registerProbe = (scope) => registry.register({
+        type: `${scope}-layer-probe`,
+        version: 1,
+        displayName: `${scope} layer probe`,
+        targets: ['object', 'space'],
+        runtimeScope: scope === 'background' ? 'background' : 'active',
+        defaultProperties: { value: 0 },
+        propertySchema: { value: { type: 'number' } },
+        createRuntime(context) {
+            const key = `${context.target.kind}:${context.target.id}`;
+            return {
+                needsUpdate: true,
+                start() { lifecycle[scope].starts.push(key); },
+                updateFrame() { lifecycle[scope].frames.push(key); },
+                destroy() { lifecycle[scope].destroys.push(key); }
+            };
+        }
+    });
+    registerProbe('background');
+    registerProbe('active');
+
+    const createComponents = (targetKind, prefix) => [
+        registry.create('background-layer-probe', {}, {
+            id: `${prefix}-background`, targetKind
+        }),
+        registry.create('active-layer-probe', {}, {
+            id: `${prefix}-active`, targetKind
+        })
+    ];
+    const object = {
+        id: 'retained-object',
+        visible: true,
+        data: { components: createComponents('object', 'object') }
+    };
+    entities.set(object.id, object);
+    spaceComponents.set(1, []);
+    spaceComponents.set(2, createComponents('space', 'space'));
+
+    const grid = {
+        modules: {
+            get(id) {
+                if (id === 'core.entities') {
+                    return { api: { get: (objectId) => entities.get(objectId) || null } };
+                }
+                if (id === 'core.spaces') {
+                    return { api: {
+                        getActiveLayer: () => activeLayer,
+                        getActiveEntityIds: () => activeLayer === 2
+                            ? new Set(loadedEntityIds)
+                            : new Set(),
+                        getLoadedEntityIds: () => new Set(loadedEntityIds),
+                        getLoadedLayerIds: () => [...loadedLayerIds],
+                        getEntityLayerId: (objectId) => entityLayers.get(objectId) ?? null,
+                        getSpaceComponents: (layerId) => spaceComponents.get(Number(layerId)) || []
+                    } };
+                }
+                return null;
+            },
+            emit() {}
+        }
+    };
+    const runtime = new ComponentRuntimeManager(
+        grid,
+        registry,
+        { get: () => null },
+        { api: {} }
+    );
+
+    runtime.syncLoadedSpaces();
+    runtime.syncLoadedObjects();
+    await waitForAsyncWork();
+    runtime.runScheduledFrame(1 / 60);
+    assert.deepEqual(new Set(lifecycle.background.starts),
+        new Set(['object:retained-object', 'space:2']));
+    assert.deepEqual(new Set(lifecycle.active.starts),
+        new Set(['object:retained-object', 'space:2']));
+    assert.equal(lifecycle.background.frames.length, 2);
+    assert.equal(lifecycle.active.frames.length, 2);
+
+    const objectBackgroundRuntime = runtime.getRecord('object-background').runtime;
+    const spaceBackgroundRuntime = runtime.getRecord('space-background').runtime;
+    activeLayer = 1;
+    object.visible = false;
+    runtime.syncLoadedSpaces();
+    runtime.syncLoadedObjects();
+    await waitForAsyncWork();
+
+    assert.equal(runtime.getRecord('object-background').runtime, objectBackgroundRuntime,
+        'an object background runtime remains live when its loaded layer becomes inactive');
+    assert.equal(runtime.getRecord('space-background').runtime, spaceBackgroundRuntime,
+        'a space background runtime remains live when its loaded layer becomes inactive');
+    for (const id of ['object-active', 'space-active']) {
+        const record = runtime.getRecord(id);
+        assert.equal(record.runtime, null);
+        assert.equal(record.status.state, 'paused');
+        assert.match(record.status.message, /only while this layer is active/);
+    }
+    assert.deepEqual(new Set(lifecycle.active.destroys),
+        new Set(['object:retained-object', 'space:2']));
+
+    const editedWhileHidden = structuredClone(object.data.components);
+    editedWhileHidden.find((component) => component.id === 'object-active')
+        .properties.value = 1;
+    const activeStartsBeforeStaging = lifecycle.active.starts.length;
+    const hiddenLease = await runtime.stageCandidate(
+        { kind: 'object', id: object.id },
+        editedWhileHidden,
+        { beforeComponents: object.data.components }
+    );
+    assert.equal(lifecycle.active.starts.length, activeStartsBeforeStaging,
+        'editing hidden configuration never starts an active-only candidate runtime');
+    await hiddenLease.dispose();
+
+    runtime.runScheduledFrame(1 / 60);
+    assert.equal(lifecycle.background.frames.length, 4,
+        'background work remains scheduled even though retained world objects are hidden');
+    assert.equal(lifecycle.active.frames.length, 2,
+        'active-only work stays paused in an inactive layer');
+
+    loadedEntityIds.delete(object.id);
+    loadedLayerIds.delete(2);
+    runtime.syncLoadedSpaces();
+    runtime.syncLoadedObjects();
+    await waitForAsyncWork();
+
+    for (const id of ['object-background', 'object-active', 'space-background', 'space-active']) {
+        assert.equal(runtime.getRecord(id), null, `released runtime ${id} is removed`);
+        assert.equal(runtime.getProfile(id), null, `released scheduler profile ${id} is removed`);
+    }
+    assert.deepEqual(new Set(lifecycle.background.destroys),
+        new Set(['object:retained-object', 'space:2']));
+    runtime.runScheduledFrame(1 / 60);
+    assert.equal(lifecycle.background.frames.length, 4,
+        'released background runtimes cannot schedule more work');
+
+    runtime.destroy();
+});
+
 test('cross-object component ID repair preserves a self-targeting trigger', async () => {
     const registry = new ComponentRegistry();
     registry.register({

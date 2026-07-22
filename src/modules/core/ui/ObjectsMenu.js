@@ -278,7 +278,11 @@ function unquote(value) {
 
 export function getEntityLabel(entity) {
     const typeName = String(entity?.type || 'entity').split(':').pop() || 'entity';
-    return entity?.data?.name
+    const displayLabel = typeof entity?.data?.displayLabel === 'string'
+        ? entity.data.displayLabel.trim().slice(0, 128)
+        : '';
+    return displayLabel
+        || entity?.data?.name
         || entity?.data?.title
         || typeName.charAt(0).toUpperCase() + typeName.slice(1);
 }
@@ -322,6 +326,9 @@ export function matchesEntityQuery(entity, query, label = getEntityLabel(entity)
     const shortType = type.split(':').pop() || type;
     const id = String(entity?.id || '').toLocaleLowerCase();
     const owner = String(entity?.data?.owner || '').toLocaleLowerCase();
+    const displayLabel = typeof entity?.data?.displayLabel === 'string'
+        ? entity.data.displayLabel.trim().slice(0, 128).toLocaleLowerCase()
+        : '';
     const fileName = String(entity?.data?.name || entity?.data?.fileName || '')
         .toLocaleLowerCase();
     const mimeType = String(entity?.data?.mimeType || entity?.data?.type || '')
@@ -329,7 +336,9 @@ export function matchesEntityQuery(entity, query, label = getEntityLabel(entity)
     const extension = fileName.includes('.') ? fileName.split('.').pop() : '';
     const isFile = FILE_ENTITY_TYPES.has(entity?.type);
     const tags = getEntityTags(entity).map((tag) => tag.toLocaleLowerCase());
-    const searchable = [label, type, shortType, id, owner, fileName, mimeType, extension, ...tags]
+    const searchable = [
+        label, displayLabel, type, shortType, id, owner, fileName, mimeType, extension, ...tags
+    ]
         .join(' ')
         .toLocaleLowerCase();
 
@@ -357,6 +366,9 @@ export function matchesEntityQuery(entity, query, label = getEntityLabel(entity)
             if (scope === 'ext') return isFile && (!value || extension.includes(value));
             if (scope === 'id') return value ? id.includes(value) : !!id;
             if (scope === 'owner') return value ? owner.includes(value) : !!owner;
+            if (scope === 'label') {
+                return value ? displayLabel.includes(value) : !!displayLabel;
+            }
         }
 
         const value = unquote(rawToken);

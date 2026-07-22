@@ -12,6 +12,7 @@ import {
 } from './ComponentTransaction.js';
 import { collectComponentSchemaAssets } from './ComponentSchema.js';
 import { ComponentProfilerWindow } from './ComponentProfilerWindow.js';
+import { ComponentListWindow } from './ComponentListWindow.js';
 import { BehaviorRegistry } from './BehaviorRegistry.js';
 import {
     ComponentRuntimeManager,
@@ -235,11 +236,16 @@ function normalizeTarget(target, grid) {
         return { kind: 'object', id: target.id };
     }
     if (target.kind === 'space') {
-        const activeLayer = grid.modules.get('core.spaces')?.api?.getActiveLayer?.();
+        const spaces = grid.modules.get('core.spaces')?.api;
+        const activeLayer = spaces?.getActiveLayer?.();
         const id = target.id === undefined || target.id === null
             ? activeLayer
             : Number(target.id);
-        if (!Number.isFinite(id) || id !== activeLayer) return null;
+        if (!Number.isFinite(id)) return null;
+        const loadedLayers = spaces?.getLoadedLayerIds?.() || [activeLayer];
+        const isLoaded = id === activeLayer
+            || (id >= 0 && Array.from(loadedLayers).some((layerId) => Number(layerId) === id));
+        if (!isLoaded) return null;
         return { kind: 'space', id: String(id) };
     }
     return null;
@@ -512,6 +518,12 @@ export default {
             () => this.runtime?.getProfilerSnapshot?.() || null
         );
         this.profilerWindow.init();
+        this.componentListWindow = new ComponentListWindow(
+            grid,
+            () => this.registry,
+            previous.componentListState
+        );
+        this.componentListWindow.init();
 
         grid.modules.on('entity:spawned', ({ entity, componentRuntimeDeferred }) => {
             if (componentRuntimeDeferred || entity?._deferComponentRuntime) return;
@@ -538,7 +550,10 @@ export default {
             // replication identity without needing an authored edit.
             this.runtime?.refreshReplicationRegistrations?.();
         };
-        for (const event of ['context:changed', 'space:components-changed', 'world:replaced']) {
+        for (const event of [
+            'context:changed', 'space:components-changed', 'world:replaced',
+            'layer:runtime-loaded', 'layer:runtime-released', 'layer:runtime-backgrounded'
+        ]) {
             grid.modules.on(event, syncTargets);
         }
         grid.modules.on('component:editor-focus', ({ target, componentId } = {}) => {
@@ -571,7 +586,14 @@ export default {
             const removedTypes = this.registry?.purgeByOwner(id) || [];
             const removedBehaviors = this.behaviors?.purgeByOwner(id) || [];
             this.authorityProviders?.purgeOwner?.(id);
-            if (removedTypes.length) this._reconcileAll();
+            if (removedTypes.length) {
+                this._reconcileAll();
+                grid.modules.emit?.('component:definitions-changed', {
+                    action: 'purged',
+                    types: removedTypes,
+                    owner: id
+                });
+            }
             if (removedBehaviors.length) this.runtime?.refreshBehaviorTypes(removedBehaviors);
         });
         grid.modules.on('module:before-unload', ({ id }) => {
@@ -671,7 +693,10 @@ export default {
                 ]);
             }
             if (id === 'core.ui') this.runtime?.refreshTypes(['media-screen', 'world-ui']);
-            if (id === 'core.ui') this.profilerWindow?.init?.();
+            if (id === 'core.ui') {
+                this.profilerWindow?.init?.();
+                this.componentListWindow?.init?.();
+            }
             if (id === 'core.spaces') {
                 this.runtime?.syncActiveObjects();
                 this.runtime?.syncActiveSpace();
@@ -708,6 +733,11 @@ export default {
         this._unloading = true;
         this._pendingMigrationCommits?.clear?.();
         this._unbindFileEvents();
+        const componentListState = reloading
+            ? this.componentListWindow?.captureState?.() || null
+            : null;
+        this.componentListWindow?.destroy?.();
+        this.componentListWindow = null;
         this.profilerWindow?.destroy?.();
         this.profilerWindow = null;
         await this._replicationUpdate?.catch?.(() => {});
@@ -739,7 +769,8 @@ export default {
                 behaviors: this.behaviors?.definitions || new Map(),
                 scheduledTasks,
                 authorityProviders,
-                replicationState
+                replicationState,
+                componentListState
             };
         }
         this.registry = null;
@@ -843,20 +874,32 @@ export default {
 
         if (target.kind === 'object') {
             const activeIds = spaces?.api?.getActiveEntityIds?.();
-            if (activeIds instanceof Set && !activeIds.has(target.id)) return false;
+            const loadedIds = spaces?.api?.getLoadedEntityIds?.() || activeIds;
+            const targetLayer = spaces?.api?.getEntityLayerId?.(target.id);
+            const isActiveTarget = !(activeIds instanceof Set) || activeIds.has(target.id);
+            const isLoadedBackgroundTarget = !isActiveTarget
+                && loadedIds instanceof Set
+                && loadedIds.has(target.id)
+                && Number.isSafeInteger(Number(targetLayer))
+                && Number(targetLayer) >= 0;
+            if (!isActiveTarget && !isLoadedBackgroundTarget) return false;
             // Visiting-object edits follow the existing optimistic interaction
             // path. The owner validates entity:modify before accepting and
             // signing the resulting delta.
-            if (context.type === 'visiting') return true;
+            if (isActiveTarget && context.type === 'visiting') return true;
             return permissions?.api?.can?.('entity:modify', {
-                layerId: activeLayer,
+                layerId: isLoadedBackgroundTarget ? Number(targetLayer) : activeLayer,
                 targetOwnerId: host?.data?.owner
             }) === true;
         }
 
         const layerId = Number(target.id);
         if (layerId === -1) return false;
-        if (context.type === 'visiting') {
+        const loadedLayers = spaces?.api?.getLoadedLayerIds?.() || [activeLayer];
+        const isLoadedBackgroundTarget = layerId >= 0
+            && layerId !== activeLayer
+            && Array.from(loadedLayers).some((id) => Number(id) === layerId);
+        if (context.type === 'visiting' && !isLoadedBackgroundTarget) {
             const currentUserKey = this.grid.modules.get('core.users')?.api
                 ?.getCurrentUser?.()?.publicKey || null;
             const adminLevel = permissions?.PermissionLevel?.ADMIN ?? 3;
@@ -1239,6 +1282,11 @@ export default {
             const dispose = this.registry.register(definition, options);
             if (!dispose) return null;
             this._reconcileAll();
+            this.grid.modules.emit?.('component:definitions-changed', {
+                action: 'registered',
+                types: [definition.type],
+                owner: options.owner ?? null
+            });
             const registrationGrid = this.grid;
             let active = true;
             return () => {
@@ -1248,6 +1296,11 @@ export default {
                 if (removed) {
                     const live = registrationGrid.modules.get('core.components');
                     live?._reconcileAll?.();
+                    registrationGrid.modules.emit?.('component:definitions-changed', {
+                        action: 'unregistered',
+                        types: [definition.type],
+                        owner: options.owner ?? null
+                    });
                 }
                 return removed;
             };
@@ -1255,7 +1308,14 @@ export default {
 
         unregisterDefinition(type, owner = undefined) {
             const removed = this.registry.unregister(type, owner);
-            if (removed) this._reconcileAll();
+            if (removed) {
+                this._reconcileAll();
+                this.grid.modules.emit?.('component:definitions-changed', {
+                    action: 'unregistered',
+                    types: [type],
+                    owner: owner ?? null
+                });
+            }
             return removed;
         },
 
@@ -1902,6 +1962,10 @@ export default {
 
         openComponentProfiler() {
             return this.profilerWindow?.open?.() || null;
+        },
+
+        openComponentList() {
+            return this.componentListWindow?.open?.() || null;
         },
 
         getComponentScheduleStatus(componentId) {

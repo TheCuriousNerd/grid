@@ -327,6 +327,9 @@ export class DirectoryEntity extends Entity {
             const common = {
                 position,
                 name: child.name,
+                ...(typeof child.displayLabel === 'string' && child.displayLabel.trim()
+                    ? { displayLabel: child.displayLabel.trim().slice(0, 128) }
+                    : {}),
                 transient: true,
                 parentDir: this.id,
                 childId: child.cid,

@@ -51,6 +51,7 @@ const GRAPH_COMMANDS = new Set([
 ]);
 const GRAPH_QUERIES = new Set([
     'queries.object',
+    'queries.objectByLabel',
     'queries.components',
     'queries.player',
     'queries.raycast',

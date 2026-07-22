@@ -21,6 +21,7 @@ const COMMAND_GRANTS = Object.freeze({
 });
 const QUERY_GRANTS = Object.freeze({
     object: 'queries.object',
+    objectByLabel: 'queries.object',
     components: 'queries.components',
     player: 'queries.player',
     raycast: 'queries.physics',

@@ -354,6 +354,7 @@ export function createBehaviorComponentDefinition() {
         description: 'Runs a trusted native behavior or an explicitly granted isolated creator runtime.',
         category: 'Behavior',
         targets: ['object', 'space'],
+        runtimeScope: 'background',
         allowMultiple: true,
         defaultProperties: {
             runtimeVersion: CREATOR_RUNTIME_ABI_VERSION,

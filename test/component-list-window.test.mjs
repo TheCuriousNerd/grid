@@ -1,0 +1,382 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import {
+    COMPONENT_TEMPLATE_DRAG_MIME,
+    ComponentDraftEditor,
+    ComponentEditor
+} from '../src/modules/core/ui/ComponentEditor.js';
+import { createComponentClipboardPayload } from '../src/modules/core/components/ComponentClipboard.js';
+import { ComponentListWindow } from '../src/modules/core/components/ComponentListWindow.js';
+import { ComponentRegistry } from '../src/modules/core/components/ComponentRegistry.js';
+
+class FakeElement {
+    constructor(tagName) {
+        this.tagName = String(tagName).toUpperCase();
+        this.children = [];
+        this.parentNode = null;
+        this.listeners = new Map();
+        this.attributes = new Map();
+        this.className = '';
+        this.textContent = '';
+        this.value = '';
+        this.disabled = false;
+        this.hidden = false;
+    }
+
+    append(...nodes) {
+        for (const node of nodes) this.appendChild(node);
+    }
+
+    appendChild(node) {
+        this.children.push(node);
+        node.parentNode = this;
+        return node;
+    }
+
+    replaceChildren(...nodes) {
+        this.children = [];
+        this.append(...nodes);
+    }
+
+    setAttribute(name, value) {
+        this.attributes.set(name, String(value));
+    }
+
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(listener);
+    }
+
+    dispatch(type, overrides = {}) {
+        const event = {
+            target: this,
+            currentTarget: this,
+            preventDefault() {},
+            stopPropagation() {},
+            ...overrides
+        };
+        for (const listener of this.listeners.get(type) || []) listener(event);
+        return event;
+    }
+
+    click() {
+        this.dispatch('click');
+    }
+
+    matches(selector) {
+        if (selector.startsWith('.')) {
+            return this.className.split(/\s+/).includes(selector.slice(1));
+        }
+        return this.tagName === selector.toUpperCase();
+    }
+
+    querySelectorAll(selector) {
+        const matches = [];
+        const visit = (node) => {
+            for (const child of node.children) {
+                if (child.matches(selector)) matches.push(child);
+                visit(child);
+            }
+        };
+        visit(this);
+        return matches;
+    }
+
+    querySelector(selector) {
+        return this.querySelectorAll(selector)[0] || null;
+    }
+}
+
+function installMinimalDOM(t) {
+    const previous = globalThis.document;
+    globalThis.document = {
+        createElement: (tagName) => new FakeElement(tagName)
+    };
+    t.after(() => {
+        if (previous === undefined) delete globalThis.document;
+        else globalThis.document = previous;
+    });
+}
+
+function definition(overrides = {}) {
+    return {
+        type: 'test:motion',
+        version: 1,
+        targets: ['object'],
+        displayName: 'Motion',
+        category: 'Movement',
+        description: 'Moves an object.',
+        allowMultiple: false,
+        defaultProperties: { speed: 2, axis: 'x' },
+        propertySchema: {
+            speed: { type: 'number', min: 0, default: 2 },
+            axis: { type: 'enum', options: ['x', 'y', 'z'], default: 'x' }
+        },
+        ...overrides
+    };
+}
+
+function gridWithComponents(api = {}) {
+    const notifications = [];
+    const components = { api };
+    const ui = {
+        api: {
+            showNotification(message) {
+                notifications.push(message);
+            },
+            createWindow(options) {
+                return { kind: options.kind, options };
+            }
+        }
+    };
+    return {
+        grid: {
+            modules: {
+                get(id) {
+                    if (id === 'core.components') return components;
+                    if (id === 'core.ui') return ui;
+                    return null;
+                },
+                on() {},
+                off() {},
+                emit() {}
+            }
+        },
+        notifications
+    };
+}
+
+test('component-list drafts reset on reopen unless temporary values are locked', () => {
+    const registry = new ComponentRegistry();
+    const motion = definition();
+    registry.register(motion, { owner: 'test.owner' });
+    const { grid } = gridWithComponents();
+    const list = new ComponentListWindow(grid, () => registry);
+    list.init = () => true;
+    list.windowManager = { windows: [] };
+    list._buildOptions = () => ({ title: 'Component List' });
+
+    const draft = list._draftFor(registry.get(motion.type));
+    list._setDraft(motion, {
+        ...draft,
+        properties: { ...draft.properties, speed: 9 }
+    });
+    assert.equal(list._draftFor(motion).properties.speed, 9);
+    assert.deepEqual(list.captureState(), { locked: false, drafts: [] });
+
+    list.open();
+    assert.equal(list._draftFor(motion).properties.speed, 2);
+
+    list._setDraft(motion, {
+        ...list._draftFor(motion),
+        properties: { speed: 7, axis: 'z' }
+    });
+    list.locked = true;
+    list.open();
+    assert.equal(list._draftFor(motion).properties.speed, 7);
+
+    const restored = new ComponentListWindow(grid, () => registry, list.captureState());
+    assert.equal(restored.locked, true);
+    assert.equal(restored._draftFor(motion).properties.speed, 7);
+
+    restored.resetAll();
+    assert.equal(restored._draftFor(motion).properties.speed, 2);
+});
+
+test('locked drafts are discarded when a different owner replaces the definition', () => {
+    const registry = new ComponentRegistry();
+    const motion = definition();
+    registry.register(motion, { owner: 'first.owner' });
+    const { grid } = gridWithComponents();
+    const list = new ComponentListWindow(grid, () => registry);
+    const draft = list._draftFor(registry.get(motion.type));
+    list._setDraft(motion, {
+        ...draft,
+        properties: { ...draft.properties, speed: 99 }
+    });
+    list.locked = true;
+
+    registry.unregister(motion.type, 'first.owner');
+    registry.register(definition({ defaultProperties: { speed: 4, axis: 'y' } }), {
+        owner: 'replacement.owner'
+    });
+
+    assert.equal(list._draftFor(registry.get(motion.type)).properties.speed, 4);
+    assert.equal(list._draftFor(registry.get(motion.type)).properties.axis, 'y');
+});
+
+test('draft editor changes local configuration without invoking live component mutation APIs', () => {
+    let liveMutationCalls = 0;
+    const changes = [];
+    const motion = definition();
+    const component = {
+        id: 'draft-1',
+        type: motion.type,
+        version: 1,
+        enabled: true,
+        properties: { speed: 2, axis: 'x' }
+    };
+    const { grid } = gridWithComponents({
+        setComponentProperty() {
+            liveMutationCalls += 1;
+        }
+    });
+    const editor = new ComponentDraftEditor(grid, {
+        definition: motion,
+        component,
+        onChange: (next) => changes.push(next)
+    });
+
+    editor._setProperty(component, 'speed', 5);
+    editor._setProperties(component, { speed: 6, axis: 'z' });
+    editor._previewProperty(component, 'speed', 8);
+    editor.setEnabled(false);
+
+    assert.equal(liveMutationCalls, 0);
+    assert.equal(changes.length, 4);
+    assert.deepEqual(editor.getComponent(), {
+        ...component,
+        enabled: false,
+        properties: { speed: 8, axis: 'z' }
+    });
+});
+
+test('component editors expose an immediate search-and-add field', async (t) => {
+    installMinimalDOM(t);
+    const motion = definition();
+    let addCall = null;
+    const { grid } = gridWithComponents({
+        async addComponent(target, type, properties, options) {
+            addCall = { target, type, properties, options };
+            return { id: 'added-motion' };
+        }
+    });
+    const editor = new ComponentEditor(grid, {
+        target: { kind: 'object', id: 'object-1' },
+        targetKind: 'object'
+    });
+    let mutationPromise = null;
+    editor._mutate = (operation) => {
+        mutationPromise = operation('revision-2');
+        return mutationPromise;
+    };
+
+    const quickAdd = editor._buildQuickAdd([motion], []);
+    const search = quickAdd.querySelector('input');
+    const results = quickAdd.querySelector('.ce-quick-results');
+    assert.match(search.placeholder, /search and add/i);
+    assert.equal(results.hidden, true);
+
+    search.value = 'motion';
+    search.dispatch('input');
+    assert.equal(results.hidden, false);
+    const add = results.querySelectorAll('button').find((button) => button.textContent === 'Add');
+    assert.ok(add);
+    add.click();
+    await mutationPromise;
+
+    assert.deepEqual(addCall, {
+        target: { kind: 'object', id: 'object-1' },
+        type: motion.type,
+        properties: {},
+        options: { expectedRevision: 'revision-2' }
+    });
+    assert.equal(editor.expanded.has('added-motion'), true);
+    assert.equal(editor.addQuery, '');
+});
+
+test('dropping a configured draft uses the normal paste boundary for a compatible target', async () => {
+    const motion = definition();
+    const component = {
+        id: 'temporary-draft-id',
+        type: motion.type,
+        version: 1,
+        enabled: true,
+        properties: { speed: 12, axis: 'y' }
+    };
+    let pasteCall = null;
+    const { grid } = gridWithComponents({
+        listDefinitions: () => [motion],
+        getComponents: () => [],
+        getComponentRevision: () => 'revision-1',
+        async pasteComponent(target, payload, options) {
+            pasteCall = { target, payload, options };
+            return { ...payload.component, id: 'attached-component-id' };
+        }
+    });
+    const editor = new ComponentEditor(grid, {
+        target: { kind: 'object', id: 'object-1' },
+        targetKind: 'object'
+    });
+    editor.root = {
+        classList: { remove() {} },
+        contains() { return false; }
+    };
+    editor.render = () => {};
+    let mutationPromise = null;
+    editor._mutate = (operation) => {
+        mutationPromise = operation('revision-1');
+        return mutationPromise;
+    };
+    let prevented = false;
+    let stopped = false;
+    const serialized = JSON.stringify(createComponentClipboardPayload(component));
+
+    editor._handleTemplateDrop({
+        dataTransfer: {
+            types: [COMPONENT_TEMPLATE_DRAG_MIME],
+            getData: (type) => type === COMPONENT_TEMPLATE_DRAG_MIME ? serialized : ''
+        },
+        preventDefault() { prevented = true; },
+        stopPropagation() { stopped = true; }
+    });
+    await mutationPromise;
+
+    assert.equal(prevented, true);
+    assert.equal(stopped, true);
+    assert.deepEqual(pasteCall, {
+        target: { kind: 'object', id: 'object-1' },
+        payload: createComponentClipboardPayload(component),
+        options: { expectedRevision: 'revision-1' }
+    });
+    assert.equal(editor.expanded.has('attached-component-id'), true);
+});
+
+test('dropping a draft rejects incompatible targets before mutation', () => {
+    const motion = definition();
+    let pasteCalls = 0;
+    const { grid, notifications } = gridWithComponents({
+        listDefinitions: () => [motion],
+        getComponents: () => [],
+        pasteComponent() {
+            pasteCalls += 1;
+        }
+    });
+    const editor = new ComponentEditor(grid, {
+        target: { kind: 'space', id: '1' },
+        targetKind: 'space'
+    });
+    editor.root = { classList: { remove() {} }, contains() { return false; } };
+    editor.render = () => {};
+    const serialized = JSON.stringify(createComponentClipboardPayload({
+        id: 'draft-1',
+        type: motion.type,
+        version: 1,
+        enabled: true,
+        properties: { speed: 3, axis: 'x' }
+    }));
+
+    editor._handleTemplateDrop({
+        dataTransfer: {
+            types: [COMPONENT_TEMPLATE_DRAG_MIME],
+            getData: () => serialized
+        },
+        preventDefault() {},
+        stopPropagation() {}
+    });
+
+    assert.equal(pasteCalls, 0);
+    assert.match(editor.mutationError, /cannot be attached to a space/i);
+    assert.match(notifications.at(-1), /cannot be attached to a space/i);
+});

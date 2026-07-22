@@ -304,10 +304,10 @@ resources as well as the HTTP server when they create them.
 
 Bindings are user-rebindable; register actions through `core.input` rather than raw keydown handlers.
 
-- W/A/S/D: move; Space: up; Left Ctrl or Z: down; Left Shift: sprint
+- W/A/S/D: move; Space: up; Z: down; Left Shift: sprint
 - Q/E: rotate; right-drag: look
 - Escape: main menu/cancel active interaction; profile switch, create, and lock live in the menu
-- M: Space Map; O: Objects; I: Inventory; C: Cyberdeck; F: Friends; N: Network;
+- M: Space Map; O: Objects; I: Inventory; C: Cyberdeck; F: Friends; P: Party; N: Network;
   H: Help; backquote: console
 - Ctrl/Cmd+Z: undo; Ctrl/Cmd+Shift+Z or Ctrl+Y: redo; Ctrl/Cmd+D: duplicate
 - Shift during transforms: snap; 1/2/3 during free transform: move/rotate/scale

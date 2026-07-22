@@ -161,6 +161,8 @@ function creatorWorkerMain() {
         }),
         queries: Object.freeze({
             object: (id = null) => query('object', { id }, 'queries.object'),
+            objectByLabel: (label) => query(
+                'objectByLabel', { label }, 'queries.object'),
             components: () => query('components', {}, 'queries.components'),
             player: () => query('player', {}, 'queries.player'),
             raycast: (options = {}) => query('raycast', options, 'queries.physics'),

@@ -5,6 +5,7 @@ import entitiesModuleDefinition from '../src/modules/core/entities/index.js';
 import { setEntityPersistenceTransform } from '../src/modules/core/entities/Entity.js';
 import { DirectoryEntity } from '../src/modules/core/files/entities/DirectoryEntity.js';
 import { NetworkManager } from '../src/modules/core/network/NetworkManager.js';
+import spacesModuleDefinition from '../src/modules/core/spaces/index.js';
 import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { createWorldSavePreview } from '../src/modules/core/ui/WorldSavePreview.js';
 import {
@@ -254,6 +255,9 @@ function createHarness({
                 if (!moduleListeners.has(event)) moduleListeners.set(event, new Set());
                 moduleListeners.get(event).add(listener);
             },
+            off(event, listener) {
+                moduleListeners.get(event)?.delete(listener);
+            },
             emit(event, payload) {
                 events.push({ event, payload });
                 for (const listener of moduleListeners.get(event) || []) listener(payload);
@@ -288,6 +292,7 @@ function createHarness({
     return {
         manager,
         grid,
+        modulesById,
         entities,
         entityModule,
         events,
@@ -1676,6 +1681,287 @@ test('loading a space into an inactive personal layer stages objects without ins
     assert.deepEqual(staged.components, [
         { id: 'ambient', type: 'test:ambient', enabled: true, properties: {} }
     ]);
+});
+
+test('retained personal layers stay instantiated in the background and stop non-destructively', async () => {
+    const harness = createHarness();
+    const backgroundLayer = PERSONAL_LAYER + 1;
+    const destinationLayer = PERSONAL_LAYER + 2;
+    const backgroundInfo = {
+        id: backgroundLayer,
+        name: 'Automation',
+        owner: OWNER_KEY,
+        spaceId: 'automation',
+        created: 12346
+    };
+    const destinationInfo = {
+        id: destinationLayer,
+        name: 'Destination',
+        owner: OWNER_KEY,
+        spaceId: 'destination',
+        created: 12347
+    };
+    harness.manager.layerInfo.set(backgroundLayer, clone(backgroundInfo));
+    harness.manager.layerInfo.set(destinationLayer, clone(destinationInfo));
+    harness.manager.persistedState = {
+        version: 1,
+        savedAt: 1,
+        activeLayer: PERSONAL_LAYER,
+        backgroundLoadedLayers: [],
+        layers: {
+            [backgroundLayer]: {
+                spaceId: 'automation',
+                layerInfo: clone(backgroundInfo),
+                components: [{
+                    id: 'timer', type: 'timer-sequence', version: 1,
+                    enabled: true, properties: { autostart: true }
+                }],
+                entities: [makeSavedEntity('background-cube')]
+            },
+            [destinationLayer]: {
+                spaceId: 'destination',
+                layerInfo: clone(destinationInfo),
+                components: [],
+                entities: [makeSavedEntity('destination-sphere', 'core:sphere')]
+            }
+        }
+    };
+
+    assert.equal(await harness.manager.loadLayerRuntime(backgroundLayer), true);
+    assert.equal(harness.entities.get('background-cube')?.mesh?.visible, false);
+    assert.equal(harness.manager.listLayers().find(
+        (layer) => layer.id === backgroundLayer
+    )?.retained, true);
+
+    await harness.manager.switchLayer(backgroundLayer);
+    assert.equal(harness.entities.get('background-cube')?.mesh?.visible, true);
+    await harness.manager.switchLayer(destinationLayer);
+    assert.equal(harness.entities.has('background-cube'), true,
+        'a retained previous layer remains instantiated');
+    assert.equal(harness.entities.get('background-cube')?.mesh?.visible, false);
+    assert.equal(harness.entities.has('destination-sphere'), true);
+
+    const backgroundCube = harness.entities.get('background-cube');
+    backgroundCube.position.x = 12;
+    assert.equal(harness.manager.commitEntityTransform(backgroundCube.id), true,
+        'background automation can durably commit an authored object mutation');
+    await harness.manager._authoritativeBroadcastQueue;
+    assert.equal(harness.signedBroadcasts.at(-1)?.payload?.layerId, backgroundLayer,
+        'background object changes synchronize in their own layer scope');
+
+    harness.manager.layerComponents.set(backgroundLayer, [{
+        id: 'timer', type: 'timer-sequence', version: 1,
+        enabled: true, properties: { autostart: true, tick: 2 }
+    }]);
+    assert.equal(harness.manager.commitSpaceComponents(backgroundLayer), true);
+    await harness.manager._authoritativeBroadcastQueue;
+    assert.equal(harness.signedBroadcasts.at(-1)?.payload?.layerId, backgroundLayer,
+        'background space-component state synchronizes to current visitors');
+
+    const releaseLayer = harness.manager._releaseLayerRuntime.bind(harness.manager);
+    harness.manager._releaseLayerRuntime = async () => {
+        throw new Error('disk unavailable');
+    };
+    assert.equal(await harness.manager.releaseLayerRuntime(backgroundLayer), false);
+    assert.equal(harness.manager.backgroundLoadedLayers.has(backgroundLayer), true,
+        'a failed Stop restores the retained selection');
+    assert.equal(harness.manager.listLayers().find(
+        (layer) => layer.id === backgroundLayer
+    )?.running, true, 'a failed Stop still reports the live runtime');
+    harness.manager._releaseLayerRuntime = releaseLayer;
+
+    assert.equal(await harness.manager.releaseLayerRuntime(backgroundLayer), true);
+    assert.equal(harness.entities.has('background-cube'), false);
+    assert.ok(harness.manager._getPersistedLayerSnapshot(backgroundLayer)?.entities
+        ?.some((entry) => entry.id === 'background-cube'));
+    assert.equal(harness.manager.backgroundLoadedLayers.has(backgroundLayer), false);
+});
+
+test('safe boot suppresses persisted background layers until explicitly loaded', async () => {
+    const harness = createHarness();
+    const layerId = PERSONAL_LAYER + 1;
+    const info = {
+        id: layerId,
+        name: 'Dormant automation',
+        owner: OWNER_KEY,
+        spaceId: 'home',
+        created: 12346
+    };
+    harness.manager.layerInfo.set(layerId, clone(info));
+    harness.manager.backgroundLoadedLayers.add(layerId);
+    harness.manager.persistedState = {
+        version: 1,
+        activeLayer: PERSONAL_LAYER,
+        backgroundLoadedLayers: [layerId],
+        layers: {
+            [layerId]: {
+                spaceId: 'home', layerInfo: clone(info), components: [],
+                entities: [makeSavedEntity('safe-boot-cube')]
+            }
+        }
+    };
+
+    assert.deepEqual(await harness.manager.restoreBackgroundLayers({ enabled: false }), []);
+    let layer = harness.manager.listLayers().find((entry) => entry.id === layerId);
+    assert.equal(layer.selected, true, 'safe boot preserves the stored preference');
+    assert.equal(layer.retained, false);
+    assert.equal(layer.running, false);
+    assert.equal(harness.entities.has('safe-boot-cube'), false);
+
+    assert.equal(await harness.manager.loadLayerRuntime(layerId), true);
+    layer = harness.manager.listLayers().find((entry) => entry.id === layerId);
+    assert.equal(layer.retained, true);
+    assert.equal(layer.running, true);
+    assert.equal(harness.entities.get('safe-boot-cube')?.mesh?.visible, false);
+});
+
+test('registered spaces appear as protected world entries and load through owner restore', async () => {
+    const harness = createHarness();
+    harness.addEntity(makeEntity('old-object'));
+    harness.manager.register('studio-template', {
+        name: 'Studio Template',
+        description: 'A built-in starting point',
+        components: [],
+        entities: [{ type: 'core:sphere', data: { id: 'template-sphere' } }]
+    });
+
+    const entry = harness.manager.listWorldEntries().find(
+        (candidate) => candidate.id === 'space-template:studio-template'
+    );
+    assert.deepEqual({
+        name: entry?.name,
+        kind: entry?.kind,
+        protected: entry?.protected,
+        builtIn: entry?.builtIn,
+        owner: entry?.owner,
+        objectCount: entry?.objectCount
+    }, {
+        name: 'Studio Template',
+        kind: 'space-template',
+        protected: true,
+        builtIn: true,
+        owner: 'core.spaces',
+        objectCount: 1
+    });
+    assert.equal(await harness.manager.deleteWorldSave(entry.id), false);
+    assert.equal(await harness.manager.overwriteWorldSave(entry.id), null);
+    assert.equal(await harness.manager.restoreWorldSave(entry.id), true);
+    assert.equal(harness.entities.has('old-object'), false);
+    assert.equal(harness.entities.size, 1);
+    assert.equal([...harness.entities.values()][0].type, 'core:sphere');
+});
+
+test('external space definitions are owner-aware module templates, not built-ins', () => {
+    const harness = createHarness();
+    const firstDefinition = {
+        name: 'Weather Studio',
+        entities: [{ type: 'core:cube', data: {} }]
+    };
+    const firstDisposer = harness.manager.register('ext.weather:studio', firstDefinition, {
+        owner: 'ext.weather'
+    });
+    assert.equal(typeof firstDisposer, 'function');
+
+    const entry = harness.manager.listWorldEntries().find(
+        (candidate) => candidate.id === 'space-template:ext.weather:studio'
+    );
+    assert.deepEqual({
+        protected: entry?.protected,
+        builtIn: entry?.builtIn,
+        owner: entry?.owner,
+        layerName: entry?.source?.layerName
+    }, {
+        protected: true,
+        builtIn: false,
+        owner: 'ext.weather',
+        layerName: 'Module: ext.weather'
+    });
+
+    const replacement = { name: 'Updated Weather Studio', entities: [] };
+    const replacementDisposer = harness.manager.register('ext.weather:studio', replacement, {
+        owner: 'ext.weather'
+    });
+    firstDisposer();
+    assert.equal(harness.manager.spaces.get('ext.weather:studio'), replacement,
+        'an older token cannot dispose a newer same-owner replacement');
+    assert.equal(harness.manager.register('ext.weather:studio', {}, {
+        owner: 'ext.other'
+    }), null, 'a different owner cannot replace the definition');
+    assert.equal(replacementDisposer(), undefined);
+    assert.equal(harness.manager.spaces.has('ext.weather:studio'), false);
+});
+
+test('foreign space definitions survive core reload and their original disposer follows the live registry', async () => {
+    const harness = createHarness();
+    const dispose = harness.manager.register('ext.weather:reloadable', {
+        name: 'Reloadable Studio',
+        entities: []
+    }, { owner: 'ext.weather' });
+    const carried = harness.manager.captureState();
+
+    const replacementManager = new SpaceManager(harness.grid);
+    replacementManager.register('home', { name: 'Home', entities: [] }, {
+        owner: 'core.spaces', builtIn: true, notify: false
+    });
+    harness.modulesById.set('core.spaces', { manager: replacementManager });
+    await replacementManager.init(carried);
+
+    assert.equal(replacementManager.spaces.has('home'), true);
+    assert.equal(replacementManager.spaces.has('ext.weather:reloadable'), true);
+    assert.equal(replacementManager.listWorldEntries().find(
+        (entry) => entry.spaceId === 'ext.weather:reloadable'
+    )?.builtIn, false);
+
+    dispose();
+    assert.equal(replacementManager.spaces.has('ext.weather:reloadable'), false);
+
+    replacementManager.register('ext.weather:owned', { name: 'Owned', entities: [] }, {
+        owner: 'ext.weather'
+    });
+    harness.grid.modules.emit('module:unloaded', { id: 'ext.weather' });
+    assert.equal(replacementManager.spaces.has('ext.weather:owned'), false,
+        'owner unload purges any remaining definitions');
+    replacementManager.destroy();
+});
+
+test('the public spaces API requires an external owner and returns the registry disposer', () => {
+    const calls = [];
+    const disposer = () => {};
+    const receiver = {
+        manager: {
+            register(...args) {
+                calls.push(args);
+                return disposer;
+            }
+        }
+    };
+    const register = spacesModuleDefinition.api.register;
+
+    assert.throws(() => register.call(receiver, 'ext.weather:studio', {}), /exact owner/);
+    assert.throws(() => register.call(receiver, 'home', {}, {
+        owner: 'core.spaces'
+    }), /reserved/);
+    assert.equal(register.call(receiver, 'ext.weather:studio', {}, {
+        owner: 'ext.weather'
+    }), disposer);
+    assert.deepEqual(calls, [[
+        'ext.weather:studio',
+        {},
+        { owner: 'ext.weather', builtIn: false }
+    ]]);
+});
+
+test('custom display labels are bounded and clear through authoritative property patches', () => {
+    const harness = createHarness();
+    const entity = harness.addEntity(makeEntity('labelled'));
+    const patch = harness.manager._entityPropertyPatch(entity, {
+        propertyOverrides: { displayLabel: `  ${'x'.repeat(200)}  ` }
+    });
+    assert.equal(patch.displayLabel.length, 128);
+    assert.equal(harness.manager._applyEntityPropertyPatch(entity, patch), true);
+    assert.equal(entity.data.displayLabel, 'x'.repeat(128));
+    assert.equal(harness.manager._applyEntityPropertyPatch(entity, { displayLabel: '   ' }), true);
+    assert.equal(Object.hasOwn(entity.data, 'displayLabel'), false);
 });
 
 test('a save from another layer remaps global entity ids and nested references', async () => {

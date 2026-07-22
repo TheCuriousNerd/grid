@@ -535,6 +535,7 @@ export function createStateMachineComponentDefinition() {
         description: 'Runs layer-owner-authoritative named state, variables, and conditional transitions.',
         category: 'Logic',
         targets: ['object', 'space'],
+        runtimeScope: 'background',
         allowMultiple: true,
         defaultProperties: {
             initialState: 'off',
