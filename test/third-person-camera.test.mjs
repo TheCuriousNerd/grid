@@ -8,6 +8,7 @@ import SceneModule, {
     DEFAULT_THIRD_PERSON_POSITION_OFFSET,
     DEFAULT_THIRD_PERSON_ROTATION_OFFSET,
     MAX_THIRD_PERSON_DISTANCE,
+    MAX_THIRD_PERSON_ORBIT_PITCH,
     MAX_THIRD_PERSON_POSITION_OFFSET,
     MAX_THIRD_PERSON_ROTATION_OFFSET,
     MIN_THIRD_PERSON_DISTANCE,
@@ -591,14 +592,20 @@ test('third-person vertical look orbits the camera around the stable disc center
 
     scene.handleInput(0);
 
+    const expectedHeight = Math.sin(MAX_THIRD_PERSON_ORBIT_PITCH)
+        * DEFAULT_THIRD_PERSON_POSITION_OFFSET.z;
+    const expectedDepth = Math.cos(MAX_THIRD_PERSON_ORBIT_PITCH)
+        * DEFAULT_THIRD_PERSON_POSITION_OFFSET.z;
     assert.ok(Math.abs(scene.camera.position.x - anchor.x) < 1e-9);
-    assert.ok(Math.abs(scene.camera.position.z - anchor.z) < 1e-9);
+    assert.ok(Math.abs(
+        scene.camera.position.z - anchor.z - expectedDepth
+    ) < 1e-9);
     assert.ok(Math.abs(
         scene.camera.position.y
             - anchor.y
             - AVATAR_DISC_CENTER_HEIGHT
             - DEFAULT_THIRD_PERSON_POSITION_OFFSET.y
-            - DEFAULT_THIRD_PERSON_POSITION_OFFSET.z
+            - expectedHeight
     ) < 1e-9);
     const directionToAvatar = anchor.clone();
     directionToAvatar.y += AVATAR_DISC_CENTER_HEIGHT;
@@ -606,6 +613,51 @@ test('third-person vertical look orbits the camera around the stable disc center
     const viewDirection = new THREE.Vector3();
     scene.camera.getWorldDirection(viewDirection);
     assert.ok(viewDirection.dot(directionToAvatar) > 1 - 1e-9);
+});
+
+test('third-person vertical look stops at the poles without flipping input', () => {
+    const { scene } = createHarness();
+    scene.api.setCameraMode('third', { persist: false });
+    scene._thirdPersonHandoffQuaternion = null;
+    const orbitCenter = scene.thirdPersonPlayerPosition.clone();
+    orbitCenter.y += AVATAR_DISC_CENTER_HEIGHT;
+
+    scene._rotateThirdPersonOrbitOnLocalX(-Math.PI);
+    scene._syncThirdPersonCamera();
+    const upperLimitPosition = scene.camera.position.clone();
+
+    assert.ok(upperLimitPosition.y > orbitCenter.y);
+    assert.ok(upperLimitPosition.z > orbitCenter.z,
+        'overshoot remains on the original side of the north pole');
+
+    scene._rotateThirdPersonOrbitOnLocalX(-Math.PI);
+    scene._syncThirdPersonCamera();
+    assert.ok(scene.camera.position.distanceTo(upperLimitPosition) < 1e-12,
+        'continued input into the pole holds the camera at the limit');
+
+    scene._rotateThirdPersonOrbitOnLocalX(0.25);
+    scene._syncThirdPersonCamera();
+    assert.ok(scene.camera.position.y < upperLimitPosition.y,
+        'reversing the mouse immediately moves away from the pole');
+    assert.ok(scene.camera.position.z > upperLimitPosition.z,
+        'the orbit continues in the original vertical direction');
+
+    scene._rotateThirdPersonOrbitOnLocalX(Math.PI);
+    scene._syncThirdPersonCamera();
+    const lowerLimitPosition = scene.camera.position.clone();
+    assert.ok(lowerLimitPosition.y < orbitCenter.y);
+    assert.ok(lowerLimitPosition.z > orbitCenter.z,
+        'overshoot remains on the original side of the south pole');
+
+    scene._rotateThirdPersonOrbitOnLocalX(Math.PI);
+    scene._syncThirdPersonCamera();
+    assert.ok(scene.camera.position.distanceTo(lowerLimitPosition) < 1e-12,
+        'continued input into the opposite pole also holds at the limit');
+
+    scene._rotateThirdPersonOrbitOnLocalX(-0.25);
+    scene._syncThirdPersonCamera();
+    assert.ok(scene.camera.position.y > lowerLimitPosition.y,
+        'reverse input immediately leaves the opposite pole too');
 });
 
 test('third-person vertical look orbits around the authored Y center', () => {
@@ -635,8 +687,14 @@ test('third-person vertical look orbits around the authored Y center', () => {
 
     const shiftedOrbitCenter = anchor.clone();
     shiftedOrbitCenter.y += AVATAR_DISC_CENTER_HEIGHT + 2;
+    const expectedHeight = Math.sin(MAX_THIRD_PERSON_ORBIT_PITCH) * 4;
+    const expectedDepth = Math.cos(MAX_THIRD_PERSON_ORBIT_PITCH) * 4;
     assert.ok(scene.camera.position.distanceTo(
-        shiftedOrbitCenter.clone().add(new THREE.Vector3(0, 4, 0))
+        shiftedOrbitCenter.clone().add(new THREE.Vector3(
+            0,
+            expectedHeight,
+            expectedDepth
+        ))
     ) < 1e-9, 'the camera pitches around the Y-shifted center');
     const directionToShiftedCenter = shiftedOrbitCenter
         .sub(scene.camera.position)
