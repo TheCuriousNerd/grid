@@ -19,6 +19,7 @@ function extension(name) {
 }
 
 export function classifySpaceSkyboxAsset(asset = {}) {
+    if (!asset || typeof asset !== 'object') return null;
     const mime = String(asset.mimeType || '').toLowerCase();
     const ext = extension(asset.name);
     if (mime.startsWith('video/') || VIDEO_EXTENSIONS.has(ext)) return 'video';

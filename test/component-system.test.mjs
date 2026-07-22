@@ -3145,6 +3145,7 @@ test('Space Skybox keeps a fallback, owns its equirectangular texture, and clean
     assert.equal(classifySpaceSkyboxAsset({ name: 'animated.GIF' }), 'animated-image');
     assert.equal(classifySpaceSkyboxAsset({ mimeType: 'video/webm' }), 'video');
     assert.equal(classifySpaceSkyboxAsset({ name: 'document.pdf' }), null);
+    assert.equal(classifySpaceSkyboxAsset(null), null);
 
     const asset = {
         hash: 'a'.repeat(64),
@@ -3213,6 +3214,41 @@ test('Space Skybox keeps a fallback, owns its equirectangular texture, and clean
         URL.createObjectURL = originalCreate;
         URL.revokeObjectURL = originalRevoke;
     }
+});
+
+test('Space Skybox starts with its fallback when no asset is configured', async () => {
+    const definition = createSpaceSkyboxComponentDefinition();
+    const component = {
+        id: 'space-skybox-fallback',
+        type: definition.type,
+        version: definition.version,
+        enabled: true,
+        properties: { ...definition.defaultProperties }
+    };
+    const applications = [];
+    const statuses = [];
+    const context = {
+        grid: { modules: { get: () => ({ api: {
+            applyBackground(owner, value) {
+                applications.push(value);
+                return true;
+            },
+            resetBackground: () => true
+        } }) } },
+        getComponent: () => component,
+        resolveAsset: async () => { throw new Error('No asset should be resolved'); },
+        releaseAsset() {},
+        setStatus: (state, message) => statuses.push({ state, message })
+    };
+
+    const runtime = new SpaceSkyboxComponentRuntime(context);
+    assert.equal(await runtime.start(), true);
+    assert.deepEqual(applications, [{ color: DEFAULT_SCENE_BACKGROUND_COLOR }]);
+    assert.deepEqual(statuses.at(-1), {
+        state: 'ready',
+        message: 'Using the fallback background color'
+    });
+    runtime.destroy();
 });
 
 test('Space Skybox refreshes animated image frames and stops frame work on teardown', async () => {
