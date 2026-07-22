@@ -204,10 +204,11 @@ export class AvatarEntity extends Entity {
         return material;
     }
 
-    _bodyMaterial() {
+    _bodyMaterial(color) {
+        const bodyColor = new THREE.Color(color);
         const material = new THREE.MeshStandardMaterial({
-            color: 0x252936,
-            emissive: 0x050711,
+            color: bodyColor,
+            emissive: bodyColor.clone().multiplyScalar(0.14),
             metalness: 0.58,
             roughness: 0.34,
             transparent: true,
@@ -261,6 +262,7 @@ export class AvatarEntity extends Entity {
         this.discGroup.add(this._discVisuals);
 
         const appearance = this._discAppearance;
+        const bodyColor = new THREE.Color(appearance.body);
         const accentColor = new THREE.Color(appearance.accent);
         const detail = appearance.detail / 100;
         const primary = (opacity = 1) => this._discMaterial('primary', primaryColor, opacity);
@@ -272,7 +274,7 @@ export class AvatarEntity extends Entity {
         // pattern legible against a bright world.
         this.discBody = new THREE.Mesh(
             new THREE.CylinderGeometry(0.2, 0.2, 0.018, 48),
-            this._bodyMaterial()
+            this._bodyMaterial(bodyColor)
         );
         this.discBody.position.y = -0.008;
         this.discBody.userData.entityId = this.id;
@@ -318,6 +320,7 @@ export class AvatarEntity extends Entity {
     }
 
     _refreshDiscMaterials(primaryColor) {
+        const bodyColor = new THREE.Color(this._discAppearance.body);
         const accentColor = new THREE.Color(this._discAppearance.accent);
         this._discVisuals?.traverse?.((object) => {
             const material = object.material;
@@ -325,6 +328,10 @@ export class AvatarEntity extends Entity {
             if (!role) return;
             if (role === 'primary' || role === 'direction') material.color.copy(primaryColor);
             if (role === 'accent') material.color.copy(accentColor);
+            if (role === 'body') {
+                material.color.copy(bodyColor);
+                material.emissive?.copy(bodyColor).multiplyScalar(0.14);
+            }
             const awayFactor = this._away
                 ? role === 'glass' ? 0.62 : role === 'body' ? 0.72
                     : role === 'direction' ? 1 : 4 / 9

@@ -562,6 +562,7 @@ export class CyberdeckWindow {
     _avatarPreview(color, size = 64, avatarDisc = null) {
         const safe = splitSerializedColor(color, '#6366f1').serialized;
         const appearance = normalizeAvatarDisc(avatarDisc, safe);
+        const body = appearance.body;
         const accent = appearance.accent;
         const detail = appearance.detail / 100;
         const wrap = document.createElement('div');
@@ -593,6 +594,7 @@ export class CyberdeckWindow {
         wrap.dataset.discStyle = appearance.style;
         wrap.innerHTML = `<svg viewBox="0 0 120 120" width="${size}" height="${size}" ` +
             'aria-hidden="true">' +
+            `<ellipse cx="60" cy="66" rx="49" ry="20" fill="${body}" opacity="0.96"/>` +
             '<ellipse cx="60" cy="66" rx="43" ry="16.5" fill="#090b18" opacity="0.88"/>' +
             tracks +
             `<circle cx="60" cy="48" r="4.5" fill="${safe}"/>` +
@@ -953,20 +955,27 @@ export class CyberdeckWindow {
         const designGrid = document.createElement('div');
         designGrid.className = 'cyb-disc-design';
 
-        const accentLabel = document.createElement('label');
-        accentLabel.className = 'cyb-disc-control cyb-disc-accent-control';
-        const accentText = document.createElement('span');
-        accentText.textContent = 'Accent';
-        const accentPicker = document.createElement('input');
-        accentPicker.type = 'color';
-        accentPicker.className = 'cyb-disc-accent';
-        accentPicker.value = currentDisc.accent;
-        accentPicker.setAttribute('aria-label', 'Avatar disc accent color');
-        accentPicker.addEventListener('input', () =>
-            repaintDisc({ ...currentDisc, accent: accentPicker.value }));
-        accentPicker.addEventListener('change', () =>
-            commitDisc({ ...currentDisc, accent: accentPicker.value }));
-        accentLabel.append(accentText, accentPicker);
+        const colorControl = (label, className, value, field) => {
+            const control = document.createElement('label');
+            control.className = `cyb-disc-control ${className}-control`;
+            const text = document.createElement('span');
+            text.textContent = label;
+            const picker = document.createElement('input');
+            picker.type = 'color';
+            picker.className = className;
+            picker.value = value;
+            picker.setAttribute('aria-label', `Avatar disc ${label.toLowerCase()} color`);
+            picker.addEventListener('input', () =>
+                repaintDisc({ ...currentDisc, [field]: picker.value }));
+            picker.addEventListener('change', () =>
+                commitDisc({ ...currentDisc, [field]: picker.value }));
+            control.append(text, picker);
+            return control;
+        };
+        const bodyControl = colorControl(
+            'Body', 'cyb-disc-body', currentDisc.body, 'body');
+        const accentControl = colorControl(
+            'Accent', 'cyb-disc-accent', currentDisc.accent, 'accent');
 
         const rangeControl = (label, className, value, onInput, onChange) => {
             const control = document.createElement('label');
@@ -1006,7 +1015,7 @@ export class CyberdeckWindow {
         resetDisc.title = 'Restore the layered identity-derived disc';
         resetDisc.onclick = () => commitDisc(null);
 
-        designGrid.append(accentLabel, detailControl, motionControl, resetDisc);
+        designGrid.append(bodyControl, accentControl, detailControl, motionControl, resetDisc);
         designRow.appendChild(designGrid);
         form.appendChild(designRow);
 
@@ -2429,10 +2438,11 @@ export class CyberdeckWindow {
             }
             .cyb-disc-design {
                 display: grid;
-                grid-template-columns: 76px minmax(100px, 1fr) minmax(100px, 1fr) auto;
+                grid-template-columns: 72px 72px minmax(70px, 1fr) minmax(70px, 1fr);
                 gap: 10px;
                 align-items: end;
             }
+            .cyb-disc-reset { grid-column: 1 / -1; }
             .cyb-disc-control {
                 display: flex;
                 min-width: 0;
@@ -2455,6 +2465,7 @@ export class CyberdeckWindow {
                 margin: 0;
                 accent-color: #67e8f9;
             }
+            .cyb-disc-body,
             .cyb-disc-accent {
                 width: 100%;
                 height: 28px;
@@ -2466,8 +2477,7 @@ export class CyberdeckWindow {
             }
             @media (max-width: 620px) {
                 .cyb-disc-patterns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-                .cyb-disc-design { grid-template-columns: 70px 1fr 1fr; }
-                .cyb-disc-reset { grid-column: 1 / -1; }
+                .cyb-disc-design { grid-template-columns: repeat(2, minmax(0, 1fr)); }
             }
 
             .cyb-swatches {
