@@ -418,6 +418,157 @@ test('a placed-window title bar forwards right click to the entity context menu'
     });
 });
 
+test('new 3D windows cascade below overlapping title bars so every move grip stays reachable', async (t) => {
+    const { grid, manager } = createHarness(t);
+    const existing = manager.create({ title: 'Space Map' });
+    existing.entityId = 'existing-window-anchor';
+    existing.cssObj = { visible: true };
+    existing.el.style.pointerEvents = 'auto';
+    existing.header.getBoundingClientRect = () => ({
+        left: 400,
+        right: 880,
+        top: 110,
+        bottom: 160,
+        width: 480,
+        height: 50
+    });
+
+    const win = manager.create({ title: 'Inventory' });
+    const windowRect = { width: 340, height: 400 };
+    win.el.getBoundingClientRect = () => windowRect;
+
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9);
+    camera.position.set(0, 2, 5);
+    camera.lookAt(0, 2, 0);
+    camera.updateMatrixWorld(true);
+    let spawnedData = null;
+    const anchor = {
+        id: 'inventory-window-anchor',
+        data: {},
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    grid.modules.get = (id) => {
+        if (id === 'core.scene') return { camera };
+        if (id === 'core.entities') {
+            return {
+                api: {
+                    spawn: async (_type, data) => {
+                        spawnedData = data;
+                        anchor.position.set(data.position.x, data.position.y, data.position.z);
+                        return anchor;
+                    }
+                }
+            };
+        }
+        if (id === 'core.spaces') return { api: { getActiveEntityIds: () => null } };
+        return null;
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= { add() {}, remove() {} };
+    };
+
+    await win.toggle3D();
+
+    const position = new THREE.Vector3(
+        spawnedData.position.x,
+        spawnedData.position.y,
+        spawnedData.position.z
+    );
+    const forward = new THREE.Vector3();
+    camera.getWorldDirection(forward);
+    const depth = position.clone().sub(camera.position).dot(forward);
+    const pixelsPerWorldUnit = window.innerHeight /
+        (2 * depth * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+    const projectedCenter = position.clone().project(camera);
+    const centerY = (1 - projectedCenter.y) * window.innerHeight / 2;
+    const projectedTop = centerY - windowRect.height * WINDOW_WORLD_SCALE * pixelsPerWorldUnit / 2;
+    const projectedBottom = centerY + windowRect.height * WINDOW_WORLD_SCALE * pixelsPerWorldUnit / 2;
+
+    assert.ok(projectedTop >= 168 - 0.001,
+        `the newer panel starts below the older title bar plus its interaction gap (${projectedTop})`);
+    assert.ok(projectedBottom <= window.innerHeight - 20 + 0.001,
+        'the cascaded panel keeps its resize handle inside the viewport');
+});
+
+test('3D window cascade switches above a low title bar to keep the full panel usable', async (t) => {
+    const { grid, manager } = createHarness(t);
+    const existing = manager.create({ title: 'Low panel' });
+    existing.entityId = 'low-window-anchor';
+    existing.cssObj = { visible: true };
+    existing.el.style.pointerEvents = 'auto';
+    existing.header.getBoundingClientRect = () => ({
+        left: 400,
+        right: 880,
+        top: 480,
+        bottom: 530,
+        width: 480,
+        height: 50
+    });
+
+    const win = manager.create({ title: 'Inventory' });
+    const windowRect = { width: 340, height: 400 };
+    win.el.getBoundingClientRect = () => windowRect;
+
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9);
+    camera.position.set(0, 2, 5);
+    camera.lookAt(0, 2, 0);
+    camera.updateMatrixWorld(true);
+    let spawnedData = null;
+    const anchor = {
+        id: 'inventory-window-anchor',
+        data: {},
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    grid.modules.get = (id) => {
+        if (id === 'core.scene') return { camera };
+        if (id === 'core.entities') {
+            return {
+                api: {
+                    spawn: async (_type, data) => {
+                        spawnedData = data;
+                        anchor.position.set(data.position.x, data.position.y, data.position.z);
+                        return anchor;
+                    }
+                }
+            };
+        }
+        if (id === 'core.spaces') return { api: { getActiveEntityIds: () => null } };
+        return null;
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= { add() {}, remove() {} };
+    };
+
+    await win.toggle3D();
+
+    const position = new THREE.Vector3(
+        spawnedData.position.x,
+        spawnedData.position.y,
+        spawnedData.position.z
+    );
+    const forward = new THREE.Vector3();
+    camera.getWorldDirection(forward);
+    const depth = position.clone().sub(camera.position).dot(forward);
+    const pixelsPerWorldUnit = window.innerHeight /
+        (2 * depth * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)));
+    const projectedCenter = position.clone().project(camera);
+    const centerY = (1 - projectedCenter.y) * window.innerHeight / 2;
+    const projectedHeight = windowRect.height * WINDOW_WORLD_SCALE * pixelsPerWorldUnit;
+    const projectedTop = centerY - projectedHeight / 2;
+    const projectedBottom = centerY + projectedHeight / 2;
+
+    assert.ok(projectedTop >= 20 - 0.001,
+        'the cascaded panel keeps its title bar inside the viewport');
+    assert.ok(projectedBottom <= 472 + 0.001,
+        `the full panel moves above the existing title bar with an interaction gap (${projectedBottom})`);
+});
+
 test('placing a tall window keeps its title bar framed in the camera view', async (t) => {
     const { grid, manager } = createHarness(t);
     const win = manager.create({ title: 'Objects' });
