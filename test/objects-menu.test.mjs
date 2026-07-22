@@ -2099,6 +2099,56 @@ test('component range-number and direction controls keep linked authored values'
     editor.destroy();
 });
 
+test('direction controls reset every owned axis through one component mutation', async (t) => {
+    const harness = createHarness(t);
+    const updates = [];
+    harness.modulesById.set('core.components', { api: {
+        async setComponentProperties(_target, _componentId, values) {
+            updates.push(structuredClone(values));
+            return true;
+        }
+    } });
+    const editor = new ComponentEditor(harness.grid, {
+        target: { kind: 'space', id: '4' },
+        targetKind: 'space'
+    });
+    const component = {
+        id: 'space-lighting-reset',
+        properties: {
+            keyX: -0.4,
+            keyY: 0.25,
+            keyZ: 0.8
+        }
+    };
+    const definition = {
+        defaultProperties: {
+            keyX: -0.4,
+            keyY: -0.8,
+            keyZ: -0.3
+        }
+    };
+    const schema = {
+        type: 'number',
+        editor: 'direction3d',
+        label: 'Sun direction',
+        keys: ['keyX', 'keyY', 'keyZ']
+    };
+
+    const field = editor._buildField(component, definition, 'keyX', schema, [component]);
+    const reset = field.querySelector('.ce-field-reset');
+    assert.ok(reset,
+        'reset remains available when the visible anchor already matches but another axis differs');
+    reset.dispatch('click');
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.deepEqual(updates, [{
+        keyX: -0.4,
+        keyY: -0.8,
+        keyZ: -0.3
+    }]);
+    editor.destroy();
+});
+
 test('State Machine uses form controls instead of raw JSON authoring', async (t) => {
     const harness = createHarness(t);
     const previousOption = globalThis.Option;
