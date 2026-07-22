@@ -1716,6 +1716,79 @@ test('placed windows are clipped by scene geometry and stop intercepting input w
     });
 });
 
+test('placed-window occlusion respects face materials and transformed cutout alpha', (t) => {
+    const { manager } = createHarness(t);
+    const texture = new THREE.DataTexture(
+        new Uint8Array([
+            255, 255, 255, 0,
+            255, 255, 255, 255
+        ]),
+        2,
+        1,
+        THREE.RGBAFormat,
+        THREE.UnsignedByteType
+    );
+    texture.flipY = false;
+    texture.needsUpdate = true;
+    const alphaMap = new THREE.DataTexture(
+        new Uint8Array([
+            255, 0, 255, 255,
+            255, 255, 255, 255
+        ]),
+        2,
+        1,
+        THREE.RGBAFormat,
+        THREE.UnsignedByteType
+    );
+    alphaMap.flipY = false;
+    alphaMap.needsUpdate = true;
+    const opaqueMaterial = new THREE.MeshBasicMaterial();
+    const cutoutMaterial = new THREE.MeshBasicMaterial({
+        map: texture,
+        transparent: true,
+        alphaTest: 0.001
+    });
+    const geometry = new THREE.PlaneGeometry();
+    const mesh = new THREE.Mesh(geometry, [opaqueMaterial, cutoutMaterial]);
+    const hit = {
+        object: mesh,
+        face: { materialIndex: 1 },
+        uv: new THREE.Vector2(0.25, 0.5)
+    };
+
+    assert.equal(manager._isPlacedWindowOccludingHit(hit), false,
+        'the transparent texel on the hit face leaves the window visible');
+    hit.uv.x = 0.75;
+    assert.equal(manager._isPlacedWindowOccludingHit(hit), true,
+        'an opaque color-map texel still occludes');
+
+    hit.uv.x = 0.25;
+    texture.offset.x = 0.5;
+    assert.equal(manager._isPlacedWindowOccludingHit(hit), true,
+        'the color-map UV transform is applied before sampling');
+
+    texture.offset.x = 0;
+    cutoutMaterial.map = null;
+    cutoutMaterial.alphaMap = alphaMap;
+    assert.equal(manager._isPlacedWindowOccludingHit(hit), false,
+        'Three alpha-map green-channel transparency participates in occlusion');
+    hit.uv.x = 0.75;
+    assert.equal(manager._isPlacedWindowOccludingHit(hit), true,
+        'an opaque alpha-map green channel still occludes');
+    hit.uv.x = 0.25;
+    alphaMap.offset.x = 0.5;
+    assert.equal(manager._isPlacedWindowOccludingHit(hit), true,
+        'the alpha map applies its own UV transform');
+
+    t.after(() => {
+        geometry.dispose();
+        opaqueMaterial.dispose();
+        cutoutMaterial.dispose();
+        texture.dispose();
+        alphaMap.dispose();
+    });
+});
+
 test('placed-window plane hit testing stays stable inside the camera near plane and edge-on', (t) => {
     const { grid, manager } = createHarness(t);
     const camera = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 100);
