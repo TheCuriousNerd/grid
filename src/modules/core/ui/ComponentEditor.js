@@ -14,6 +14,7 @@ import {
     sanitizeGradient
 } from '../components/PropertyValues.js';
 import {
+    createComponentClipboardPayload,
     parseComponentClipboardPayload,
     readComponentClipboard,
     storeComponentClipboard
@@ -199,6 +200,12 @@ function componentDragPayload(dataTransfer, fallbackComponentId = '') {
         || dataTransfer?.getData?.(COMPONENT_DRAG_MIME)
         || '').trim();
     return draggedComponentId ? { componentId: draggedComponentId, target: null } : null;
+}
+
+function sameComponentTarget(first, second) {
+    return !!first?.kind && !!second?.kind
+        && first.kind === second.kind
+        && String(first.id) === String(second.id);
 }
 
 function descriptorEntries(definition) {
@@ -504,6 +511,8 @@ export class ComponentEditor {
             .ce-card.dragging { opacity:.45; }
             .ce-card.drop-before { box-shadow:inset 0 3px 0 #818cf8; }
             .ce-card.drop-after { box-shadow:inset 0 -3px 0 #818cf8; }
+            .ce-card.copy-drop.drop-before { box-shadow:inset 0 3px 0 #4ade80; }
+            .ce-card.copy-drop.drop-after { box-shadow:inset 0 -3px 0 #4ade80; }
             .ce-card-head { display:flex;align-items:center;gap:7px;padding:8px; }
             .ce-drag-handle { width:20px;height:24px;padding:0;border:0;background:transparent;color:#64748b;cursor:grab;font:700 14px/1 system-ui;letter-spacing:-2px; }
             .ce-drag-handle:hover:not(:disabled), .ce-drag-handle:focus-visible { color:#c7d2fe;outline:none; }
@@ -989,7 +998,12 @@ export class ComponentEditor {
     _handleTemplateDragOver(event) {
         if (this.readOnly || !this._hasTemplateDrag(event.dataTransfer)) return;
         event.preventDefault();
-        if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+        const source = componentDragPayload(event.dataTransfer);
+        if (event.dataTransfer) {
+            event.dataTransfer.dropEffect = sameComponentTarget(source?.target, this.target)
+                ? 'move'
+                : 'copy';
+        }
         this.root?.classList?.add?.('template-drop-ready');
     }
 
@@ -1004,10 +1018,33 @@ export class ComponentEditor {
         event.stopPropagation();
         this.root?.classList?.remove?.('template-drop-ready');
 
+        const source = componentDragPayload(event.dataTransfer);
+        if (sameComponentTarget(source?.target, this.target)) {
+            const components = this._components();
+            const last = components.at(-1);
+            if (!source?.componentId || !last?.id || source.componentId === last.id) return;
+            void this._mutate(
+                (expectedRevision) => this._api().moveComponent(
+                    this.target,
+                    source.componentId,
+                    { afterId: last.id },
+                    expectedRevision ? { expectedRevision } : {}
+                ),
+                'Component order updated'
+            );
+            return;
+        }
+
+        this._pasteTransferredComponent(event.dataTransfer, { source });
+    }
+
+    _pasteTransferredComponent(dataTransfer, { index = null, source = null } = {}) {
+        if (this.readOnly) return false;
+
         let payload;
         try {
             payload = parseComponentClipboardPayload(
-                event.dataTransfer?.getData?.(COMPONENT_TEMPLATE_DRAG_MIME)
+                dataTransfer?.getData?.(COMPONENT_TEMPLATE_DRAG_MIME)
             );
             const definition = this._definitions(null).find((candidate) =>
                 candidate.type === payload.component.type);
@@ -1027,20 +1064,24 @@ export class ComponentEditor {
             this.mutationError = error?.message || 'That component cannot be added here.';
             this.grid.modules.get('core.ui')?.api?.showNotification?.(this.mutationError, 3000);
             this.render();
-            return;
+            return false;
         }
 
         const definition = this._definitions(null).find((candidate) =>
             candidate.type === payload.component.type);
         void this._mutate(async (expectedRevision) => {
+            const options = {};
+            if (expectedRevision) options.expectedRevision = expectedRevision;
+            if (Number.isSafeInteger(index)) options.index = index;
             const created = await this._api().pasteComponent(
                 this.target,
                 payload,
-                expectedRevision ? { expectedRevision } : {}
+                options
             );
             if (created?.id) this.expanded.add(created.id);
             return created;
-        }, `Added ${definition?.displayName || humanize(payload.component.type)}`);
+        }, `${source?.target ? 'Copied' : 'Added'} ${definition?.displayName || humanize(payload.component.type)}`);
+        return true;
     }
 
     _buildCard(component, definition, components) {
@@ -1062,15 +1103,15 @@ export class ComponentEditor {
         drag.disabled = !canTarget;
         drag.draggable = canTarget;
         drag.title = stableId
-            ? 'Drag to reorder. Arrow keys also move this component.'
+            ? 'Drag to reorder here or copy into another object or space. Arrow keys also reorder.'
             : 'This preserved record has no unique stable component ID and cannot be reordered.';
-        drag.setAttribute('aria-label', `Reorder ${definition?.displayName || humanize(component.type)}`);
+        drag.setAttribute('aria-label', `Drag ${definition?.displayName || humanize(component.type)}`);
         drag.addEventListener('dragstart', (event) => {
             if (!canTarget) return;
             this._draggedComponentId = component.id;
             card.classList.add('dragging');
             if (event.dataTransfer) {
-                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.effectAllowed = 'copyMove';
                 event.dataTransfer.setData(COMPONENT_DRAG_MIME, component.id);
                 event.dataTransfer.setData(COMPONENT_TARGET_DRAG_MIME, JSON.stringify({
                     componentId: component.id,
@@ -1079,6 +1120,10 @@ export class ComponentEditor {
                         id: String(this.target?.id ?? '')
                     }
                 }));
+                event.dataTransfer.setData(
+                    COMPONENT_TEMPLATE_DRAG_MIME,
+                    JSON.stringify(createComponentClipboardPayload(component))
+                );
                 event.dataTransfer.setData('text/plain', component.id);
             }
         });
@@ -1105,32 +1150,55 @@ export class ComponentEditor {
             );
         });
         card.addEventListener('dragover', (event) => {
-            if (!canTarget || !this._draggedComponentId || this._draggedComponentId === component.id) return;
+            const source = componentDragPayload(event.dataTransfer, this._draggedComponentId);
+            const sameTarget = sameComponentTarget(source?.target, this.target)
+                || (!source?.target && !!this._draggedComponentId);
+            const reorder = canTarget && sameTarget && source?.componentId !== component.id;
+            const copy = canTarget && !sameTarget && this._hasTemplateDrag(event.dataTransfer);
+            if (!reorder && !copy) return;
             event.preventDefault();
-            if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+            event.stopPropagation();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = reorder ? 'move' : 'copy';
             const rect = card.getBoundingClientRect();
             const after = event.clientY >= rect.top + rect.height / 2;
             this._clearDropIndicators();
             card.classList.add(after ? 'drop-after' : 'drop-before');
+            card.classList.toggle('copy-drop', copy);
             card.dataset.dropPosition = after ? 'after' : 'before';
         });
         card.addEventListener('dragleave', (event) => {
             if (event.relatedTarget && card.contains(event.relatedTarget)) return;
-            card.classList.remove('drop-before', 'drop-after');
+            card.classList.remove('drop-before', 'drop-after', 'copy-drop');
             delete card.dataset.dropPosition;
         });
         card.addEventListener('drop', (event) => {
-            const draggedId = this._draggedComponentId
-                || event.dataTransfer?.getData?.(COMPONENT_DRAG_MIME)
-                || event.dataTransfer?.getData?.('text/plain');
-            if (!canTarget || !draggedId || draggedId === component.id) return;
+            const source = componentDragPayload(event.dataTransfer, this._draggedComponentId);
+            if (!canTarget || !source?.componentId) return;
+            const sameTarget = sameComponentTarget(source.target, this.target)
+                || (!source.target && !!this._draggedComponentId);
+            if (sameTarget && source.componentId === component.id) {
+                event.preventDefault();
+                event.stopPropagation();
+                this._clearDragState();
+                return;
+            }
+            if (!sameTarget && !this._hasTemplateDrag(event.dataTransfer)) return;
             event.preventDefault();
+            event.stopPropagation();
             const after = card.dataset.dropPosition === 'after';
+            const anchorIndex = components.findIndex((candidate) => candidate?.id === component.id);
             this._clearDragState();
+            if (!sameTarget) {
+                this._pasteTransferredComponent(event.dataTransfer, {
+                    index: Math.max(0, anchorIndex + (after ? 1 : 0)),
+                    source
+                });
+                return;
+            }
             void this._mutate(
                 (expectedRevision) => this._api().moveComponent(
                     this.target,
-                    draggedId,
+                    source.componentId,
                     after ? { afterId: component.id } : { beforeId: component.id },
                     expectedRevision ? { expectedRevision } : {}
                 ),
@@ -1348,7 +1416,7 @@ export class ComponentEditor {
 
     _clearDropIndicators() {
         for (const card of this.root?.querySelectorAll?.('.ce-card') || []) {
-            card.classList.remove('drop-before', 'drop-after');
+            card.classList.remove('drop-before', 'drop-after', 'copy-drop');
             delete card.dataset.dropPosition;
         }
     }
@@ -1356,7 +1424,7 @@ export class ComponentEditor {
     _clearDragState() {
         this._draggedComponentId = null;
         for (const card of this.root?.querySelectorAll?.('.ce-card') || []) {
-            card.classList.remove('dragging', 'drop-before', 'drop-after');
+            card.classList.remove('dragging', 'drop-before', 'drop-after', 'copy-drop');
             delete card.dataset.dropPosition;
         }
     }

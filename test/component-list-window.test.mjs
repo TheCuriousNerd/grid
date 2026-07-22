@@ -17,7 +17,28 @@ class FakeElement {
         this.parentNode = null;
         this.listeners = new Map();
         this.attributes = new Map();
+        this.dataset = {};
         this.className = '';
+        this.classList = {
+            add: (...names) => {
+                const tokens = new Set(this.className.split(/\s+/).filter(Boolean));
+                for (const name of names) tokens.add(name);
+                this.className = [...tokens].join(' ');
+            },
+            remove: (...names) => {
+                const removed = new Set(names);
+                this.className = this.className.split(/\s+/)
+                    .filter((name) => name && !removed.has(name)).join(' ');
+            },
+            toggle: (name, force) => {
+                const tokens = new Set(this.className.split(/\s+/).filter(Boolean));
+                const enabled = force === undefined ? !tokens.has(name) : !!force;
+                if (enabled) tokens.add(name);
+                else tokens.delete(name);
+                this.className = [...tokens].join(' ');
+                return enabled;
+            }
+        };
         this.textContent = '';
         this.value = '';
         this.disabled = false;
@@ -86,6 +107,10 @@ class FakeElement {
     querySelector(selector) {
         return this.querySelectorAll(selector)[0] || null;
     }
+
+    getBoundingClientRect() {
+        return { top: 0, height: 40 };
+    }
 }
 
 function installMinimalDOM(t) {
@@ -117,7 +142,7 @@ function definition(overrides = {}) {
     };
 }
 
-function gridWithComponents(api = {}) {
+function gridWithComponents(api = {}, moduleRows = []) {
     const notifications = [];
     const components = { api };
     const ui = {
@@ -137,6 +162,9 @@ function gridWithComponents(api = {}) {
                     if (id === 'core.components') return components;
                     if (id === 'core.ui') return ui;
                     return null;
+                },
+                list() {
+                    return moduleRows;
                 },
                 on() {},
                 off() {},
@@ -163,7 +191,11 @@ test('component-list drafts reset on reopen unless temporary values are locked',
         properties: { ...draft.properties, speed: 9 }
     });
     assert.equal(list._draftFor(motion).properties.speed, 9);
-    assert.deepEqual(list.captureState(), { locked: false, drafts: [] });
+    assert.deepEqual(list.captureState(), {
+        locked: false,
+        activeTab: 'built-in',
+        drafts: []
+    });
 
     list.open();
     assert.equal(list._draftFor(motion).properties.speed, 2);
@@ -182,6 +214,43 @@ test('component-list drafts reset on reopen unless temporary values are locked',
 
     restored.resetAll();
     assert.equal(restored._draftFor(motion).properties.speed, 2);
+});
+
+test('component-list separates built-ins from external modules and nests external categories', (t) => {
+    installMinimalDOM(t);
+    const registry = new ComponentRegistry();
+    registry.register(definition({
+        type: 'core:motion',
+        displayName: 'Core Motion'
+    }), { owner: 'core.components' });
+    registry.register(definition({
+        type: 'ext.ai-dev:launcher',
+        displayName: 'AI Dev Launcher',
+        category: 'Development'
+    }), { owner: 'ext.ai-dev' });
+    const { grid } = gridWithComponents({}, [{
+        id: 'ext.ai-dev',
+        manifest: { name: 'AI Dev' }
+    }]);
+    const list = new ComponentListWindow(grid, () => registry);
+    const root = list._buildContent();
+    const tabs = root.querySelectorAll('.cl-tab');
+
+    assert.deepEqual(tabs.map((tab) => tab.textContent), [
+        'Built-in (1)', 'External (1)'
+    ]);
+    assert.equal(root.querySelectorAll('.cl-card')[0].dataset.componentType, 'core:motion');
+
+    tabs[1].click();
+    assert.equal(list.activeTab, 'external');
+    assert.deepEqual(root.querySelectorAll('.cl-module-title').map((heading) =>
+        heading.textContent), ['AI Dev']);
+    assert.deepEqual(root.querySelectorAll('h3').map((heading) => heading.textContent), [
+        'Development'
+    ]);
+    assert.equal(root.querySelectorAll('.cl-card')[0].dataset.componentType,
+        'ext.ai-dev:launcher');
+    assert.equal(list.captureState().activeTab, 'external');
 });
 
 test('locked drafts are discarded when a different owner replaces the definition', () => {
@@ -341,6 +410,54 @@ test('dropping a configured draft uses the normal paste boundary for a compatibl
         options: { expectedRevision: 'revision-1' }
     });
     assert.equal(editor.expanded.has('attached-component-id'), true);
+});
+
+test('cross-editor component drops copy at the indicated destination position', async () => {
+    const motion = definition();
+    const copied = {
+        id: 'source-component',
+        type: motion.type,
+        version: 1,
+        enabled: true,
+        properties: { speed: 6, axis: 'z' }
+    };
+    let pasteCall = null;
+    const { grid } = gridWithComponents({
+        listDefinitions: () => [motion],
+        getComponents: () => [],
+        async pasteComponent(target, payload, options) {
+            pasteCall = { target, payload, options };
+            return { ...payload.component, id: 'copied-component' };
+        }
+    });
+    const editor = new ComponentEditor(grid, {
+        target: { kind: 'space', id: 'destination-space' },
+        targetKind: 'space'
+    });
+    motion.targets = ['object', 'space'];
+    editor.root = { classList: { remove() {} } };
+    editor.render = () => {};
+    let mutationPromise = null;
+    editor._mutate = (operation) => {
+        mutationPromise = operation('destination-revision');
+        return mutationPromise;
+    };
+    const serialized = JSON.stringify(createComponentClipboardPayload(copied));
+
+    assert.equal(editor._pasteTransferredComponent({
+        getData: (type) => type === COMPONENT_TEMPLATE_DRAG_MIME ? serialized : ''
+    }, {
+        index: 2,
+        source: { componentId: copied.id, target: { kind: 'object', id: 'source-object' } }
+    }), true);
+    await mutationPromise;
+
+    assert.deepEqual(pasteCall, {
+        target: { kind: 'space', id: 'destination-space' },
+        payload: createComponentClipboardPayload(copied),
+        options: { expectedRevision: 'destination-revision', index: 2 }
+    });
+    assert.equal(editor.expanded.has('copied-component'), true);
 });
 
 test('dropping a draft rejects incompatible targets before mutation', () => {
