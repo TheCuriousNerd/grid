@@ -292,6 +292,13 @@ export function expandPrefabGraph(rootDefinition, getDefinition, {
         }
         const nextStack = [...stack, definition.id];
         const effective = resolveEffective(definition, nextStack);
+        if (!mountPath.length) {
+            if (effective.spawnDefaults) {
+                result.spawnDefaults = clonePrefabValue(effective.spawnDefaults);
+            } else {
+                delete result.spawnDefaults;
+            }
+        }
         applyPrefabNodePatches(effective.nodes, mountOverrides);
         result.sourceRevisions[definition.id] = normalizePrefabRevision(effective.revision, 1);
         if (!result.dependencyPath.includes(definition.id)) result.dependencyPath.push(definition.id);
