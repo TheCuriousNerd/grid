@@ -73,6 +73,36 @@ test('chat tabs normalize layer, party, and whisper targets and persist unique t
     assert.equal(persisted.get('chatWindow:v1').tabs.length, 3);
 });
 
+test('chat toggle is hidden only while the chat window is on the desktop', () => {
+    const windows = new Set();
+    const panel = new ChatPanel({
+        modules: {
+            get: (id) => id === 'core.ui' ? { windowManager: { windows } } : null
+        }
+    });
+    const badge = { hidden: false, textContent: '' };
+    panel.toggleButton = {
+        hidden: false,
+        querySelector: () => badge
+    };
+    const chatWindow = { kind: 'chat', entityId: null };
+
+    panel._syncToggle();
+    assert.equal(panel.toggleButton.hidden, false);
+
+    windows.add(chatWindow);
+    panel._syncToggle();
+    assert.equal(panel.toggleButton.hidden, true);
+
+    chatWindow.entityId = 'chat-anchor';
+    panel._syncToggle();
+    assert.equal(panel.toggleButton.hidden, false);
+
+    windows.delete(chatWindow);
+    panel._syncToggle();
+    assert.equal(panel.toggleButton.hidden, false);
+});
+
 test('crypto signatures verify the original envelope and reject tampering', async () => {
     const cryptoManager = new CryptoManager({ modules: { get: () => null } });
     await cryptoManager.generateKeyPair();
