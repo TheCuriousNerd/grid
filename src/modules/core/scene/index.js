@@ -944,15 +944,12 @@ export function normalizeThirdPersonPositionOffset(
     };
 }
 
-export function normalizeProfileThirdPersonPositionOffset(
-    value,
-    { isGuest = false } = {}
-) {
+export function normalizeProfileThirdPersonPositionOffset(value) {
     const normalized = normalizeThirdPersonPositionOffset(value);
-    // Guest profiles created while the avatar camera used the name/body root
-    // inherited Y=1.7 as an implicit default. Move only that legacy default to
-    // the new disc-centered zero while preserving X/Z and authored values.
-    if (isGuest && normalized.y === DEFAULT_WALK_EYE_HEIGHT) {
+    // Profiles created before the camera-origin offset semantics inherited
+    // Y=1.7 as an implicit default. Reinterpret that legacy value as zero while
+    // preserving independently authored X/Z offsets.
+    if (normalized.y === DEFAULT_WALK_EYE_HEIGHT) {
         return { ...normalized, y: 0 };
     }
     return normalized;
@@ -1226,19 +1223,16 @@ export default {
         const normalizedThirdPersonPosition = normalizeThirdPersonPositionOffset(
             thirdPersonPositionSource
         );
-        const isGuestProfile = this.grid.profileManager?.getSession?.()?.isGuest === true;
         this.thirdPersonPositionOffset = normalizeProfileThirdPersonPositionOffset(
-            thirdPersonPositionSource,
-            { isGuest: isGuestProfile }
+            thirdPersonPositionSource
         );
-        if (isGuestProfile
-            && normalizedThirdPersonPosition.y !== this.thirdPersonPositionOffset.y) {
+        if (normalizedThirdPersonPosition.y !== this.thirdPersonPositionOffset.y) {
             try {
                 await storageApi?.setUserSetting?.(
                     'thirdPersonPositionOffset',
                     { ...this.thirdPersonPositionOffset }
                 );
-            } catch { /* retry the legacy guest migration on the next load */ }
+            } catch { /* retry the legacy offset migration on the next load */ }
         }
         this.thirdPersonRotationOffset = normalizeThirdPersonRotationOffset(
             previousState?.thirdPersonRotationOffset
@@ -2290,19 +2284,21 @@ export default {
         // Orbit the side/distance offset with the full view rotation so pitch
         // moves the camera over/under the avatar instead of rotating in place.
         // The explicit Y offset remains world-up and is measured from the
-        // stable disc center, so X=0/Y=0 is the natural centered default.
+        // active first-person origin. Fly Mode uses the disc center and Walk
+        // Mode uses eye height, so zooming never adds a vertical handoff.
+        const cameraOriginHeight = getFirstPersonCameraHeight(this.walkMode);
         const cameraOffset = (this._thirdPersonCameraOffset || new THREE.Vector3())
             .set(offset.x, 0, offset.z)
             .applyQuaternion(this.thirdPersonPlayerQuaternion);
-        cameraOffset.y += AVATAR_DISC_CENTER_HEIGHT + offset.y;
+        cameraOffset.y += cameraOriginHeight + offset.y;
 
         // Presence, movement, and physics retain the grounded body root, while
-        // the camera looks around the disc's stable center above it. Never read
-        // discGroup.position here: its cosmetic hover bob must not make the
-        // camera bob with it.
+        // the camera looks around the mode's stable viewing origin above it.
+        // Never read discGroup.position here: its cosmetic hover bob must not
+        // make the camera bob with it.
         const orbitTarget = (this._thirdPersonOrbitTarget || new THREE.Vector3())
             .copy(this.thirdPersonPlayerPosition);
-        orbitTarget.y += AVATAR_DISC_CENTER_HEIGHT;
+        orbitTarget.y += cameraOriginHeight;
         const thirdPersonCameraPosition = (
             this._thirdPersonCameraPosition || new THREE.Vector3()
         ).copy(this.thirdPersonPlayerPosition).add(cameraOffset);
@@ -2316,7 +2312,7 @@ export default {
             const firstPersonOffset = (this._thirdPersonFirstPersonOffset
                 || new THREE.Vector3()).set(
                 0,
-                getFirstPersonCameraHeight(this.walkMode),
+                cameraOriginHeight,
                 0
             );
             cameraOffset.lerp(firstPersonOffset, 1 - thirdPersonBlend);
@@ -2398,11 +2394,15 @@ export default {
         const targetMode = transition.mode;
         this._cameraModeTransition = null;
         if (targetMode === 'first') {
+            // Exit while the last rendered transition quaternion is still on
+            // the camera. Persisting Z=0 first would briefly sync a
+            // zero-length look-at rig and could replace the user's facing
+            // direction when look input cleared the handoff quaternion.
+            this.api.setCameraMode('first');
             // Zero is a valid stored distance. It gives the reverse wheel
             // gesture a continuous first-person origin when it pulls back
             // into third person again.
             this.api.setThirdPersonPositionOffset({ z: 0 });
-            this.api.setCameraMode('first');
         } else {
             this._syncThirdPersonCamera();
         }

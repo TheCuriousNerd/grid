@@ -296,8 +296,9 @@ const BUILT_IN_HELP_PAGES = [
                     and forward marker, 76% detail, and 34% motion. Switch first-
                     or third-person camera;
                     tune third-person position/rotation offsets; toggle Walk/Fly Mode; and adjust the camera
-                    field of view. Third-person X/Y position offsets are measured from the disc center and
-                    reset to 0. Disc changes are part of your public presence, so other people in the space
+                    field of view. Third-person X/Y position offsets are measured from the active viewing
+                    origin (disc center in Fly Mode, eye height in Walk Mode) and reset to 0. Disc changes are
+                    part of your public presence, so other people in the space
                     see the same design.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
                     uninstall external modules. Drag a module row into the world to make a module chip, and drag the
