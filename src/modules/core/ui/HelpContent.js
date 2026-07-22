@@ -142,8 +142,9 @@ const BUILT_IN_HELP_PAGES = [
                     Press <kbd>C</kbd> for your profile, avatar, camera, modules, and local data.</li>
                 <li><strong>Explore spaces</strong> — press <kbd>M</kbd> to open the Space Map and hop between
                     your layers or visit the public Plaza.</li>
-                <li><strong>Spawn something</strong> — right-click empty ground for cubes, spheres, pyramids,
-                    folders, and clipboard paste. Press <kbd>O</kbd> to inspect everything already in the space.</li>
+                <li><strong>Go somewhere or spawn something</strong> — right-click empty ground to teleport there,
+                    or create cubes, spheres, pyramids, folders, and clipboard content. Press <kbd>O</kbd> to inspect
+                    everything already in the space.</li>
                 <li><strong>Bring in files</strong> — drag files or folders from your computer straight into
                     the 3D space, or press <kbd>I</kbd> to reuse a file from Inventory → Local Files.</li>
             </ul>
@@ -375,8 +376,9 @@ const BUILT_IN_HELP_PAGES = [
             <p>Everything placed in a space — cubes, files, folders, avatars, placed windows — is an
             <strong>entity</strong> with a position, rotation, and scale.</p>
             <h3>Spawning</h3>
-            <p>Right-click empty ground to spawn a cube, sphere, pyramid, or folder. You can also paste text
-            or an image from the system clipboard directly into the world from that menu.</p>
+            <p>Right-click empty ground and choose <strong>Go To</strong> to teleport to that location while keeping
+            your current height and view direction. The same menu can spawn a cube, sphere, pyramid, or folder, or
+            paste text or an image from the system clipboard directly into the world.</p>
             <h3>Objects menu (<kbd>O</kbd>)</h3>
             <p>Opens a hierarchy of entities in the current space. Search by name, type, id, owner, tag, or
             file metadata; use <code>file:pdf</code>, <code>mime:image</code>, <code>ext:glb</code>,
