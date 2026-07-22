@@ -1649,6 +1649,201 @@ test('placed window DOM follows authored visibility and active-layer membership'
         'per-frame layer reconciliation does not reveal the placeholder');
 });
 
+test('placed windows are clipped by scene geometry and stop intercepting input when hidden', (t) => {
+    const { grid, manager } = createHarness(t);
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 100);
+    camera.position.set(0, 0, 5);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    const scene = new THREE.Scene();
+    const occluderMaterial = new THREE.MeshBasicMaterial();
+    const occluderGeometry = new THREE.BoxGeometry(0.8, 2, 0.5);
+    const occluder = new THREE.Mesh(occluderGeometry, occluderMaterial);
+    occluder.position.set(0.6, 0, 2);
+    scene.add(occluder);
+    const entity = {
+        id: 'depth-tested-window',
+        data: { width: 260, height: 180, visible: true },
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    const canvas = { addEventListener() {}, removeEventListener() {} };
+    grid.modules.get = (id) => {
+        if (id === 'core.scene') return { scene, camera, renderer: { domElement: canvas } };
+        if (id === 'core.entities') {
+            return { api: { get: (entityId) => entityId === entity.id ? entity : null } };
+        }
+        if (id === 'core.spaces') return { api: { getActiveEntityIds: () => null } };
+        return null;
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= new THREE.Scene();
+        manager.cssRenderer ||= { render() {}, domElement: { remove() {} } };
+    };
+    const win = manager.create({ title: 'Depth tested' });
+    manager._attachTo3D(win, entity);
+
+    manager.onUpdate(0.1);
+    assert.equal(win.el.style.visibility, '');
+    assert.match(win.el.style.clipPath, /^path\(/,
+        'a partial foreground object clips the corresponding DOM cells');
+    assert.equal(win.el.style.maskImage, '',
+        'the interaction-aware clip is also the sole visual mask');
+    assert.ok(win.placedWindowOcclusion.mask.some(Boolean));
+    assert.ok(win.placedWindowOcclusion.mask.some((occluded) => !occluded));
+    assert.equal(win.el.style.pointerEvents, 'auto');
+
+    occluder.geometry.dispose();
+    occluder.geometry = new THREE.BoxGeometry(10, 10, 0.5);
+    manager.onUpdate(0.1);
+    assert.equal(win.el.style.visibility, 'hidden');
+    assert.equal(win.el.style.pointerEvents, 'none',
+        'a fully hidden window cannot steal input from the foreground object');
+
+    occluderMaterial.transparent = true;
+    occluderMaterial.opacity = 0;
+    manager.onUpdate(0.1);
+    assert.equal(win.el.style.visibility, '');
+    assert.equal(win.el.style.clipPath, '');
+    assert.equal(win.el.style.maskImage, '');
+    assert.equal(win.el.style.pointerEvents, 'auto');
+
+    t.after(() => {
+        occluder.geometry.dispose();
+        occluderMaterial.dispose();
+    });
+});
+
+test('placed-window occlusion respects face materials and transformed cutout alpha', (t) => {
+    const { manager } = createHarness(t);
+    const texture = new THREE.DataTexture(
+        new Uint8Array([
+            255, 255, 255, 0,
+            255, 255, 255, 255
+        ]),
+        2,
+        1,
+        THREE.RGBAFormat,
+        THREE.UnsignedByteType
+    );
+    texture.flipY = false;
+    texture.needsUpdate = true;
+    const alphaMap = new THREE.DataTexture(
+        new Uint8Array([
+            255, 0, 255, 255,
+            255, 255, 255, 255
+        ]),
+        2,
+        1,
+        THREE.RGBAFormat,
+        THREE.UnsignedByteType
+    );
+    alphaMap.flipY = false;
+    alphaMap.needsUpdate = true;
+    const opaqueMaterial = new THREE.MeshBasicMaterial();
+    const cutoutMaterial = new THREE.MeshBasicMaterial({
+        map: texture,
+        transparent: true,
+        alphaTest: 0.001
+    });
+    const geometry = new THREE.PlaneGeometry();
+    const mesh = new THREE.Mesh(geometry, [opaqueMaterial, cutoutMaterial]);
+    const hit = {
+        object: mesh,
+        face: { materialIndex: 1 },
+        uv: new THREE.Vector2(0.25, 0.5)
+    };
+
+    assert.equal(manager._isPlacedWindowOccludingHit(hit), false,
+        'the transparent texel on the hit face leaves the window visible');
+    hit.uv.x = 0.75;
+    assert.equal(manager._isPlacedWindowOccludingHit(hit), true,
+        'an opaque color-map texel still occludes');
+
+    hit.uv.x = 0.25;
+    texture.offset.x = 0.5;
+    assert.equal(manager._isPlacedWindowOccludingHit(hit), true,
+        'the color-map UV transform is applied before sampling');
+
+    texture.offset.x = 0;
+    cutoutMaterial.map = null;
+    cutoutMaterial.alphaMap = alphaMap;
+    assert.equal(manager._isPlacedWindowOccludingHit(hit), false,
+        'Three alpha-map green-channel transparency participates in occlusion');
+    hit.uv.x = 0.75;
+    assert.equal(manager._isPlacedWindowOccludingHit(hit), true,
+        'an opaque alpha-map green channel still occludes');
+    hit.uv.x = 0.25;
+    alphaMap.offset.x = 0.5;
+    assert.equal(manager._isPlacedWindowOccludingHit(hit), true,
+        'the alpha map applies its own UV transform');
+
+    t.after(() => {
+        geometry.dispose();
+        opaqueMaterial.dispose();
+        cutoutMaterial.dispose();
+        texture.dispose();
+        alphaMap.dispose();
+    });
+});
+
+test('placed-window plane hit testing stays stable inside the camera near plane and edge-on', (t) => {
+    const { grid, manager } = createHarness(t);
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 100);
+    camera.position.set(0, 0, 0.05);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    const canvas = {
+        addEventListener() {},
+        removeEventListener() {},
+        getBoundingClientRect() {
+            return { left: 0, top: 0, width: 1280, height: 720 };
+        }
+    };
+    const entity = {
+        id: 'fallback-window',
+        data: { width: 260, height: 180, visible: true },
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    grid.modules.get = (id) => {
+        if (id === 'core.scene') {
+            return { scene: new THREE.Scene(), camera, renderer: { domElement: canvas } };
+        }
+        if (id === 'core.entities') {
+            return { api: { get: (entityId) => entityId === entity.id ? entity : null } };
+        }
+        if (id === 'core.spaces') return { api: { getActiveEntityIds: () => null } };
+        return null;
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= new THREE.Scene();
+        manager.cssRenderer ||= { render() {}, domElement: { remove() {} } };
+    };
+    const win = manager.create({ title: 'Fallback target' });
+    manager._attachTo3D(win, entity);
+    manager.onUpdate(0.1);
+
+    const closeHit = manager._hitTestPlacedWindowAtScreen(640, 360);
+    assert.equal(closeHit?.win, win,
+        'the interaction ray does not inherit the render camera near clipping plane');
+    assert.ok(Math.abs(closeHit.localX - 130) < 1e-6);
+    assert.ok(Math.abs(closeHit.localY - 90) < 1e-6);
+
+    camera.position.set(0, 0, 5);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    entity.rotation.y = THREE.MathUtils.degToRad(82);
+    manager.onUpdate(0.1);
+    const edgeHit = manager._hitTestPlacedWindowAtScreen(640, 360);
+    assert.equal(edgeHit?.win, win,
+        'world-plane math remains precise when transformed DOM hit testing is grazing-angle fragile');
+});
+
 test('closing a window during async placement removes the late anchor', async (t) => {
     const { grid, manager } = createHarness(t);
     const win = manager.create({
@@ -1723,6 +1918,36 @@ test('managed window disposal hooks run exactly once on terminal teardown', (t) 
     });
     manager.destroy();
     assert.equal(destroyed, 1);
+});
+
+test('managed windows notify producers when moving between desktop and world', (t) => {
+    const { manager } = createHarness(t);
+    const placements = [];
+    const win = manager.create({
+        title: 'Chat',
+        onPlacementChange: (placement, handle) => {
+            placements.push([placement, handle === win]);
+        }
+    });
+    const entity = {
+        id: 'chat-anchor',
+        data: {},
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    manager._ensureCss3d = () => {
+        manager.cssScene ||= { add() {}, remove() {} };
+    };
+
+    manager._attachTo3D(win, entity);
+    manager._restoreTo2D(win);
+
+    assert.deepEqual(placements, [
+        ['world', true],
+        ['desktop', true]
+    ]);
 });
 
 test('closing Space Map disposes its active component editor', (t) => {
