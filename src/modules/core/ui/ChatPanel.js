@@ -211,6 +211,22 @@ export class ChatPanel {
         if (target) this._openTab(target, { activate: true });
         this._ensureDefaultTab();
         const existing = this._findWindow();
+        if (existing?.entityId) {
+            // The launcher is visible while chat lives in the world. Make it
+            // useful by retracting that singleton surface back to the desktop
+            // instead of focusing a composer that may be off-camera.
+            const restoring = existing.toggle3D();
+            if (this.toggleButton) this.toggleButton.hidden = true;
+            void Promise.resolve(restoring).finally(() => {
+                const desktop = this._findWindow();
+                if (desktop && !desktop.entityId) {
+                    desktop.activate();
+                    this._focusComposer();
+                }
+                this._syncToggle();
+            });
+            return existing;
+        }
         if (existing) {
             existing.activate();
             this._focusComposer();
