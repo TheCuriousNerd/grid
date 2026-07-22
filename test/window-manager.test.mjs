@@ -1733,6 +1733,140 @@ test('placed windows are clipped by scene geometry and stop intercepting input w
     });
 });
 
+test('placed-window GPU depth sampling keeps fine masks off the triangle raycast path', (t) => {
+    const { manager } = createHarness(t);
+    const camera = new THREE.PerspectiveCamera(75, 4 / 3, 0.1, 100);
+    camera.position.set(0, 0, 5);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    camera.updateProjectionMatrix();
+    const scene = new THREE.Scene();
+    const geometry = new THREE.TorusGeometry(0.8, 0.2, 8, 16);
+    const material = new THREE.MeshBasicMaterial();
+    const occluder = new THREE.Mesh(geometry, material);
+    occluder.position.z = 2;
+    scene.add(occluder);
+    const helperGeometry = new THREE.BoxGeometry(1, 1, 1);
+    const helperMaterial = new THREE.MeshBasicMaterial();
+    const selectionHelper = new THREE.Mesh(helperGeometry, helperMaterial);
+    selectionHelper.type = 'SelectionBoxHelper';
+    selectionHelper.userData.selectionEntityId = 'selected';
+    scene.add(selectionHelper);
+    scene.updateMatrixWorld(true);
+
+    let currentTarget = null;
+    let clearAlpha = 1;
+    const clearColor = new THREE.Color(0x123456);
+    let renderedMaterial = null;
+    const renderer = {
+        domElement: { clientWidth: 160, clientHeight: 120 },
+        autoClear: false,
+        xr: { enabled: true },
+        shadowMap: { autoUpdate: true },
+        getRenderTarget: () => currentTarget,
+        setRenderTarget: (target) => { currentTarget = target; },
+        getClearAlpha: () => clearAlpha,
+        getClearColor: (target) => target.copy(clearColor),
+        setClearColor(value, alpha) {
+            clearColor.set(value);
+            clearAlpha = alpha;
+        },
+        getScissorTest: () => true,
+        setScissorTest() {},
+        getViewport: (target) => target.set(0, 0, 160, 120),
+        setViewport() {},
+        getScissor: (target) => target.set(0, 0, 160, 120),
+        setScissor() {},
+        clear() {},
+        render() {
+            renderedMaterial = occluder.material;
+        },
+        readRenderTargetPixels(target, x, y, width, height, pixels) {
+            assert.equal(target, currentTarget);
+            for (let index = 0; index < width * height; index++) {
+                pixels[index * 4] = 0;
+                pixels[index * 4 + 1] = 0;
+                pixels[index * 4 + 2] = 0;
+                pixels[index * 4 + 3] = 128;
+            }
+        }
+    };
+
+    manager._collectPlacedWindowOcclusionCandidates(scene, camera);
+    assert.deepEqual(manager.placedWindowOcclusionCandidates, [occluder],
+        'selection-helper meshes stay out of the depth silhouette');
+    assert.equal(manager._renderPlacedWindowOcclusionDepth(scene, camera, renderer), true);
+    assert.equal(renderedMaterial.isMeshDepthMaterial, true);
+    assert.equal(occluder.material, material,
+        'the scene material is restored after the private depth pass');
+    assert.equal(renderer.autoClear, false);
+    assert.equal(renderer.xr.enabled, true);
+    assert.equal(renderer.shadowMap.autoUpdate, true);
+
+    manager.cssScene = { remove() {} };
+    const win = manager.create({ title: 'GPU depth window' });
+    win.cssObj = {
+        matrixWorld: new THREE.Matrix4().makeScale(
+            WINDOW_WORLD_SCALE,
+            WINDOW_WORLD_SCALE,
+            WINDOW_WORLD_SCALE
+        )
+    };
+    const entity = { data: { width: 96, height: 72 } };
+    let raycasts = 0;
+    manager._raycastPlacedWindowOcclusion = () => {
+        raycasts++;
+        return false;
+    };
+    manager._syncPlacedWindowOcclusion(win, entity, camera);
+    assert.equal(raycasts, 0);
+    assert.ok(win.placedWindowOcclusion.mask.every(Boolean));
+    assert.equal(win.el.style.visibility, 'hidden');
+    assert.equal(win.el.style.pointerEvents, 'none');
+
+    t.after(() => {
+        geometry.dispose();
+        material.dispose();
+        helperGeometry.dispose();
+        helperMaterial.dispose();
+    });
+});
+
+test('placed-window depth materials preserve translucent cutout thresholds', (t) => {
+    const { manager } = createHarness(t);
+    const texture = new THREE.DataTexture(
+        new Uint8Array([255, 255, 255, 255]),
+        1,
+        1,
+        THREE.RGBAFormat
+    );
+    texture.needsUpdate = true;
+    const transparent = new THREE.MeshBasicMaterial({
+        map: texture,
+        transparent: true,
+        opacity: 0.5
+    });
+    const depth = manager._getPlacedWindowDepthMaterial(transparent);
+    assert.equal(depth.map, texture);
+    assert.equal(depth.alphaTest, 0.02,
+        'the packed-depth shader folds source opacity into its alpha threshold');
+
+    transparent.opacity = 0;
+    assert.equal(manager._getPlacedWindowDepthMaterial(transparent).visible, false);
+
+    const opaque = new THREE.MeshBasicMaterial({ map: texture });
+    const opaqueDepth = manager._getPlacedWindowDepthMaterial(opaque);
+    assert.equal(opaqueDepth.map, null,
+        'opaque materials do not accidentally inherit texture alpha');
+    assert.equal(opaqueDepth.alphaTest, 0);
+
+    t.after(() => {
+        transparent.dispose();
+        opaque.dispose();
+        texture.dispose();
+    });
+});
+
 test('placed-window occlusion respects face materials and transformed cutout alpha', (t) => {
     const { manager } = createHarness(t);
     const texture = new THREE.DataTexture(
