@@ -31,6 +31,7 @@ import { SpaceManager } from '../src/modules/core/spaces/SpaceManager.js';
 import { FileEntity } from '../src/modules/core/files/entities/FileEntity.js';
 import {
     COMPONENT_DRAG_MIME,
+    COMPONENT_TEMPLATE_DRAG_MIME,
     COMPONENT_TARGET_DRAG_MIME,
     ComponentEditor,
     consumeTrustedComponentEditorAction,
@@ -1738,6 +1739,10 @@ test('component reorder controls require stable IDs and retain keyboard focus', 
         componentId: 'first-trigger',
         target: { kind: 'object', id: 'component-host' }
     });
+    assert.deepEqual(
+        JSON.parse(dragData.get(COMPONENT_TEMPLATE_DRAG_MIME)).component,
+        components[0]
+    );
     handles[0].dispatch('dragend');
 
     handles[1].dispatch('keydown', { key: 'ArrowUp' });
