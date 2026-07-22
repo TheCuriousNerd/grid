@@ -1,3 +1,16 @@
+const PARTY_CHAT_CACHE_KEY = 'partyChat:v1';
+const MAX_PARTY_THREADS = 20;
+const MAX_PARTY_MESSAGES = 500;
+const MAX_PARTY_MEMBERS = 64;
+const PARTY_EVENT = Object.freeze({
+    invite: 'party:invite',
+    response: 'party:response',
+    update: 'party:update',
+    memberJoined: 'party:member-joined',
+    controls: 'party:controls',
+    chat: 'party-chat'
+});
+
 export class PartyManager {
     // Live module lookups (never cached): hot-swapped modules are always current.
     get network() { return this.grid.modules.get('core.network'); }
@@ -7,6 +20,7 @@ export class PartyManager {
     get presence() { return this.grid.modules.get('core.presence'); }
     get spaces() { return this.grid.modules.get('core.spaces'); }
     get storage() { return this.grid.modules.get('core.storage'); }
+    get crypto() { return this.grid.modules.get('core.crypto'); }
 
     constructor(grid) {
         this.grid = grid;
@@ -14,12 +28,17 @@ export class PartyManager {
         this.party = null; // { id, leader, members: Map<publicKey, Member>, permissions, controls, voice }
         this.pendingInvites = new Map();
         this.eventListeners = new Map();
+        this.partyMessages = new Map(); // party id -> signed messages[]
         this.friends = [];
 
         this._renderTimer = null;
 
-        this._onNetworkMessage = this._onNetworkMessage.bind(this);
-        this._onNetworkBroadcast = this._onNetworkBroadcast.bind(this);
+        this._onPartyInvite = this._onPartyInvite.bind(this);
+        this._onPartyResponse = this._onPartyResponse.bind(this);
+        this._onPartyUpdate = this._onPartyUpdate.bind(this);
+        this._onPartyMemberJoined = this._onPartyMemberJoined.bind(this);
+        this._onPartyControls = this._onPartyControls.bind(this);
+        this._onPartyChat = this._onPartyChat.bind(this);
         this._onPresenceUpdate = this._onPresenceUpdate.bind(this);
     }
 
@@ -30,6 +49,9 @@ export class PartyManager {
             this.party = previous.party;
             this.pendingInvites = previous.pendingInvites;
             this.eventListeners = previous.eventListeners;
+            this.partyMessages = previous.partyMessages || new Map();
+        } else {
+            await this._loadPartyMessages();
         }
 
         await this._loadFriends();
@@ -42,6 +64,7 @@ export class PartyManager {
             party: this.party,
             pendingInvites: this.pendingInvites,
             eventListeners: this.eventListeners,
+            partyMessages: this.partyMessages,
         };
     }
 
@@ -51,8 +74,12 @@ export class PartyManager {
             this._renderTimer = null;
         }
         if (this.network?.api?.off) {
-            this.network.api.off('message', this._onNetworkMessage);
-            this.network.api.off('broadcast', this._onNetworkBroadcast);
+            this.network.api.off(PARTY_EVENT.invite, this._onPartyInvite);
+            this.network.api.off(PARTY_EVENT.response, this._onPartyResponse);
+            this.network.api.off(PARTY_EVENT.update, this._onPartyUpdate);
+            this.network.api.off(PARTY_EVENT.memberJoined, this._onPartyMemberJoined);
+            this.network.api.off(PARTY_EVENT.controls, this._onPartyControls);
+            this.network.api.off(PARTY_EVENT.chat, this._onPartyChat);
             if (this._onPeerLeft) this.network.api.off('peer-left', this._onPeerLeft);
         }
         if (this.presence?.api?.off) {
@@ -91,7 +118,7 @@ export class PartyManager {
         });
 
         this._emit('party:created', this.getParty());
-        this._broadcastState('created');
+        void this._broadcastState('created');
         this._applyControlsDiff({}, controls);
         return this.getParty();
     }
@@ -101,13 +128,12 @@ export class PartyManager {
 
         const wasLeader = this._isLeader();
         const currentParty = this.getParty();
+        if (wasLeader) {
+            void this._broadcastState('dissolved', { dissolved: true });
+        }
         this.party = null;
 
         this._emit('party:left', { reason, previous: currentParty });
-
-        if (wasLeader) {
-            this._broadcastState('dissolved', { dissolved: true });
-        }
     }
 
     getParty() {
@@ -118,6 +144,68 @@ export class PartyManager {
     getMembers() {
         if (!this.party) return [];
         return Array.from(this.party.members.values()).map(m => this._serializeMember(m));
+    }
+
+    // --- Party chat ---
+
+    async sendPartyMessage(text) {
+        const cleanText = String(text || '').trim();
+        const current = this._getCurrentUser();
+        if (!this.party?.id || !current?.publicKey || !cleanText) return null;
+
+        const peers = this.network?.api?.getPeers?.() || [];
+        const memberKeys = new Set(this.party.members.keys());
+        memberKeys.delete(current.publicKey);
+        const recipients = peers.filter((peer) => peer?.id && peer.publicKey && memberKeys.has(peer.publicKey));
+        if (!recipients.length) {
+            this.ui?.api?.showNotification?.('No other party members are connected', 2500);
+            return null;
+        }
+
+        const payload = {
+            id: crypto.randomUUID?.() || `party-message-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+            partyId: this.party.id,
+            from: current.publicKey,
+            text: cleanText.slice(0, 8000),
+            timestamp: Date.now()
+        };
+
+        const deliveries = await Promise.allSettled(recipients.map((peer) =>
+            this.network.api.sendSignedToPeer(peer.id, 'party-chat', payload)
+        ));
+        const signed = deliveries.find((result) => result.status === 'fulfilled'
+            && result.value?.signature && result.value?.signer === current.publicKey)?.value;
+        if (!signed) {
+            this.ui?.api?.showNotification?.('Could not send the party message', 3000);
+            return null;
+        }
+
+        const message = {
+            ...payload,
+            direction: 'out',
+            signed: true,
+            verified: true,
+            signer: signed.signer,
+            signature: signed.signature,
+            signedAt: signed.data?.timestamp || payload.timestamp,
+            envelope: structuredClone(signed.data)
+        };
+        this._storePartyMessage(payload.partyId, message);
+        this._emit('party:message', { partyId: payload.partyId, message });
+        return message;
+    }
+
+    getPartyMessages(partyId = this.party?.id) {
+        if (!partyId) return [];
+        return this.partyMessages.get(partyId) || [];
+    }
+
+    clearPartyMessages(partyId = this.party?.id) {
+        if (!partyId || !this.partyMessages.has(partyId)) return false;
+        this.partyMessages.delete(partyId);
+        this._persistPartyMessages();
+        this._emit('party:message', { partyId, cleared: true });
+        return true;
     }
 
     // --- Invites ---
@@ -140,7 +228,7 @@ export class PartyManager {
         return { token, url };
     }
 
-    inviteUser(publicKey) {
+    async inviteUser(publicKey) {
         if (!publicKey) return false;
         if (!this.party) this.createParty();
         if (!this.party) return false;
@@ -150,18 +238,26 @@ export class PartyManager {
             return false;
         }
 
+        const currentUser = this._getCurrentUser();
         const payload = {
-            type: 'party:invite',
             party: this.getParty(),
             token: this._generateToken(),
             method: 'user',
-            from: this._getCurrentUser()
+            from: currentUser,
+            invitedPublicKey: publicKey
         };
 
-        this.pendingInvites.set(payload.token, payload);
-        const sent = this._sendDirectToPublicKey(publicKey, payload);
+        const pending = {
+            ...payload,
+            direction: 'outgoing',
+            inviter: currentUser?.publicKey,
+            invitedPublicKey: publicKey
+        };
+        this.pendingInvites.set(payload.token, pending);
+        const sent = await this._sendSignedToPublicKey(publicKey, PARTY_EVENT.invite, payload);
 
         if (!sent) {
+            this.pendingInvites.delete(payload.token);
             this.ui?.api?.showNotification?.('User not reachable for invite', 2000);
             return false;
         }
@@ -169,41 +265,57 @@ export class PartyManager {
         return true;
     }
 
-    acceptInvite(token) {
+    async acceptInvite(token) {
         const invite = this._resolveInvite(token);
-        if (!invite?.party) return false;
+        const currentUser = this._getCurrentUser();
+        if (!invite?.party || invite.direction === 'outgoing' || !currentUser?.publicKey) return false;
 
         this.party = this._inflateParty(invite.party);
         this._ensureLeaderTracked();
+        const joinedMember = this._addOrUpdateMember(currentUser, {
+            role: 'member',
+            permissions: { canInvite: false, canControl: false },
+            online: true
+        });
         this._applyVoiceDefaults();
         this._emit('party:joined', this.getParty());
         this.pendingInvites.delete(invite.token);
 
-        // Notify inviter
-        if (invite.from?.publicKey) {
-            this._sendDirectToPublicKey(invite.from.publicKey, {
-                type: 'party:response',
-                accepted: true,
-                token: invite.token,
-                member: this._serializeMember(this._getMember(this._getCurrentUser()?.publicKey))
-            });
+        // The response is signed by the joiner and tied to the exact outgoing
+        // invite token. The inviter only admits this member after verifying it.
+        if (invite.from?.publicKey && joinedMember) {
+            const sent = await this._sendSignedToPublicKey(
+                invite.from.publicKey,
+                PARTY_EVENT.response,
+                {
+                    accepted: true,
+                    token: invite.token,
+                    partyId: this.party.id,
+                    inviter: invite.from.publicKey,
+                    member: this._serializeMember(joinedMember)
+                },
+                invite.fromPeerId
+            );
+            if (!sent) {
+                this.ui?.api?.showNotification?.('Joined locally; inviter is no longer reachable', 3000);
+            }
         }
 
-        this._broadcastState('joined');
         return true;
     }
 
-    declineInvite(token, reason = 'declined') {
+    async declineInvite(token, reason = 'declined') {
         const invite = this._resolveInvite(token);
-        if (!invite) return false;
+        if (!invite || invite.direction === 'outgoing') return false;
 
         if (invite.from?.publicKey) {
-            this._sendDirectToPublicKey(invite.from.publicKey, {
-                type: 'party:response',
+            await this._sendSignedToPublicKey(invite.from.publicKey, PARTY_EVENT.response, {
                 accepted: false,
                 token: invite.token,
+                partyId: invite.party?.id,
+                inviter: invite.from.publicKey,
                 reason
-            });
+            }, invite.fromPeerId);
         }
 
         this.pendingInvites.delete(invite.token);
@@ -257,7 +369,7 @@ export class PartyManager {
 
         const previous = { ...this.party.controls };
         this.party.controls.followLeader = !!enabled;
-        this._broadcastState('controls');
+        void this._broadcastControls('follow-leader');
         this._applyControlsDiff(previous, this.party.controls);
     }
 
@@ -267,7 +379,7 @@ export class PartyManager {
 
         const previous = { ...this.party.controls };
         this.party.controls.groupMute = !!enabled;
-        this._broadcastState('controls');
+        void this._broadcastControls('group-mute');
         this._applyControlsDiff(previous, this.party.controls);
     }
 
@@ -290,7 +402,7 @@ export class PartyManager {
             ...(this.party.controls.sharedWaypoints || [])
         ].slice(0, 5);
 
-        this._broadcastState('waypoint');
+        void this._broadcastControls('waypoint');
         this._emit('party:waypoint', waypoint);
     }
 
@@ -298,8 +410,12 @@ export class PartyManager {
 
     _bindNetwork() {
         if (!this.network?.api) return;
-        this.network.api.on('message', this._onNetworkMessage);
-        this.network.api.on('broadcast', this._onNetworkBroadcast);
+        this.network.api.on(PARTY_EVENT.invite, this._onPartyInvite);
+        this.network.api.on(PARTY_EVENT.response, this._onPartyResponse);
+        this.network.api.on(PARTY_EVENT.update, this._onPartyUpdate);
+        this.network.api.on(PARTY_EVENT.memberJoined, this._onPartyMemberJoined);
+        this.network.api.on(PARTY_EVENT.controls, this._onPartyControls);
+        this.network.api.on(PARTY_EVENT.chat, this._onPartyChat);
         this._onPeerLeft = ({ publicKey }) => {
             if (publicKey && this.party?.members?.has(publicKey)) {
                 const member = this.party.members.get(publicKey);
@@ -345,73 +461,362 @@ export class PartyManager {
         this._scheduleEmit('party:activity', { member: this._serializeMember(updated) });
     }
 
-    _onNetworkMessage(msg) {
-        const data = msg?.data;
-        if (!data?.type) return;
+    _onPartyInvite(event) {
+        this._handleIncomingInvite(event);
+    }
 
-        if (data.type === 'party:invite') {
-            this._handleIncomingInvite(data, msg.from);
-        } else if (data.type === 'party:response') {
-            this._handleInviteResponse(data, msg.from);
+    async _onPartyResponse(event) {
+        await this._handleInviteResponse(event);
+    }
+
+    _onPartyUpdate(event) {
+        this._handlePartyUpdate(event);
+    }
+
+    async _onPartyMemberJoined(event) {
+        await this._handlePartyMemberJoined(event);
+    }
+
+    _onPartyControls(event) {
+        this._handlePartyControls(event);
+    }
+
+    _onPartyChat(event) {
+        const payload = event?.payload;
+        const ownKey = this._getCurrentUser()?.publicKey;
+        if (!event?.verified || !event.signer || !payload || !this.party?.id ||
+            payload.partyId !== this.party.id || event.signer !== payload.from ||
+            !this.party.members.has(event.signer) || event.signer === ownKey ||
+            typeof payload.id !== 'string' || !payload.id || payload.id.length > 120 ||
+            typeof payload.text !== 'string' || payload.text.length > 8000 ||
+            !Number.isFinite(payload.timestamp)) {
+            console.warn('[Party] Ignoring invalid or unauthorized party chat message');
+            return;
+        }
+
+        if (!this._eventSignerMatchesPeer(event)) {
+            console.warn('[Party] Ignoring party chat with peer identity mismatch');
+            return;
+        }
+
+        const message = {
+            ...payload,
+            direction: 'in',
+            signed: true,
+            verified: true,
+            signer: event.signer,
+            signature: event.signature,
+            signedAt: event.timestamp || payload.timestamp,
+            envelope: {
+                type: 'party-chat',
+                payload: structuredClone(payload),
+                timestamp: event.timestamp || payload.timestamp,
+                ...(event.clockId ? { clockId: event.clockId } : {})
+            }
+        };
+        if (!this._storePartyMessage(payload.partyId, message)) return;
+        this._emit('party:message', { partyId: payload.partyId, message });
+    }
+
+    _storePartyMessage(partyId, message) {
+        if (!partyId || !message?.id) return false;
+        if (!this.partyMessages.has(partyId)) this.partyMessages.set(partyId, []);
+        const thread = this.partyMessages.get(partyId);
+        if (thread.some((entry) => entry.id === message.id)) return false;
+        thread.push(message);
+        if (thread.length > MAX_PARTY_MESSAGES) {
+            thread.splice(0, thread.length - MAX_PARTY_MESSAGES);
+        }
+        while (this.partyMessages.size > MAX_PARTY_THREADS) {
+            this.partyMessages.delete(this.partyMessages.keys().next().value);
+        }
+        this._persistPartyMessages();
+        return true;
+    }
+
+    async _loadPartyMessages() {
+        const cached = this.storage?.api?.get?.(PARTY_CHAT_CACHE_KEY);
+        if (!cached || cached.version !== 1 || !Array.isArray(cached.threads)) return;
+        for (const [partyId, messages] of cached.threads.slice(-MAX_PARTY_THREADS)) {
+            if (typeof partyId !== 'string' || !partyId || !Array.isArray(messages)) continue;
+            const valid = [];
+            for (const message of messages.slice(-MAX_PARTY_MESSAGES)) {
+                if (await this._verifyStoredPartyMessage(message, partyId)) valid.push(message);
+            }
+            if (valid.length) this.partyMessages.set(partyId, valid);
         }
     }
 
-    _onNetworkBroadcast(msg) {
-        const data = msg?.data;
-        if (!data?.type) return;
+    async _verifyStoredPartyMessage(message, partyId) {
+        if (message?.signed !== true || message.partyId !== partyId ||
+            typeof message.id !== 'string' || typeof message.from !== 'string' ||
+            typeof message.text !== 'string' || typeof message.signature !== 'string' ||
+            !Number.isFinite(message.timestamp) || message.signer !== message.from ||
+            !message.envelope || message.envelope.type !== 'party-chat') return false;
+        const payload = message.envelope.payload;
+        if (payload?.id !== message.id || payload.partyId !== message.partyId ||
+            payload.from !== message.from || payload.text !== message.text ||
+            payload.timestamp !== message.timestamp) return false;
+        const verified = await this.crypto?.api?.verify?.({
+            data: message.envelope,
+            signature: message.signature,
+            signer: message.signer
+        });
+        message.verified = verified === true;
+        return message.verified;
+    }
 
-        if (data.type === 'party:update') {
-            this._handlePartyUpdate(data.payload, msg.from);
-        }
+    _persistPartyMessages() {
+        this.storage?.api?.set?.(PARTY_CHAT_CACHE_KEY, {
+            version: 1,
+            threads: Array.from(this.partyMessages, ([partyId, messages]) => [
+                partyId,
+                messages.slice(-MAX_PARTY_MESSAGES)
+            ])
+        });
     }
 
     // --- Handlers ---
 
-    _handleIncomingInvite(invite, fromPeerId) {
-        if (!invite?.party || !invite.token) return;
+    _handleIncomingInvite(event) {
+        const invite = event?.payload;
+        const currentUser = this._getCurrentUser();
+        if (!this._isVerifiedPartyEvent(event) || !this._eventSignerMatchesPeer(event) ||
+            !this._isSafeToken(invite?.token) || !this._isValidPartySnapshot(invite?.party) ||
+            invite.from?.publicKey !== event.signer ||
+            (invite.invitedPublicKey && invite.invitedPublicKey !== currentUser?.publicKey)) {
+            console.warn('[Party] Ignoring invalid or unsigned party invite');
+            return;
+        }
 
-        // Ignore invites to our own party
-        if (this.party && this.party.id === invite.party.id) return;
+        const inviter = invite.party.members.find((member) => member.publicKey === event.signer);
+        if (!this._serializedMemberCanInvite(invite.party, inviter)) {
+            console.warn('[Party] Ignoring invite from a member without invite permission');
+            return;
+        }
 
-        // Store using provided identity if present
-        const from = invite.from || this._peerToProfile(fromPeerId);
-        const stored = { ...invite, from };
+        // Ignore duplicate invites to the party we already joined.
+        if (this.party?.id === invite.party.id) return;
+
+        const peer = this._peerForEvent(event);
+        const from = {
+            publicKey: event.signer,
+            name: invite.from?.name || peer?.name || event.signer.slice(0, 8),
+            ...(invite.from?.color ? { color: invite.from.color } : {})
+        };
+        const stored = {
+            ...invite,
+            from,
+            fromPeerId: event.fromPeerId,
+            signer: event.signer,
+            signature: event.signature,
+            verified: true,
+            direction: 'incoming'
+        };
         this.pendingInvites.set(invite.token, stored);
 
         this._emit('party:invite', stored);
-        this.ui?.api?.showNotification?.(`Party invite from ${from?.name || 'Unknown'}`, 4000);
+        this.ui?.api?.showNotification?.(`Party invite from ${from.name}`, 4000);
     }
 
-    _handleInviteResponse(response) {
-        if (!this.party || !this._isLeader()) return;
+    async _handleInviteResponse(event) {
+        const response = event?.payload;
+        const pending = this.pendingInvites.get(response?.token);
+        const currentKey = this._getCurrentUser()?.publicKey;
+        if (!this.party || !this._isVerifiedPartyEvent(event) || !this._eventSignerMatchesPeer(event) ||
+            !pending || pending.direction !== 'outgoing' || pending.inviter !== currentKey ||
+            pending.invitedPublicKey !== event.signer || response.partyId !== this.party.id ||
+            response.partyId !== pending.party?.id || response.inviter !== currentKey) {
+            console.warn('[Party] Ignoring party response that does not match an outgoing invite');
+            return;
+        }
 
-        if (response.accepted && response.member?.publicKey) {
-            this._addOrUpdateMember(response.member, { role: 'member' });
-            this._broadcastState('member-joined');
-            this.ui?.api?.showNotification?.(`${response.member.name || 'Member'} joined the party`, 2500);
-        } else if (response.reason) {
-            this.ui?.api?.showNotification?.(`Invite declined: ${response.reason}`, 2500);
+        if (response.accepted) {
+            if (!this._isValidMember(response.member) || response.member.publicKey !== event.signer) {
+                console.warn('[Party] Ignoring party response with mismatched member identity');
+                return;
+            }
+            this.pendingInvites.delete(response.token);
+            const member = this._addOrUpdateMember(response.member, {
+                role: 'member',
+                permissions: { canInvite: false, canControl: false },
+                online: true
+            });
+            await this._broadcastMemberJoined(member, response.token);
+            if (this._isLeader()) await this._broadcastState('member-joined');
+            this._emit('party:update', this.getParty());
+            this.ui?.api?.showNotification?.(`${member.name || 'Member'} joined the party`, 2500);
+        } else {
+            this.pendingInvites.delete(response.token);
+            if (response.reason) {
+                this.ui?.api?.showNotification?.(`Invite declined: ${String(response.reason).slice(0, 160)}`, 2500);
+            }
         }
     }
 
-    _handlePartyUpdate(payload, fromPeerId) {
+    _handlePartyUpdate(event) {
+        const payload = event?.payload;
         const partyData = payload?.party;
-        if (!partyData?.id) return;
+        if (!this.party) return;
+        if (!this._isVerifiedPartyEvent(event) || !this._eventSignerMatchesPeer(event) ||
+            !this._isValidPartySnapshot(partyData) || partyData.id !== this.party.id ||
+            event.signer !== this.party.leader || partyData.leader !== event.signer) {
+            console.warn('[Party] Ignoring party state that was not signed by the current leader');
+            return;
+        }
 
-        const currentUser = this._getCurrentUser();
-        const amMember = partyData.members?.some(m => m.publicKey === currentUser?.publicKey);
+        if (payload.dissolved) {
+            const previous = this.getParty();
+            this.party = null;
+            this._emit('party:left', { reason: 'dissolved', previous });
+            return;
+        }
 
-        if (!this.party && !amMember) return; // Ignore unrelated parties
-        if (this.party && this.party.id !== partyData.id && !amMember) return;
+        const currentKey = this._getCurrentUser()?.publicKey;
+        if (!partyData.members.some((member) => member.publicKey === currentKey)) {
+            const previous = this.getParty();
+            this.party = null;
+            this._emit('party:left', { reason: 'removed', previous });
+            return;
+        }
 
-        const previousControls = this.party?.controls || {};
+        const previousControls = this.party.controls || {};
         this.party = this._inflateParty(partyData);
         this._ensureLeaderTracked();
         this._emit('party:update', this.getParty());
-        this._applyControlsDiff(previousControls, this.party.controls, fromPeerId);
+        this._applyControlsDiff(previousControls, this.party.controls);
+    }
+
+    async _handlePartyMemberJoined(event) {
+        const payload = event?.payload;
+        if (!this.party) return;
+        const inviter = this.party?.members?.get(event?.signer);
+        if (!this._isVerifiedPartyEvent(event) || !this._eventSignerMatchesPeer(event) ||
+            payload?.partyId !== this.party.id || payload?.inviter !== event.signer ||
+            !this._isSafeToken(payload?.token) || !this._memberCanInvite(inviter) ||
+            !this._isValidMember(payload?.member) || payload.member.publicKey === event.signer) {
+            console.warn('[Party] Ignoring unauthorized party member update');
+            return;
+        }
+
+        const member = this._addOrUpdateMember(payload.member, {
+            role: 'member',
+            permissions: { canInvite: false, canControl: false },
+            online: true
+        });
+        this._emit('party:update', this.getParty());
+        if (this._isLeader() && event.signer !== this.party.leader) {
+            await this._broadcastState('member-joined');
+        }
+        this.ui?.api?.showNotification?.(`${member.name || 'Member'} joined the party`, 2500);
+    }
+
+    _handlePartyControls(event) {
+        const payload = event?.payload;
+        if (!this.party) return;
+        const member = this.party?.members?.get(event?.signer);
+        if (!this._isVerifiedPartyEvent(event) || !this._eventSignerMatchesPeer(event) ||
+            payload?.partyId !== this.party.id || payload?.controller !== event.signer ||
+            !this._memberCanControl(member)) {
+            console.warn('[Party] Ignoring unauthorized party controls');
+            return;
+        }
+
+        const nextControls = this._sanitizeControls(payload.controls);
+        if (!nextControls) return;
+        const previousControls = this.party.controls || {};
+        this.party.controls = nextControls;
+        this._emit('party:update', this.getParty());
+        this._applyControlsDiff(previousControls, nextControls);
     }
 
     // --- Helpers ---
+
+    _isVerifiedPartyEvent(event) {
+        return event?.verified === true && typeof event.signer === 'string' && !!event.signer &&
+            typeof event.signature === 'string' && !!event.signature && event.payload &&
+            typeof event.payload === 'object';
+    }
+
+    _peerForEvent(event) {
+        if (!event?.fromPeerId) return null;
+        return (this.network?.api?.getPeers?.() || [])
+            .find((candidate) => candidate?.id === event.fromPeerId) || null;
+    }
+
+    _eventSignerMatchesPeer(event) {
+        const peer = this._peerForEvent(event);
+        return !!peer?.publicKey && peer.publicKey === event?.signer;
+    }
+
+    _isSafeToken(value) {
+        return typeof value === 'string' && value.length > 0 && value.length <= 160 &&
+            /^[A-Za-z0-9._:-]+$/.test(value);
+    }
+
+    _isValidMember(member) {
+        return !!member && typeof member.publicKey === 'string' && member.publicKey.length > 0 &&
+            member.publicKey.length <= 2048 && typeof member.name !== 'object';
+    }
+
+    _isValidPartySnapshot(party) {
+        if (!party || !this._isSafeToken(party.id) ||
+            typeof party.leader !== 'string' || !party.leader || party.leader.length > 2048 ||
+            !Array.isArray(party.members) || party.members.length < 1 ||
+            party.members.length > MAX_PARTY_MEMBERS) return false;
+
+        const keys = new Set();
+        let leader = null;
+        for (const member of party.members) {
+            if (!this._isValidMember(member) || keys.has(member.publicKey)) return false;
+            keys.add(member.publicKey);
+            if (member.publicKey === party.leader) leader = member;
+        }
+        return !!leader && leader.role === 'leader';
+    }
+
+    _serializedMemberCanInvite(party, member) {
+        if (!member) return false;
+        return member.publicKey === party.leader || member.permissions?.canInvite === true ||
+            party.permissions?.invites === 'all';
+    }
+
+    _memberCanInvite(member) {
+        if (!this.party || !member) return false;
+        return member.publicKey === this.party.leader || member.permissions?.canInvite === true ||
+            this.party.permissions?.invites === 'all';
+    }
+
+    _memberCanControl(member) {
+        if (!this.party || !member) return false;
+        return member.publicKey === this.party.leader || member.permissions?.canControl === true ||
+            this.party.permissions?.controls === 'all';
+    }
+
+    _sanitizeControls(controls) {
+        if (!controls || typeof controls !== 'object') return null;
+        const waypoints = Array.isArray(controls.sharedWaypoints)
+            ? controls.sharedWaypoints.slice(0, 5).filter((waypoint) =>
+                this._isSafeToken(waypoint?.id) && typeof waypoint.label === 'string' &&
+                waypoint.label.length <= 160 && waypoint.position &&
+                ['x', 'y', 'z'].every((axis) => Number.isFinite(waypoint.position[axis]))
+            ).map((waypoint) => ({
+                id: waypoint.id,
+                label: waypoint.label,
+                position: {
+                    x: waypoint.position.x,
+                    y: waypoint.position.y,
+                    z: waypoint.position.z
+                },
+                createdAt: Number.isFinite(waypoint.createdAt) ? waypoint.createdAt : Date.now()
+            }))
+            : [];
+        return {
+            followLeader: controls.followLeader === true,
+            sharedWaypoints: waypoints,
+            groupMute: controls.groupMute === true
+        };
+    }
 
     _addOrUpdateMember(userLike, options = {}) {
         if (!this.party || !userLike?.publicKey) return;
@@ -448,23 +853,69 @@ export class PartyManager {
         });
     }
 
-    _sendDirectToPublicKey(publicKey, data) {
+    async _sendSignedToPublicKey(publicKey, type, payload, preferredPeerId = null) {
         const peers = this.network?.api?.getPeers?.() || [];
-        const peer = peers.find(p => p.publicKey === publicKey);
-        if (!peer?.id) return false;
+        const peer = peers.find((candidate) => candidate?.publicKey === publicKey
+            && candidate.id === preferredPeerId) ||
+            peers.find((candidate) => candidate?.publicKey === publicKey);
+        if (!peer?.id || !this.network?.api?.sendSignedToPeer) return false;
 
-        this.network.api.sendMessage(peer.id, data);
-        return true;
+        try {
+            const signed = await this.network.api.sendSignedToPeer(peer.id, type, payload);
+            return !!(signed?.signature && signed.signer === this._getCurrentUser()?.publicKey);
+        } catch (error) {
+            console.warn(`[Party] Failed to send ${type}:`, error);
+            return false;
+        }
     }
 
-    _broadcastState(reason = 'update', extras = {}) {
-        if (!this.party || !this.network?.api) return;
+    async _broadcastState(reason = 'update', extras = {}) {
+        if (!this.party || !this._isLeader() || !this.network?.api?.broadcastSigned) return false;
 
-        this.network.api.broadcastSigned('party:update', {
-            party: this.getParty(),
-            reason,
-            ...extras
-        });
+        try {
+            const signed = await this.network.api.broadcastSigned(PARTY_EVENT.update, {
+                party: this.getParty(),
+                reason,
+                ...extras
+            });
+            return !!signed?.signature;
+        } catch (error) {
+            console.warn('[Party] Failed to broadcast state:', error);
+            return false;
+        }
+    }
+
+    async _broadcastMemberJoined(member, token) {
+        if (!this.party || !member || !this._canInvite() || !this.network?.api?.broadcastSigned) return false;
+        const currentKey = this._getCurrentUser()?.publicKey;
+        try {
+            const signed = await this.network.api.broadcastSigned(PARTY_EVENT.memberJoined, {
+                partyId: this.party.id,
+                inviter: currentKey,
+                token,
+                member: this._serializeMember(member)
+            });
+            return !!signed?.signature;
+        } catch (error) {
+            console.warn('[Party] Failed to broadcast membership:', error);
+            return false;
+        }
+    }
+
+    async _broadcastControls(reason) {
+        if (!this.party || !this._canControl() || !this.network?.api?.broadcastSigned) return false;
+        try {
+            const signed = await this.network.api.broadcastSigned(PARTY_EVENT.controls, {
+                partyId: this.party.id,
+                controller: this._getCurrentUser()?.publicKey,
+                controls: this._sanitizeControls(this.party.controls),
+                reason
+            });
+            return !!signed?.signature;
+        } catch (error) {
+            console.warn('[Party] Failed to broadcast controls:', error);
+            return false;
+        }
     }
 
     _applyControlsDiff(previous = {}, next = {}) {
@@ -586,9 +1037,9 @@ export class PartyManager {
         return {
             id: party.id,
             leader: party.leader,
-            permissions: party.permissions,
-            controls: party.controls,
-            voice: party.voice,
+            permissions: structuredClone(party.permissions),
+            controls: structuredClone(party.controls),
+            voice: structuredClone(party.voice),
             members: Array.from(party.members.values()).map(m => this._serializeMember(m))
         };
     }
@@ -599,8 +1050,13 @@ export class PartyManager {
             publicKey: member.publicKey,
             name: member.name,
             role: member.role,
-            permissions: member.permissions,
-            activity: member.activity || { speaking: false, typing: false, streaming: false, audioLevel: 0 },
+            permissions: structuredClone(member.permissions),
+            activity: structuredClone(member.activity || {
+                speaking: false,
+                typing: false,
+                streaming: false,
+                audioLevel: 0
+            }),
             status: member.status || 'active',
             online: member.online !== false,
             lastSeen: member.lastSeen
@@ -613,7 +1069,7 @@ export class PartyManager {
             id: serialized.id,
             leader: serialized.leader,
             permissions: serialized.permissions || this._defaultPermissions(serialized.leader),
-            controls: serialized.controls || this._defaultControls(),
+            controls: this._sanitizeControls(serialized.controls) || this._defaultControls(),
             voice: serialized.voice || this._defaultVoiceDefaults(),
             members
         };

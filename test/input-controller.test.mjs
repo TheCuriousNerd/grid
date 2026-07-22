@@ -8,6 +8,7 @@ import {
     keyboardEventTargetsEditableUI,
     keyboardEventTargetsInteractiveUI
 } from '../src/modules/core/input/InputController.js';
+import { PartyHUD } from '../src/modules/core/ui/PartyHUD.js';
 
 class FakeWindow {
     constructor() {
@@ -41,6 +42,76 @@ function target(tagName, options = {}) {
         closest: () => options.closest || null
     };
 }
+
+test('movement defaults reserve Control for shortcuts while saved custom down bindings survive', (t) => {
+    const previousWindow = globalThis.window;
+    const previousDocument = globalThis.document;
+    const fakeWindow = new FakeWindow();
+    globalThis.window = fakeWindow;
+    globalThis.document = { activeElement: target('BODY') };
+    t.after(() => {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const controller = new InputController();
+    assert.equal(controller.bindings.get('KeyZ'), 'down');
+    assert.equal(controller.bindings.has('ControlLeft'), false);
+
+    controller.applySavedBindings({
+        KeyW: 'forward',
+        ControlLeft: 'down'
+    });
+    assert.equal(controller.bindings.get('ControlLeft'), 'down',
+        'an explicitly saved custom Control binding remains valid');
+
+    controller.bind('KeyP', 'toggleParty');
+    assert.equal(controller.bindings.get('KeyP'), 'toggleParty');
+    controller.resetToDefaults();
+    assert.equal(controller.bindings.get('KeyZ'), 'down');
+    assert.equal(controller.bindings.has('ControlLeft'), false);
+    assert.equal(controller.bindings.get('KeyP'), 'toggleParty');
+    controller.dispose();
+});
+
+test('PartyHUD registers P as a rebindable action and ignores key repeat', (t) => {
+    const previousDocument = globalThis.document;
+    globalThis.document = { getElementById: () => null };
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const bindings = [];
+    const listeners = new Map();
+    const inputApi = {
+        bind: (key, action) => bindings.push({ key, action }),
+        on: (action, callback) => listeners.set(action, callback),
+        off: (action, callback) => {
+            if (listeners.get(action) === callback) listeners.delete(action);
+        }
+    };
+    const modules = new Map([['core.input', { api: inputApi }]]);
+    const grid = {
+        modules: {
+            get: (id) => modules.get(id),
+            on() {}
+        }
+    };
+    const hud = new PartyHUD(grid);
+    let toggles = 0;
+    hud.init({ unregisterKind() {} }, {});
+    hud.widget = { toggle: () => { toggles++; } };
+
+    assert.deepEqual(bindings, [{ key: 'KeyP', action: 'toggleParty' }]);
+    listeners.get('toggleParty')({ repeat: true });
+    listeners.get('toggleParty')({ repeat: false });
+    assert.equal(toggles, 1);
+    hud.destroy();
+    assert.equal(listeners.has('toggleParty'), false);
+});
 
 test('input interaction guard recognizes native, contenteditable, and nested ARIA controls', () => {
     const body = target('BODY');

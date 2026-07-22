@@ -1,9 +1,19 @@
+export function getLayerChatRoomId(ownerPublicKey, layerId) {
+    const layer = Number.isFinite(Number(layerId)) ? Math.trunc(Number(layerId)) : 0;
+    // Keep the public room's long-standing identifier so existing Plaza
+    // history and mixed-version clients continue to meet in one channel.
+    if (layer === -1) return 'layer--1';
+    const owner = String(ownerPublicKey || '').trim().toLowerCase();
+    return owner ? `layer-${owner}-${layer}` : `layer-${layer}`;
+}
+
 export class RoomChatManager {
     // Live module lookups (never cached): hot-swapped modules are always current.
     get network() { return this.grid.modules.get('core.network'); }
     get storage() { return this.grid.modules.get('core.storage'); }
     get users() { return this.grid.modules.get('core.users'); }
     get presence() { return this.grid.modules.get('core.presence'); }
+    get permissions() { return this.grid.modules.get('core.permissions'); }
     get crypto() { return this.grid.modules.get('core.crypto'); }
 
     constructor(grid) {
@@ -79,20 +89,26 @@ export class RoomChatManager {
                     return;
                 }
                 const authorKey = delta.message?.author?.publicKey;
-                if (authorKey && authorKey !== event.signer) {
+                if (delta.kind === 'message' && (!authorKey || authorKey !== event.signer)) {
                     console.warn('[RoomChat] Ignoring room message with signer mismatch');
                     return;
                 }
+                if (!this._canReceiveDelta(delta, event)) {
+                    console.warn('[RoomChat] Ignoring room update from a sender outside the layer');
+                    return;
+                }
+                const envelope = {
+                    type: 'room-chat',
+                    payload: event.payload,
+                    timestamp: event.timestamp
+                };
+                if (event.clockId !== undefined) envelope.clockId = event.clockId;
                 this._applyDelta(delta, event.fromPeerId, {
                     signer: event.signer,
                     signature: event.signature,
                     signedAt: event.timestamp,
                     verified: true,
-                    envelope: structuredClone({
-                        type: 'room-chat',
-                        payload: event.payload,
-                        timestamp: event.timestamp
-                    })
+                    envelope: structuredClone(envelope)
                 });
             },
             'connected': () => {
@@ -218,11 +234,144 @@ export class RoomChatManager {
     getActiveRoomId() {
         const spaces = this.grid.modules.get('core.spaces');
         const ctx = spaces?.api?.getContext?.();
-        if (ctx?.spaceId) return ctx.spaceId;
-        if (ctx?.id) return ctx.id;
         const layer = spaces?.api?.getActiveLayer?.();
-        if (typeof layer === 'number') return `layer-${layer}`;
+        if (ctx?.type === 'plaza' || layer === -1) return getLayerChatRoomId(null, -1);
+        if (ctx?.type === 'personal' || ctx?.type === 'visiting') {
+            const owner = ctx.owner || this.users?.api?.getCurrentUser?.()?.publicKey;
+            return getLayerChatRoomId(owner, ctx.targetLayer ?? layer ?? 0);
+        }
+        if (typeof layer === 'number') return getLayerChatRoomId(null, layer);
         return 'global';
+    }
+
+    _currentPublicKey() {
+        return this.users?.api?.getCurrentUser?.()?.publicKey || null;
+    }
+
+    _getPeerById(peerId) {
+        if (!peerId) return null;
+        return this.network?.api?.getPeerById?.(peerId)
+            || (this.network?.api?.getPeers?.() || []).find((peer) => peer?.id === peerId)
+            || null;
+    }
+
+    _getPresence(publicKey) {
+        if (!publicKey) return null;
+        return this.presence?.api?.getPresence?.(publicKey)
+            || (this.presence?.api?.getRemotePresences?.() || [])
+                .find((record) => record?.publicKey === publicKey)
+            || null;
+    }
+
+    _isVisitingLayer(publicKey, ownerPublicKey, layerId) {
+        const activity = this._getPresence(publicKey)?.activity;
+        return activity?.context === 'visiting'
+            && activity.owner === ownerPublicKey
+            && (activity.layerId ?? 0) === layerId;
+    }
+
+    // Resolve only rooms the local client can currently use. Matching exact
+    // generated IDs (rather than parsing a sender-provided string) keeps an
+    // arbitrary signed roomId from creating a new local room or crossing an
+    // owner's layer boundary.
+    _getLayerRoom(roomId) {
+        if (roomId === getLayerChatRoomId(null, -1)) {
+            return { type: 'plaza', roomId };
+        }
+
+        const spaces = this.grid.modules.get('core.spaces');
+        const ownKey = this._currentPublicKey();
+        if (!spaces?.api || !ownKey) return null;
+
+        const candidates = new Map();
+        for (const layer of spaces.api.listLayers?.() || []) {
+            if (!Number.isSafeInteger(layer?.id) || layer.id < 0 || layer.loaded === false) continue;
+            const candidateId = getLayerChatRoomId(ownKey, layer.id);
+            candidates.set(candidateId, {
+                type: 'layer', roomId: candidateId, ownerPublicKey: ownKey, layerId: layer.id
+            });
+        }
+
+        const context = spaces.api.getContext?.();
+        const activeLayer = spaces.api.getActiveLayer?.();
+        if (context?.type === 'personal') {
+            const layerId = context.targetLayer ?? activeLayer ?? 0;
+            const ownerPublicKey = context.owner || ownKey;
+            const candidateId = getLayerChatRoomId(ownerPublicKey, layerId);
+            candidates.set(candidateId, {
+                type: 'layer', roomId: candidateId, ownerPublicKey, layerId
+            });
+        } else if (context?.type === 'visiting' && context.owner) {
+            const layerId = context.targetLayer ?? 0;
+            const candidateId = getLayerChatRoomId(context.owner, layerId);
+            candidates.set(candidateId, {
+                type: 'layer', roomId: candidateId,
+                ownerPublicKey: context.owner, layerId
+            });
+        }
+
+        return candidates.get(roomId) || null;
+    }
+
+    _peerCanUseLayer(peerPublicKey, room) {
+        if (!peerPublicKey || room?.type !== 'layer') return false;
+        const ownKey = this._currentPublicKey();
+
+        // The owner is the authority for the room and remains reachable by a
+        // current visitor even if the owner's presence tick is between layers.
+        if (peerPublicKey === room.ownerPublicKey) {
+            return ownKey !== room.ownerPublicKey;
+        }
+
+        if (!this._isVisitingLayer(peerPublicKey, room.ownerPublicKey, room.layerId)) {
+            return false;
+        }
+
+        // Owners can additionally enforce their current access policy. A
+        // fellow visitor cannot inspect another owner's grants, so its signed
+        // current-layer presence is the strongest membership signal exposed
+        // by the existing client APIs.
+        if (ownKey === room.ownerPublicKey) {
+            return this.permissions?.api?.canUserVisitLayer?.(
+                peerPublicKey,
+                room.layerId
+            ) === true;
+        }
+        return true;
+    }
+
+    _canReceiveDelta(delta, event) {
+        const roomId = delta?.message?.roomId || delta?.roomId;
+        if (!roomId || (delta?.message?.roomId && delta?.roomId
+            && delta.message.roomId !== delta.roomId)) {
+            return false;
+        }
+
+        const room = this._getLayerRoom(roomId);
+        if (!room) return false;
+
+        // The NetworkManager normally enforces this before emitting the typed
+        // event; repeat it here because room authorization must fail closed if
+        // a caller injects a typed event directly.
+        const peer = this._getPeerById(event?.fromPeerId);
+        if (!peer?.publicKey || peer.publicKey !== event?.signer) return false;
+
+        if (room.type === 'plaza') return true;
+        return this._peerCanUseLayer(event.signer, room);
+    }
+
+    _getLayerRecipients(room) {
+        if (room?.type !== 'layer') return [];
+        const ownKey = this._currentPublicKey();
+        const recipients = [];
+        const seen = new Set();
+        for (const peer of this.network?.api?.getPeers?.() || []) {
+            if (!peer?.id || !peer.publicKey || peer.publicKey === ownKey || seen.has(peer.id)) continue;
+            if (!this._peerCanUseLayer(peer.publicKey, room)) continue;
+            seen.add(peer.id);
+            recipients.push(peer);
+        }
+        return recipients;
     }
 
     getRoomState(roomId = this.getActiveRoomId()) {
@@ -305,6 +454,10 @@ export class RoomChatManager {
     // --- Messaging ---
     sendMessage(text, options = {}) {
         const roomId = options.roomId || this.getActiveRoomId();
+        if (!this._getLayerRoom(roomId)) {
+            console.warn('[RoomChat] Refusing to send to an unavailable layer room');
+            return null;
+        }
         const { sanitized, filtered, reason } = this._filterMessage(text);
         const user = this.users?.api?.getCurrentUser?.() || {};
         const presence = this.presence?.api?.getLocalPresence?.();
@@ -512,11 +665,15 @@ export class RoomChatManager {
     }
 
     _broadcastDelta(delta) {
+        const roomId = delta?.message?.roomId || delta?.roomId;
+        if (!this._getLayerRoom(roomId)) {
+            console.warn('[RoomChat] Refusing to broadcast to an unavailable layer room');
+            return;
+        }
         if (this._isConnected()) {
-            console.log('[RoomChat] Broadcasting delta:', delta);
-            this.network.api.broadcastSigned('room-chat', { delta })
+            console.log('[RoomChat] Sending delta:', delta);
+            this._sendDelta(delta)
                 .then((signed) => {
-                    if (!signed?.signature) throw new Error('Signing identity is unavailable');
                     if (!this._markDeltaSigned(delta, signed)) {
                         throw new Error('Signing identity does not match the message author');
                     }
@@ -533,14 +690,59 @@ export class RoomChatManager {
         }
     }
 
+    async _sendDelta(delta) {
+        const roomId = delta?.message?.roomId || delta?.roomId;
+        const room = this._getLayerRoom(roomId);
+        if (!room) {
+            return { dropped: true };
+        }
+
+        if (room.type === 'plaza') {
+            const signed = await this.network?.api?.broadcastSigned?.('room-chat', { delta });
+            if (!signed?.signature) throw new Error('Signing identity is unavailable');
+            return signed;
+        }
+
+        const recipients = this._getLayerRecipients(room);
+        if (!recipients.length) {
+            // An owner with no current visitors has nobody to deliver to. The
+            // local transcript is complete and should not become a stale
+            // message for some future visitor. A visitor, however, keeps the
+            // delta queued until an authorized layer member is reachable.
+            if (room.ownerPublicKey === this._currentPublicKey()) {
+                return { localOnly: true, signer: this._currentPublicKey() };
+            }
+            throw new Error('No authorized layer members are reachable');
+        }
+
+        if (!this.network?.api?.sendSignedToPeer) {
+            throw new Error('Targeted signed transport is unavailable');
+        }
+        const deliveries = await Promise.all(recipients.map(async (peer) => {
+            const signed = await this.network.api.sendSignedToPeer(
+                peer.id,
+                'room-chat',
+                { delta }
+            );
+            if (!signed?.signature) {
+                throw new Error(`Could not sign room update for peer ${peer.id}`);
+            }
+            return signed;
+        }));
+        return deliveries[0];
+    }
+
     async _flushOfflineQueue() {
         if (!this.offlineQueue.length || !this._isConnected()) return;
 
         while (this.offlineQueue.length) {
             const delta = this.offlineQueue[0];
             try {
-                const signed = await this.network.api.broadcastSigned('room-chat', { delta });
-                if (!signed?.signature) throw new Error('Signing identity is unavailable');
+                const signed = await this._sendDelta(delta);
+                if (signed?.dropped) {
+                    this.offlineQueue.shift();
+                    continue;
+                }
                 if (!this._markDeltaSigned(delta, signed)) {
                     throw new Error('Signing identity does not match the message author');
                 }
@@ -554,7 +756,22 @@ export class RoomChatManager {
     }
 
     _markDeltaSigned(delta, signed) {
-        if (!delta || !signed?.signature || !signed?.signer) return false;
+        if (!delta || !signed?.signer) return false;
+
+        if (signed.localOnly) {
+            if (!delta.message) return true;
+            if (delta.message?.author?.publicKey !== signed.signer) return false;
+            delta.message.status = 'sent';
+            this._persistCache();
+            this._emit('room-update', {
+                roomId: delta.message.roomId,
+                message: delta.message,
+                localOnly: true
+            });
+            return true;
+        }
+
+        if (!signed.signature) return false;
 
         // Only message deltas have an author and local authentication state to
         // update. Other room mutations are still complete once their signed

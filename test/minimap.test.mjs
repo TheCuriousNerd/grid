@@ -178,6 +178,16 @@ function findAllByTag(root, tagName) {
     return matches;
 }
 
+function findAllByClass(root, className) {
+    const matches = [];
+    const visit = (node) => {
+        if (node.className?.split?.(/\s+/).includes(className)) matches.push(node);
+        for (const child of node.children || []) visit(child);
+    };
+    visit(root);
+    return matches;
+}
+
 test('world X/Z projection is north-up and clips to the circular range', () => {
     const center = { x: 10, z: 20 };
     assert.deepEqual(
@@ -544,6 +554,58 @@ test('each Space Map save row can overwrite that save with the current world', a
     assert.deepEqual(overwrites, [save.id]);
     assert.deepEqual(notifications, ['Updated “Checkpoint”']);
     assert.equal(refreshes, 1);
+});
+
+test('World Library labels protected core and module templates without conflating trust', (t) => {
+    const { document } = installFakeDOM(t);
+    const spaces = { api: {
+        canRestoreWorldSave: () => true,
+        listWorldEntries: () => [{
+            id: 'space-template:home',
+            kind: 'space-template',
+            protected: true,
+            builtIn: true,
+            owner: 'core.spaces',
+            name: 'Home',
+            createdAt: null,
+            objectCount: 3,
+            source: { layerName: 'Built-in Space' }
+        }, {
+            id: 'space-template:ext.weather:studio',
+            kind: 'space-template',
+            protected: true,
+            builtIn: false,
+            owner: 'ext.weather',
+            name: 'Weather Studio',
+            createdAt: null,
+            objectCount: 1,
+            source: { layerName: 'Module: ext.weather' }
+        }]
+    } };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.ui', { api: { showNotification() {} } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    const root = document.createElement('div');
+
+    new SpaceMap(grid, { registerKind() {} })._renderSavesTab(root, spaces);
+    const rows = findAllByClass(root, 'sm-save-item');
+    const coreRow = rows.find((row) => row.title.startsWith('Home '));
+    const moduleRow = rows.find((row) => row.title.startsWith('Weather Studio '));
+    assert.match(coreRow.title, /protected built-in world template/);
+    assert.match(moduleRow.title, /protected module template from ext\.weather/);
+    assert.doesNotMatch(moduleRow.title, /built-in/);
+
+    const corePreview = findAllByClass(coreRow, 'sm-save-preview')[0];
+    const modulePreview = findAllByClass(moduleRow, 'sm-save-preview')[0];
+    assert.equal(corePreview.getAttribute('aria-label'), 'Built-in template Home');
+    assert.equal(
+        modulePreview.getAttribute('aria-label'),
+        'Module template Weather Studio from ext.weather'
+    );
+    assert.equal(findAllByClass(corePreview, 'sm-save-preview-empty')[0].textContent, 'Built in');
+    assert.equal(findAllByClass(modulePreview, 'sm-save-preview-empty')[0].textContent, 'Module');
 });
 
 test('a save thumbnail context menu can clear its preview', async (t) => {

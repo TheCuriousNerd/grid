@@ -167,6 +167,32 @@ desktop window has Grid's world-placement privacy toggle. A producer may set
 serialization boundary belong to `WindowManager`, not the module. Placement
 privacy cannot change while a window is in 3D; retract it before toggling.
 
+### World templates
+
+External modules can publish a starting world in Space Map's World Library.
+Use an owner-namespaced id, pass the exact module owner, and track the returned
+disposer so unload and hot reload cannot leave a stale definition behind:
+
+```javascript
+const spaces = grid.modules.get('core.spaces')?.api;
+
+ctx.use(spaces.register(`${grid.moduleId}:starter`, {
+  name: 'Weather Studio',
+  description: 'A starting point for the weather module.',
+  components: [],
+  entities: [{
+    type: 'core:cube',
+    data: { position: { x: 0, y: 1, z: 0 } }
+  }]
+}, { owner: grid.moduleId }));
+```
+
+Registered templates are runtime-only and module-owned. They cannot be deleted
+or overwritten as user saves, disappear when their owner unloads, and survive a
+`core.spaces` reload while that owner remains loaded. The World Library labels
+external definitions with their module owner; only definitions registered by
+`core.spaces` itself are presented as built-in content.
+
 ### Help manual pages
 
 External modules can add searchable pages to the built-in Help manual. Use a

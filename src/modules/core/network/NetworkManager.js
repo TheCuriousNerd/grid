@@ -1278,8 +1278,23 @@ export class NetworkManager {
             {
                 label: 'Send Message',
                 icon: '💬',
-                disabled: true,
-                action: () => { onAction?.('send-message'); }
+                action: () => {
+                    // Resolve this entry point live so the menu remains valid
+                    // when core.ui hot-swaps.
+                    const liveUi = this.grid.modules.get('core.ui')?.api;
+                    if (!peer.publicKey) {
+                        liveUi?.showNotification?.('This peer has no messaging identity yet', 2500);
+                        onAction?.('send-message');
+                        return;
+                    }
+                    const opened = liveUi?.openChat?.({
+                        type: 'dm',
+                        publicKey: peer.publicKey,
+                        title: peerName
+                    });
+                    if (!opened) liveUi?.showNotification?.('Chat is not available yet', 2000);
+                    onAction?.('send-message');
+                }
             },
             {
                 label: 'Ping',

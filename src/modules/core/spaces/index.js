@@ -253,9 +253,15 @@ export default {
         this.manager = new SpaceManager(grid);
 
         // Register default spaces
-        this.manager.register('home', HomeSpace);
-        this.manager.register('void', VoidSpace);
-        this.manager.register('plaza', PlazaSpace);
+        this.manager.register('home', HomeSpace, {
+            owner: 'core.spaces', builtIn: true, notify: false
+        });
+        this.manager.register('void', VoidSpace, {
+            owner: 'core.spaces', builtIn: true, notify: false
+        });
+        this.manager.register('plaza', PlazaSpace, {
+            owner: 'core.spaces', builtIn: true, notify: false
+        });
 
         // Hot reload: adopt the live layer/context/plaza state instead of
         // re-reading the persisted snapshot (the world stays as-is).
@@ -272,6 +278,9 @@ export default {
         this.api.listLayers = this.api.listLayers.bind(this);
         this.api.getActiveLayer = this.api.getActiveLayer.bind(this);
         this.api.getActiveEntityIds = this.api.getActiveEntityIds.bind(this);
+        this.api.getLoadedEntityIds = this.api.getLoadedEntityIds.bind(this);
+        this.api.getLoadedLayerIds = this.api.getLoadedLayerIds.bind(this);
+        this.api.getEntityLayerId = this.api.getEntityLayerId.bind(this);
         this.api.getSpaceComponents = this.api.getSpaceComponents.bind(this);
         this.api.commitSpaceComponents = this.api.commitSpaceComponents.bind(this);
         this.api.refreshEntityVisibility = this.api.refreshEntityVisibility.bind(this);
@@ -279,12 +288,15 @@ export default {
         this.api.commitPendingEntity = this.api.commitPendingEntity.bind(this);
         this.api.discardPendingEntity = this.api.discardPendingEntity.bind(this);
         this.api.switchLayer = this.api.switchLayer.bind(this);
+        this.api.setLayerRuntimeLoaded = this.api.setLayerRuntimeLoaded.bind(this);
+        this.api.restoreBackgroundLayers = this.api.restoreBackgroundLayers.bind(this);
         this.api.unloadLayer = this.api.unloadLayer.bind(this);
         this.api.createLayer = this.api.createLayer.bind(this);
         this.api.renameLayer = this.api.renameLayer.bind(this);
         this.api.deleteLayer = this.api.deleteLayer.bind(this);
         this.api.getLayerInfo = this.api.getLayerInfo.bind(this);
         this.api.listWorldSaves = this.api.listWorldSaves.bind(this);
+        this.api.listWorldEntries = this.api.listWorldEntries.bind(this);
         this.api.createWorldSave = this.api.createWorldSave.bind(this);
         this.api.exportWorldSave = this.api.exportWorldSave.bind(this);
         this.api.importWorldSaveFile = this.api.importWorldSaveFile.bind(this);
@@ -314,6 +326,9 @@ export default {
         this.api.setGroupMute = this.api.setGroupMute.bind(this);
         this.api.addWaypoint = this.api.addWaypoint.bind(this);
         this.api.getInviteTargets = this.api.getInviteTargets.bind(this);
+        this.api.sendPartyMessage = this.api.sendPartyMessage.bind(this);
+        this.api.getPartyMessages = this.api.getPartyMessages.bind(this);
+        this.api.clearPartyMessages = this.api.clearPartyMessages.bind(this);
 
         registerSpaceConsoleCommands(this, ctx);
     },
@@ -343,8 +358,13 @@ export default {
             return await this.manager.load(id, layer);
         },
 
-        register(id, definition) {
-            this.manager.register(id, definition);
+        register(id, definition, { owner = null } = {}) {
+            if (typeof owner !== 'string' || !owner || owner === 'core.spaces') {
+                throw new TypeError(
+                    "External space registrations require their exact owner module id; 'core.spaces' is reserved"
+                );
+            }
+            return this.manager.register(id, definition, { owner, builtIn: false });
         },
 
         getSpaces() {
@@ -369,6 +389,18 @@ export default {
         // mutate SpaceManager's tracking registry accidentally.
         getActiveEntityIds() {
             return this.manager.getActiveEntityIds();
+        },
+
+        getLoadedEntityIds() {
+            return this.manager.getLoadedEntityIds();
+        },
+
+        getLoadedLayerIds() {
+            return this.manager.getLoadedLayerIds();
+        },
+
+        getEntityLayerId(entityId) {
+            return this.manager.getEntityLayerId(entityId);
         },
 
         getSpaceComponents(layerId, options = {}) {
@@ -396,6 +428,14 @@ export default {
             return this.manager.activeLayer === layerId;
         },
 
+        async setLayerRuntimeLoaded(layerId, loaded) {
+            return await this.manager.setLayerRuntimeLoaded(layerId, loaded);
+        },
+
+        async restoreBackgroundLayers(options = {}) {
+            return await this.manager.restoreBackgroundLayers(options);
+        },
+
         // User-facing "clear layer": unloads AND drops the persisted snapshot.
         async unloadLayer(layerId) {
             await this.manager.unloadLayer(layerId, { clearPersisted: true });
@@ -421,6 +461,10 @@ export default {
         // Explicit named snapshots shown in Space Map > Saves.
         listWorldSaves() {
             return this.manager.listWorldSaves();
+        },
+
+        listWorldEntries() {
+            return this.manager.listWorldEntries();
         },
 
         async createWorldSave(name, preview = null) {
@@ -559,6 +603,18 @@ export default {
 
         getInviteTargets() {
             return this.party.getInviteTargets();
+        },
+
+        async sendPartyMessage(text) {
+            return await this.party.sendPartyMessage(text);
+        },
+
+        getPartyMessages(partyId) {
+            return this.party.getPartyMessages(partyId);
+        },
+
+        clearPartyMessages(partyId) {
+            return this.party.clearPartyMessages(partyId);
         }
     }
 };

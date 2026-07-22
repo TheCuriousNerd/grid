@@ -283,8 +283,16 @@ export class FriendsList {
     }
 
     _dmFriend(friend) {
-        const sendDM = this.chat?.api?.sendDM || this.chat?.api?.sendDirectMessage;
-        sendDM?.call(this.chat?.api, friend.publicKey, 'Hey! 👋');
+        if (!friend?.publicKey) return;
+        const title = friend.alias || friend.presence?.name || friend.publicKey.slice(0, 8);
+        const opened = this.ui?.api?.openChat?.({
+            type: 'dm',
+            publicKey: friend.publicKey,
+            title
+        });
+        if (!opened) {
+            this.ui?.api?.showNotification?.('Chat is not available yet', 2000);
+        }
     }
 
     _startVoice(friend) {

@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import {
     collectNavigableEntities,
     collectUserRecords,
+    getEntityDisplayName,
     resolveCommandTarget,
     resolveEntityTarget,
     resolveUserTarget
@@ -36,6 +37,15 @@ test('target resolution prefers full IDs, then exact names, then unique prefixes
             && error.message.includes('Project One')
             && error.message.includes('Project Two')
     );
+});
+
+test('entity display names prefer custom labels without changing stable IDs', () => {
+    const entity = {
+        id: 'generated-cube-14',
+        type: 'core:cube',
+        data: { name: 'Cube 14', displayLabel: 'Main Door' }
+    };
+    assert.equal(getEntityDisplayName(entity), 'Main Door');
 });
 
 test('navigation entity collection excludes inactive and hidden targets', () => {

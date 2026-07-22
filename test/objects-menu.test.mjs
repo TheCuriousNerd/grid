@@ -405,6 +405,7 @@ class FakeDocument {
 
 function makeEntity(id, type, {
     name = null,
+    displayLabel = null,
     title = null,
     tags = null,
     tag = null,
@@ -417,7 +418,7 @@ function makeEntity(id, type, {
     return {
         id,
         type,
-        data: { name, title, tags, tag, owner, size, transient },
+        data: { name, displayLabel, title, tags, tag, owner, size, transient },
         position,
         mesh: { visible }
     };
@@ -2576,17 +2577,27 @@ test('entity metadata supports core, player, extension, and normalized tags', ()
     assert.equal(getEntityCategory(makeEntity('folder', 'core:directory')), 'file');
     assert.equal(getEntityCategory(makeEntity('avatar', 'core:avatar')), 'player');
     assert.deepEqual(getEntityTags(titled), ['Planning', 'favorite', 'yellow']);
+
+    const labelled = makeEntity('door', 'core:cube', {
+        name: 'Cube 14',
+        displayLabel: 'Main Airlock'
+    });
+    assert.equal(getEntityLabel(labelled), 'Main Airlock');
 });
 
 test('search matches names, types, ids, owners, tags, and scoped tokens', () => {
     const entity = makeEntity('entity-ABC-123', 'ext.notes:sticky-note', {
         name: 'Launch Checklist',
+        displayLabel: 'Primary Airlock',
         owner: 'owner-public-key',
         tags: ['Level Design', 'Interactive']
     });
 
     for (const query of [
         'launch',
+        'airlock',
+        'label:primary',
+        'label:"primary airlock"',
         'sticky',
         'abc-123',
         'public-key',
@@ -2600,6 +2611,7 @@ test('search matches names, types, ids, owners, tags, and scoped tokens', () => 
         assert.equal(matchesEntityQuery(entity, query), true, query);
     }
     assert.equal(matchesEntityQuery(entity, 'launch #interactive type:sticky'), true);
+    assert.equal(matchesEntityQuery(entity, 'label:missing'), false);
     assert.equal(matchesEntityQuery(entity, 'launch #missing'), false);
     assert.equal(matchesEntityQuery(entity, 'type:file'), false);
 
@@ -2636,6 +2648,14 @@ test('sorting is stable and deterministic by name or type in both directions', (
             manualOrder: ['b', 'c', 'a']
         }).map((e) => e.id),
         ['b', 'c', 'a']
+    );
+
+    entities[0].data.displayLabel = 'Aardvark';
+    assert.deepEqual(
+        sortObjectMenuEntities(entities, { sortBy: 'name', sortDirection: 'asc' })
+            .map((entity) => entity.id),
+        ['b', 'c', 'a'],
+        'custom labels are the primary name-sort key'
     );
 });
 
@@ -5000,6 +5020,100 @@ test('default hierarchy view preserves the prior objects-and-extensions listing'
         sortBy: 'name',
         sortDirection: 'asc'
     });
+});
+
+test('object Properties edits, clears, and undoes custom display labels', async (t) => {
+    const object = {
+        id: 'labelled-cube',
+        type: 'core:cube',
+        data: { name: 'Cube 14', owner: 'local-user' },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1),
+        mesh: new THREE.Group()
+    };
+    const harness = createHarness(t, {
+        entities: [object],
+        activeIds: [object.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === object.id ? object : null;
+    const commits = [];
+    harness.modulesById.get('core.spaces').api.commitEntityTransform = (id, options) => {
+        commits.push({ id, options });
+        return true;
+    };
+
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+    const pane = interactions._buildPropertiesPane(object);
+    const input = pane.querySelector('.entity-properties-display-label');
+    assert.ok(input);
+    assert.equal(input.value, '');
+
+    input.value = '  Main Door  ';
+    input.dispatch('change');
+    assert.equal(object.data.displayLabel, 'Main Door');
+    assert.equal(interactions._propertiesWindowTitle(object), 'Properties — Main Door');
+    assert.deepEqual(commits.at(-1), {
+        id: object.id,
+        options: { propertyOverrides: { displayLabel: 'Main Door' } }
+    });
+    assert.equal(interactions.history.undoStack.at(-1).label, 'label object');
+
+    await interactions.history.undo();
+    assert.equal(Object.prototype.hasOwnProperty.call(object.data, 'displayLabel'), false);
+    assert.equal(commits.at(-1).options.propertyOverrides.displayLabel, '');
+    await interactions.history.redo();
+    assert.equal(object.data.displayLabel, 'Main Door');
+
+    input.value = '';
+    input.dispatch('change');
+    assert.equal(Object.prototype.hasOwnProperty.call(object.data, 'displayLabel'), false);
+
+    harness.modulesById.set('core.permissions', { api: { can: () => false } });
+    const readOnly = interactions._buildPropertiesPane(object)
+        .querySelector('.entity-properties-display-label');
+    assert.equal(readOnly.disabled, true);
+    readOnly.value = 'Forbidden';
+    readOnly.dispatch('change');
+    assert.equal(Object.prototype.hasOwnProperty.call(object.data, 'displayLabel'), false,
+        'the mutation path rechecks permissions even if a disabled input is dispatched');
+});
+
+test('transient folder-child labels update durable metadata and undo cleanly', async (t) => {
+    const childMeta = { cid: 'child-file', name: 'door.glb' };
+    let rootCommits = 0;
+    const parent = {
+        id: 'folder',
+        children: [childMeta],
+        _commitRoot() { rootCommits++; }
+    };
+    const child = {
+        id: 'expanded-child',
+        type: 'core:file',
+        data: {
+            name: childMeta.name,
+            parentDir: parent.id,
+            childId: childMeta.cid
+        }
+    };
+    const harness = createHarness(t, {
+        entities: [parent, child],
+        activeIds: [parent.id]
+    });
+    harness.modulesById.get('core.entities').api.get = (id) =>
+        id === parent.id ? parent : id === child.id ? child : null;
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    assert.equal(interactions._setEntityDisplayLabel(child, 'Entry Door'), true);
+    assert.equal(child.data.displayLabel, 'Entry Door');
+    assert.equal(childMeta.displayLabel, 'Entry Door');
+    assert.equal(rootCommits, 1);
+
+    await interactions.history.undo();
+    assert.equal(Object.prototype.hasOwnProperty.call(child.data, 'displayLabel'), false);
+    assert.equal(Object.prototype.hasOwnProperty.call(childMeta, 'displayLabel'), false);
+    assert.equal(rootCommits, 2);
 });
 
 test('object Properties previews color alpha and commits once per completed gesture', (t) => {

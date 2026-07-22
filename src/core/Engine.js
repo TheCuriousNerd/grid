@@ -169,6 +169,10 @@ export class Engine {
                 console.log(`Loading Personal Layer ${savedLayer}...`);
                 await spacesModule.manager.loadPersonalLayer(savedLayer);
             }
+            // Restore user-selected background runtimes only after the active
+            // world is stable. Safe boot deliberately keeps the recovery
+            // surface minimal and ignores these session runtimes.
+            await spacesModule.api.restoreBackgroundLayers?.({ enabled: !safeBoot });
         }
 
         // Initialize UI

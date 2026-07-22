@@ -282,6 +282,7 @@ test('expanded folders preserve shared toggles, model axes, and playback metadat
         {
             cid: 'new',
             name: 'new.obj',
+            displayLabel: 'Hero Mesh',
             mimeType: 'model/obj',
             modelUpAxis: 'auto',
             animate: true,
@@ -318,6 +319,7 @@ test('expanded folders preserve shared toggles, model axes, and playback metadat
 
     await directory.spawnChildren();
     assert.equal(spawned[0].data.modelUpAxis, 'auto');
+    assert.equal(spawned[0].data.displayLabel, 'Hero Mesh');
     assert.equal(spawned[0].data.animate, true);
     assert.equal(spawned[0].data.rotate, true);
     assert.equal(spawned[0].data.bob, false);
