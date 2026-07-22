@@ -47,6 +47,25 @@ function placedWindowPixelSize(win, entity) {
     };
 }
 
+// A world surface's element is authored with explicit pixel dimensions
+// (Media Screen frames, World UI documents), but layout may not have run
+// before the CSS3D renderer first adopts it — fall back to the inline style.
+function worldSurfacePixelSize(surface) {
+    const element = surface?.element;
+    return {
+        width: finiteDimension(
+            element?.offsetWidth,
+            element?.clientWidth,
+            Number.parseFloat(element?.style?.width)
+        ),
+        height: finiteDimension(
+            element?.offsetHeight,
+            element?.clientHeight,
+            Number.parseFloat(element?.style?.height)
+        )
+    };
+}
+
 // Rounded-rectangle silhouette for a placed window's punch-through mesh,
 // authored in CSS pixel units in the window's local plane (the CSS3DObject
 // maps one geometry unit to one element pixel before world scaling).
@@ -191,16 +210,19 @@ export class WindowManager {
         this.privatePlacementRecords = new Map();
         this._placing = false; // suppress self-adoption during _toggle3D
 
-        // CSS3D layers (created lazily on first place-in-world). Placed
-        // windows live on an underlay stacked BEHIND the transparent WebGL
-        // canvas; every window renders a matching depth-tested "punch" mesh
-        // that clears canvas pixels to alpha 0, so scene geometry occludes
-        // the DOM per pixel with MSAA edges and zero per-frame CPU work.
+        // CSS3D layer (created lazily on first place-in-world or world
+        // surface). Placed windows AND world surfaces (Media Screen iframes,
+        // World UI documents) live on one underlay stacked BEHIND the
+        // transparent WebGL canvas; each renders a matching depth-tested
+        // "punch" mesh that clears canvas pixels to alpha 0, so scene
+        // geometry occludes the DOM per pixel with MSAA edges and zero
+        // per-frame CPU work, and windows and surfaces depth-sort against
+        // each other inside the shared CSS3D scene.
         this.cssUnderlayRenderer = null;
         this.cssUnderlayScene = null;
-        // Lightweight DOM surfaces (for example a Media Screen iframe) keep
-        // the original overlay renderer above the canvas — they never gained
-        // scene occlusion and moving them would regress their entity meshes.
+        // Legacy single-scene fields: lightweight harnesses may inject one
+        // scene through a stubbed _ensureCss3d; _placedWindowScene() falls
+        // back to it. Production no longer creates this overlay layer.
         this.cssRenderer = null;
         this.cssScene = null;
         this.worldSurfaces = new Set();
@@ -210,7 +232,11 @@ export class WindowManager {
         // goes through the post-process composer (which may not preserve
         // destination alpha) or WebXR presents the scene.
         this.windowLayerMode = 'behind';
-        this.placedWindowPunchMaterial = null;
+        // Punch materials keyed by THREE side constant: windows and
+        // double-sided surfaces share the DoubleSide material; single-sided
+        // surfaces need FrontSide so no hole opens behind their hidden
+        // backface (the scene must keep its real pixels there).
+        this.placedWindowPunchMaterials = new Map();
 
         // Input routing: while the pointer rests on a visible (unoccluded)
         // window pixel the canvas drops pointer-events so the browser
@@ -343,8 +369,8 @@ export class WindowManager {
         this.placedWindowOcclusionCandidates.length = 0;
         this.placedWindowOcclusionHits.length = 0;
         this.placedWindowTraversalStack.length = 0;
-        this.placedWindowPunchMaterial?.dispose?.();
-        this.placedWindowPunchMaterial = null;
+        for (const material of this.placedWindowPunchMaterials.values()) material.dispose?.();
+        this.placedWindowPunchMaterials.clear();
         this.placedWindowOcclusionSampleCanvas = null;
         this.placedWindowOcclusionSampleContext = null;
         this.placedWindowUnsampleableTextureSources = new WeakSet();
@@ -524,7 +550,7 @@ export class WindowManager {
             this._syncPlacedWindowPunch(win, entity, scene);
         }
 
-        for (const surface of this.worldSurfaces) this._syncWorldSurface(surface);
+        for (const surface of this.worldSurfaces) this._syncWorldSurface(surface, scene);
 
         // Resolve transforms before hit-testing the window planes so the
         // interaction geometry matches the exact frame being drawn.
@@ -540,7 +566,9 @@ export class WindowManager {
             : PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS;
         if (this.placedWindowOcclusionElapsed >= PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS) {
             this.placedWindowOcclusionElapsed = 0;
-            if (anyPlaced) this._collectPlacedWindowOcclusionCandidates(scene?.scene, camera);
+            if (anyPlaced || this._anyInteractiveWorldSurface()) {
+                this._collectPlacedWindowOcclusionCandidates(scene?.scene, camera);
+            }
             else this.placedWindowOcclusionCandidates.length = 0;
         }
 
@@ -568,9 +596,9 @@ export class WindowManager {
         if (mode === this.windowLayerMode) return;
         this.windowLayerMode = mode;
         if (this.cssUnderlayRenderer?.domElement?.style) {
-            // Overlay mode rises above the canvas but stays below the world
-            // surface layer (z-index 5), keeping window-vs-surface stacking
-            // consistent with behind mode instead of flipping it.
+            // Overlay mode rises above the canvas; windows and world surfaces
+            // share this one layer, so their relative depth ordering stays
+            // intact in both modes — only scene occlusion is lost.
             this.cssUnderlayRenderer.domElement.style.zIndex = mode === 'behind' ? '1' : '4';
         }
         this._syncPlacedWindowHover();
@@ -611,13 +639,14 @@ export class WindowManager {
         mesh.visible = this.windowLayerMode === 'behind' && win.cssObj?.visible !== false;
     }
 
-    _getPlacedWindowPunchMaterial() {
-        if (this.placedWindowPunchMaterial) return this.placedWindowPunchMaterial;
+    _getPlacedWindowPunchMaterial(side = THREE.DoubleSide) {
+        const cached = this.placedWindowPunchMaterials.get(side);
+        if (cached) return cached;
         const material = new THREE.MeshBasicMaterial({
             color: 0x000000,
             opacity: 0,
             transparent: false,
-            side: THREE.DoubleSide,
+            side,
             fog: false,
             toneMapped: false
         });
@@ -627,12 +656,13 @@ export class WindowManager {
         material.blending = THREE.NoBlending;
         material.depthWrite = true;
         material.depthTest = true;
-        // Prefer the window when it sits flush against world geometry.
+        // Prefer the window when it sits flush against world geometry (a
+        // surface's own backing/bezel mesh is the common coplanar case).
         material.polygonOffset = true;
         material.polygonOffsetFactor = -1;
         material.polygonOffsetUnits = -1;
         material.name = 'grid-placed-window-punch';
-        this.placedWindowPunchMaterial = material;
+        this.placedWindowPunchMaterials.set(side, material);
         return material;
     }
 
@@ -968,28 +998,43 @@ export class WindowManager {
         this._syncPlacedWindowHover();
     }
 
-    // While the pointer rests on a visible window pixel, the canvas drops
-    // pointer-events so Chromium delivers fully native input (hover styles,
-    // focus, text selection, iframes, native resize) to the DOM stacked
-    // beneath it. Everywhere else the canvas owns input for the world.
+    // While the pointer rests on a visible window or interactive-surface
+    // pixel, the canvas drops pointer-events so Chromium delivers fully
+    // native input (hover styles, focus, text selection, iframes, native
+    // resize) to the DOM stacked beneath it. Everywhere else the canvas owns
+    // input for the world.
     _syncPlacedWindowHover() {
         const canvas = this.fallbackCanvas;
         if (!canvas?.style) return;
         let overWindow = false;
         if (this.windowLayerMode === 'behind'
             && this.placedWindowPointer.x !== null
-            && !this._destroyed) {
-            for (const win of this.windows) {
-                if (win.cssObj && win.entityId && win.placedWindowBaseVisible !== false) {
-                    overWindow = !!this._hitTestPlacedWindowAtScreen(
-                        this.placedWindowPointer.x,
-                        this.placedWindowPointer.y
-                    );
-                    break;
-                }
-            }
+            && !this._destroyed
+            && (this._anyPlacedWindowVisible() || this._anyInteractiveWorldSurface())) {
+            overWindow = !!this._hitTestPlacedWindowAtScreen(
+                this.placedWindowPointer.x,
+                this.placedWindowPointer.y
+            );
         }
         this._setCanvasPointerEventsSuppressed(overWindow);
+    }
+
+    _anyPlacedWindowVisible() {
+        for (const win of this.windows) {
+            if (win.cssObj && win.entityId && win.placedWindowBaseVisible !== false) return true;
+        }
+        return false;
+    }
+
+    // Only interactive surfaces take part in input routing; a non-interactive
+    // surface keeps pointer-events:none semantics and never covers the world
+    // or a window for input purposes.
+    _anyInteractiveWorldSurface() {
+        for (const surface of this.worldSurfaces) {
+            if (!surface.destroyed && surface.interactive
+                && surface.cssObj?.visible !== false) return true;
+        }
+        return false;
     }
 
     _setCanvasPointerEventsSuppressed(suppressed) {
@@ -1016,11 +1061,11 @@ export class WindowManager {
 
         const hit = this._hitTestPlacedWindowAtScreen(event.clientX, event.clientY)
             || (active ? { ...active, localX: active.localX, localY: active.localY } : null);
-        if (!hit?.win) return false;
+        if (!hit?.element) return false;
         const target = active?.target && isMove
             ? active.target
             : this._elementAtPlacedWindowPoint(
-                hit.win,
+                hit.element,
                 hit.localX,
                 hit.localY,
                 event.clientX,
@@ -1034,7 +1079,9 @@ export class WindowManager {
 
         if (event.type === 'pointerdown') {
             this.activeFallbackTarget = {
-                win: hit.win,
+                win: hit.win || null,
+                surface: hit.surface || null,
+                element: hit.element,
                 target,
                 localX: hit.localX,
                 localY: hit.localY,
@@ -1107,35 +1154,62 @@ export class WindowManager {
 
         const entities = this.grid.modules.get('core.entities');
         let nearest = null;
-        for (const win of this.windows) {
-            if (!win.cssObj || !win.entityId || win.placedWindowBaseVisible === false) continue;
-            const entity = entities?.api?.get?.(win.entityId);
-            if (!entity) continue;
-            win.cssObj.updateMatrixWorld?.(true);
-            const matrix = win.cssObj.matrixWorld;
-            if (!matrix || Math.abs(matrix.determinant?.() ?? 0) < 1e-12) continue;
+
+        // Windows and interactive world surfaces share one plane-intersection
+        // test in element pixel space; the nearest hit along the ray wins, so
+        // a surface in front of a window (or vice versa) takes the input.
+        const testPlane = (matrix, size, result) => {
+            if (!matrix || Math.abs(matrix.determinant?.() ?? 0) < 1e-12) return;
             this.placedWindowInverseMatrix.copy(matrix).invert();
             this.placedWindowLocalOrigin.copy(this.placedWindowRaycaster.ray.origin)
                 .applyMatrix4(this.placedWindowInverseMatrix);
             this.placedWindowLocalDirection.copy(this.placedWindowRaycaster.ray.direction)
                 .transformDirection(this.placedWindowInverseMatrix);
             const denominator = this.placedWindowLocalDirection.z;
-            if (Math.abs(denominator) < 1e-9) continue;
+            if (Math.abs(denominator) < 1e-9) return;
             const distanceAlongLocalRay = -this.placedWindowLocalOrigin.z / denominator;
-            if (distanceAlongLocalRay < 0) continue;
+            if (distanceAlongLocalRay < 0) return;
             this.placedWindowLocalPoint.copy(this.placedWindowLocalDirection)
                 .multiplyScalar(distanceAlongLocalRay)
                 .add(this.placedWindowLocalOrigin);
-            const size = placedWindowPixelSize(win, entity);
             const localX = this.placedWindowLocalPoint.x + size.width / 2;
             const localY = size.height / 2 - this.placedWindowLocalPoint.y;
-            if (localX < 0 || localX > size.width || localY < 0 || localY > size.height) continue;
+            if (localX < 0 || localX > size.width || localY < 0 || localY > size.height) return;
             this.placedWindowWorldPoint.copy(this.placedWindowLocalPoint).applyMatrix4(matrix);
             const distance = this.placedWindowRaycaster.ray.origin
                 .distanceTo(this.placedWindowWorldPoint);
             if (!nearest || distance < nearest.distance) {
-                nearest = { win, entity, localX, localY, distance };
+                nearest = { ...result, localX, localY, distance };
             }
+        };
+
+        for (const win of this.windows) {
+            if (!win.cssObj || !win.entityId || win.placedWindowBaseVisible === false) continue;
+            const entity = entities?.api?.get?.(win.entityId);
+            if (!entity) continue;
+            win.cssObj.updateMatrixWorld?.(true);
+            testPlane(
+                win.cssObj.matrixWorld,
+                placedWindowPixelSize(win, entity),
+                { win, entity, element: win.el }
+            );
+        }
+
+        for (const surface of this.worldSurfaces) {
+            if (surface.destroyed || !surface.interactive
+                || surface.cssObj?.visible === false || !surface.element) continue;
+            // A single-sided surface hides its backface; its punch keeps the
+            // scene's pixels there too, so from behind there is nothing to
+            // interact with and the world keeps the input.
+            surface.anchor?.updateWorldMatrix?.(true, false);
+            const matrix = surface.anchor?.matrixWorld;
+            if (!surface.doubleSided && matrix) {
+                this.placedWindowWorldPoint.setFromMatrixColumn(matrix, 2);
+                this.placedWindowLocalPoint.setFromMatrixPosition(matrix)
+                    .sub(this.placedWindowRaycaster.ray.origin);
+                if (this.placedWindowWorldPoint.dot(this.placedWindowLocalPoint) > 0) continue;
+            }
+            testPlane(matrix, worldSurfacePixelSize(surface), { surface, element: surface.element });
         }
 
         // Punch-through occlusion is per pixel on the GPU; mirror it for
@@ -1165,8 +1239,9 @@ export class WindowManager {
         return nearest;
     }
 
-    _elementAtPlacedWindowPoint(win, localX, localY, clientX, clientY) {
-        const element = win?.el;
+    // `element` is the hit plane's DOM root: a placed window's el or a world
+    // surface's element.
+    _elementAtPlacedWindowPoint(element, localX, localY, clientX, clientY) {
         if (!element) return null;
         if (typeof document.elementFromPoint !== 'function') return element;
         const cameraElement = element.parentElement || element.parentNode;
@@ -1178,9 +1253,9 @@ export class WindowManager {
             saved.push([node, property, node.style[property]]);
             node.style[property] = value;
         };
-        // The underlay container stacks at z-index -1 and forms a stacking
-        // context, so the element's own z lift cannot escape it — raise the
-        // container itself for the duration of the probe.
+        // The underlay container stacks beneath the raised canvas and forms
+        // a stacking context, so the element's own z lift cannot escape it —
+        // raise the container itself for the duration of the probe.
         setStyle(viewElement, 'transform', 'none');
         setStyle(viewElement, 'zIndex', '2147483647');
         setStyle(cameraElement, 'transform', 'none');
@@ -1203,10 +1278,13 @@ export class WindowManager {
     }
 
     /**
-     * Add a DOM element to the shared CSS3D layer and make it follow a
-     * Three.js Object3D.  The caller owns the anchor and must dispose the
-     * returned handle with its runtime.  Keeping this in WindowManager gives
-     * UI hot reload one authoritative place to tear down every DOM surface.
+     * Add a DOM element to the shared behind-canvas CSS3D underlay and make
+     * it follow a Three.js Object3D. Like placed windows, the surface shows
+     * through a depth-tested punch mesh, so scene geometry occludes it per
+     * pixel and it depth-sorts correctly against placed windows. The caller
+     * owns the anchor and must dispose the returned handle with its runtime.
+     * Keeping this in WindowManager gives UI hot reload one authoritative
+     * place to tear down every DOM surface.
      */
     createWorldSurface({ element, anchor, interactive = true, doubleSided = false } = {}) {
         if (!element || !anchor?.matrixWorld) {
@@ -1228,6 +1306,9 @@ export class WindowManager {
             anchor,
             cssObj,
             interactive: initiallyInteractive,
+            doubleSided: doubleSided === true,
+            punchMesh: null,
+            punchSize: null,
             destroyed: false,
             _syncInteraction: () => {
                 const active = !surface.destroyed && surface.interactive
@@ -1255,7 +1336,13 @@ export class WindowManager {
             },
             setDoubleSided: (enabled) => {
                 if (surface.destroyed) return false;
+                surface.doubleSided = enabled === true;
                 element.style.backfaceVisibility = enabled ? 'visible' : 'hidden';
+                if (surface.punchMesh) {
+                    surface.punchMesh.material = this._getPlacedWindowPunchMaterial(
+                        surface.doubleSided ? THREE.DoubleSide : THREE.FrontSide
+                    );
+                }
                 return true;
             },
             destroy: () => {
@@ -1264,18 +1351,19 @@ export class WindowManager {
                 surface._syncInteraction();
                 if (element.contains?.(document.activeElement)) document.activeElement?.blur?.();
                 this.worldSurfaces.delete(surface);
+                this._removeWorldSurfacePunch(surface);
                 cssObj.removeFromParent?.();
                 element.remove?.();
                 return true;
             }
         };
         this.worldSurfaces.add(surface);
-        this.cssScene.add(cssObj);
-        this._syncWorldSurface(surface);
+        this._placedWindowScene().add(cssObj);
+        this._syncWorldSurface(surface, this.grid.modules.get('core.scene'));
         return surface;
     }
 
-    _syncWorldSurface(surface) {
+    _syncWorldSurface(surface, scene = null) {
         if (surface.destroyed || !surface.anchor) return;
         surface.anchor.updateWorldMatrix?.(true, false);
         // Preserve the complete transform, including shear introduced by a
@@ -1287,6 +1375,57 @@ export class WindowManager {
         const visible = this._isObjectHierarchyVisible(surface.anchor);
         surface.cssObj.visible = visible;
         surface._syncInteraction?.();
+        this._syncWorldSurfacePunch(surface, scene);
+    }
+
+    // World surfaces punch the canvas exactly like placed windows: the mesh
+    // is authored in element pixel units (the anchor's scale maps px to
+    // world, mirroring what CSS3DRenderer does with the copied matrix) and
+    // adopts the anchor's full world matrix, shear included.
+    _syncWorldSurfacePunch(surface, scene) {
+        const sceneRoot = scene?.scene;
+        if (!sceneRoot?.add) return;
+        const size = worldSurfacePixelSize(surface);
+        let mesh = surface.punchMesh;
+        if (!mesh) {
+            mesh = new THREE.Mesh(
+                new THREE.PlaneGeometry(size.width, size.height),
+                this._getPlacedWindowPunchMaterial(
+                    surface.doubleSided ? THREE.DoubleSide : THREE.FrontSide
+                )
+            );
+            mesh.name = 'grid-world-surface-punch';
+            // Same contract as window punches: never picked, never shadowed,
+            // never an input occluder, main render camera only.
+            mesh.raycast = () => {};
+            mesh.castShadow = false;
+            mesh.receiveShadow = false;
+            mesh.layers.set(PLACED_WINDOW_PUNCH_LAYER);
+            mesh.userData.gridPlacedWindowPunch = true;
+            mesh.matrixAutoUpdate = false;
+            surface.punchMesh = mesh;
+            surface.punchSize = { width: size.width, height: size.height };
+        } else if (surface.punchSize?.width !== size.width
+            || surface.punchSize?.height !== size.height) {
+            mesh.geometry?.dispose?.();
+            mesh.geometry = new THREE.PlaneGeometry(size.width, size.height);
+            surface.punchSize = { width: size.width, height: size.height };
+        }
+        // A core.scene reload replaces the scene graph; re-adopt the mesh.
+        if (mesh.parent !== sceneRoot) sceneRoot.add(mesh);
+        mesh.matrix.copy(surface.anchor.matrixWorld);
+        mesh.matrixWorldNeedsUpdate = true;
+        mesh.visible = this.windowLayerMode === 'behind'
+            && surface.cssObj?.visible !== false;
+    }
+
+    _removeWorldSurfacePunch(surface) {
+        const mesh = surface?.punchMesh;
+        if (!mesh) return;
+        surface.punchMesh = null;
+        surface.punchSize = null;
+        mesh.removeFromParent?.();
+        mesh.geometry?.dispose?.();
     }
 
     _isObjectHierarchyVisible(object) {
@@ -1922,30 +2061,17 @@ export class WindowManager {
     }
 
     _ensureCss3d() {
-        if (this.cssRenderer) return;
+        if (this.cssUnderlayRenderer) return;
 
-        // Overlay layer above the canvas: world surfaces (Media Screens,
-        // World UI documents) keep their historical stacking. Known
-        // limitation: because windows and surfaces now composite in separate
-        // layers, a placed window that is closer to the camera than a world
-        // surface still paints beneath it where they overlap on screen.
-        // Migrating surfaces onto the punch-through underlay (giving them
-        // per-pixel scene occlusion too) is the follow-up that removes this.
-        this.cssRenderer = new CSS3DRenderer();
-        this.cssRenderer.setSize(window.innerWidth, window.innerHeight);
-        const dom = this.cssRenderer.domElement;
-        dom.style.cssText = 'position:fixed;top:0;left:0;z-index:5;pointer-events:none;';
-        document.body.appendChild(dom);
-
-        this.cssScene = new THREE.Scene();
-
-        // Underlay layer behind the canvas: placed windows show through the
-        // alpha-0 holes their punch meshes clear in the WebGL frame. The
-        // canvas is raised to a positive stacking level above this layer
-        // (see _bindPlacedWindowFallbackCanvas) instead of pushing the layer
-        // to a negative z-index — Chromium refuses to hit-test 3D-transformed
-        // DOM inside a negative-z stacking context, which would break native
-        // pointer routing to the windows.
+        // One underlay layer behind the canvas hosts placed windows and
+        // world surfaces together: each shows through the alpha-0 hole its
+        // punch mesh clears in the WebGL frame, and both kinds depth-sort
+        // against each other inside the shared CSS3D scene. The canvas is
+        // raised to a positive stacking level above this layer (see
+        // _bindPlacedWindowFallbackCanvas) instead of pushing the layer to a
+        // negative z-index — Chromium refuses to hit-test 3D-transformed DOM
+        // inside a negative-z stacking context, which would break native
+        // pointer routing to the windows and surfaces.
         this.cssUnderlayRenderer = new CSS3DRenderer();
         this.cssUnderlayRenderer.setSize(window.innerWidth, window.innerHeight);
         const underlayDom = this.cssUnderlayRenderer.domElement;
@@ -2228,13 +2354,22 @@ export class WindowManager {
         const fallbackHit = this._hitTestPlacedWindowAtScreen(e.clientX, e.clientY);
         if (fallbackHit?.win) {
             const target = this._elementAtPlacedWindowPoint(
-                fallbackHit.win,
+                fallbackHit.element,
                 fallbackHit.localX,
                 fallbackHit.localY,
                 e.clientX,
                 e.clientY
             );
             this._consumePlacedWindowWheel(e, fallbackHit.win, target, true);
+            return;
+        }
+        if (fallbackHit?.surface) {
+            // Same contract as the elementFromPoint surface branch below: an
+            // interactive surface owns the wheel gesture so it can never
+            // zoom/drag the world underneath (iframes consume their own
+            // wheel events natively and never reach this handler).
+            e.preventDefault();
+            e.stopPropagation();
             return;
         }
 
