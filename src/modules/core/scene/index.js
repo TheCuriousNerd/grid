@@ -80,6 +80,11 @@ export const DEFAULT_SCENE_LIGHTING = Object.freeze({
     directionalIntensity: 1.6,
     directionalPosition: Object.freeze({ x: 8, y: 14, z: 6 })
 });
+const DEFAULT_DIRECTIONAL_LIGHT_DISTANCE = Math.hypot(
+    DEFAULT_SCENE_LIGHTING.directionalPosition.x,
+    DEFAULT_SCENE_LIGHTING.directionalPosition.y,
+    DEFAULT_SCENE_LIGHTING.directionalPosition.z
+);
 export const DEFAULT_SCENE_GRID = Object.freeze({
     showGrid: true,
     centerLineColor: '#444444',
@@ -555,6 +560,45 @@ export function normalizeSceneLighting(value = {}) {
         ? lighting.directionalPosition
         : {};
     const defaults = DEFAULT_SCENE_LIGHTING;
+    let directionalPosition;
+    if (lighting.directionalDirection && typeof lighting.directionalDirection === 'object') {
+        const fallback = defaults.directionalPosition;
+        const rawDirection = [
+            Number(lighting.directionalDirection.x),
+            Number(lighting.directionalDirection.y),
+            Number(lighting.directionalDirection.z)
+        ];
+        const direction = rawDirection.every(Number.isFinite)
+            ? rawDirection
+            : [-fallback.x, -fallback.y, -fallback.z];
+        let length = Math.hypot(...direction);
+        if (length < 1e-8) {
+            direction.splice(0, 3, -fallback.x, -fallback.y, -fallback.z);
+            length = Math.hypot(...direction);
+        }
+        // Three's DirectionalLight shines from its position toward its target.
+        // World-lighting authors think in terms of the direction the sun rays
+        // travel, so place the light on the inverse normalized vector. Its
+        // distance is deliberately fixed: it does not affect illumination and
+        // only keeps the shadow-camera precision stable.
+        directionalPosition = {
+            x: -direction[0] / length * DEFAULT_DIRECTIONAL_LIGHT_DISTANCE,
+            y: -direction[1] / length * DEFAULT_DIRECTIONAL_LIGHT_DISTANCE,
+            z: -direction[2] / length * DEFAULT_DIRECTIONAL_LIGHT_DISTANCE
+        };
+    } else {
+        directionalPosition = {
+            x: normalizeFiniteNumber(
+                position.x, defaults.directionalPosition.x,
+                -MAX_LIGHT_POSITION, MAX_LIGHT_POSITION),
+            y: normalizeFiniteNumber(
+                position.y, defaults.directionalPosition.y,
+                -MAX_LIGHT_POSITION, MAX_LIGHT_POSITION),
+            z: normalizeFiniteNumber(
+                position.z, defaults.directionalPosition.z,
+                -MAX_LIGHT_POSITION, MAX_LIGHT_POSITION)
+        };
+    }
     return {
         hemisphereSkyColor: splitSerializedColor(normalizeSceneColor(
             lighting.hemisphereSkyColor, defaults.hemisphereSkyColor)).rgb,
@@ -574,17 +618,7 @@ export function normalizeSceneLighting(value = {}) {
             0,
             MAX_LIGHT_INTENSITY
         ),
-        directionalPosition: {
-            x: normalizeFiniteNumber(
-                position.x, defaults.directionalPosition.x,
-                -MAX_LIGHT_POSITION, MAX_LIGHT_POSITION),
-            y: normalizeFiniteNumber(
-                position.y, defaults.directionalPosition.y,
-                -MAX_LIGHT_POSITION, MAX_LIGHT_POSITION),
-            z: normalizeFiniteNumber(
-                position.z, defaults.directionalPosition.z,
-                -MAX_LIGHT_POSITION, MAX_LIGHT_POSITION)
-        }
+        directionalPosition
     };
 }
 
@@ -1048,7 +1082,7 @@ export default {
         this.liveEquirectangularBackground = createLiveEquirectangularBackground();
         this.scene.add(this.liveEquirectangularBackground);
 
-        // Lighting: hemisphere fill (sky/ground tint) plus a directional key
+        // Lighting: hemisphere fill (sky/ground tint) plus a directional sun
         // light so lit materials (MeshStandard/Phong on entities and imported
         // models) have shape instead of rendering black.
         const defaultLighting = normalizeSceneLighting();
@@ -1953,6 +1987,8 @@ export default {
         // environment. Beyond the two lights, `value` also accepts renderer
         // environment options: toneMapping ('aces'|'none'), exposure, fog
         // ({ enabled, color, near, far }), keyCastShadow, and shadowCatcher.
+        // The directional sun accepts either its legacy `directionalPosition`
+        // or a normalized `directionalDirection` describing where rays travel.
         applyLighting(ownerToken, value = {}) {
             if (ownerToken === null || ownerToken === undefined
                 || !this.hemisphereLight || !this.directionalLight) return false;

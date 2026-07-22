@@ -43,6 +43,7 @@ import {
 } from '../src/modules/core/components/builtins/ModelComponent.js';
 import {
     createSpaceLightingComponentDefinition,
+    DEFAULT_SPACE_SUN_DIRECTION,
     SPACE_LIGHTING_DEFAULTS,
     SpaceLightingComponentRuntime
 } from '../src/modules/core/components/builtins/SpaceLightingComponent.js';
@@ -2833,20 +2834,22 @@ test('space component editing uses remote Admin grants and keeps Plaza read-only
     assert.equal(canModifySpaceComponents(grid, spaces), false);
 });
 
-test('Space Lighting maps the legacy defaults and stale runtime cleanup cannot reset a replacement', () => {
+test('Space Lighting exposes a world sun, migrates legacy positions, and guards replacement cleanup', () => {
     const definition = createSpaceLightingComponentDefinition();
     assert.equal(definition.type, 'space-lighting');
+    assert.equal(definition.version, 2);
     assert.deepEqual(definition.targets, ['space']);
     assert.equal(definition.allowMultiple, false);
     assert.deepEqual(SPACE_LIGHTING_DEFAULTS, {
         skyColor: DEFAULT_SCENE_LIGHTING.hemisphereSkyColor,
         groundColor: DEFAULT_SCENE_LIGHTING.hemisphereGroundColor,
         fillIntensity: DEFAULT_SCENE_LIGHTING.hemisphereIntensity,
+        sunEnabled: true,
         keyColor: DEFAULT_SCENE_LIGHTING.directionalColor,
         keyIntensity: DEFAULT_SCENE_LIGHTING.directionalIntensity,
-        keyX: DEFAULT_SCENE_LIGHTING.directionalPosition.x,
-        keyY: DEFAULT_SCENE_LIGHTING.directionalPosition.y,
-        keyZ: DEFAULT_SCENE_LIGHTING.directionalPosition.z,
+        keyX: DEFAULT_SPACE_SUN_DIRECTION.x,
+        keyY: DEFAULT_SPACE_SUN_DIRECTION.y,
+        keyZ: DEFAULT_SPACE_SUN_DIRECTION.z,
         toneMapping: DEFAULT_SCENE_ENVIRONMENT.toneMapping,
         exposure: DEFAULT_SCENE_ENVIRONMENT.exposure,
         keyCastShadow: DEFAULT_SCENE_ENVIRONMENT.keyCastShadow,
@@ -2856,6 +2859,39 @@ test('Space Lighting maps the legacy defaults and stale runtime cleanup cannot r
         fogNear: DEFAULT_SCENE_ENVIRONMENT.fog.near,
         fogFar: DEFAULT_SCENE_ENVIRONMENT.fog.far
     });
+    assert.equal(definition.propertySchema.fillIntensity.editor, 'range-number');
+    assert.equal(definition.propertySchema.skyColor.alpha, false);
+    assert.equal(definition.propertySchema.keyColor.alpha, false);
+    assert.equal(definition.propertySchema.fogColor.alpha, false);
+    assert.equal(definition.propertySchema.fillIntensity.max, 100,
+        'the v2 schema preserves every intensity accepted by v1');
+    assert.equal(definition.propertySchema.fillIntensity.sliderMax, 10);
+    assert.equal(definition.propertySchema.keyIntensity.editor, 'range-number');
+    assert.equal(definition.propertySchema.keyIntensity.sliderMax, 20);
+    assert.equal(definition.propertySchema.keyX.editor, 'direction3d');
+    assert.deepEqual(definition.propertySchema.keyX.keys, ['keyX', 'keyY', 'keyZ']);
+    assert.equal(definition.propertySchema.keyY.editor, 'hidden');
+    assert.equal(definition.propertySchema.exposure.editor, 'range-number');
+
+    const migrated = definition.migrations[1]({
+        id: 'legacy-space-lighting',
+        type: 'space-lighting',
+        version: 1,
+        enabled: true,
+        properties: {
+            ...SPACE_LIGHTING_DEFAULTS,
+            keyX: 0,
+            keyY: 10,
+            keyZ: 0
+        }
+    });
+    assert.equal(migrated.version, 2);
+    assert.equal(migrated.properties.sunEnabled, true);
+    assert.deepEqual([
+        migrated.properties.keyX,
+        migrated.properties.keyY,
+        migrated.properties.keyZ
+    ], [0, -1, 0], 'an overhead legacy light becomes downward-travelling sun rays');
 
     const component = {
         id: 'space-lighting-1',
@@ -2888,7 +2924,12 @@ test('Space Lighting maps the legacy defaults and stale runtime cleanup cannot r
     const original = new SpaceLightingComponentRuntime(context);
     original.start();
     assert.deepEqual(applications[0].value, {
-        ...DEFAULT_SCENE_LIGHTING,
+        hemisphereSkyColor: DEFAULT_SCENE_LIGHTING.hemisphereSkyColor,
+        hemisphereGroundColor: DEFAULT_SCENE_LIGHTING.hemisphereGroundColor,
+        hemisphereIntensity: DEFAULT_SCENE_LIGHTING.hemisphereIntensity,
+        directionalColor: DEFAULT_SCENE_LIGHTING.directionalColor,
+        directionalIntensity: DEFAULT_SCENE_LIGHTING.directionalIntensity,
+        directionalDirection: { ...DEFAULT_SPACE_SUN_DIRECTION },
         toneMapping: DEFAULT_SCENE_ENVIRONMENT.toneMapping,
         exposure: DEFAULT_SCENE_ENVIRONMENT.exposure,
         keyCastShadow: DEFAULT_SCENE_ENVIRONMENT.keyCastShadow,
@@ -2896,17 +2937,25 @@ test('Space Lighting maps the legacy defaults and stale runtime cleanup cannot r
         fog: { ...DEFAULT_SCENE_ENVIRONMENT.fog }
     });
     component.properties.skyColor = '#102030';
-    component.properties.keyX = -4;
+    component.properties.keyX = 1;
+    component.properties.keyY = 0;
+    component.properties.keyZ = 0;
     component.properties.fogEnabled = true;
     component.properties.fogNear = 50;
     component.properties.fogFar = 20;
     original.update();
     assert.equal(applications[1].owner, applications[0].owner);
     assert.equal(applications[1].value.hemisphereSkyColor, '#102030');
-    assert.equal(applications[1].value.directionalPosition.x, -4);
+    assert.deepEqual(applications[1].value.directionalDirection, { x: 1, y: 0, z: 0 });
     assert.equal(applications[1].value.fog.enabled, true);
     assert.ok(applications[1].value.fog.far > applications[1].value.fog.near,
         'an inverted fog range is clamped so far stays beyond near');
+    component.properties.sunEnabled = false;
+    original.update();
+    assert.equal(applications.at(-1).value.directionalIntensity, 0,
+        'the sun can be disabled without losing its authored intensity');
+    assert.equal(applications.at(-1).value.keyCastShadow, false,
+        'disabling the sun also disables its shadow pass');
 
     const replacement = new SpaceLightingComponentRuntime(context);
     replacement.start();
