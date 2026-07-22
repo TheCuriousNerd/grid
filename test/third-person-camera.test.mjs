@@ -452,7 +452,7 @@ test('zooming into first person preserves facing after look input clears the han
         'the visible handoff direction is retained instead of recomputing a zero-length look-at');
 });
 
-test('position and rotation settings move only the third-person camera and persist', () => {
+test('position settings move the third-person camera and Y orbit center together', () => {
     const { scene, storageWrites, emitted } = createHarness();
     scene.api.setCameraMode('third', { persist: false });
     const anchor = scene.thirdPersonPlayerPosition.clone();
@@ -482,12 +482,12 @@ test('position and rotation settings move only the third-person camera and persi
         THREE.MathUtils.degToRad(30),
         'YXZ'
     ));
-    const stableDiscCenter = anchor.clone();
-    stableDiscCenter.y += AVATAR_DISC_CENTER_HEIGHT;
+    const shiftedOrbitCenter = anchor.clone();
+    shiftedOrbitCenter.y += AVATAR_DISC_CENTER_HEIGHT + 3;
     const expectedCameraRotation = new THREE.Quaternion()
         .setFromRotationMatrix(new THREE.Matrix4().lookAt(
             scene.camera.position,
-            stableDiscCenter,
+            shiftedOrbitCenter,
             scene.camera.up
         ))
         .multiply(expectedRotation)
@@ -539,7 +539,7 @@ test('third-person movement translates the player anchor and camera together', (
     });
 });
 
-test('Walk Mode third-person orbit target stays fixed at the avatar disc center', () => {
+test('Walk Mode default third-person orbit stays fixed at the avatar disc center', () => {
     const { scene } = createHarness({ walkMode: true });
     scene.api.setCameraMode('third', { persist: false });
     scene._thirdPersonHandoffQuaternion = null;
@@ -606,6 +606,44 @@ test('third-person vertical look orbits the camera around the stable disc center
     const viewDirection = new THREE.Vector3();
     scene.camera.getWorldDirection(viewDirection);
     assert.ok(viewDirection.dot(directionToAvatar) > 1 - 1e-9);
+});
+
+test('third-person vertical look orbits around the authored Y center', () => {
+    const input = {
+        getKeys: () => ({
+            forward: false,
+            backward: false,
+            left: false,
+            right: false,
+            up: false,
+            down: false,
+            sprint: false,
+            rotateLeft: false,
+            rotateRight: false
+        }),
+        getMouseDelta: () => ({
+            x: 0,
+            y: (Math.PI / 2) / 0.005
+        })
+    };
+    const { scene } = createHarness({ input });
+    scene.api.setCameraMode('third', { persist: false });
+    scene.api.setThirdPersonPositionOffset({ y: 2 }, { persist: false });
+    const anchor = scene.thirdPersonPlayerPosition.clone();
+
+    scene.handleInput(0);
+
+    const shiftedOrbitCenter = anchor.clone();
+    shiftedOrbitCenter.y += AVATAR_DISC_CENTER_HEIGHT + 2;
+    assert.ok(scene.camera.position.distanceTo(
+        shiftedOrbitCenter.clone().add(new THREE.Vector3(0, 4, 0))
+    ) < 1e-9, 'the camera pitches around the Y-shifted center');
+    const directionToShiftedCenter = shiftedOrbitCenter
+        .sub(scene.camera.position)
+        .normalize();
+    const viewDirection = new THREE.Vector3();
+    scene.camera.getWorldDirection(viewDirection);
+    assert.ok(viewDirection.dot(directionToShiftedCenter) > 1 - 1e-9);
 });
 
 test('legacy direct camera teleports become player teleports in third person', () => {
