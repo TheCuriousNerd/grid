@@ -8,7 +8,6 @@ const MIN_WINDOW_PLACEMENT_DISTANCE = 3.5;
 const WINDOW_PLACEMENT_MARGIN = 1.15;
 const DESKTOP_WINDOW_MARGIN = 20;
 const PLACED_WINDOW_HEADER_GAP = 8;
-const PLACED_WINDOW_HEADER_VISIBLE_HEIGHT = 56;
 
 export function clampDesktopWindowPosition({
     x,
@@ -1129,7 +1128,7 @@ export class WindowManager {
     }
 
     _cascadePlacedWindowPosition(position, rect, camera) {
-        const bounds = projectedWindowBounds(position, rect, camera);
+        let bounds = projectedWindowBounds(position, rect, camera);
         if (!bounds) return position;
 
         const overlappingHeaders = [];
@@ -1146,22 +1145,81 @@ export class WindowManager {
 
         // Managed windows share one CSS3D layer. If two anchors begin on the
         // camera ray, the newer DOM surface completely covers the older one,
-        // including its move grip. Cascade the new panel just below every
-        // overlapping title bar so each placed window retains an exposed way
-        // to focus, move, retract, or close it. The body remains as high as the
-        // viewport permits; with a crowded view, keeping the title bar visible
-        // takes priority over keeping the entire body on screen.
-        const desiredTop = Math.max(
+        // including its move grip. Prefer cascading below every overlapping
+        // title bar, but switch above them when there is not enough room for
+        // the full new panel. This keeps both its title bar and native resize
+        // handle usable instead of trading one inaccessible control for the
+        // other.
+        const minTop = DESKTOP_WINDOW_MARGIN;
+        let maxTop = Math.max(
+            minTop,
+            window.innerHeight - bounds.height - DESKTOP_WINDOW_MARGIN
+        );
+        let desiredBelowTop = Math.max(
             bounds.top,
             ...overlappingHeaders.map((headerRect) => headerRect.bottom + PLACED_WINDOW_HEADER_GAP)
         );
-        const maxTop = Math.max(
-            DESKTOP_WINDOW_MARGIN,
-            window.innerHeight - PLACED_WINDOW_HEADER_VISIBLE_HEIGHT - DESKTOP_WINDOW_MARGIN
+        let desiredAboveTop = Math.min(
+            bounds.top,
+            ...overlappingHeaders.map((headerRect) => (
+                headerRect.top - PLACED_WINDOW_HEADER_GAP - bounds.height
+            ))
         );
-        const targetTop = Math.min(desiredTop, maxTop);
-        const offsetPixels = Math.max(0, targetTop - bounds.top);
-        if (offsetPixels <= 0) return position;
+        let targetTop;
+        if (desiredBelowTop <= maxTop) {
+            targetTop = Math.max(minTop, desiredBelowTop);
+        } else if (desiredAboveTop >= minTop) {
+            targetTop = Math.min(maxTop, desiredAboveTop);
+        } else {
+            // The panel may be too large to fit on either side at its initial
+            // depth. Move it farther from the camera until the larger free
+            // region can contain the full projected panel, then cascade into
+            // that region. This preserves both windows' controls without
+            // clipping the new panel's resize handle.
+            const highestHeaderTop = Math.min(...overlappingHeaders.map((headerRect) => headerRect.top));
+            const lowestHeaderBottom = Math.max(...overlappingHeaders.map((headerRect) => headerRect.bottom));
+            const availableAbove = highestHeaderTop - PLACED_WINDOW_HEADER_GAP - minTop;
+            const availableBelow = window.innerHeight - DESKTOP_WINDOW_MARGIN -
+                lowestHeaderBottom - PLACED_WINDOW_HEADER_GAP;
+            const placeAbove = availableAbove >= availableBelow;
+            const availableHeight = Math.max(0, placeAbove ? availableAbove : availableBelow);
+
+            if (availableHeight > 0 && bounds.height > availableHeight) {
+                const forward = new THREE.Vector3();
+                camera.getWorldDirection(forward);
+                const depth = position.clone().sub(camera.position).dot(forward);
+                // CSS3DRenderer's transformed DOM bounds can be slightly
+                // larger than the pinhole projection estimate. Reuse the
+                // initial-placement safety margin so the browser-rendered
+                // title bar and resize edge remain comfortably in frame.
+                const targetDepth = depth * (bounds.height / availableHeight) *
+                    WINDOW_PLACEMENT_MARGIN;
+                position.copy(camera.position).addScaledVector(forward, targetDepth);
+                bounds = projectedWindowBounds(position, rect, camera) || bounds;
+                maxTop = Math.max(
+                    minTop,
+                    window.innerHeight - bounds.height - DESKTOP_WINDOW_MARGIN
+                );
+                desiredBelowTop = Math.max(
+                    bounds.top,
+                    ...overlappingHeaders.map((headerRect) => (
+                        headerRect.bottom + PLACED_WINDOW_HEADER_GAP
+                    ))
+                );
+                desiredAboveTop = Math.min(
+                    bounds.top,
+                    ...overlappingHeaders.map((headerRect) => (
+                        headerRect.top - PLACED_WINDOW_HEADER_GAP - bounds.height
+                    ))
+                );
+            }
+
+            targetTop = placeAbove
+                ? Math.max(minTop, desiredAboveTop)
+                : Math.min(maxTop, desiredBelowTop);
+        }
+        const offsetPixels = targetTop - bounds.top;
+        if (Math.abs(offsetPixels) < 0.001) return position;
 
         const cameraUp = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1).normalize();
         position.addScaledVector(cameraUp, -offsetPixels / bounds.pixelsPerWorldUnit);
