@@ -1641,7 +1641,8 @@ export default {
                 try {
                     const result = await this.transactions.execute(rawTarget, [{
                         op: 'insert',
-                        component
+                        component,
+                        ...(Number.isSafeInteger(options.index) ? { index: options.index } : {})
                     }], options);
                     return cloneJSON(
                         result.components.find((candidate) => candidate?.id === component.id),
@@ -1707,7 +1708,10 @@ export default {
                 throw new Error(finalPrepared.errors.map((error) => error.message).join('; ')
                     || 'The copied component is not compatible with this target');
             }
-            resolved.components.push(finalPrepared.component);
+            const index = Number.isSafeInteger(options.index)
+                ? Math.max(0, Math.min(resolved.components.length, options.index))
+                : resolved.components.length;
+            resolved.components.splice(index, 0, finalPrepared.component);
             this.runtime.reconcileTarget(resolved.target);
             this._commitTarget(resolved.target);
             return cloneJSON(finalPrepared.component, null);
