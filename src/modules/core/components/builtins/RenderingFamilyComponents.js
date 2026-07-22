@@ -450,7 +450,12 @@ export class ReflectionProbeComponentRuntime {
         this.elapsed = 0;
         const wasVisible = this.context.object.mesh.visible;
         this.context.object.mesh.visible = false;
-        try { this.camera.update(sceneModule.renderer, sceneModule.scene); }
+        try {
+            const capture = () => this.camera.update(sceneModule.renderer, sceneModule.scene);
+            if (sceneModule.api?.withWorldDomPortalsSuspended) {
+                sceneModule.api.withWorldDomPortalsSuspended(capture);
+            } else capture();
+        }
         finally { this.context.object.mesh.visible = wasVisible; }
         this._applyProbeTexture();
         this.context.setStatus('ready', 'Probe captured and applied; texture is renderer-owned and transient');

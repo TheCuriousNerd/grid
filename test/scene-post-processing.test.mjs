@@ -1,18 +1,23 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
 
 import {
     buildCameraEffectFragmentShader,
+    MAX_POST_PROCESS_MSAA_SAMPLES,
+    MultisampledSceneRenderPass,
     normalizeCameraEffectConfig,
     PostProcessManager,
+    PremultipliedAlphaOutputPass,
     ResolutionScaledShaderPass
 } from '../src/modules/core/scene/PostProcessManager.js';
 
 class FakeComposer {
     static instances = [];
 
-    constructor(renderer) {
+    constructor(renderer, renderTarget) {
         this.renderer = renderer;
+        this.renderTarget = renderTarget;
         this.passes = [];
         this.renderCalls = [];
         this.disposed = false;
@@ -23,7 +28,13 @@ class FakeComposer {
 
     addPass(pass) { this.passes.push(pass); }
     setPixelRatio(value) { this.pixelRatio = value; }
-    setSize(width, height) { this.size = { width, height }; }
+    setSize(width, height) {
+        this.size = { width, height };
+        const targetWidth = Math.max(1, Math.round(width * (this.pixelRatio || 1)));
+        const targetHeight = Math.max(1, Math.round(height * (this.pixelRatio || 1)));
+        this.renderTarget.setSize?.(targetWidth, targetHeight);
+        for (const pass of this.passes) pass.setSize?.(targetWidth, targetHeight);
+    }
 
     render(deltaTime) {
         this.renderCalls.push(deltaTime);
@@ -78,10 +89,24 @@ class FakeOutputPass {
 
 function createHarness(options = {}) {
     FakeComposer.instances.length = 0;
+    const rendererMaxSamples = Number.isFinite(Number(options.rendererMaxSamples))
+        ? Math.max(0, Math.floor(Number(options.rendererMaxSamples)))
+        : 8;
+    const managerOptions = { ...options };
+    delete managerOptions.rendererMaxSamples;
+    const useDefaultRenderPass = managerOptions.useDefaultRenderPass === true;
+    delete managerOptions.useDefaultRenderPass;
+    const classes = {
+        EffectComposer: FakeComposer,
+        ShaderPass: FakeShaderPass,
+        OutputPass: FakeOutputPass
+    };
+    if (!useDefaultRenderPass) classes.RenderPass = FakeRenderPass;
     const renderer = {
         directRenders: 0,
         resetTargets: 0,
         debug: { onShaderError: null },
+        capabilities: { maxSamples: rendererMaxSamples },
         render(scene, camera) {
             this.directRenders++;
             this.lastScene = scene;
@@ -101,13 +126,8 @@ function createHarness(options = {}) {
         width: 800,
         height: 450,
         pixelRatio: 2,
-        ...options,
-        classes: {
-            EffectComposer: FakeComposer,
-            RenderPass: FakeRenderPass,
-            ShaderPass: FakeShaderPass,
-            OutputPass: FakeOutputPass
-        }
+        ...managerOptions,
+        classes
     });
     return { manager, renderer, scene, camera };
 }
@@ -169,13 +189,44 @@ test('camera effect normalization and shader wrapper expose the bounded fragment
     assert.match(shader, /uniform sampler2D tDiffuse/);
     assert.match(shader, /uniform vec2 uResolution/);
     assert.match(shader, /color\.rgb = 1\.0 - color\.rgb/);
-    assert.match(shader, /gl_FragColor = mix\(/);
-    assert.match(shader, /texture2D\(tDiffuse, clamp\(vUv/);
+    assert.match(shader, /vec4 gridReadColor\(vec2 uv\)/);
+    assert.match(shader, /value\.rgb \/= value\.a/,
+        'camera effects consume renderer-premultiplied scene color as straight RGB');
+    assert.match(shader, /vec4 gridReadColorOrFallback\(vec2 uv, vec4 fallbackColor\)/);
+    assert.match(shader, /return value\.a > 0\.00001 \? value : fallbackColor/,
+        'transparent portal taps reuse covered scene color instead of injecting black');
+    assert.match(shader, /gl_FragColor = vec4\(effectColor\.rgb \* coverage, coverage\)/,
+        'camera effects preserve and safely premultiply the DOM portal boundary');
+
+    const outputPass = new PremultipliedAlphaOutputPass();
+    assert.match(outputPass.material.fragmentShader, /gl_FragColor\.rgb \/= gridOutputCoverage/);
+    assert.match(outputPass.material.fragmentShader, /gl_FragColor\.rgb \*= gridOutputCoverage/,
+        'tone mapping and output conversion run on straight RGB before canvas premultiplication');
+    outputPass.dispose();
 
     assert.doesNotThrow(() => normalizeCameraEffectConfig({
         preset: 'custom',
         fragmentBody: '// for and while are harmless in comments\ncolor.rgb *= 0.5;'
     }));
+});
+
+test('built-in spatial color sampling ignores transparent portal taps', () => {
+    for (const preset of [
+        'pixelate',
+        'chromatic-aberration',
+        'depth-of-field',
+        'motion-blur',
+        'bloom'
+    ]) {
+        const shader = buildCameraEffectFragmentShader({ preset, intensity: 1 });
+        const fallbackReads = shader.match(/gridReadColorOrFallback\([^;]+originalColor\)/g) || [];
+        assert.ok(fallbackReads.length > 0,
+            `${preset} must not treat transparent portal neighbors as black scene color`);
+        assert.match(shader, /float coverage = originalColor\.a/,
+            `${preset} keeps native center coverage after neighbor sampling`);
+        assert.match(shader, /vec4\(effectColor\.rgb \* coverage, coverage\)/,
+            `${preset} returns premultiplied output at the portal edge`);
+    }
 });
 
 test('inactive camera effects retain the zero-overhead direct renderer path', () => {
@@ -196,7 +247,13 @@ test('inactive camera effects retain the zero-overhead direct renderer path', ()
 });
 
 test('active effects use RenderPass, ShaderPass, and OutputPass with live uniforms and resize', () => {
-    const { manager, renderer } = createHarness();
+    let portalSuspensions = 0;
+    const { manager, renderer } = createHarness({
+        withScenePortalsSuspended(callback) {
+            portalSuspensions++;
+            return callback();
+        }
+    });
     const owner = Symbol('space effect');
     const statuses = [];
 
@@ -212,8 +269,14 @@ test('active effects use RenderPass, ShaderPass, and OutputPass with live unifor
     assert.ok(composer.passes[0] instanceof FakeRenderPass);
     assert.ok(composer.passes[1] instanceof FakeShaderPass);
     assert.ok(composer.passes[2] instanceof FakeOutputPass);
+    assert.equal(composer.renderTarget.samples, 0,
+        'custom RenderPass injection keeps both composer ping-pong targets single-sampled');
+    assert.equal(composer.renderTarget.depthBuffer, true,
+        'an injected scene pass retains composer depth compatibility');
 
     assert.equal(manager.render(0.25), true);
+    assert.equal(portalSuspensions, 1,
+        'auxiliary depth/normal/motion renders exclude DOM portal proxies');
     assert.equal(renderer.directRenders, 0);
     assert.deepEqual(composer.renderCalls, [0.25]);
     assert.equal(manager.effectPass.uniforms.uTime.value, 0.25);
@@ -386,7 +449,140 @@ test('scene-aware presets request bounded auxiliary inputs and pass scaling owns
     pass.setSize(800, 450);
     assert.equal(pass.target.width, 400);
     assert.equal(pass.target.height, 225);
+    assert.match(pass.copyMaterial.fragmentShader, /tGridFullResolutionInput/);
+    assert.match(pass.copyMaterial.fragmentShader, /straightColor \* coverage/,
+        'scaled effect color is repremultiplied against native-resolution coverage');
+    const fullResolutionTexture = { name: 'full-resolution-alpha' };
+    pass.render({
+        setRenderTarget() {},
+        clear() {},
+        render() {}
+    }, {}, { texture: fullResolutionTexture });
+    assert.equal(
+        pass.copyUniforms.tGridFullResolutionInput.value,
+        fullResolutionTexture,
+        'scaled RGB is upsampled without scaling or filtering portal alpha'
+    );
     pass.dispose();
+});
+
+test('multisampled scene pass resolves once into the composer buffer and owns its resources', () => {
+    const scene = { overrideMaterial: null };
+    const camera = { name: 'camera' };
+    const pass = new MultisampledSceneRenderPass(scene, camera, { samples: 8 });
+    assert.equal(pass.needsSwap, false);
+    assert.equal(pass.target.samples, MAX_POST_PROCESS_MSAA_SAMPLES);
+    assert.equal(pass.target.texture.type, THREE.HalfFloatType);
+    assert.equal(pass.target.texture.format, THREE.RGBAFormat);
+    assert.equal(pass.target.texture.colorSpace, THREE.LinearSRGBColorSpace);
+    assert.equal(pass.copyMaterial.blending, THREE.NoBlending,
+        'the resolve copy preserves premultiplied color and alpha exactly');
+
+    pass.setSize(640, 360);
+    assert.equal(pass.target.width, 640);
+    assert.equal(pass.target.height, 360);
+
+    const targets = [];
+    const renders = [];
+    const clears = [];
+    const renderer = {
+        autoClear: true,
+        autoClearColor: true,
+        autoClearDepth: true,
+        autoClearStencil: false,
+        setRenderTarget(target) { targets.push(target); },
+        clear(...args) { clears.push(args); },
+        render(object, activeCamera) {
+            renders.push({ object, camera: activeCamera, autoClear: this.autoClear });
+        }
+    };
+    const readBuffer = { texture: { name: 'composer-read' } };
+    pass.render(renderer, {}, readBuffer);
+    assert.deepEqual(targets, [pass.target, readBuffer]);
+    assert.equal(renders.length, 2, 'one scene draw and one resolve copy are issued');
+    assert.equal(renders[0].object, scene);
+    assert.equal(renders[0].camera, camera);
+    assert.equal(renders[1].object.isMesh, true);
+    assert.equal(renders[1].autoClear, false,
+        'the full-buffer resolve does not issue a redundant implicit clear');
+    assert.equal(pass.copyUniforms.tDiffuse.value, pass.target.texture);
+    assert.equal(clears.length, 1,
+        'the resolve copy adds no clear and retains RenderPass clear behavior');
+    assert.equal(renderer.autoClear, true, 'RenderPass renderer state is restored');
+
+    targets.length = 0;
+    renders.length = 0;
+    clears.length = 0;
+    pass.clear = false;
+    pass.render(renderer, {}, readBuffer);
+    assert.deepEqual(targets, [pass.target, readBuffer]);
+    assert.equal(clears.length, 0, 'clear=false remains meaningful on the scene target');
+
+    let targetDisposals = 0;
+    let materialDisposals = 0;
+    pass.target.addEventListener('dispose', () => { targetDisposals++; });
+    pass.copyMaterial.addEventListener('dispose', () => { materialDisposals++; });
+    pass.dispose();
+    pass.dispose();
+    assert.equal(targetDisposals, 1);
+    assert.equal(materialDisposals, 1);
+
+    const unsupported = new MultisampledSceneRenderPass(scene, camera, { samples: 1 });
+    assert.equal(unsupported.target, null);
+    assert.equal(unsupported.copyMaterial, null);
+    targets.length = 0;
+    renders.length = 0;
+    unsupported.render(renderer, {}, readBuffer);
+    assert.deepEqual(targets, [readBuffer]);
+    assert.equal(renders.length, 1,
+        'unsupported MSAA uses the ordinary RenderPass path with no resolve draw');
+    unsupported.dispose();
+});
+
+test('scene-only multisampling is capability-capped while composer buffers stay single-sampled', () => {
+    const capped = createHarness({ rendererMaxSamples: 8, useDefaultRenderPass: true });
+    assert.equal(capped.manager.apply(Symbol('capped-msaa'), {
+        preset: 'sepia', intensity: 1
+    }), true);
+    assert.equal(FakeComposer.instances[0].renderTarget.samples, 0);
+    assert.equal(FakeComposer.instances[0].renderTarget.depthBuffer, false,
+        'composer fullscreen buffers do not duplicate the dedicated scene depth buffer');
+    assert.ok(capped.manager.renderPass instanceof MultisampledSceneRenderPass);
+    assert.equal(capped.manager.renderPass.target.samples, MAX_POST_PROCESS_MSAA_SAMPLES);
+    assert.equal(capped.manager.renderPass.target.width, 1600);
+    assert.equal(capped.manager.renderPass.target.height, 900);
+    capped.manager.setSize(640, 360, 1.5);
+    assert.equal(capped.manager.renderPass.target.width, 960);
+    assert.equal(capped.manager.renderPass.target.height, 540);
+    capped.manager.destroy();
+
+    const limited = createHarness({ rendererMaxSamples: 2, useDefaultRenderPass: true });
+    assert.equal(limited.manager.apply(Symbol('limited-msaa'), {
+        preset: 'sepia', intensity: 1
+    }), true);
+    assert.equal(FakeComposer.instances[0].renderTarget.samples, 0);
+    assert.equal(limited.manager.renderPass.target.samples, 2);
+    limited.manager.destroy();
+
+    const unsupported = createHarness({ rendererMaxSamples: 1, useDefaultRenderPass: true });
+    assert.equal(unsupported.manager.apply(Symbol('no-msaa'), {
+        preset: 'sepia', intensity: 1
+    }), true);
+    assert.equal(FakeComposer.instances[0].renderTarget.samples, 0,
+        'composer buffers are single-sampled on every capability tier');
+    assert.equal(FakeComposer.instances[0].renderTarget.depthBuffer, true,
+        'the ordinary unsupported-device RenderPass retains its scene depth buffer');
+    assert.equal(unsupported.manager.renderPass instanceof MultisampledSceneRenderPass, false);
+    assert.equal(unsupported.manager.renderPass.target, undefined,
+        'single-sample-only renderers allocate no extra scene target or resolve copy');
+    unsupported.manager.destroy();
+
+    const direct = createHarness({ rendererMaxSamples: 8 });
+    assert.equal(direct.manager.render(1 / 60), false);
+    assert.equal(direct.renderer.directRenders, 1);
+    assert.equal(FakeComposer.instances.length, 0,
+        'scene MSAA allocation remains lazy and effect-only');
+    direct.manager.destroy();
 });
 
 test('explicit color-pass fusion reduces draw calls without requiring custom-shader consent', () => {

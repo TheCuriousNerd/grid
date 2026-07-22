@@ -27,6 +27,7 @@ export const CAMERA_EFFECT_PRESETS = Object.freeze([
 
 const CAMERA_EFFECT_PRESET_IDS = new Set(CAMERA_EFFECT_PRESETS.map(({ value }) => value));
 const MAX_SHADER_ERROR_MESSAGE = 2000;
+export const MAX_POST_PROCESS_MSAA_SAMPLES = 4;
 export const CUSTOM_CAMERA_SHADER_DISABLED_MESSAGE =
     'This custom camera shader is blocked by your local settings. Enable Custom shaders in Settings > Visual Effects to run this authored GLSL.';
 
@@ -62,7 +63,7 @@ const PRESET_FRAGMENT_BODIES = Object.freeze({
         vec2 gridSafeResolution = max(uResolution, vec2(1.0));
         vec2 gridPixelUv = (floor(uv * gridSafeResolution / gridPixelSize) + 0.5)
             * gridPixelSize / gridSafeResolution;
-        color = texture2D(tDiffuse, clamp(gridPixelUv, vec2(0.0), vec2(1.0)));
+        color = gridReadColorOrFallback(gridPixelUv, originalColor);
     `,
     scanlines: /* glsl */`
         float gridScanline = 0.82 + 0.18 * sin((uv.y * uResolution.y + uTime * 24.0) * 3.14159265);
@@ -70,8 +71,8 @@ const PRESET_FRAGMENT_BODIES = Object.freeze({
     `,
     'chromatic-aberration': /* glsl */`
         vec2 gridOffset = vec2(0.006, 0.0);
-        color.r = texture2D(tDiffuse, clamp(uv + gridOffset, vec2(0.0), vec2(1.0))).r;
-        color.b = texture2D(tDiffuse, clamp(uv - gridOffset, vec2(0.0), vec2(1.0))).b;
+        color.r = gridReadColorOrFallback(uv + gridOffset, originalColor).r;
+        color.b = gridReadColorOrFallback(uv - gridOffset, originalColor).b;
     `,
     outline: /* glsl */`
         vec2 gridTexel = 1.0 / max(uResolution, vec2(1.0));
@@ -96,16 +97,16 @@ const PRESET_FRAGMENT_BODIES = Object.freeze({
         float gridBlur = clamp(abs(gridDepth - uEffectParams.x) * uEffectParams.y, 0.0, 1.0);
         vec2 gridRadius = gridTexel * mix(0.0, max(1.0, uEffectParams.z), gridBlur);
         color = (color
-            + texture2D(tDiffuse, clamp(uv + vec2(gridRadius.x, 0.0), vec2(0.0), vec2(1.0)))
-            + texture2D(tDiffuse, clamp(uv - vec2(gridRadius.x, 0.0), vec2(0.0), vec2(1.0)))
-            + texture2D(tDiffuse, clamp(uv + vec2(0.0, gridRadius.y), vec2(0.0), vec2(1.0)))
-            + texture2D(tDiffuse, clamp(uv - vec2(0.0, gridRadius.y), vec2(0.0), vec2(1.0)))) / 5.0;
+            + gridReadColorOrFallback(uv + vec2(gridRadius.x, 0.0), originalColor)
+            + gridReadColorOrFallback(uv - vec2(gridRadius.x, 0.0), originalColor)
+            + gridReadColorOrFallback(uv + vec2(0.0, gridRadius.y), originalColor)
+            + gridReadColorOrFallback(uv - vec2(0.0, gridRadius.y), originalColor)) / 5.0;
     `,
     'motion-blur': /* glsl */`
         vec2 gridVelocity = gridReadMotion(uv) * max(0.0, uEffectParams.x);
-        color = (texture2D(tDiffuse, clamp(uv - gridVelocity, vec2(0.0), vec2(1.0)))
+        color = (gridReadColorOrFallback(uv - gridVelocity, originalColor)
             + color * 2.0
-            + texture2D(tDiffuse, clamp(uv + gridVelocity, vec2(0.0), vec2(1.0)))) / 4.0;
+            + gridReadColorOrFallback(uv + gridVelocity, originalColor)) / 4.0;
     `,
     ssao: /* glsl */`
         vec2 gridTexel = 1.0 / max(uResolution, vec2(1.0));
@@ -120,10 +121,10 @@ const PRESET_FRAGMENT_BODIES = Object.freeze({
     bloom: /* glsl */`
         vec2 gridTexel = 1.0 / max(uResolution, vec2(1.0));
         vec4 gridBloom = vec4(0.0);
-        gridBloom += texture2D(tDiffuse, clamp(uv + vec2(gridTexel.x, 0.0), vec2(0.0), vec2(1.0)));
-        gridBloom += texture2D(tDiffuse, clamp(uv - vec2(gridTexel.x, 0.0), vec2(0.0), vec2(1.0)));
-        gridBloom += texture2D(tDiffuse, clamp(uv + vec2(0.0, gridTexel.y), vec2(0.0), vec2(1.0)));
-        gridBloom += texture2D(tDiffuse, clamp(uv - vec2(0.0, gridTexel.y), vec2(0.0), vec2(1.0)));
+        gridBloom += gridReadColorOrFallback(uv + vec2(gridTexel.x, 0.0), originalColor);
+        gridBloom += gridReadColorOrFallback(uv - vec2(gridTexel.x, 0.0), originalColor);
+        gridBloom += gridReadColorOrFallback(uv + vec2(0.0, gridTexel.y), originalColor);
+        gridBloom += gridReadColorOrFallback(uv - vec2(0.0, gridTexel.y), originalColor);
         gridBloom *= 0.25;
         float gridLuma = max(max(gridBloom.r, gridBloom.g), gridBloom.b);
         color.rgb += gridBloom.rgb * smoothstep(uEffectParams.x, uEffectParams.x + 0.25, gridLuma)
@@ -163,12 +164,32 @@ export class ResolutionScaledShaderPass extends Pass {
             depthWrite: false
         });
         this.fsQuad = new FullScreenQuad(this.material);
-        this.copyUniforms = THREE.UniformsUtils.clone(CopyShader.uniforms);
+        this.copyUniforms = {
+            tDiffuse: { value: null },
+            tGridFullResolutionInput: { value: null }
+        };
         this.copyMaterial = new THREE.ShaderMaterial({
             name: 'GridResolutionScaleCopy',
             uniforms: this.copyUniforms,
             vertexShader: CopyShader.vertexShader,
-            fragmentShader: CopyShader.fragmentShader,
+            fragmentShader: /* glsl */`
+                uniform sampler2D tDiffuse;
+                uniform sampler2D tGridFullResolutionInput;
+                varying vec2 vUv;
+
+                void main() {
+                    vec4 scaledColor = texture2D(tDiffuse, vUv);
+                    vec4 fullResolutionColor = texture2D(tGridFullResolutionInput, vUv);
+                    float coverage = fullResolutionColor.a;
+                    vec3 straightColor = vec3(0.0);
+                    if (scaledColor.a > 0.00001) {
+                        straightColor = scaledColor.rgb / scaledColor.a;
+                    } else if (coverage > 0.00001) {
+                        straightColor = fullResolutionColor.rgb / coverage;
+                    }
+                    gl_FragColor = vec4(straightColor * coverage, coverage);
+                }
+            `,
             depthTest: false,
             depthWrite: false
         });
@@ -221,6 +242,10 @@ export class ResolutionScaledShaderPass extends Pass {
         renderer.clear?.();
         this.fsQuad.render(renderer);
         this.copyUniforms.tDiffuse.value = this.target.texture;
+        // Low-resolution effects may freely blur or pixelate RGB, but the
+        // portal coverage edge must stay at the input framebuffer's native
+        // resolution. Carry that alpha independently through the upsample.
+        this.copyUniforms.tGridFullResolutionInput.value = readBuffer.texture;
         renderer.setRenderTarget(destination);
         if (this.clear) renderer.clear(renderer.autoClearColor, renderer.autoClearDepth, renderer.autoClearStencil);
         this.copyQuad.render(renderer);
@@ -232,6 +257,133 @@ export class ResolutionScaledShaderPass extends Pass {
         this.copyMaterial.dispose();
         this.fsQuad.dispose();
         this.copyQuad.dispose();
+    }
+}
+
+function boundedPostProcessSampleCount(value, rendererMaxSamples = MAX_POST_PROCESS_MSAA_SAMPLES) {
+    const requested = Math.max(0, Math.floor(Number(value) || 0));
+    const supported = Math.max(0, Math.floor(Number(rendererMaxSamples) || 0));
+    if (requested < 2 || supported < 2) return 0;
+    return Math.min(requested, supported, MAX_POST_PROCESS_MSAA_SAMPLES);
+}
+
+/**
+ * Render the scene into one multisampled HDR target, then resolve/copy it into
+ * EffectComposer's single-sample read buffer. Keeping MSAA out of the
+ * composer's two ping-pong targets avoids resolving every fullscreen pass.
+ */
+export class MultisampledSceneRenderPass extends RenderPass {
+    constructor(scene, camera, options = {}) {
+        super(scene, camera);
+        const samples = boundedPostProcessSampleCount(options.samples);
+        this.target = samples > 0
+            ? new THREE.WebGLRenderTarget(1, 1, {
+                type: THREE.HalfFloatType,
+                format: THREE.RGBAFormat,
+                colorSpace: THREE.LinearSRGBColorSpace,
+                depthBuffer: true,
+                stencilBuffer: false,
+                samples
+            })
+            : null;
+        if (this.target) this.target.texture.name = 'GridMultisampledSceneColor';
+        this.copyUniforms = this.target
+            ? THREE.UniformsUtils.clone(CopyShader.uniforms)
+            : null;
+        this.copyMaterial = this.target
+            ? new THREE.ShaderMaterial({
+                name: 'GridMultisampledSceneResolve',
+                uniforms: this.copyUniforms,
+                vertexShader: CopyShader.vertexShader,
+                fragmentShader: CopyShader.fragmentShader,
+                blending: THREE.NoBlending,
+                depthTest: false,
+                depthWrite: false,
+                toneMapped: false
+            })
+            : null;
+        this.copyQuad = this.copyMaterial ? new FullScreenQuad(this.copyMaterial) : null;
+        this.destroyed = false;
+    }
+
+    setSize(width, height) {
+        this.target?.setSize?.(
+            Math.max(1, Math.round(Number(width) || 1)),
+            Math.max(1, Math.round(Number(height) || 1))
+        );
+    }
+
+    render(renderer, writeBuffer, readBuffer) {
+        if (!this.target) {
+            super.render(renderer, writeBuffer, readBuffer);
+            return;
+        }
+        // RenderPass normally writes directly to readBuffer. Point it at the
+        // dedicated scene target so Three resolves the target once when the
+        // following copy binds the composer's read buffer.
+        const renderToScreen = this.renderToScreen;
+        this.renderToScreen = false;
+        try {
+            super.render(renderer, writeBuffer, this.target);
+        } finally {
+            this.renderToScreen = renderToScreen;
+        }
+
+        this.copyUniforms.tDiffuse.value = this.target.texture;
+        renderer.setRenderTarget(renderToScreen ? null : readBuffer);
+        // The fullscreen NoBlending copy overwrites every color sample, so an
+        // automatic clear here would be redundant and would make this pass's
+        // clear flag affect two targets instead of only the scene target.
+        const autoClear = renderer.autoClear;
+        renderer.autoClear = false;
+        try {
+            this.copyQuad.render(renderer);
+        } finally {
+            renderer.autoClear = autoClear;
+        }
+    }
+
+    dispose() {
+        if (this.destroyed) return;
+        this.destroyed = true;
+        this.target?.dispose?.();
+        this.copyMaterial?.dispose?.();
+        this.copyQuad?.dispose?.();
+    }
+}
+
+function premultipliedAlphaOutputFragmentShader(source) {
+    const sampleStatement = 'gl_FragColor = texture2D( tDiffuse, vUv );';
+    if (!source.includes(sampleStatement)) {
+        throw new Error('Three.js OutputPass shader no longer exposes its expected color sample');
+    }
+    let fragmentShader = source.replace(sampleStatement, `${sampleStatement}
+
+            float gridOutputCoverage = gl_FragColor.a;
+            if (gridOutputCoverage > 0.00001) {
+                gl_FragColor.rgb /= gridOutputCoverage;
+            } else {
+                gl_FragColor.rgb = vec3(0.0);
+            }`);
+    const closingBrace = fragmentShader.lastIndexOf('}');
+    if (closingBrace < 0) {
+        throw new Error('Three.js OutputPass shader is missing its main-function terminator');
+    }
+    fragmentShader = `${fragmentShader.slice(0, closingBrace)}
+            gl_FragColor.rgb *= gridOutputCoverage;
+            gl_FragColor.a = gridOutputCoverage;
+        ${fragmentShader.slice(closingBrace)}`;
+    return fragmentShader;
+}
+
+/** Tone-map/color-convert straight RGB, then restore premultiplied canvas output. */
+export class PremultipliedAlphaOutputPass extends OutputPass {
+    constructor() {
+        super();
+        this.material.fragmentShader = premultipliedAlphaOutputFragmentShader(
+            this.material.fragmentShader
+        );
+        this.material.needsUpdate = true;
     }
 }
 
@@ -555,18 +707,41 @@ export function buildCameraEffectFragmentShader(config = {}) {
             return texture2D(tGridMotion, clamp(uv, vec2(0.0), vec2(1.0))).xy * 2.0 - 1.0;
         }
 
+        vec4 gridReadColor(vec2 uv) {
+            vec4 value = texture2D(tDiffuse, clamp(uv, vec2(0.0), vec2(1.0)));
+            if (value.a > 0.00001) {
+                value.rgb /= value.a;
+            } else {
+                value.rgb = vec3(0.0);
+            }
+            return value;
+        }
+
+        vec4 gridReadColorOrFallback(vec2 uv, vec4 fallbackColor) {
+            vec4 value = gridReadColor(uv);
+            // A transparent tap belongs to a DOM portal, not black scene
+            // color. Reuse the covered center so spatial effects cannot pull
+            // an opaque dark fringe across that boundary.
+            return value.a > 0.00001 ? value : fallbackColor;
+        }
+
         void main() {
             vec2 uv = clamp(vUv, vec2(0.0), vec2(1.0));
-            vec4 originalColor = texture2D(tDiffuse, uv);
+            vec4 originalColor = gridReadColor(uv);
             vec4 color = originalColor;
 
             ${body}
 
-            gl_FragColor = mix(
-                texture2D(tDiffuse, clamp(vUv, vec2(0.0), vec2(1.0))),
+            vec4 effectColor = mix(
+                originalColor,
                 color,
                 clamp(uIntensity, 0.0, 1.0)
             );
+            // DOM portal coverage is authored by scene depth at native
+            // resolution. Work in straight RGB, then premultiply exactly once
+            // so zero-coverage pixels cannot leak effect color into the DOM.
+            float coverage = originalColor.a;
+            gl_FragColor = vec4(effectColor.rgb * coverage, coverage);
         }
     `;
 }
@@ -707,6 +882,9 @@ export class PostProcessManager {
         this.height = Math.max(1, Math.round(Number(options.height) || 1));
         this.pixelRatio = Math.max(0.1, Number(options.pixelRatio) || 1);
         this._validateNextRender = false;
+        this.withScenePortalsSuspended = typeof options.withScenePortalsSuspended === 'function'
+            ? options.withScenePortalsSuspended
+            : null;
         this.inputManager = new PostProcessInputManager(renderer, scene, camera, {
             width: this.width,
             height: this.height,
@@ -714,10 +892,11 @@ export class PostProcessManager {
         });
         this._classes = {
             EffectComposer: options.classes?.EffectComposer || EffectComposer,
-            RenderPass: options.classes?.RenderPass || RenderPass,
+            RenderPass: options.classes?.RenderPass || MultisampledSceneRenderPass,
             ShaderPass: options.classes?.ShaderPass || ResolutionScaledShaderPass || ShaderPass,
-            OutputPass: options.classes?.OutputPass || OutputPass
+            OutputPass: options.classes?.OutputPass || PremultipliedAlphaOutputPass
         };
+        this._usesDefaultRenderPass = !options.classes?.RenderPass;
     }
 
     setCamera(camera) {
@@ -928,7 +1107,10 @@ export class PostProcessManager {
             : 0;
         this.elapsedTime += delta;
         this.frame++;
-        this.inputManager?.render?.();
+        const renderInputs = () => this.inputManager?.render?.();
+        if (this.withScenePortalsSuspended) {
+            this.withScenePortalsSuspended(renderInputs);
+        } else renderInputs();
         this._updateUniforms(delta);
 
         try {
@@ -977,6 +1159,7 @@ export class PostProcessManager {
         this.renderer = null;
         this.scene = null;
         this.camera = null;
+        this.withScenePortalsSuspended = null;
     }
 
     _createPipeline() {
@@ -992,6 +1175,11 @@ export class PostProcessManager {
             const ScenePass = this._classes.RenderPass;
             const FullscreenPass = this._classes.ShaderPass;
             const FinalPass = this._classes.OutputPass;
+            const samples = boundedPostProcessSampleCount(
+                MAX_POST_PROCESS_MSAA_SAMPLES,
+                this.renderer?.capabilities?.maxSamples
+            );
+            const usesMultisampledScenePass = this._usesDefaultRenderPass && samples > 0;
             hdrTarget = new THREE.WebGLRenderTarget(
                 Math.max(1, Math.round(this.width * this.pixelRatio)),
                 Math.max(1, Math.round(this.height * this.pixelRatio)),
@@ -999,12 +1187,20 @@ export class PostProcessManager {
                     type: THREE.HalfFloatType,
                     format: THREE.RGBAFormat,
                     colorSpace: THREE.LinearSRGBColorSpace,
-                    depthBuffer: true,
-                    stencilBuffer: false
+                    // The dedicated scene pass owns depth. Composer buffers
+                    // only carry fullscreen color, unless an injected/plain
+                    // RenderPass must draw the scene into them directly.
+                    depthBuffer: !usesMultisampledScenePass,
+                    stencilBuffer: false,
+                    samples: 0
                 }
             );
             composer = new Composer(this.renderer, hdrTarget);
-            renderPass = new ScenePass(this.scene, this.camera);
+            renderPass = this._usesDefaultRenderPass
+                ? usesMultisampledScenePass
+                    ? new ScenePass(this.scene, this.camera, { samples })
+                    : new RenderPass(this.scene, this.camera)
+                : new ScenePass(this.scene, this.camera);
             outputPass = new FinalPass();
             composer.addPass(renderPass);
             const configured = this.stackConfigs?.length ? this.stackConfigs : [this.config];

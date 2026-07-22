@@ -8,19 +8,9 @@ const MIN_WINDOW_PLACEMENT_DISTANCE = 3.5;
 const WINDOW_PLACEMENT_MARGIN = 1.15;
 const DESKTOP_WINDOW_MARGIN = 20;
 const PLACED_WINDOW_HEADER_GAP = 8;
-const PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS = 0.1;
 const PLACED_WINDOW_OCCLUSION_EPSILON = 0.001;
-const PLACED_WINDOW_OCCLUSION_TARGET_CELL_PIXELS = 3;
-const PLACED_WINDOW_OCCLUSION_MIN_COLUMNS = 16;
-const PLACED_WINDOW_OCCLUSION_MIN_ROWS = 10;
-const PLACED_WINDOW_OCCLUSION_MAX_COLUMNS = 128;
-const PLACED_WINDOW_OCCLUSION_MAX_ROWS = 96;
-const PLACED_WINDOW_OCCLUSION_BLOCK_SIZE = 4;
 const PLACED_WINDOW_OCCLUSION_ALPHA_EPSILON = 0.01;
-const PLACED_WINDOW_OCCLUSION_DEPTH_SCALE = 0.75;
-const PLACED_WINDOW_OCCLUSION_DEPTH_MIN_SIZE = 64;
-const PLACED_WINDOW_OCCLUSION_DEPTH_MAX_SIZE = 1536;
-const PLACED_WINDOW_OCCLUSION_DEPTH_EPSILON = 1e-5;
+const PLACED_WINDOW_PORTAL_RADIUS_PIXELS = 6;
 
 function finiteDimension(...values) {
     for (const value of values) {
@@ -47,211 +37,6 @@ function placedWindowPixelSize(win, entity) {
             180
         )
     };
-}
-
-function placedWindowOcclusionGrid(width, height) {
-    return {
-        columns: THREE.MathUtils.clamp(
-            Math.ceil(width / PLACED_WINDOW_OCCLUSION_TARGET_CELL_PIXELS),
-            PLACED_WINDOW_OCCLUSION_MIN_COLUMNS,
-            PLACED_WINDOW_OCCLUSION_MAX_COLUMNS
-        ),
-        rows: THREE.MathUtils.clamp(
-            Math.ceil(height / PLACED_WINDOW_OCCLUSION_TARGET_CELL_PIXELS),
-            PLACED_WINDOW_OCCLUSION_MIN_ROWS,
-            PLACED_WINDOW_OCCLUSION_MAX_ROWS
-        )
-    };
-}
-
-function createPlacedWindowOcclusionState() {
-    return {
-        signature: null,
-        fullyOccluded: false,
-        columns: 0,
-        rows: 0,
-        mask: [],
-        samples: []
-    };
-}
-
-function resizePlacedWindowOcclusionState(state, columns, rows) {
-    const sampleCount = columns * rows;
-    state.columns = columns;
-    state.rows = rows;
-    if (state.samples.length !== sampleCount) {
-        state.samples = Array.from({ length: sampleCount }, () => ({
-            worldPosition: new THREE.Vector3(),
-            direction: new THREE.Vector3(),
-            distance: 0,
-            occluded: false,
-            evaluated: false
-        }));
-        state.mask = Array(sampleCount).fill(false);
-        state.signature = null;
-    }
-    return state;
-}
-
-const PLACED_WINDOW_CONTOUR_SEGMENTS = Object.freeze([
-    [],
-    [[3, 0]],
-    [[0, 1]],
-    [[3, 1]],
-    [[1, 2]],
-    [[3, 0], [1, 2]],
-    [[0, 2]],
-    [[3, 2]],
-    [[2, 3]],
-    [[0, 2]],
-    [[0, 1], [2, 3]],
-    [[1, 2]],
-    [[3, 1]],
-    [[0, 1]],
-    [[3, 0]],
-    []
-]);
-
-function placedWindowOcclusionContours(mask, columns, rows) {
-    const adjacency = new Map();
-    const points = new Map();
-    const pointKey = (point) => `${point.x},${point.y}`;
-    const connect = (from, to) => {
-        const fromKey = pointKey(from);
-        const toKey = pointKey(to);
-        points.set(fromKey, from);
-        points.set(toKey, to);
-        if (!adjacency.has(fromKey)) adjacency.set(fromKey, new Set());
-        if (!adjacency.has(toKey)) adjacency.set(toKey, new Set());
-        adjacency.get(fromKey).add(toKey);
-        adjacency.get(toKey).add(fromKey);
-    };
-    const sample = (column, row) => column >= 0 && column < columns
-        && row >= 0 && row < rows
-        && mask[row * columns + column] === true;
-
-    // March between sample centers. The one-sample false border closes holes
-    // that reach a window edge exactly on that edge instead of outside it.
-    for (let row = -1; row < rows; row++) {
-        for (let column = -1; column < columns; column++) {
-            const state = Number(sample(column, row))
-                | Number(sample(column + 1, row)) << 1
-                | Number(sample(column + 1, row + 1)) << 2
-                | Number(sample(column, row + 1)) << 3;
-            const edges = [
-                { x: 2 * (column + 1), y: 2 * row + 1 },
-                { x: 2 * column + 3, y: 2 * (row + 1) },
-                { x: 2 * (column + 1), y: 2 * row + 3 },
-                { x: 2 * column + 1, y: 2 * (row + 1) }
-            ];
-            for (const [from, to] of PLACED_WINDOW_CONTOUR_SEGMENTS[state]) {
-                connect(edges[from], edges[to]);
-            }
-        }
-    }
-
-    const edgeKey = (from, to) => from < to ? `${from}|${to}` : `${to}|${from}`;
-    const visited = new Set();
-    const contours = [];
-    for (const [start, neighbors] of adjacency) {
-        for (const first of neighbors) {
-            if (visited.has(edgeKey(start, first))) continue;
-            const contour = [points.get(start)];
-            let previous = start;
-            let current = first;
-            visited.add(edgeKey(previous, current));
-            while (current !== start) {
-                contour.push(points.get(current));
-                const next = [...(adjacency.get(current) || [])].find((candidate) => (
-                    candidate !== previous && !visited.has(edgeKey(current, candidate))
-                ));
-                if (!next) break;
-                previous = current;
-                current = next;
-                visited.add(edgeKey(previous, current));
-            }
-            if (current === start && contour.length >= 3) contours.push(contour);
-        }
-    }
-    return contours;
-}
-
-function pointSegmentDistance(point, start, end) {
-    const dx = end.x - start.x;
-    const dy = end.y - start.y;
-    const lengthSquared = dx * dx + dy * dy;
-    if (lengthSquared <= Number.EPSILON) return Math.hypot(
-        point.x - start.x,
-        point.y - start.y
-    );
-    const amount = THREE.MathUtils.clamp(
-        ((point.x - start.x) * dx + (point.y - start.y) * dy) / lengthSquared,
-        0,
-        1
-    );
-    return Math.hypot(
-        point.x - (start.x + dx * amount),
-        point.y - (start.y + dy * amount)
-    );
-}
-
-function simplifyOpenPlacedWindowContour(points, tolerance) {
-    if (points.length <= 2) return points;
-    let farthestIndex = -1;
-    let farthestDistance = tolerance;
-    for (let index = 1; index < points.length - 1; index++) {
-        const distance = pointSegmentDistance(
-            points[index],
-            points[0],
-            points[points.length - 1]
-        );
-        if (distance <= farthestDistance) continue;
-        farthestDistance = distance;
-        farthestIndex = index;
-    }
-    if (farthestIndex < 0) return [points[0], points[points.length - 1]];
-    const before = simplifyOpenPlacedWindowContour(
-        points.slice(0, farthestIndex + 1),
-        tolerance
-    );
-    const after = simplifyOpenPlacedWindowContour(points.slice(farthestIndex), tolerance);
-    return [...before.slice(0, -1), ...after];
-}
-
-function simplifyPlacedWindowContour(contour, tolerance) {
-    if (contour.length <= 3) return contour;
-    let firstIndex = 0;
-    let secondIndex = 1;
-    let farthestDistanceSquared = -1;
-    for (let first = 0; first < contour.length - 1; first++) {
-        for (let second = first + 1; second < contour.length; second++) {
-            const dx = contour[second].x - contour[first].x;
-            const dy = contour[second].y - contour[first].y;
-            const distanceSquared = dx * dx + dy * dy;
-            if (distanceSquared <= farthestDistanceSquared) continue;
-            farthestDistanceSquared = distanceSquared;
-            firstIndex = first;
-            secondIndex = second;
-        }
-    }
-    const arc = (from, to) => {
-        const points = [];
-        let index = from;
-        while (true) {
-            points.push(contour[index]);
-            if (index === to) return points;
-            index = (index + 1) % contour.length;
-        }
-    };
-    const firstArc = simplifyOpenPlacedWindowContour(
-        arc(firstIndex, secondIndex),
-        tolerance
-    );
-    const secondArc = simplifyOpenPlacedWindowContour(
-        arc(secondIndex, firstIndex),
-        tolerance
-    );
-    return [...firstArc.slice(0, -1), ...secondArc.slice(0, -1)];
 }
 
 export function clampDesktopWindowPosition({
@@ -376,19 +161,22 @@ export class WindowManager {
         this.privatePlacementRecords = new Map();
         this._placing = false; // suppress self-adoption during _toggle3D
 
-        // CSS3D overlay (created lazily on first place-in-world)
+        // Generic world surfaces remain above WebGL and keep their existing
+        // component-specific behavior. Managed windows use a second CSS3D
+        // layer below the alpha-enabled WebGL canvas so scene-owned portal
+        // proxies can compose them with native GPU depth.
         this.cssRenderer = null;
         this.cssScene = null;
+        this.portalCssRenderer = null;
+        this.portalCssScene = null;
         // Lightweight DOM surfaces (for example a Media Screen iframe) share
         // the managed CSS3D renderer without pretending to be windows.  Each
         // surface follows a Three.js anchor owned by its component runtime.
         this.worldSurfaces = new Set();
 
-        // CSS3D cannot share WebGL's depth buffer. A lightweight sampled
-        // visibility mask supplies the missing scene occlusion, while the
-        // fallback ray keeps transformed windows reachable when Chromium's
-        // DOM hit test becomes unstable close to or nearly edge-on to them.
-        this.placedWindowOcclusionElapsed = PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS;
+        // Portal visuals are resolved entirely on the GPU. A single event-time
+        // ray is retained only to route input aimed at world geometry that is
+        // visibly in front of a live DOM window.
         this.placedWindowRaycaster = new THREE.Raycaster();
         this.placedWindowCameraPosition = new THREE.Vector3();
         this.placedWindowInverseMatrix = new THREE.Matrix4();
@@ -400,16 +188,18 @@ export class WindowManager {
         this.placedWindowOcclusionCandidates = [];
         this.placedWindowOcclusionHits = [];
         this.placedWindowTraversalStack = [];
-        this.placedWindowOcclusionDepthTarget = null;
-        this.placedWindowOcclusionDepthPixels = null;
-        this.placedWindowOcclusionDepthFrame = null;
-        this.placedWindowOcclusionDepthMaterials = new WeakMap();
-        this.placedWindowOcclusionOwnedDepthMaterials = new Set();
-        this.placedWindowOcclusionDiscardDepthMaterial = null;
-        this.placedWindowDepthProjectedPoint = new THREE.Vector3();
-        this.placedWindowDepthClearColor = new THREE.Color();
-        this.placedWindowDepthViewport = new THREE.Vector4();
-        this.placedWindowDepthScissor = new THREE.Vector4();
+        // Candidate membership and world matrices describe the last rendered
+        // frame. Reuse them for bursty input (notably trackpad wheel events),
+        // then invalidate at the next pre-render seam before transforms can be
+        // presented again.
+        this.placedWindowOcclusionFrameToken = 0;
+        this.placedWindowOcclusionCandidateFrameToken = -1;
+        this.placedWindowOcclusionCandidateScene = null;
+        this.placedWindowOcclusionCandidateCamera = null;
+        this.placedWindowOcclusionCandidateLayerMask = null;
+        this.placedWindowOcclusionResultCache = new WeakMap();
+        this.placedWindowHoverDecisionWindow = null;
+        this.placedWindowHoverDecision = null;
         this.placedWindowOcclusionSampleCanvas = null;
         this.placedWindowOcclusionSampleContext = null;
         this.placedWindowUnsampleableTextureSources = new WeakSet();
@@ -417,6 +207,9 @@ export class WindowManager {
         this.fallbackCanvasListeners = null;
         this.forwardingPlacedWindowEvent = false;
         this.activeFallbackTarget = null;
+        this.activeWorldPointerRoute = null;
+        this.activeWorldMouseRoute = null;
+        this.occludedHoverWindow = null;
 
         // Invisible flex layout for minimized-window boxes. It is created
         // lazily and removed again when the final box is restored or closed,
@@ -463,8 +256,13 @@ export class WindowManager {
             if (entity?.type === 'core:window') this._maybeAdopt(entity);
         });
 
+        this.grid.modules.on('scene:before-render', ({ camera } = {}) => {
+            this._syncWorldDomFrame(camera);
+        });
+
         this._onResize = () => {
             this.cssRenderer?.setSize(window.innerWidth, window.innerHeight);
+            this.portalCssRenderer?.setSize(window.innerWidth, window.innerHeight);
             for (const win of this.windows) this._clampDesktopWindow(win);
         };
         window.addEventListener('resize', this._onResize);
@@ -473,6 +271,26 @@ export class WindowManager {
         // sees wheel input aimed at a placed window.
         this._onGlobalWheel = this._onGlobalWheel.bind(this);
         window.addEventListener('wheel', this._onGlobalWheel, { passive: false, capture: true });
+
+        this._onPlacedWindowPointerEvent = this._onPlacedWindowPointerEvent.bind(this);
+        this._placedWindowPointerEventTypes = [
+            'pointerdown', 'pointermove', 'pointerup', 'pointercancel',
+            'mousedown', 'mousemove', 'mouseup', 'click', 'dblclick', 'contextmenu'
+        ];
+        for (const type of this._placedWindowPointerEventTypes) {
+            window.addEventListener(type, this._onPlacedWindowPointerEvent, true);
+        }
+
+        this._onPlacedWindowInputRouteLoss = () => {
+            this._clearPlacedWindowInputRoutes();
+        };
+        this._onPlacedWindowVisibilityChange = () => {
+            if (document.hidden === true || document.visibilityState === 'hidden') {
+                this._clearPlacedWindowInputRoutes();
+            }
+        };
+        window.addEventListener('blur', this._onPlacedWindowInputRouteLoss);
+        document.addEventListener('visibilitychange', this._onPlacedWindowVisibilityChange);
 
     }
 
@@ -510,25 +328,40 @@ export class WindowManager {
             window.removeEventListener('wheel', this._onGlobalWheel, { passive: false, capture: true });
             this._onGlobalWheel = null;
         }
+        if (this._onPlacedWindowPointerEvent) {
+            for (const type of this._placedWindowPointerEventTypes || []) {
+                window.removeEventListener(type, this._onPlacedWindowPointerEvent, true);
+            }
+            this._onPlacedWindowPointerEvent = null;
+            this._placedWindowPointerEventTypes = null;
+        }
+        if (this._onPlacedWindowInputRouteLoss) {
+            window.removeEventListener('blur', this._onPlacedWindowInputRouteLoss);
+            this._onPlacedWindowInputRouteLoss = null;
+        }
+        if (this._onPlacedWindowVisibilityChange) {
+            document.removeEventListener('visibilitychange', this._onPlacedWindowVisibilityChange);
+            this._onPlacedWindowVisibilityChange = null;
+        }
         this.cssRenderer?.domElement?.remove();
         this.cssRenderer = null;
         this.cssScene = null;
+        this.portalCssRenderer?.domElement?.remove();
+        this.portalCssRenderer = null;
+        this.portalCssScene = null;
         this.placedWindowOcclusionCandidates.length = 0;
         this.placedWindowOcclusionHits.length = 0;
         this.placedWindowTraversalStack.length = 0;
-        this.placedWindowOcclusionDepthTarget?.dispose?.();
-        this.placedWindowOcclusionDepthTarget = null;
-        this.placedWindowOcclusionDepthPixels = null;
-        this.placedWindowOcclusionDepthFrame = null;
-        for (const material of this.placedWindowOcclusionOwnedDepthMaterials) {
-            material.dispose?.();
-        }
-        this.placedWindowOcclusionOwnedDepthMaterials.clear();
-        this.placedWindowOcclusionDepthMaterials = new WeakMap();
-        this.placedWindowOcclusionDiscardDepthMaterial = null;
+        this.placedWindowOcclusionCandidateFrameToken = -1;
+        this.placedWindowOcclusionCandidateScene = null;
+        this.placedWindowOcclusionCandidateCamera = null;
+        this.placedWindowOcclusionCandidateLayerMask = null;
+        this.placedWindowOcclusionResultCache = new WeakMap();
+        this._clearPlacedWindowHoverDecision();
         this.placedWindowOcclusionSampleCanvas = null;
         this.placedWindowOcclusionSampleContext = null;
         this.placedWindowUnsampleableTextureSources = new WeakSet();
+        this._clearPlacedWindowInputRoutes();
         this.minimizedDock?.remove();
         this.minimizedDock = null;
         this.styleEl?.remove();
@@ -679,15 +512,29 @@ export class WindowManager {
         storage.set(PRIVATE_WINDOW_RECORDS_KEY, next);
     }
 
-    onUpdate(deltaTime) {
-        if (!this.cssRenderer) return;
+    onUpdate(_deltaTime) {
+        const scene = this.grid.modules.get('core.scene');
+        this._bindPlacedWindowFallbackCanvas(
+            scene?.api?.getInputElement?.() || scene?.renderer?.domElement || null
+        );
+        // Production rendering synchronizes portals at core.scene's final
+        // pre-render seam, after every module has updated. Minimal/headless
+        // harnesses without that seam retain the direct fallback.
+        if (scene?.api?.usesWorldDomRenderSeam?.() === true) return;
+        const camera = scene?.api?.getRenderCamera?.() || scene?.renderCamera || scene?.camera;
+        this._syncWorldDomFrame(camera);
+    }
+
+    _syncWorldDomFrame(camera) {
+        this._beginPlacedWindowOcclusionFrame();
+        if ((!this.cssRenderer && !this.portalCssRenderer) || !camera) return;
 
         const scene = this.grid.modules.get('core.scene');
         const entities = this.grid.modules.get('core.entities');
         const activeEntityIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
-        const camera = scene?.api?.getRenderCamera?.() || scene?.renderCamera || scene?.camera;
-        this._bindPlacedWindowFallbackCanvas(scene?.renderer?.domElement || null);
-        if (!camera) return;
+        this._bindPlacedWindowFallbackCanvas(
+            scene?.api?.getInputElement?.() || scene?.renderer?.domElement || null
+        );
 
         // Anchor live windows to their world entities.
         for (const win of this.windows) {
@@ -698,40 +545,50 @@ export class WindowManager {
             win.cssObj.rotation.copy(entity.rotation);
             win.cssObj.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
             this._syncPlacedWindowVisibility(win, entity, activeEntityIds);
+            win.cssObj.updateMatrixWorld?.(true);
+            this._syncPlacedWindowPortal(win, entity, scene);
         }
 
         for (const surface of this.worldSurfaces) this._syncWorldSurface(surface);
 
-        // Resolve transforms before sampling the window planes. CSS3DRenderer
-        // would update the same matrices below, but doing it here keeps the
-        // occlusion and interaction geometry on the exact frame being drawn.
-        this.cssScene.updateMatrixWorld?.(true);
-        const elapsed = Number(deltaTime);
-        this.placedWindowOcclusionElapsed += Number.isFinite(elapsed) && elapsed >= 0
-            ? elapsed
-            : PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS;
-        if (this.placedWindowOcclusionElapsed >= PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS) {
-            this.placedWindowOcclusionElapsed = 0;
-            this._collectPlacedWindowOcclusionCandidates(scene?.scene, camera);
-            this._renderPlacedWindowOcclusionDepth(
-                scene?.scene,
-                camera,
-                scene?.renderer
-            );
-            for (const win of this.windows) {
-                if (!win.cssObj || !win.entityId) continue;
-                const entity = entities?.api?.get?.(win.entityId);
-                if (entity) this._syncPlacedWindowOcclusion(win, entity, camera);
-            }
-        }
+        this.cssScene?.updateMatrixWorld?.(true);
+        this.portalCssScene?.updateMatrixWorld?.(true);
+        this.cssRenderer?.render(this.cssScene, camera);
+        this.portalCssRenderer?.render(this.portalCssScene, camera);
+    }
 
-        this.cssRenderer.render(
-            this.cssScene,
-            camera
-        );
+    _syncPlacedWindowPortal(win, entity, scene) {
+        if (!win?.cssObj || !entity) return false;
+        const size = placedWindowPixelSize(win, entity);
+        if (!win.portalHandle || win.portalHandle.destroyed) {
+            win.portalHandle = scene?.api?.createWorldDomPortal?.({
+                matrix: win.cssObj.matrixWorld,
+                width: size.width,
+                height: size.height,
+                radius: PLACED_WINDOW_PORTAL_RADIUS_PIXELS,
+                visible: win.placedWindowBaseVisible !== false
+                    && win.cssObj.visible !== false
+            }) || null;
+        }
+        return win.portalHandle?.update?.({
+            matrix: win.cssObj.matrixWorld,
+            width: size.width,
+            height: size.height,
+            radius: PLACED_WINDOW_PORTAL_RADIUS_PIXELS,
+            visible: win.placedWindowBaseVisible !== false
+                && win.cssObj.visible !== false
+        }) === true;
     }
 
     _collectPlacedWindowOcclusionCandidates(sceneRoot, camera) {
+        const layerMask = camera?.layers?.mask ?? null;
+        if (this.placedWindowOcclusionCandidateFrameToken
+                === this.placedWindowOcclusionFrameToken
+            && this.placedWindowOcclusionCandidateScene === sceneRoot
+            && this.placedWindowOcclusionCandidateCamera === camera
+            && this.placedWindowOcclusionCandidateLayerMask === layerMask) {
+            return;
+        }
         this.placedWindowOcclusionCandidates.length = 0;
         this.placedWindowTraversalStack.length = 0;
         if (!sceneRoot || !camera) return;
@@ -759,410 +616,26 @@ export class WindowManager {
             if (object.layers && !object.layers.test(this.placedWindowRaycaster.layers)) continue;
             this.placedWindowOcclusionCandidates.push(object);
         }
+        this.placedWindowOcclusionCandidateFrameToken = this.placedWindowOcclusionFrameToken;
+        this.placedWindowOcclusionCandidateScene = sceneRoot;
+        this.placedWindowOcclusionCandidateCamera = camera;
+        this.placedWindowOcclusionCandidateLayerMask = layerMask;
     }
 
-    _getPlacedWindowDiscardDepthMaterial() {
-        if (this.placedWindowOcclusionDiscardDepthMaterial) {
-            return this.placedWindowOcclusionDiscardDepthMaterial;
-        }
-        const material = new THREE.MeshDepthMaterial({
-            depthPacking: THREE.RGBADepthPacking
-        });
-        material.name = 'grid-placed-window-depth-discard';
-        material.visible = false;
-        this.placedWindowOcclusionDiscardDepthMaterial = material;
-        this.placedWindowOcclusionOwnedDepthMaterials.add(material);
-        return material;
-    }
-
-    _getPlacedWindowDepthMaterial(source) {
-        if (!source || source.visible === false || source.colorWrite === false) {
-            return this._getPlacedWindowDiscardDepthMaterial();
-        }
-        const opacity = THREE.MathUtils.clamp(
-            Number.isFinite(Number(source.opacity)) ? Number(source.opacity) : 1,
-            0,
-            1
-        );
-        if (source.transparent === true
-            && opacity <= PLACED_WINDOW_OCCLUSION_ALPHA_EPSILON) {
-            return this._getPlacedWindowDiscardDepthMaterial();
-        }
-
-        let material = this.placedWindowOcclusionDepthMaterials.get(source);
-        if (!material) {
-            material = new THREE.MeshDepthMaterial({
-                depthPacking: THREE.RGBADepthPacking
-            });
-            material.name = `grid-placed-window-depth:${source.uuid || source.id || 'material'}`;
-            this.placedWindowOcclusionDepthMaterials.set(source, material);
-            this.placedWindowOcclusionOwnedDepthMaterials.add(material);
-        }
-
-        const sourceAlphaTest = THREE.MathUtils.clamp(
-            Number.isFinite(Number(source.alphaTest)) ? Number(source.alphaTest) : 0,
-            0,
-            1
-        );
-        const usesFragmentAlpha = source.transparent === true || sourceAlphaTest > 0;
-        // RGBADepthPacking intentionally omits the material opacity uniform.
-        // Fold opacity into the discard threshold so the depth silhouette
-        // matches the CPU hit semantics for translucent and cutout surfaces.
-        const effectiveAlphaTest = usesFragmentAlpha
-            ? Math.max(
-                sourceAlphaTest,
-                source.transparent === true ? PLACED_WINDOW_OCCLUSION_ALPHA_EPSILON : 0
-            )
-            : 0;
-        const alphaTest = usesFragmentAlpha
-            ? effectiveAlphaTest / Math.max(opacity, 1e-6)
-            : 0;
-        if (alphaTest > 1) return this._getPlacedWindowDiscardDepthMaterial();
-        const nextMap = usesFragmentAlpha ? source.map || null : null;
-        const nextAlphaMap = usesFragmentAlpha ? source.alphaMap || null : null;
-        const nextDisplacementMap = source.displacementMap || null;
-        const programKey = [
-            nextMap?.uuid || '',
-            nextAlphaMap?.uuid || '',
-            nextDisplacementMap?.uuid || '',
-            alphaTest > 0 ? 1 : 0,
-            Number(source.side),
-            source.wireframe === true ? 1 : 0,
-            Array.isArray(source.clippingPlanes) ? source.clippingPlanes.length : 0
-        ].join(':');
-        if (material.userData.placedWindowDepthProgramKey !== programKey) {
-            material.userData.placedWindowDepthProgramKey = programKey;
-            material.needsUpdate = true;
-        }
-        material.visible = true;
-        material.map = nextMap;
-        material.alphaMap = nextAlphaMap;
-        material.alphaTest = THREE.MathUtils.clamp(alphaTest, 0, 1);
-        material.side = source.side;
-        material.wireframe = source.wireframe === true;
-        material.wireframeLinewidth = source.wireframeLinewidth || 1;
-        material.displacementMap = nextDisplacementMap;
-        material.displacementScale = Number.isFinite(Number(source.displacementScale))
-            ? Number(source.displacementScale)
-            : 1;
-        material.displacementBias = Number.isFinite(Number(source.displacementBias))
-            ? Number(source.displacementBias)
-            : 0;
-        material.clippingPlanes = source.clippingPlanes || null;
-        material.clipIntersection = source.clipIntersection === true;
-        material.clipShadows = source.clipShadows === true;
-        material.depthTest = true;
-        material.depthWrite = true;
-        material.colorWrite = true;
-        return material;
-    }
-
-    _getPlacedWindowDepthMaterials(source) {
-        const materials = Array.isArray(source) ? source : [source];
-        const depthMaterials = materials.map((material) => (
-            this._getPlacedWindowDepthMaterial(material)
-        ));
-        const discard = this._getPlacedWindowDiscardDepthMaterial();
-        if (!depthMaterials.some((material) => material !== discard)) return null;
-        return Array.isArray(source) ? depthMaterials : depthMaterials[0];
-    }
-
-    _ensurePlacedWindowOcclusionDepthTarget(width, height) {
-        const current = this.placedWindowOcclusionDepthTarget;
-        if (current?.width === width && current?.height === height) return current;
-        current?.dispose?.();
-        const target = new THREE.WebGLRenderTarget(width, height, {
-            minFilter: THREE.NearestFilter,
-            magFilter: THREE.NearestFilter,
-            format: THREE.RGBAFormat,
-            type: THREE.UnsignedByteType,
-            depthBuffer: true,
-            stencilBuffer: false,
-            generateMipmaps: false
-        });
-        target.texture.name = 'grid-placed-window-occlusion-depth';
-        target.texture.colorSpace = THREE.NoColorSpace;
-        this.placedWindowOcclusionDepthTarget = target;
-        this.placedWindowOcclusionDepthPixels = new Uint8Array(width * height * 4);
-        return target;
-    }
-
-    _renderPlacedWindowOcclusionDepth(sceneRoot, camera, renderer) {
-        this.placedWindowOcclusionDepthFrame = null;
-        this.placedWindowOcclusionDepthLastError = null;
-        if (!sceneRoot || !camera || !renderer?.render
-            || !renderer?.setRenderTarget || !renderer?.readRenderTargetPixels) return false;
-
-        const viewportWidth = finiteDimension(
-            renderer.domElement?.clientWidth,
-            renderer.domElement?.width,
-            globalThis.innerWidth,
-            1
-        );
-        const viewportHeight = finiteDimension(
-            renderer.domElement?.clientHeight,
-            renderer.domElement?.height,
-            globalThis.innerHeight,
-            1
-        );
-        const width = THREE.MathUtils.clamp(
-            Math.round(viewportWidth * PLACED_WINDOW_OCCLUSION_DEPTH_SCALE),
-            PLACED_WINDOW_OCCLUSION_DEPTH_MIN_SIZE,
-            PLACED_WINDOW_OCCLUSION_DEPTH_MAX_SIZE
-        );
-        const height = THREE.MathUtils.clamp(
-            Math.round(viewportHeight * PLACED_WINDOW_OCCLUSION_DEPTH_SCALE),
-            PLACED_WINDOW_OCCLUSION_DEPTH_MIN_SIZE,
-            PLACED_WINDOW_OCCLUSION_DEPTH_MAX_SIZE
-        );
-
-        let target;
-        try {
-            target = this._ensurePlacedWindowOcclusionDepthTarget(width, height);
-        } catch (error) {
-            this.placedWindowOcclusionDepthLastError = error;
-            return false;
-        }
-
-        const candidateSet = new Set();
-        const materialRestores = [];
-        const visibilityRestores = [];
-        const fallbackCandidates = [];
-        for (const object of this.placedWindowOcclusionCandidates) {
-            // Sprite billboarding is supplied by SpriteMaterial's dedicated
-            // shader. Keep the uncommon sprite path on the CPU rather than
-            // replacing it with a mesh-depth program that changes its pose.
-            if (object.isSprite) {
-                fallbackCandidates.push(object);
-                continue;
-            }
-            const depthMaterial = this._getPlacedWindowDepthMaterials(object.material);
-            if (!depthMaterial) {
-                visibilityRestores.push([object, object.visible]);
-                object.visible = false;
-                continue;
-            }
-            candidateSet.add(object);
-            materialRestores.push([object, object.material]);
-            object.material = depthMaterial;
-        }
-
-        sceneRoot.traverse?.((object) => {
-            if ((!object.isMesh && !object.isSprite && !object.isLine && !object.isPoints)
-                || candidateSet.has(object) || object.visible === false) return;
-            visibilityRestores.push([object, object.visible]);
-            object.visible = false;
-        });
-
-        const previousTarget = renderer.getRenderTarget?.() || null;
-        const previousClearAlpha = renderer.getClearAlpha?.() ?? 1;
-        renderer.getClearColor?.(this.placedWindowDepthClearColor);
-        const previousClearColor = this.placedWindowDepthClearColor.clone();
-        const previousAutoClear = renderer.autoClear;
-        const previousScissorTest = renderer.getScissorTest?.() || false;
-        const hasViewport = typeof renderer.getViewport === 'function';
-        const hasScissor = typeof renderer.getScissor === 'function';
-        if (hasViewport) renderer.getViewport(this.placedWindowDepthViewport);
-        if (hasScissor) renderer.getScissor(this.placedWindowDepthScissor);
-        const previousBackground = sceneRoot.background;
-        const previousOverrideMaterial = sceneRoot.overrideMaterial;
-        const previousXrEnabled = renderer.xr?.enabled;
-        const previousShadowAutoUpdate = renderer.shadowMap?.autoUpdate;
-        let completed = false;
-        try {
-            if (renderer.xr) renderer.xr.enabled = false;
-            if (renderer.shadowMap) renderer.shadowMap.autoUpdate = false;
-            sceneRoot.background = null;
-            sceneRoot.overrideMaterial = null;
-            renderer.autoClear = true;
-            renderer.setRenderTarget(target);
-            renderer.setViewport?.(0, 0, width, height);
-            renderer.setScissorTest?.(false);
-            renderer.setClearColor?.(0x000000, 1);
-            renderer.clear?.(true, true, true);
-            renderer.render(sceneRoot, camera);
-            renderer.readRenderTargetPixels(
-                target,
-                0,
-                0,
-                width,
-                height,
-                this.placedWindowOcclusionDepthPixels
-            );
-            this.placedWindowOcclusionDepthFrame = {
-                camera,
-                width,
-                height,
-                pixels: this.placedWindowOcclusionDepthPixels,
-                fallbackCandidates
-            };
-            completed = true;
-        } catch (error) {
-            this.placedWindowOcclusionDepthLastError = error;
-            this.placedWindowOcclusionDepthFrame = null;
-        } finally {
-            for (const [object, material] of materialRestores) object.material = material;
-            for (const [object, visible] of visibilityRestores) object.visible = visible;
-            sceneRoot.background = previousBackground;
-            sceneRoot.overrideMaterial = previousOverrideMaterial;
-            renderer.setRenderTarget(previousTarget);
-            if (hasViewport) renderer.setViewport?.(this.placedWindowDepthViewport);
-            if (hasScissor) renderer.setScissor?.(this.placedWindowDepthScissor);
-            renderer.setScissorTest?.(previousScissorTest);
-            renderer.setClearColor?.(previousClearColor, previousClearAlpha);
-            renderer.autoClear = previousAutoClear;
-            if (renderer.xr && previousXrEnabled !== undefined) {
-                renderer.xr.enabled = previousXrEnabled;
-            }
-            if (renderer.shadowMap && previousShadowAutoUpdate !== undefined) {
-                renderer.shadowMap.autoUpdate = previousShadowAutoUpdate;
-            }
-        }
-        return completed;
-    }
-
-    _samplePlacedWindowOcclusionDepth(worldPosition, camera) {
-        const frame = this.placedWindowOcclusionDepthFrame;
-        if (!frame || frame.camera !== camera || !frame.pixels?.length) return null;
-        const projected = this.placedWindowDepthProjectedPoint
-            .copy(worldPosition)
-            .project(camera);
-        if (!Number.isFinite(projected.x) || !Number.isFinite(projected.y)
-            || !Number.isFinite(projected.z) || projected.z < -1 || projected.z > 1
-            || projected.x < -1 || projected.x > 1 || projected.y < -1 || projected.y > 1) {
-            return false;
-        }
-        const x = THREE.MathUtils.clamp(
-            Math.floor((projected.x * 0.5 + 0.5) * frame.width),
-            0,
-            frame.width - 1
-        );
-        const y = THREE.MathUtils.clamp(
-            Math.floor((projected.y * 0.5 + 0.5) * frame.height),
-            0,
-            frame.height - 1
-        );
-        const offset = (y * frame.width + x) * 4;
-        const red = frame.pixels[offset];
-        const green = frame.pixels[offset + 1];
-        const blue = frame.pixels[offset + 2];
-        const alpha = frame.pixels[offset + 3];
-        // Clear pixels encode the far plane as opaque black. Treat them as
-        // empty explicitly so a very distant placed window cannot compare
-        // against RGBADepthPacking's maximum representable fraction.
-        if (red === 0 && green === 0 && blue === 0 && alpha === 255) return false;
-        const sceneDepth = red / 4294967296
-            + green / 16777216
-            + blue / 65536
-            + alpha / 256;
-        const windowDepth = projected.z * 0.5 + 0.5;
-        if (sceneDepth + PLACED_WINDOW_OCCLUSION_DEPTH_EPSILON < windowDepth) {
-            return true;
-        }
-        return false;
-    }
-
-    _syncPlacedWindowOcclusion(win, entity, camera) {
-        if (!win?.cssObj || !win?.el || !entity || !camera) return false;
-        const state = win.placedWindowOcclusion ||= createPlacedWindowOcclusionState();
-        const { width, height } = placedWindowPixelSize(win, entity);
-        const { columns, rows } = placedWindowOcclusionGrid(width, height);
-        resizePlacedWindowOcclusionState(state, columns, rows);
-        const matrix = win.cssObj.matrixWorld;
-        for (const sample of state.samples) sample.evaluated = false;
-        const evaluateSample = (column, row) => {
-            const sample = state.samples[row * columns + column];
-            if (sample.evaluated) return sample.occluded;
-            sample.evaluated = true;
-            const localY = height * (0.5 - (row + 0.5) / rows);
-            const localX = width * ((column + 0.5) / columns - 0.5);
-            sample.worldPosition.set(localX, localY, 0).applyMatrix4(matrix);
-            const depthOccluded = this._samplePlacedWindowOcclusionDepth(
-                sample.worldPosition,
-                camera
-            );
-            sample.occluded = depthOccluded === true;
-            const fallbackCandidates = depthOccluded !== null
-                ? this.placedWindowOcclusionDepthFrame?.fallbackCandidates || []
-                : null;
-            if (sample.occluded || (depthOccluded === false && !fallbackCandidates.length)) {
-                return sample.occluded;
-            }
-            sample.direction.subVectors(
-                sample.worldPosition,
-                this.placedWindowCameraPosition
-            );
-            sample.distance = sample.direction.length();
-            if (!(sample.distance > PLACED_WINDOW_OCCLUSION_EPSILON)) {
-                return sample.occluded;
-            }
-            sample.direction.multiplyScalar(1 / sample.distance);
-            this.placedWindowRaycaster.set(
-                this.placedWindowCameraPosition,
-                sample.direction
-            );
-            this.placedWindowRaycaster.near = Math.max(0, Number(camera.near) || 0);
-            this.placedWindowRaycaster.far = Math.max(
-                0,
-                sample.distance - PLACED_WINDOW_OCCLUSION_EPSILON
-            );
-            sample.occluded = this._raycastPlacedWindowOcclusion(fallbackCandidates);
-            return sample.occluded;
-        };
-
-        if (this.placedWindowOcclusionDepthFrame?.camera === camera) {
-            // The shared depth pass makes a fine sample a cheap buffer lookup,
-            // so retain every contour detail instead of inferring block fills.
-            for (let row = 0; row < rows; row++) {
-                for (let column = 0; column < columns; column++) {
-                    evaluateSample(column, row);
-                }
-            }
-        } else {
-            // Headless tests and renderers that cannot expose an offscreen
-            // target keep the CPU path. Most of a window is uniformly visible
-            // or covered, so probe small blocks before raycasting every cell.
-            for (let top = 0; top < rows; top += PLACED_WINDOW_OCCLUSION_BLOCK_SIZE) {
-                const bottom = Math.min(rows - 1, top + PLACED_WINDOW_OCCLUSION_BLOCK_SIZE - 1);
-                for (let left = 0; left < columns; left += PLACED_WINDOW_OCCLUSION_BLOCK_SIZE) {
-                    const right = Math.min(
-                        columns - 1,
-                        left + PLACED_WINDOW_OCCLUSION_BLOCK_SIZE - 1
-                    );
-                    const middleColumn = Math.round((left + right) / 2);
-                    const middleRow = Math.round((top + bottom) / 2);
-                    const probeIndices = new Set([
-                        top * columns + left,
-                        top * columns + right,
-                        bottom * columns + right,
-                        bottom * columns + left,
-                        middleRow * columns + middleColumn
-                    ]);
-                    const values = [...probeIndices].map((sampleIndex) => evaluateSample(
-                        sampleIndex % columns,
-                        Math.floor(sampleIndex / columns)
-                    ));
-                    const uniform = values.every((value) => value === values[0]);
-                    for (let row = top; row <= bottom; row++) {
-                        for (let column = left; column <= right; column++) {
-                            const sample = state.samples[row * columns + column];
-                            if (uniform) sample.occluded = values[0];
-                            else evaluateSample(column, row);
-                        }
-                    }
-                }
-            }
-        }
-
-        const mask = state.samples.map((sample) => sample.occluded);
-        this._applyPlacedWindowOcclusionMask(win, mask, width, height);
-        return mask.some(Boolean);
+    _beginPlacedWindowOcclusionFrame() {
+        this.placedWindowOcclusionFrameToken++;
+        this.placedWindowOcclusionCandidateFrameToken = -1;
+        this.placedWindowOcclusionCandidateScene = null;
+        this.placedWindowOcclusionCandidateCamera = null;
+        this.placedWindowOcclusionCandidateLayerMask = null;
+        this.placedWindowOcclusionResultCache = new WeakMap();
+        this._clearPlacedWindowHoverDecision();
     }
 
     _raycastPlacedWindowOcclusion(candidates = null) {
-        // Test candidates individually so the first qualifying foreground hit
-        // can stop the fine-grid ray. intersectObjects() gathers and sorts
-        // every hit, which becomes unnecessarily expensive at this resolution.
+        // Event-time input routing tests candidates individually so the first
+        // qualifying foreground hit can stop without gathering and sorting
+        // every intersection.
         for (const object of candidates || this.placedWindowOcclusionCandidates) {
             this.placedWindowOcclusionHits.length = 0;
             try {
@@ -1335,92 +808,250 @@ export class WindowManager {
         }
     }
 
-    _applyPlacedWindowOcclusionMask(win, mask, width, height) {
-        if (!win?.el?.style) return;
-        const state = win.placedWindowOcclusion ||= createPlacedWindowOcclusionState();
-        const signature = Array.isArray(mask)
-            ? `${width}x${height}@${state.columns}x${state.rows}:`
-                + mask.map((occluded) => occluded ? '1' : '0').join('')
-            : '';
-        if (signature === state.signature) return;
-        state.signature = signature;
-        state.mask = Array.isArray(mask) ? [...mask] : state.mask.fill(false);
-        state.fullyOccluded = !!mask?.length && mask.every(Boolean);
-        const style = win.el.style;
-        const clearClip = () => {
-            style.clipPath = '';
-            style.webkitClipPath = '';
-            style.maskImage = '';
-            style.webkitMaskImage = '';
-            style.maskSize = '';
-            style.webkitMaskSize = '';
-            style.maskRepeat = '';
-            style.webkitMaskRepeat = '';
-        };
-        if (!mask?.some(Boolean)) {
-            style.visibility = '';
-            clearClip();
-            this._syncPlacedWindowPointerEvents(win);
-            return;
-        }
-        if (state.fullyOccluded) {
-            style.visibility = 'hidden';
-            clearClip();
-            this._syncPlacedWindowPointerEvents(win);
-            return;
-        }
-
-        const columns = Math.max(1, state.columns);
-        const rows = Math.max(1, state.rows);
-        const cellWidth = width / columns;
-        const cellHeight = height / rows;
-        // Keep simplification well below a cell. Chromium anti-aliases the
-        // resulting short vector edges, while the denser boundary no longer
-        // turns curved geometry into a visibly low-sided polygon.
-        const tolerance = Math.max(0.45, Math.min(cellWidth, cellHeight) * 0.12);
-        const format = (value) => `${Number(value.toFixed(2))}`;
-        const contourPaths = placedWindowOcclusionContours(mask, columns, rows)
-            .map((contour) => simplifyPlacedWindowContour(
-                contour.map((point) => ({
-                    x: THREE.MathUtils.clamp(point.x * cellWidth / 2, 0, width),
-                    y: THREE.MathUtils.clamp(point.y * cellHeight / 2, 0, height)
-                })),
-                tolerance
-            ))
-            .filter((contour) => contour.length >= 3)
-            .map((contour) => `M${contour.map((point) => (
-                `${format(point.x)} ${format(point.y)}`
-            )).join('L')}Z`);
-        const outerPath = `M0 0H${format(width)}V${format(height)}H0Z`;
-        const clip = `path(evenodd, "${outerPath}${contourPaths.join('')}")`;
-        style.visibility = '';
-        // Even-odd contour holes provide vector silhouettes and participate in
-        // Chromium hit testing, so covered regions do not steal WebGL input.
-        style.clipPath = clip;
-        style.webkitClipPath = clip;
-        style.maskImage = '';
-        style.webkitMaskImage = '';
-        style.maskSize = '';
-        style.webkitMaskSize = '';
-        style.maskRepeat = '';
-        style.webkitMaskRepeat = '';
-        this._syncPlacedWindowPointerEvents(win);
-    }
-
-    _clearPlacedWindowOcclusion(win) {
-        if (!win?.placedWindowOcclusion) return;
-        this._applyPlacedWindowOcclusionMask(win, null, 1, 1);
-    }
-
     _syncPlacedWindowPointerEvents(win) {
         if (!win?.el?.style) return;
         const interactive = win.placedWindowBaseVisible !== false
-            && win.placedWindowOcclusion?.fullyOccluded !== true;
+            && this.occludedHoverWindow !== win;
         win.el.style.pointerEvents = interactive ? 'auto' : 'none';
+    }
+
+    _setPlacedWindowOccludedHover(win = null) {
+        const next = win?.entityId && win?.el ? win : null;
+        if (this.occludedHoverWindow === next) return false;
+        const previous = this.occludedHoverWindow;
+        this.occludedHoverWindow = next;
+        if (previous?.el) {
+            previous.el.classList?.remove?.('grid-window--occluded-hover');
+            this._syncPlacedWindowPointerEvents(previous);
+        }
+        if (next?.el) {
+            next.el.classList?.add?.('grid-window--occluded-hover');
+            this._syncPlacedWindowPointerEvents(next);
+        }
+        return true;
+    }
+
+    _onPlacedWindowPointerEvent(event) {
+        if (this.forwardingPlacedWindowEvent || !event) return;
+        const isPointer = event.type.startsWith('pointer');
+        const isMouse = event.type.startsWith('mouse');
+        const pointerRoute = isPointer
+            && this.activeWorldPointerRoute
+            && Number(event.pointerId) === this.activeWorldPointerRoute.pointerId
+            ? this.activeWorldPointerRoute
+            : null;
+        const mouseRoute = isMouse ? this.activeWorldMouseRoute : null;
+        const activeRoute = pointerRoute || mouseRoute;
+        if (activeRoute) {
+            this._forwardPlacedWindowEventToWorld(event, {
+                // Preserve the browser's compatibility mouse stream. Core
+                // scene dragging still consumes mousedown/move/up, while
+                // TransformControls consumes the canonical pointer stream.
+                preventDefault: !isPointer
+            });
+            if (event.type === 'pointerup' || event.type === 'pointercancel') {
+                this.activeWorldPointerRoute = null;
+                // A canceled pointer produces no compatibility mouseup. Clear
+                // the mouse half of the same physical gesture here so it
+                // cannot hijack later mouse input after an OS/browser cancel.
+                if (event.type === 'pointercancel') this.activeWorldMouseRoute = null;
+            } else if (event.type === 'mouseup') {
+                this.activeWorldMouseRoute = null;
+            }
+            return;
+        }
+
+        const isHoverMove = event.type === 'pointermove' || event.type === 'mousemove';
+        if (event.type === 'pointerup' || event.type === 'pointercancel'
+            || event.type === 'mouseup') return;
+
+        let win = null;
+        for (const candidate of this.windows) {
+            if (!candidate.entityId || !candidate.el?.contains?.(event.target)) continue;
+            win = candidate;
+            break;
+        }
+        if (!win) {
+            // When an occluded window has pointer-events disabled, the input
+            // surface beneath it becomes the target and its capture listener
+            // performs the world-plane hit test. Any other target means the
+            // cursor left the placed window, so restore its DOM affordances.
+            if (isHoverMove && event.target !== this.fallbackCanvas
+                && !this.fallbackCanvas?.contains?.(event.target)) {
+                this._setPlacedWindowOccludedHover(null);
+                this._clearPlacedWindowHoverDecision();
+            }
+            return;
+        }
+
+        const covered = isHoverMove
+            ? this._isPlacedWindowHoverOccludedAtScreen(win, event.clientX, event.clientY)
+            : this._isPlacedWindowOccludedAtScreen(win, event.clientX, event.clientY);
+        if (!covered) {
+            if (isHoverMove) this._setPlacedWindowOccludedHover(null);
+            return;
+        }
+
+        if (isHoverMove) {
+            this._setPlacedWindowOccludedHover(win);
+            this._forwardPlacedWindowEventToWorld(event, { preventDefault: false });
+            return;
+        }
+
+        if (event.type === 'pointerdown') {
+            this.activeWorldPointerRoute = {
+                pointerId: Number(event.pointerId) || 0,
+                win
+            };
+        } else if (event.type === 'mousedown') {
+            this.activeWorldMouseRoute = { win };
+        }
+        this._forwardPlacedWindowEventToWorld(event, {
+            preventDefault: !isPointer
+        });
+    }
+
+    _clearPlacedWindowInputRoutes() {
+        this.activeWorldPointerRoute = null;
+        this.activeWorldMouseRoute = null;
+        this.activeFallbackTarget = null;
+        this._setPlacedWindowOccludedHover(null);
+        this._clearPlacedWindowHoverDecision();
+    }
+
+    _clearPlacedWindowHoverDecision(win = null) {
+        if (win && this.placedWindowHoverDecisionWindow !== win) return false;
+        this.placedWindowHoverDecisionWindow = null;
+        this.placedWindowHoverDecision = null;
+        return true;
+    }
+
+    _isPlacedWindowHoverOccludedAtScreen(win, clientX, clientY, knownHit = null) {
+        if (this.placedWindowHoverDecisionWindow === win
+            && typeof this.placedWindowHoverDecision === 'boolean') {
+            return this.placedWindowHoverDecision;
+        }
+        if (this.placedWindowHoverDecisionWindow !== win) {
+            this._clearPlacedWindowHoverDecision();
+        }
+        const covered = this._isPlacedWindowOccludedAtScreen(
+            win,
+            clientX,
+            clientY,
+            knownHit
+        );
+        this.placedWindowHoverDecisionWindow = win;
+        this.placedWindowHoverDecision = covered;
+        return covered;
+    }
+
+    _isPlacedWindowOccludedAtScreen(win, clientX, clientY, knownHit = null) {
+        const cacheableWindow = win !== null
+            && (typeof win === 'object' || typeof win === 'function');
+        const coordinateKey = `${Number(clientX)},${Number(clientY)}`;
+        let windowResults = cacheableWindow
+            ? this.placedWindowOcclusionResultCache.get(win)
+            : null;
+        if (windowResults?.has(coordinateKey)) return windowResults.get(coordinateKey);
+        const remember = (result) => {
+            const normalized = result === true;
+            if (cacheableWindow) {
+                if (!windowResults) {
+                    windowResults = new Map();
+                    this.placedWindowOcclusionResultCache.set(win, windowResults);
+                }
+                windowResults.set(coordinateKey, normalized);
+            }
+            return normalized;
+        };
+        const hit = knownHit || this._hitTestPlacedWindowAtScreen(clientX, clientY, win);
+        if (!hit || hit.win !== win) return remember(false);
+        const scene = this.grid.modules.get('core.scene');
+        const camera = scene?.api?.getRenderCamera?.() || scene?.renderCamera || scene?.camera;
+        if (!scene?.scene || !camera) return remember(false);
+        this._collectPlacedWindowOcclusionCandidates(scene.scene, camera);
+        this.placedWindowRaycaster.near = Math.max(0, Number(camera.near) || 0);
+        this.placedWindowRaycaster.far = Math.max(
+            0,
+            hit.distance - PLACED_WINDOW_OCCLUSION_EPSILON
+        );
+        return remember(this._raycastPlacedWindowOcclusion());
+    }
+
+    _forwardPlacedWindowEventToWorld(event, { preventDefault = true } = {}) {
+        const scene = this.grid.modules.get('core.scene');
+        const target = scene?.api?.getInputElement?.() || scene?.renderer?.domElement;
+        if (!target?.dispatchEvent) return false;
+        const PointerEventCtor = globalThis.PointerEvent;
+        const MouseEventCtor = globalThis.MouseEvent;
+        const WheelEventCtor = globalThis.WheelEvent;
+        const EventCtor = event.type === 'wheel' && typeof WheelEventCtor === 'function'
+            ? WheelEventCtor
+            : event.type.startsWith('pointer') && typeof PointerEventCtor === 'function'
+                ? PointerEventCtor
+                : MouseEventCtor;
+        if (typeof EventCtor !== 'function') return false;
+
+        if (preventDefault) event.preventDefault?.();
+        event.stopImmediatePropagation?.();
+        event.stopPropagation?.();
+        const init = {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            view: globalThis.window,
+            detail: Number(event.detail) || 0,
+            screenX: Number(event.screenX) || 0,
+            screenY: Number(event.screenY) || 0,
+            clientX: Number(event.clientX) || 0,
+            clientY: Number(event.clientY) || 0,
+            button: Number(event.button) || 0,
+            buttons: Number(event.buttons) || 0,
+            ctrlKey: event.ctrlKey === true,
+            shiftKey: event.shiftKey === true,
+            altKey: event.altKey === true,
+            metaKey: event.metaKey === true,
+            relatedTarget: null,
+            pointerId: Number(event.pointerId) || 0,
+            width: Number(event.width) || 1,
+            height: Number(event.height) || 1,
+            pressure: Number(event.pressure) || 0,
+            pointerType: event.pointerType || 'mouse',
+            isPrimary: event.isPrimary !== false,
+            movementX: Number(event.movementX) || 0,
+            movementY: Number(event.movementY) || 0,
+            deltaX: Number(event.deltaX) || 0,
+            deltaY: Number(event.deltaY) || 0,
+            deltaZ: Number(event.deltaZ) || 0,
+            deltaMode: Number(event.deltaMode) || 0
+        };
+        this.forwardingPlacedWindowEvent = true;
+        try {
+            const forwardedEvent = new EventCtor(event.type, init);
+            // Chromium versions differ on whether MouseEventInit accepts the
+            // movement fields. Shadow the prototype getters when necessary so
+            // routed right-drag camera look receives the physical deltas.
+            for (const property of ['movementX', 'movementY']) {
+                if (forwardedEvent[property] === init[property]) continue;
+                try {
+                    Object.defineProperty(forwardedEvent, property, {
+                        configurable: true,
+                        enumerable: true,
+                        value: init[property]
+                    });
+                } catch { /* zero-delta fallback remains safe */ }
+            }
+            target.dispatchEvent(forwardedEvent);
+        } finally {
+            this.forwardingPlacedWindowEvent = false;
+        }
+        return true;
     }
 
     _bindPlacedWindowFallbackCanvas(canvas) {
         if (canvas === this.fallbackCanvas) return;
+        this._setPlacedWindowOccludedHover(null);
+        this._clearPlacedWindowHoverDecision();
         if (this.fallbackCanvas && this.fallbackCanvasListeners) {
             for (const [type, listener] of this.fallbackCanvasListeners) {
                 this.fallbackCanvas.removeEventListener?.(type, listener, true);
@@ -1433,7 +1064,7 @@ export class WindowManager {
 
         const eventTypes = [
             'pointerdown', 'pointermove', 'pointerup', 'pointercancel',
-            'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu'
+            'mousedown', 'mousemove', 'mouseup', 'click', 'dblclick', 'contextmenu'
         ];
         this.fallbackCanvasListeners = eventTypes.map((type) => {
             const listener = (event) => this._forwardPlacedWindowCanvasEvent(event);
@@ -1444,13 +1075,38 @@ export class WindowManager {
 
     _forwardPlacedWindowCanvasEvent(event) {
         if (this.forwardingPlacedWindowEvent || !event) return false;
-        const isMove = event.type === 'pointermove';
+        const isMove = event.type === 'pointermove' || event.type === 'mousemove';
         const active = this.activeFallbackTarget;
-        if (isMove && !active) return false;
 
         const hit = this._hitTestPlacedWindowAtScreen(event.clientX, event.clientY)
             || (active ? { ...active, localX: active.localX, localY: active.localY } : null);
-        if (!hit?.win) return false;
+        if (!hit?.win) {
+            if (!active && isMove) {
+                this._setPlacedWindowOccludedHover(null);
+                this._clearPlacedWindowHoverDecision();
+            }
+            return false;
+        }
+        if (!active) {
+            const covered = isMove
+                ? this._isPlacedWindowHoverOccludedAtScreen(
+                    hit.win,
+                    event.clientX,
+                    event.clientY,
+                    hit
+                )
+                : this._isPlacedWindowOccludedAtScreen(
+                    hit.win,
+                    event.clientX,
+                    event.clientY,
+                    hit
+                );
+            if (covered) {
+                if (isMove) this._setPlacedWindowOccludedHover(hit.win);
+                return false;
+            }
+            this._setPlacedWindowOccludedHover(null);
+        }
         const target = active?.target && isMove
             ? active.target
             : this._elementAtPlacedWindowPoint(
@@ -1521,11 +1177,13 @@ export class WindowManager {
         return true;
     }
 
-    _hitTestPlacedWindowAtScreen(clientX, clientY) {
+    _hitTestPlacedWindowAtScreen(clientX, clientY, onlyWin = null) {
         const scene = this.grid.modules.get('core.scene');
         const camera = scene?.api?.getRenderCamera?.() || scene?.renderCamera || scene?.camera;
         if (!camera) return null;
-        const canvas = scene?.renderer?.domElement || this.fallbackCanvas;
+        const canvas = scene?.api?.getInputElement?.()
+            || scene?.renderer?.domElement
+            || this.fallbackCanvas;
         const bounds = canvas?.getBoundingClientRect?.() || {
             left: 0,
             top: 0,
@@ -1542,8 +1200,8 @@ export class WindowManager {
         const entities = this.grid.modules.get('core.entities');
         let nearest = null;
         for (const win of this.windows) {
-            if (!win.cssObj || !win.entityId || win.placedWindowBaseVisible === false
-                || win.placedWindowOcclusion?.fullyOccluded === true) continue;
+            if (onlyWin && win !== onlyWin) continue;
+            if (!win.cssObj || !win.entityId || win.placedWindowBaseVisible === false) continue;
             const entity = entities?.api?.get?.(win.entityId);
             if (!entity) continue;
             win.cssObj.updateMatrixWorld?.(true);
@@ -1565,25 +1223,11 @@ export class WindowManager {
             const localX = this.placedWindowLocalPoint.x + size.width / 2;
             const localY = size.height / 2 - this.placedWindowLocalPoint.y;
             if (localX < 0 || localX > size.width || localY < 0 || localY > size.height) continue;
-            const columns = Math.max(1, win.placedWindowOcclusion?.columns || 1);
-            const rows = Math.max(1, win.placedWindowOcclusion?.rows || 1);
-            const column = THREE.MathUtils.clamp(
-                Math.floor(localX / size.width * columns),
-                0,
-                columns - 1
-            );
-            const row = THREE.MathUtils.clamp(
-                Math.floor(localY / size.height * rows),
-                0,
-                rows - 1
-            );
-            const cellIndex = row * columns + column;
-            if (win.placedWindowOcclusion?.mask?.[cellIndex]) continue;
             this.placedWindowWorldPoint.copy(this.placedWindowLocalPoint).applyMatrix4(matrix);
             const distance = this.placedWindowRaycaster.ray.origin
                 .distanceTo(this.placedWindowWorldPoint);
             if (!nearest || distance < nearest.distance) {
-                nearest = { win, entity, localX, localY, distance, cellIndex };
+                nearest = { win, entity, localX, localY, distance };
             }
         }
         return nearest;
@@ -1726,7 +1370,12 @@ export class WindowManager {
         const visible = layerVisible && entity.data?.visible !== false;
         win.placedWindowBaseVisible = visible;
         win.cssObj.visible = visible;
-        this._syncPlacedWindowPointerEvents(win);
+        if (!visible && this.occludedHoverWindow === win) {
+            this._setPlacedWindowOccludedHover(null);
+        } else {
+            this._syncPlacedWindowPointerEvents(win);
+        }
+        if (!visible) this._clearPlacedWindowHoverDecision(win);
 
         // A live CSS view replaces the core:window placeholder. Keep that
         // placeholder suppressed independently of authored/layer visibility;
@@ -1865,6 +1514,8 @@ export class WindowManager {
             entityId: null,
             ownsEntity: false,
             cssObj: null,
+            portalHandle: null,
+            placedWindowBaseVisible: null,
             prev2D: null,
             minimized: false,
             minimizedEl: null,
@@ -2079,6 +1730,14 @@ export class WindowManager {
         style.textContent = `
             .grid-window { display: flex; flex-direction: column; }
             .grid-window[hidden] { display: none; }
+            .grid-window--world-portal {
+                background: rgb(20, 20, 30) !important;
+                box-shadow: none !important;
+            }
+            .grid-window--world-portal.grid-window--occluded-hover,
+            .grid-window--world-portal.grid-window--occluded-hover * {
+                cursor: default !important;
+            }
             .grid-window-body,
             .grid-window-body * {
                 scrollbar-width: thin;
@@ -2305,6 +1964,8 @@ export class WindowManager {
         // cannot re-enter teardown. Every terminal path funnels through this
         // method; minimize and 2D/3D transitions deliberately do not.
         if (!this.windows.delete(win)) return;
+        if (this.occludedHoverWindow === win) this._setPlacedWindowOccludedHover(null);
+        this._clearPlacedWindowHoverDecision(win);
         this._removeMinimizedEntry(win);
         const onDispose = win.onDispose;
         win.onDispose = null;
@@ -2314,13 +1975,14 @@ export class WindowManager {
             console.warn('[WindowManager] Window disposal failed:', error);
         }
         if (win.cssObj) {
-            this.cssScene.remove(win.cssObj);
+            win.cssObj.removeFromParent?.();
             win.cssObj = null;
         }
-        this._clearPlacedWindowOcclusion(win);
-        win.placedWindowOcclusion = null;
+        win.portalHandle?.destroy?.();
+        win.portalHandle = null;
         win.placedWindowBaseVisible = null;
         win.entityId = null;
+        win.el.classList?.remove?.('grid-window--world-portal');
         win.el.remove();
     }
 
@@ -2339,15 +2001,27 @@ export class WindowManager {
         this._discard(win);
     }
 
-    _ensureCss3d() {
+    _ensureCss3d({ portals = false } = {}) {
+        if (portals) {
+            if (this.portalCssRenderer) return;
+            this.portalCssRenderer = new CSS3DRenderer();
+            this.portalCssRenderer.setSize(window.innerWidth, window.innerHeight);
+            const dom = this.portalCssRenderer.domElement;
+            dom.style.cssText =
+                'position:fixed;top:0;left:0;z-index:5;pointer-events:none;';
+            document.body.appendChild(dom);
+            this.portalCssScene = new THREE.Scene();
+            return;
+        }
         if (this.cssRenderer) return;
-
         this.cssRenderer = new CSS3DRenderer();
         this.cssRenderer.setSize(window.innerWidth, window.innerHeight);
         const dom = this.cssRenderer.domElement;
-        dom.style.cssText = 'position:fixed;top:0;left:0;z-index:5;pointer-events:none;';
+        // Generic iframe/world surfaces have not yet migrated to GPU portals,
+        // so they retain their existing layer above the visual canvas.
+        dom.style.cssText =
+            'position:fixed;top:0;left:0;z-index:7;pointer-events:none;';
         document.body.appendChild(dom);
-
         this.cssScene = new THREE.Scene();
     }
 
@@ -2544,7 +2218,7 @@ export class WindowManager {
         // The user with the live window sees it instead of the placeholder.
         if (entity.mesh) entity.mesh.visible = false;
 
-        this._ensureCss3d();
+        this._ensureCss3d({ portals: true });
         win.entityId = entity.id;
         win.prev2D = { left: win.el.style.left, top: win.el.style.top };
         // Screen-position offsets would displace the element inside the 3D
@@ -2557,6 +2231,7 @@ export class WindowManager {
         win.el.style.top = '';
         win.el.style.pointerEvents = 'auto';
         win.el.dataset.gridWindowPlacement = 'world';
+        win.el.classList?.add?.('grid-window--world-portal');
         win.header.style.cursor = 'grab';
         win.header.title = 'Drag to move this window in 3D. Right-click for object actions.';
         win.move3dBtn.hidden = false;
@@ -2570,12 +2245,13 @@ export class WindowManager {
         win.minimizeBtn.hidden = true;
 
         win.cssObj = new CSS3DObject(win.el);
-        win.placedWindowOcclusion = createPlacedWindowOcclusionState();
+        win.portalHandle?.destroy?.();
+        win.portalHandle = null;
         win.placedWindowBaseVisible = true;
         win.cssObj.position.copy(entity.position);
         win.cssObj.rotation.copy(entity.rotation);
         win.cssObj.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
-        this.cssScene.add(win.cssObj);
+        this.portalCssScene.add(win.cssObj);
         this._syncPlacedWindowVisibility(
             win,
             entity,
@@ -2612,6 +2288,10 @@ export class WindowManager {
 
         for (const win of this.windows) {
             if (!win.entityId || !win.el.contains(hit)) continue;
+            if (this._isPlacedWindowOccludedAtScreen(win, e.clientX, e.clientY)) {
+                this._forwardPlacedWindowEventToWorld(e);
+                return;
+            }
             this._consumePlacedWindowWheel(e, win, hit, false);
             return;
         }
@@ -2621,6 +2301,12 @@ export class WindowManager {
         // same world-plane intersection used by pointer forwarding.
         const fallbackHit = this._hitTestPlacedWindowAtScreen(e.clientX, e.clientY);
         if (fallbackHit?.win) {
+            if (this._isPlacedWindowOccludedAtScreen(
+                fallbackHit.win,
+                e.clientX,
+                e.clientY,
+                fallbackHit
+            )) return;
             const target = this._elementAtPlacedWindowPoint(
                 fallbackHit.win,
                 fallbackHit.localX,
@@ -2695,12 +2381,15 @@ export class WindowManager {
     _restoreTo2D(win) {
         if (!win.entityId) return;
 
+        if (this.occludedHoverWindow === win) this._setPlacedWindowOccludedHover(null);
+        this._clearPlacedWindowHoverDecision(win);
+
         if (win.cssObj) {
-            this.cssScene.remove(win.cssObj);
+            win.cssObj.removeFromParent?.();
             win.cssObj = null;
         }
-        this._clearPlacedWindowOcclusion(win);
-        win.placedWindowOcclusion = null;
+        win.portalHandle?.destroy?.();
+        win.portalHandle = null;
         win.placedWindowBaseVisible = null;
         win.entityId = null;
 
@@ -2712,6 +2401,7 @@ export class WindowManager {
         win.el.style.resize = win.resizable ? 'both' : 'none';
         win.el.style.zIndex = `${++this.zCounter}`;
         delete win.el.dataset.gridWindowPlacement;
+        win.el.classList?.remove?.('grid-window--world-portal');
         win.header.style.cursor = 'move';
         win.header.title = '';
         win.move3dBtn.hidden = true;

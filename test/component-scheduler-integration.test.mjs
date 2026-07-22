@@ -88,6 +88,7 @@ test('managed post-update seams are active-only and contain render failures', ()
 
 test('the scene renderer consumes scheduled scaled time and preserves raw fallback time', () => {
     const deltas = [];
+    const seamDeltas = [];
     let scheduled = true;
     const scene = {
         renderer: {},
@@ -107,6 +108,9 @@ test('the scene renderer consumes scheduled scaled time and preserves raw fallba
                             }
                         }
                     };
+                },
+                emit(event, payload) {
+                    if (event === 'scene:before-render') seamDeltas.push(payload.deltaTime);
                 }
             }
         }
@@ -117,6 +121,8 @@ test('the scene renderer consumes scheduled scaled time and preserves raw fallba
     CoreScene.api.renderFrame.call(scene, 0.25);
     assert.deepEqual(deltas, [0, 0.25],
         'paused/scaled scheduler time drives a live seam while fallback rendering uses Engine time');
+    assert.deepEqual(seamDeltas, [0, 0.25],
+        'DOM portal owners synchronize against the same scheduled render time');
 });
 
 test('runtime manager maps legacy priorities into phases and preserves the render seam', async () => {

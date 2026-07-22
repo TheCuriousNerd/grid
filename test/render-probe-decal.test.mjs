@@ -61,6 +61,7 @@ test('decal component projects bounded geometry onto the host mesh', () => {
 
 test('reflection probe applies its transient cubemap through layered material ownership', () => {
     const manager = new RenderFeatureManager();
+    let portalSuspensions = 0;
     const scene = new THREE.Scene();
     const sceneMeshes = [0, 1].map(() => new THREE.Mesh(
         new THREE.BoxGeometry(),
@@ -87,7 +88,16 @@ test('reflection probe applies its transient cubemap through layered material ow
         }
     };
     const runtime = new ReflectionProbeComponentRuntime(
-        contextFor(component, root, manager, { scene })
+        contextFor(component, root, manager, {
+            scene,
+            api: {
+                getRenderFeatureManager: () => manager,
+                withWorldDomPortalsSuspended(callback) {
+                    portalSuspensions++;
+                    return callback();
+                }
+            }
+        })
     );
     runtime.start();
     assert.equal(material.envMap, runtime.target.texture);
@@ -96,6 +106,12 @@ test('reflection probe applies its transient cubemap through layered material ow
     assert.equal(cost.drawCalls, 72);
     assert.equal(cost.triangles, 144);
     assert.equal(cost.textureBytes, Math.ceil(32 * 32 * 4 * 6 * (4 / 3)));
+    let cubeCaptures = 0;
+    runtime.camera.update = () => { cubeCaptures++; };
+    assert.equal(runtime.capture(), true);
+    assert.equal(cubeCaptures, 1);
+    assert.equal(portalSuspensions, 1,
+        'offscreen probes do not capture transparent DOM portal proxies');
     runtime.destroy();
     assert.equal(material.envMap, originalEnvironment);
     assert.equal(material.envMapIntensity, 0.25);

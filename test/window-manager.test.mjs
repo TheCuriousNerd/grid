@@ -15,6 +15,7 @@ import { HelpMenu } from '../src/modules/core/ui/HelpMenu.js';
 import { NetworkPanel } from '../src/modules/core/ui/NetworkPanel.js';
 import { ObjectsMenu } from '../src/modules/core/ui/ObjectsMenu.js';
 import { SpaceMap } from '../src/modules/core/ui/SpaceMap.js';
+import sceneModule from '../src/modules/core/scene/index.js';
 import {
     clampDesktopWindowPosition,
     PRIVATE_WINDOW_ANCHOR_KIND,
@@ -135,15 +136,32 @@ class FakeDocument {
         this.head = new FakeElement('head', this);
         this.body = new FakeElement('body', this);
         this.activeElement = null;
+        this.hidden = false;
+        this.visibilityState = 'visible';
+        this.listeners = new Map();
     }
 
     createElement(tagName) {
         return new FakeElement(tagName, this);
     }
 
-    addEventListener() {}
+    addEventListener(type, listener) {
+        if (!this.listeners.has(type)) this.listeners.set(type, []);
+        this.listeners.get(type).push(listener);
+    }
 
-    removeEventListener() {}
+    removeEventListener(type, listener) {
+        const listeners = this.listeners.get(type);
+        if (!listeners) return;
+        const index = listeners.indexOf(listener);
+        if (index >= 0) listeners.splice(index, 1);
+    }
+
+    dispatch(type, overrides = {}) {
+        const event = { type, target: this, ...overrides };
+        for (const listener of [...(this.listeners.get(type) || [])]) listener(event);
+        return event;
+    }
 
     getElementById(id) {
         const find = (node) => {
@@ -163,11 +181,25 @@ function createHarness(t) {
     const previousWindow = globalThis.window;
     const previousElement = globalThis.Element;
     const document = new FakeDocument();
+    const windowListeners = new Map();
     const window = {
         innerWidth: 1280,
         innerHeight: 720,
-        addEventListener() {},
-        removeEventListener() {}
+        addEventListener(type, listener) {
+            if (!windowListeners.has(type)) windowListeners.set(type, []);
+            windowListeners.get(type).push(listener);
+        },
+        removeEventListener(type, listener) {
+            const listeners = windowListeners.get(type);
+            if (!listeners) return;
+            const index = listeners.indexOf(listener);
+            if (index >= 0) listeners.splice(index, 1);
+        },
+        dispatch(type, overrides = {}) {
+            const event = { type, target: window, ...overrides };
+            for (const listener of [...(windowListeners.get(type) || [])]) listener(event);
+            return event;
+        }
     };
     globalThis.document = document;
     globalThis.window = window;
@@ -201,6 +233,13 @@ function createHarness(t) {
     });
 
     return { document, grid, manager };
+}
+
+function stubCss3d(manager) {
+    manager.cssScene ||= new THREE.Scene();
+    manager.portalCssScene ||= new THREE.Scene();
+    manager.cssRenderer ||= { setSize() {}, render() {}, domElement: { remove() {} } };
+    manager.portalCssRenderer ||= { setSize() {}, render() {}, domElement: { remove() {} } };
 }
 
 test('desktop windows open fully inside the viewport near screen edges', () => {
@@ -261,8 +300,7 @@ test('placed-window wheel controls receive their own wheel gesture', (t) => {
 test('interactive world surfaces consume Chromium-misdirected wheel input without a placed window', (t) => {
     const { document, manager } = createHarness(t);
     manager._ensureCss3d = () => {
-        manager.cssScene ||= new THREE.Scene();
-        manager.cssRenderer ||= { render() {}, domElement: { remove() {} } };
+        stubCss3d(manager);
     };
     const frame = document.createElement('div');
     const iframe = document.createElement('iframe');
@@ -467,7 +505,7 @@ test('new 3D windows cascade below overlapping title bars so every move grip sta
         return null;
     };
     manager._ensureCss3d = () => {
-        manager.cssScene ||= { add() {}, remove() {} };
+        stubCss3d(manager);
     };
 
     await win.toggle3D();
@@ -542,7 +580,7 @@ test('3D window cascade switches above a low title bar to keep the full panel us
         return null;
     };
     manager._ensureCss3d = () => {
-        manager.cssScene ||= { add() {}, remove() {} };
+        stubCss3d(manager);
     };
 
     await win.toggle3D();
@@ -604,7 +642,7 @@ test('placing a tall window keeps its title bar framed in the camera view', asyn
         return null;
     };
     manager._ensureCss3d = () => {
-        manager.cssScene ||= { add() {}, remove() {} };
+        stubCss3d(manager);
     };
 
     await win.toggle3D();
@@ -628,8 +666,7 @@ test('managed world surfaces follow Three.js anchors and clean up idempotently',
     // exercised here with the same Three.js scene object it manages at run
     // time, while leaving renderer construction to the browser/build checks.
     manager._ensureCss3d = () => {
-        manager.cssScene ||= new THREE.Scene();
-        manager.cssRenderer ||= { render() {}, domElement: { remove() {} } };
+        stubCss3d(manager);
     };
     const parent = new THREE.Group();
     parent.position.set(4, 5, 6);
@@ -907,7 +944,7 @@ test('private placement serializes a generic anchor and its owner can retract it
         return null;
     };
     manager._ensureCss3d = () => {
-        manager.cssScene ||= { add() {}, remove() {} };
+        stubCss3d(manager);
     };
 
     await win.toggle3D();
@@ -975,7 +1012,7 @@ test('kindless windows can use transient private placement without a reconstruct
         return false;
     };
     manager._ensureCss3d = () => {
-        manager.cssScene ||= { add() {}, remove() {} };
+        stubCss3d(manager);
     };
 
     await win.toggle3D();
@@ -1040,7 +1077,7 @@ test('private adoption is centrally limited to the authoritative entity owner', 
         return null;
     };
     manager._ensureCss3d = () => {
-        manager.cssScene ||= { add() {}, remove() {} };
+        stubCss3d(manager);
     };
     manager.registerKind('ext.private-panel', (params) => {
         builderCalls++;
@@ -1566,7 +1603,7 @@ test('placing a window hides desktop-only chrome until it returns to the desktop
         scale: new THREE.Vector3(1, 1, 1)
     };
     manager._ensureCss3d = () => {
-        manager.cssScene = { add() {}, remove() {} };
+        stubCss3d(manager);
     };
 
     manager._attachTo3D(win, entity);
@@ -1619,8 +1656,7 @@ test('placed window DOM follows authored visibility and active-layer membership'
         return null;
     };
     manager._ensureCss3d = () => {
-        manager.cssScene ||= { add() {}, remove() {} };
-        manager.cssRenderer ||= { render() {}, domElement: { remove() {} } };
+        stubCss3d(manager);
     };
     const win = manager.create({ title: 'Placed visibility' });
     manager._attachTo3D(win, entity);
@@ -1649,225 +1685,568 @@ test('placed window DOM follows authored visibility and active-layer membership'
         'per-frame layer reconciliation does not reveal the placeholder');
 });
 
-test('placed windows are clipped by scene geometry and stop intercepting input when hidden', (t) => {
+test('placed windows use one-frame GPU portals without sampled masks or per-frame rays', (t) => {
     const { grid, manager } = createHarness(t);
     const camera = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 100);
     camera.position.set(0, 0, 5);
     camera.lookAt(0, 0, 0);
     camera.updateMatrixWorld(true);
-    const scene = new THREE.Scene();
-    const occluderMaterial = new THREE.MeshBasicMaterial();
-    const occluderGeometry = new THREE.BoxGeometry(0.8, 2, 0.5);
-    const occluder = new THREE.Mesh(occluderGeometry, occluderMaterial);
-    occluder.position.set(0.6, 0, 2);
-    scene.add(occluder);
     const entity = {
-        id: 'depth-tested-window',
+        id: 'portal-window',
         data: { width: 260, height: 180, visible: true },
         mesh: { visible: true },
-        position: new THREE.Vector3(),
-        rotation: new THREE.Euler(),
-        scale: new THREE.Vector3(1, 1, 1)
+        position: new THREE.Vector3(1, 2, 0),
+        rotation: new THREE.Euler(0, 0.3, 0),
+        scale: new THREE.Vector3(1.25, 1.25, 1.25)
     };
-    const canvas = { addEventListener() {}, removeEventListener() {} };
+    const portalCalls = [];
+    let portalDestroyed = 0;
+    const portalHandle = {
+        destroyed: false,
+        update(patch) {
+            portalCalls.push({ type: 'update', ...patch, matrix: patch.matrix.clone() });
+            return true;
+        },
+        destroy() {
+            this.destroyed = true;
+            portalDestroyed++;
+            return true;
+        }
+    };
+    const sceneModule = {
+        scene: new THREE.Scene(),
+        camera,
+        renderer: {
+            domElement: { addEventListener() {}, removeEventListener() {} },
+            readRenderTargetPixels() {
+                assert.fail('portal composition must never synchronously read pixels');
+            }
+        },
+        api: {
+            usesWorldDomRenderSeam: () => true,
+            createWorldDomPortal(options) {
+                portalCalls.push({ type: 'create', ...options, matrix: options.matrix.clone() });
+                return portalHandle;
+            }
+        }
+    };
     grid.modules.get = (id) => {
-        if (id === 'core.scene') return { scene, camera, renderer: { domElement: canvas } };
+        if (id === 'core.scene') return sceneModule;
         if (id === 'core.entities') {
             return { api: { get: (entityId) => entityId === entity.id ? entity : null } };
         }
         if (id === 'core.spaces') return { api: { getActiveEntityIds: () => null } };
         return null;
     };
-    manager._ensureCss3d = () => {
-        manager.cssScene ||= new THREE.Scene();
-        manager.cssRenderer ||= { render() {}, domElement: { remove() {} } };
-    };
-    const win = manager.create({ title: 'Depth tested' });
-    manager._attachTo3D(win, entity);
-
-    let occlusionRayCount = 0;
-    const raycastOcclusion = manager._raycastPlacedWindowOcclusion.bind(manager);
+    manager._ensureCss3d = () => stubCss3d(manager);
     manager._raycastPlacedWindowOcclusion = () => {
-        occlusionRayCount++;
-        return raycastOcclusion();
+        assert.fail('visual portal updates must not raycast scene triangles');
     };
+
+    const win = manager.create({ title: 'Portal window' });
+    manager._attachTo3D(win, entity);
     manager.onUpdate(0.1);
-    assert.equal(win.el.style.visibility, '');
-    assert.match(win.el.style.clipPath, /^path\(evenodd,/,
-        'a partial foreground object clips a vector contour from the sampled cells');
-    assert.equal(win.el.style.maskImage, '',
-        'the interaction-aware clip is also the sole visual mask');
-    assert.ok(win.placedWindowOcclusion.mask.some(Boolean));
-    assert.ok(win.placedWindowOcclusion.mask.some((occluded) => !occluded));
-    assert.ok(win.placedWindowOcclusion.columns > 9);
-    assert.ok(win.placedWindowOcclusion.rows > 5);
-    assert.ok(260 / win.placedWindowOcclusion.columns <= 6,
-        'occlusion cells stay fine enough to avoid block-scale horizontal cuts');
-    assert.ok(180 / win.placedWindowOcclusion.rows <= 6,
-        'occlusion cells stay fine enough to avoid block-scale vertical cuts');
-    assert.ok((win.el.style.clipPath.match(/L/g) || []).length
-        < win.placedWindowOcclusion.columns / 2,
-        'sampled stair steps are simplified into a compact vector boundary');
-    assert.ok(occlusionRayCount < win.placedWindowOcclusion.mask.length,
-        'uniform regions reuse block probes instead of raycasting every fine cell');
+    assert.equal(portalCalls.length, 0,
+        'ordinary updates defer portal transforms to the final render seam');
+    grid.modules.emit('scene:before-render', { camera });
+
+    assert.equal(win.cssObj.parent, manager.portalCssScene);
+    assert.equal(portalCalls.filter((call) => call.type === 'create').length, 1);
+    assert.equal(portalCalls.filter((call) => call.type === 'update').length, 1);
+    assert.equal(portalCalls[0].width, 260);
+    assert.equal(portalCalls[0].height, 180);
+    assert.equal(portalCalls[0].radius, 6);
+    assert.equal(portalCalls[0].visible, true);
+    assert.deepEqual(portalCalls[0].matrix.elements, win.cssObj.matrixWorld.elements);
+    assert.equal(win.el.style.clipPath || '', '', 'no CSS contour mask is generated');
+    assert.equal(win.el.style.maskImage || '', '', 'no raster mask is generated');
     assert.equal(win.el.style.pointerEvents, 'auto');
 
-    occluder.geometry.dispose();
-    occluder.geometry = new THREE.BoxGeometry(10, 10, 0.5);
+    entity.data.visible = false;
     manager.onUpdate(0.1);
-    assert.equal(win.el.style.visibility, 'hidden');
-    assert.equal(win.el.style.pointerEvents, 'none',
-        'a fully hidden window cannot steal input from the foreground object');
+    assert.equal(portalCalls.filter((call) => call.type === 'update').length, 1,
+        'the production seam prevents early, stale transform updates');
+    grid.modules.emit('scene:before-render', { camera });
+    assert.equal(portalCalls.filter((call) => call.type === 'create').length, 1,
+        'the same GPU proxy is updated instead of recreated each frame');
+    assert.equal(portalCalls.at(-1).visible, false);
+    assert.equal(win.cssObj.visible, false);
+    assert.equal(win.el.style.pointerEvents, 'none');
 
-    occluderMaterial.transparent = true;
-    occluderMaterial.opacity = 0;
-    manager.onUpdate(0.1);
-    assert.equal(win.el.style.visibility, '');
-    assert.equal(win.el.style.clipPath, '');
-    assert.equal(win.el.style.maskImage, '');
-    assert.equal(win.el.style.pointerEvents, 'auto');
+    manager._restoreTo2D(win);
+    assert.equal(portalDestroyed, 1);
+    assert.equal(win.portalHandle, null);
+});
+
+test('placed-window occlusion candidates reuse rendered-frame traversal and invalidate safely', (t) => {
+    const { grid, manager } = createHarness(t);
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 100);
+    camera.position.set(0, 0, 5);
+    camera.lookAt(0, 0, 0);
+    camera.updateMatrixWorld(true);
+    const scene = new THREE.Scene();
+    const material = new THREE.MeshBasicMaterial();
+    const occluder = new THREE.Mesh(new THREE.BoxGeometry(1, 1, 1), material);
+    scene.add(occluder);
+
+    let matrixUpdates = 0;
+    const updateMatrixWorld = scene.updateMatrixWorld.bind(scene);
+    scene.updateMatrixWorld = (force) => {
+        matrixUpdates++;
+        return updateMatrixWorld(force);
+    };
+
+    manager._collectPlacedWindowOcclusionCandidates(scene, camera);
+    manager._collectPlacedWindowOcclusionCandidates(scene, camera);
+    assert.equal(matrixUpdates, 1,
+        'bursty input in one rendered frame reuses traversal and world matrices');
+    assert.deepEqual(manager.placedWindowOcclusionCandidates, [occluder]);
+
+    camera.layers.enable(2);
+    manager._collectPlacedWindowOcclusionCandidates(scene, camera);
+    assert.equal(matrixUpdates, 2,
+        'a camera layer change bypasses the cache immediately');
+
+    grid.modules.emit('scene:before-render', { camera });
+    manager._collectPlacedWindowOcclusionCandidates(scene, camera);
+    assert.equal(matrixUpdates, 3,
+        'the next render seam invalidates the prior-frame cache');
 
     t.after(() => {
         occluder.geometry.dispose();
-        occluderMaterial.dispose();
+        material.dispose();
     });
 });
 
-test('placed-window GPU depth sampling keeps fine masks off the triangle raycast path', (t) => {
-    const { manager } = createHarness(t);
-    const camera = new THREE.PerspectiveCamera(75, 4 / 3, 0.1, 100);
+test('placed-window occlusion decisions raycast once per frame, window, and coordinate', (t) => {
+    const { grid, manager } = createHarness(t);
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 100);
+    const scene = new THREE.Scene();
+    const firstWindow = { id: 'first-window' };
+    const secondWindow = { id: 'second-window' };
+    grid.modules.get = (id) => id === 'core.scene' ? { scene, camera } : null;
+    manager._hitTestPlacedWindowAtScreen = (clientX, clientY, win) => ({
+        win,
+        clientX,
+        clientY,
+        distance: 5
+    });
+
+    let raycasts = 0;
+    manager._raycastPlacedWindowOcclusion = () => {
+        raycasts++;
+        return raycasts % 2 === 1;
+    };
+
+    assert.equal(manager._isPlacedWindowOccludedAtScreen(firstWindow, 640, 360), true);
+    assert.equal(manager._isPlacedWindowOccludedAtScreen(firstWindow, 640, 360), true,
+        'a compatibility event at the same point reuses the boolean decision');
+    assert.equal(raycasts, 1);
+
+    assert.equal(manager._isPlacedWindowOccludedAtScreen(firstWindow, 641, 360), false);
+    assert.equal(raycasts, 2,
+        'a changed screen coordinate receives a fresh visual-depth decision');
+
+    assert.equal(manager._isPlacedWindowOccludedAtScreen(secondWindow, 640, 360), true);
+    assert.equal(raycasts, 3,
+        'the same coordinate on another window is independently evaluated');
+
+    manager._beginPlacedWindowOcclusionFrame();
+    assert.equal(manager._isPlacedWindowOccludedAtScreen(firstWindow, 640, 360), false);
+    assert.equal(raycasts, 4,
+        'the next presented frame invalidates the previous boolean decision');
+});
+
+test('placed-window hover follows foreground depth and restores DOM affordances', (t) => {
+    const { grid, manager } = createHarness(t);
+    const previousMouseEvent = globalThis.MouseEvent;
+    const previousPointerEvent = globalThis.PointerEvent;
+    class FakeInputEvent {
+        constructor(type, init) {
+            Object.assign(this, init, { type });
+        }
+    }
+    globalThis.MouseEvent = FakeInputEvent;
+    globalThis.PointerEvent = FakeInputEvent;
+    t.after(() => {
+        if (previousMouseEvent === undefined) delete globalThis.MouseEvent;
+        else globalThis.MouseEvent = previousMouseEvent;
+        if (previousPointerEvent === undefined) delete globalThis.PointerEvent;
+        else globalThis.PointerEvent = previousPointerEvent;
+    });
+
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 100);
+    const scene = new THREE.Scene();
+    const worldEvents = [];
+    const inputElement = {
+        addEventListener() {},
+        removeEventListener() {},
+        contains(target) { return target === this; },
+        dispatchEvent(event) {
+            event.target = this;
+            worldEvents.push(event);
+            return true;
+        },
+        getBoundingClientRect() {
+            return { left: 0, top: 0, width: 1280, height: 720 };
+        }
+    };
+    grid.modules.get = (id) => id === 'core.scene'
+        ? { scene, camera, api: { getInputElement: () => inputElement } }
+        : null;
+    manager._bindPlacedWindowFallbackCanvas(inputElement);
+
+    const win = manager.create({ title: 'Hover portal' });
+    win.entityId = 'hover-window';
+    win.placedWindowBaseVisible = true;
+    const domEvents = [];
+    const domTarget = {
+        dispatchEvent(event) {
+            event.target = this;
+            domEvents.push(event);
+            return true;
+        }
+    };
+    manager._elementAtPlacedWindowPoint = () => domTarget;
+    manager._hitTestPlacedWindowAtScreen = (clientX, clientY, onlyWin = null) => ({
+        win: onlyWin || win,
+        localX: 40,
+        localY: 30,
+        distance: 5,
+        clientX,
+        clientY
+    });
+
+    let covered = true;
+    let raycasts = 0;
+    manager._raycastPlacedWindowOcclusion = () => {
+        raycasts++;
+        return covered;
+    };
+    const hoverEvent = (type, target, clientX = 640, clientY = 360) => ({
+        type,
+        target,
+        clientX,
+        clientY,
+        pointerId: 3,
+        pointerType: 'mouse',
+        preventDefault() {},
+        stopImmediatePropagation() {},
+        stopPropagation() {}
+    });
+
+    manager._onPlacedWindowPointerEvent(hoverEvent('pointermove', win.el));
+    manager._onPlacedWindowPointerEvent(hoverEvent('mousemove', win.el, 648, 366));
+    assert.equal(raycasts, 1,
+        'high-rate hover shares one per-frame depth decision across coordinates');
+    assert.deepEqual(worldEvents.map((event) => event.type), ['pointermove', 'mousemove']);
+    assert.ok(worldEvents.every((event) => event.target === inputElement),
+        'covered hover is dispatched from the scene input surface');
+    assert.equal(manager.occludedHoverWindow, win);
+    assert.equal(win.el.style.pointerEvents, 'none',
+        'covered DOM controls no longer advertise misleading hover affordances');
+
+    covered = false;
+    manager._beginPlacedWindowOcclusionFrame();
+    const fallbackMove = hoverEvent('pointermove', inputElement);
+    manager._onPlacedWindowPointerEvent(fallbackMove);
+    manager._forwardPlacedWindowCanvasEvent(fallbackMove);
+    assert.equal(raycasts, 2);
+    assert.deepEqual(domEvents.map((event) => event.type), ['pointermove'],
+        'an uncovered fallback move returns to the live DOM immediately');
+    assert.equal(manager.occludedHoverWindow, null);
+    assert.equal(win.el.style.pointerEvents, 'auto');
+
+    covered = true;
+    manager._onPlacedWindowPointerEvent(hoverEvent('click', win.el, 656, 372));
+    assert.equal(raycasts, 3,
+        'button input keeps exact coordinate routing instead of reusing hover state');
+    assert.equal(worldEvents.at(-1).type, 'click');
+
+    covered = false;
+    const worldEventCount = worldEvents.length;
+    manager._beginPlacedWindowOcclusionFrame();
+    manager._onPlacedWindowPointerEvent(hoverEvent('mousemove', win.el, 641, 360));
+    assert.equal(worldEvents.length, worldEventCount,
+        'uncovered native DOM hover is not forwarded to the world');
+    assert.equal(win.el.style.pointerEvents, 'auto');
+
+    manager._setPlacedWindowOccludedHover(win);
+    manager._onPlacedWindowPointerEvent(hoverEvent('mousemove', {}));
+    assert.equal(manager.occludedHoverWindow, null,
+        'leaving both the window and input fallback clears hover routing state');
+    assert.equal(win.el.style.pointerEvents, 'auto');
+});
+
+test('covered routed right-drag preserves movement deltas and suppresses context click', (t) => {
+    const { grid, manager } = createHarness(t);
+    const previousMouseEvent = globalThis.MouseEvent;
+    class FakeMouseEvent {
+        constructor(type, init) {
+            Object.assign(this, init, { type });
+        }
+    }
+    globalThis.MouseEvent = FakeMouseEvent;
+    t.after(() => {
+        if (previousMouseEvent === undefined) delete globalThis.MouseEvent;
+        else globalThis.MouseEvent = previousMouseEvent;
+    });
+
+    let contextClicks = 0;
+    const sceneState = {
+        inputElement: null,
+        rightDown: null,
+        freeLookActive: false,
+        freeLookDelta: { x: 0, y: 0 },
+        onCanvasRightClick() { contextClicks++; }
+    };
+    const inputElement = {
+        dispatchEvent(event) {
+            event.target = this;
+            if (event.type === 'mousedown') {
+                sceneModule.onCanvasMouseDown.call(sceneState, event);
+            } else if (event.type === 'mousemove') {
+                sceneModule.onWindowMouseMove.call(sceneState, event);
+            } else if (event.type === 'mouseup') {
+                sceneModule.onWindowMouseUp.call(sceneState, event);
+            }
+            return true;
+        }
+    };
+    sceneState.inputElement = inputElement;
+    grid.modules.get = (id) => id === 'core.scene'
+        ? { api: { getInputElement: () => inputElement } }
+        : null;
+
+    const win = manager.create({ title: 'Covered drag' });
+    win.entityId = 'covered-drag-window';
+    win.placedWindowBaseVisible = true;
+    manager._isPlacedWindowOccludedAtScreen = () => true;
+    const routedEvent = (type, overrides = {}) => ({
+        type,
+        target: win.el,
+        button: 2,
+        buttons: type === 'mouseup' ? 0 : 2,
+        clientX: 500,
+        clientY: 300,
+        movementX: 0,
+        movementY: 0,
+        preventDefault() {},
+        stopImmediatePropagation() {},
+        stopPropagation() {},
+        ...overrides
+    });
+
+    manager._onPlacedWindowPointerEvent(routedEvent('mousedown'));
+    assert.deepEqual(sceneState.rightDown, { travel: 0, moved: false });
+    manager._onPlacedWindowPointerEvent(routedEvent('mousemove', {
+        clientX: 506,
+        clientY: 308,
+        movementX: 6,
+        movementY: 8
+    }));
+    assert.equal(sceneState.rightDown.travel, 10);
+    assert.equal(sceneState.rightDown.moved, true,
+        'the forwarded movement marks the gesture as camera look');
+
+    manager._onPlacedWindowPointerEvent(routedEvent('mouseup'));
+    assert.equal(sceneState.rightDown, null);
+    assert.equal(contextClicks, 0,
+        'a routed camera drag does not fall through to the context-click action');
+});
+
+test('foreground geometry receives input while transparent geometry leaves the DOM interactive', (t) => {
+    const { grid, manager } = createHarness(t);
+    const previousMouseEvent = globalThis.MouseEvent;
+    class FakeMouseEvent {
+        constructor(type, init) {
+            Object.assign(this, init, { type });
+        }
+    }
+    globalThis.MouseEvent = FakeMouseEvent;
+    t.after(() => {
+        if (previousMouseEvent === undefined) delete globalThis.MouseEvent;
+        else globalThis.MouseEvent = previousMouseEvent;
+    });
+
+    const camera = new THREE.PerspectiveCamera(75, 16 / 9, 0.1, 100);
     camera.position.set(0, 0, 5);
     camera.lookAt(0, 0, 0);
     camera.updateMatrixWorld(true);
     camera.updateProjectionMatrix();
     const scene = new THREE.Scene();
-    const geometry = new THREE.TorusGeometry(0.8, 0.2, 8, 16);
     const material = new THREE.MeshBasicMaterial();
-    const occluder = new THREE.Mesh(geometry, material);
+    const occluder = new THREE.Mesh(new THREE.BoxGeometry(2, 2, 0.5), material);
     occluder.position.z = 2;
     scene.add(occluder);
-    const helperGeometry = new THREE.BoxGeometry(1, 1, 1);
-    const helperMaterial = new THREE.MeshBasicMaterial();
-    const selectionHelper = new THREE.Mesh(helperGeometry, helperMaterial);
-    selectionHelper.type = 'SelectionBoxHelper';
-    selectionHelper.userData.selectionEntityId = 'selected';
-    scene.add(selectionHelper);
-    scene.updateMatrixWorld(true);
-
-    let currentTarget = null;
-    let clearAlpha = 1;
-    const clearColor = new THREE.Color(0x123456);
-    let renderedMaterial = null;
-    const renderer = {
-        domElement: { clientWidth: 160, clientHeight: 120 },
-        autoClear: false,
-        xr: { enabled: true },
-        shadowMap: { autoUpdate: true },
-        getRenderTarget: () => currentTarget,
-        setRenderTarget: (target) => { currentTarget = target; },
-        getClearAlpha: () => clearAlpha,
-        getClearColor: (target) => target.copy(clearColor),
-        setClearColor(value, alpha) {
-            clearColor.set(value);
-            clearAlpha = alpha;
-        },
-        getScissorTest: () => true,
-        setScissorTest() {},
-        getViewport: (target) => target.set(0, 0, 160, 120),
-        setViewport() {},
-        getScissor: (target) => target.set(0, 0, 160, 120),
-        setScissor() {},
-        clear() {},
-        render() {
-            renderedMaterial = occluder.material;
-        },
-        readRenderTargetPixels(target, x, y, width, height, pixels) {
-            assert.equal(target, currentTarget);
-            for (let index = 0; index < width * height; index++) {
-                pixels[index * 4] = 0;
-                pixels[index * 4 + 1] = 0;
-                pixels[index * 4 + 2] = 0;
-                pixels[index * 4 + 3] = 128;
-            }
+    const forwarded = [];
+    const inputElement = {
+        addEventListener() {},
+        removeEventListener() {},
+        dispatchEvent(event) { forwarded.push(event); return true; },
+        getBoundingClientRect() { return { left: 0, top: 0, width: 1280, height: 720 }; }
+    };
+    const entity = {
+        id: 'input-window',
+        data: { width: 260, height: 180, visible: true },
+        mesh: { visible: true },
+        position: new THREE.Vector3(),
+        rotation: new THREE.Euler(),
+        scale: new THREE.Vector3(1, 1, 1)
+    };
+    const portalHandle = { destroyed: false, update() { return true; }, destroy() {} };
+    grid.modules.get = (id) => {
+        if (id === 'core.scene') {
+            return {
+                scene,
+                camera,
+                api: {
+                    getInputElement: () => inputElement,
+                    createWorldDomPortal: () => portalHandle
+                }
+            };
         }
+        if (id === 'core.entities') {
+            return { api: { get: (entityId) => entityId === entity.id ? entity : null } };
+        }
+        if (id === 'core.spaces') return { api: { getActiveEntityIds: () => null } };
+        return null;
     };
+    manager._ensureCss3d = () => stubCss3d(manager);
+    const win = manager.create({ title: 'Input portal' });
+    manager._attachTo3D(win, entity);
+    manager.onUpdate(0.1);
 
-    manager._collectPlacedWindowOcclusionCandidates(scene, camera);
-    assert.deepEqual(manager.placedWindowOcclusionCandidates, [occluder],
-        'selection-helper meshes stay out of the depth silhouette');
-    assert.equal(manager._renderPlacedWindowOcclusionDepth(scene, camera, renderer), true);
-    assert.equal(renderedMaterial.isMeshDepthMaterial, true);
-    assert.equal(occluder.material, material,
-        'the scene material is restored after the private depth pass');
-    assert.equal(renderer.autoClear, false);
-    assert.equal(renderer.xr.enabled, true);
-    assert.equal(renderer.shadowMap.autoUpdate, true);
+    let prevented = 0;
+    let stopped = 0;
+    manager._onPlacedWindowPointerEvent({
+        type: 'mousedown',
+        target: win.el,
+        clientX: 640,
+        clientY: 360,
+        buttons: 1,
+        preventDefault() { prevented++; },
+        stopImmediatePropagation() { stopped++; },
+        stopPropagation() {}
+    });
+    assert.equal(forwarded.length, 1);
+    assert.equal(forwarded[0].type, 'mousedown');
+    assert.equal(prevented, 1);
+    assert.equal(stopped, 1);
 
-    manager.cssScene = { remove() {} };
-    const win = manager.create({ title: 'GPU depth window' });
-    win.cssObj = {
-        matrixWorld: new THREE.Matrix4().makeScale(
-            WINDOW_WORLD_SCALE,
-            WINDOW_WORLD_SCALE,
-            WINDOW_WORLD_SCALE
-        )
-    };
-    const entity = { data: { width: 96, height: 72 } };
-    let raycasts = 0;
-    manager._raycastPlacedWindowOcclusion = () => {
-        raycasts++;
-        return false;
-    };
-    manager._syncPlacedWindowOcclusion(win, entity, camera);
-    assert.equal(raycasts, 0);
-    assert.ok(win.placedWindowOcclusion.mask.every(Boolean));
-    assert.equal(win.el.style.visibility, 'hidden');
-    assert.equal(win.el.style.pointerEvents, 'none');
+    manager._onPlacedWindowPointerEvent({
+        type: 'mousemove',
+        target: inputElement,
+        clientX: 700,
+        clientY: 380,
+        preventDefault() { prevented++; },
+        stopImmediatePropagation() { stopped++; },
+        stopPropagation() {}
+    });
+    manager._onPlacedWindowPointerEvent({
+        type: 'mouseup',
+        target: inputElement,
+        clientX: 700,
+        clientY: 380,
+        preventDefault() { prevented++; },
+        stopImmediatePropagation() { stopped++; },
+        stopPropagation() {}
+    });
+    assert.deepEqual(forwarded.map((event) => event.type), [
+        'mousedown', 'mousemove', 'mouseup'
+    ], 'a routed drag keeps reaching the world after leaving the DOM window');
+    assert.equal(manager.activeWorldMouseRoute, null,
+        'the route always clears when the gesture ends outside the window');
+
+    let pointerPrevented = 0;
+    manager._onPlacedWindowPointerEvent({
+        type: 'pointerdown',
+        pointerId: 7,
+        target: win.el,
+        clientX: 640,
+        clientY: 360,
+        preventDefault() { pointerPrevented++; },
+        stopImmediatePropagation() {},
+        stopPropagation() {}
+    });
+    manager._onPlacedWindowPointerEvent({
+        type: 'pointercancel',
+        pointerId: 7,
+        target: inputElement,
+        clientX: 700,
+        clientY: 380,
+        preventDefault() { pointerPrevented++; },
+        stopImmediatePropagation() {},
+        stopPropagation() {}
+    });
+    assert.equal(pointerPrevented, 0,
+        'pointer routing preserves the compatibility mouse stream used by scene dragging');
+    assert.equal(manager.activeWorldPointerRoute, null);
+
+    material.transparent = true;
+    material.opacity = 0;
+    manager._beginPlacedWindowOcclusionFrame();
+    manager._onPlacedWindowPointerEvent({
+        type: 'click',
+        target: win.el,
+        clientX: 640,
+        clientY: 360,
+        preventDefault() { prevented++; },
+        stopImmediatePropagation() { stopped++; },
+        stopPropagation() {}
+    });
+    assert.equal(forwarded.length, 5,
+        'fully transparent geometry does not steal input from the live DOM window');
 
     t.after(() => {
-        geometry.dispose();
+        occluder.geometry.dispose();
         material.dispose();
-        helperGeometry.dispose();
-        helperMaterial.dispose();
     });
 });
 
-test('placed-window depth materials preserve translucent cutout thresholds', (t) => {
-    const { manager } = createHarness(t);
-    const texture = new THREE.DataTexture(
-        new Uint8Array([255, 255, 255, 255]),
-        1,
-        1,
-        THREE.RGBAFormat
-    );
-    texture.needsUpdate = true;
-    const transparent = new THREE.MeshBasicMaterial({
-        map: texture,
-        transparent: true,
-        opacity: 0.5
+test('pointer cancellation, blur, and page hiding clear placed-window input routes', (t) => {
+    const { document, manager } = createHarness(t);
+    const win = { id: 'route-window' };
+    let forwarded = 0;
+    manager._forwardPlacedWindowEventToWorld = () => {
+        forwarded++;
+        return true;
+    };
+
+    manager.activeWorldPointerRoute = { pointerId: 17, win };
+    manager.activeWorldMouseRoute = { win };
+    manager._onPlacedWindowPointerEvent({
+        type: 'pointercancel',
+        pointerId: 17
     });
-    const depth = manager._getPlacedWindowDepthMaterial(transparent);
-    assert.equal(depth.map, texture);
-    assert.equal(depth.alphaTest, 0.02,
-        'the packed-depth shader folds source opacity into its alpha threshold');
+    assert.equal(forwarded, 1);
+    assert.equal(manager.activeWorldPointerRoute, null);
+    assert.equal(manager.activeWorldMouseRoute, null,
+        'pointercancel also clears the compatibility mouse route');
 
-    transparent.opacity = 0;
-    assert.equal(manager._getPlacedWindowDepthMaterial(transparent).visible, false);
+    manager.activeWorldPointerRoute = { pointerId: 18, win };
+    manager.activeWorldMouseRoute = { win };
+    manager.activeFallbackTarget = { win, target: {} };
+    globalThis.window.dispatch('blur');
+    assert.equal(manager.activeWorldPointerRoute, null);
+    assert.equal(manager.activeWorldMouseRoute, null);
+    assert.equal(manager.activeFallbackTarget, null);
 
-    const opaque = new THREE.MeshBasicMaterial({ map: texture });
-    const opaqueDepth = manager._getPlacedWindowDepthMaterial(opaque);
-    assert.equal(opaqueDepth.map, null,
-        'opaque materials do not accidentally inherit texture alpha');
-    assert.equal(opaqueDepth.alphaTest, 0);
-
-    t.after(() => {
-        transparent.dispose();
-        opaque.dispose();
-        texture.dispose();
-    });
+    manager.activeWorldPointerRoute = { pointerId: 19, win };
+    manager.activeWorldMouseRoute = { win };
+    manager.activeFallbackTarget = { win, target: {} };
+    document.dispatch('visibilitychange');
+    assert.notEqual(manager.activeWorldPointerRoute, null,
+        'a visible-page notification does not interrupt a live gesture');
+    document.hidden = true;
+    document.visibilityState = 'hidden';
+    document.dispatch('visibilitychange');
+    assert.equal(manager.activeWorldPointerRoute, null);
+    assert.equal(manager.activeWorldMouseRoute, null);
+    assert.equal(manager.activeFallbackTarget, null);
 });
 
-test('placed-window occlusion respects face materials and transformed cutout alpha', (t) => {
+test('event-time placed-window input routing respects face materials and transformed cutout alpha', (t) => {
     const { manager } = createHarness(t);
     const texture = new THREE.DataTexture(
         new Uint8Array([
@@ -1972,8 +2351,7 @@ test('placed-window plane hit testing stays stable inside the camera near plane 
         return null;
     };
     manager._ensureCss3d = () => {
-        manager.cssScene ||= new THREE.Scene();
-        manager.cssRenderer ||= { render() {}, domElement: { remove() {} } };
+        stubCss3d(manager);
     };
     const win = manager.create({ title: 'Fallback target' });
     manager._attachTo3D(win, entity);
@@ -2089,7 +2467,7 @@ test('managed windows notify producers when moving between desktop and world', (
         scale: new THREE.Vector3(1, 1, 1)
     };
     manager._ensureCss3d = () => {
-        manager.cssScene ||= { add() {}, remove() {} };
+        stubCss3d(manager);
     };
 
     manager._attachTo3D(win, entity);

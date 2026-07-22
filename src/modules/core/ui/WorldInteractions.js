@@ -2564,7 +2564,10 @@ export class WorldInteractions {
         // fold it back into the component-local fields.
         this._beginTransformEdit([entity]);
 
-        const controls = new TransformControls(activeCamera, scene.renderer.domElement);
+        const controls = new TransformControls(
+            activeCamera,
+            scene.api?.getInputElement?.() || scene.renderer.domElement
+        );
         controls.setMode('scale');
         if (resizeOnly) {
             controls.setSpace('local');
@@ -5651,7 +5654,8 @@ export class WorldInteractions {
 
         // Lock the pointer so the cursor doesn't travel during rotation —
         // otherwise the object would jump to the new cursor ray on release.
-        const canvas = this.grid.modules.get('core.scene')?.renderer?.domElement;
+        const scene = this.grid.modules.get('core.scene');
+        const canvas = scene?.api?.getInputElement?.() || scene?.renderer?.domElement;
         try {
             canvas?.requestPointerLock?.()?.catch?.(() => {});
         } catch (e) { /* rotation still works unlocked */ }
@@ -6276,7 +6280,7 @@ export class WorldInteractions {
         const scene = this.grid.modules.get('core.scene');
         // Free look owns the lock; releasing a drag shouldn't end it.
         if (scene?.freeLookActive) return;
-        const canvas = scene?.renderer?.domElement;
+        const canvas = scene?.api?.getInputElement?.() || scene?.renderer?.domElement;
         if (canvas && document.pointerLockElement === canvas) {
             document.exitPointerLock?.();
         }

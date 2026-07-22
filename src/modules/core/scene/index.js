@@ -11,6 +11,7 @@ import {
     setLayerAwareRaycasterFromCamera
 } from './CameraDirector.js';
 import { RenderFeatureManager } from './RenderFeatureManager.js';
+import { WorldDomCompositor } from './WorldDomCompositor.js';
 import {
     PostProcessStack,
     PostProcessAssetManager,
@@ -32,6 +33,20 @@ export const WALK_PLAYER_HALF_HEIGHT = Math.max(
     0,
     DEFAULT_WALK_EYE_HEIGHT / 2 - WALK_PLAYER_RADIUS
 );
+
+export function styleWorldRendererCanvas(canvas) {
+    if (!canvas?.style) return false;
+    // WebGLRenderer.setSize() owns width/height because those CSS dimensions
+    // must stay independent from the DPR-scaled drawing buffer.
+    Object.assign(canvas.style, {
+        position: 'fixed',
+        top: '0',
+        left: '0',
+        zIndex: '6',
+        pointerEvents: 'none'
+    });
+    return true;
+}
 
 export const DEFAULT_THIRD_PERSON_POSITION_OFFSET = Object.freeze({
     x: 0,
@@ -1005,7 +1020,21 @@ export default {
         this.renderer.toneMappingExposure = DEFAULT_SCENE_ENVIRONMENT.exposure;
         this.renderer.shadowMap.enabled = true;
         this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        // World DOM portals sit between a dedicated input surface and the
+        // alpha-enabled WebGL canvas. The canvas is visual-only: transparent
+        // portal pixels reveal live CSS3D windows beneath it, while native
+        // world input continues through the full-viewport surface below.
+        this.inputElement = document.createElement('div');
+        this.inputElement.dataset.gridWorldInput = 'true';
+        this.inputElement.style.cssText =
+            'position:fixed;inset:0;z-index:4;background:transparent;touch-action:none;';
+        document.body.appendChild(this.inputElement);
+
+        // Preserve setSize()'s CSS dimensions so WebGL and CSS3D remain
+        // registered when the drawing buffer is larger on Retina displays.
+        styleWorldRendererCanvas(this.renderer.domElement);
         document.body.appendChild(this.renderer.domElement);
+        this.worldDomCompositor = new WorldDomCompositor(this.scene);
 
         // The composer remains completely lazy: until an active space applies
         // an effect, PostProcessManager.render() uses this renderer's original
@@ -1019,7 +1048,12 @@ export default {
                 enabled: false,
                 width: window.innerWidth,
                 height: window.innerHeight,
-                pixelRatio: window.devicePixelRatio
+                pixelRatio: window.devicePixelRatio,
+                withScenePortalsSuspended: (callback) => {
+                    const resume = this.worldDomCompositor?.suspend?.() || (() => {});
+                    try { return callback(); }
+                    finally { resume(); }
+                }
             }
         );
         let allowSpaceCameraEffects = true;
@@ -1395,7 +1429,7 @@ export default {
             }
         });
         ctx.addDOMListener(document, 'pointerlockchange', () => {
-            const locked = document.pointerLockElement === this.renderer.domElement;
+            const locked = document.pointerLockElement === this.inputElement;
             this.freeLookActive = locked && this._freeLookRequested;
             if (!locked) this._freeLookRequested = false;
             if (this.crosshair) this.crosshair.style.display = this.freeLookActive ? 'block' : 'none';
@@ -1416,12 +1450,12 @@ export default {
         document.body.appendChild(this.crosshair);
 
         // Click handler for entity interactions
-        this.renderer.domElement.addEventListener('mousedown', this.onCanvasMouseDown.bind(this));
-        this.renderer.domElement.addEventListener('click', this.onCanvasClick.bind(this));
-        this.renderer.domElement.addEventListener('dblclick', this.onCanvasDoubleClick.bind(this));
-        this.renderer.domElement.addEventListener('contextmenu', (e) => e.preventDefault());
+        this.inputElement.addEventListener('mousedown', this.onCanvasMouseDown.bind(this));
+        this.inputElement.addEventListener('click', this.onCanvasClick.bind(this));
+        this.inputElement.addEventListener('dblclick', this.onCanvasDoubleClick.bind(this));
+        this.inputElement.addEventListener('contextmenu', (e) => e.preventDefault());
         ctx.addDOMListener(
-            this.renderer.domElement,
+            this.inputElement,
             'wheel',
             this.onCanvasWheel.bind(this),
             { passive: false }
@@ -1451,6 +1485,10 @@ export default {
 
         // Canvas listeners die with the canvas; the window/document ones
         // were context-tracked and are removed by the manager.
+        this.worldDomCompositor?.destroy?.();
+        this.worldDomCompositor = null;
+        this.inputElement?.remove?.();
+        this.inputElement = null;
         this.renderer?.domElement?.remove();
         this.crosshair?.remove();
         this.crosshair = null;
@@ -1581,6 +1619,28 @@ export default {
 
         getInteractionCamera() {
             return this.renderCamera || this.navigationCamera || this.camera || null;
+        },
+
+        getInputElement() {
+            return this.inputElement || this.renderer?.domElement || null;
+        },
+
+        usesWorldDomRenderSeam() {
+            return true;
+        },
+
+        createWorldDomPortal(options = {}) {
+            return this.worldDomCompositor?.createSurface?.(options) || null;
+        },
+
+        withWorldDomPortalsSuspended(callback) {
+            if (typeof callback !== 'function') return false;
+            const resume = this.worldDomCompositor?.suspend?.() || (() => {});
+            try {
+                return callback();
+            } finally {
+                resume();
+            }
         },
 
         getCameraDirector() {
@@ -1901,6 +1961,19 @@ export default {
                 const renderDelta = frame && Number.isFinite(scheduledDelta)
                     ? scheduledDelta
                     : deltaTime;
+                this.worldDomCompositor?.setSuspended?.(
+                    this.renderer.xr?.isPresenting === true
+                );
+                // This is the final transform seam: every ordinary module has
+                // updated, but no color/depth work for the visible frame has
+                // started. Portal owners synchronize their CSS and proxy
+                // matrices here so both compositors use the same camera pose.
+                this.grid.modules.emit('scene:before-render', {
+                    scene: this.scene,
+                    renderer: this.renderer,
+                    camera,
+                    deltaTime: renderDelta
+                });
                 this.postProcessManager?.setCamera?.(camera);
                 const clear = this.cameraDirector?.getClearSettings?.() || { mode: 'space' };
                 const previousBackground = this.scene.background;
@@ -1944,40 +2017,56 @@ export default {
             const outputHeight = Math.round(THREE.MathUtils.clamp(Number(height) || 360, 1, 1080));
 
             this.postProcessManager?.setCamera?.(camera);
-            if (this.postProcessManager) this.postProcessManager.render(0);
-            else this.renderer.render(this.scene, camera);
+            const restoreVisibleFrame = (this.worldDomCompositor?.size || 0) > 0;
+            const resumePortals = this.worldDomCompositor?.suspend?.() || (() => {});
+            try {
+                if (this.postProcessManager) this.postProcessManager.render(0);
+                else this.renderer.render(this.scene, camera);
 
-            const source = this.renderer.domElement;
-            const sourceWidth = Number(source?.width);
-            const sourceHeight = Number(source?.height);
-            if (!source || !sourceWidth || !sourceHeight) return null;
+                const source = this.renderer.domElement;
+                const sourceWidth = Number(source?.width);
+                const sourceHeight = Number(source?.height);
+                if (!source || !sourceWidth || !sourceHeight) return null;
 
-            const output = document.createElement('canvas');
-            output.width = outputWidth;
-            output.height = outputHeight;
-            const context = output.getContext('2d', { alpha: false });
-            if (!context) return null;
+                const output = document.createElement('canvas');
+                output.width = outputWidth;
+                output.height = outputHeight;
+                const context = output.getContext('2d', { alpha: false });
+                if (!context) return null;
 
-            const sourceAspect = sourceWidth / sourceHeight;
-            const targetAspect = outputWidth / outputHeight;
-            let sx = 0;
-            let sy = 0;
-            let sw = sourceWidth;
-            let sh = sourceHeight;
-            if (sourceAspect > targetAspect) {
-                sw = sourceHeight * targetAspect;
-                sx = (sourceWidth - sw) / 2;
-            } else if (sourceAspect < targetAspect) {
-                sh = sourceWidth / targetAspect;
-                sy = (sourceHeight - sh) / 2;
+                const sourceAspect = sourceWidth / sourceHeight;
+                const targetAspect = outputWidth / outputHeight;
+                let sx = 0;
+                let sy = 0;
+                let sw = sourceWidth;
+                let sh = sourceHeight;
+                if (sourceAspect > targetAspect) {
+                    sw = sourceHeight * targetAspect;
+                    sx = (sourceWidth - sw) / 2;
+                } else if (sourceAspect < targetAspect) {
+                    sh = sourceWidth / targetAspect;
+                    sy = (sourceHeight - sh) / 2;
+                }
+
+                context.fillStyle = '#111111';
+                context.fillRect(0, 0, outputWidth, outputHeight);
+                context.imageSmoothingEnabled = true;
+                context.imageSmoothingQuality = 'high';
+                context.drawImage(source, sx, sy, sw, sh, 0, 0, outputWidth, outputHeight);
+                return output;
+            } finally {
+                resumePortals();
+                // The capture intentionally draws a portal-free frame into the
+                // visible renderer so thumbnails do not contain transparent
+                // DOM holes. Restore the ordinary composite synchronously,
+                // before Chromium can present a one-frame flash.
+                if (restoreVisibleFrame) {
+                    try {
+                        if (this.postProcessManager) this.postProcessManager.render(0);
+                        else this.renderer.render(this.scene, camera);
+                    } catch { /* the next scheduled frame remains authoritative */ }
+                }
             }
-
-            context.fillStyle = '#111111';
-            context.fillRect(0, 0, outputWidth, outputHeight);
-            context.imageSmoothingEnabled = true;
-            context.imageSmoothingQuality = 'high';
-            context.drawImage(source, sx, sy, sw, sh, 0, 0, outputWidth, outputHeight);
-            return output;
         },
 
         // Apply FOV immediately so sliders can preview without queuing a
@@ -3191,7 +3280,7 @@ export default {
     },
 
     onCanvasMouseDown(event) {
-        if (event.target !== this.renderer.domElement) return;
+        if (event.target !== this.inputElement) return;
 
         // Right button: arm the menu; it opens on release unless the mouse
         // dragged in between (camera look).
@@ -3243,7 +3332,7 @@ export default {
 
     onCanvasClick(event) {
         // Ignore if clicking on UI elements
-        if (event.target !== this.renderer.domElement) return;
+        if (event.target !== this.inputElement) return;
 
         // Calculate mouse position in normalized device coordinates (-1 to +1)
         if (this.freeLookActive) {
@@ -3288,7 +3377,7 @@ export default {
     },
 
     onCanvasDoubleClick(event) {
-        if (event.target !== this.renderer.domElement) return;
+        if (event.target !== this.inputElement) return;
 
         // While free look is engaged the real cursor is hidden and frozen;
         // aim through the center crosshair instead of the stale event coords.
@@ -3331,7 +3420,7 @@ export default {
         } else if (this.doubleClickMouseLook) {
             this._freeLookRequested = true;
             try {
-                this.renderer.domElement.requestPointerLock?.()?.catch?.(() => {
+                this.inputElement?.requestPointerLock?.()?.catch?.(() => {
                     this._freeLookRequested = false;
                 });
             } catch (e) {
@@ -3345,7 +3434,7 @@ export default {
         // elements clears the hover instead of ray-testing through them.
         this._hoverX = event.clientX;
         this._hoverY = event.clientY;
-        this._hoverOnCanvas = event.target === this.renderer.domElement || this.freeLookActive;
+        this._hoverOnCanvas = event.target === this.inputElement || this.freeLookActive;
         this._hoverDirty = true;
 
         if (this.freeLookActive) {
@@ -3365,7 +3454,7 @@ export default {
             // turn indefinitely without the cursor hitting the screen edge.
             // Pointer lock can be denied; camera look still works unlocked.
             try {
-                this.renderer.domElement.requestPointerLock?.()?.catch?.(() => {});
+                this.inputElement?.requestPointerLock?.()?.catch?.(() => {});
             } catch (e) { /* ignore */ }
         }
     },
@@ -3377,14 +3466,14 @@ export default {
         this.rightDown = null;
 
         // Don't tear down an active free-look session on right-release.
-        if (!this.freeLookActive && document.pointerLockElement === this.renderer.domElement) {
+        if (!this.freeLookActive && document.pointerLockElement === this.inputElement) {
             document.exitPointerLock?.();
         }
 
         // A right-drag was camera look, not a menu request; the menu also
         // shouldn't open when releasing over UI elements. While free look
         // is engaged there's no cursor to use a menu with, so skip it.
-        if (moved || this.freeLookActive || event.target !== this.renderer.domElement) return;
+        if (moved || this.freeLookActive || event.target !== this.inputElement) return;
 
         this.onCanvasRightClick(event);
     },
