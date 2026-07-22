@@ -2284,9 +2284,11 @@ export default {
         // Orbit the side/distance offset with the full view rotation so pitch
         // moves the camera over/under the avatar instead of rotating in place.
         // The explicit Y offset remains world-up and is measured from the
-        // active first-person origin. Fly Mode uses the disc center and Walk
-        // Mode uses eye height, so zooming never adds a vertical handoff.
-        const cameraOriginHeight = getFirstPersonCameraHeight(this.walkMode);
+        // avatar's stable disc center in both locomotion modes. Walk Mode may
+        // change the first-person eye height, but it must not move the avatar
+        // root or detach a third-person orbit from the visible body.
+        const cameraOriginHeight = AVATAR_DISC_CENTER_HEIGHT;
+        const firstPersonOriginHeight = getFirstPersonCameraHeight(this.walkMode);
         const cameraOffset = (this._thirdPersonCameraOffset || new THREE.Vector3())
             .set(offset.x, 0, offset.z)
             .applyQuaternion(this.thirdPersonPlayerQuaternion);
@@ -2312,7 +2314,7 @@ export default {
             const firstPersonOffset = (this._thirdPersonFirstPersonOffset
                 || new THREE.Vector3()).set(
                 0,
-                cameraOriginHeight,
+                firstPersonOriginHeight,
                 0
             );
             cameraOffset.lerp(firstPersonOffset, 1 - thirdPersonBlend);
