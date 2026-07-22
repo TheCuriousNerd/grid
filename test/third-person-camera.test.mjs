@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import * as THREE from 'three';
 
+import { AVATAR_DISC_CENTER_HEIGHT } from '../src/core/avatarDisc.js';
 import SceneModule, {
     CAMERA_MODE_TRANSITION_DURATION,
     DEFAULT_THIRD_PERSON_POSITION_OFFSET,
@@ -12,6 +13,7 @@ import SceneModule, {
     MIN_THIRD_PERSON_DISTANCE,
     THIRD_PERSON_FIRST_PERSON_DISTANCE,
     THIRD_PERSON_WHEEL_OFFSET_SCALE,
+    normalizeProfileThirdPersonPositionOffset,
     normalizeThirdPersonPositionOffset,
     normalizeThirdPersonRotationOffset
 } from '../src/modules/core/scene/index.js';
@@ -25,6 +27,8 @@ const MODULE_METHODS = [
     '_beginCameraModeTransition',
     '_updateCameraModeTransition',
     '_captureThirdPersonViewRotation',
+    '_rotateThirdPersonOrbitOnWorldY',
+    '_rotateThirdPersonOrbitOnLocalX',
     '_reconcileExternalThirdPersonCameraChange',
     '_getMovementPosition',
     '_emitThirdPersonOffsetsChanged',
@@ -56,6 +60,7 @@ function createHarness({ walkMode = false, input = null } = {}) {
         thirdPersonPlayerQuaternion: null,
         _thirdPersonSyncedCameraPosition: null,
         _thirdPersonSyncedCameraQuaternion: null,
+        _thirdPersonHandoffQuaternion: null,
         _cameraModeTransition: null,
         _thirdPersonVerticalWheelUntil: 0,
         walkMode,
@@ -97,6 +102,7 @@ function createHarness({ walkMode = false, input = null } = {}) {
 test('third-person offset normalization clamps unsafe values and preserves defaults', () => {
     assert.deepEqual(normalizeThirdPersonPositionOffset(),
         DEFAULT_THIRD_PERSON_POSITION_OFFSET);
+    assert.deepEqual(DEFAULT_THIRD_PERSON_POSITION_OFFSET, { x: 0, y: 0, z: 4 });
     assert.deepEqual(normalizeThirdPersonRotationOffset(),
         DEFAULT_THIRD_PERSON_ROTATION_OFFSET);
     assert.deepEqual(normalizeThirdPersonPositionOffset({
@@ -122,25 +128,63 @@ test('third-person offset normalization clamps unsafe values and preserves defau
     });
 });
 
-test('entering third person anchors the avatar exactly at the current user position', () => {
+test('guest profiles migrate the former Y default to the disc-centered zero', () => {
+    assert.deepEqual(normalizeProfileThirdPersonPositionOffset({
+        x: 0,
+        y: 1.7,
+        z: 4.25
+    }, { isGuest: true }), {
+        x: 0,
+        y: 0,
+        z: 4.25
+    });
+    assert.deepEqual(normalizeProfileThirdPersonPositionOffset({
+        x: 0,
+        y: 1.7,
+        z: 4.25
+    }, { isGuest: false }), {
+        x: 0,
+        y: 1.7,
+        z: 4.25
+    });
+    assert.deepEqual(normalizeProfileThirdPersonPositionOffset({
+        x: 0.5,
+        y: 1.7,
+        z: 4.25
+    }, { isGuest: true }), {
+        x: 0.5,
+        y: 0,
+        z: 4.25
+    }, 'guest migration preserves independently authored X and Z offsets');
+});
+
+test('entering third person anchors the avatar without changing the camera rotation', () => {
     const { scene } = createHarness();
     const originalPosition = scene.camera.position.clone();
-    const originalQuaternion = scene.camera.quaternion.clone();
+    const originalQuaternion = scene.camera.quaternion.setFromEuler(
+        new THREE.Euler(-0.24, 0.61, 0, 'YXZ')
+    ).clone();
 
     scene.api.setCameraMode('third', { persist: false });
 
     assert.deepEqual(scene.api.getPlayerPose().position, {
         x: originalPosition.x,
-        y: originalPosition.y,
+        y: originalPosition.y - AVATAR_DISC_CENTER_HEIGHT,
         z: originalPosition.z
     });
+    const playerRoot = scene.thirdPersonPlayerPosition.clone();
+    const expectedThirdPersonOffset = new THREE.Vector3(0, 0, 4)
+        .applyQuaternion(scene.thirdPersonPlayerQuaternion);
+    expectedThirdPersonOffset.y += AVATAR_DISC_CENTER_HEIGHT;
     assert.ok(scene.camera.position.distanceTo(
-        originalPosition.clone().add(new THREE.Vector3(0, 1.7, 4))
+        playerRoot.add(expectedThirdPersonOffset)
     ) < 1e-9);
-    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(originalQuaternion)) < 1e-9);
+    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(originalQuaternion)) < 1e-12,
+        'moving into third person preserves the exact view rotation');
 
     scene.api.setCameraMode('first', { persist: false });
     assert.ok(scene.camera.position.distanceTo(originalPosition) < 1e-9);
+    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(originalQuaternion)) < 1e-9);
     assert.equal(scene.thirdPersonPlayerPosition, null);
 });
 
@@ -150,7 +194,7 @@ test('Walk Mode anchors the third-person avatar at the grounded body root', () =
     scene.api.setCameraMode('third', { persist: false });
 
     assert.deepEqual(scene.api.getPlayerPose().position, { x: 2, y: 0, z: 4 });
-    assert.deepEqual(scene.camera.position.toArray(), [2, 1.7, 8]);
+    assert.deepEqual(scene.camera.position.toArray(), [2, AVATAR_DISC_CENTER_HEIGHT, 8]);
 });
 
 test('explicit third-person entry restores a visible distance from a zero transition origin', () => {
@@ -160,7 +204,7 @@ test('explicit third-person entry restores a visible distance from a zero transi
     scene.api.setCameraMode('third');
 
     assert.equal(scene.thirdPersonPositionOffset.z, DEFAULT_THIRD_PERSON_POSITION_OFFSET.z);
-    assert.deepEqual(scene.camera.position.toArray(), [2, 1.7, 8]);
+    assert.deepEqual(scene.camera.position.toArray(), [2, AVATAR_DISC_CENTER_HEIGHT, 8]);
     assert.deepEqual(storageWrites, [
         {
             key: 'thirdPersonPositionOffset',
@@ -195,19 +239,22 @@ test('wheel zoom and Ctrl-wheel height changes preserve the player anchor', () =
         preventDefault: () => { prevented++; }
     }), true);
     assert.equal(scene.thirdPersonPositionOffset.y,
-        1.7 + 50 * THIRD_PERSON_WHEEL_OFFSET_SCALE);
+        50 * THIRD_PERSON_WHEEL_OFFSET_SCALE);
     assert.ok(scene.thirdPersonPlayerPosition.distanceTo(anchor) < 1e-9);
     assert.equal(prevented, 2);
     assert.equal(scene.persistScheduled, 2);
 });
 
-test('wheel zoom smoothly crosses between third and first person without changing FOV', () => {
+test('wheel zoom crosses at Z 0.4 without changing camera rotation or FOV', () => {
     const { scene, storageWrites } = createHarness();
+    assert.equal(THIRD_PERSON_FIRST_PERSON_DISTANCE, 0.4);
     scene.camera.fov = 103;
+    scene.camera.quaternion.setFromEuler(new THREE.Euler(-0.28, 0.72, 0, 'YXZ'));
     scene.camera.updateProjectionMatrix();
     scene.api.setCameraMode('third', { persist: false });
     scene.api.setThirdPersonPositionOffset({ z: 0.4 }, { persist: false });
     const anchor = scene.thirdPersonPlayerPosition.clone();
+    const zoomInRotation = scene.camera.quaternion.clone();
 
     assert.equal(scene.onCanvasWheel({
         deltaY: -100,
@@ -219,32 +266,50 @@ test('wheel zoom smoothly crosses between third and first person without changin
     assert.equal(scene.cameraMode, 'third');
     assert.equal(scene.thirdPersonPositionOffset.z, THIRD_PERSON_FIRST_PERSON_DISTANCE);
     assert.equal(scene._cameraModeTransition?.mode, 'first');
+    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(zoomInRotation)) < 1e-12);
 
     scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION / 2);
     assert.equal(scene.cameraMode, 'third');
     assert.equal(scene._getCameraModeTransitionBlend(), 0.5);
     assert.ok(scene.camera.position.distanceTo(anchor) > 0);
-    assert.deepEqual(
-        scene.camera.position.toArray(),
-        anchor.clone().add(new THREE.Vector3(
-            0,
-            DEFAULT_THIRD_PERSON_POSITION_OFFSET.y / 2,
-            THIRD_PERSON_FIRST_PERSON_DISTANCE / 2
-        )).toArray()
-    );
+    const zoomInOffset = new THREE.Vector3(
+        0,
+        0,
+        THIRD_PERSON_FIRST_PERSON_DISTANCE
+    ).applyQuaternion(scene.thirdPersonPlayerQuaternion);
+    zoomInOffset.y += AVATAR_DISC_CENTER_HEIGHT
+        + DEFAULT_THIRD_PERSON_POSITION_OFFSET.y;
+    const firstPersonOffset = new THREE.Vector3(0, AVATAR_DISC_CENTER_HEIGHT, 0);
+    assert.ok(scene.camera.position.distanceTo(
+        anchor.clone().add(zoomInOffset.lerp(firstPersonOffset, 0.5))
+    ) < 1e-9);
     assert.equal(scene.camera.fov, 103);
+    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(zoomInRotation)) < 1e-12,
+        'the zoom-in transition only translates the camera');
 
     scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION / 2);
     assert.equal(scene.cameraMode, 'first');
     assert.equal(scene.thirdPersonPositionOffset.z, 0);
-    assert.ok(scene.camera.position.distanceTo(anchor) < 1e-9);
+    const firstPersonPosition = anchor.clone().add(firstPersonOffset);
+    assert.ok(scene.camera.position.distanceTo(firstPersonPosition) < 1e-9);
+    assert.deepEqual(scene.api.getPlayerPose().position, {
+        x: anchor.x,
+        y: anchor.y,
+        z: anchor.z
+    }, 'first person publishes the same body root instead of the name position');
     assert.equal(scene.camera.fov, 103);
+    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(zoomInRotation)) < 1e-12,
+        'entering first person preserves the handoff rotation');
     assert.deepEqual(storageWrites.at(-2), {
         key: 'thirdPersonPositionOffset',
-        value: { x: 0, y: 1.7, z: 0 }
+        value: { x: 0, y: 0, z: 0 }
     });
     assert.deepEqual(storageWrites.at(-1), { key: 'cameraMode', value: 'first' });
 
+    const zoomOutRotation = scene.camera.quaternion.setFromEuler(
+        new THREE.Euler(0.18, -0.43, 0, 'YXZ')
+    ).clone();
+    scene.camera.updateMatrixWorld(true);
     assert.equal(scene.onCanvasWheel({
         deltaY: 20,
         deltaMode: 0,
@@ -255,18 +320,28 @@ test('wheel zoom smoothly crosses between third and first person without changin
     assert.equal(scene.cameraMode, 'third');
     assert.equal(scene.thirdPersonPositionOffset.z,
         THIRD_PERSON_FIRST_PERSON_DISTANCE + 20 * THIRD_PERSON_WHEEL_OFFSET_SCALE);
-    assert.ok(scene.camera.position.distanceTo(anchor) < 1e-9);
+    assert.ok(scene.camera.position.distanceTo(firstPersonPosition) < 1e-9,
+        'reverse zoom begins at the disc-centered first-person origin');
+    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(zoomOutRotation)) < 1e-12);
 
-    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION);
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION / 2);
+    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(zoomOutRotation)) < 1e-12,
+        'the zoom-out transition only translates the camera');
+    scene._updateCameraModeTransition(CAMERA_MODE_TRANSITION_DURATION / 2);
     assert.equal(scene.cameraMode, 'third');
+    const zoomOutOffset = new THREE.Vector3(
+        0,
+        0,
+        THIRD_PERSON_FIRST_PERSON_DISTANCE + 20 * THIRD_PERSON_WHEEL_OFFSET_SCALE
+    ).applyQuaternion(scene.thirdPersonPlayerQuaternion);
+    zoomOutOffset.y += AVATAR_DISC_CENTER_HEIGHT
+        + DEFAULT_THIRD_PERSON_POSITION_OFFSET.y;
     assert.ok(scene.camera.position.distanceTo(
-        anchor.clone().add(new THREE.Vector3(
-            0,
-            1.7,
-            THIRD_PERSON_FIRST_PERSON_DISTANCE + 20 * THIRD_PERSON_WHEEL_OFFSET_SCALE
-        ))
+        anchor.clone().add(zoomOutOffset)
     ) < 1e-9);
     assert.equal(scene.camera.fov, 103);
+    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(zoomOutRotation)) < 1e-12,
+        'entering third person preserves the handoff rotation');
 });
 
 test('position and rotation settings move only the third-person camera and persist', () => {
@@ -287,7 +362,11 @@ test('position and rotation settings move only the third-person camera and persi
 
     assert.ok(scene.thirdPersonPlayerPosition.distanceTo(anchor) < 1e-9);
     assert.ok(scene.camera.position.distanceTo(
-        anchor.clone().add(new THREE.Vector3(2, 3, 6))
+        anchor.clone().add(new THREE.Vector3(
+            2,
+            AVATAR_DISC_CENTER_HEIGHT + 3,
+            6
+        ))
     ) < 1e-9);
     const expectedRotation = new THREE.Quaternion().setFromEuler(new THREE.Euler(
         THREE.MathUtils.degToRad(10),
@@ -295,7 +374,19 @@ test('position and rotation settings move only the third-person camera and persi
         THREE.MathUtils.degToRad(30),
         'YXZ'
     ));
-    assert.ok(1 - Math.abs(scene.camera.quaternion.dot(expectedRotation)) < 1e-9);
+    const stableDiscCenter = anchor.clone();
+    stableDiscCenter.y += AVATAR_DISC_CENTER_HEIGHT;
+    const expectedCameraRotation = new THREE.Quaternion()
+        .setFromRotationMatrix(new THREE.Matrix4().lookAt(
+            scene.camera.position,
+            stableDiscCenter,
+            scene.camera.up
+        ))
+        .multiply(expectedRotation)
+        .normalize();
+    assert.ok(1 - Math.abs(
+        scene.camera.quaternion.dot(expectedCameraRotation)
+    ) < 1e-9);
     assert.deepEqual(storageWrites.map(({ key }) => key), [
         'thirdPersonPositionOffset',
         'thirdPersonRotationOffset'
@@ -330,7 +421,9 @@ test('third-person movement translates the player anchor and camera together', (
     assert.ok(scene.thirdPersonPlayerPosition.z < beforeAnchor.z);
     const relativeCamera = scene.camera.position.clone()
         .sub(scene.thirdPersonPlayerPosition);
-    assert.ok(relativeCamera.distanceTo(new THREE.Vector3(0, 1.7, 4)) < 1e-9);
+    assert.ok(relativeCamera.distanceTo(
+        new THREE.Vector3(0, AVATAR_DISC_CENTER_HEIGHT, 4)
+    ) < 1e-9);
     assert.deepEqual(scene.api.getPlayerPose().position, {
         x: scene.thirdPersonPlayerPosition.x,
         y: scene.thirdPersonPlayerPosition.y,
@@ -338,7 +431,35 @@ test('third-person movement translates the player anchor and camera together', (
     });
 });
 
-test('third-person vertical look orbits the camera around the avatar anchor', () => {
+test('third-person orbit target stays fixed at the disc center height', () => {
+    const { scene } = createHarness({ walkMode: true });
+    scene.api.setCameraMode('third', { persist: false });
+    scene._thirdPersonHandoffQuaternion = null;
+    scene._syncThirdPersonCamera();
+    const cameraPosition = scene.camera.position.clone();
+    const playerPosition = scene.thirdPersonPlayerPosition.clone();
+
+    for (let frame = 0; frame < 120; frame++) {
+        scene._syncThirdPersonCamera();
+    }
+
+    assert.ok(scene.camera.position.distanceTo(cameraPosition) < 1e-12,
+        'repeated frame sync never inherits the avatar visual hover bob');
+    assert.ok(Math.abs(
+        scene.camera.position.y - playerPosition.y
+            - AVATAR_DISC_CENTER_HEIGHT
+            - DEFAULT_THIRD_PERSON_POSITION_OFFSET.y
+    ) < 1e-12);
+    const stableDiscCenter = playerPosition.clone();
+    stableDiscCenter.y += AVATAR_DISC_CENTER_HEIGHT;
+    const directionToDisc = stableDiscCenter.sub(scene.camera.position).normalize();
+    const viewDirection = new THREE.Vector3();
+    scene.camera.getWorldDirection(viewDirection);
+    assert.ok(viewDirection.dot(directionToDisc) > 1 - 1e-9,
+        'the camera looks at the stable disc center rather than the name label');
+});
+
+test('third-person vertical look orbits the camera around the stable disc center', () => {
     const input = {
         getKeys: () => ({
             forward: false,
@@ -367,10 +488,13 @@ test('third-person vertical look orbits the camera around the avatar anchor', ()
     assert.ok(Math.abs(
         scene.camera.position.y
             - anchor.y
+            - AVATAR_DISC_CENTER_HEIGHT
             - DEFAULT_THIRD_PERSON_POSITION_OFFSET.y
             - DEFAULT_THIRD_PERSON_POSITION_OFFSET.z
     ) < 1e-9);
-    const directionToAvatar = anchor.clone().sub(scene.camera.position).normalize();
+    const directionToAvatar = anchor.clone();
+    directionToAvatar.y += AVATAR_DISC_CENTER_HEIGHT;
+    directionToAvatar.sub(scene.camera.position).normalize();
     const viewDirection = new THREE.Vector3();
     scene.camera.getWorldDirection(viewDirection);
     assert.ok(viewDirection.dot(directionToAvatar) > 1 - 1e-9);
@@ -384,5 +508,9 @@ test('legacy direct camera teleports become player teleports in third person', (
     scene.api.resetMovement();
 
     assert.deepEqual(scene.api.getPlayerPose().position, { x: 10, y: 20, z: 30 });
-    assert.deepEqual(scene.camera.position.toArray(), [10, 21.7, 34]);
+    assert.deepEqual(scene.camera.position.toArray(), [
+        10,
+        20 + AVATAR_DISC_CENTER_HEIGHT,
+        34
+    ]);
 });
