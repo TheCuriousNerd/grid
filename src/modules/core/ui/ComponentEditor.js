@@ -1273,9 +1273,32 @@ export class ComponentEditor {
             ...(component.properties || {})
         };
         const type = fieldType(normalizeComponentSchema(schema), value);
+        const directionKeys = type === 'direction3d'
+            && Array.isArray(schema.keys) && schema.keys.length === 3
+            ? schema.keys
+            : null;
+        const directionDefaultAxes = ['x', 'y', 'z'];
+        const directionDefaults = directionKeys?.map((ownedKey, index) => {
+            if (Object.prototype.hasOwnProperty.call(
+                definition.defaultProperties || {}, ownedKey)) {
+                return definition.defaultProperties[ownedKey];
+            }
+            return schema.defaultDirection?.[directionDefaultAxes[index]];
+        });
+        const compoundDefaultUpdates = directionKeys
+            && directionDefaults.every((ownedDefault) => ownedDefault !== undefined)
+            ? Object.fromEntries(directionKeys.map((ownedKey, index) => [
+                ownedKey,
+                directionDefaults[index]
+            ]))
+            : null;
+        const needsReset = compoundDefaultUpdates
+            ? Object.entries(compoundDefaultUpdates).some(([ownedKey, ownedDefault]) =>
+                JSON.stringify(visibleProperties[ownedKey]) !== JSON.stringify(ownedDefault))
+            : defaultValue !== undefined
+                && JSON.stringify(value) !== JSON.stringify(defaultValue);
         heading.appendChild(label);
-        if (!this.readOnly && defaultValue !== undefined
-            && JSON.stringify(value) !== JSON.stringify(defaultValue)) {
+        if (!this.readOnly && needsReset) {
             const reset = document.createElement('button');
             reset.type = 'button';
             reset.className = 'ce-field-reset';
@@ -1285,7 +1308,14 @@ export class ComponentEditor {
             reset.addEventListener('click', (event) => {
                 event.preventDefault();
                 event.stopPropagation();
-                this._setProperty(component, key, cloneJSON(defaultValue, defaultValue));
+                if (compoundDefaultUpdates) {
+                    this._setProperties(component, cloneJSON(
+                        compoundDefaultUpdates,
+                        compoundDefaultUpdates
+                    ));
+                } else {
+                    this._setProperty(component, key, cloneJSON(defaultValue, defaultValue));
+                }
             });
             heading.appendChild(reset);
         }
