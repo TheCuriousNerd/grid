@@ -7,6 +7,8 @@ const PRIVATE_WINDOW_RECORDS_KEY = 'privateWindowPlacements:v1';
 const MIN_WINDOW_PLACEMENT_DISTANCE = 3.5;
 const WINDOW_PLACEMENT_MARGIN = 1.15;
 const DESKTOP_WINDOW_MARGIN = 20;
+const PLACED_WINDOW_HEADER_GAP = 8;
+const PLACED_WINDOW_HEADER_VISIBLE_HEIGHT = 56;
 
 export function clampDesktopWindowPosition({
     x,
@@ -65,6 +67,38 @@ function placedWindowDistance(rect, camera) {
         MIN_WINDOW_PLACEMENT_DISTANCE,
         Math.max(verticalFit, horizontalFit) * WINDOW_PLACEMENT_MARGIN
     );
+}
+
+function projectedWindowBounds(position, rect, camera) {
+    const viewportWidth = Math.max(1, window.innerWidth);
+    const viewportHeight = Math.max(1, window.innerHeight);
+    const forward = new THREE.Vector3();
+    camera.getWorldDirection(forward);
+    const depth = position.clone().sub(camera.position).dot(forward);
+    if (!(depth > 0)) return null;
+
+    const fov = THREE.MathUtils.degToRad(
+        Number.isFinite(Number(camera?.fov)) ? Number(camera.fov) : 75
+    );
+    const pixelsPerWorldUnit = viewportHeight /
+        (2 * depth * Math.max(0.01, Math.tan(fov / 2)));
+    const center = position.clone().project(camera);
+    const width = Math.max(1, Number(rect?.width) || 260) *
+        WINDOW_WORLD_SCALE * pixelsPerWorldUnit;
+    const height = Math.max(1, Number(rect?.height) || 180) *
+        WINDOW_WORLD_SCALE * pixelsPerWorldUnit;
+    const centerX = (center.x + 1) * viewportWidth / 2;
+    const centerY = (1 - center.y) * viewportHeight / 2;
+
+    return {
+        left: centerX - width / 2,
+        right: centerX + width / 2,
+        top: centerY - height / 2,
+        bottom: centerY + height / 2,
+        width,
+        height,
+        pixelsPerWorldUnit
+    };
 }
 
 /**
@@ -1094,6 +1128,47 @@ export class WindowManager {
         this.cssScene = new THREE.Scene();
     }
 
+    _cascadePlacedWindowPosition(position, rect, camera) {
+        const bounds = projectedWindowBounds(position, rect, camera);
+        if (!bounds) return position;
+
+        const overlappingHeaders = [];
+        for (const placed of this.windows) {
+            if (!placed.entityId || placed.cssObj?.visible === false || placed.el?.hidden) continue;
+            if (placed.el?.style?.pointerEvents === 'none') continue;
+            const headerRect = placed.header?.getBoundingClientRect?.();
+            if (!(Number(headerRect?.width) > 0) || !(Number(headerRect?.height) > 0)) continue;
+            const overlapsHorizontally = headerRect.right > bounds.left && headerRect.left < bounds.right;
+            const overlapsVertically = headerRect.bottom > bounds.top && headerRect.top < bounds.bottom;
+            if (overlapsHorizontally && overlapsVertically) overlappingHeaders.push(headerRect);
+        }
+        if (overlappingHeaders.length === 0) return position;
+
+        // Managed windows share one CSS3D layer. If two anchors begin on the
+        // camera ray, the newer DOM surface completely covers the older one,
+        // including its move grip. Cascade the new panel just below every
+        // overlapping title bar so each placed window retains an exposed way
+        // to focus, move, retract, or close it. The body remains as high as the
+        // viewport permits; with a crowded view, keeping the title bar visible
+        // takes priority over keeping the entire body on screen.
+        const desiredTop = Math.max(
+            bounds.top,
+            ...overlappingHeaders.map((headerRect) => headerRect.bottom + PLACED_WINDOW_HEADER_GAP)
+        );
+        const maxTop = Math.max(
+            DESKTOP_WINDOW_MARGIN,
+            window.innerHeight - PLACED_WINDOW_HEADER_VISIBLE_HEIGHT - DESKTOP_WINDOW_MARGIN
+        );
+        const targetTop = Math.min(desiredTop, maxTop);
+        const offsetPixels = Math.max(0, targetTop - bounds.top);
+        if (offsetPixels <= 0) return position;
+
+        const cameraUp = new THREE.Vector3().setFromMatrixColumn(camera.matrixWorld, 1).normalize();
+        position.addScaledVector(cameraUp, -offsetPixels / bounds.pixelsPerWorldUnit);
+        position.y = Math.max(position.y, 0.5);
+        return position;
+    }
+
     async _toggle3D(win) {
         // A minimized window has no useful client rect. Restore it before a
         // programmatic place-in-world request (the visible button itself is
@@ -1126,6 +1201,7 @@ export class WindowManager {
         camera.getWorldDirection(dir);
         const distance = placedWindowDistance(rect, camera);
         const pos = camera.position.clone().addScaledVector(dir, distance);
+        this._cascadePlacedWindowPosition(pos, rect, camera);
 
         this._placing = true;
         let entity;
