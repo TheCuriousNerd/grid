@@ -12,7 +12,7 @@
 export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
-    version: '0.1.0',
+    version: '0.2.0',
     description: 'Private Codex presence and development thread inside Grid',
     dependencies: [
         'core.console', 'core.ui', 'core.entities', 'core.scene',
@@ -26,6 +26,7 @@ export const AI_DEV_LAUNCHER_COMPONENT_TYPE = 'ext.ai-dev:launcher';
 const AI_DEV_LAUNCHER_ACTION = 'open-window';
 const AI_DEV_LAUNCHER_PROMPT = 'Open DEV window';
 const SESSION_STORAGE_KEY = 'aiDevCapabilitySession:v1';
+const LIMITS_STORAGE_KEY = 'aiDevLimits:v1';
 const MAX_RENDERED_EVENTS = 250;
 const ALLOWED_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const SPACE_PRIMITIVES = new Set([
@@ -35,6 +36,41 @@ const SPACE_TOOLS = new Set([
     'grid_observe_space', 'grid_move_self', 'grid_spawn_primitive',
     'grid_transform_entity', 'grid_rename_entity', 'grid_interact_entity'
 ]);
+const DEFAULT_LIMITS = Object.freeze({
+    approvalTimeoutSeconds: 120,
+    turnTimeoutMinutes: 0,
+    maxSpaceActionsPerTurn: 40,
+    maxAttachmentsPerTurn: 5,
+    maxAttachmentSizeMb: 10
+});
+const DEFAULT_LIMIT_RANGES = Object.freeze({
+    approvalTimeoutSeconds: { min: 30, max: 600 },
+    turnTimeoutMinutes: { min: 0, max: 120 },
+    maxSpaceActionsPerTurn: { min: 1, max: 100 },
+    maxAttachmentsPerTurn: { min: 1, max: 10 },
+    maxAttachmentSizeMb: { min: 1, max: 25 }
+});
+
+function normalizeLimits(value = {}, fallback = DEFAULT_LIMITS) {
+    const source = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    return Object.fromEntries(Object.entries(DEFAULT_LIMIT_RANGES).map(([key, range]) => {
+        const numeric = Number(source[key]);
+        const base = fallback[key] ?? DEFAULT_LIMITS[key];
+        return [key, Number.isFinite(numeric)
+            ? Math.max(range.min, Math.min(range.max, Math.round(numeric)))
+            : base];
+    }));
+}
+
+function bytesToBase64(buffer) {
+    const bytes = new Uint8Array(buffer);
+    let binary = '';
+    const chunkSize = 32 * 1024;
+    for (let offset = 0; offset < bytes.length; offset += chunkSize) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
+    }
+    return btoa(binary);
+}
 
 function createComponentId() {
     return globalThis.crypto?.randomUUID?.()
@@ -124,6 +160,17 @@ export function ensureAiDevEmbodimentComponents(entity, createId = createCompone
         changed = true;
     }
     const components = entity.data.components;
+    const textSign = components.find((component) => component?.type === 'text-sign');
+    if (textSign?.properties) {
+        if (textSign.properties.backgroundOpacity !== 0) {
+            textSign.properties.backgroundOpacity = 0;
+            changed = true;
+        }
+        if (textSign.properties.offsetY !== 0.85) {
+            textSign.properties.offsetY = 0.85;
+            changed = true;
+        }
+    }
     let launcher = components.find((component) =>
         component?.type === AI_DEV_LAUNCHER_COMPONENT_TYPE);
     if (!launcher) {
@@ -168,13 +215,13 @@ export function createAiDevEmbodimentComponents(createId = createComponentId) {
                     fontSize: 92,
                     color: '#dffbff',
                     backgroundColor: '#07131c',
-                    backgroundOpacity: 0.78,
+                    backgroundOpacity: 0,
                     alignment: 'center',
                     billboard: true,
                     width: 1.25,
                     height: 0.38,
                     offsetX: 0,
-                    offsetY: 1.1,
+                    offsetY: 0.85,
                     offsetZ: 0
                 }
             }]
@@ -208,6 +255,13 @@ function setButtonEnabled(element, enabled) {
     element.disabled = !enabled;
     element.style.opacity = enabled ? '1' : '0.45';
     element.style.cursor = enabled ? 'pointer' : 'not-allowed';
+}
+
+function formatBytes(value) {
+    const bytes = Number(value) || 0;
+    if (bytes < 1024) return `${bytes} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 function finiteVector(value, { min = -10_000, max = 10_000 } = {}) {
@@ -288,6 +342,7 @@ function eventText(event) {
             .join('\n');
         case 'user-input-resolved': return 'Your answer was sent privately to Codex.';
         case 'user-input-expired': return 'The question expired without an answer.';
+        case 'turn-limit-reached': return event.reason || 'The configured turn limit was reached.';
         case 'turn-completed': return event.error || event.status || 'completed';
         case 'turn-started': return event.status || 'in progress';
         default: return '';
@@ -338,7 +393,13 @@ export function projectTranscriptEvents(events = []) {
     for (const event of events) {
         if (!event?.kind) continue;
         if (event.kind === 'user-message') {
-            items.push({ type: 'message', role: 'user', text: event.text || '', event });
+            items.push({
+                type: 'message',
+                role: 'user',
+                text: event.text || '',
+                attachments: Array.isArray(event.attachments) ? event.attachments : [],
+                event
+            });
             continue;
         }
         if (event.kind === 'assistant-delta') {
@@ -361,6 +422,10 @@ export function projectTranscriptEvents(events = []) {
             continue;
         }
         if (event.kind === 'approval-denied-policy') {
+            items.push({ type: 'error', text: eventText(event), event });
+            continue;
+        }
+        if (event.kind === 'turn-limit-reached') {
             items.push({ type: 'error', text: eventText(event), event });
             continue;
         }
@@ -428,6 +493,16 @@ export function projectTranscriptEvents(events = []) {
         (item.type !== 'activity' || item.entries.length > 0) &&
         (item.type !== 'message' || item.role !== 'assistant' || item.text.length > 0)
     );
+}
+
+export function pendingApprovalEvents(eventMap = new Map()) {
+    const pending = [];
+    for (const events of eventMap.values()) {
+        for (const item of projectTranscriptEvents(events)) {
+            if (item.type === 'approval') pending.push(item.event);
+        }
+    }
+    return pending.sort((a, b) => (a.sequence || 0) - (b.sequence || 0));
 }
 
 export function parseMessageBlocks(value = '') {
@@ -571,6 +646,7 @@ const aiDev = {
         this.sessionOwnerKey = null;
         this.spaceToolInFlight = new Set();
         this.views = new Set();
+        this.viewDisposals = new Set();
         this.status = {
             connected: false,
             authenticated: false,
@@ -583,6 +659,9 @@ const aiDev = {
         this.currentThreadId = null;
         this.events = new Map();
         this.loginInfo = null;
+        this.limits = { ...DEFAULT_LIMITS };
+        this.limitRanges = { ...DEFAULT_LIMIT_RANGES };
+        this.limitsRevision = 0;
         this.embodimentId = ctx.previousState?.embodimentId || null;
         this.busy = false;
         this.disposed = false;
@@ -669,6 +748,8 @@ const aiDev = {
 
     async onUnload(grid, { reloading } = {}) {
         this.disposed = true;
+        const viewDisposals = [...this.views].map((view) => this._disposeView(view));
+        await Promise.allSettled([...viewDisposals, ...this.viewDisposals]);
         this._closeSocket();
         this.views.clear();
         if (!reloading) {
@@ -708,7 +789,7 @@ const aiDev = {
             minHeight: 420,
             resizable: true,
             privatePlacement: true,
-            onDispose: () => this.views.delete(view)
+            onDispose: () => void this._disposeView(view)
         };
     },
 
@@ -716,7 +797,7 @@ const aiDev = {
         const root = makeElement(
             'div',
             'ai-dev-root',
-            'height:100%;min-height:390px;display:flex;flex-direction:column;gap:8px;padding:2px;' +
+            'position:relative;height:100%;min-height:390px;display:flex;flex-direction:column;gap:8px;padding:2px;' +
             'color:#e8eaf2;font:13px/1.5 system-ui;background:#11131c;'
         );
         const top = makeElement('div', '', 'display:flex;align-items:center;gap:7px;min-height:32px;');
@@ -741,8 +822,9 @@ const aiDev = {
         const settingsPanel = makeElement(
             'div',
             '',
-            'position:absolute;right:0;top:34px;z-index:20;width:235px;display:flex;flex-direction:column;gap:8px;' +
-            'padding:10px;border:1px solid #3a4052;border-radius:9px;background:#171b27;box-shadow:0 10px 30px #0009;'
+            'position:absolute;right:0;top:34px;z-index:20;width:270px;max-height:470px;overflow:auto;' +
+            'display:flex;flex-direction:column;gap:8px;padding:10px;border:1px solid #3a4052;border-radius:9px;' +
+            'background:#171b27;box-shadow:0 10px 30px #0009;'
         );
         const mode = makeElement('select', '', 'width:100%;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
         mode.append(new Option('Sandbox', 'module'), new Option('Grid repository', 'repo'));
@@ -761,10 +843,37 @@ const aiDev = {
             label.append(caption, control);
             return label;
         };
+        const limitInput = (key) => {
+            const input = makeElement('input', '', 'width:100%;box-sizing:border-box;background:#202436;color:#eef;border:1px solid #3b4054;border-radius:6px;padding:6px;');
+            input.type = 'number';
+            input.step = '1';
+            input.min = String(DEFAULT_LIMIT_RANGES[key].min);
+            input.max = String(DEFAULT_LIMIT_RANGES[key].max);
+            input.value = String(this.limits[key]);
+            return input;
+        };
+        const approvalTimeout = limitInput('approvalTimeoutSeconds');
+        const turnTimeout = limitInput('turnTimeoutMinutes');
+        const maxSpaceActions = limitInput('maxSpaceActionsPerTurn');
+        const maxAttachments = limitInput('maxAttachmentsPerTurn');
+        const maxAttachmentSize = limitInput('maxAttachmentSizeMb');
+        const limitsHeading = makeElement('div', '', 'margin-top:2px;padding-top:8px;border-top:1px solid #303647;color:#d8deeb;font-size:11px;font-weight:700;');
+        limitsHeading.textContent = 'Safety limits';
+        const limitsHelp = makeElement('div', '', 'color:#7f899f;font-size:10px;line-height:1.35;');
+        limitsHelp.textContent = '0 minutes disables the turn timer. Server hard ceilings still apply.';
+        const saveLimits = button('Save limits', 'Apply these limits to this private AI Dev session');
         settingsPanel.append(
             optionRow('Workspace', mode),
             optionRow('Model', model),
             optionRow('Reasoning', effort),
+            limitsHeading,
+            optionRow('Approval wait (seconds)', approvalTimeout),
+            optionRow('Turn time (minutes)', turnTimeout),
+            optionRow('World actions per turn', maxSpaceActions),
+            optionRow('Files per turn', maxAttachments),
+            optionRow('File size (MB)', maxAttachmentSize),
+            limitsHelp,
+            saveLimits,
             closeThread
         );
         settings.append(settingsSummary, settingsPanel);
@@ -789,27 +898,53 @@ const aiDev = {
         transcript.setAttribute('aria-live', 'polite');
         const busyIndicator = makeElement('div', '', 'display:none;align-items:center;gap:7px;padding:5px 20px 9px;color:#8f9bb2;font-size:12px;');
         busyIndicator.textContent = '● Codex is working…';
-        const promptRow = makeElement('div', '', 'display:flex;align-items:flex-end;gap:7px;padding:9px;border-top:1px solid #292e3d;background:#151924;');
+        const composer = makeElement('div', '', 'border-top:1px solid #292e3d;background:#151924;');
+        const attachmentTray = makeElement('div', '', 'display:none;gap:6px;flex-wrap:wrap;padding:8px 9px 0;');
+        const dropHint = makeElement('div', '', 'display:none;margin:8px 9px 0;padding:8px;border:1px dashed #4c7899;border-radius:7px;color:#9edcff;text-align:center;');
+        dropHint.textContent = 'Drop files here for Codex';
+        const promptRow = makeElement('div', '', 'display:flex;align-items:flex-end;gap:7px;padding:9px;');
         const prompt = makeElement('textarea', '', 'flex:1;min-height:42px;max-height:150px;resize:none;overflow:auto;background:#0d0f16;color:#f3f4f8;border:1px solid #3a4154;border-radius:9px;padding:10px 11px;font:13px/1.45 system-ui;');
         prompt.rows = 1;
         prompt.placeholder = 'Message Codex…';
+        const attach = button('＋ File', 'Attach files or drop them anywhere in this window');
+        const fileInput = makeElement('input');
+        fileInput.type = 'file';
+        fileInput.multiple = true;
+        fileInput.style.display = 'none';
         const send = button('Send', 'Start a Codex turn');
         stop.style.borderColor = '#6a3c45';
         stop.style.color = '#ffb7bf';
-        promptRow.append(prompt, send, stop);
-        conversation.append(transcript, busyIndicator, promptRow);
+        promptRow.append(attach, prompt, send, stop, fileInput);
+        composer.append(attachmentTray, dropHint, promptRow);
+        conversation.append(transcript, busyIndicator, composer);
+
+        const approvalPopup = makeElement(
+            'div',
+            '',
+            'display:none;position:absolute;inset:0;z-index:40;align-items:center;justify-content:center;padding:22px;' +
+            'background:rgba(4,7,12,.78);backdrop-filter:blur(2px);'
+        );
 
         const loginInfo = makeElement('div', '', 'display:none;padding:7px;border:1px solid #384568;border-radius:6px;background:#172036;');
-        root.append(top, pairingInfo, loginInfo, conversation);
+        root.append(top, pairingInfo, loginInfo, conversation, approvalPopup);
 
         const view = {
             root, status, mode, model, effort, newThread, threadSelect, closeThread, login, stop,
-            transcript, busyIndicator, prompt, send, loginInfo,
+            transcript, busyIndicator, prompt, send, loginInfo, attach, fileInput, attachmentTray,
+            dropHint, approvalPopup, attachments: [], uploadingFiles: 0, dismissedApprovals: new Set(),
+            disposed: false, disposePromise: null, fileTasks: new Set(),
+            approvalTimeout, turnTimeout, maxSpaceActions, maxAttachments, maxAttachmentSize,
+            saveLimits, limitsRevision: -1,
             pairingInfo, pairingLabel, pairingInput, pair
         };
         this.views.add(view);
 
         send.onclick = () => void this._sendPrompt(view);
+        attach.onclick = () => fileInput.click();
+        fileInput.onchange = () => {
+            void this._queueFiles(view, fileInput.files);
+            fileInput.value = '';
+        };
         prompt.onkeydown = (event) => {
             if (event.key === 'Enter' && !event.shiftKey && !event.isComposing) {
                 event.preventDefault();
@@ -819,6 +954,12 @@ const aiDev = {
         prompt.oninput = () => {
             prompt.style.height = 'auto';
             prompt.style.height = `${Math.min(prompt.scrollHeight, 150)}px`;
+            setButtonEnabled(
+                send,
+                this.status.connected === true && this.status.authenticated === true &&
+                    !this.busy && !view.uploadingFiles &&
+                    (!!prompt.value.trim() || view.attachments.length > 0)
+            );
         };
         newThread.onclick = () => void this._createThread(view);
         threadSelect.onchange = () => {
@@ -830,6 +971,30 @@ const aiDev = {
         login.onclick = () => void this._startLogin();
         mode.onchange = () => this._renderView(view);
         model.onchange = () => this._syncEffortOptions(view);
+        saveLimits.onclick = () => void this._saveLimits(view);
+        root.ondragenter = (event) => {
+            if (!event.dataTransfer?.types?.includes?.('Files')) return;
+            event.preventDefault();
+            event.stopPropagation();
+            dropHint.style.display = 'block';
+        };
+        root.ondragover = (event) => {
+            if (!event.dataTransfer?.types?.includes?.('Files')) return;
+            event.preventDefault();
+            event.stopPropagation();
+            event.dataTransfer.dropEffect = 'copy';
+        };
+        root.ondragleave = (event) => {
+            if (event.relatedTarget && root.contains(event.relatedTarget)) return;
+            dropHint.style.display = 'none';
+        };
+        root.ondrop = (event) => {
+            if (!event.dataTransfer?.files?.length) return;
+            event.preventDefault();
+            event.stopPropagation();
+            dropHint.style.display = 'none';
+            void this._queueFiles(view, event.dataTransfer.files);
+        };
         pair.onclick = () => {
             if (this.pairingMode === 'code') {
                 this.pairingCode = pairingInput.value.trim();
@@ -1037,6 +1202,9 @@ const aiDev = {
             this.pairingCode = '';
             this.bootstrapChallenge = null;
             this.repoAvailable = message.payload?.repoAvailable === true;
+            this.limitRanges = message.payload?.limitRanges || DEFAULT_LIMIT_RANGES;
+            this.limits = normalizeLimits(message.payload?.limits, this.limits);
+            this.limitsRevision += 1;
             if (message.payload?.sessionSecret) {
                 this.grid.modules.get('core.storage')?.api?.set?.(SESSION_STORAGE_KEY, {
                     sessionId: message.payload.sessionId,
@@ -1054,6 +1222,10 @@ const aiDev = {
             this.connectResolve = this.connectReject = null;
             this._setEmbodimentBusy(this.busy);
             this._renderAll();
+            const savedLimits = this.grid.modules.get('core.storage')?.api?.get?.(
+                LIMITS_STORAGE_KEY, null
+            );
+            if (savedLimits) void this._updateLimits(savedLimits, { quiet: true });
             return;
         }
         if (message.type === 'request/result') {
@@ -1085,6 +1257,12 @@ const aiDev = {
             this.events.set(event.threadId, events);
             if (event.kind === 'turn-started') this._setEmbodimentBusy(true);
             if (event.kind === 'turn-completed') this._setEmbodimentBusy(false);
+            if (event.kind === 'approval-requested') {
+                this.currentThreadId = event.threadId;
+                for (const view of this.views) view.dismissedApprovals.delete(event.requestId);
+                this.open();
+                this._notify('Codex needs your approval');
+            }
             this._renderAll();
             return;
         }
@@ -1246,7 +1424,9 @@ const aiDev = {
     },
 
     async _request(type, payload = {}) {
-        await this._connect();
+        if (!this.socketReady || this.socket?.readyState !== WebSocket.OPEN) {
+            await this._connect();
+        }
         if (!this.socketReady || this.socket?.readyState !== WebSocket.OPEN) {
             throw new Error('AI Dev is not connected');
         }
@@ -1267,6 +1447,123 @@ const aiDev = {
             this.models = Array.isArray(result?.models) ? result.models : [];
             this._renderAll();
         } catch { /* status surface already explains unavailable host */ }
+    },
+
+    async _updateLimits(value, { quiet = false } = {}) {
+        const requested = normalizeLimits(value, this.limits);
+        try {
+            const result = await this._request('limits/update', { limits: requested });
+            this.limits = normalizeLimits(result?.limits, requested);
+            this.limitsRevision += 1;
+            this.grid.modules.get('core.storage')?.api?.set?.(LIMITS_STORAGE_KEY, this.limits);
+            this._renderAll();
+            if (!quiet) this._notify('AI Dev limits updated');
+            return this.limits;
+        } catch (error) {
+            if (!quiet) this._notify(error.message);
+            return null;
+        }
+    },
+
+    async _saveLimits(view) {
+        await this._updateLimits({
+            approvalTimeoutSeconds: view.approvalTimeout.value,
+            turnTimeoutMinutes: view.turnTimeout.value,
+            maxSpaceActionsPerTurn: view.maxSpaceActions.value,
+            maxAttachmentsPerTurn: view.maxAttachments.value,
+            maxAttachmentSizeMb: view.maxAttachmentSize.value
+        });
+    },
+
+    _queueFiles(view, fileList) {
+        if (view.disposed) return Promise.resolve();
+        const task = this._addFiles(view, fileList);
+        view.fileTasks.add(task);
+        void task.finally(() => view.fileTasks.delete(task));
+        return task;
+    },
+
+    _disposeView(view) {
+        if (!view || view.disposePromise) return view?.disposePromise || Promise.resolve();
+        view.disposed = true;
+        this.views.delete(view);
+        const attachments = view.attachments.splice(0);
+        const task = Promise.allSettled([
+            ...attachments.map((attachment) =>
+                this._discardAttachment(attachment.attachmentId)),
+            ...view.fileTasks
+        ]).then(() => undefined);
+        view.disposePromise = task;
+        this.viewDisposals.add(task);
+        void task.finally(() => this.viewDisposals.delete(task));
+        return task;
+    },
+
+    async _discardAttachment(attachmentId) {
+        if (!attachmentId) return;
+        try {
+            await this._request('attachment/remove', { attachmentId });
+        } catch {
+            // Closing the socket also bounds the private session. Cleanup is best-effort
+            // when the local host disappears while a window or module is being disposed.
+        }
+    },
+
+    async _addFiles(view, fileList) {
+        if (view.disposed) return;
+        if (this.busy) {
+            this._notify('Wait for the active Codex turn to finish before attaching files');
+            return;
+        }
+        const files = [...(fileList || [])];
+        const availableSlots = Math.max(
+            0,
+            this.limits.maxAttachmentsPerTurn - view.attachments.length - view.uploadingFiles
+        );
+        if (files.length > availableSlots) {
+            this._notify(`A turn can include at most ${this.limits.maxAttachmentsPerTurn} files`);
+        }
+        for (const file of files.slice(0, availableSlots)) {
+            if (file.size > this.limits.maxAttachmentSizeMb * 1024 * 1024) {
+                this._notify(`${file.name} exceeds the ${this.limits.maxAttachmentSizeMb} MB file limit`);
+                continue;
+            }
+            view.uploadingFiles += 1;
+            this._renderView(view);
+            try {
+                const uploaded = await this._request('attachment/upload', {
+                    name: file.name,
+                    mimeType: file.type || '',
+                    size: file.size,
+                    data: bytesToBase64(await file.arrayBuffer())
+                });
+                if (view.disposed || this.disposed) {
+                    await this._discardAttachment(uploaded.attachmentId);
+                } else {
+                    view.attachments.push(uploaded);
+                }
+            } catch (error) {
+                this._notify(`${file.name}: ${error.message}`);
+            } finally {
+                view.uploadingFiles -= 1;
+                if (!view.disposed) this._renderView(view);
+            }
+        }
+    },
+
+    async _removeAttachedFile(view, attachmentId) {
+        const index = view.attachments.findIndex((attachment) =>
+            attachment.attachmentId === attachmentId);
+        if (index < 0) return;
+        const [attachment] = view.attachments.splice(index, 1);
+        this._renderView(view);
+        try {
+            await this._request('attachment/remove', { attachmentId });
+        } catch (error) {
+            view.attachments.splice(index, 0, attachment);
+            this._renderView(view);
+            this._notify(error.message);
+        }
     },
 
     async _createThread(view) {
@@ -1320,8 +1617,11 @@ const aiDev = {
     },
 
     async _sendPrompt(view) {
-        const prompt = view.prompt.value.trim();
-        if (!prompt || this.busy) return;
+        const enteredPrompt = view.prompt.value.trim();
+        const prompt = enteredPrompt || (view.attachments.length
+            ? 'Please review the attached files.'
+            : '');
+        if (!prompt || this.busy || view.uploadingFiles) return;
         let thread = this.currentThreadId && this.threads.get(this.currentThreadId);
         if (!thread || thread.mode !== view.mode.value) {
             thread = await this._createThread(view);
@@ -1336,8 +1636,11 @@ const aiDev = {
                 threadId: thread.threadId,
                 prompt,
                 model: view.model.value || null,
-                effort: view.effort.value || null
+                effort: view.effort.value || null,
+                attachmentIds: view.attachments.map((attachment) => attachment.attachmentId)
             });
+            view.attachments = [];
+            this._renderView(view);
         } catch (error) {
             this._setEmbodimentBusy(false);
             this._notify(error.message);
@@ -1458,6 +1761,22 @@ const aiDev = {
     _renderView(view) {
         const connected = this.status.connected === true;
         const authenticated = this.status.authenticated === true;
+        if (view.limitsRevision !== this.limitsRevision) {
+            const controls = {
+                approvalTimeoutSeconds: view.approvalTimeout,
+                turnTimeoutMinutes: view.turnTimeout,
+                maxSpaceActionsPerTurn: view.maxSpaceActions,
+                maxAttachmentsPerTurn: view.maxAttachments,
+                maxAttachmentSizeMb: view.maxAttachmentSize
+            };
+            for (const [key, control] of Object.entries(controls)) {
+                const range = this.limitRanges[key] || DEFAULT_LIMIT_RANGES[key];
+                control.min = String(range.min);
+                control.max = String(range.max);
+                control.value = String(this.limits[key]);
+            }
+            view.limitsRevision = this.limitsRevision;
+        }
         view.status.textContent = this.status.unavailable
             ? '● unavailable'
             : connected
@@ -1499,7 +1818,11 @@ const aiDev = {
         }
         this._syncEffortOptions(view);
 
-        setButtonEnabled(view.send, connected && authenticated && !this.busy);
+        setButtonEnabled(
+            view.send,
+            connected && authenticated && !this.busy && !view.uploadingFiles &&
+                (!!view.prompt.value.trim() || view.attachments.length > 0)
+        );
         setButtonEnabled(view.stop, connected && this.busy);
         view.send.style.display = this.busy ? 'none' : '';
         view.stop.style.display = this.busy ? '' : 'none';
@@ -1523,6 +1846,31 @@ const aiDev = {
         setButtonEnabled(view.threadSelect, this.threads.size > 0);
         setButtonEnabled(view.closeThread, connected && !!this.currentThreadId && !this.busy);
         view.prompt.disabled = !connected || !authenticated || this.busy;
+        setButtonEnabled(
+            view.attach,
+            connected && authenticated && !this.busy && !view.uploadingFiles &&
+                view.attachments.length < this.limits.maxAttachmentsPerTurn
+        );
+        view.attachmentTray.replaceChildren();
+        for (const attachment of view.attachments) {
+            const chip = makeElement('span', '', 'display:inline-flex;align-items:center;gap:5px;max-width:220px;padding:4px 6px;border:1px solid #38516b;border-radius:7px;background:#17263a;color:#cae8ff;font-size:10px;');
+            const label = makeElement('span', '', 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;');
+            label.textContent = `${attachment.name} · ${formatBytes(attachment.size)}`;
+            label.title = attachment.name;
+            const remove = button('×', `Remove ${attachment.name}`);
+            remove.style.padding = '0 4px';
+            remove.onclick = () => void this._removeAttachedFile(view, attachment.attachmentId);
+            chip.append(label, remove);
+            view.attachmentTray.append(chip);
+        }
+        if (view.uploadingFiles) {
+            const uploading = makeElement('span', '', 'padding:4px 6px;color:#9edcff;font-size:10px;');
+            uploading.textContent = `Uploading ${view.uploadingFiles}…`;
+            view.attachmentTray.append(uploading);
+        }
+        view.attachmentTray.style.display = view.attachments.length || view.uploadingFiles
+            ? 'flex'
+            : 'none';
 
         const nearBottom = view.transcript.scrollHeight - view.transcript.scrollTop - view.transcript.clientHeight < 90;
         view.transcript.replaceChildren();
@@ -1553,6 +1901,15 @@ const aiDev = {
                 const content = makeElement('div', '', 'word-break:break-word;font:13px/1.58 system-ui;');
                 appendRichText(content, item.text);
                 bubble.append(label, content);
+                if (item.attachments?.length) {
+                    const files = makeElement('div', '', 'display:flex;gap:5px;flex-wrap:wrap;margin-top:6px;');
+                    for (const attachment of item.attachments) {
+                        const file = makeElement('span', '', 'padding:3px 6px;border:1px solid #3d5d7e;border-radius:6px;color:#b9dafb;font-size:10px;');
+                        file.textContent = `${attachment.name} · ${formatBytes(attachment.size)}`;
+                        files.append(file);
+                    }
+                    bubble.append(files);
+                }
                 row.append(bubble);
                 view.transcript.append(row);
                 continue;
@@ -1657,6 +2014,46 @@ const aiDev = {
             view.transcript.append(card);
         }
         if (nearBottom) view.transcript.scrollTop = view.transcript.scrollHeight;
+
+        const approval = pendingApprovalEvents(this.events)
+            .find((event) => !view.dismissedApprovals.has(event.requestId));
+        view.approvalPopup.replaceChildren();
+        if (approval) {
+            view.approvalPopup.style.display = 'flex';
+            const dialog = makeElement('div', '', 'width:min(520px,100%);max-height:85%;overflow:auto;padding:16px;border:1px solid #8b682c;border-radius:12px;background:#20180d;box-shadow:0 18px 60px #000c;');
+            dialog.setAttribute('role', 'alertdialog');
+            dialog.setAttribute('aria-modal', 'true');
+            const title = makeElement('strong', '', 'display:block;margin-bottom:7px;color:#ffe0a1;font-size:15px;');
+            title.textContent = 'Codex needs approval';
+            const content = makeElement('div', '', 'max-height:270px;overflow:auto;color:#f0e4cf;word-break:break-word;');
+            appendRichText(content, eventText(approval));
+            const actions = makeElement('div', '', 'display:flex;gap:6px;flex-wrap:wrap;margin-top:12px;');
+            const decisions = approval.availableDecisions || [
+                'accept', 'acceptForSession', 'decline', 'cancel'
+            ];
+            const choices = [
+                ['accept', 'Allow once'],
+                ['acceptForSession', 'Allow for session'],
+                ['decline', 'Decline'],
+                ['cancel', 'Decline & stop']
+            ];
+            for (const [decision, labelText] of choices) {
+                if (!decisions.includes(decision)) continue;
+                const choice = button(labelText);
+                choice.onclick = () => void this._answerApproval(approval.requestId, decision);
+                actions.append(choice);
+            }
+            const later = button('Review later');
+            later.onclick = () => {
+                view.dismissedApprovals.add(approval.requestId);
+                this._renderView(view);
+            };
+            actions.append(later);
+            dialog.append(title, content, actions);
+            view.approvalPopup.append(dialog);
+        } else {
+            view.approvalPopup.style.display = 'none';
+        }
 
         if (this.loginInfo?.authUrl || this.loginInfo?.verificationUrl) {
             view.loginInfo.style.display = 'block';

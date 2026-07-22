@@ -8,7 +8,9 @@ import { WebSocket } from 'ws';
 
 import {
     AgentHost,
+    DEFAULT_AI_DEV_LIMITS,
     SPACE_TOOL_METHOD,
+    normalizeAiDevLimits,
     normalizeNotification
 } from '../server/index.js';
 import {
@@ -213,7 +215,20 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     await adapter.startTurn({
         threadId: 'thread-1',
         prompt: 'Build a module',
-        cwd: '/tmp/isolated-grid-module'
+        cwd: '/tmp/isolated-grid-module',
+        runtimeWorkspaceRoots: ['/tmp/isolated-grid-module', '/tmp/ai-dev-imports'],
+        attachments: [
+            {
+                name: 'reference.txt',
+                mimeType: 'text/plain',
+                path: '/tmp/ai-dev-imports/reference.txt'
+            },
+            {
+                name: 'mock.png',
+                mimeType: 'image/png',
+                path: '/tmp/ai-dev-imports/mock.png'
+            }
+        ]
     });
     await adapter.closeThread('thread-1');
 
@@ -221,11 +236,26 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     const turnStart = requests.find((entry) => entry.method === 'turn/start').params;
     for (const params of [threadStart, turnStart]) {
         assert.equal(params.permissions, AI_DEV_PERMISSION_PROFILE);
-        assert.deepEqual(params.runtimeWorkspaceRoots, ['/tmp/isolated-grid-module']);
         assert.equal(params.sandbox, undefined);
         assert.equal(params.sandboxPolicy, undefined);
     }
+    assert.deepEqual(threadStart.runtimeWorkspaceRoots, ['/tmp/isolated-grid-module']);
     assert.deepEqual(threadStart.dynamicTools, GRID_SPACE_DYNAMIC_TOOLS);
+    assert.deepEqual(turnStart.runtimeWorkspaceRoots, [
+        '/tmp/isolated-grid-module', '/tmp/ai-dev-imports'
+    ]);
+    assert.deepEqual(turnStart.input.slice(1), [
+        {
+            type: 'mention',
+            name: 'reference.txt',
+            path: '/tmp/ai-dev-imports/reference.txt'
+        },
+        {
+            type: 'localImage',
+            path: '/tmp/ai-dev-imports/mock.png',
+            detail: 'original'
+        }
+    ]);
     assert.deepEqual(
         threadStart.dynamicTools.map((tool) => tool.name),
         [
@@ -240,6 +270,59 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
     assert.match(threadStart.developerInstructions, /embodied as DEV/i);
     assert.ok(requests.some((entry) => entry.method === 'thread/backgroundTerminals/clean'));
     assert.ok(requests.some((entry) => entry.method === 'thread/unsubscribe'));
+});
+
+test('AI Dev limits are adjustable only inside server hard ceilings', () => {
+    assert.deepEqual(normalizeAiDevLimits({
+        approvalTimeoutSeconds: 1,
+        turnTimeoutMinutes: 999,
+        maxSpaceActionsPerTurn: 0,
+        maxAttachmentsPerTurn: 40,
+        maxAttachmentSizeMb: '12'
+    }), {
+        approvalTimeoutSeconds: 30,
+        turnTimeoutMinutes: 120,
+        maxSpaceActionsPerTurn: 1,
+        maxAttachmentsPerTurn: 10,
+        maxAttachmentSizeMb: 12
+    });
+    assert.deepEqual(normalizeAiDevLimits({}), DEFAULT_AI_DEV_LIMITS);
+});
+
+test('dropped files are copied into the private workspace and consumed by id', async () => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-attachment-'));
+    const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
+    const session = createHostSession(host);
+    session.limits = normalizeAiDevLimits({
+        maxAttachmentsPerTurn: 2,
+        maxAttachmentSizeMb: 1
+    });
+    try {
+        const uploaded = await host._uploadAttachment(session, {
+            name: '../notes?.txt',
+            mimeType: 'text/plain',
+            size: 15,
+            data: Buffer.from('safe attachment').toString('base64')
+        });
+        assert.equal(uploaded.name, 'notes_.txt');
+        assert.equal(uploaded.size, 15);
+        assert.equal('path' in uploaded, false, 'the renderer never receives a filesystem path');
+
+        const attachment = session.attachments.get(uploaded.attachmentId);
+        assert.ok(attachment.path.startsWith(host._ensureWorkspace(session)));
+        assert.equal(await fs.readFile(attachment.path, 'utf8'), 'safe attachment');
+
+        const consumed = host._takeTurnAttachments(session, {
+            attachmentIds: [uploaded.attachmentId]
+        });
+        assert.equal(consumed[0].path, attachment.path);
+        assert.equal(session.attachments.has(uploaded.attachmentId), false);
+        assert.equal(await fs.readFile(attachment.path, 'utf8'), 'safe attachment',
+            'a sent attachment remains available to the Codex workspace');
+    } finally {
+        await host.close();
+        await fs.rm(dataDir, { recursive: true, force: true });
+    }
 });
 
 test('Grid space tools route only to the socket controlling the owning thread', async () => {
