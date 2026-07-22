@@ -286,9 +286,11 @@ const BUILT_IN_HELP_PAGES = [
             <ul>
                 <li><strong>Profile</strong> — edit your display name and bio, inspect your public identity,
                     upgrade a passwordless guest, change your password, or export an encrypted profile backup.</li>
-                <li><strong>Avatar</strong> — choose your avatar color, switch first- or third-person camera,
-                    tune third-person position/rotation offsets, toggle Walk/Fly Mode, and adjust the camera
-                    field of view.</li>
+                <li><strong>Avatar</strong> — shape your identity disc with Classic, Data, Relay, or Orbit
+                    patterns; tune its accent, detail, motion, and color; switch first- or third-person camera;
+                    tune third-person position/rotation offsets; toggle Walk/Fly Mode; and adjust the camera
+                    field of view. Disc changes are part of your public presence, so other people in the space
+                    see the same design.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
                     uninstall external modules. Drag a module row into the world to make a module chip, and drag the
                     chip back onto this tab to reclaim it.</li>

@@ -211,6 +211,14 @@ test('encrypted profile backups import without exposing or changing the identity
         name: 'Portable User',
         password: 'portable profile password'
     });
+    await source.updateProfile({
+        avatarDisc: {
+            style: 'orbit',
+            accent: '#00ffaa',
+            detail: 120,
+            motion: -4
+        }
+    });
     const backup = await source.exportCurrentProfile();
 
     const destinationTransport = new MemoryTransport();
@@ -221,6 +229,12 @@ test('encrypted profile backups import without exposing or changing the identity
 
     assert.equal(backup.format, 'grid-profile');
     assert.equal(restored.profile.publicKey, original.profile.publicKey);
+    assert.deepEqual(restored.profile.avatarDisc, {
+        style: 'orbit',
+        accent: '#00ffaa',
+        detail: 100,
+        motion: 0
+    });
     assert.equal(destination._getRuntimeIdentity().publicKeyHex, original.profile.publicKey);
     assert.ok(!JSON.stringify(backup).includes('privateKeyJwk'));
 });
