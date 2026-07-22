@@ -25,6 +25,10 @@ function matchesQuery(definition, query) {
     ].some((value) => String(value || '').toLocaleLowerCase().includes(query));
 }
 
+function isExternalOwner(owner) {
+    return typeof owner !== 'string' || !owner.startsWith('core.');
+}
+
 /**
  * Managed, local-only workbench for reusable component defaults.
  *
@@ -42,6 +46,7 @@ export class ComponentListWindow {
         this.roots = new Set();
         this.drafts = new Map();
         this.locked = previousState?.locked === true;
+        this.activeTab = previousState?.activeTab === 'external' ? 'external' : 'built-in';
         this.destroyed = false;
         this._onDefinitionsChanged = null;
 
@@ -99,9 +104,14 @@ export class ComponentListWindow {
     }
 
     captureState() {
-        if (!this.locked) return { locked: false, drafts: [] };
+        if (!this.locked) return {
+            locked: false,
+            activeTab: this.activeTab,
+            drafts: []
+        };
         return {
             locked: true,
+            activeTab: this.activeTab,
             drafts: [...this.drafts].map(([type, entry]) => ({
                 type,
                 owner: entry.owner ?? null,
@@ -129,6 +139,24 @@ export class ComponentListWindow {
 
     _ownerFor(type) {
         return this._registry()?.getEntry?.(type)?.owner ?? null;
+    }
+
+    _moduleLabel(owner) {
+        if (typeof owner !== 'string' || !owner) return 'Unowned module';
+        const module = this.grid.modules.list?.().find?.((entry) => entry?.id === owner);
+        return module?.manifest?.name || owner;
+    }
+
+    _definitionMatchesTab(definition, tab = this.activeTab) {
+        const external = isExternalOwner(this._ownerFor(definition?.type));
+        return tab === 'external' ? external : !external;
+    }
+
+    _definitionMatchesQuery(definition, query) {
+        if (matchesQuery(definition, query)) return true;
+        const owner = this._ownerFor(definition?.type);
+        return [owner, this._moduleLabel(owner)].some((value) =>
+            String(value || '').toLocaleLowerCase().includes(query));
     }
 
     _freshDraft(definition) {
@@ -199,6 +227,21 @@ export class ComponentListWindow {
     _buildContent() {
         const root = document.createElement('div');
         root.className = 'component-list-window';
+        const tabs = document.createElement('div');
+        tabs.className = 'cl-tabs';
+        tabs.setAttribute('role', 'tablist');
+        tabs.setAttribute('aria-label', 'Component sources');
+        const builtInTab = document.createElement('button');
+        builtInTab.type = 'button';
+        builtInTab.className = 'cl-tab';
+        builtInTab.dataset.tab = 'built-in';
+        builtInTab.setAttribute('role', 'tab');
+        const externalTab = document.createElement('button');
+        externalTab.type = 'button';
+        externalTab.className = 'cl-tab';
+        externalTab.dataset.tab = 'external';
+        externalTab.setAttribute('role', 'tab');
+        tabs.append(builtInTab, externalTab);
         const controls = document.createElement('div');
         controls.className = 'cl-controls';
         const search = document.createElement('input');
@@ -225,9 +268,10 @@ export class ComponentListWindow {
         controls.append(search, lock, reset, summary);
         const list = document.createElement('div');
         list.className = 'cl-list';
-        root.append(controls, list);
+        root.append(tabs, controls, list);
 
         root._componentListState = {
+            tabs: { builtInTab, externalTab },
             search,
             lockBox,
             summary,
@@ -235,6 +279,12 @@ export class ComponentListWindow {
             expanded: new Set(),
             editors: new Set()
         };
+        const selectTab = (tab) => {
+            this.activeTab = tab === 'external' ? 'external' : 'built-in';
+            for (const other of this.roots) this._render(other);
+        };
+        builtInTab.addEventListener('click', () => selectTab('built-in'));
+        externalTab.addEventListener('click', () => selectTab('external'));
         search.addEventListener('input', () => this._render(root));
         lockBox.addEventListener('change', () => {
             this.locked = lockBox.checked;
@@ -271,21 +321,71 @@ export class ComponentListWindow {
         if (!state) return;
         this._destroyEditors(root);
         const query = state.search.value.trim().toLocaleLowerCase();
-        const definitions = this._definitions().filter((definition) =>
-            matchesQuery(definition, query));
-        state.summary.textContent = `${definitions.length} component type${definitions.length === 1 ? '' : 's'}`;
+        const allDefinitions = this._definitions();
+        const builtInCount = allDefinitions.filter((definition) =>
+            this._definitionMatchesTab(definition, 'built-in')).length;
+        const externalCount = allDefinitions.length - builtInCount;
+        state.tabs.builtInTab.textContent = `Built-in (${builtInCount})`;
+        state.tabs.externalTab.textContent = `External (${externalCount})`;
+        for (const [tab, button] of Object.entries({
+            'built-in': state.tabs.builtInTab,
+            external: state.tabs.externalTab
+        })) {
+            const selected = tab === this.activeTab;
+            button.classList.toggle('active', selected);
+            button.setAttribute('aria-selected', String(selected));
+            button.tabIndex = selected ? 0 : -1;
+        }
+        const tabDefinitions = allDefinitions.filter((definition) =>
+            this._definitionMatchesTab(definition));
+        const definitions = tabDefinitions.filter((definition) =>
+            this._definitionMatchesQuery(definition, query));
+        const sourceLabel = this.activeTab === 'external' ? 'external' : 'built-in';
+        state.summary.textContent = query && definitions.length !== tabDefinitions.length
+            ? `${definitions.length} of ${tabDefinitions.length} ${sourceLabel} component types`
+            : `${definitions.length} ${sourceLabel} component type${definitions.length === 1 ? '' : 's'}`;
         state.list.replaceChildren();
 
         if (!definitions.length) {
             const empty = document.createElement('div');
             empty.className = 'cl-empty';
-            empty.textContent = this._definitions().length
+            empty.textContent = query && tabDefinitions.length
                 ? 'No matching components.'
-                : 'No component definitions are currently installed.';
+                : this.activeTab === 'external'
+                    ? 'No external modules currently provide components.'
+                    : 'No built-in component definitions are currently installed.';
             state.list.appendChild(empty);
             return;
         }
 
+        if (this.activeTab === 'external') {
+            const modules = new Map();
+            for (const definition of definitions) {
+                const owner = this._ownerFor(definition.type);
+                if (!modules.has(owner)) modules.set(owner, []);
+                modules.get(owner).push(definition);
+            }
+            for (const [owner, entries] of [...modules].sort(([a], [b]) =>
+                this._moduleLabel(a).localeCompare(this._moduleLabel(b)))) {
+                const moduleSection = document.createElement('section');
+                moduleSection.className = 'cl-module';
+                const moduleHeading = document.createElement('h2');
+                moduleHeading.className = 'cl-module-title';
+                moduleHeading.textContent = this._moduleLabel(owner);
+                const moduleId = document.createElement('span');
+                moduleId.textContent = owner || 'owner unavailable';
+                moduleHeading.appendChild(moduleId);
+                moduleSection.appendChild(moduleHeading);
+                this._appendCategoryGroups(moduleSection, root, entries);
+                state.list.appendChild(moduleSection);
+            }
+            return;
+        }
+
+        this._appendCategoryGroups(state.list, root, definitions);
+    }
+
+    _appendCategoryGroups(parent, root, definitions) {
         const groups = new Map();
         for (const definition of definitions) {
             const category = definition.category || 'General';
@@ -303,7 +403,7 @@ export class ComponentListWindow {
             for (const definition of entries) {
                 section.appendChild(this._buildDefinitionCard(root, definition));
             }
-            state.list.appendChild(section);
+            parent.appendChild(section);
         }
     }
 
@@ -430,11 +530,12 @@ export class ComponentListWindow {
         style.id = STYLE_ID;
         style.textContent = `
             .component-list-window{height:100%;box-sizing:border-box;display:flex;flex-direction:column;gap:9px;color:#e5e7eb;font:12px/1.4 Inter,system-ui,sans-serif}
+            .cl-tabs{display:flex;gap:4px;border-bottom:1px solid rgba(255,255,255,.1)}.cl-tab{border:0;border-bottom:2px solid transparent;background:transparent;color:#94a3b8;padding:7px 10px;font:inherit;cursor:pointer}.cl-tab:hover{color:#e2e8f0}.cl-tab.active{border-bottom-color:#818cf8;color:#f8fafc;background:rgba(99,102,241,.1)}.cl-tab:focus-visible{outline:2px solid rgba(129,140,248,.65);outline-offset:-2px}
             .cl-controls{display:grid;grid-template-columns:minmax(180px,1fr) auto auto;gap:7px;align-items:center;position:sticky;top:0;z-index:2;background:rgba(20,20,30,.98);padding-bottom:8px;border-bottom:1px solid rgba(255,255,255,.1)}
             .cl-search{box-sizing:border-box;width:100%;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:#111827;color:#f8fafc;padding:7px 9px;font:inherit}.cl-search:focus{outline:2px solid rgba(129,140,248,.55);outline-offset:1px}
             .cl-lock{display:flex;align-items:center;gap:5px;color:#cbd5e1;white-space:nowrap}.cl-lock input,.cl-enabled input{accent-color:#6366f1}
             .cl-button{border:1px solid rgba(255,255,255,.16);border-radius:6px;background:rgba(255,255,255,.08);color:#e5e7eb;padding:5px 8px;font:inherit;cursor:pointer}.cl-button:hover{background:rgba(99,102,241,.24);border-color:rgba(129,140,248,.5)}
-            .cl-summary{grid-column:1/-1;color:#64748b;font-size:10px}.cl-list{min-height:0;display:flex;flex-direction:column;gap:10px}.cl-category h3{margin:3px 0 6px;color:#94a3b8;text-transform:uppercase;letter-spacing:.08em;font-size:9px}.cl-card{margin-bottom:7px;border:1px solid rgba(255,255,255,.13);border-radius:9px;background:rgba(15,23,42,.72);overflow:hidden}.cl-card.dragging{opacity:.5}
+            .cl-summary{grid-column:1/-1;color:#64748b;font-size:10px}.cl-list{min-height:0;display:flex;flex-direction:column;gap:10px}.cl-module{display:flex;flex-direction:column;gap:7px;padding:9px;border:1px solid rgba(129,140,248,.18);border-radius:10px;background:rgba(49,46,129,.08)}.cl-module-title{display:flex;align-items:baseline;gap:7px;margin:0;color:#e0e7ff;font-size:12px}.cl-module-title span{color:#64748b;font:9px/1.2 ui-monospace,SFMono-Regular,Menlo,monospace}.cl-category h3{margin:3px 0 6px;color:#94a3b8;text-transform:uppercase;letter-spacing:.08em;font-size:9px}.cl-card{margin-bottom:7px;border:1px solid rgba(255,255,255,.13);border-radius:9px;background:rgba(15,23,42,.72);overflow:hidden}.cl-card.dragging{opacity:.5}
             .cl-card-header{display:flex;align-items:center;gap:7px;padding:8px}.cl-drag,.cl-expand{border:0;background:transparent;color:#94a3b8;cursor:pointer;padding:2px}.cl-drag{font-size:14px;cursor:grab}.cl-drag:active{cursor:grabbing}.cl-drag:disabled{opacity:.35;cursor:not-allowed}.cl-card-copy{min-width:0;flex:1;cursor:pointer}.cl-card-copy strong,.cl-card-copy span{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.cl-card-copy strong{color:#f8fafc}.cl-card-copy span{color:#64748b;font-size:9px}
             .cl-targets{display:flex;gap:3px}.cl-targets span{padding:2px 5px;border-radius:999px;background:rgba(99,102,241,.16);color:#c7d2fe;font-size:9px}.cl-reset-one{padding:3px 6px;font-size:10px}.cl-description{margin:0;padding:0 10px 8px;color:#94a3b8;font-size:10px}.cl-enabled{display:flex;align-items:center;gap:5px;margin:0 9px 7px;color:#cbd5e1}.component-draft-editor{padding:0 9px 9px}.cl-empty{padding:12px;text-align:center;color:#64748b;border:1px dashed rgba(255,255,255,.12);border-radius:7px}
             @media(max-width:520px){.cl-controls{grid-template-columns:1fr}.cl-summary{grid-column:1}.cl-targets{display:none}}

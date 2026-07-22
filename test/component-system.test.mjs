@@ -1023,6 +1023,21 @@ test('pasting a component prepares assets, regenerates identities, and commits o
     pasted.properties.asset.name = 'mutated return value';
     assert.equal(object.data.components[0].properties.asset.name, 'source.bin');
 
+    const tail = registry.create('clipboard-probe', {}, {
+        id: 'existing-tail',
+        targetKind: 'object'
+    });
+    object.data.components.push(tail);
+    const inserted = await CoreComponents.api.pasteComponent.call(
+        module,
+        { kind: 'object', id: object.id },
+        createComponentClipboardPayload(source),
+        { index: 1 }
+    );
+    assert.deepEqual(object.data.components.map((component) => component.id), [
+        pasted.id, inserted.id, 'existing-tail'
+    ]);
+
     await assert.rejects(
         CoreComponents.api.pasteComponent.call({
             registry,
