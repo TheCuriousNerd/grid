@@ -6,6 +6,12 @@ import {
     normalizeAnimationSpeed,
     resolveMimeType
 } from '../files/FileTypeSupport.js';
+import {
+    applySpawnData,
+    applySpawnVector,
+    hasSpawnVector,
+    normalizeSpawnDefaults
+} from './SpawnDefaults.js';
 
 /**
  * InventoryManager - a per-user, cross-space stash of files, folders, and
@@ -217,6 +223,32 @@ export class InventoryManager {
         const meta = folder?.children.find((c) => c.cid === cid);
         if (!meta || !name || meta.name === name) return false;
         meta.name = name;
+        await this._changed();
+        return true;
+    }
+
+    getSpawnDescriptor(cid, path = []) {
+        const meta = this.resolveFolder(path)?.children?.find((item) => item.cid === cid);
+        if (!meta || meta.isDirectory || meta.itemType === 'module') return null;
+        return {
+            id: meta.cid,
+            name: meta.name || 'File',
+            type: 'core:file',
+            data: JSON.parse(JSON.stringify(meta)),
+            transform: {
+                rotation: { x: 0, y: 0, z: 0 },
+                scale: { x: 1, y: 1, z: 1 }
+            },
+            spawnDefaults: normalizeSpawnDefaults(meta.spawnDefaults)
+        };
+    }
+
+    async setSpawnDefaults(cid, path = [], rawDefaults = null) {
+        const meta = this.resolveFolder(path)?.children?.find((item) => item.cid === cid);
+        if (!meta || meta.isDirectory || meta.itemType === 'module') return false;
+        const next = normalizeSpawnDefaults(rawDefaults);
+        if (next) meta.spawnDefaults = next;
+        else delete meta.spawnDefaults;
         await this._changed();
         return true;
     }
@@ -676,9 +708,24 @@ export class InventoryManager {
 
         const files = this.grid.modules.get('core.files');
 
+        const spawnDefaults = normalizeSpawnDefaults(meta.spawnDefaults);
+        const authoredManifest = applySpawnData(meta, spawnDefaults);
+        delete authoredManifest.spawnDefaults;
         const prepared = files?.api?.prepareManifestForCurrentSpace
-            ? await files.api.prepareManifestForCurrentSpace(meta)
-            : meta;
+            ? await files.api.prepareManifestForCurrentSpace(authoredManifest)
+            : authoredManifest;
+        const transformDefaults = spawnDefaults?.transform || {};
+        const spawnPosition = applySpawnVector(
+            position,
+            transformDefaults.position,
+            { x: 0, y: 1, z: -3 }
+        );
+        const spawnRotation = hasSpawnVector(transformDefaults.rotation)
+            ? applySpawnVector(null, transformDefaults.rotation, { x: 0, y: 0, z: 0 })
+            : null;
+        const spawnScale = hasSpawnVector(transformDefaults.scale)
+            ? applySpawnVector(null, transformDefaults.scale, { x: 1, y: 1, z: 1 })
+            : null;
         const components = Array.isArray(prepared.components)
             ? (this.grid.modules.get('core.components')?.api
                 ?.cloneComponents?.(prepared.components)
@@ -688,13 +735,18 @@ export class InventoryManager {
         let entity = null;
         if (prepared.isDirectory) {
             entity = await entities.api.spawn('core:directory', {
-                position,
+                position: spawnPosition,
+                ...(spawnRotation ? { rotation: spawnRotation } : {}),
+                ...(spawnScale ? { scale: spawnScale } : {}),
                 name: prepared.name,
                 origin: prepared.origin || 'grid',
                 children: JSON.parse(JSON.stringify(prepared.children || [])),
                 ...(components ? { components } : {}),
                 ...(prepared.visible === false ? { visible: false } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),
+                ...(prepared.mutationAccess != null
+                    ? { mutationAccess: JSON.parse(JSON.stringify(prepared.mutationAccess)) }
+                    : {}),
                 owner: prepared.owner || myKey,
                 expanded: false
             });
@@ -707,7 +759,9 @@ export class InventoryManager {
                 ? await files?.api?.hasBlobFor?.(prepared.hash)
                 : false;
             entity = await entities.api.spawn('core:file', {
-                position,
+                position: spawnPosition,
+                ...(spawnRotation ? { rotation: spawnRotation } : {}),
+                ...(spawnScale ? { scale: spawnScale } : {}),
                 name: prepared.name,
                 size: prepared.size,
                 mimeType: prepared.mimeType,
@@ -723,6 +777,16 @@ export class InventoryManager {
                 ...(prepared.showBezel === true ? { showBezel: true } : {}),
                 ...(prepared.visible === false ? { visible: false } : {}),
                 ...(prepared.movementLocked === true ? { movementLocked: true } : {}),
+                ...(prepared.displayLabel
+                    ? { displayLabel: String(prepared.displayLabel).slice(0, 128) }
+                    : {}),
+                ...(prepared.color !== undefined ? { color: prepared.color } : {}),
+                ...(Number.isFinite(Number(prepared.opacity))
+                    ? { opacity: Math.max(0, Math.min(1, Number(prepared.opacity))) }
+                    : {}),
+                ...(prepared.mutationAccess != null
+                    ? { mutationAccess: JSON.parse(JSON.stringify(prepared.mutationAccess)) }
+                    : {}),
                 hash: prepared.hash || null,
                 lastModified: prepared.lastModified,
                 owner: prepared.owner || (holdsBytes ? myKey : (meta.owner || myKey)),

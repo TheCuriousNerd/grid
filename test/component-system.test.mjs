@@ -200,6 +200,47 @@ test('component registry applies defaults and validates schema metadata', () => 
     assert.match(wrongTarget.errors[0].message, /cannot be attached to a space/);
 });
 
+test('detached component preparation validates stored Prefab and Inventory edits without a runtime target', async () => {
+    const registry = new ComponentRegistry();
+    registry.register({
+        type: 'stored-note',
+        version: 1,
+        displayName: 'Stored Note',
+        targets: ['object'],
+        allowMultiple: false,
+        defaultProperties: { text: 'Hello' },
+        propertySchema: { text: { type: 'string', required: true } }
+    }, { owner: 'test' });
+    const module = {
+        registry,
+        grid: { modules: { get: () => null } },
+        _prepareTransactionOperations: CoreComponents._prepareTransactionOperations,
+        _prepareSchemaAssets: CoreComponents._prepareSchemaAssets
+    };
+
+    const added = await CoreComponents.api.prepareDetachedComponents.call(
+        module,
+        [],
+        [{ op: 'add', type: 'stored-note', id: 'note-1', properties: { text: 'Spawn me' } }],
+        { targetKind: 'object' }
+    );
+    assert.deepEqual(added, [{
+        id: 'note-1',
+        type: 'stored-note',
+        version: 1,
+        enabled: true,
+        properties: { text: 'Spawn me' }
+    }]);
+    await assert.rejects(
+        CoreComponents.api.prepareDetachedComponents.call(
+            module,
+            added,
+            [{ op: 'set-properties', componentId: 'note-1', updates: { text: '' } }]
+        ),
+        /required/i
+    );
+});
+
 test('Resizable is an enabled, bounded planar resize capability', () => {
     const registry = new ComponentRegistry();
     const definition = createResizableComponentDefinition();

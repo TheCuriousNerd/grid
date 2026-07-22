@@ -11,6 +11,7 @@ import {
     localStorageTags
 } from '../src/modules/core/inventory/InventoryWindow.js';
 import { InventoryManager } from '../src/modules/core/inventory/InventoryManager.js';
+import { PrefabPane } from '../src/modules/core/inventory/ObjectTemplatePane.js';
 import { HelpMenu } from '../src/modules/core/ui/HelpMenu.js';
 import { NetworkPanel } from '../src/modules/core/ui/NetworkPanel.js';
 import { ObjectsMenu } from '../src/modules/core/ui/ObjectsMenu.js';
@@ -1198,6 +1199,63 @@ test('legacy inventory template tabs restore as the user-facing Prefabs tab', (t
     assert.equal(canonicalRoot._invState.activeTab, 'templates');
     assert.equal(canonicalRoot._templatePane.hidden, false);
     assert.equal(canonicalRoot._invTabs.templates.getAttribute('aria-selected'), 'true');
+});
+
+test('Inventory files and Prefabs expose their stored Properties window from right click', (t) => {
+    const { grid } = createHarness(t);
+    const menus = [];
+    const opened = [];
+    grid.modules.get = (id) => id === 'core.ui' ? {
+        api: {
+            showContextMenu(x, y, items) {
+                menus.push({ x, y, items });
+            }
+        }
+    } : null;
+
+    const file = {
+        cid: 'file-1',
+        name: 'poster.png',
+        mimeType: 'image/png',
+        isDirectory: false
+    };
+    const inventory = new InventoryWindow(grid, {
+        placeRecords() {},
+        openItem() {},
+        saveToDisk() {}
+    });
+    inventory.openStoredProperties = (options) => opened.push(options);
+    const root = {
+        _invState: {
+            selection: new Set([file.cid]),
+            records: new Map([[file.cid, { meta: file, path: [] }]]),
+            query: ''
+        }
+    };
+    inventory._showItemMenu({ clientX: 10, clientY: 20 }, file, root, []);
+    const fileProperties = menus[0].items.find((item) => item.label === 'Properties');
+    assert.ok(fileProperties);
+    fileProperties.action();
+    assert.deepEqual(opened[0], {
+        source: 'inventory',
+        cid: file.cid,
+        path: [],
+        x: 10,
+        y: 20
+    });
+
+    const prefab = { id: 'prefab-1', name: 'Poster Prefab', type: 'core:cube' };
+    const pane = new PrefabPane(grid, {}, {
+        openProperties: (template, x, y) => opened.push({ template, x, y })
+    });
+    const card = pane._card(prefab);
+    card.dispatch('contextmenu', { clientX: 30, clientY: 40 });
+    const prefabProperties = menus[1].items.find((item) => item.label === 'Properties');
+    assert.ok(prefabProperties);
+    prefabProperties.action();
+    assert.equal(opened[1].template, prefab);
+    assert.equal(opened[1].x, 30);
+    assert.equal(opened[1].y, 40);
 });
 
 test('inventory local-file tags distinguish references from managed copies', () => {

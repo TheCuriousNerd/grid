@@ -480,15 +480,42 @@ test('inventory capture and placement round-trip video autoplay', async () => {
     assert.equal(inventory.items[0].autoplay, true);
     assert.equal(inventory.items[0].movementLocked, true);
 
+    await inventory.setSpawnDefaults(inventory.items[0].cid, [], {
+        transform: {
+            position: { x: 20 },
+            rotation: { y: 0.5 },
+            scale: { z: 2 }
+        },
+        data: {
+            autoplay: false,
+            visible: false,
+            mutationAccess: { mode: 'specific', users: ['collaborator'] },
+            components: [{
+                id: 'spawn-note',
+                type: 'text-sign',
+                version: 1,
+                enabled: true,
+                properties: { text: 'Inventory default' }
+            }]
+        }
+    });
+
     const placed = await inventory.placeInWorld(
         [inventory.items[0].cid], [], { x: 4, y: 5, z: 6 });
     assert.equal(placed.length, 1);
-    assert.equal(spawned[0].data.autoplay, true);
+    assert.equal(spawned[0].data.autoplay, undefined);
     assert.equal(spawned[0].data.loopAnimation, true);
     assert.equal(spawned[0].data.volume, 0.4);
     assert.equal(spawned[0].data.showBezel, true);
     assert.equal(spawned[0].data.movementLocked, true);
-    assert.deepEqual(spawned[0].data.position, { x: 4, y: 5, z: 6 });
+    assert.equal(spawned[0].data.visible, false);
+    assert.deepEqual(spawned[0].data.mutationAccess, {
+        mode: 'specific', users: ['collaborator']
+    });
+    assert.equal(spawned[0].data.components[0].properties.text, 'Inventory default');
+    assert.deepEqual(spawned[0].data.position, { x: 20, y: 5, z: 6 });
+    assert.deepEqual(spawned[0].data.rotation, { x: 0, y: 0.5, z: 0 });
+    assert.deepEqual(spawned[0].data.scale, { x: 1, y: 1, z: 2 });
     assert.deepEqual(commits, [spawned[0].id]);
     assert.equal(inventory.items.length, 0);
 });
