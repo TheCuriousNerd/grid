@@ -669,16 +669,28 @@ test('Properties refreshes preserve expanded component editor sections', (t) => 
     options.onDispose();
 });
 
-test('the empty-world spawn menu groups primitive shapes into a submenu', (t) => {
+test('the empty-world menu can teleport to its point and groups primitive shapes', (t) => {
     const harness = createHarness(t);
     let prefabLibraryOpens = 0;
     harness.modulesById.set('core.inventory', {
         api: { openPrefabs: () => { prefabLibraryOpens++; } }
     });
+    harness.modulesById.set('core.scene', {
+        camera: { position: { x: 8, y: 4.5, z: 9 } },
+        api: {
+            getCameraMode: () => 'third',
+            getPlayerPose: () => ({ position: { x: 8, y: 1.25, z: 5 } })
+        }
+    });
     const interactions = new WorldInteractions(harness.grid, harness.windowManager);
     const point = { x: 1, y: 2, z: 3 };
     const spawnCalls = [];
+    const teleportCalls = [];
     interactions._spawn = (type, target) => spawnCalls.push({ type, target });
+    interactions.teleportTo = (position) => {
+        teleportCalls.push(position);
+        return true;
+    };
 
     interactions._onWorldRightClick({ point, screenX: 40, screenY: 60 });
 
@@ -689,8 +701,10 @@ test('the empty-world spawn menu groups primitive shapes into a submenu', (t) =>
     assert.equal(context.point, point);
     assert.deepEqual(
         items.filter((item) => item.label).map((item) => item.label),
-        ['Shapes', 'New Folder', 'Paste From Clipboard', 'Prefabs…']
+        ['Go To', 'Shapes', 'New Folder', 'Paste From Clipboard', 'Prefabs…']
     );
+    items.find((item) => item.label === 'Go To').action();
+    assert.deepEqual(teleportCalls, [{ x: 1, y: 1.25, z: 3 }]);
     items.find((item) => item.label === 'Prefabs…').action();
     assert.equal(prefabLibraryOpens, 1);
 
@@ -1286,7 +1300,7 @@ test('object editing actions live in a keyboard-navigable Edit submenu', (t) => 
     );
     assert.deepEqual(
         items.filter((item) => item.label).map((item) => item.label),
-        ['Edit', 'Properties', 'Get Info', 'Delete'],
+        ['Edit', 'Properties', 'Delete'],
         'editing actions no longer lengthen the top-level object menu'
     );
     const transform = edit.submenu.find((item) => item.label === 'Transform');
