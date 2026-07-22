@@ -50,6 +50,7 @@ export const THIRD_PERSON_WHEEL_OFFSET_SCALE = 0.0025;
 export const MAX_THIRD_PERSON_DISTANCE = 50;
 export const MAX_THIRD_PERSON_POSITION_OFFSET = 50;
 export const MAX_THIRD_PERSON_ROTATION_OFFSET = 180;
+export const MAX_THIRD_PERSON_ORBIT_PITCH = THREE.MathUtils.degToRad(89.5);
 
 export function getFirstPersonCameraHeight(_walkMode = false) {
     // Camera-mode handoffs share the avatar disc center in both locomotion
@@ -2441,10 +2442,29 @@ export default {
     _rotateThirdPersonOrbitOnLocalX(angle) {
         if (this.cameraMode !== 'third' || !this.thirdPersonPlayerQuaternion) return false;
         this._thirdPersonHandoffQuaternion = null;
+        // Keep the orbit just shy of its poles. Crossing straight up/down
+        // turns the camera's local axes over, which makes subsequent mouse
+        // movement feel inverted. Clamp the applied delta so input toward a
+        // pole simply stops there while input away from it remains immediate.
+        const viewDirection = (
+            this._thirdPersonViewDirection || new THREE.Vector3()
+        ).set(0, 0, -1).applyQuaternion(this.thirdPersonPlayerQuaternion);
+        const currentPitch = Math.asin(THREE.MathUtils.clamp(
+            viewDirection.y,
+            -1,
+            1
+        ));
+        const nextPitch = THREE.MathUtils.clamp(
+            currentPitch + angle,
+            -MAX_THIRD_PERSON_ORBIT_PITCH,
+            MAX_THIRD_PERSON_ORBIT_PITCH
+        );
+        const clampedAngle = nextPitch - currentPitch;
+        if (Math.abs(clampedAngle) <= Number.EPSILON) return true;
         const inputRotation = this._thirdPersonInputQuaternion || new THREE.Quaternion();
         inputRotation.setFromAxisAngle(
             this._thirdPersonLocalX || new THREE.Vector3(1, 0, 0),
-            angle
+            clampedAngle
         );
         this.thirdPersonPlayerQuaternion.multiply(inputRotation).normalize();
         return true;
