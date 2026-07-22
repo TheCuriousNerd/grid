@@ -140,8 +140,8 @@ export class ComponentRuntimeManager {
         this.animationBindings = options.animationBindings || new AnimationBindingManager({
             grid,
             resolveObject: ({ objectId }) => {
-                const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
-                if (activeIds instanceof Set && !activeIds.has(String(objectId))) return null;
+                const loadedIds = this._loadedEntityIds();
+                if (loadedIds instanceof Set && !loadedIds.has(String(objectId))) return null;
                 return this.grid.modules.get('core.entities')?.api?.get?.(String(objectId)) || null;
             },
             resolveComponent: ({ componentId, objectId }) => {
@@ -159,8 +159,27 @@ export class ComponentRuntimeManager {
         const record = this.componentIndex.get(componentId);
         if (!record || record.destroyed || record.component?.enabled === false) return false;
         if (record.host?.target?.kind !== 'object') return true;
+        if (record.definition?.runtimeScope === 'background'
+            && !this._hostIsActive(record.host)) return true;
         const object = record.host.object;
         return object?.visible !== false && object?.mesh?.visible !== false;
+    }
+
+    _loadedEntityIds() {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        return spaces?.getLoadedEntityIds?.() || spaces?.getActiveEntityIds?.();
+    }
+
+    _hostIsActive(host) {
+        const activeLayer = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.();
+        if (activeLayer === undefined || activeLayer === null
+            || host?.layerId === undefined || host?.layerId === null) return true;
+        return Number(host?.layerId) === Number(activeLayer);
+    }
+
+    _recordShouldRun(record) {
+        return this._hostIsActive(record?.host)
+            || record?.definition?.runtimeScope === 'background';
     }
 
     _scheduledRecordDistance(componentId) {
@@ -192,8 +211,8 @@ export class ComponentRuntimeManager {
         const spaces = this.grid.modules.get('core.spaces')?.api;
         const activeLayer = spaces?.getActiveLayer?.();
         if (activeLayer !== null && activeLayer !== undefined) {
-            const activeIds = spaces?.getActiveEntityIds?.();
-            if (!(activeIds instanceof Set) || activeIds.has(host?.target?.id)) {
+            const loadedIds = spaces?.getLoadedEntityIds?.() || spaces?.getActiveEntityIds?.();
+            if (!(loadedIds instanceof Set) || loadedIds.has(host?.target?.id)) {
                 return String(activeLayer);
             }
         }
@@ -205,8 +224,9 @@ export class ComponentRuntimeManager {
 
     attachObject(object) {
         if (!object?.id || this._destroyed) return null;
-        const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
-        if (activeIds instanceof Set && !activeIds.has(object.id)) {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const loadedIds = this._loadedEntityIds();
+        if (loadedIds instanceof Set && !loadedIds.has(object.id)) {
             this.detachObject(object.id);
             return null;
         }
@@ -215,7 +235,9 @@ export class ComponentRuntimeManager {
             key: targetKey(target),
             target,
             object,
-            layerId: null,
+            layerId: spaces?.getEntityLayerId?.(object.id)
+                ?? spaces?.getActiveLayer?.()
+                ?? null,
             components: Array.isArray(object.data.components) ? object.data.components : []
         });
     }
@@ -224,24 +246,45 @@ export class ComponentRuntimeManager {
         return this._detachHost(`object:${objectId}`);
     }
 
-    syncActiveSpace() {
-        if (this._destroyed) return null;
+    reconcileSpace(layerId) {
+        if (this._destroyed || layerId === undefined || layerId === null) return null;
         const spaces = this.grid.modules.get('core.spaces');
-        const layerId = spaces?.api?.getActiveLayer?.();
-        if (layerId === undefined || layerId === null) return null;
-        const activeKey = `space:${String(layerId)}`;
-        for (const key of [...this.hosts.keys()]) {
-            if (key.startsWith('space:') && key !== activeKey) this._detachHost(key);
+        const loaded = spaces?.api?.getLoadedLayerIds?.()
+            || [spaces?.api?.getActiveLayer?.()]
+                .filter((id) => id !== undefined && id !== null);
+        if (!loaded.some((id) => Number(id) === Number(layerId))) {
+            this._detachHost(`space:${String(layerId)}`);
+            return null;
         }
+        const key = `space:${String(layerId)}`;
         const components = spaces?.api?.getSpaceComponents?.(layerId, { mutable: true }) || [];
         const target = { kind: 'space', id: String(layerId) };
         return this._reconcileHost({
-            key: activeKey,
+            key,
             target,
             object: null,
-            layerId,
+            layerId: Number(layerId),
             components: Array.isArray(components) ? components : []
         });
+    }
+
+    syncLoadedSpaces() {
+        if (this._destroyed) return [];
+        const spaces = this.grid.modules.get('core.spaces');
+        const loaded = spaces?.api?.getLoadedLayerIds?.()
+            || [spaces?.api?.getActiveLayer?.()].filter((id) => id !== undefined && id !== null);
+        const keys = new Set(loaded.map((id) => `space:${String(id)}`));
+        for (const key of [...this.hosts.keys()]) {
+            if (key.startsWith('space:') && !keys.has(key)) this._detachHost(key);
+        }
+        return loaded.map((layerId) => this.reconcileSpace(layerId)).filter(Boolean);
+    }
+
+    syncActiveSpace() {
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const layerId = spaces?.getActiveLayer?.();
+        this.syncLoadedSpaces();
+        return this.hosts.get(`space:${String(layerId)}`) || null;
     }
 
     reconcileObject(objectOrId) {
@@ -253,7 +296,7 @@ export class ComponentRuntimeManager {
 
     reconcileTarget(target) {
         if (target?.kind === 'object') return this.reconcileObject(target.id);
-        if (target?.kind === 'space') return this.syncActiveSpace();
+        if (target?.kind === 'space') return this.reconcileSpace(Number(target.id));
         return null;
     }
 
@@ -363,6 +406,7 @@ export class ComponentRuntimeManager {
         const suspended = [];
         const liveHost = this.getHost(target) || this.reconcileTarget(target);
         if (!liveHost) throw new Error('The live component host is unavailable for runtime staging');
+        host.layerId = liveHost.layerId;
         const resumeSuspended = async () => {
             if (this._destroyed) return;
             const pending = [];
@@ -488,6 +532,12 @@ export class ComponentRuntimeManager {
                 }
                 const component = candidateComponents.find((entry) => entry?.id === raw.id);
                 if (!component || component.enabled === false) continue;
+                // Configuration edits on a retained hidden layer must not
+                // momentarily start visual/physics/audio runtimes that are
+                // intentionally active-layer-only. The post-commit reconcile
+                // keeps those records paused until their layer is entered.
+                if (!this._hostIsActive(host)
+                    && prepared.definition.runtimeScope !== 'background') continue;
                 const liveRecord = liveHost?.records?.get?.(component.id) || null;
                 if (liveRecord) {
                     const hadRuntime = !!liveRecord.runtime;
@@ -1011,6 +1061,16 @@ export class ComponentRuntimeManager {
             return;
         }
 
+        if (!this._recordShouldRun(record)) {
+            if (record.runtime) this._destroyRuntime(record);
+            record.snapshot = snapshot;
+            record.status = {
+                state: 'paused',
+                message: 'Runs only while this layer is active'
+            };
+            return;
+        }
+
         if (record.runtime && record.snapshot !== snapshot) {
             const previous = record.snapshot;
             record.snapshot = snapshot;
@@ -1093,7 +1153,7 @@ export class ComponentRuntimeManager {
         let layerOwner = spacesApi?.getLayerInfo?.(layerId)?.owner || null;
         let targetId = String(record.host.target.id);
 
-        if (context.type === 'visiting') {
+        if (context.type === 'visiting' && layerId < 0) {
             layerId = Number(context.targetLayer);
             layerOwner = context.owner || null;
             if (record.host.target.kind === 'space') {
@@ -1112,7 +1172,7 @@ export class ComponentRuntimeManager {
                     return null;
                 }
             }
-        } else if (context.type === 'plaza') {
+        } else if (context.type === 'plaza' && layerId < 0) {
             layerId = -1;
             // Plaza has no person-authority contract. The sentinel gives
             // local-only runtimes a stable diagnostic identity, while shared
@@ -1692,7 +1752,7 @@ export class ComponentRuntimeManager {
         if (!target.id) return { delivered: false, pending: [] };
         const host = this.hosts.get(targetKey(target)) || (target.kind === 'object'
             ? this.reconcileObject(target.id)
-            : this.syncActiveSpace());
+            : this.reconcileSpace(Number(target.id)));
         if (!host || host.target.kind !== target.kind || String(host.target.id) !== target.id) {
             return { delivered: false, pending: [] };
         }
@@ -1966,6 +2026,9 @@ export class ComponentRuntimeManager {
                 const transform = transformSnapshot(object);
                 return cloneJSON({
                     id: object.id,
+                    displayLabel: typeof object.data?.displayLabel === 'string'
+                        ? object.data.displayLabel.trim().slice(0, 128)
+                        : '',
                     name: object.data?.name || '',
                     metadata: object.data?.metadata || {},
                     ...transform
@@ -2246,21 +2309,58 @@ export class ComponentRuntimeManager {
                 z: Number.isFinite(Number(object.scale?.z)) ? Number(object.scale.z) : 1
             }
         } : null;
-        if (name === 'object') {
-            if (record.host.target.kind !== 'object') return null;
-            const objectId = options?.id === null || options?.id === undefined
-                ? record.host.target.id : String(options.id);
-            const object = this.grid.modules.get('core.entities')?.api?.get?.(objectId);
-            if (!object) return null;
-            const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
-            if (activeIds instanceof Set && !activeIds.has(objectId)) return null;
-            const activeLayer = this.grid.modules.get('core.spaces')?.api?.getActiveLayer?.() ?? 0;
-            if (this.grid.modules.get('core.permissions')?.api?.can?.('entity:view', {
-                layerId: activeLayer,
-                targetOwnerId: object.data?.owner || null
-            }) !== true) return null;
+        if (name === 'object' || name === 'objectByLabel') {
+            if (name === 'object' && record.host.target.kind !== 'object') return null;
+            const spaces = this.grid.modules.get('core.spaces')?.api;
+            const activeLayer = spaces?.getActiveLayer?.() ?? 0;
+            const queryLayer = Number.isSafeInteger(Number(record.host?.layerId))
+                ? Number(record.host.layerId)
+                : Number(activeLayer);
+            const visibleIds = queryLayer === Number(activeLayer)
+                ? spaces?.getActiveEntityIds?.()
+                : spaces?.getLoadedEntityIds?.();
+            const entities = this.grid.modules.get('core.entities')?.api;
+            const canView = (object) => {
+                if (!object) return false;
+                if (visibleIds instanceof Set && !visibleIds.has(String(object.id))) return false;
+                if (spaces?.getEntityLayerId
+                    && Number(spaces.getEntityLayerId(object.id)) !== queryLayer) return false;
+                return this.grid.modules.get('core.permissions')?.api?.can?.('entity:view', {
+                    layerId: queryLayer,
+                    targetOwnerId: object.data?.owner || null
+                }) === true;
+            };
+            let object = null;
+            if (name === 'objectByLabel') {
+                const label = typeof options?.label === 'string'
+                    ? options.label.trim().slice(0, 128)
+                    : '';
+                if (!label) throw new Error('Creator object label cannot be empty');
+                const folded = label.toLocaleLowerCase();
+                const matches = Array.from(entities?.getAll?.() || []).filter((candidate) =>
+                    canView(candidate)
+                    && typeof candidate.data?.displayLabel === 'string'
+                    && candidate.data.displayLabel.trim().slice(0, 128)
+                        .toLocaleLowerCase() === folded
+                );
+                if (matches.length > 1) {
+                    const scope = queryLayer === Number(activeLayer) ? 'active' : 'layer';
+                    throw new Error(
+                        `Creator object label '${label}' is ambiguous (${matches.length} ${scope} objects)`
+                    );
+                }
+                [object] = matches;
+            } else {
+                const objectId = options?.id === null || options?.id === undefined
+                    ? record.host.target.id : String(options.id);
+                object = entities?.get?.(objectId);
+            }
+            if (!canView(object)) return null;
             return cloneJSON({
                 id: object.id,
+                displayLabel: typeof object.data?.displayLabel === 'string'
+                    ? object.data.displayLabel.trim().slice(0, 128)
+                    : '',
                 name: String(object.data?.name || ''),
                 ...transform(object)
             }, null);
@@ -2441,16 +2541,20 @@ export class ComponentRuntimeManager {
     }
 
     syncActiveObjects() {
+        return this.syncLoadedObjects();
+    }
+
+    syncLoadedObjects() {
         if (this._destroyed) return;
-        const activeIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
-        if (!(activeIds instanceof Set)) return;
+        const loadedIds = this._loadedEntityIds();
+        if (!(loadedIds instanceof Set)) return;
         for (const key of [...this.hosts.keys()]) {
-            if (key.startsWith('object:') && !activeIds.has(key.slice('object:'.length))) {
+            if (key.startsWith('object:') && !loadedIds.has(key.slice('object:'.length))) {
                 this._detachHost(key);
             }
         }
         const entities = this.grid.modules.get('core.entities');
-        for (const id of activeIds) {
+        for (const id of loadedIds) {
             const object = entities?.api?.get?.(id);
             if (object) this.attachObject(object);
         }

@@ -222,6 +222,7 @@ export function createTimerSequenceComponentDefinition() {
         description: 'Runs an ordered no-code action list after a delay, once or repeatedly.',
         category: 'Logic',
         targets: ['object', 'space'],
+        runtimeScope: 'background',
         allowMultiple: true,
         defaultProperties: {
             delay: 1,

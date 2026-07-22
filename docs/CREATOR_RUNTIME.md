@@ -51,7 +51,7 @@ contain only:
 | `commands.component` | Schema-declared property on a component attached to this host |
 | `commands.action` | A registered transient component action on this host |
 | `commands.emit` | A named message to this host |
-| `queries.object` | Permission-filtered active-object transform/name snapshot |
+| `queries.object` | Permission-filtered active-object transform/name/label snapshot and exact label lookup |
 | `queries.components` | IDs, types, versions, and enabled state on this host |
 | `queries.player` | Clone of the local player pose |
 | `queries.physics` | Tier 10 public casts and overlap queries |
@@ -107,6 +107,7 @@ grid.commands.invoke(componentId, action, args)
 grid.commands.emit(name, payload, target = null)
 
 grid.queries.object(id = self)
+grid.queries.objectByLabel(label)
 grid.queries.components()
 grid.queries.player()
 grid.queries.raycast(options)

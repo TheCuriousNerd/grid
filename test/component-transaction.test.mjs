@@ -980,6 +980,66 @@ test('object patches normalize commit payloads and rollback exact presence plus 
     });
 });
 
+test('component transactions resolve owned targets in an explicitly loaded background layer', () => {
+    const object = {
+        id: 'background-automation-object',
+        data: { owner: 'local-user', components: [] }
+    };
+    const activeIds = new Set();
+    const loadedIds = new Set([object.id]);
+    const loadedLayers = [0, 2];
+    const permissionChecks = [];
+    const spaceComponents = [];
+    const modules = new Map([
+        ['core.entities', { api: { get: (id) => id === object.id ? object : null } }],
+        ['core.spaces', {
+            manager: {},
+            api: {
+                getContext: () => ({ type: 'plaza' }),
+                getActiveLayer: () => -1,
+                getActiveEntityIds: () => new Set(activeIds),
+                getLoadedEntityIds: () => new Set(loadedIds),
+                getLoadedLayerIds: () => [...loadedLayers],
+                getEntityLayerId: () => 2,
+                getSpaceComponents: (layerId) => Number(layerId) === 2
+                    ? spaceComponents
+                    : null
+            }
+        }],
+        ['core.permissions', { api: { can(action, options) {
+            permissionChecks.push({ action, options });
+            return Number(options.layerId) === 2;
+        } } }],
+        ['core.users', { api: { getCurrentUser: () => ({ publicKey: 'local-user' }) } }]
+    ]);
+    const module = {
+        grid: { modules: { get: (id) => modules.get(id) || null } },
+        _canModifyTarget: CoreComponents._canModifyTarget
+    };
+
+    const resolvedObject = CoreComponents._resolveMutableTarget.call(module, {
+        kind: 'object', id: object.id
+    });
+    assert.equal(resolvedObject?.host, object);
+    assert.equal(permissionChecks.at(-1)?.options?.layerId, 2,
+        'background object authority is checked against its own layer');
+
+    const resolvedSpace = CoreComponents._resolveMutableTarget.call(module, {
+        kind: 'space', id: '2'
+    });
+    assert.equal(resolvedSpace?.components, spaceComponents);
+    assert.equal(permissionChecks.at(-1)?.options?.layerId, 2);
+
+    loadedIds.clear();
+    assert.equal(CoreComponents._resolveMutableTarget.call(module, {
+        kind: 'object', id: object.id
+    }), null, 'an unloaded object is never a mutable automation target');
+    loadedLayers.splice(loadedLayers.indexOf(2), 1);
+    assert.equal(CoreComponents._resolveMutableTarget.call(module, {
+        kind: 'space', id: '2'
+    }), null, 'an unloaded space is never a mutable automation target');
+});
+
 test('component revisions use the authored persistence transform', () => {
     const object = {
         id: 'animated',

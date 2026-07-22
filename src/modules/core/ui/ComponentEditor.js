@@ -41,6 +41,7 @@ const ACTION_TYPES = [
 
 export const COMPONENT_DRAG_MIME = 'application/x-grid-component';
 export const COMPONENT_TARGET_DRAG_MIME = 'application/x-grid-component-target';
+export const COMPONENT_TEMPLATE_DRAG_MIME = 'application/x-grid-component-template';
 const INVENTORY_DRAG_MIME = 'application/x-grid-inventory';
 const LOCAL_FILE_DRAG_MIME = 'application/x-grid-local-file';
 
@@ -456,6 +457,7 @@ export class ComponentEditor {
         this._onComponentChanged = null;
         this._onEntityChanged = null;
         this._onSpaceComponentsChanged = null;
+        this._onDefinitionsChanged = null;
         this._externalRenderQueued = false;
         this._statusTimer = null;
         this._draggedComponentId = null;
@@ -483,6 +485,9 @@ export class ComponentEditor {
             .ce-btn.danger { color:#fecaca; }
             .ce-btn:disabled, .ce-field input:disabled, .ce-field select:disabled, .ce-field textarea:disabled { opacity:.45;cursor:not-allowed; }
             .ce-add-panel { padding:9px;border:1px solid rgba(99,102,241,.3);border-radius:9px;background:rgba(15,23,42,.75); }
+            .ce-quick-add { position:relative; }
+            .ce-quick-results { margin-top:5px;padding:5px;border:1px solid rgba(99,102,241,.3);border-radius:8px;background:rgba(15,23,42,.96);max-height:240px;overflow:auto; }
+            .ce-quick-results[hidden] { display:none; }
             .ce-search, .ce-input, .ce-select, .ce-textarea { box-sizing:border-box;width:100%;border:1px solid rgba(255,255,255,.16);border-radius:6px;background:#111827;color:#f8fafc;padding:6px 8px;font:inherit; }
             .ce-textarea { min-height:84px;resize:vertical;line-height:1.35;white-space:pre-wrap; }
             .ce-search:focus, .ce-input:focus, .ce-select:focus, .ce-textarea:focus, .ce-color:focus { outline:2px solid rgba(129,140,248,.55);outline-offset:1px; }
@@ -606,6 +611,7 @@ export class ComponentEditor {
             .ce-action-grid { display:grid;grid-template-columns:86px 1fr;align-items:center;gap:5px 7px; }
             .ce-action-label { color:#94a3b8;font-size:10px; }
             .ce-component-target.drop-ready { outline:2px solid rgba(129,140,248,.75);outline-offset:1px; }
+            .component-editor.template-drop-ready { outline:2px solid rgba(74,222,128,.8);outline-offset:4px;border-radius:8px; }
             .ce-empty { color:#64748b;padding:10px;text-align:center;border:1px dashed rgba(255,255,255,.12);border-radius:7px; }
         `;
         document.head.appendChild(style);
@@ -644,6 +650,13 @@ export class ComponentEditor {
             };
             this.grid.modules.on?.('space:components-changed', this._onSpaceComponentsChanged);
         }
+        if (!this._onDefinitionsChanged) {
+            this._onDefinitionsChanged = () => this._queueExternalRender();
+            this.grid.modules.on?.('component:definitions-changed', this._onDefinitionsChanged);
+        }
+        this.root.addEventListener('dragover', (event) => this._handleTemplateDragOver(event));
+        this.root.addEventListener('dragleave', (event) => this._handleTemplateDragLeave(event));
+        this.root.addEventListener('drop', (event) => this._handleTemplateDrop(event));
         this.render();
         return this.root;
     }
@@ -685,6 +698,10 @@ export class ComponentEditor {
             this.grid.modules.off?.('space:components-changed', this._onSpaceComponentsChanged);
             this._onSpaceComponentsChanged = null;
         }
+        if (this._onDefinitionsChanged) {
+            this.grid.modules.off?.('component:definitions-changed', this._onDefinitionsChanged);
+            this._onDefinitionsChanged = null;
+        }
         this.root = null;
     }
 
@@ -725,6 +742,22 @@ export class ComponentEditor {
         }
     }
 
+    _componentsForTarget(target) {
+        try {
+            return asArray(this._api()?.getComponents?.(target));
+        } catch {
+            return [];
+        }
+    }
+
+    _runtimeState(component) {
+        try {
+            return this._api()?.getComponentRuntimeState?.(this.target, component.id) || null;
+        } catch {
+            return null;
+        }
+    }
+
     render() {
         if (!this.root || this._destroyed) return;
         const api = this._api();
@@ -755,15 +788,6 @@ export class ComponentEditor {
         const summary = document.createElement('span');
         summary.className = 'ce-summary';
         summary.textContent = `${components.length} component${components.length === 1 ? '' : 's'}`;
-        const add = document.createElement('button');
-        add.className = 'ce-btn primary';
-        add.type = 'button';
-        add.textContent = this.addOpen ? 'Close' : '+ Add Component';
-        add.disabled = this.readOnly;
-        add.addEventListener('click', () => {
-            this.addOpen = !this.addOpen;
-            this.render();
-        });
         const paste = document.createElement('button');
         paste.className = 'ce-btn';
         paste.type = 'button';
@@ -789,15 +813,21 @@ export class ComponentEditor {
         profiler.textContent = 'Profiler';
         profiler.title = 'Open phase, budget, and per-instance component metrics';
         profiler.addEventListener('click', () => this._api()?.openComponentProfiler?.());
+        const componentList = document.createElement('button');
+        componentList.className = 'ce-btn';
+        componentList.type = 'button';
+        componentList.textContent = 'Component List';
+        componentList.title = 'Open reusable component defaults to configure and drag into an editor';
+        componentList.addEventListener('click', () => this._api()?.openComponentList?.());
         const actions = document.createElement('div');
         actions.className = 'ce-toolbar-actions';
-        actions.append(profiler, paste, add);
+        actions.append(profiler, paste, componentList);
         toolbar.append(summary, actions);
         fragment.appendChild(toolbar);
 
         const editorError = this.inlineError || this.mutationError;
         if (editorError) fragment.appendChild(this._message('error', editorError));
-        if (this.addOpen) fragment.appendChild(this._buildAddPanel(definitions, components));
+        fragment.appendChild(this._buildQuickAdd(definitions, components));
 
         if (!components.length) {
             const empty = document.createElement('div');
@@ -835,22 +865,33 @@ export class ComponentEditor {
         return message;
     }
 
-    _buildAddPanel(definitions, components) {
+    _buildQuickAdd(definitions, components) {
         const panel = document.createElement('div');
-        panel.className = 'ce-add-panel';
+        panel.className = 'ce-quick-add';
         const search = document.createElement('input');
         search.type = 'search';
         search.className = 'ce-search';
-        search.placeholder = 'Search component types';
+        search.placeholder = 'Search and add a component…';
         search.value = this.addQuery;
+        search.disabled = this.readOnly;
+        search.setAttribute('aria-label', `Search components to add to this ${this.targetKind}`);
         search.addEventListener('keydown', (event) => event.stopPropagation());
         panel.appendChild(search);
 
         const results = document.createElement('div');
+        results.className = 'ce-quick-results';
+        results.hidden = true;
         panel.appendChild(results);
+        let resultButtons = [];
         const renderResults = () => {
             const query = search.value.trim().toLocaleLowerCase();
             this.addQuery = search.value;
+            resultButtons = [];
+            if (!query) {
+                results.replaceChildren();
+                results.hidden = true;
+                return;
+            }
             const visible = definitions.filter((definition) => !query || [
                 definition.type,
                 definition.displayName,
@@ -864,6 +905,7 @@ export class ComponentEditor {
                 groups.get(category).push(definition);
             }
             results.replaceChildren();
+            results.hidden = false;
             if (!visible.length) {
                 const empty = document.createElement('div');
                 empty.className = 'ce-empty';
@@ -909,9 +951,10 @@ export class ComponentEditor {
                             expectedRevision ? { expectedRevision } : {}
                         );
                         if (created?.id) this.expanded.add(created.id);
-                        this.addOpen = false;
+                        this.addQuery = '';
                         return created;
                     }, `Added ${definition.displayName || humanize(definition.type)}`));
+                    resultButtons.push(button);
                     row.append(copy, button);
                     group.appendChild(row);
                 }
@@ -919,8 +962,85 @@ export class ComponentEditor {
             }
         };
         search.addEventListener('input', renderResults);
+        search.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter') {
+                const first = resultButtons.find((button) => !button.disabled);
+                if (!first) return;
+                event.preventDefault();
+                first.click();
+            } else if (event.key === 'Escape') {
+                search.value = '';
+                this.addQuery = '';
+                renderResults();
+            }
+        });
         renderResults();
         return panel;
+    }
+
+    _hasTemplateDrag(dataTransfer) {
+        try {
+            return Array.from(dataTransfer?.types || []).includes(COMPONENT_TEMPLATE_DRAG_MIME);
+        } catch {
+            return false;
+        }
+    }
+
+    _handleTemplateDragOver(event) {
+        if (this.readOnly || !this._hasTemplateDrag(event.dataTransfer)) return;
+        event.preventDefault();
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'copy';
+        this.root?.classList?.add?.('template-drop-ready');
+    }
+
+    _handleTemplateDragLeave(event) {
+        if (event.relatedTarget && this.root?.contains?.(event.relatedTarget)) return;
+        this.root?.classList?.remove?.('template-drop-ready');
+    }
+
+    _handleTemplateDrop(event) {
+        if (this.readOnly || !this._hasTemplateDrag(event.dataTransfer)) return;
+        event.preventDefault();
+        event.stopPropagation();
+        this.root?.classList?.remove?.('template-drop-ready');
+
+        let payload;
+        try {
+            payload = parseComponentClipboardPayload(
+                event.dataTransfer?.getData?.(COMPONENT_TEMPLATE_DRAG_MIME)
+            );
+            const definition = this._definitions(null).find((candidate) =>
+                candidate.type === payload.component.type);
+            if (!definition) {
+                throw new Error(`Component type '${payload.component.type || 'unknown'}' is not installed`);
+            }
+            if (!definition.targets?.includes?.(this.targetKind)) {
+                throw new Error(
+                    `${definition.displayName || definition.type} cannot be attached to a ${this.targetKind}`
+                );
+            }
+            if (definition.allowMultiple === false && this._components().some((component) =>
+                component?.type === definition.type)) {
+                throw new Error(`${definition.displayName || definition.type} can only be attached once`);
+            }
+        } catch (error) {
+            this.mutationError = error?.message || 'That component cannot be added here.';
+            this.grid.modules.get('core.ui')?.api?.showNotification?.(this.mutationError, 3000);
+            this.render();
+            return;
+        }
+
+        const definition = this._definitions(null).find((candidate) =>
+            candidate.type === payload.component.type);
+        void this._mutate(async (expectedRevision) => {
+            const created = await this._api().pasteComponent(
+                this.target,
+                payload,
+                expectedRevision ? { expectedRevision } : {}
+            );
+            if (created?.id) this.expanded.add(created.id);
+            return created;
+        }, `Added ${definition?.displayName || humanize(payload.component.type)}`);
     }
 
     _buildCard(component, definition, components) {
@@ -3221,15 +3341,9 @@ export class ComponentEditor {
         componentSelect.setAttribute('aria-label', 'Referenced component');
         componentSelect.disabled = this.readOnly;
 
-        const componentsFor = (objectId) => {
-            try {
-                return asArray(this._api()?.getComponents?.(objectId
-                    ? { kind: 'object', id: objectId }
-                    : this.target));
-            } catch {
-                return [];
-            }
-        };
+        const componentsFor = (objectId) => this._componentsForTarget(objectId
+            ? { kind: 'object', id: objectId }
+            : this.target);
         const definitions = new Map(this._definitions(null)
             .map((definition) => [definition.type, definition]));
         const renderComponentOptions = () => {
@@ -3676,12 +3790,7 @@ export class ComponentEditor {
         const hasEmptyDefault = (schema.default ?? '') === '';
 
         const readOptions = () => {
-            let editorState = null;
-            try {
-                editorState = this._api()?.getComponentRuntimeState?.(this.target, component.id);
-            } catch {
-                editorState = null;
-            }
+            const editorState = this._runtimeState(component);
             const options = [];
             const seen = new Set();
             for (const entry of asArray(editorState?.[schema.runtimeOptions])) {
@@ -4607,5 +4716,158 @@ export class ComponentEditor {
             throw new Error('Clipboard access was denied. Copy a component in Grid first.');
         }
         return parseComponentClipboardPayload(text);
+    }
+}
+
+/**
+ * Schema editor for one unattached component draft.
+ *
+ * Draft edits are deliberately local: no component runtime is created and no
+ * object, space, history, or persistence boundary is touched. The Component
+ * List serializes the resulting record through the ordinary versioned
+ * component clipboard path only when the user starts a drag.
+ */
+export class ComponentDraftEditor extends ComponentEditor {
+    constructor(grid, {
+        definition,
+        component,
+        targetKind = definition?.targets?.includes?.('object') ? 'object'
+            : definition?.targets?.[0] || 'object',
+        onChange = null
+    } = {}) {
+        super(grid, {
+            target: {
+                kind: targetKind,
+                id: `component-list-draft:${String(component?.id || definition?.type || 'unknown')}`
+            },
+            targetKind
+        });
+        this.definition = definition || null;
+        this.component = cloneJSON(component, null);
+        this.onDraftChange = typeof onChange === 'function' ? onChange : null;
+    }
+
+    build() {
+        ComponentEditor.injectStyles();
+        this.root = document.createElement('div');
+        this.root.className = 'component-editor component-draft-editor';
+        this.render();
+        return this.root;
+    }
+
+    getComponent() {
+        return cloneJSON(this.component, null);
+    }
+
+    setEnabled(enabled) {
+        if (!this.component) return false;
+        this.component = { ...this.component, enabled: enabled !== false };
+        this._publishDraft();
+        return true;
+    }
+
+    render() {
+        if (!this.root || this._destroyed) return;
+        const definition = this.definition;
+        const component = this.component;
+        if (!definition || !component) {
+            this.root.replaceChildren(this._message(
+                'warning',
+                'This component definition is no longer available.'
+            ));
+            return;
+        }
+
+        const fragment = document.createDocumentFragment();
+        let validation = null;
+        try {
+            validation = this._api()?.validateComponent?.(component, this.targetKind);
+        } catch (error) {
+            validation = [{ message: error?.message || 'Draft validation failed.' }];
+        }
+        for (const message of validationMessages(validation)) {
+            fragment.appendChild(this._message(message.kind, message.text));
+        }
+
+        const visibleProperties = {
+            ...(definition.defaultProperties || {}),
+            ...(component.properties || {})
+        };
+        const entries = descriptorEntries(definition).filter(([, schema]) =>
+            fieldIsVisible(schema, visibleProperties));
+        if (!entries.length) {
+            const empty = document.createElement('div');
+            empty.className = 'ce-empty';
+            empty.textContent = 'This component has no editable default properties.';
+            fragment.appendChild(empty);
+        }
+        for (const [key, schema] of entries) {
+            fragment.appendChild(this._buildField(
+                component,
+                definition,
+                key,
+                schema,
+                [component]
+            ));
+        }
+        this.root.replaceChildren(fragment);
+    }
+
+    _components() {
+        return this.component ? [cloneJSON(this.component, this.component)] : [];
+    }
+
+    _componentsForTarget(target) {
+        if (editorTargetKey(target) === editorTargetKey(this.target)) {
+            return this.component ? [this.component] : [];
+        }
+        return super._componentsForTarget(target);
+    }
+
+    _runtimeState() {
+        return null;
+    }
+
+    _setProperty(_component, key, value) {
+        if (this._destroyed || !this.component) return;
+        this.component = {
+            ...this.component,
+            properties: {
+                ...(this.component.properties || {}),
+                [key]: cloneJSON(value, value)
+            }
+        };
+        this._publishDraft();
+        this.render();
+    }
+
+    _setProperties(_component, updates) {
+        if (this._destroyed || !this.component) return;
+        this.component = {
+            ...this.component,
+            properties: {
+                ...(this.component.properties || {}),
+                ...cloneJSON(updates, updates)
+            }
+        };
+        this._publishDraft();
+        this.render();
+    }
+
+    _previewProperty(_component, key, value, { final = false } = {}) {
+        if (this._destroyed || !this.component) return;
+        this.component = {
+            ...this.component,
+            properties: {
+                ...(this.component.properties || {}),
+                [key]: cloneJSON(value, value)
+            }
+        };
+        this._publishDraft();
+        if (final) this.render();
+    }
+
+    _publishDraft() {
+        this.onDraftChange?.(cloneJSON(this.component, null));
     }
 }

@@ -13,6 +13,8 @@ export default {
         this.api.sendDM = this.api.sendDM.bind(this);
         this.api.getThread = this.api.getThread.bind(this);
         this.api.getDirectThread = this.api.getDirectThread.bind(this);
+        this.api.listThreads = this.api.listThreads.bind(this);
+        this.api.clearThread = this.api.clearThread.bind(this);
         this.api.getMode = this.api.getMode.bind(this);
         this.api.on = this.api.on.bind(this);
         this.api.off = this.api.off.bind(this);
@@ -39,6 +41,14 @@ export default {
 
         getDirectThread(publicKey) {
             return this.manager.getThread(publicKey);
+        },
+
+        listThreads() {
+            return this.manager.listThreads();
+        },
+
+        clearThread(publicKey) {
+            return this.manager.clearThread(publicKey);
         },
 
         getMode() {

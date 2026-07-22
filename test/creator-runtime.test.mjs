@@ -135,6 +135,32 @@ test('creator worker exposes only granted cloneable ABI operations and migrates 
     assert.equal(snapshot.contentHash, 'a'.repeat(64));
 });
 
+test('creator worker exposes explicit object-label lookup under the object-query grant', async (t) => {
+    const queries = [];
+    const host = new CreatorRuntimeHost(hostOptions({
+        grants: ['queries.object', 'logs'],
+        source: `
+            grid.on('start', async () => {
+                const object = await grid.queries.objectByLabel('Main Door');
+                grid.logs.info(object.id + ':' + object.displayLabel);
+            });
+        `,
+        query: async (name, options) => {
+            queries.push({ name, options });
+            return { id: 'door-id', displayLabel: options.label };
+        }
+    }));
+    t.after(() => host.destroy());
+
+    await host.start();
+    assert.equal(await host.dispatch('start'), true);
+    assert.deepEqual(queries, [{
+        name: 'objectByLabel',
+        options: { label: 'Main Door' }
+    }]);
+    assert.equal(host.getSnapshot().logs.at(-1).message, 'door-id:Main Door');
+});
+
 test('creator realm blocks ambient network APIs and kills a rejected invocation', async (t) => {
     const host = new CreatorRuntimeHost(hostOptions({
         source: `grid.on('start', () => fetch('https://example.invalid/'));`
@@ -429,14 +455,31 @@ test('creator object queries are active-only, permission filtered, and omit arbi
         position: { x: 1, y: 2, z: 3 },
         rotation: { x: 0, y: 0, z: 0 },
         scale: { x: 1, y: 1, z: 1 },
-        data: { name: 'Visible', owner: 'owner', secret: 'must-not-leak' }
+        data: {
+            name: 'Visible',
+            displayLabel: 'Main Door',
+            owner: 'owner',
+            secret: 'must-not-leak'
+        }
     };
-    const entities = new Map([[object.id, object]]);
+    const inactiveDuplicate = {
+        ...object,
+        id: 'inactive-duplicate',
+        data: { ...object.data }
+    };
+    const entities = new Map([
+        [object.id, object],
+        [inactiveDuplicate.id, inactiveDuplicate]
+    ]);
+    const activeIds = new Set([object.id]);
     let allowed = false;
     manager.grid = { modules: { get(id) {
-        if (id === 'core.entities') return { api: { get: (key) => entities.get(key) || null } };
+        if (id === 'core.entities') return { api: {
+            get: (key) => entities.get(key) || null,
+            getAll: () => [...entities.values()]
+        } };
         if (id === 'core.spaces') return { api: {
-            getActiveEntityIds: () => new Set([object.id]), getActiveLayer: () => 4
+            getActiveEntityIds: () => new Set(activeIds), getActiveLayer: () => 4
         } };
         if (id === 'core.permissions') return { api: { can: () => allowed } };
         return null;
@@ -450,12 +493,46 @@ test('creator object queries are active-only, permission filtered, and omit arbi
     allowed = true;
     const visible = await manager.executeCreatorQuery(record, 'object', { id: object.id });
     assert.deepEqual(visible, {
-        id: 'visible', name: 'Visible',
+        id: 'visible', displayLabel: 'Main Door', name: 'Visible',
         position: { x: 1, y: 2, z: 3 },
         rotation: { x: 0, y: 0, z: 0 },
         scale: { x: 1, y: 1, z: 1 }
     });
     assert.equal(JSON.stringify(visible).includes('secret'), false);
+
+    assert.deepEqual(
+        await manager.executeCreatorQuery(record, 'objectByLabel', { label: 'main door' }),
+        visible,
+        'lookup is exact and case-insensitive within active permitted objects'
+    );
+    assert.equal(
+        await manager.executeCreatorQuery(record, 'objectByLabel', { label: 'Main' }),
+        null,
+        'label lookup does not silently use a prefix'
+    );
+    host.target = { kind: 'space', id: '4' };
+    assert.equal(
+        (await manager.executeCreatorQuery(
+            record, 'objectByLabel', { label: 'Main Door' }
+        ))?.id,
+        object.id,
+        'space-hosted creator scripts can resolve an explicitly labelled active object'
+    );
+    assert.equal(await manager.executeCreatorQuery(record, 'object', { id: object.id }), null,
+        'the ordinary object query retains its object-host boundary');
+    host.target = { kind: 'object', id: object.id };
+
+    const activeDuplicate = {
+        ...object,
+        id: 'active-duplicate',
+        data: { ...object.data }
+    };
+    entities.set(activeDuplicate.id, activeDuplicate);
+    activeIds.add(activeDuplicate.id);
+    await assert.rejects(
+        manager.executeCreatorQuery(record, 'objectByLabel', { label: 'Main Door' }),
+        /ambiguous \(2 active objects\)/
+    );
 });
 
 test('creator quotas normalize to bounded supported ranges', () => {

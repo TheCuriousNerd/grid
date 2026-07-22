@@ -106,11 +106,11 @@ Bindings are editable in **Escape menu → Keybinds**. Defaults include:
 
 | Input | Action |
 |---|---|
-| W/A/S/D, Space, Z or Left Ctrl | Move |
+| W/A/S/D, Space, Z | Move / fly up / fly down |
 | Q/E, right-drag | Rotate / look |
 | Left Shift | Sprint |
 | M / O / I / C | Space Map / Objects / Inventory / Cyberdeck |
-| F / N / H / backquote | Friends / Network / Help / Console |
+| F / P / N / H / backquote | Friends / Party / Network / Help / Console |
 | Ctrl/Cmd+Z, Ctrl/Cmd+Shift+Z | Undo / redo |
 | Ctrl/Cmd+D | Duplicate selection |
 | Shift while transforming | Snap |

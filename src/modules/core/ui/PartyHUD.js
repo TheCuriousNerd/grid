@@ -24,6 +24,15 @@ export class PartyHUD {
         this.widgetManager = widgetManager;
         this.uiApi = uiApi;
 
+        const input = this.grid.modules.get('core.input');
+        if (input?.api?.bind) {
+            input.api.bind('KeyP', 'toggleParty');
+            this._toggleHandler = (event) => {
+                if (!event?.repeat) this.toggle();
+            };
+            input.api.on('toggleParty', this._toggleHandler);
+        }
+
         if (this.party) {
             this._start();
         } else {
@@ -32,14 +41,23 @@ export class PartyHUD {
                 if (id === 'core.spaces') this._start();
             });
         }
+        this.grid.modules.on?.('module:reloaded', ({ id }) => {
+            if (id === 'core.spaces') this._start();
+        });
     }
 
     destroy() {
-        if (this.party) {
-            this.party.off('party:update', this._onPartyUpdate);
-            this.party.off('party:activity', this._onPartyUpdate);
-            this.party.off('party:invite', this._onPartyUpdate);
+        const input = this.grid.modules.get('core.input');
+        if (input?.api && this._toggleHandler) {
+            input.api.off('toggleParty', this._toggleHandler);
+            this._toggleHandler = null;
         }
+        if (this._partySource) {
+            for (const event of this._partyEvents || []) {
+                this._partySource.off(event, this._onPartyUpdate);
+            }
+        }
+        this._partySource = null;
         document.getElementById('party-hud-styles')?.remove();
         this.widgetManager?.unregisterKind(PARTY_WIDGET_KIND);
         this.widget = null;
@@ -59,20 +77,31 @@ export class PartyHUD {
     }
 
     _start() {
-        if (this.widget || !this.party || !this.widgetManager) return;
-        this._createUI();
+        if (!this.party || !this.widgetManager) return;
+        if (!this.widget) this._createUI();
         this._attachListeners();
         this._render(this.party.getParty());
     }
 
     _attachListeners() {
-        this.party.on('party:update', this._onPartyUpdate);
-        this.party.on('party:activity', this._onPartyUpdate);
-        this.party.on('party:invite', this._onPartyUpdate);
+        this._partyEvents = [
+            'party:created', 'party:joined', 'party:left', 'party:update',
+            'party:activity', 'party:invite'
+        ];
+        if (this._partySource === this.party) return;
+        if (this._partySource) {
+            for (const event of this._partyEvents) {
+                this._partySource.off(event, this._onPartyUpdate);
+            }
+        }
+        this._partySource = this.party;
+        for (const event of this._partyEvents) {
+            this._partySource.on(event, this._onPartyUpdate);
+        }
     }
 
-    _onPartyUpdate(party) {
-        this._render(party || this.party.getParty());
+    _onPartyUpdate() {
+        this._render(this.party?.getParty?.() || null);
     }
 
     _createUI() {

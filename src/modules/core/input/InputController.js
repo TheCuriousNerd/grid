@@ -82,7 +82,6 @@ export class InputController {
         this.bind('KeyA', 'left');
         this.bind('KeyD', 'right');
         this.bind('Space', 'up');
-        this.bind('ControlLeft', 'down');
         this.bind('KeyZ', 'down');
         this.bind('ShiftLeft', 'sprint');
         this.bind('KeyQ', 'rotateLeft');

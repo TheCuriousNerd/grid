@@ -41,6 +41,7 @@ const GRID_INTERNAL_DRAG_TYPES = Object.freeze([
     'application/x-grid-world-save',
     'application/x-grid-module',
     'application/x-grid-component',
+    'application/x-grid-component-template',
     'application/x-grid-object-hierarchy'
 ]);
 
@@ -313,7 +314,10 @@ export class FileManager {
         // OS file drop zone.
         this._dropHandlers = {
             dragover: (e) => {
-                if (isGridInternalDrag(e)) return;
+                if (isGridInternalDrag(e)) {
+                    this._hideDropZone();
+                    return;
+                }
                 e.preventDefault();
                 e.dataTransfer.dropEffect = 'copy';
                 this._showDropZone(e);
@@ -325,11 +329,18 @@ export class FileManager {
                 }
             },
             drop: async (e) => {
-                if (isGridInternalDrag(e)) return;
+                if (isGridInternalDrag(e)) {
+                    this._hideDropZone();
+                    return;
+                }
                 e.preventDefault();
                 this._hideDropZone();
                 await this._handleDrop(e);
-            }
+            },
+            // A nested Grid drop target may stop propagation after accepting
+            // the payload. Dragend still reaches the document and guarantees
+            // a stale OS-file overlay cannot intercept the next interaction.
+            dragend: () => this._hideDropZone()
         };
 
         for (const [event, handler] of Object.entries(this._dropHandlers)) {

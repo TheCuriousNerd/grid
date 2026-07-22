@@ -1,283 +1,758 @@
-export class ChatPanel {
-    // Live lookup (never cached): survives a core.network hot reload.
-    get chat() {
-        const network = this.grid.modules.get('core.network');
-        if (!network?.chat) return null;
-        return network.chat.getPublicAPI ? network.chat.getPublicAPI() : network.chat;
+import { getLayerChatRoomId } from '../network/RoomChatManager.js';
+
+const CHAT_WINDOW_KIND = 'chat';
+const CHAT_STATE_KEY = 'chatWindow:v1';
+const MAX_TABS = 32;
+
+function cleanLabel(value, fallback = 'Chat') {
+    return String(value || fallback).trim().slice(0, 80) || fallback;
+}
+
+export function normalizeChatTab(value) {
+    if (!value || typeof value !== 'object') return null;
+    const type = value.type === 'whisper' ? 'dm' : value.type;
+    if (type === 'layer') {
+        const roomId = String(value.roomId || '').trim().slice(0, 220);
+        if (!roomId) return null;
+        return {
+            id: `layer:${roomId}`,
+            type,
+            roomId,
+            title: cleanLabel(value.title, 'Layer'),
+            draft: String(value.draft || '').slice(0, 8000)
+        };
     }
+    if (type === 'party') {
+        const partyId = String(value.partyId || '').trim().slice(0, 120);
+        if (!partyId) return null;
+        return {
+            id: `party:${partyId}`,
+            type,
+            partyId,
+            title: cleanLabel(value.title, 'Party'),
+            draft: String(value.draft || '').slice(0, 8000)
+        };
+    }
+    if (type === 'dm') {
+        const publicKey = String(value.publicKey || value.target || '').trim().slice(0, 256);
+        if (!publicKey) return null;
+        return {
+            id: `dm:${publicKey}`,
+            type,
+            publicKey,
+            title: cleanLabel(value.title, 'Direct message'),
+            draft: String(value.draft || '').slice(0, 8000)
+        };
+    }
+    return null;
+}
+
+export class ChatPanel {
+    get ui() { return this.grid.modules.get('core.ui'); }
+    get windowManager() { return this.ui?.windowManager; }
+    get storage() { return this.grid.modules.get('core.storage'); }
+    get users() { return this.grid.modules.get('core.users'); }
+    get spaces() { return this.grid.modules.get('core.spaces'); }
+    get party() { return this.spaces?.party; }
+    get network() { return this.grid.modules.get('core.network'); }
+    get roomChat() { return this.network?.api?.chat || null; }
+    get directChat() { return this.grid.modules.get('core.chat')?.api || null; }
+    get presence() { return this.grid.modules.get('core.presence'); }
 
     constructor(grid) {
         this.grid = grid;
-        this.container = null;
-        this.messageList = null;
-        this.input = null;
-        this.roomSelect = null;
         this.toggleButton = null;
-        this.expanded = false;
-        this.unreadCount = 0;
-        // When null the panel follows the active space/layer room;
-        // set when the user picks a room from the dropdown
-        this.selectedRoomId = null;
+        this.tabs = [];
+        this.activeTabId = null;
+        this.unread = new Map();
+        this.views = new Set();
+        this._sources = new Set();
+
+        this._onRoomUpdate = (detail = {}) => this._handleRoomUpdate(detail);
+        this._onDirectMessage = (detail = {}) => this._handleDirectMessage(detail);
+        this._onPartyMessage = (detail = {}) => this._handlePartyMessage(detail);
+        this._onPartyState = () => {
+            this._refreshPartyTabTitle();
+            this._renderAll();
+        };
+        this._onConnection = () => this._renderAll();
     }
 
-    async init() {
-        await this._waitForChatManager();
-        if (!this.chat) return;
-
+    init() {
         this._injectStyles();
+        this._loadState();
+        this._registerWindowKind();
         this._buildToggle();
-        this._buildPanel();
-        this._bindEvents();
-        this.render();
-    }
+        this._installApi();
+        this._bindForeignSources();
 
-    async _waitForChatManager() {
-        // UI loads before network, so wait until chat is available
-        for (let i = 0; i < 30; i++) {
-            if (this._destroyed) return;
-            if (this.chat) return;
-            await new Promise(res => setTimeout(res, 100));
+        const refreshLayers = () => {
+            this._refreshLayerTabTitles();
+            this._ensureDefaultTab();
+            this._renderAll();
+        };
+        for (const event of [
+            'layer:changed', 'layer:created', 'layer:deleted', 'layer:renamed',
+            'context:changed', 'layer:runtime-loaded', 'layer:runtime-released',
+            'layer:runtime-backgrounded'
+        ]) {
+            this.grid.modules.on(event, refreshLayers);
         }
-        console.error('[ChatPanel] Failed to find chat manager after waiting');
+        this.grid.modules.on('module:loaded', ({ id }) => {
+            if (!['core.network', 'core.chat', 'core.spaces', 'core.presence'].includes(id)) return;
+            this._bindForeignSources();
+            refreshLayers();
+        });
+        this.grid.modules.on('module:reloaded', ({ id }) => {
+            if (!['core.network', 'core.chat', 'core.spaces', 'core.presence'].includes(id)) return;
+            this._bindForeignSources();
+            refreshLayers();
+        });
+
+        this._ensureDefaultTab();
+        this._syncToggle();
     }
 
     destroy() {
-        this._destroyed = true; // stops the _waitForChatManager poll
-        if (this._onRoomUpdate) {
-            this.chat?.off?.('room-update', this._onRoomUpdate);
-            this._onRoomUpdate = null;
+        this._persistState();
+        this.roomChat?.off?.('room-update', this._onRoomUpdate);
+        this.directChat?.off?.('message', this._onDirectMessage);
+        for (const event of ['party:message', 'party:created', 'party:joined', 'party:left', 'party:update']) {
+            this.party?.off?.(event, event === 'party:message' ? this._onPartyMessage : this._onPartyState);
         }
+        for (const event of ['status-changed', 'connected']) {
+            this.network?.api?.off?.(event, this._onConnection);
+        }
+        if (this.ui?.api?.openChat === this._openChatApi) delete this.ui.api.openChat;
+        this._disposeKind?.();
+        this._disposeKind = null;
         this.toggleButton?.remove();
-        this.container?.remove();
         this.toggleButton = null;
-        this.container = null;
+        this.views.clear();
         document.getElementById('chat-panel-styles')?.remove();
+    }
+
+    _installApi() {
+        this._openChatApi = (target = null) => this.open(target);
+        if (this.ui?.api) this.ui.api.openChat = this._openChatApi;
+    }
+
+    _registerWindowKind() {
+        if (!this.windowManager || this._registeredWindowManager === this.windowManager) return;
+        this._disposeKind?.();
+        this._registeredWindowManager = this.windowManager;
+        this._disposeKind = this.windowManager.registerKind(
+            CHAT_WINDOW_KIND,
+            (params, context) => this._buildWindowOptions(params, context)
+        );
     }
 
     _buildToggle() {
         this.toggleButton = document.createElement('button');
+        this.toggleButton.type = 'button';
         this.toggleButton.className = 'chat-toggle';
-        this.toggleButton.innerHTML = `💬<span class="chat-unread" style="display:none;"></span>`;
-        this.toggleButton.onclick = () => this.toggle(true);
-
-        const ui = this.grid.modules.get('core.ui');
-        ui?.api?.addElement?.(this.toggleButton);
+        this.toggleButton.title = 'Open chat';
+        this.toggleButton.setAttribute('aria-label', 'Open chat');
+        this.toggleButton.innerHTML = '💬<span class="chat-unread" hidden></span>';
+        this.toggleButton.addEventListener('click', () => this.open());
+        // ChatPanel is created while core.ui is still inside onLoad, before
+        // its public API functions are rebound to the module definition.
+        // UIManager itself is already initialized at this point.
+        this.ui?.manager?.addElement?.(this.toggleButton);
     }
 
-    _buildPanel() {
-        this.container = document.createElement('div');
-        this.container.className = 'chat-panel';
-        this.container.style.display = 'none';
-
-        this.container.innerHTML = `
-            <div class="chat-header">
-                <div class="chat-header-left">
-                    <span class="chat-status-dot" id="chat-status-dot"></span>
-                    <select class="chat-room-select" id="chat-room-select" title="Switch room"></select>
-                </div>
-                <div class="chat-header-actions">
-                    <button class="chat-clear" id="chat-clear" title="Clear chat">🗑</button>
-                    <button class="chat-minimize" id="chat-minimize" title="Minimize">—</button>
-                </div>
-            </div>
-            <div class="chat-messages" id="chat-messages"></div>
-            <div class="chat-footer">
-                <input id="chat-input" class="chat-input" type="text" placeholder="Message..." maxlength="1000" />
-                <button class="chat-send" id="chat-send-btn">Send</button>
-            </div>
-        `;
-
-        this.messageList = this.container.querySelector('#chat-messages');
-        this.input = this.container.querySelector('#chat-input');
-        this.roomSelect = this.container.querySelector('#chat-room-select');
-
-        this.container.querySelector('#chat-send-btn').onclick = () => this._handleSend();
-        this.container.querySelector('#chat-minimize').onclick = () => this.toggle(false);
-        this.container.querySelector('#chat-clear').onclick = () => this._handleClear();
-        this.roomSelect.onchange = () => {
-            this.selectedRoomId = this.roomSelect.value;
-            this.render();
-        };
-        this.input.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') {
-                e.preventDefault();
-                this._handleSend();
-            }
-        });
-
-        const ui = this.grid.modules.get('core.ui');
-        ui?.api?.addElement?.(this.container);
-    }
-
-    _bindEvents() {
-        // Kept so destroy() can unhook it from the chat emitter (which
-        // outlives this panel across ui reloads via listener carry-over).
-        this._onRoomUpdate = ({ message, remote } = {}) => {
-            if (!this.expanded && remote) {
-                this.unreadCount++;
-                this._updateUnread();
-            }
-            this.render();
-        };
-        this.chat.on('room-update', this._onRoomUpdate);
-
-        // Chat room follows the active layer unless the user picked one manually
-        this.grid.modules.on('layer:changed', () => {
-            this.selectedRoomId = null;
-            this.render();
-        });
-        this.grid.modules.on('context:changed', () => {
-            this.selectedRoomId = null;
-            this.render();
-        });
-
-        // Keep the room dropdown in sync with the layer set
-        this.grid.modules.on('layer:created', () => this.render());
-        this.grid.modules.on('layer:deleted', () => this.render());
-        this.grid.modules.on('layer:renamed', () => this.render());
-    }
-
-    toggle(expand) {
-        this.expanded = expand;
-        this.container.style.display = expand ? 'flex' : 'none';
-        this.toggleButton.style.display = expand ? 'none' : 'grid';
-
-        if (expand) {
-            this.unreadCount = 0;
-            this._updateUnread();
-            this.render();
-            this.input.focus();
+    _bindForeignSources() {
+        // These emitters are manager-owned rather than ModuleContext-owned.
+        // Re-adding a Set-backed handler is harmless and reconnects us after a
+        // dependency reload whose API object itself was reused.
+        this.roomChat?.on?.('room-update', this._onRoomUpdate);
+        this.directChat?.on?.('message', this._onDirectMessage);
+        this.party?.on?.('party:message', this._onPartyMessage);
+        for (const event of ['party:created', 'party:joined', 'party:left', 'party:update']) {
+            this.party?.on?.(event, this._onPartyState);
+        }
+        for (const event of ['status-changed', 'connected']) {
+            this.network?.api?.on?.(event, this._onConnection);
         }
     }
 
-    _updateUnread() {
-        const badge = this.toggleButton.querySelector('.chat-unread');
-        if (this.unreadCount > 0) {
-            badge.textContent = this.unreadCount > 99 ? '99+' : String(this.unreadCount);
-            badge.style.display = 'grid';
+    _loadState() {
+        const saved = this.storage?.api?.get?.(CHAT_STATE_KEY, null);
+        if (!saved || saved.version !== 1 || !Array.isArray(saved.tabs)) return;
+        const seen = new Set();
+        for (const raw of saved.tabs.slice(0, MAX_TABS)) {
+            const tab = normalizeChatTab(raw);
+            if (!tab || seen.has(tab.id)) continue;
+            seen.add(tab.id);
+            this.tabs.push(tab);
+        }
+        this.activeTabId = this.tabs.some((tab) => tab.id === saved.activeTabId)
+            ? saved.activeTabId
+            : this.tabs[0]?.id || null;
+    }
+
+    _persistState() {
+        this.storage?.api?.set?.(CHAT_STATE_KEY, {
+            version: 1,
+            tabs: this.tabs.slice(0, MAX_TABS).map((tab) => ({ ...tab })),
+            activeTabId: this.activeTabId
+        });
+    }
+
+    _findWindow() {
+        for (const win of this.windowManager?.windows || []) {
+            if (win.kind === CHAT_WINDOW_KIND) return win;
+        }
+        return null;
+    }
+
+    open(target = null) {
+        this._registerWindowKind();
+        if (target) this._openTab(target, { activate: true });
+        this._ensureDefaultTab();
+        const existing = this._findWindow();
+        if (existing) {
+            existing.activate();
+            this._focusComposer();
+            this._syncToggle();
+            return existing;
+        }
+        if (!this.windowManager) return null;
+
+        const owner = this.users?.api?.getCurrentUser?.()?.publicKey || null;
+        const options = this._buildWindowOptions({ owner });
+        if (!options) return null;
+        const win = this.windowManager.create({
+            ...options,
+            x: Math.max(20, window.innerWidth - options.width - 28),
+            y: Math.max(20, window.innerHeight - options.height - 28),
+            kind: CHAT_WINDOW_KIND,
+            params: { owner },
+            // Chat history and recipients are personal UI state. A private
+            // anchor stores reconstruction data only in the owner's profile.
+            privatePlacement: true
+        });
+        this._syncToggle();
+        this._focusComposer();
+        return win;
+    }
+
+    openDM(publicKey, title = null) {
+        return this.open({ type: 'dm', publicKey, title });
+    }
+
+    _buildWindowOptions(params = {}, context = null) {
+        const ownKey = this.users?.api?.getCurrentUser?.()?.publicKey || null;
+        if (context?.adopting) {
+            if (!ownKey || context.entity?.data?.owner !== ownKey) return null;
+            const existing = this._findWindow();
+            if (existing && existing.entityId !== context.entity?.id) return null;
+        }
+        if (params.owner && params.owner !== ownKey) return null;
+
+        const root = this._buildContent();
+        return {
+            title: 'Chat',
+            content: root,
+            width: 560,
+            height: 440,
+            minWidth: 360,
+            minHeight: 260,
+            onDispose: () => {
+                this.views.delete(root);
+                this._persistState();
+                queueMicrotask(() => this._syncToggle());
+            }
+        };
+    }
+
+    _buildContent() {
+        const root = document.createElement('div');
+        root.className = 'chat-window-root';
+
+        const top = document.createElement('div');
+        top.className = 'chat-window-top';
+        const status = document.createElement('span');
+        status.className = 'chat-status-dot';
+        status.title = 'Network status';
+        const tabs = document.createElement('div');
+        tabs.className = 'chat-tabs';
+        tabs.setAttribute('role', 'tablist');
+        tabs.setAttribute('aria-label', 'Chat tabs');
+        const add = document.createElement('button');
+        add.type = 'button';
+        add.className = 'chat-tab-add';
+        add.textContent = '+';
+        add.title = 'Open chat tab';
+        add.setAttribute('aria-label', 'Open chat tab');
+        const clear = document.createElement('button');
+        clear.type = 'button';
+        clear.className = 'chat-clear';
+        clear.textContent = '🗑';
+        clear.title = 'Clear this local chat history';
+        clear.setAttribute('aria-label', 'Clear this local chat history');
+        top.append(status, tabs, add, clear);
+
+        const picker = document.createElement('div');
+        picker.className = 'chat-picker';
+        picker.hidden = true;
+        const messages = document.createElement('div');
+        messages.className = 'chat-messages';
+        messages.setAttribute('role', 'log');
+        messages.setAttribute('aria-live', 'polite');
+
+        const footer = document.createElement('div');
+        footer.className = 'chat-footer';
+        const input = document.createElement('input');
+        input.type = 'text';
+        input.className = 'chat-input';
+        input.maxLength = 8000;
+        input.autocomplete = 'off';
+        input.placeholder = 'Message…';
+        input.setAttribute('aria-label', 'Chat message');
+        const send = document.createElement('button');
+        send.type = 'button';
+        send.className = 'chat-send';
+        send.textContent = 'Send';
+        footer.append(input, send);
+        root.append(top, picker, messages, footer);
+        root._els = { status, tabs, add, clear, picker, messages, input, send };
+
+        add.addEventListener('click', () => {
+            picker.hidden = !picker.hidden;
+            if (!picker.hidden) this._renderPicker(root);
+        });
+        clear.addEventListener('click', () => this._clearActive());
+        send.addEventListener('click', () => void this._sendActive());
+        input.addEventListener('input', () => {
+            const tab = this._activeTab();
+            if (!tab) return;
+            tab.draft = input.value;
+            this._persistState();
+        });
+        input.addEventListener('keydown', (event) => {
+            if (event.key === 'Enter' && !event.isComposing) {
+                event.preventDefault();
+                void this._sendActive();
+            }
+        });
+        root.addEventListener('keydown', (event) => {
+            if (event.key === 'Escape' && !picker.hidden) {
+                event.preventDefault();
+                picker.hidden = true;
+            }
+        });
+        root.addEventListener('pointerdown', (event) => {
+            if (!picker.hidden && !picker.contains(event.target) && event.target !== add) picker.hidden = true;
+        });
+
+        this.views.add(root);
+        this._renderView(root, { scroll: true });
+        return root;
+    }
+
+    _activeTab() {
+        return this.tabs.find((tab) => tab.id === this.activeTabId) || this.tabs[0] || null;
+    }
+
+    _openTab(value, { activate = true } = {}) {
+        let tab = normalizeChatTab(value);
+        if (!tab && typeof value === 'string') {
+            tab = normalizeChatTab({ type: 'dm', publicKey: value, title: this._userName(value) });
+        }
+        if (!tab) return null;
+        const existing = this.tabs.find((candidate) => candidate.id === tab.id);
+        if (existing) {
+            if (tab.title) existing.title = tab.title;
+            tab = existing;
         } else {
-            badge.style.display = 'none';
+            if (this.tabs.length >= MAX_TABS) {
+                this.ui?.api?.showNotification?.(`Chat supports up to ${MAX_TABS} tabs`, 2500);
+                return null;
+            }
+            this.tabs.push(tab);
+        }
+        if (activate) {
+            this.activeTabId = tab.id;
+            this.unread.delete(tab.id);
+        }
+        this._persistState();
+        this._renderAll({ focus: activate, scroll: true });
+        return tab;
+    }
+
+    _closeTab(tabId) {
+        const index = this.tabs.findIndex((tab) => tab.id === tabId);
+        if (index < 0) return;
+        this.tabs.splice(index, 1);
+        this.unread.delete(tabId);
+        if (this.activeTabId === tabId) {
+            this.activeTabId = this.tabs[Math.min(index, this.tabs.length - 1)]?.id || null;
+        }
+        this._ensureDefaultTab();
+        this._persistState();
+        this._renderAll({ focus: true, scroll: true });
+    }
+
+    _switchTab(tabId) {
+        const next = this.tabs.find((tab) => tab.id === tabId);
+        if (!next) return;
+        const active = this._activeTab();
+        for (const root of this.views) {
+            if (active && root._els?.input) active.draft = root._els.input.value;
+        }
+        this.activeTabId = tabId;
+        this.unread.delete(tabId);
+        this._persistState();
+        this._renderAll({ focus: true, scroll: true });
+    }
+
+    _ensureDefaultTab() {
+        if (this.tabs.length) {
+            if (!this._activeTab()) this.activeTabId = this.tabs[0].id;
+            return;
+        }
+        const descriptor = this._currentLayerDescriptor();
+        if (descriptor) this._openTab(descriptor, { activate: true });
+    }
+
+    _currentLayerDescriptor() {
+        const context = this.spaces?.api?.getContext?.();
+        if (!context) return null;
+        if (context.type === 'plaza') {
+            return { type: 'layer', roomId: getLayerChatRoomId(null, -1), title: 'Plaza' };
+        }
+        const layerId = context.targetLayer ?? this.spaces?.api?.getActiveLayer?.() ?? 0;
+        const owner = context.owner || this.users?.api?.getCurrentUser?.()?.publicKey;
+        if (!owner) return null;
+        const info = context.type === 'personal' ? this.spaces?.api?.getLayerInfo?.(layerId) : null;
+        const ownerName = context.type === 'visiting' ? this._userName(owner) : null;
+        return {
+            type: 'layer',
+            roomId: getLayerChatRoomId(owner, layerId),
+            title: context.type === 'visiting'
+                ? `${ownerName}'s Layer ${layerId}`
+                : (info?.name || `Layer ${layerId}`)
+        };
+    }
+
+    _availableChannels() {
+        const channels = [{
+            type: 'layer',
+            roomId: getLayerChatRoomId(null, -1),
+            title: 'Plaza'
+        }];
+        const ownKey = this.users?.api?.getCurrentUser?.()?.publicKey;
+        for (const layer of this.spaces?.api?.listLayers?.() || []) {
+            if (!ownKey || layer.loaded === false) continue;
+            channels.push({
+                type: 'layer',
+                roomId: getLayerChatRoomId(ownKey, layer.id),
+                title: layer.name || `Layer ${layer.id}`
+            });
+        }
+        const current = this._currentLayerDescriptor();
+        if (current && !channels.some((channel) => channel.roomId === current.roomId)) channels.push(current);
+
+        const party = this.party?.getParty?.();
+        if (party?.id) channels.push({ type: 'party', partyId: party.id, title: 'Party' });
+
+        const dmKeys = new Set();
+        for (const thread of this.directChat?.listThreads?.() || []) dmKeys.add(thread.publicKey);
+        for (const friend of this.users?.api?.getFriends?.() || []) if (friend?.publicKey) dmKeys.add(friend.publicKey);
+        for (const peer of this.network?.api?.getPeers?.() || []) if (peer?.publicKey) dmKeys.add(peer.publicKey);
+        for (const publicKey of dmKeys) {
+            channels.push({ type: 'dm', publicKey, title: this._userName(publicKey) });
+        }
+        return channels;
+    }
+
+    _refreshLayerTabTitles() {
+        const available = this._availableChannels().filter((channel) => channel.type === 'layer');
+        for (const tab of this.tabs) {
+            if (tab.type !== 'layer') continue;
+            const match = available.find((channel) => channel.roomId === tab.roomId);
+            if (match) tab.title = match.title;
+        }
+        this._persistState();
+    }
+
+    _refreshPartyTabTitle() {
+        const activeParty = this.party?.getParty?.();
+        for (const tab of this.tabs) {
+            if (tab.type === 'party' && tab.partyId === activeParty?.id) tab.title = 'Party';
         }
     }
 
-    _activeRoomId() {
-        return this.selectedRoomId || this.chat.getActiveRoomId();
+    _userName(publicKey) {
+        const presence = this.presence?.api?.getPresence?.(publicKey);
+        if (presence?.name) return presence.name;
+        const friend = (this.users?.api?.getFriends?.() || [])
+            .find((candidate) => candidate.publicKey === publicKey);
+        const peer = this.network?.api?.getPeerByPublicKey?.(publicKey);
+        return friend?.alias || peer?.name || `${String(publicKey || '').slice(0, 8)}…`;
     }
 
-    render() {
-        if (!this.chat || !this.container || !this.expanded) return;
-
-        const roomId = this._activeRoomId();
-        const room = this.chat.getRoomState(roomId);
-
-        this._renderRoomOptions(roomId);
-        const isConnected = this.grid.modules.get('core.network')?.api?.getConnectionStatus?.() === 'connected';
-        this.container.querySelector('#chat-status-dot').classList.toggle('connected', isConnected);
-
-        this._renderMessages(room.messages || []);
+    _handleRoomUpdate({ roomId, remote = false } = {}) {
+        const tab = this.tabs.find((candidate) => candidate.type === 'layer' && candidate.roomId === roomId);
+        if (tab && remote) this._markUnread(tab.id);
+        this._renderAll({ scroll: true });
     }
 
-    // Rooms the user can chat in: the public Plaza, their own layers, and
-    // the visiting room while in someone else's layer
-    _getRoomOptions() {
-        const spaces = this.grid.modules.get('core.spaces');
-
-        // Plaza lives on layer -1 (see SpaceManager), so its room id is 'layer--1'
-        const options = [{ id: 'layer--1', label: 'Plaza' }];
-
-        const layers = spaces?.api?.listLayers?.() || [];
-        for (const layer of layers) {
-            options.push({ id: `layer-${layer.id}`, label: layer.name || `Layer ${layer.id}` });
+    _handleDirectMessage({ publicKey, message, cleared = false } = {}) {
+        if (!publicKey) return;
+        let tab = this.tabs.find((candidate) => candidate.type === 'dm' && candidate.publicKey === publicKey);
+        if (!tab && message?.direction === 'in') {
+            tab = this._openTab({ type: 'dm', publicKey, title: this._userName(publicKey) }, { activate: false });
         }
-
-        const ctx = spaces?.api?.getContext?.();
-        if (ctx?.type === 'visiting') {
-            const presence = this.grid.modules.get('core.presence');
-            const ownerName = presence?.api?.getPresence?.(ctx.owner)?.name
-                || (ctx.owner ? `${ctx.owner.slice(0, 8)}...` : 'Unknown');
-            options.push({ id: this.chat.getActiveRoomId(), label: `Visiting ${ownerName}` });
-        }
-
-        return options;
+        if (tab && message?.direction === 'in') this._markUnread(tab.id);
+        if (tab || cleared) this._renderAll({ scroll: true });
     }
 
-    _renderRoomOptions(activeId) {
-        const options = this._getRoomOptions();
-        if (!options.some(o => o.id === activeId)) {
-            options.push({ id: activeId, label: activeId });
+    _handlePartyMessage({ partyId, message } = {}) {
+        if (!partyId) return;
+        let tab = this.tabs.find((candidate) => candidate.type === 'party' && candidate.partyId === partyId);
+        if (!tab && message?.direction === 'in') {
+            tab = this._openTab({ type: 'party', partyId, title: 'Party' }, { activate: false });
         }
+        if (tab && message?.direction === 'in') this._markUnread(tab.id);
+        this._renderAll({ scroll: true });
+    }
 
-        // Only rebuild when the room list changes so an open dropdown isn't closed
-        const current = Array.from(this.roomSelect.options).map(o => `${o.value}|${o.textContent}`);
-        const next = options.map(o => `${o.id}|${o.label}`);
-        if (current.length !== next.length || current.some((v, i) => v !== next[i])) {
-            this.roomSelect.innerHTML = '';
-            for (const { id, label } of options) {
-                const opt = document.createElement('option');
-                opt.value = id;
-                opt.textContent = label;
-                this.roomSelect.appendChild(opt);
+    _markUnread(tabId) {
+        const win = this._findWindow();
+        if (tabId === this.activeTabId && win && !win.minimized) return;
+        this.unread.set(tabId, (this.unread.get(tabId) || 0) + 1);
+        this._syncToggle();
+    }
+
+    _messagesFor(tab) {
+        if (!tab) return [];
+        if (tab.type === 'layer') {
+            return (this.roomChat?.getRoomState?.(tab.roomId)?.messages || []).map((message) => {
+                const meta = this.roomChat?.getMessageMeta?.(message) || {};
+                return {
+                    id: message.id,
+                    text: message.text,
+                    timestamp: message.createdAt,
+                    name: meta.name || 'Unknown',
+                    color: meta.color,
+                    verified: message.authentication?.verified === true,
+                    status: message.status
+                };
+            });
+        }
+        if (tab.type === 'party') {
+            return (this.party?.getPartyMessages?.(tab.partyId) || []).map((message) => ({
+                id: message.id,
+                text: message.text,
+                timestamp: message.timestamp,
+                name: message.direction === 'out' ? 'You' : this._userName(message.from),
+                verified: message.verified === true
+            }));
+        }
+        return (this.directChat?.getThread?.(tab.publicKey) || []).map((message) => ({
+            id: message.id,
+            text: message.text,
+            timestamp: message.timestamp,
+            name: message.direction === 'out' ? 'You' : this._userName(tab.publicKey),
+            verified: message.verified === true
+        }));
+    }
+
+    _renderAll(options = {}) {
+        for (const root of [...this.views]) {
+            if (!root.isConnected) {
+                this.views.delete(root);
+                continue;
+            }
+            this._renderView(root, options);
+        }
+        this._syncToggle();
+    }
+
+    _renderView(root, { focus = false, scroll = false } = {}) {
+        if (!root?._els) return;
+        const { status, tabs, messages, input, send, clear } = root._els;
+        const connected = this.network?.api?.getConnectionStatus?.() === 'connected';
+        status.classList.toggle('connected', connected);
+
+        tabs.innerHTML = '';
+        this.tabs.forEach((tab, index) => {
+            const wrap = document.createElement('div');
+            wrap.className = `chat-tab${tab.id === this.activeTabId ? ' active' : ''}`;
+            const button = document.createElement('button');
+            button.type = 'button';
+            button.className = 'chat-tab-button';
+            button.setAttribute('role', 'tab');
+            button.setAttribute('aria-selected', String(tab.id === this.activeTabId));
+            button.tabIndex = tab.id === this.activeTabId ? 0 : -1;
+            button.textContent = tab.title;
+            const unread = this.unread.get(tab.id) || 0;
+            if (unread) {
+                const badge = document.createElement('span');
+                badge.className = 'chat-tab-unread';
+                badge.textContent = unread > 99 ? '99+' : String(unread);
+                button.appendChild(badge);
+            }
+            button.addEventListener('click', () => this._switchTab(tab.id));
+            button.addEventListener('keydown', (event) => {
+                if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+                event.preventDefault();
+                let target = index;
+                if (event.key === 'ArrowLeft') target = (index - 1 + this.tabs.length) % this.tabs.length;
+                if (event.key === 'ArrowRight') target = (index + 1) % this.tabs.length;
+                if (event.key === 'Home') target = 0;
+                if (event.key === 'End') target = this.tabs.length - 1;
+                this._switchTab(this.tabs[target].id);
+                root._els.tabs.querySelectorAll('[role="tab"]')[target]?.focus();
+            });
+            const close = document.createElement('button');
+            close.type = 'button';
+            close.className = 'chat-tab-close';
+            close.textContent = '×';
+            close.title = `Close ${tab.title}`;
+            close.setAttribute('aria-label', close.title);
+            close.addEventListener('click', (event) => {
+                event.stopPropagation();
+                this._closeTab(tab.id);
+            });
+            wrap.append(button, close);
+            tabs.appendChild(wrap);
+        });
+
+        const active = this._activeTab();
+        input.value = active?.draft || '';
+        const unavailable = active?.type === 'party' && this.party?.getParty?.()?.id !== active.partyId;
+        input.disabled = !active || unavailable;
+        send.disabled = !active || unavailable;
+        clear.disabled = !active;
+        input.placeholder = unavailable ? 'This party is no longer active' : 'Message…';
+
+        messages.innerHTML = '';
+        const visible = this._messagesFor(active)
+            .filter((message) => message.status !== 'deleted')
+            .sort((a, b) => (a.timestamp || 0) - (b.timestamp || 0))
+            .slice(-200);
+        if (!visible.length) {
+            const empty = document.createElement('div');
+            empty.className = 'chat-empty';
+            empty.textContent = unavailable ? 'This party chat is read-only.' : 'No messages yet.';
+            messages.appendChild(empty);
+        } else {
+            for (const message of visible) messages.appendChild(this._renderMessage(message));
+        }
+        if (scroll) messages.scrollTop = messages.scrollHeight;
+        if (focus && !input.disabled) queueMicrotask(() => input.focus());
+    }
+
+    _renderMessage(message) {
+        const item = document.createElement('div');
+        item.className = 'chat-message';
+        const meta = document.createElement('div');
+        meta.className = 'chat-meta';
+        const name = document.createElement('span');
+        name.className = 'chat-name';
+        name.textContent = message.name || 'Unknown';
+        if (message.color) name.style.color = message.color;
+        const time = document.createElement('span');
+        time.className = 'chat-time';
+        time.textContent = new Date(message.timestamp || Date.now())
+            .toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+        meta.append(name, time);
+        if (message.verified) {
+            const signed = document.createElement('span');
+            signed.className = 'chat-authenticated';
+            signed.textContent = 'SIGNED';
+            meta.appendChild(signed);
+        }
+        const text = document.createElement('div');
+        text.className = 'chat-text';
+        text.textContent = message.text || '';
+        item.append(meta, text);
+        return item;
+    }
+
+    _renderPicker(root) {
+        const picker = root?._els?.picker;
+        if (!picker) return;
+        picker.innerHTML = '';
+        const channels = this._availableChannels();
+        for (const type of ['layer', 'party', 'dm']) {
+            const matching = channels.filter((channel) => channel.type === type);
+            if (!matching.length) continue;
+            const heading = document.createElement('div');
+            heading.className = 'chat-picker-heading';
+            heading.textContent = type === 'layer' ? 'Layers' : type === 'party' ? 'Party' : 'Direct messages / whispers';
+            picker.appendChild(heading);
+            for (const channel of matching) {
+                const normalized = normalizeChatTab(channel);
+                if (!normalized || this.tabs.some((tab) => tab.id === normalized.id)) continue;
+                const button = document.createElement('button');
+                button.type = 'button';
+                button.className = 'chat-picker-item';
+                button.textContent = channel.title;
+                button.addEventListener('click', () => {
+                    this._openTab(channel, { activate: true });
+                    picker.hidden = true;
+                });
+                picker.appendChild(button);
             }
         }
-        this.roomSelect.value = activeId;
-    }
-
-    _renderMessages(messages) {
-        this.messageList.innerHTML = '';
-
-        const visible = messages
-            .filter(m => m.status !== 'deleted')
-            .sort((a, b) => a.createdAt - b.createdAt)
-            .slice(-100);
-
-        for (const msg of visible) {
-            const meta = this.chat.getMessageMeta(msg);
-            const item = document.createElement('div');
-            item.className = 'chat-message';
-
-            const name = document.createElement('span');
-            name.className = 'chat-name';
-            name.style.color = meta.color || '#a5b4fc';
-            name.textContent = meta.name || 'Unknown';
-
-            const time = document.createElement('span');
-            time.className = 'chat-time';
-            time.textContent = new Date(msg.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-            const text = document.createElement('div');
-            text.className = 'chat-text';
-            text.textContent = msg.text || '';
-
-            const metaRow = document.createElement('div');
-            metaRow.className = 'chat-meta';
-            metaRow.appendChild(name);
-            metaRow.appendChild(time);
-            if (msg.authentication?.verified) {
-                const authentication = document.createElement('span');
-                authentication.className = 'chat-authenticated';
-                authentication.textContent = 'SIGNED';
-                authentication.title = `Verified signature from ${String(msg.authentication.signer || '').slice(0, 12)}…`;
-                metaRow.appendChild(authentication);
-            }
-
-            item.appendChild(metaRow);
-            item.appendChild(text);
-            this.messageList.appendChild(item);
+        if (!picker.querySelector('.chat-picker-item')) {
+            const empty = document.createElement('div');
+            empty.className = 'chat-picker-empty';
+            empty.textContent = 'All available conversations are already open.';
+            picker.appendChild(empty);
         }
-
-        this.messageList.scrollTop = this.messageList.scrollHeight;
     }
 
-    _handleSend() {
-        const text = this.input.value.trim();
-        if (!text) return;
+    async _sendActive() {
+        const active = this._activeTab();
+        const root = [...this.views].find((view) => view.isConnected);
+        const input = root?._els?.input;
+        const text = String(input?.value || active?.draft || '').trim();
+        if (!active || !text) return;
 
-        this.chat.sendMessage(text, { roomId: this._activeRoomId() });
-        this.input.value = '';
+        let sent = null;
+        if (active.type === 'layer') {
+            sent = this.roomChat?.sendMessage?.(text, { roomId: active.roomId }) || null;
+        } else if (active.type === 'party') {
+            sent = await this.party?.sendPartyMessage?.(text);
+        } else if (active.type === 'dm') {
+            sent = await this.directChat?.sendDirectMessage?.(active.publicKey, text);
+        }
+        if (!sent) return;
+        active.draft = '';
+        for (const view of this.views) if (view._els?.input) view._els.input.value = '';
+        this._persistState();
+        this._renderAll({ focus: true, scroll: true });
     }
 
-    _handleClear() {
-        this.chat.clearRoom?.(this._activeRoomId());
+    _clearActive() {
+        const active = this._activeTab();
+        if (!active) return;
+        if (active.type === 'layer') this.roomChat?.clearRoom?.(active.roomId);
+        if (active.type === 'party') this.party?.clearPartyMessages?.(active.partyId);
+        if (active.type === 'dm') this.directChat?.clearThread?.(active.publicKey);
+        this._renderAll();
+    }
+
+    _focusComposer() {
+        setTimeout(() => {
+            const root = [...this.views].find((view) => view.isConnected);
+            root?._els?.input?.focus?.();
+        }, 10);
+    }
+
+    _syncToggle() {
+        if (!this.toggleButton) return;
+        this.toggleButton.hidden = !!this._findWindow();
+        const count = [...this.unread.values()].reduce((sum, value) => sum + value, 0);
+        const badge = this.toggleButton.querySelector('.chat-unread');
+        if (!badge) return;
+        badge.hidden = count === 0;
+        badge.textContent = count > 99 ? '99+' : String(count);
     }
 
     _injectStyles() {
@@ -285,193 +760,18 @@ export class ChatPanel {
         const style = document.createElement('style');
         style.id = 'chat-panel-styles';
         style.textContent = `
-            .chat-toggle {
-                position: absolute;
-                right: 20px;
-                bottom: 20px;
-                width: 48px;
-                height: 48px;
-                display: grid;
-                place-items: center;
-                font-size: 20px;
-                background: rgba(19, 22, 30, 0.9);
-                border: 1px solid rgba(255,255,255,0.12);
-                border-radius: 50%;
-                cursor: pointer;
-                z-index: 9600;
-                backdrop-filter: blur(18px);
-                box-shadow: 0 6px 24px rgba(0,0,0,0.35);
-                transition: 0.15s;
-            }
-            .chat-toggle:hover {
-                border-color: rgba(255,255,255,0.3);
-                transform: translateY(-1px);
-            }
-            .chat-unread {
-                position: absolute;
-                top: -4px;
-                right: -4px;
-                min-width: 18px;
-                height: 18px;
-                padding: 0 4px;
-                display: grid;
-                place-items: center;
-                background: #ef4444;
-                color: #fff;
-                border-radius: 999px;
-                font-size: 11px;
-                font-weight: 700;
-                font-family: 'Inter', system-ui, sans-serif;
-            }
-            .chat-panel {
-                position: absolute;
-                right: 20px;
-                bottom: 20px;
-                width: 320px;
-                height: 400px;
-                display: flex;
-                flex-direction: column;
-                background: rgba(19, 22, 30, 0.9);
-                border: 1px solid rgba(255,255,255,0.08);
-                border-radius: 12px;
-                backdrop-filter: blur(18px);
-                color: #fff;
-                font-family: 'Inter', system-ui, sans-serif;
-                overflow: hidden;
-                box-shadow: 0 10px 40px rgba(0,0,0,0.35);
-                z-index: 9600;
-            }
-            .chat-header {
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
-                padding: 10px 12px;
-                border-bottom: 1px solid rgba(255,255,255,0.08);
-            }
-            .chat-header-left {
-                display: flex;
-                align-items: center;
-                gap: 8px;
-                min-width: 0;
-            }
-            .chat-status-dot {
-                width: 8px;
-                height: 8px;
-                border-radius: 50%;
-                background: rgba(255,255,255,0.25);
-                flex-shrink: 0;
-            }
-            .chat-status-dot.connected { background: #4ade80; }
-            .chat-room-select {
-                font-size: 13px;
-                font-weight: 600;
-                font-family: inherit;
-                color: #fff;
-                background: transparent;
-                border: none;
-                cursor: pointer;
-                max-width: 200px;
-                padding: 2px 4px;
-                border-radius: 6px;
-                white-space: nowrap;
-                overflow: hidden;
-                text-overflow: ellipsis;
-            }
-            .chat-room-select:hover {
-                background: rgba(255,255,255,0.08);
-            }
-            .chat-room-select:focus { outline: none; }
-            .chat-room-select option {
-                background: #13161e;
-                color: #fff;
-                font-weight: 400;
-            }
-            .chat-header-actions {
-                display: flex;
-                align-items: center;
-                gap: 2px;
-                flex-shrink: 0;
-            }
-            .chat-minimize, .chat-clear {
-                background: transparent;
-                border: none;
-                color: rgba(255,255,255,0.6);
-                font-size: 14px;
-                cursor: pointer;
-                padding: 2px 6px;
-                border-radius: 6px;
-            }
-            .chat-clear { font-size: 12px; }
-            .chat-minimize:hover, .chat-clear:hover {
-                background: rgba(255,255,255,0.08);
-                color: #fff;
-            }
-            .chat-messages {
-                flex: 1;
-                overflow-y: auto;
-                padding: 10px 12px;
-                display: flex;
-                flex-direction: column;
-                gap: 8px;
-            }
-            .chat-message { font-size: 13px; }
-            .chat-meta {
-                display: flex;
-                align-items: baseline;
-                gap: 6px;
-            }
-            .chat-name {
-                font-weight: 600;
-                font-size: 12px;
-            }
-            .chat-time {
-                color: rgba(255,255,255,0.35);
-                font-size: 10px;
-            }
-            .chat-authenticated {
-                padding: 1px 4px;
-                border: 1px solid rgba(74,222,128,0.28);
-                border-radius: 4px;
-                color: rgba(134,239,172,0.72);
-                font-size: 8px;
-                font-weight: 700;
-                letter-spacing: 0.08em;
-            }
-            .chat-text {
-                color: rgba(255,255,255,0.9);
-                line-height: 1.4;
-                word-break: break-word;
-            }
-            .chat-footer {
-                display: flex;
-                gap: 6px;
-                padding: 10px 12px;
-                border-top: 1px solid rgba(255,255,255,0.08);
-            }
-            .chat-input {
-                flex: 1;
-                border-radius: 8px;
-                border: 1px solid rgba(255,255,255,0.12);
-                background: rgba(255,255,255,0.04);
-                color: #fff;
-                padding: 8px 10px;
-                font-size: 13px;
-                font-family: inherit;
-            }
-            .chat-input:focus {
-                outline: none;
-                border-color: rgba(99,102,241,0.5);
-            }
-            .chat-send {
-                border: none;
-                background: linear-gradient(90deg, #6366f1, #8b5cf6);
-                color: #fff;
-                border-radius: 8px;
-                padding: 8px 12px;
-                font-size: 13px;
-                cursor: pointer;
-            }
-            .chat-send:hover { filter: brightness(1.1); }
+            .chat-toggle{position:absolute;right:20px;bottom:20px;width:48px;height:48px;display:grid;place-items:center;font-size:20px;background:rgba(19,22,30,.92);border:1px solid rgba(255,255,255,.14);border-radius:50%;cursor:pointer;z-index:9600;color:#fff;box-shadow:0 6px 24px rgba(0,0,0,.35)}
+            .chat-toggle:hover{border-color:rgba(255,255,255,.34);transform:translateY(-1px)}
+            .chat-unread,.chat-tab-unread{display:inline-grid;place-items:center;min-width:18px;height:18px;padding:0 4px;background:#ef4444;color:#fff;border-radius:999px;font-size:10px;font-weight:700;box-sizing:border-box}
+            .chat-unread{position:absolute;top:-4px;right:-4px}.chat-unread[hidden]{display:none}
+            .chat-window-root{display:flex;flex-direction:column;position:relative;height:calc(100% + 20px);min-height:220px;margin:-10px -12px;background:rgba(11,14,21,.92);overflow:hidden}
+            .chat-window-top{display:flex;align-items:center;gap:7px;flex:0 0 auto;min-height:39px;padding:0 8px;border-bottom:1px solid rgba(255,255,255,.1)}
+            .chat-status-dot{width:8px;height:8px;flex:0 0 auto;border-radius:50%;background:#64748b}.chat-status-dot.connected{background:#4ade80;box-shadow:0 0 7px rgba(74,222,128,.5)}
+            .chat-tabs{display:flex;align-items:stretch;gap:3px;min-width:0;flex:1;overflow-x:auto;scrollbar-width:thin}.chat-tab{display:flex;align-items:center;flex:0 0 auto;border-radius:6px 6px 0 0;background:rgba(255,255,255,.035)}.chat-tab.active{background:rgba(99,102,241,.2)}
+            .chat-tab-button,.chat-tab-close,.chat-tab-add,.chat-clear{border:0;background:transparent;color:#aab2c1;cursor:pointer}.chat-tab-button{display:flex;align-items:center;gap:6px;max-width:190px;padding:8px 7px 7px 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.chat-tab.active .chat-tab-button{color:#fff}.chat-tab-close{padding:7px 7px 7px 2px}.chat-tab-add,.chat-clear{font-size:17px;padding:5px 7px}.chat-clear{font-size:12px}.chat-tab-button:hover,.chat-tab-close:hover,.chat-tab-add:hover,.chat-clear:hover{color:#fff;background:rgba(255,255,255,.07)}
+            .chat-picker{position:absolute;z-index:4;top:40px;right:8px;width:min(310px,calc(100% - 16px));max-height:300px;overflow:auto;padding:8px;background:#151927;border:1px solid rgba(255,255,255,.14);border-radius:9px;box-shadow:0 12px 32px rgba(0,0,0,.45)}.chat-picker[hidden]{display:none}.chat-picker-heading{padding:7px 8px 4px;color:#78849a;font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.08em}.chat-picker-item{display:block;width:100%;padding:8px;border:0;border-radius:6px;background:transparent;color:#e5e7eb;text-align:left;cursor:pointer}.chat-picker-item:hover{background:rgba(99,102,241,.2)}.chat-picker-empty{padding:14px;color:#778196;text-align:center}
+            .chat-messages{display:flex;flex:1 1 auto;min-height:0;overflow:auto;flex-direction:column;gap:9px;padding:12px 14px}.chat-empty{margin:auto;color:#667085;font-style:italic}.chat-message{font-size:13px}.chat-meta{display:flex;align-items:center;gap:7px}.chat-name{font-size:12px;font-weight:650;color:#a5b4fc}.chat-time{color:#5c6575;font-size:10px}.chat-authenticated{padding:1px 4px;border:1px solid rgba(74,222,128,.28);border-radius:4px;color:rgba(134,239,172,.72);font-size:8px;font-weight:700;letter-spacing:.08em}.chat-text{margin-top:2px;color:rgba(255,255,255,.9);line-height:1.4;word-break:break-word}
+            .chat-footer{display:flex;gap:7px;flex:0 0 auto;padding:10px 12px;border-top:1px solid rgba(255,255,255,.1);background:rgba(13,16,23,.96)}.chat-input{flex:1;min-width:0;border:1px solid rgba(255,255,255,.13);border-radius:8px;background:rgba(255,255,255,.045);color:#fff;padding:8px 10px}.chat-input:focus{outline:none;border-color:rgba(99,102,241,.7)}.chat-send{border:0;border-radius:8px;padding:8px 13px;background:linear-gradient(90deg,#6366f1,#8b5cf6);color:#fff;cursor:pointer}.chat-send:disabled,.chat-input:disabled{opacity:.5;cursor:not-allowed}
         `;
         document.head.appendChild(style);
     }
