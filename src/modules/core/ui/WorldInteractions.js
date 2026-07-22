@@ -9,6 +9,16 @@ import { UndoHistory } from './UndoHistory.js';
 import { createFileDataView } from './FileDataView.js';
 import { ComponentEditor } from './ComponentEditor.js';
 import { SelectionBoxHelper } from './SelectionBoxHelper.js';
+import {
+    DEFAULT_SELECTION_DRAG_COLOR,
+    DEFAULT_SELECTION_HIGHLIGHT_COLOR,
+    SELECTION_DRAG_COLOR_SETTING,
+    SELECTION_HIGHLIGHT_COLOR_SETTING,
+    applySelectionAppearanceCss,
+    normalizeSelectionColor,
+    selectionColorNumber,
+    selectionColorRgba
+} from './SelectionAppearance.js';
 import { keyboardEventTargetsInteractiveUI } from '../input/InputController.js';
 import { createModelGLTFLoader } from '../assets/ModelAssetLoader.js';
 import {
@@ -321,6 +331,10 @@ export class WorldInteractions {
         this.boxState = null;  // { startX, startY, lastX, lastY, active, el, toggle }
         this.rotateState = null; // { entity, originalRotation }
         this.selection = new Map(); // entityId -> { entity, helper }
+        this.selectionDragColor = DEFAULT_SELECTION_DRAG_COLOR;
+        this.selectionHighlightColor = DEFAULT_SELECTION_HIGHLIGHT_COLOR;
+        this._selectionSettingsRevision = 0;
+        this._destroyed = false;
         this.transformClipboard = null; // { position, rotation, scale } plain objects
         this.freeTransform = null; // { entity, controls, hud }
         this.entityPick = null; // { resolve, excludeIds }
@@ -403,6 +417,15 @@ export class WorldInteractions {
             if (entityId) this._refreshPropertiesWindows(entityId);
         });
         this.grid.modules.on('world:before-replace', () => this._prepareForWorldReplacement());
+        this.grid.modules.on('settings:changed', ({ key, value } = {}) => {
+            if (key === SELECTION_DRAG_COLOR_SETTING ||
+                key === SELECTION_HIGHLIGHT_COLOR_SETTING) {
+                this._selectionSettingsRevision++;
+                this._applySelectionAppearance({ [key]: value });
+            }
+        });
+        this._applySelectionAppearance();
+        void this._loadSelectionAppearance();
 
         // Global shortcuts: Ctrl/Cmd+Z undo, Ctrl/Cmd+Shift+Z / Ctrl+Y redo,
         // Ctrl/Cmd+D duplicate selection.
@@ -425,6 +448,8 @@ export class WorldInteractions {
     }
 
     destroy() {
+        this._destroyed = true;
+
         // End any active gesture so its capture-phase window listeners and
         // scene-graph helpers (gizmos, outlines) don't outlive the module.
         const enders = [
@@ -482,6 +507,62 @@ export class WorldInteractions {
         if (this.dragState?.active) this._updateDragPosition();
         if (this.moveState && this.moveState.lastX !== undefined) this._applyMovePosition();
         for (const { helper } of this.selection.values()) helper.update();
+    }
+
+    async _loadSelectionAppearance() {
+        const revision = this._selectionSettingsRevision;
+        try {
+            const settings = await this.grid.modules.get('core.storage')?.api?.getUserSettings?.();
+            if (this._destroyed || !settings || revision !== this._selectionSettingsRevision) {
+                return;
+            }
+            this._applySelectionAppearance(settings);
+        } catch (error) {
+            if (this._destroyed) return;
+            console.warn('[UI] Could not load selection appearance settings:', error);
+        }
+    }
+
+    _applySelectionAppearance(settings = {}) {
+        if (this._destroyed) return;
+        if (Object.prototype.hasOwnProperty.call(settings, SELECTION_DRAG_COLOR_SETTING)) {
+            this.selectionDragColor = normalizeSelectionColor(
+                settings[SELECTION_DRAG_COLOR_SETTING],
+                DEFAULT_SELECTION_DRAG_COLOR
+            );
+        }
+        if (Object.prototype.hasOwnProperty.call(settings, SELECTION_HIGHLIGHT_COLOR_SETTING)) {
+            this.selectionHighlightColor = normalizeSelectionColor(
+                settings[SELECTION_HIGHLIGHT_COLOR_SETTING],
+                DEFAULT_SELECTION_HIGHLIGHT_COLOR
+            );
+        }
+
+        applySelectionAppearanceCss(globalThis.document?.documentElement, {
+            dragColor: this.selectionDragColor,
+            highlightColor: this.selectionHighlightColor
+        });
+        if (this.boxState?.el) this._styleBoxSelectionElement(this.boxState.el);
+        for (const { helper } of this.selection.values()) {
+            helper.material?.color?.set?.(this.selectionHighlightColor);
+        }
+    }
+
+    _styleBoxSelectionElement(element) {
+        if (!element?.style) return;
+        element.style.border = `1px dashed ${this.selectionDragColor}`;
+        element.style.background = selectionColorRgba(
+            this.selectionDragColor,
+            0.12,
+            DEFAULT_SELECTION_DRAG_COLOR
+        );
+    }
+
+    _selectionHighlightNumber() {
+        return selectionColorNumber(
+            this.selectionHighlightColor,
+            DEFAULT_SELECTION_HIGHLIGHT_COLOR
+        );
     }
 
     // --- Permission helpers ---
@@ -1342,7 +1423,7 @@ export class WorldInteractions {
         const scene = this.grid.modules.get('core.scene');
         for (const copy of spawned) {
             if (!copy.mesh || !scene?.scene) continue;
-            const helper = new SelectionBoxHelper(copy.mesh, 0x44aaff, {
+            const helper = new SelectionBoxHelper(copy.mesh, this._selectionHighlightNumber(), {
                 entityId: copy.id
             });
             scene.scene.add(helper);
@@ -6334,9 +6415,8 @@ export class WorldInteractions {
             if (Math.hypot(box.lastX - box.startX, box.lastY - box.startY) < 4) return;
             box.active = true;
             box.el = document.createElement('div');
-            box.el.style.cssText =
-                'position:fixed;border:1px dashed #4af;background:rgba(68,170,255,0.12);' +
-                'pointer-events:none;z-index:10000;';
+            box.el.style.cssText = 'position:fixed;pointer-events:none;z-index:10000;';
+            this._styleBoxSelectionElement(box.el);
             document.body.appendChild(box.el);
         }
 
@@ -6419,7 +6499,7 @@ export class WorldInteractions {
                 continue;
             }
 
-            const helper = new SelectionBoxHelper(entity.mesh, 0x44aaff, {
+            const helper = new SelectionBoxHelper(entity.mesh, this._selectionHighlightNumber(), {
                 entityId: entity.id
             });
             scene.scene.add(helper);

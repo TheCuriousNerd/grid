@@ -4,6 +4,11 @@ import {
     resolveAttachmentWorldMatrix
 } from '../components/builtins/ParentAttachmentComponent.js';
 import { SelectionBoxHelper } from './SelectionBoxHelper.js';
+import {
+    DEFAULT_SELECTION_HIGHLIGHT_COLOR,
+    SELECTION_HIGHLIGHT_COLOR_SETTING,
+    selectionColorNumber
+} from './SelectionAppearance.js';
 
 /**
  * ObjectsMenu - a hierarchy-style window (O key) for the current space.
@@ -490,6 +495,12 @@ export class ObjectsMenu {
         this.grid.modules.on('module:before-unload', ({ id }) => {
             if (id === 'core.presence') this._unbindPresence();
         });
+        this.grid.modules.on('settings:changed', ({ key, value } = {}) => {
+            if (key !== SELECTION_HIGHLIGHT_COLOR_SETTING || !this._hoverHighlight) return;
+            this._hoverHighlight.helper?.material?.color?.set?.(
+                selectionColorNumber(value, DEFAULT_SELECTION_HIGHLIGHT_COLOR)
+            );
+        });
         this._bindPresence();
     }
 
@@ -633,9 +644,9 @@ export class ObjectsMenu {
                 box-shadow: inset 2px 0 0 #44aaff;
             }
             .objects-menu-row.selected {
-                border-color: rgba(68,170,255,0.58);
-                background: rgba(68,170,255,0.18);
-                box-shadow: inset 2px 0 0 #44aaff;
+                border-color: var(--grid-selection-highlight-color-58, rgba(68,170,255,0.58));
+                background: var(--grid-selection-highlight-color-18, rgba(68,170,255,0.18));
+                box-shadow: inset 2px 0 0 var(--grid-selection-highlight-color, #44aaff);
             }
             .objects-menu-row[data-depth]:not([data-depth="0"])::before {
                 content: '';
@@ -671,8 +682,8 @@ export class ObjectsMenu {
                 position: fixed;
                 z-index: 2147483000;
                 box-sizing: border-box;
-                border: 1px solid rgba(68,170,255,0.9);
-                background: rgba(68,170,255,0.16);
+                border: 1px solid var(--grid-selection-drag-color, #44aaff);
+                background: var(--grid-selection-drag-color-16, rgba(68,170,255,0.16));
                 pointer-events: none;
             }
             .objects-menu-row-lock,
@@ -1717,7 +1728,13 @@ export class ObjectsMenu {
             && entity.data?.transient !== true;
     }
 
-    _createSelectionHelper(entity, color = 0x44aaff, { interactive = false } = {}) {
+    _selectionHighlightNumber() {
+        const color = this._worldInteractions()?.selectionHighlightColor
+            || DEFAULT_SELECTION_HIGHLIGHT_COLOR;
+        return selectionColorNumber(color, DEFAULT_SELECTION_HIGHLIGHT_COLOR);
+    }
+
+    _createSelectionHelper(entity, color = this._selectionHighlightNumber(), { interactive = false } = {}) {
         const scene = this.grid.modules.get('core.scene')?.scene;
         if (entity?.mesh?.isObject3D && scene?.add) {
             const helper = new SelectionBoxHelper(entity.mesh, color, {
@@ -1766,7 +1783,7 @@ export class ObjectsMenu {
             if (!entity) continue;
             selection.set(id, {
                 entity,
-                helper: this._createSelectionHelper(entity, 0x44aaff, {
+                helper: this._createSelectionHelper(entity, this._selectionHighlightNumber(), {
                     interactive: true
                 })
             });
