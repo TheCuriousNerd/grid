@@ -350,6 +350,14 @@ test('Prefab spawn defaults override only authored axes and root configuration',
 
     const descriptor = manager.getSpawnDescriptor(definition.id);
     assert.deepEqual(descriptor.spawnDefaults.transform.position, { x: 12 });
+    assert.deepEqual(descriptor.metadata, {
+        createdAt: 100,
+        updatedAt: calls.saved.at(-1).value.prefabs[0].updatedAt,
+        revision: 1,
+        authorPublicKey: 'user-key-1234567890',
+        objectCount: 1,
+        dependencyCount: 0
+    });
     assert.equal(calls.saved.at(-1).value.prefabs[0].spawnDefaults.data.visible, false);
     assert.equal(calls.saved.at(-1).value.templates[0].spawnDefaults.data.visible, false,
         'rollback-safe projections retain spawn defaults');

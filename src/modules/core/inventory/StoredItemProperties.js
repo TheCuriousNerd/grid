@@ -10,6 +10,8 @@ import {
     ObjectMutationMode,
     normalizeObjectMutationAccess
 } from '../permissions/PermissionManager.js';
+import { is3DModelType, resolveMimeType } from '../files/FileTypeSupport.js';
+import { createFileDataView } from '../ui/FileDataView.js';
 import { normalizeSpawnDefaults } from './SpawnDefaults.js';
 
 const AXES = ['x', 'y', 'z'];
@@ -134,15 +136,23 @@ export function createStoredComponentApi(grid, {
 export class StoredItemProperties {
     constructor(grid, {
         source,
-        owner,
+        key,
+        libraryOwner = null,
         getDescriptor,
-        setSpawnDefaults
+        getStoredData = null,
+        getLocation = null,
+        setSpawnDefaults,
+        rename = null
     }) {
         this.grid = grid;
         this.source = source;
-        this.owner = owner;
+        this.key = key;
+        this.libraryOwner = libraryOwner;
         this.getDescriptor = getDescriptor;
+        this.getStoredData = getStoredData;
+        this.getLocation = getLocation;
         this.setSpawnDefaults = setSpawnDefaults;
+        this.rename = rename;
     }
 
     buildOptions(params) {
@@ -166,12 +176,16 @@ export class StoredItemProperties {
             tabs.style.cssText =
                 'display:flex;gap:2px;margin-bottom:10px;border-bottom:1px solid #444;';
             const pane = document.createElement('div');
-            content.append(tabs, pane);
+            content.append(this._buildTools(descriptor), tabs, pane);
             const builders = {
                 Properties: () => this._buildPropertiesPane(descriptor),
                 Access: () => this._buildAccessPane(descriptor),
-                Components: () => this._buildComponentsPane(descriptor, componentViewState)
+                Components: () => this._buildComponentsPane(descriptor, componentViewState),
+                Info: () => this._buildInfoPane(descriptor)
             };
+            if (descriptor.type === 'core:file' || this.source === 'prefab') {
+                builders.Data = () => this._buildDataPane(descriptor);
+            }
             const buttons = new Map();
             const select = (requested) => {
                 const name = builders[requested] ? requested : 'Properties';
@@ -183,6 +197,7 @@ export class StoredItemProperties {
                 const current = pane.firstElementChild;
                 componentViewState = current?._captureComponentEditorState?.()
                     || componentViewState;
+                current?._disposeFileDataView?.();
                 current?._disposeComponentEditor?.();
                 pane.replaceChildren(builders[name]());
                 params.tab = name;
@@ -204,6 +219,7 @@ export class StoredItemProperties {
                 const current = pane.firstElementChild;
                 componentViewState = current?._captureComponentEditorState?.()
                     || componentViewState;
+                current?._disposeFileDataView?.();
                 current?._disposeComponentEditor?.();
             };
         };
@@ -212,10 +228,10 @@ export class StoredItemProperties {
         return {
             title: this._title(this.getDescriptor()),
             content,
-            width: 410,
-            height: 520,
-            minWidth: 320,
-            minHeight: 260,
+            width: 390,
+            height: 480,
+            minWidth: 300,
+            minHeight: 240,
             resizable: true,
             refresh: (win) => render(win),
             setTab: (tab) => selectTab?.(tab),
@@ -255,6 +271,113 @@ export class StoredItemProperties {
         return notice;
     }
 
+    _effectiveDataValue(descriptor, key, fallback) {
+        const overrides = descriptor.spawnDefaults?.data || {};
+        if (own(overrides, key)) return overrides[key];
+        if (own(descriptor.data, key)) return descriptor.data[key];
+        return fallback;
+    }
+
+    async _setDataOverride(key, value) {
+        await this._update((next) => {
+            const normalized = cleanDataOverride(next, key, value);
+            Object.keys(next).forEach((candidate) => delete next[candidate]);
+            Object.assign(next, normalized || {});
+        });
+        this._refreshOpenWindow('Properties');
+    }
+
+    async _resetDataOverride(key) {
+        await this._update((next) => {
+            const normalized = cleanDataOverride(next, key, null, { remove: true });
+            Object.keys(next).forEach((candidate) => delete next[candidate]);
+            Object.assign(next, normalized || {});
+        });
+        this._refreshOpenWindow('Properties');
+    }
+
+    _resetOverrideButton(key, label) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.textContent = '↺';
+        button.setAttribute('aria-label', `Use captured ${label}`);
+        button.title = `Use the ${label} captured with this stored item`;
+        button.style.cssText =
+            'width:27px;min-height:27px;padding:3px;border-radius:5px;cursor:pointer;' +
+            'font:inherit;border:1px solid #4b5563;background:rgba(255,255,255,.04);' +
+            'color:#94a3b8;';
+        button.addEventListener('click', () => void this._resetDataOverride(key));
+        return button;
+    }
+
+    _buildTools(descriptor) {
+        const tools = document.createElement('div');
+        tools.style.cssText =
+            'display:flex;justify-content:flex-end;align-items:center;gap:6px;flex-wrap:wrap;' +
+            'margin-bottom:6px;';
+        const overrides = descriptor.spawnDefaults?.data || {};
+
+        const isVisible = this._effectiveDataValue(descriptor, 'visible', true) !== false;
+        const visibilityButton = document.createElement('button');
+        visibilityButton.className = 'entity-properties-visibility-toggle';
+        visibilityButton.type = 'button';
+        visibilityButton.dataset.visible = String(isVisible);
+        visibilityButton.textContent = isVisible ? '👁 Hide when placed' : '👁 Show when placed';
+        visibilityButton.setAttribute(
+            'aria-label',
+            `${isVisible ? 'Hide' : 'Show'} ${descriptor.name} when placed`
+        );
+        visibilityButton.title =
+            `${isVisible ? 'Hide' : 'Show'} the next object placed from this stored item`;
+        visibilityButton.style.cssText =
+            'min-width:90px;padding:4px 9px;border-radius:5px;cursor:pointer;font:inherit;' +
+            `border:1px solid ${isVisible ? '#4b5563' : '#3b82f6'};` +
+            `background:${isVisible ? 'rgba(255,255,255,.04)' : 'rgba(59,130,246,.18)'};` +
+            `color:${isVisible ? '#cbd5e1' : '#bfdbfe'};`;
+        visibilityButton.addEventListener('click', () => {
+            void this._setDataOverride('visible', !isVisible);
+        });
+
+        const movementLocked = this._effectiveDataValue(
+            descriptor, 'movementLocked', false) === true;
+        const movementLockControl = document.createElement('label');
+        movementLockControl.className = 'entity-properties-movement-lock-control';
+        movementLockControl.dataset.locked = String(movementLocked);
+        movementLockControl.style.cssText =
+            'display:inline-flex;align-items:center;gap:5px;min-height:27px;padding:3px 9px;' +
+            'box-sizing:border-box;border-radius:5px;font:inherit;' +
+            `border:1px solid ${movementLocked ? '#818cf8' : '#4b5563'};` +
+            `background:${movementLocked ? 'rgba(99,102,241,.2)' : 'rgba(255,255,255,.04)'};` +
+            `color:${movementLocked ? '#c7d2fe' : '#cbd5e1'};cursor:pointer;`;
+        const movementLockBox = document.createElement('input');
+        movementLockBox.className = 'entity-properties-movement-lock-toggle';
+        movementLockBox.type = 'checkbox';
+        movementLockBox.checked = movementLocked;
+        movementLockBox.style.cssText = 'margin:0;accent-color:#818cf8;cursor:inherit;';
+        movementLockBox.setAttribute(
+            'aria-label',
+            `${movementLocked ? 'Unlock' : 'Lock'} movement for ${descriptor.name} when placed`
+        );
+        movementLockBox.title =
+            'Prevent direct click-and-drag movement on objects placed from this item';
+        movementLockBox.addEventListener('change', () => {
+            void this._setDataOverride('movementLocked', movementLockBox.checked);
+        });
+        const movementLockLabel = document.createElement('span');
+        movementLockLabel.textContent = 'Lock movement';
+        movementLockControl.append(movementLockBox, movementLockLabel);
+
+        tools.appendChild(visibilityButton);
+        if (own(overrides, 'visible')) {
+            tools.appendChild(this._resetOverrideButton('visible', 'visibility'));
+        }
+        tools.appendChild(movementLockControl);
+        if (own(overrides, 'movementLocked')) {
+            tools.appendChild(this._resetOverrideButton('movementLocked', 'movement setting'));
+        }
+        return tools;
+    }
+
     _buildPropertiesPane(descriptor) {
         const pane = document.createElement('div');
         pane.className = 'stored-item-properties-pane';
@@ -265,16 +388,19 @@ export class StoredItemProperties {
         const transform = descriptor.spawnDefaults?.transform || {};
         const addRow = (labelText, controls) => {
             const row = document.createElement('label');
-            row.style.cssText = 'display:grid;grid-template-columns:84px 1fr;gap:8px;align-items:center;margin-bottom:9px;';
+            row.style.cssText =
+                'display:flex;align-items:center;gap:4px;margin-bottom:8px;';
             const label = document.createElement('span');
             label.textContent = labelText;
-            label.style.cssText = 'color:#cbd5e1;font-size:11px;';
+            label.style.cssText = 'width:62px;flex-shrink:0;color:#bbb;';
+            controls.style.flex ||= '1';
+            controls.style.minWidth ||= '0';
             row.append(label, controls);
             pane.appendChild(row);
         };
         const vector = (kind, { degrees = false } = {}) => {
             const group = document.createElement('div');
-            group.style.cssText = 'display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:5px;';
+            group.style.cssText = 'display:flex;gap:4px;min-width:0;';
             for (const axis of AXES) {
                 const input = document.createElement('input');
                 input.type = 'number';
@@ -291,8 +417,8 @@ export class StoredItemProperties {
                         : 'auto'}`;
                 input.setAttribute('aria-label', `Spawn ${kind} ${axis.toUpperCase()}`);
                 input.style.cssText =
-                    'min-width:0;width:100%;box-sizing:border-box;background:#222;color:#eee;' +
-                    'border:1px solid #555;border-radius:4px;padding:5px;';
+                    'min-width:0;width:48px;flex:1;box-sizing:border-box;background:#222;color:#eee;' +
+                    'border:1px solid #555;border-radius:3px;padding:2px 4px;';
                 input.addEventListener('change', () => void this._update((next) => {
                     next.transform ||= {};
                     next.transform[kind] ||= {};
@@ -308,10 +434,6 @@ export class StoredItemProperties {
             }
             return group;
         };
-        addRow('Position', vector('position'));
-        addRow('Rotation °', vector('rotation', { degrees: true }));
-        addRow('Scale', vector('scale'));
-
         const data = descriptor.spawnDefaults?.data || {};
         const base = descriptor.data || {};
         const textOverride = (key, placeholder) => {
@@ -334,6 +456,9 @@ export class StoredItemProperties {
             'displayLabel',
             base.displayLabel || 'Use the stored object label'
         ));
+        addRow('Position', vector('position'));
+        addRow('Rotation °', vector('rotation', { degrees: true }));
+        addRow('Scale', vector('scale'));
 
         const triState = (key, labelText, defaultValue = base[key] === true) => {
             const select = document.createElement('select');
@@ -358,8 +483,6 @@ export class StoredItemProperties {
             }));
             addRow(labelText, select);
         };
-        triState('visible', 'Visible', base.visible !== false);
-        triState('movementLocked', 'Movement lock', base.movementLocked === true);
         if (descriptor.type === 'core:file') {
             triState('autoplay', 'Autoplay');
             triState('loopAnimation', 'Loop');
@@ -402,6 +525,331 @@ export class StoredItemProperties {
         });
         pane.appendChild(reset);
         return pane;
+    }
+
+    _buildInfoPane(descriptor) {
+        const pane = document.createElement('div');
+        pane.className = 'stored-item-info-pane';
+        const data = descriptor.data || {};
+        const metadata = descriptor.metadata || {};
+
+        this._buildInfoPreview(descriptor, pane);
+
+        const row = (label, value, { mono = false, copy = false } = {}) => {
+            if (value === null || value === undefined || value === '') return;
+            const element = document.createElement('div');
+            element.style.cssText =
+                'display:flex;gap:8px;margin-bottom:6px;align-items:baseline;';
+            const labelElement = document.createElement('span');
+            labelElement.textContent = label;
+            labelElement.style.cssText = 'width:62px;flex-shrink:0;color:#999;';
+            const valueElement = document.createElement('span');
+            valueElement.textContent = String(value);
+            valueElement.style.cssText =
+                'color:#eee;min-width:0;word-break:break-all;' +
+                (mono ? 'font-family:monospace;font-size:11px;' : '');
+            if (copy) this._makeCopyable(valueElement, () => value);
+            element.append(labelElement, valueElement);
+            pane.appendChild(element);
+        };
+
+        if (this.rename) {
+            const nameRow = document.createElement('div');
+            nameRow.style.cssText =
+                'display:flex;gap:8px;margin-bottom:6px;align-items:center;';
+            const label = document.createElement('span');
+            label.textContent = 'Name';
+            label.style.cssText = 'width:62px;flex-shrink:0;color:#999;';
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.value = descriptor.name || '';
+            input.title = `Rename this ${this.source === 'prefab' ? 'Prefab' : 'inventory item'}`;
+            input.style.cssText =
+                'flex:1;min-width:0;box-sizing:border-box;background:#222;color:#eee;' +
+                'border:1px solid #555;border-radius:3px;padding:2px 6px;font:inherit;';
+            input.addEventListener('change', async () => {
+                const name = input.value.trim();
+                if (!name || name === descriptor.name) {
+                    input.value = descriptor.name || '';
+                    return;
+                }
+                input.disabled = true;
+                try {
+                    const changed = await this.rename(name);
+                    if (changed === false) input.value = descriptor.name || '';
+                    this._refreshOpenWindow('Info');
+                } catch (error) {
+                    input.value = descriptor.name || '';
+                    this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                        error?.message || 'Could not rename this stored item', 3000);
+                } finally {
+                    input.disabled = false;
+                }
+            });
+            input.addEventListener('keydown', (event) => {
+                if (event.key === 'Enter') input.blur();
+                event.stopPropagation();
+            });
+            nameRow.append(label, input);
+            pane.appendChild(nameRow);
+        } else {
+            row('Name', descriptor.name);
+        }
+
+        row('Kind', this._describeKind(descriptor));
+        if (descriptor.type === 'core:file' && Number.isFinite(Number(data.size))) {
+            row('Size', this._formatSize(Number(data.size)));
+        }
+        if (this.source === 'prefab') {
+            const objectCount = Number(metadata.objectCount) || 1;
+            row('Contains', `${objectCount} object${objectCount === 1 ? '' : 's'}`);
+            if (Number.isFinite(Number(metadata.revision))) {
+                row('Revision', `r${Number(metadata.revision)}`);
+            }
+            const dependencyCount = Number(metadata.dependencyCount) || 0;
+            if (dependencyCount) {
+                row('Depends on',
+                    `${dependencyCount} Prefab${dependencyCount === 1 ? '' : 's'}`);
+            }
+        } else {
+            const state = this._describeStoredFileState(data);
+            if (state) row('Status', state);
+        }
+
+        const modifiedAt = this.source === 'prefab'
+            ? metadata.updatedAt
+            : data.lastModified;
+        const createdAt = this.source === 'prefab'
+            ? metadata.createdAt
+            : data.addedAt;
+        if (modifiedAt) row('Modified', this._formatDate(modifiedAt));
+        if (createdAt) {
+            row(this.source === 'prefab' ? 'Created' : 'Added', this._formatDate(createdAt));
+        }
+        row('Location', this.getLocation?.() ||
+            (this.source === 'prefab' ? 'Prefabs' : 'Inventory'));
+        const owner = metadata.authorPublicKey || data.owner || this.libraryOwner;
+        row('Owner', this._describeOwner(owner));
+        if (descriptor.type === 'core:file' && data.hash) {
+            row('SHA-256', data.hash, { mono: true, copy: true });
+        }
+
+        const attribution = document.createElement('div');
+        attribution.textContent =
+            'Owner is stored attribution/provider metadata; it does not indicate that these bytes are encrypted.';
+        attribution.style.cssText =
+            'margin-top:10px;padding:8px 9px;border-radius:6px;color:#94a3b8;font-size:10px;' +
+            'line-height:1.4;background:rgba(71,85,105,.12);border:1px solid rgba(71,85,105,.3);';
+        pane.appendChild(attribution);
+
+        const footer = document.createElement('div');
+        footer.textContent = `${this.source === 'prefab' ? 'Prefab' : descriptor.type} · ${descriptor.id}`;
+        footer.style.cssText =
+            'margin-top:10px;color:#666;font-size:10px;word-break:break-all;';
+        this._makeCopyable(footer, () => descriptor.id);
+        pane.appendChild(footer);
+        return pane;
+    }
+
+    _buildInfoPreview(descriptor, pane) {
+        const preview = document.createElement('div');
+        preview.style.cssText =
+            'display:flex;justify-content:center;align-items:center;min-height:48px;' +
+            'margin-bottom:10px;';
+        const icon = document.createElement('span');
+        icon.textContent = this._kindIcon(descriptor);
+        icon.style.cssText = 'font-size:40px;line-height:1;';
+        preview.appendChild(icon);
+        pane.appendChild(preview);
+
+        const data = descriptor.data || {};
+        const mimeType = resolveMimeType(data.mimeType, data.name);
+        if (descriptor.type !== 'core:file' || !mimeType.startsWith('image/') || !data.hash) {
+            return;
+        }
+        const files = () => this.grid.modules.get('core.files')?.api;
+        Promise.resolve(files()?.getAuthoritativeFileSize?.(descriptor.id, data))
+            .then((size) => {
+                if (Number(size ?? data.size) > 16 * 1024 * 1024) return false;
+                return files()?.hasBlobFor?.(data.hash);
+            })
+            .then((available) => {
+                if (!available || !preview.isConnected) return;
+                const url = files()?.getBlobUrl?.(data.hash);
+                if (!url) return;
+                const image = document.createElement('img');
+                image.src = url;
+                image.alt = '';
+                image.style.cssText =
+                    'max-width:100%;max-height:120px;border-radius:4px;object-fit:contain;';
+                preview.replaceChildren(image);
+            })
+            .catch(() => {});
+    }
+
+    _buildDataPane(descriptor) {
+        const wrapper = document.createElement('div');
+        wrapper.className = 'stored-item-data-pane';
+        if (descriptor.type === 'core:file') {
+            const data = cloneJSON(descriptor.data, {}) || {};
+            data.name = descriptor.name || data.name || 'File';
+            data.owner ||= descriptor.metadata?.authorPublicKey || this.libraryOwner;
+            if (!data.state && ['copy', 'memory', 'reference'].includes(data.storageKind)) {
+                data.state = data.available === false ? 'unavailable' : 'local';
+            }
+            const view = createFileDataView(this.grid, {
+                id: `stored:${this.source}:${descriptor.id}`,
+                data
+            });
+            wrapper.appendChild(view);
+            wrapper._disposeFileDataView = () => view._disposeFileDataView?.();
+        }
+
+        if (this.source === 'prefab') {
+            const definition = cloneJSON(this.getStoredData?.() || descriptor, {}) || {};
+            const details = document.createElement('details');
+            details.style.cssText =
+                `${descriptor.type === 'core:file' ? 'margin-top:14px;' : ''}` +
+                'border:1px solid #374151;border-radius:6px;background:rgba(17,24,39,.45);';
+            if (descriptor.type !== 'core:file') details.open = true;
+            const summary = document.createElement('summary');
+            summary.textContent = 'Saved Prefab definition';
+            summary.style.cssText =
+                'padding:8px 10px;color:#cbd5e1;cursor:pointer;font-weight:600;';
+            const note = document.createElement('div');
+            note.textContent =
+                'Read-only stored data. Use Properties, Access, or Components to make supported changes.';
+            note.style.cssText =
+                'padding:0 10px 8px;color:#94a3b8;font-size:10px;line-height:1.4;';
+            const raw = document.createElement('pre');
+            raw.textContent = JSON.stringify(definition, null, 2);
+            raw.style.cssText =
+                'margin:0;padding:10px;max-height:320px;overflow:auto;border-top:1px solid #374151;' +
+                'color:#d1d5db;background:#111827;font:10px/1.45 ui-monospace,monospace;' +
+                'white-space:pre-wrap;word-break:break-word;';
+            details.append(summary, note, raw);
+            wrapper.appendChild(details);
+        }
+        return wrapper;
+    }
+
+    _describeStoredFileState(data) {
+        if (data.broken === true || data.available === false) return 'Unavailable';
+        if (data.storageKind === 'reference') return 'Referenced original';
+        if (['copy', 'memory', 'owned'].includes(data.storageKind)) {
+            return 'Available locally';
+        }
+        return {
+            local: 'Available locally',
+            remote: 'Stored remotely',
+            transferring: 'Transferring…',
+            unavailable: 'Unavailable'
+        }[data.state] || null;
+    }
+
+    _kindIcon(descriptor) {
+        if (this.source === 'prefab' && descriptor.type !== 'core:file') return '◇';
+        if (descriptor.type !== 'core:file') {
+            return {
+                'core:cube': '⬛',
+                'core:sphere': '⚪',
+                'core:pyramid': '🔺',
+                'core:cylinder': '🛢️',
+                'core:plane': '⬜',
+                'core:capsule': '💊',
+                'core:torus': '🍩'
+            }[descriptor.type] || '🔷';
+        }
+        const mimeType = resolveMimeType(descriptor.data?.mimeType, descriptor.data?.name);
+        if (mimeType.startsWith('image/')) return '🖼️';
+        if (mimeType.startsWith('video/')) return '🎬';
+        if (mimeType.startsWith('audio/')) return '🎵';
+        if (mimeType === 'application/pdf') return '📕';
+        if (mimeType.includes('zip') || mimeType.includes('tar') || mimeType.includes('rar')) {
+            return '🗜️';
+        }
+        if (is3DModelType(mimeType, descriptor.data?.name)) return '🧊';
+        if (mimeType.startsWith('text/') || mimeType === 'application/json') return '📝';
+        return '📄';
+    }
+
+    _describeKind(descriptor) {
+        if (this.source === 'prefab') {
+            const rootKind = this._describeObjectKind(descriptor);
+            return `Prefab · ${rootKind} root`;
+        }
+        return this._describeObjectKind(descriptor);
+    }
+
+    _describeObjectKind(descriptor) {
+        if (descriptor.type !== 'core:file') {
+            const typeName = descriptor.type.split(':')[1] || descriptor.type;
+            return `${typeName.charAt(0).toUpperCase()}${typeName.slice(1)} object`;
+        }
+        const data = descriptor.data || {};
+        const mimeType = resolveMimeType(data.mimeType, data.name);
+        const name = data.name || descriptor.name || '';
+        const extension = name.includes('.') ? name.split('.').pop().toUpperCase() : '';
+        const extensionLabel = extension && extension.length <= 5 ? `${extension} ` : '';
+        if (is3DModelType(mimeType, name)) {
+            return `3D model${extension ? ` (${extension})` : ''}`;
+        }
+        if (mimeType.startsWith('image/')) return `${extensionLabel}image`;
+        if (mimeType.startsWith('video/')) return `${extensionLabel}video`;
+        if (mimeType.startsWith('audio/')) return `${extensionLabel}audio`;
+        if (mimeType === 'application/pdf') return 'PDF document';
+        if (mimeType.includes('zip') || mimeType.includes('tar') || mimeType.includes('rar')) {
+            return `${extensionLabel}archive`;
+        }
+        if (mimeType.includes('word') || mimeType.includes('document')) return 'Word document';
+        if (mimeType.includes('sheet') || mimeType.includes('excel')) return 'Spreadsheet';
+        if (mimeType.includes('presentation') || mimeType.includes('powerpoint')) {
+            return 'Presentation';
+        }
+        if (mimeType === 'application/json') return 'JSON document';
+        if (mimeType.startsWith('text/')) return `${extensionLabel}text document`;
+        return extensionLabel ? `${extensionLabel}file` : (mimeType || 'File');
+    }
+
+    _formatSize(bytes) {
+        if (bytes < 1024) return `${bytes} bytes`;
+        const units = ['KB', 'MB', 'GB', 'TB'];
+        let value = bytes;
+        let unit = -1;
+        do {
+            value /= 1024;
+            unit++;
+        } while (value >= 1024 && unit < units.length - 1);
+        const rounded = value >= 100 ? Math.round(value) : +value.toFixed(1);
+        return `${rounded} ${units[unit]} (${bytes.toLocaleString()} bytes)`;
+    }
+
+    _formatDate(value) {
+        const date = new Date(Number(value));
+        return Number.isNaN(date.getTime()) ? null : date.toLocaleString();
+    }
+
+    _describeOwner(owner) {
+        if (!owner) return 'Unknown';
+        const publicKey = String(owner);
+        const users = this.grid.modules.get('core.users');
+        const me = users?.api?.getCurrentUser?.();
+        if (me?.publicKey === publicKey) return me.name ? `You (${me.name})` : 'You';
+        const remote = users?.api?.getRemoteUser?.(publicKey);
+        if (remote?.name) return remote.name;
+        return publicKey.length > 12 ? `${publicKey.slice(0, 12)}…` : publicKey;
+    }
+
+    _makeCopyable(element, read) {
+        element.title = 'Click to copy';
+        element.style.cursor = 'pointer';
+        element.addEventListener('click', () => {
+            globalThis.navigator?.clipboard?.writeText?.(String(read())).then?.(
+                () => this.grid.modules.get('core.ui')?.api?.showNotification?.(
+                    'Copied to clipboard', 1500),
+                () => {}
+            );
+        });
     }
 
     _buildAccessPane(descriptor) {
@@ -547,7 +995,7 @@ export class StoredItemProperties {
         const manager = this.grid.modules.get('core.ui')?.windowManager;
         for (const win of manager?.windows || []) {
             if (win.kind !== 'stored-item-properties') continue;
-            if (win.params?.source !== this.source || win.params?.key !== this.owner) continue;
+            if (win.params?.source !== this.source || win.params?.key !== this.key) continue;
             if (tab) win.params.tab = tab;
             win.refresh?.();
         }
