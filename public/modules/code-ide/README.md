@@ -24,10 +24,32 @@ Grid core needs no changes.
    workbench. Later opens go straight to VS Code.
 
 An existing install is used automatically instead of downloading:
-`GRID_CODE_SERVER_BIN`, then a previous managed install, then `code-server`
-on PATH or the common Homebrew prefixes.
+`GRID_CODE_SERVER_BIN` (or `GRID_VSCODE_CLI_BIN` on Windows), then a previous
+managed install, then `code-server` on PATH or the common Homebrew prefixes.
 
 Console: `ide [open|start|status|stop]`.
+
+## Windows
+
+code-server publishes no Windows build, so on Windows the add-on automatically
+uses its second backend flavor: Microsoft's VS Code CLI running
+`code serve-web` (win32 x64/arm64). The pinned CLI (~9 MB) is downloaded and
+digest-verified exactly like code-server; on its first start the CLI itself
+downloads the matching VS Code server component (~100+ MB) from Microsoft's
+signed update service into the Grid data directory — that second stage rides
+Microsoft's delivery pipeline rather than our pin, and can take a few minutes
+once. serve-web listens on a Windows named pipe (unix socket elsewhere) and is
+anchored to the token path via `--server-base-path`, so the same
+token-proxy/no-login model applies. It serves the Microsoft-licensed VS Code
+build (`--accept-server-license-terms` is passed for headless start) with the
+official marketplace.
+
+`GRID_CODE_IDE_BACKEND=serve-web|code-server` overrides the flavor on any
+platform. The serve-web flavor is fully exercised on macOS/Linux by tests and
+live runs; the Windows named-pipe path is covered by unit tests and still
+wants one smoke test on real Windows. Grid's 32-bit Windows build can spawn
+the 64-bit CLI on a 64-bit OS; true 32-bit Windows has no VS Code server at
+all.
 
 ## What runs where
 
@@ -81,7 +103,8 @@ Mitigations in place:
 
 ## Limitations
 
-- macOS and Linux only; code-server has no Windows build.
+- Windows uses the serve-web flavor (see above); true 32-bit Windows is
+  unsupported.
 - Dotfiles and `node_modules` are editable inside the IDE but are not listed
   or transferable through the inventory bridge.
 - One code-server process per profile; two windows of the same profile share
@@ -94,6 +117,7 @@ Mitigations in place:
 npm run test:code-ide
 ```
 
-Runtime tests use an injected fake runtime, a stub "code-server" binary on a
-unix socket, and a local miniature release server for the installer; they do
-not require a real code-server install or network access.
+Runtime tests use an injected fake runtime, stub backend binaries on unix
+sockets (both flavors), and a local miniature release server for the
+installer; they do not require a real code-server/VS Code install or network
+access.
