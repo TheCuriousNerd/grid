@@ -359,13 +359,22 @@ test('dropped files use the canonical workspace root and ignore replaceable impo
             }),
             /changed before the turn started/i
         );
+        await assert.rejects(
+            host._removeAttachment(session, {
+                attachmentId: tampered.attachmentId
+            }),
+            /changed before removal/i
+        );
+        assert.equal(session.attachments.has(tampered.attachmentId), true);
+        assert.equal(await fs.readFile(tamperedAttachment.path, 'utf8'), 'after!',
+            'removal must not delete same-inode replacement bytes');
         await fs.unlink(tamperedAttachment.path);
         await fs.writeFile(tamperedAttachment.path, 'after!', 'utf8');
         await assert.rejects(
             host._removeAttachment(session, {
                 attachmentId: tampered.attachmentId
             }),
-            /path changed before removal/i
+            /changed before removal/i
         );
         assert.equal(session.attachments.has(tampered.attachmentId), true);
         session.attachments.delete(tampered.attachmentId);
