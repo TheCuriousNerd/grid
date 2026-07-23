@@ -307,6 +307,14 @@ export default {
 
     _closeSocket() {
         this.disposed = true;
+        this._teardownSocket();
+    },
+
+    // Soft close: drop the add-on connection without unloading the module.
+    // The server schedules its runtime idle-stop when the last socket for a
+    // profile closes, and any later request reconnects and resumes the
+    // stored session on demand.
+    _teardownSocket() {
         const socket = this.socket;
         this.socket = null;
         this.socketReady = false;
@@ -324,9 +332,10 @@ export default {
         }
         for (const pending of this.pending.values()) {
             clearTimeout(pending.timer);
-            pending.reject(new Error('The Code IDE module unloaded'));
+            pending.reject(new Error('The Code IDE connection closed'));
         }
         this.pending.clear();
+        this.reconnectAttempt = 0;
     },
 
     async _sendBootstrapProof(pairingCode = '') {
@@ -720,6 +729,10 @@ export default {
         }
         view.root.replaceChildren();
         this.views.delete(view);
+        // Dropping the last window releases the add-on connection so the
+        // server can begin its runtime idle-stop countdown; console commands
+        // and a reopened window reconnect and resume on demand.
+        if (this.views.size === 0 && !this.disposed) this._teardownSocket();
     },
 
     _frameUrl() {
