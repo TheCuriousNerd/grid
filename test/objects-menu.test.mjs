@@ -4839,6 +4839,98 @@ test('local storage files open through serializable managed viewer targets', (t)
     assert.equal('sourcePath' in harness.windowManager.created.params.localFile, false);
 });
 
+test('hashless generated module docs open from their in-memory file bytes', async (t) => {
+    const source = '# ext.generated\n\nReadable module documentation.';
+    const blob = new Blob([source], { type: 'text/markdown' });
+    const file = {
+        id: 'module-info-file',
+        type: 'core:file',
+        data: {
+            name: 'info.md',
+            size: blob.size,
+            mimeType: 'text/markdown',
+            state: 'local',
+            transient: true,
+            generated: true,
+            moduleDoc: 'module-chip-1'
+        }
+    };
+    const harness = createHarness(t, {
+        entities: [file],
+        activeIds: [file.id]
+    });
+    harness.modulesById.get('core.entities').api.get =
+        (id) => id === file.id ? file : null;
+    harness.modulesById.set('core.files', {
+        api: {
+            getFileBlob: (id) => id === file.id ? blob : null,
+            getAuthoritativeFileSize: async () => blob.size,
+            hasBlobFor: async () => {
+                throw new Error('hashless generated docs must not query blob storage');
+            },
+            getBlobUrl: () => null
+        }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    const options = interactions._buildFileViewerOptions({ entityId: file.id });
+    assert.ok(options);
+    assert.equal(options.title, 'info.md');
+    harness.document.body.appendChild(options.content);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.equal(options.content.querySelector('pre')?.textContent, source);
+});
+
+test('a vanished hashless module doc fails locally without requesting a peer transfer', async (t) => {
+    const blob = new Blob(['temporary'], { type: 'text/plain' });
+    const file = {
+        id: 'vanished-module-doc',
+        type: 'core:file',
+        data: {
+            name: 'api.md',
+            size: blob.size,
+            mimeType: 'text/plain',
+            state: 'local',
+            transient: true,
+            generated: true,
+            moduleDoc: 'module-chip-2'
+        },
+        requestTransfer() {
+            throw new Error('hashless generated docs must not request peers');
+        }
+    };
+    const harness = createHarness(t, {
+        entities: [file],
+        activeIds: [file.id]
+    });
+    harness.modulesById.get('core.entities').api.get =
+        (id) => id === file.id ? file : null;
+    let reads = 0;
+    harness.modulesById.set('core.files', {
+        api: {
+            getFileBlob() {
+                reads++;
+                return reads === 1 ? blob : null;
+            },
+            hasBlobFor: async () => {
+                throw new Error('hashless generated docs must not query blob storage');
+            }
+        }
+    });
+    const interactions = new WorldInteractions(harness.grid, harness.windowManager);
+
+    const options = interactions._buildFileViewerOptions({ entityId: file.id });
+    assert.ok(options);
+    harness.document.body.appendChild(options.content);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+
+    assert.match(
+        options.content.querySelector('div')?.textContent || '',
+        /generated file bytes are no longer available/
+    );
+});
+
 test('model file viewers route local bytes through the interactive 3D preview', async (t) => {
     const model = {
         id: 'model-file',

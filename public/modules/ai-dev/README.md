@@ -1,9 +1,10 @@
 # AI Dev: DEV inside Grid
 
-AI Dev is a self-contained external add-on that gives Codex a visible presence
-and a clean, private conversation inside Grid. DEV can also inspect the active
-space, move its capsule, create primitives, transform or rename objects, and use
-interactions that already exist on an object.
+AI Dev is a self-contained external add-on that gives Codex a visible presence,
+a clean private conversation, and an explicit workspace handoff inside Grid.
+DEV can also inspect the active space, move its capsule, create primitives,
+transform or rename objects, and use interactions that already exist on an
+object.
 
 The whole feature lives in this removable folder:
 
@@ -81,6 +82,37 @@ less-frequent controls:
 Approval requests now open a blocking card over the DEV conversation and also
 remain in the transcript. **Review later** dismisses only the popup; the request
 stays visible until it is answered or expires.
+
+## Workspace review and files
+
+The top-level **Chat** and **Workspace** tabs keep development output separate
+from the conversation. Workspace lists the bounded files in the paired
+profile's private sandbox. Selecting a file loads a preview and caches its exact
+bytes locally; binary files remain downloadable and placeable even when they do
+not have a text preview.
+
+Each selected bounded file can be:
+
+- downloaded with its workspace filename;
+- placed in front of the camera as a normal `core:file` entity through
+  `core.files`, with undo and redo;
+- dragged into the space after its preview has finished loading.
+
+JavaScript modules use a deliberately explicit execution sequence:
+
+1. **Review** freezes the selected source and reads its exported non-core
+   manifest id.
+2. **Syntax test** parses that exact source without evaluating it and rejects a
+   workspace file that changed after review.
+3. **Load for session** executes the verified hash until Grid closes, or
+   **Load & install** persists the exact reviewed source and integrity pin.
+
+Nothing in the file list, preview, download, or drag path evaluates JavaScript.
+Both load actions also retain an inert, content-addressed copy of the reviewed
+source. A module chip placed from Cyberdeck can expose that copy as a readable
+file, and installed/session modules can export it without re-evaluating code.
+The same Workspace review surface opens when a world module chip emits the
+provider-neutral `module-artifact:review-requested` action.
 
 The sandbox is the default. Each paired profile gets a stable server-owned
 directory under:

@@ -2,10 +2,12 @@ import { WebSocketServer } from 'ws';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { spawn } from 'child_process';
 import {
     CodexAppServerAdapter,
     GRID_SPACE_DYNAMIC_TOOLS,
-    boundedText
+    boundedText,
+    minimalChildEnvironment
 } from './CodexAppServerAdapter.js';
 import { MockAgentAdapter } from './MockAgentAdapter.js';
 
@@ -17,6 +19,15 @@ const MAX_EVENT_BYTES_PER_THREAD = 1024 * 1024;
 const MAX_PROMPT_CHARS = 64 * 1024;
 const MAX_PENDING_ATTACHMENTS = 20;
 const MAX_ATTACHMENT_BYTES_HARD = 25 * 1024 * 1024;
+const MAX_WORKSPACE_REVIEW_BYTES = 1024 * 1024;
+const MAX_WORKSPACE_EXPORT_BYTES = 10 * 1024 * 1024;
+const MAX_MANAGED_GUIDANCE_BYTES = 256 * 1024;
+const MAX_WORKSPACE_FILES = 500;
+const MAX_WORKSPACE_ENTRIES = 5_000;
+const MAX_WORKSPACE_DEPTH = 16;
+const MAX_DEFAULT_MESSAGE_BYTES = 256 * 1024;
+const MAX_MODULE_CHECK_MESSAGE_BYTES = (6 * MAX_WORKSPACE_REVIEW_BYTES) + (64 * 1024);
+const MAX_ATTACHMENT_MESSAGE_BYTES = Math.ceil(MAX_ATTACHMENT_BYTES_HARD * 4 / 3) + (64 * 1024);
 const SESSION_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
 const DISCONNECT_GRACE_MS = 15_000;
 const SPACE_TOOL_TIMEOUT_MS = 30_000;
@@ -71,6 +82,60 @@ const USER_INPUT_METHOD = 'item/tool/requestUserInput';
 const SPACE_TOOL_METHOD = 'item/tool/call';
 const SPACE_TOOL_NAMES = new Set(GRID_SPACE_DYNAMIC_TOOLS.map((tool) => tool.name));
 
+const WORKSPACE_TEXT_EXTENSIONS = new Set([
+    '.js', '.mjs', '.cjs', '.json', '.md', '.css', '.txt', '.html', '.htm',
+    '.xml', '.csv', '.yaml', '.yml', '.svg', '.glsl', '.vert', '.frag'
+]);
+const WORKSPACE_MIME_TYPES = new Map([
+    ['.js', 'text/javascript'],
+    ['.mjs', 'text/javascript'],
+    ['.cjs', 'text/javascript'],
+    ['.json', 'application/json'],
+    ['.md', 'text/markdown'],
+    ['.css', 'text/css'],
+    ['.txt', 'text/plain'],
+    ['.html', 'text/html'],
+    ['.htm', 'text/html'],
+    ['.xml', 'application/xml'],
+    ['.csv', 'text/csv'],
+    ['.yaml', 'application/yaml'],
+    ['.yml', 'application/yaml'],
+    ['.svg', 'image/svg+xml'],
+    ['.glsl', 'text/plain'],
+    ['.vert', 'text/plain'],
+    ['.frag', 'text/plain'],
+    ['.png', 'image/png'],
+    ['.jpg', 'image/jpeg'],
+    ['.jpeg', 'image/jpeg'],
+    ['.gif', 'image/gif'],
+    ['.webp', 'image/webp'],
+    ['.avif', 'image/avif'],
+    ['.pdf', 'application/pdf'],
+    ['.zip', 'application/zip'],
+    ['.wasm', 'application/wasm'],
+    ['.gltf', 'model/gltf+json'],
+    ['.glb', 'model/gltf-binary'],
+    ['.mp3', 'audio/mpeg'],
+    ['.wav', 'audio/wav'],
+    ['.ogg', 'audio/ogg'],
+    ['.mp4', 'video/mp4'],
+    ['.webm', 'video/webm']
+]);
+
+const WORKSPACE_GUIDANCE_VERSION = 2;
+const WORKSPACE_GUIDANCE_START = '<!-- grid-ai-dev-managed-guidance:start -->';
+const WORKSPACE_GUIDANCE_END = '<!-- grid-ai-dev-managed-guidance:end -->';
+const WORKSPACE_MANAGED_GUIDANCE = `${WORKSPACE_GUIDANCE_START}
+Managed guidance version: ${WORKSPACE_GUIDANCE_VERSION}
+
+## Hand off generated modules through Grid
+
+- Use **Workspace -> Review -> Syntax test -> Load for session** for a temporary run, or choose **Load & install** after the syntax test to persist the exact reviewed module.
+- Review and syntax testing do not execute the module. Grid runs or persists generated code only after the user clicks the final action.
+- Never claim that a module is loaded, reloaded, or installed until Grid reports that result after the user's explicit click.
+- Never invent or refer to invisible controls. If the Workspace tab or one of those actions is unavailable, say that this Grid build needs to be updated or restarted instead of directing the user to a nonexistent DEV window.
+${WORKSPACE_GUIDANCE_END}`;
+
 const WORKSPACE_AGENTS = `# Grid AI Dev sandbox
 
 This directory is a dedicated coding sandbox for Grid's AI Dev.
@@ -81,6 +146,15 @@ This directory is a dedicated coding sandbox for Grid's AI Dev.
 - Do not place secrets in module source, entity data, window params, or logs.
 - Do not install dependencies or access the network. External modules must be self-contained.
 - Use repository mode only when the user intentionally wants changes applied to the Grid checkout.
+
+${WORKSPACE_MANAGED_GUIDANCE}
+`;
+
+const WORKSPACE_README = `# Grid AI Dev sandbox
+
+Ask Codex to inspect, edit, and test files here. Use repository mode only when you intentionally want changes applied to the Grid checkout.
+
+${WORKSPACE_MANAGED_GUIDANCE}
 `;
 
 const STARTER_MODULE = `/**
@@ -393,6 +467,264 @@ function safeAttachmentName(value) {
     return basename && basename !== '.' && basename !== '..' ? basename : 'attachment';
 }
 
+function workspaceMimeType(filename) {
+    return WORKSPACE_MIME_TYPES.get(path.extname(filename).toLowerCase()) ||
+        'application/octet-stream';
+}
+
+function workspaceCategory(relativePath) {
+    const [root] = relativePath.split('/');
+    if (root === 'references') return 'reference';
+    if (root === 'imports' || root.startsWith('import-')) return 'import';
+    return 'workspace';
+}
+
+function workspaceFileName(relativePath) {
+    const basename = path.posix.basename(relativePath);
+    const imported = basename.match(
+        /^import-[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}-(.+)$/i
+    );
+    return imported?.[1] || basename;
+}
+
+function workspaceIntegrity(bytes) {
+    return `sha256-${crypto.createHash('sha256').update(bytes).digest('hex')}`;
+}
+
+function workspaceTextSource(bytes, filename) {
+    if (bytes.length > MAX_WORKSPACE_REVIEW_BYTES ||
+        !WORKSPACE_TEXT_EXTENSIONS.has(path.extname(filename).toLowerCase())) {
+        return null;
+    }
+    try {
+        const source = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        return source.includes('\0') ? null : source;
+    } catch {
+        return null;
+    }
+}
+
+function readBoundedDescriptor(descriptor, size, limit, label) {
+    if (!Number.isSafeInteger(size) || size < 0 || size > limit) {
+        throw new Error(`${label} exceeds Grid's ${Math.floor(limit / 1024)} KiB safety limit`);
+    }
+    const bounded = Buffer.allocUnsafe(size + 1);
+    let offset = 0;
+    while (offset < bounded.length) {
+        const read = fs.readSync(
+            descriptor,
+            bounded,
+            offset,
+            bounded.length - offset,
+            offset
+        );
+        if (read === 0) break;
+        offset += read;
+    }
+    if (offset > size || offset > limit) {
+        throw new Error(`${label} changed or exceeded its safety limit while being read`);
+    }
+    return bounded.subarray(0, offset);
+}
+
+function updateBoundedWorkspaceFile(filename, {
+    fallback = null,
+    limit,
+    label,
+    skipInvalidUtf8 = false,
+    skipOversized = false,
+    transform
+}) {
+    const noFollow = process.platform === 'win32' ? 0 : (fs.constants.O_NOFOLLOW || 0);
+    let validated;
+    try {
+        validated = fs.lstatSync(filename);
+    } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+        if (fallback == null) return;
+        const initial = Buffer.from(fallback, 'utf8');
+        if (initial.length > limit) throw new Error(`${label} fallback exceeds its safety limit`);
+        let created;
+        try {
+            created = fs.openSync(
+                filename,
+                fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow,
+                0o600
+            );
+            fs.writeSync(created, initial, 0, initial.length, 0);
+        } catch (createError) {
+            if (createError?.code !== 'EEXIST') throw createError;
+        } finally {
+            if (created !== undefined) fs.closeSync(created);
+        }
+        validated = fs.lstatSync(filename);
+    }
+    if (validated.isSymbolicLink() || !validated.isFile()) {
+        throw new Error(`${label} must be a regular workspace file`);
+    }
+    if (validated.size > limit) {
+        if (skipOversized) return;
+        throw new Error(`${label} exceeds Grid's ${Math.floor(limit / 1024)} KiB safety limit`);
+    }
+
+    let descriptor;
+    try {
+        descriptor = fs.openSync(filename, fs.constants.O_RDWR | noFollow);
+        const opened = fs.fstatSync(descriptor);
+        if (!opened.isFile() || opened.dev !== validated.dev || opened.ino !== validated.ino) {
+            throw new Error(`${label} changed while it was being opened`);
+        }
+        const bytes = readBoundedDescriptor(descriptor, opened.size, limit, label);
+        let current;
+        try {
+            current = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+        } catch {
+            if (skipInvalidUtf8) return;
+            throw new Error(`${label} must contain valid UTF-8 text`);
+        }
+        const next = transform(current);
+        if (next === current) return;
+        const nextBytes = Buffer.from(next, 'utf8');
+        if (nextBytes.length > limit) {
+            throw new Error(`${label} exceeds Grid's ${Math.floor(limit / 1024)} KiB safety limit`);
+        }
+        const beforeUpdate = fs.fstatSync(descriptor);
+        if (beforeUpdate.size !== opened.size ||
+            beforeUpdate.mtimeMs !== opened.mtimeMs ||
+            beforeUpdate.ctimeMs !== opened.ctimeMs) {
+            throw new Error(`${label} changed before its managed update`);
+        }
+        const currentPath = fs.lstatSync(filename);
+        if (currentPath.isSymbolicLink() || !currentPath.isFile() ||
+            currentPath.dev !== opened.dev || currentPath.ino !== opened.ino) {
+            throw new Error(`${label} changed before its managed update`);
+        }
+        fs.ftruncateSync(descriptor, 0);
+        let written = 0;
+        while (written < nextBytes.length) {
+            written += fs.writeSync(
+                descriptor,
+                nextBytes,
+                written,
+                nextBytes.length - written,
+                written
+            );
+        }
+        fs.fchmodSync(descriptor, 0o600);
+        const updated = fs.fstatSync(descriptor);
+        if (updated.size !== nextBytes.length) {
+            throw new Error(`${label} could not be updated safely`);
+        }
+        const updatedPath = fs.lstatSync(filename);
+        if (updatedPath.isSymbolicLink() || !updatedPath.isFile() ||
+            updatedPath.dev !== updated.dev || updatedPath.ino !== updated.ino) {
+            throw new Error(`${label} changed during its managed update`);
+        }
+    } finally {
+        if (descriptor !== undefined) fs.closeSync(descriptor);
+    }
+}
+
+function refreshManagedGuidance(filename, fallback, replacements = []) {
+    updateBoundedWorkspaceFile(filename, {
+        fallback,
+        limit: MAX_MANAGED_GUIDANCE_BYTES,
+        label: 'Managed AI Dev guidance',
+        transform(current) {
+            let next = current;
+            for (const [before, after] of replacements) next = next.replace(before, after);
+
+            const start = next.indexOf(WORKSPACE_GUIDANCE_START);
+            const end = next.indexOf(WORKSPACE_GUIDANCE_END);
+            if (start >= 0 && end >= start) {
+                next = `${next.slice(0, start)}${WORKSPACE_MANAGED_GUIDANCE}` +
+                    `${next.slice(end + WORKSPACE_GUIDANCE_END.length)}`;
+            } else {
+                // A partially edited marker must never make the server discard
+                // user-authored instructions after it. Make malformed markers
+                // inert, preserve all surrounding text, and append one valid
+                // managed block.
+                next = next
+                    .replaceAll(
+                        WORKSPACE_GUIDANCE_START,
+                        '<!-- malformed grid-ai-dev guidance start preserved -->'
+                    )
+                    .replaceAll(
+                        WORKSPACE_GUIDANCE_END,
+                        '<!-- malformed grid-ai-dev guidance end preserved -->'
+                    );
+                next = `${next.trimEnd()}\n\n${WORKSPACE_MANAGED_GUIDANCE}\n`;
+            }
+            return next;
+        }
+    });
+}
+
+function moduleSyntaxEnvironment(
+    source = process.env,
+    electronVersion = process.versions.electron
+) {
+    const env = minimalChildEnvironment(source);
+    // In a packaged app process.execPath points at Grid's Electron executable,
+    // not a standalone Node binary. This flag applies only to the syntax-check
+    // child and makes that executable honor Node's --check/stdin behavior.
+    if (electronVersion) env.ELECTRON_RUN_AS_NODE = '1';
+    return env;
+}
+
+function checkModuleSyntax(source) {
+    return new Promise((resolve) => {
+        let stdout = '';
+        let stderr = '';
+        let settled = false;
+        let child;
+        let timer;
+        const finish = (result) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(result);
+        };
+        try {
+            child = spawn(process.execPath, ['--input-type=module', '--check'], {
+                shell: false,
+                stdio: ['pipe', 'pipe', 'pipe'],
+                env: moduleSyntaxEnvironment()
+            });
+        } catch (error) {
+            finish({ ok: false, output: boundedText(error?.message || 'Syntax check failed', 32_768) });
+            return;
+        }
+        timer = setTimeout(() => {
+            try { child.kill('SIGKILL'); } catch { /* already exited */ }
+            finish({ ok: false, output: 'Syntax check timed out' });
+        }, 5_000);
+        timer.unref?.();
+        child.stdout.on('data', (chunk) => {
+            stdout = boundedText(stdout + chunk.toString('utf8'), 32_768);
+        });
+        child.stderr.on('data', (chunk) => {
+            stderr = boundedText(stderr + chunk.toString('utf8'), 32_768);
+        });
+        child.once('error', (error) => finish({
+            ok: false,
+            output: boundedText(error?.message || 'Syntax check failed', 32_768)
+        }));
+        child.once('exit', (code) => finish({
+            ok: code === 0,
+            output: boundedText(
+                stderr || stdout || (code === 0 ? 'Syntax is valid' : `Exited ${code}`),
+                32_768
+            )
+        }));
+        child.stdin.on('error', (error) => finish({
+            ok: false,
+            output: boundedText(error?.message || 'Syntax check failed', 32_768)
+        }));
+        child.stdin.end(source);
+    });
+}
+
 function publicAttachment(attachment) {
     return {
         attachmentId: attachment.id,
@@ -545,7 +877,12 @@ export class AgentHost {
                 ws.close(1008, 'Malformed AI Dev message');
                 return;
             }
-            if (raw.length > 256 * 1024 && message?.type !== 'attachment/upload') {
+            const maxMessageBytes = message?.type === 'attachment/upload'
+                ? MAX_ATTACHMENT_MESSAGE_BYTES
+                : message?.type === 'module/check'
+                    ? MAX_MODULE_CHECK_MESSAGE_BYTES
+                    : MAX_DEFAULT_MESSAGE_BYTES;
+            if (raw.length > maxMessageBytes) {
                 ws.close(1009, 'Message is too large');
                 return;
             }
@@ -812,6 +1149,28 @@ export class AgentHost {
             case 'attachment/remove':
                 this._result(ws, message.requestId, true, await this._removeAttachment(session, payload));
                 break;
+            case 'workspace/list':
+                this._result(ws, message.requestId, true, await this._listWorkspace(session));
+                break;
+            case 'workspace/read':
+                this._result(
+                    ws,
+                    message.requestId,
+                    true,
+                    await this._readWorkspaceFile(session, payload.path)
+                );
+                break;
+            case 'workspace/test':
+                this._result(
+                    ws,
+                    message.requestId,
+                    true,
+                    await this._testWorkspaceFile(session, payload.path)
+                );
+                break;
+            case 'module/check':
+                this._result(ws, message.requestId, true, await this._checkModuleSource(payload));
+                break;
             case 'thread/start':
                 this._result(ws, message.requestId, true, await this._startThread(session, payload, ws));
                 break;
@@ -912,12 +1271,56 @@ export class AgentHost {
             ? boundedText(payload.mimeType.trim().toLowerCase(), 200)
             : '';
         const workspace = this._ensureWorkspace(session);
-        const imports = path.join(workspace, 'imports');
-        fs.mkdirSync(imports, { recursive: true, mode: 0o700 });
+        const workspaceStat = fs.statSync(workspace);
         const id = crypto.randomUUID();
-        const filename = path.join(imports, `${Date.now()}-${id.slice(0, 8)}-${name}`);
-        fs.writeFileSync(filename, bytes, { flag: 'wx', mode: 0o600 });
-        const attachment = { id, name, mimeType, size: bytes.length, path: filename };
+        const basename = `import-${id}-${name}`;
+        const filename = path.join(workspace, basename);
+        let descriptor;
+        let canonical;
+        let saved;
+        try {
+            const noFollow = process.platform === 'win32' ? 0 : (fs.constants.O_NOFOLLOW || 0);
+            descriptor = fs.openSync(
+                filename,
+                fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | noFollow,
+                0o600
+            );
+            const confirmedWorkspace = fs.statSync(workspace);
+            if (confirmedWorkspace.dev !== workspaceStat.dev ||
+                confirmedWorkspace.ino !== workspaceStat.ino) {
+                throw new Error('AI Dev workspace changed while the attachment was being saved');
+            }
+            fs.writeFileSync(descriptor, bytes);
+            const written = fs.fstatSync(descriptor);
+            if (!written.isFile() || written.size !== bytes.length) {
+                throw new Error('AI Dev could not verify the saved attachment');
+            }
+            const finalWorkspace = fs.statSync(workspace);
+            if (finalWorkspace.dev !== workspaceStat.dev ||
+                finalWorkspace.ino !== workspaceStat.ino) {
+                throw new Error('AI Dev workspace changed while the attachment was being saved');
+            }
+            canonical = fs.realpathSync(filename);
+            saved = fs.lstatSync(canonical);
+            if (saved.isSymbolicLink() || !saved.isFile() ||
+                !canonical.startsWith(`${workspace}${path.sep}`) ||
+                saved.dev !== written.dev || saved.ino !== written.ino) {
+                throw new Error('AI Dev attachment escaped its private workspace');
+            }
+        } finally {
+            if (descriptor !== undefined) fs.closeSync(descriptor);
+        }
+        const attachment = {
+            id,
+            name,
+            mimeType,
+            size: bytes.length,
+            path: canonical,
+            relativePath: basename,
+            integrity: workspaceIntegrity(bytes),
+            dev: saved.dev,
+            ino: saved.ino
+        };
         session.attachments.set(id, attachment);
         return publicAttachment(attachment);
     }
@@ -926,10 +1329,28 @@ export class AgentHost {
         const id = typeof payload.attachmentId === 'string' ? payload.attachmentId : '';
         const attachment = session.attachments?.get(id);
         if (!attachment) return { removed: false };
-        session.attachments.delete(id);
-        try { fs.unlinkSync(attachment.path); } catch (error) {
-            if (error?.code !== 'ENOENT') throw error;
+        try {
+            const current = this._readWorkspaceBytes(
+                session,
+                attachment.relativePath || path.relative(
+                    this._ensureWorkspace(session),
+                    attachment.path
+                ).split(path.sep).join('/'),
+                MAX_ATTACHMENT_BYTES_HARD,
+                'Dropped file exceeds the server attachment limit'
+            );
+            if (current.resolved !== attachment.path ||
+                current.stat.dev !== attachment.dev ||
+                current.stat.ino !== attachment.ino ||
+                current.bytes.length !== attachment.size ||
+                workspaceIntegrity(current.bytes) !== attachment.integrity) {
+                throw new Error('AI Dev attachment changed before removal');
+            }
+            fs.unlinkSync(current.resolved);
+        } catch (error) {
+            if (!/does not exist/i.test(error?.message || '')) throw error;
         }
+        session.attachments.delete(id);
         return { removed: true };
     }
 
@@ -946,8 +1367,24 @@ export class AgentHost {
         if (attachments.some((attachment) => !attachment)) {
             throw new Error('One of the dropped files is no longer available');
         }
-        for (const attachment of attachments) session.attachments.delete(attachment.id);
-        return attachments;
+        const verified = attachments.map((attachment) => {
+            const current = this._readWorkspaceBytes(
+                session,
+                attachment.relativePath,
+                MAX_ATTACHMENT_BYTES_HARD,
+                'Dropped file exceeds the server attachment limit'
+            );
+            if (current.resolved !== attachment.path ||
+                current.stat.dev !== attachment.dev ||
+                current.stat.ino !== attachment.ino ||
+                current.bytes.length !== attachment.size ||
+                workspaceIntegrity(current.bytes) !== attachment.integrity) {
+                throw new Error('One of the dropped files changed before the turn started');
+            }
+            return { ...attachment, path: current.resolved };
+        });
+        for (const attachment of verified) session.attachments.delete(attachment.id);
+        return verified;
     }
 
     async _startThread(session, payload, controllerSocket = null) {
@@ -1218,54 +1655,93 @@ export class AgentHost {
         return thread;
     }
 
-    _ensureWorkspace(session) {
-        if (session.workspace) return session.workspace;
-        // The capability session is intentionally ephemeral, while the module
-        // workspace belongs to the paired Grid profile. Losing a socket secret
-        // or restarting Grid must not strand generated source in an orphaned
-        // UUID directory.
-        const workspace = path.join(this.workspaceRoot, session.workspaceKey || session.id);
-        const references = path.join(workspace, 'references');
-        fs.mkdirSync(references, { recursive: true, mode: 0o700 });
-        const writeOnce = (filename, value) => {
-            if (!fs.existsSync(filename)) fs.writeFileSync(filename, value, { mode: 0o600 });
-        };
-        const migrateGuidance = (filename, replacements) => {
-            if (!fs.existsSync(filename)) return;
-            const current = fs.readFileSync(filename, 'utf8');
-            const next = replacements.reduce(
-                (value, [before, after]) => value.replace(before, after),
-                current
-            );
-            if (next !== current) fs.writeFileSync(filename, next, { mode: 0o600 });
-        };
-        const agentsPath = path.join(workspace, 'AGENTS.md');
-        const modulePath = path.join(workspace, 'module.js');
-        const readmePath = path.join(workspace, 'README.md');
-        const workspaceReadme = '# Grid AI Dev sandbox\n\n' +
-            'Ask Codex to inspect, edit, and test files here. Use repository mode only when you intentionally want changes applied to the Grid checkout.\n';
-        writeOnce(agentsPath, WORKSPACE_AGENTS);
-        writeOnce(modulePath, STARTER_MODULE);
-        writeOnce(readmePath, workspaceReadme);
-        // Migrate only the exact guidance phrases shipped by older AI Dev
-        // builds. User-authored workspace content remains untouched.
-        migrateGuidance(agentsPath, [
+    _refreshWorkspaceGuidance(workspace) {
+        refreshManagedGuidance(path.join(workspace, 'AGENTS.md'), WORKSPACE_AGENTS, [
             ['# Grid external-module workspace', '# Grid AI Dev sandbox'],
             ["This directory is a dedicated, sandboxed workspace for Grid's ai_dev module.",
                 "This directory is a dedicated coding sandbox for Grid's AI Dev."],
             ['- Build native-ESM external Grid modules. The primary candidate is `module.js`.',
                 '- Build, explain, and test self-contained Grid code. `module.js` is a starter, not a required workflow.'],
-            ['- You may edit and syntax-check candidates here. Grid loads code only after the user reviews and explicitly approves it.',
-                '- Use repository mode only when the user intentionally wants changes applied to the Grid checkout.']
+            ['- You may edit and syntax-check candidates here. Grid loads code only after the user reviews and explicitly approves it.\n',
+                '']
         ]);
-        migrateGuidance(modulePath, [[
-            "description: 'Generated in Grid and loaded only after review.'",
-            "description: 'Starter code for the sandboxed AI Dev workspace.'"
-        ]]);
-        migrateGuidance(readmePath, [[
+        refreshManagedGuidance(path.join(workspace, 'README.md'), WORKSPACE_README, [[
             '# Grid AI Dev workspace\n\nReview and syntax-check `module.js` in Grid before loading it.\n',
-            workspaceReadme
+            '# Grid AI Dev sandbox\n\n' +
+            'Ask Codex to inspect, edit, and test files here. Use repository mode only when you intentionally want changes applied to the Grid checkout.\n'
         ]]);
+        updateBoundedWorkspaceFile(path.join(workspace, 'module.js'), {
+            limit: MAX_WORKSPACE_REVIEW_BYTES,
+            label: 'AI Dev module.js',
+            skipInvalidUtf8: true,
+            skipOversized: true,
+            transform(current) {
+                return current.replace(
+                    "description: 'Generated in Grid and loaded only after review.'",
+                    "description: 'Starter code for the sandboxed AI Dev workspace.'"
+                );
+            }
+        });
+    }
+
+    _ensureWorkspace(session) {
+        if (session.workspace) {
+            try {
+                const root = fs.realpathSync(this.workspaceRoot);
+                const cached = fs.realpathSync(session.workspace);
+                if (cached.startsWith(`${root}${path.sep}`) &&
+                    fs.lstatSync(session.workspace).isDirectory() &&
+                    !fs.lstatSync(session.workspace).isSymbolicLink()) {
+                    this._refreshWorkspaceGuidance(cached);
+                    session.workspace = cached;
+                    return cached;
+                }
+            } catch { /* recreate a removed or invalid cached workspace below */ }
+            session.workspace = null;
+        }
+        // The capability session is intentionally ephemeral, while the module
+        // workspace belongs to the paired Grid profile. Losing a socket secret
+        // or restarting Grid must not strand generated source in an orphaned
+        // UUID directory.
+        const workspaceName = String(session.workspaceKey || session.id || '');
+        if (!/^[a-zA-Z0-9_-]{1,160}$/.test(workspaceName)) {
+            throw new Error('AI Dev workspace identity is invalid');
+        }
+        const root = fs.realpathSync(this.workspaceRoot);
+        const workspaceCandidate = path.join(root, workspaceName);
+        fs.mkdirSync(workspaceCandidate, { recursive: true, mode: 0o700 });
+        const workspaceStat = fs.lstatSync(workspaceCandidate);
+        const workspace = fs.realpathSync(workspaceCandidate);
+        if (workspaceStat.isSymbolicLink() || !workspaceStat.isDirectory() ||
+            !workspace.startsWith(`${root}${path.sep}`)) {
+            throw new Error('AI Dev workspace must be a regular private directory');
+        }
+        const references = path.join(workspace, 'references');
+        fs.mkdirSync(references, { recursive: true, mode: 0o700 });
+        const referencesStat = fs.lstatSync(references);
+        if (referencesStat.isSymbolicLink() || !referencesStat.isDirectory() ||
+            !fs.realpathSync(references).startsWith(`${workspace}${path.sep}`)) {
+            throw new Error('AI Dev references must be a regular workspace directory');
+        }
+        const writeOnce = (filename, value) => {
+            try {
+                const stat = fs.lstatSync(filename);
+                if (stat.isSymbolicLink() || !stat.isFile()) {
+                    throw new Error('AI Dev workspace entries must be regular files');
+                }
+                return;
+            } catch (error) {
+                if (error?.code !== 'ENOENT') throw error;
+            }
+            fs.writeFileSync(filename, value, { flag: 'wx', mode: 0o600 });
+        };
+        const agentsPath = path.join(workspace, 'AGENTS.md');
+        const modulePath = path.join(workspace, 'module.js');
+        const readmePath = path.join(workspace, 'README.md');
+        writeOnce(agentsPath, WORKSPACE_AGENTS);
+        writeOnce(modulePath, STARTER_MODULE);
+        writeOnce(readmePath, WORKSPACE_README);
+        this._refreshWorkspaceGuidance(workspace);
         if (this.repoDir) {
             const referenceFiles = [
                 ['public/modules/hello-grid.js', 'hello-grid.js'],
@@ -1275,10 +1751,7 @@ export class AgentHost {
             for (const [source, target] of referenceFiles) {
                 const sourcePath = path.join(this.repoDir, source);
                 const targetPath = path.join(references, target);
-                if (fs.existsSync(sourcePath) && !fs.existsSync(targetPath)) {
-                    fs.copyFileSync(sourcePath, targetPath);
-                    fs.chmodSync(targetPath, 0o600);
-                }
+                if (fs.existsSync(sourcePath)) writeOnce(targetPath, fs.readFileSync(sourcePath));
             }
         }
         const bundledReferences = [
@@ -1291,6 +1764,210 @@ export class AgentHost {
         }
         session.workspace = fs.realpathSync(workspace);
         return session.workspace;
+    }
+
+    _resolveWorkspacePath(session, relativePath) {
+        const workspace = this._ensureWorkspace(session);
+        if (typeof relativePath !== 'string' || !relativePath ||
+            relativePath.length > 1_024 || relativePath.includes('\0') ||
+            path.isAbsolute(relativePath) || /^[a-zA-Z]:[\\/]/.test(relativePath)) {
+            throw new Error('Choose a workspace file');
+        }
+        const segments = relativePath.replace(/\\/g, '/').split('/');
+        if (segments.some((segment) =>
+            !segment || segment === '.' || segment === '..' ||
+            segment.startsWith('.') || segment === 'node_modules')) {
+            throw new Error('Workspace path is outside the module sandbox');
+        }
+        const lexical = path.resolve(workspace, ...segments);
+        if (lexical === workspace || !lexical.startsWith(`${workspace}${path.sep}`)) {
+            throw new Error('Workspace path is outside the module sandbox');
+        }
+
+        let current = workspace;
+        for (const segment of segments) {
+            current = path.join(current, segment);
+            let stat;
+            try {
+                stat = fs.lstatSync(current);
+            } catch (error) {
+                if (error?.code === 'ENOENT') throw new Error('Workspace file does not exist');
+                throw error;
+            }
+            if (stat.isSymbolicLink()) {
+                throw new Error('Workspace symbolic links cannot be reviewed or exported');
+            }
+        }
+        const canonical = fs.realpathSync(current);
+        if (!canonical.startsWith(`${workspace}${path.sep}`)) {
+            throw new Error('Workspace path resolves outside the module sandbox');
+        }
+        const stat = fs.lstatSync(canonical);
+        if (!stat.isFile()) throw new Error('Workspace item is not a regular file');
+        return {
+            workspace,
+            resolved: canonical,
+            relative: path.relative(workspace, canonical).split(path.sep).join('/'),
+            stat
+        };
+    }
+
+    async _listWorkspace(session) {
+        const workspace = this._ensureWorkspace(session);
+        const files = [];
+        const queue = [{ directory: workspace, depth: 0 }];
+        let visitedEntries = 0;
+        let truncated = false;
+        while (queue.length) {
+            const { directory, depth } = queue.shift();
+            let entries;
+            try {
+                entries = fs.readdirSync(directory, { withFileTypes: true });
+            } catch {
+                continue;
+            }
+            for (const entry of entries) {
+                if (visitedEntries >= MAX_WORKSPACE_ENTRIES) {
+                    truncated = true;
+                    break;
+                }
+                visitedEntries += 1;
+                if (entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+                const absolute = path.join(directory, entry.name);
+                try {
+                    const lstat = fs.lstatSync(absolute);
+                    if (lstat.isSymbolicLink()) continue;
+                    if (lstat.isDirectory()) {
+                        if (depth < MAX_WORKSPACE_DEPTH) {
+                            queue.push({ directory: absolute, depth: depth + 1 });
+                        } else {
+                            truncated = true;
+                        }
+                        continue;
+                    }
+                    if (!lstat.isFile()) continue;
+                    const canonical = fs.realpathSync(absolute);
+                    if (!canonical.startsWith(`${workspace}${path.sep}`)) continue;
+                    const relative = path.relative(workspace, canonical).split(path.sep).join('/');
+                    if (!relative || relative.length > 1_024) {
+                        truncated = true;
+                        continue;
+                    }
+                    const stat = fs.statSync(canonical);
+                    files.push({
+                        path: relative,
+                        name: workspaceFileName(relative),
+                        size: stat.size,
+                        mimeType: workspaceMimeType(relative),
+                        modifiedAt: stat.mtimeMs,
+                        category: workspaceCategory(relative)
+                    });
+                } catch { /* file changed during the bounded scan */ }
+            }
+            if (truncated && visitedEntries >= MAX_WORKSPACE_ENTRIES) break;
+        }
+        if (queue.length) truncated = true;
+        const corePaths = new Set(['AGENTS.md', 'README.md', 'module.js']);
+        const priority = (file) => {
+            if (corePaths.has(file.path)) return 0;
+            if (file.category === 'reference') return 1;
+            if (file.category === 'import') return 3;
+            return 2;
+        };
+        files.sort((a, b) => {
+            const priorityDifference = priority(a) - priority(b);
+            if (priorityDifference) return priorityDifference;
+            if (a.category === 'import' && b.category === 'import' &&
+                a.modifiedAt !== b.modifiedAt) {
+                return b.modifiedAt - a.modifiedAt;
+            }
+            return a.path.localeCompare(b.path);
+        });
+        if (files.length > MAX_WORKSPACE_FILES) truncated = true;
+        return { files: files.slice(0, MAX_WORKSPACE_FILES), truncated };
+    }
+
+    _readWorkspaceBytes(session, relativePath, limit, tooLargeMessage) {
+        const {
+            resolved,
+            relative,
+            stat: validatedStat
+        } = this._resolveWorkspacePath(session, relativePath);
+        let descriptor;
+        let stat;
+        let bytes;
+        try {
+            const noFollow = process.platform === 'win32' ? 0 : (fs.constants.O_NOFOLLOW || 0);
+            descriptor = fs.openSync(resolved, fs.constants.O_RDONLY | noFollow);
+            stat = fs.fstatSync(descriptor);
+            if (!stat.isFile()) throw new Error('Workspace item is not a regular file');
+            if (stat.dev !== validatedStat.dev || stat.ino !== validatedStat.ino) {
+                throw new Error('Workspace file changed while it was being opened');
+            }
+            if (stat.size > limit) throw new Error(tooLargeMessage);
+            bytes = readBoundedDescriptor(descriptor, stat.size, limit, 'Workspace file');
+        } catch (error) {
+            if (error?.code === 'ELOOP') {
+                throw new Error('Workspace symbolic links cannot be reviewed or exported');
+            }
+            throw error;
+        } finally {
+            if (descriptor !== undefined) fs.closeSync(descriptor);
+        }
+        return { resolved, relative, stat, bytes };
+    }
+
+    async _readWorkspaceFile(session, relativePath) {
+        const {
+            relative,
+            stat,
+            bytes
+        } = this._readWorkspaceBytes(
+            session,
+            relativePath,
+            MAX_WORKSPACE_EXPORT_BYTES,
+            'Workspace files are limited to 10 MiB for review or export'
+        );
+        const source = workspaceTextSource(bytes, relative);
+        return {
+            path: relative,
+            name: workspaceFileName(relative),
+            size: bytes.length,
+            mimeType: workspaceMimeType(relative),
+            modifiedAt: stat.mtimeMs,
+            integrity: workspaceIntegrity(bytes),
+            ...(source == null ? {} : { source }),
+            data: bytes.toString('base64')
+        };
+    }
+
+    async _testWorkspaceFile(session, relativePath) {
+        const reviewed = await this._readWorkspaceFile(session, relativePath);
+        if (!['.js', '.mjs'].includes(path.extname(reviewed.path).toLowerCase())) {
+            throw new Error('Only JavaScript modules can be syntax checked');
+        }
+        if (typeof reviewed.source !== 'string') {
+            throw new Error('Module source is not safe text or exceeds the 1 MiB review limit');
+        }
+        return {
+            ...await checkModuleSyntax(reviewed.source),
+            path: reviewed.path,
+            integrity: reviewed.integrity,
+            size: reviewed.size
+        };
+    }
+
+    async _checkModuleSource(payload) {
+        const source = typeof payload?.source === 'string' ? payload.source : '';
+        const bytes = Buffer.from(source, 'utf8');
+        if (!source || bytes.length > MAX_WORKSPACE_REVIEW_BYTES) {
+            throw new Error('Module source is empty or exceeds the 1 MiB review limit');
+        }
+        const integrity = workspaceIntegrity(bytes);
+        if (payload.integrity && payload.integrity !== integrity) {
+            throw new Error('Module source does not match its advertised integrity');
+        }
+        return { ...await checkModuleSyntax(source), integrity, size: bytes.length };
     }
 
     _onAdapterNotification({ method, params }) {
@@ -1832,5 +2509,7 @@ export async function createServerAddon({
 export {
     AGENT_PATH,
     SPACE_TOOL_METHOD,
+    checkModuleSyntax,
+    moduleSyntaxEnvironment,
     normalizeNotification
 };

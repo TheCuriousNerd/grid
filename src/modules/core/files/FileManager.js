@@ -40,6 +40,7 @@ const GRID_INTERNAL_DRAG_TYPES = Object.freeze([
     'application/x-grid-local-file',
     'application/x-grid-world-save',
     'application/x-grid-module',
+    'application/x-grid-ai-dev-workspace-file',
     'application/x-grid-component',
     'application/x-grid-component-template',
     'application/x-grid-object-hierarchy'
@@ -221,6 +222,9 @@ export class FileManager {
         const keepEntity = (type, data) => {
             if (type === 'core:file' && data?.hash) keep.add(data.hash);
             if (type === 'core:directory') keepDirChildren(data?.children);
+            if (type === 'core:module') {
+                this._collectHashesDeep(data?.artifact, keep);
+            }
             // Components are intentionally schema-extensible, including
             // unknown/plugin-owned definitions. Preserve any referenced blobs
             // without needing a central switch for each component type.
@@ -230,6 +234,26 @@ export class FileManager {
         const entities = this.grid.modules.get('core.entities');
         for (const entity of entities?.api?.getAll?.() || []) {
             keepEntity(entity.type, entity.data);
+        }
+        // Source-installed modules may have a content-addressed artifact even
+        // when the user has not placed a chip in the current space. Keep that
+        // exact source readable/exportable from Cyberdeck and future chips.
+        for (const entry of this.grid.modules.getInstalled?.() || []) {
+            this._collectHashesDeep(entry?.artifact, keep);
+        }
+        for (const module of this.grid.modules.list?.() || []) {
+            this._collectHashesDeep(module?.manifest?.artifact, keep);
+        }
+        // Module install records are profile-scoped localStorage, while blob
+        // bytes are shared by every profile on this origin. Include inactive
+        // profiles before asking the shared backend to delete anything.
+        // If a matching record cannot be inspected, fail closed: preserving
+        // an orphan is safer than deleting another profile's reviewed source.
+        if (!this._collectInstalledModuleArtifactHashesAcrossProfiles(keep)) {
+            console.warn(
+                '[Files] Blob GC skipped (installed module artifacts could not be inspected safely)'
+            );
+            return;
         }
 
         const state = await storage.api.readFile?.('space_state.json');
@@ -304,6 +328,57 @@ export class FileManager {
         for (const value of Object.values(node)) {
             if (value && typeof value === 'object') this._collectHashesDeep(value, keep);
         }
+    }
+
+    _collectInstalledModuleArtifactHashesAcrossProfiles(keep) {
+        let storage;
+        try {
+            storage = globalThis.localStorage;
+        } catch {
+            return false;
+        }
+        if (!storage) return true;
+
+        const keys = [];
+        try {
+            for (let index = 0; index < storage.length; index++) {
+                const key = storage.key(index);
+                if (key === 'grid:installedModules' ||
+                    (typeof key === 'string' &&
+                        key.startsWith('grid-') &&
+                        key.endsWith(':installedModules'))) {
+                    keys.push(key);
+                }
+            }
+        } catch {
+            return false;
+        }
+
+        for (const key of keys) {
+            let raw;
+            try {
+                raw = storage.getItem(key);
+            } catch {
+                return false;
+            }
+            if (typeof raw !== 'string') return false;
+
+            let installed;
+            try {
+                installed = JSON.parse(raw);
+            } catch {
+                return false;
+            }
+            if (!Array.isArray(installed) ||
+                installed.some((entry) =>
+                    !entry || typeof entry !== 'object' || Array.isArray(entry))) {
+                return false;
+            }
+            for (const entry of installed) {
+                this._collectHashesDeep(entry.artifact, keep);
+            }
+        }
+        return true;
     }
 
     _setupDragDrop() {
@@ -3025,6 +3100,13 @@ export class FileManager {
             if (definition?.type === 'core:file' && data.hash === hash &&
                 data.preparing !== true && !data.transient) matches.push(data);
             if (definition?.type === 'core:directory') visitChildren(data.children, data.owner || null);
+            if (definition?.type === 'core:module' && data.artifact?.hash === hash) {
+                matches.push({
+                    ...data.artifact,
+                    owner: data.artifact.owner || data.owner || null,
+                    assetReference: true
+                });
+            }
             matches.push(...this._findComponentDefinitionManifests(
                 data.components, hash, data.owner || null));
         }
@@ -4775,6 +4857,14 @@ export class FileManager {
             if (entity.type === 'core:file') addManifest({ ...entity.data, id: entity.id });
             else if (entity.type === 'core:directory') {
                 addChildren(entity.data?.children, entity.data?.owner, entity.id);
+            } else if (entity.type === 'core:module' &&
+                this._isValidHash(entity.data?.artifact?.hash)) {
+                addManifest({
+                    ...entity.data.artifact,
+                    id: `${entity.id}:artifact`,
+                    owner: entity.data.artifact.owner || entity.data.owner || null,
+                    assetReference: true
+                });
             }
         }
         const componentManifests = [...this._collectComponentAssetReferences().values()];
