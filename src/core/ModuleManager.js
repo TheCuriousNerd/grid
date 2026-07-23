@@ -834,6 +834,9 @@ export class ModuleManager {
                 source: 'inline',
                 sourceType: 'code',
                 integrity,
+                ...(options.artifact && typeof options.artifact === 'object'
+                    ? { artifact: JSON.parse(JSON.stringify(options.artifact)) }
+                    : {}),
             },
         };
     }
