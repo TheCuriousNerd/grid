@@ -22,6 +22,7 @@ import aiDev, {
     createAiDevLauncherComponentDefinition,
     downloadBrowserFile,
     ensureAiDevEmbodimentComponents,
+    filterAndSortWorkspaceFiles,
     manifest,
     materializeWorkspaceFile,
     parseMessageBlocks,
@@ -30,6 +31,7 @@ import aiDev, {
     projectTranscriptEvents,
     resolveAgentWebSocketURL,
     snapshotAiDevAttachmentDrop,
+    workspaceFileType,
     workspaceReadBytes
 } from '../index.js';
 
@@ -117,6 +119,62 @@ test('AI Dev materializes bounded workspace bytes from either base64 field or te
     assert.throws(
         () => materializeWorkspaceFile({ path: '../private' }, { source: 'x' }),
         /invalid file path/i
+    );
+});
+
+test('AI Dev workspace files support IDE-style filtering and metadata sorting', () => {
+    const files = [
+        {
+            path: 'references/scene-notes.md',
+            name: 'scene-notes.md',
+            size: 20,
+            modifiedAt: 100,
+            category: 'reference',
+            mimeType: 'text/markdown'
+        },
+        {
+            path: 'module10.js',
+            name: 'module10.js',
+            size: 10,
+            modifiedAt: 300,
+            category: 'workspace',
+            mimeType: 'text/javascript'
+        },
+        {
+            path: 'module2.js',
+            name: 'module2.js',
+            size: 30,
+            modifiedAt: 200,
+            category: 'workspace',
+            mimeType: 'text/javascript'
+        }
+    ];
+
+    assert.equal(workspaceFileType(files[0]), 'Markdown');
+    assert.deepEqual(
+        filterAndSortWorkspaceFiles(files).map((file) => file.path),
+        ['module2.js', 'module10.js', 'references/scene-notes.md']
+    );
+    assert.deepEqual(
+        filterAndSortWorkspaceFiles(files, {
+            query: 'reference markdown',
+            sortBy: 'name'
+        }).map((file) => file.path),
+        ['references/scene-notes.md']
+    );
+    assert.deepEqual(
+        filterAndSortWorkspaceFiles(files, {
+            sortBy: 'modified',
+            sortDir: 'desc'
+        }).map((file) => file.path),
+        ['module10.js', 'module2.js', 'references/scene-notes.md']
+    );
+    assert.deepEqual(
+        filterAndSortWorkspaceFiles(files, {
+            sortBy: 'size',
+            sortDir: 'desc'
+        }).map((file) => file.path),
+        ['module2.js', 'references/scene-notes.md', 'module10.js']
     );
 });
 
@@ -833,6 +891,10 @@ test('AI Dev Workspace tab exposes explicit review and file handoff controls', a
     assert.match(source, /button\('Load & install'/);
     assert.match(source, /button\('Download'/);
     assert.match(source, /button\('Place in space'/);
+    assert.match(source, /workspaceSearch\.type = 'search'/);
+    assert.match(source, /workspaceSortDirection/);
+    assert.match(source, /row\.oncontextmenu/);
+    assert.match(source, /label: 'Copy Relative Path'/);
     assert.match(source, new RegExp(AI_DEV_WORKSPACE_FILE_MIME.replace(/[/.]/g, '\\$&')));
     assert.match(source, /requireCached: true/);
 });
