@@ -156,7 +156,12 @@ export class WorldUIComponentRuntime {
                 element: this.view.element,
                 anchor,
                 interactive: properties.interactive !== false,
-                doubleSided: properties.doubleSided === true
+                doubleSided: properties.doubleSided === true,
+                // Authored documents may contain translucent colors, rounded
+                // corners, images, and nested DOM alpha. Their scene backdrop
+                // cannot be reconstructed through a full canvas punch, so the
+                // safe contract is the above-canvas overlay path.
+                compositingMode: 'overlay'
             });
             if (!surface || typeof surface.destroy !== 'function') {
                 throw new Error('World UI surface manager returned an invalid handle');
