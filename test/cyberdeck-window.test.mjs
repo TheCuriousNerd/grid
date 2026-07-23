@@ -1178,7 +1178,7 @@ test('dropping source only stages exact bytes; explicit review Install evaluates
         'review no longer competes with the scrollable Modules pane');
     const reviewWindow = harness.windowManager.lastCreated;
     assert.equal(reviewWindow.title, 'Review module — ext.dropped');
-    assert.equal(reviewWindow.privatePlacement, true);
+    assert.equal(reviewWindow.placeable, false);
     const review = reviewWindow.content;
     assert.equal(review.getAttribute('role'), 'alertdialog');
     assert.match(review.querySelector('.cyb-mod-review-warning').textContent,

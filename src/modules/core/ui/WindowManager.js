@@ -194,7 +194,7 @@ function projectedWindowBounds(position, rect, camera) {
  * WindowManager - consistent floating windows for modules.
  *
  * ui.api.createWindow({ title, content, x, y, width, resizable,
- * privatePlacement }) returns a
+ * placeable, privatePlacement }) returns a
  * handle. Every window gets the same chrome: a draggable title bar, focus
  * z-ordering, an optional native resize handle, minimize and close buttons,
  * and a cube-shaped toggle that places the window into 3D space as a
@@ -1828,7 +1828,7 @@ export class WindowManager {
     create({
         title = 'Window', content = null, x = 120, y = 120, width = 260,
         height = null, resizable = true, minWidth = 180, minHeight = 80,
-        kind = null, params = null, privatePlacement = false,
+        kind = null, params = null, placeable = true, privatePlacement = false,
         onDispose = null, onPlacementChange = null, refresh = null, setTab = null
     } = {}) {
         // Flex column so the body is the part that gives when the window is
@@ -1896,15 +1896,16 @@ export class WindowManager {
             return btn;
         };
 
-        const isPrivatePlacement = privatePlacement === true;
+        const isPlaceable = placeable !== false;
+        const isPrivatePlacement = isPlaceable && privatePlacement === true;
         const toggle3dBtn = chromeBtn('Place in world (visible to others)');
         toggle3dBtn.innerHTML =
             '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round">' +
             '<path d="M12 2 L21 7 V17 L12 22 L3 17 V7 Z"/><path d="M12 12 L21 7 M12 12 L3 7 M12 12 V22"/></svg>';
         const privacyBtn = chromeBtn('Make world placement private');
         privacyBtn.className = 'grid-window-privacy-toggle';
-        privacyBtn.hidden = false;
-        privacyBtn.disabled = false;
+        privacyBtn.hidden = !isPlaceable;
+        privacyBtn.disabled = !isPlaceable;
         const privateBadge = document.createElement('span');
         privateBadge.className = 'grid-window-private-badge';
         privateBadge.hidden = true;
@@ -1954,6 +1955,7 @@ export class WindowManager {
             el, body, header, titleEl, title, resizable, kind, params,
             desktopWidth: width,
             desktopHeight: height || 200,
+            placeable: isPlaceable,
             privatePlacement: isPrivatePlacement,
             entityId: null,
             ownsEntity: false,
@@ -2000,7 +2002,7 @@ export class WindowManager {
             minimize: () => this._minimize(win),
             restore: () => this._restoreMinimized(win),
             setPrivatePlacement: (value) => {
-                if (!this.windows.has(win) || win.entityId) return false;
+                if (!this.windows.has(win) || win.entityId || !win.placeable) return false;
                 win.privatePlacement = value === true;
                 syncPrivacyChrome();
                 return true;
@@ -2035,6 +2037,8 @@ export class WindowManager {
             win.setPrivatePlacement(!win.privatePlacement);
         });
         win.toggle3dBtn = toggle3dBtn;
+        toggle3dBtn.hidden = !isPlaceable;
+        toggle3dBtn.disabled = !isPlaceable;
         win.privacyBtn = privacyBtn;
         win.privateBadge = privateBadge;
         win.move3dBtn = move3dBtn;
@@ -2574,6 +2578,8 @@ export class WindowManager {
     }
 
     async _toggle3D(win) {
+        if (!win.placeable) return;
+
         // A minimized window has no useful client rect. Restore it before a
         // programmatic place-in-world request (the visible button itself is
         // inaccessible while minimized).

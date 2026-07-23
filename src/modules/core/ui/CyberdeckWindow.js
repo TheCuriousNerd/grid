@@ -2610,7 +2610,7 @@ export class CyberdeckWindow {
             minWidth: 340,
             minHeight: 360,
             resizable: true,
-            privatePlacement: true,
+            placeable: false,
             onDispose: () => {
                 if (this._moduleReviewWindow === win) this._moduleReviewWindow = null;
                 if (this._moduleReview === candidate) this._moduleReview = null;
