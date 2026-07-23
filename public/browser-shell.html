@@ -1,0 +1,107 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Browser</title>
+<style>
+    /* The toolbar height must stay in sync with TOOLBAR_HEIGHT in
+       electron/browser-windows.js; the BrowserView content is laid out
+       directly beneath it. */
+    html, body { margin: 0; height: 100%; background: #101418; }
+    #toolbar {
+        box-sizing: border-box;
+        height: 44px;
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 0 8px;
+        background: #181d24;
+        border-bottom: 1px solid #2a3138;
+        font-family: system-ui, sans-serif;
+    }
+    button {
+        flex: none;
+        width: 30px;
+        height: 30px;
+        border: 1px solid #2a3138;
+        border-radius: 6px;
+        background: #1f252d;
+        color: #cfd8e3;
+        font-size: 14px;
+        cursor: pointer;
+    }
+    button:hover:enabled { background: #2a323c; }
+    button:disabled { opacity: 0.35; cursor: default; }
+    #address {
+        flex: 1;
+        min-width: 0;
+        height: 30px;
+        box-sizing: border-box;
+        padding: 0 10px;
+        border: 1px solid #2a3138;
+        border-radius: 15px;
+        background: #0d1116;
+        color: #e8eef5;
+        font-size: 13px;
+        outline: none;
+    }
+    #address:focus { border-color: #3d7bd9; }
+    #error {
+        position: fixed;
+        left: 0; right: 0; top: 44px;
+        padding: 10px 14px;
+        background: #3a1d1d;
+        color: #ffb4b4;
+        font: 13px system-ui, sans-serif;
+        display: none;
+    }
+</style>
+</head>
+<body>
+<div id="toolbar">
+    <button id="back" title="Back" disabled>&#8592;</button>
+    <button id="forward" title="Forward" disabled>&#8594;</button>
+    <button id="reload" title="Reload">&#8635;</button>
+    <input id="address" type="text" spellcheck="false" autocomplete="off"
+           placeholder="Enter a web address">
+</div>
+<div id="error"></div>
+<script>
+    const bridge = window.gridBrowserShell;
+    const back = document.getElementById('back');
+    const forward = document.getElementById('forward');
+    const reload = document.getElementById('reload');
+    const address = document.getElementById('address');
+    const error = document.getElementById('error');
+    let loading = false;
+
+    const apply = (state) => {
+        if (!state) return;
+        loading = !!state.loading;
+        back.disabled = !state.canGoBack;
+        forward.disabled = !state.canGoForward;
+        reload.textContent = loading ? '✕' : '↻';
+        reload.title = loading ? 'Stop' : 'Reload';
+        if (document.activeElement !== address && state.url) address.value = state.url;
+        error.textContent = state.error || '';
+        error.style.display = state.error ? 'block' : 'none';
+    };
+
+    if (bridge) {
+        bridge.onState(apply);
+        back.addEventListener('click', () => bridge.command('back').then(apply));
+        forward.addEventListener('click', () => bridge.command('forward').then(apply));
+        reload.addEventListener('click', () =>
+            bridge.command(loading ? 'stop' : 'reload').then(apply));
+        address.addEventListener('keydown', (event) => {
+            if (event.key !== 'Enter') return;
+            bridge.command('navigate', address.value).then(apply);
+            address.blur();
+        });
+    } else {
+        error.textContent = 'This page is the Grid browser toolbar and only works inside a Grid browser window.';
+        error.style.display = 'block';
+    }
+</script>
+</body>
+</html>

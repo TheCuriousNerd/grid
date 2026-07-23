@@ -3,6 +3,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 
 import { startServer } from '../server/server.js';
+import { setupExternalBrowserWindows } from './browser-windows.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -143,6 +144,15 @@ app.whenReady().then(async () => {
     } catch (e) {
         console.error('Failed to start background server:', e);
     }
+
+    // External browser windows (ext.web-browser module). The toolbar shell
+    // page is served from the same trusted HTTP origin as the Grid renderer.
+    setupExternalBrowserWindows({
+        resolveShellUrl: () => isViteRendererDev
+            ? 'http://localhost:5173/browser-shell.html'
+            : `http://localhost:${serverPort}/browser-shell.html`,
+        authorizedGridWindow
+    });
 
     createWindow();
 
