@@ -17,7 +17,7 @@ export const manifest = {
     dependencies: [
         'core.console', 'core.ui', 'core.entities', 'core.scene',
         'core.spaces', 'core.files', 'core.storage', 'core.users', 'core.crypto',
-        'core.components'
+        'core.components', 'core.inventory'
     ]
 };
 
@@ -32,6 +32,8 @@ export const MAX_WORKSPACE_FILE_BYTES = 10 * 1024 * 1024;
 export const MAX_REVIEW_SOURCE_BYTES = 1024 * 1024;
 export const MAX_WORKSPACE_CACHE_BYTES = 32 * 1024 * 1024;
 export const AI_DEV_WORKSPACE_FILE_MIME = 'application/x-grid-ai-dev-workspace-file';
+export const AI_DEV_INVENTORY_FILE_MIME = 'application/x-grid-inventory';
+export const AI_DEV_LOCAL_FILE_MIME = 'application/x-grid-local-file';
 const ALLOWED_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const SPACE_PRIMITIVES = new Set([
     'cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus'
@@ -74,6 +76,59 @@ function bytesToBase64(buffer) {
         binary += String.fromCharCode(...bytes.subarray(offset, offset + chunkSize));
     }
     return btoa(binary);
+}
+
+function dataTransferTypes(dataTransfer) {
+    return Array.from(dataTransfer?.types || []);
+}
+
+function attachmentFileFromBlob(meta, blob) {
+    if (!blob) throw new Error(`No local bytes are available for ${meta?.name || 'that file'}`);
+    const name = typeof meta?.name === 'string' && meta.name.trim()
+        ? meta.name.trim()
+        : 'attachment';
+    return new File([blob], name, {
+        type: meta?.mimeType || blob.type || '',
+        lastModified: Number.isFinite(Number(meta?.lastModified))
+            ? Number(meta.lastModified)
+            : Date.now()
+    });
+}
+
+export function snapshotAiDevAttachmentDrop(dataTransfer) {
+    const types = dataTransferTypes(dataTransfer);
+    if (types.includes(AI_DEV_INVENTORY_FILE_MIME)) {
+        let payload = null;
+        try {
+            payload = JSON.parse(dataTransfer.getData(AI_DEV_INVENTORY_FILE_MIME));
+        } catch {
+            throw new Error('The Inventory drag payload is invalid');
+        }
+        return {
+            kind: 'inventory',
+            records: Array.isArray(payload?.records)
+                ? structuredClone(payload.records)
+                : []
+        };
+    }
+    if (types.includes(AI_DEV_LOCAL_FILE_MIME)) {
+        let payload = null;
+        try {
+            payload = JSON.parse(dataTransfer.getData(AI_DEV_LOCAL_FILE_MIME));
+        } catch {
+            throw new Error('The local file drag payload is invalid');
+        }
+        return {
+            kind: 'local',
+            file: payload?.file && typeof payload.file === 'object'
+                ? structuredClone(payload.file)
+                : null
+        };
+    }
+    if (types.includes('Files')) {
+        return { kind: 'native', files: Array.from(dataTransfer?.files || []) };
+    }
+    return null;
 }
 
 function createComponentId() {
@@ -972,6 +1027,7 @@ const aiDev = {
             'position:relative;height:100%;min-height:390px;display:flex;flex-direction:column;gap:8px;padding:2px;' +
             'color:#e8eaf2;font:13px/1.5 system-ui;background:#11131c;'
         );
+        root.dataset.gridEntityDrop = 'core:file';
         const top = makeElement('div', '', 'display:flex;align-items:center;gap:7px;min-height:32px;');
         const status = makeElement(
             'span',
@@ -1095,12 +1151,15 @@ const aiDev = {
         const composer = makeElement('div', '', 'border-top:1px solid #292e3d;background:#151924;');
         const attachmentTray = makeElement('div', '', 'display:none;gap:6px;flex-wrap:wrap;padding:8px 9px 0;');
         const dropHint = makeElement('div', '', 'display:none;margin:8px 9px 0;padding:8px;border:1px dashed #4c7899;border-radius:7px;color:#9edcff;text-align:center;');
-        dropHint.textContent = 'Drop files here for Codex';
+        dropHint.textContent = 'Drop files from the space, Inventory, or your computer';
         const promptRow = makeElement('div', '', 'display:flex;align-items:flex-end;gap:7px;padding:9px;');
         const prompt = makeElement('textarea', '', 'flex:1;min-height:42px;max-height:150px;resize:none;overflow:auto;background:#0d0f16;color:#f3f4f8;border:1px solid #3a4154;border-radius:9px;padding:10px 11px;font:13px/1.45 system-ui;');
         prompt.rows = 1;
         prompt.placeholder = 'Message Codex…';
-        const attach = button('＋ File', 'Attach files or drop them anywhere in this window');
+        const attach = button(
+            '＋ File',
+            'Attach files from your computer, or drop them from the space or Inventory'
+        );
         const fileInput = makeElement('input');
         fileInput.type = 'file';
         fileInput.multiple = true;
@@ -1294,14 +1353,20 @@ const aiDev = {
         placeWorkspace.onclick = () => void this._placeWorkspaceFile(
             this.workspaceSelectedPath
         );
+        const isAttachmentDrag = (event) => {
+            const types = dataTransferTypes(event.dataTransfer);
+            return types.includes('Files')
+                || types.includes(AI_DEV_INVENTORY_FILE_MIME)
+                || types.includes(AI_DEV_LOCAL_FILE_MIME);
+        };
         root.ondragenter = (event) => {
-            if (!event.dataTransfer?.types?.includes?.('Files')) return;
+            if (!isAttachmentDrag(event)) return;
             event.preventDefault();
             event.stopPropagation();
             dropHint.style.display = 'block';
         };
         root.ondragover = (event) => {
-            if (!event.dataTransfer?.types?.includes?.('Files')) return;
+            if (!isAttachmentDrag(event)) return;
             event.preventDefault();
             event.stopPropagation();
             event.dataTransfer.dropEffect = 'copy';
@@ -1311,12 +1376,32 @@ const aiDev = {
             dropHint.style.display = 'none';
         };
         root.ondrop = (event) => {
-            if (!event.dataTransfer?.files?.length) return;
+            if (!isAttachmentDrag(event)) return;
+            let snapshot;
+            try {
+                snapshot = snapshotAiDevAttachmentDrop(event.dataTransfer);
+            } catch (error) {
+                this._notify(error.message);
+                return;
+            }
             event.preventDefault();
             event.stopPropagation();
             dropHint.style.display = 'none';
-            void this._queueFiles(view, event.dataTransfer.files);
+            if (snapshot?.kind === 'native') {
+                void this._queueFiles(view, snapshot.files);
+            } else if (snapshot) {
+                void this._queueGridFiles(view, snapshot);
+            }
         };
+        root.addEventListener('grid:entity-drop', (event) => {
+            const entityIds = Array.from(event.detail?.entityIds || []);
+            if (!entityIds.length) return;
+            event.preventDefault();
+            event.detail.preserveEntities?.(entityIds);
+            event.detail.respondWith?.(
+                this._queueGridFiles(view, { kind: 'world', entityIds })
+            );
+        });
         pair.onclick = () => {
             if (this.pairingMode === 'code') {
                 this.pairingCode = pairingInput.value.trim();
@@ -1801,6 +1886,55 @@ const aiDev = {
     _queueFiles(view, fileList) {
         if (view.disposed) return Promise.resolve();
         const task = this._addFiles(view, fileList);
+        view.fileTasks.add(task);
+        void task.finally(() => view.fileTasks.delete(task));
+        return task;
+    },
+
+    async _resolveGridAttachmentFiles(snapshot) {
+        if (snapshot?.kind === 'inventory') {
+            const sources = await this.grid.modules.get('core.inventory')?.api
+                ?.readFiles?.(snapshot.records || []) || [];
+            if (!sources.length) {
+                throw new Error('No readable file was found in that Inventory drop');
+            }
+            return sources.map(({ meta, blob }) => attachmentFileFromBlob(meta, blob));
+        }
+        if (snapshot?.kind === 'local') {
+            const meta = snapshot.file;
+            if (!meta?.hash) throw new Error('The local file drag payload is incomplete');
+            const blob = await this.grid.modules.get('core.files')?.api
+                ?.ensureBlob?.(null, meta);
+            return [attachmentFileFromBlob(meta, blob)];
+        }
+        if (snapshot?.kind === 'world') {
+            const entities = this.grid.modules.get('core.entities');
+            const files = this.grid.modules.get('core.files')?.api;
+            const resolved = [];
+            for (const id of snapshot.entityIds || []) {
+                const entity = entities?.api?.get?.(id);
+                if (entity?.type !== 'core:file') continue;
+                const blob = await files?.ensureBlob?.(id, entity.data);
+                resolved.push(attachmentFileFromBlob(entity.data, blob));
+            }
+            if (!resolved.length) {
+                throw new Error('No readable file was found in that space drop');
+            }
+            return resolved;
+        }
+        throw new Error('That Grid file drop is not supported');
+    },
+
+    _queueGridFiles(view, snapshot) {
+        if (view.disposed) return Promise.resolve();
+        const task = (async () => {
+            try {
+                const files = await this._resolveGridAttachmentFiles(snapshot);
+                await this._addFiles(view, files);
+            } catch (error) {
+                this._notify(error.message);
+            }
+        })();
         view.fileTasks.add(task);
         void task.finally(() => view.fileTasks.delete(task));
         return task;

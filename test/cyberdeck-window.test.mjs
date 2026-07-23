@@ -8,11 +8,14 @@ import {
 } from '../src/core/avatarDisc.js';
 import {
     CyberdeckWindow,
+    INVENTORY_FILE_MIME,
+    LOCAL_FILE_MIME,
     MODULE_MIME,
     createGridModuleDescriptor,
     extractExternalManifestId,
     findUnsupportedModuleImport,
     parseGridModuleDescriptor,
+    snapshotGridModuleDrop,
     snapshotNativeModuleDrop
 } from '../src/modules/core/ui/CyberdeckWindow.js';
 import { ModuleEntity } from '../src/modules/core/ui/ModuleEntity.js';
@@ -678,7 +681,8 @@ class FakeElement {
         const event = {
             code: '',
             key: '',
-            preventDefault() {},
+            defaultPrevented: false,
+            preventDefault() { this.defaultPrevented = true; },
             stopPropagation() {},
             target: this,
             currentTarget: this,
@@ -868,6 +872,28 @@ function createHarness(t) {
         registerKind(kind, builder) {
             this.kind = kind;
             this.builder = builder;
+        },
+        create(options) {
+            const win = {
+                ...options,
+                el: document.createElement('div'),
+                body: document.createElement('div'),
+                closed: false,
+                close: () => {
+                    if (win.closed) return;
+                    win.closed = true;
+                    this.windows.delete(win);
+                    win.el.remove();
+                    options.onDispose?.();
+                },
+                activate() {}
+            };
+            win.body.appendChild(options.content);
+            win.el.appendChild(win.body);
+            document.body.appendChild(win.el);
+            this.windows.add(win);
+            this.lastCreated = win;
+            return win;
         }
     };
     const cyberdeck = new CyberdeckWindow(grid, windowManager);
@@ -883,6 +909,7 @@ function createHarness(t) {
         cyberdeck,
         document,
         grid,
+        windowManager,
         scheduledRefreshes,
         replaceSceneApi() {
             activeSceneApi = makeSceneApi(() => { replacementToggleCalls++; });
@@ -1147,7 +1174,13 @@ test('dropping source only stages exact bytes; explicit review Install evaluates
             .map((button) => button.textContent),
         ['Import file…', 'Import folder…']
     );
-    const review = pane.querySelector('.cyb-mod-review');
+    assert.equal(pane.querySelector('.cyb-mod-review'), null,
+        'review no longer competes with the scrollable Modules pane');
+    const reviewWindow = harness.windowManager.lastCreated;
+    assert.equal(reviewWindow.title, 'Review module — ext.dropped');
+    assert.equal(reviewWindow.placeable, false);
+    const review = reviewWindow.content;
+    assert.equal(review.getAttribute('role'), 'alertdialog');
     assert.match(review.querySelector('.cyb-mod-review-warning').textContent,
         /renderer\/module authority/);
     assert.equal(review.querySelector('.cyb-mod-review-source').textContent, source);
@@ -1179,6 +1212,140 @@ test('dropping source only stages exact bytes; explicit review Install evaluates
     assert.equal(storedFiles.length, 1);
     assert.equal(await storedFiles[0].text(), source);
     assert.equal(harness.cyberdeck._moduleReview, null);
+    assert.equal(reviewWindow.closed, true);
+});
+
+test('Cyberdeck stages Inventory and local stored files through the review popup', async (t) => {
+    const harness = createHarness(t);
+    harness.cyberdeck._notify = () => {};
+    const inventorySource =
+        `export const manifest = { id: 'ext.inventory-drop' }; export default {};`;
+    const localSource =
+        `export const manifest = { id: 'ext.local-drop' }; export default {};`;
+    const originalGet = harness.grid.modules.get.bind(harness.grid.modules);
+    harness.grid.modules.get = (id) => {
+        if (id === 'core.inventory') {
+            return {
+                api: {
+                    async readFiles(records) {
+                        assert.deepEqual(records, [{ cid: 'inventory-file', path: [] }]);
+                        return [{
+                            meta: {
+                                name: 'inventory-drop.js',
+                                mimeType: 'text/javascript',
+                                lastModified: 10
+                            },
+                            blob: new Blob([inventorySource], { type: 'text/javascript' })
+                        }];
+                    }
+                }
+            };
+        }
+        if (id === 'core.files') {
+            return {
+                api: {
+                    async ensureBlob(fileId, meta) {
+                        assert.equal(fileId, null);
+                        assert.equal(meta.hash, 'a'.repeat(64));
+                        return new Blob([localSource], { type: 'text/javascript' });
+                    }
+                }
+            };
+        }
+        return originalGet(id);
+    };
+
+    const inventorySnapshot = snapshotGridModuleDrop({
+        types: [INVENTORY_FILE_MIME],
+        getData: () => JSON.stringify({
+            records: [{ cid: 'inventory-file', path: [] }]
+        })
+    });
+    const inventoryCandidate = await harness.cyberdeck._stageGridModuleImport(
+        inventorySnapshot
+    );
+    assert.equal(inventoryCandidate.moduleId, 'ext.inventory-drop');
+    assert.equal(
+        harness.windowManager.lastCreated.content
+            .querySelector('.cyb-mod-review-source').textContent,
+        inventorySource
+    );
+
+    const localSnapshot = snapshotGridModuleDrop({
+        types: [LOCAL_FILE_MIME],
+        getData: () => JSON.stringify({
+            file: {
+                hash: 'a'.repeat(64),
+                name: 'local-drop.js',
+                mimeType: 'text/javascript',
+                lastModified: 20
+            }
+        })
+    });
+    const localCandidate = await harness.cyberdeck._stageGridModuleImport(localSnapshot);
+    assert.equal(localCandidate.moduleId, 'ext.local-drop');
+    assert.equal(
+        harness.windowManager.lastCreated.content
+            .querySelector('.cyb-mod-review-source').textContent,
+        localSource
+    );
+});
+
+test('Cyberdeck space file drops preserve the source entity and open review', async (t) => {
+    const harness = createHarness(t);
+    harness.cyberdeck._notify = () => {};
+    const source =
+        `export const manifest = { id: 'ext.space-drop' }; export default {};`;
+    const entity = {
+        id: 'space-file',
+        type: 'core:file',
+        data: {
+            hash: 'b'.repeat(64),
+            name: 'space-drop.js',
+            mimeType: 'text/javascript'
+        }
+    };
+    const originalGet = harness.grid.modules.get.bind(harness.grid.modules);
+    harness.grid.modules.get = (id) => {
+        if (id === 'core.entities') {
+            return { api: { get: (entityId) => entityId === entity.id ? entity : null } };
+        }
+        if (id === 'core.files') {
+            return {
+                api: {
+                    async ensureBlob(entityId, meta) {
+                        assert.equal(entityId, entity.id);
+                        assert.equal(meta, entity.data);
+                        return new Blob([source], { type: 'text/javascript' });
+                    }
+                }
+            };
+        }
+        return originalGet(id);
+    };
+
+    const pane = renderModulesPane(harness);
+    const dropZone = pane.querySelector('.cyb-mod-import-zone');
+    assert.equal(dropZone.dataset.gridEntityDrop, 'core:file');
+    let preserved = null;
+    let response = null;
+    const event = dropZone.dispatch('grid:entity-drop', {
+        detail: {
+            entityIds: [entity.id],
+            preserveEntities(ids) { preserved = [...ids]; },
+            respondWith(promise) { response = promise; }
+        }
+    });
+    await response;
+
+    assert.deepEqual(preserved, [entity.id]);
+    assert.equal(harness.cyberdeck._moduleReview.moduleId, 'ext.space-drop');
+    assert.equal(event.defaultPrevented, true);
+    assert.equal(
+        harness.windowManager.lastCreated.content
+            .querySelector('.cyb-mod-review-source').textContent,
+        source
+    );
 });
 
 test('folder import follows addon.json client.entry and discloses ignored server files', async (t) => {

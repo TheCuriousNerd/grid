@@ -898,6 +898,27 @@ test('managed windows expose an accessible desktop privacy toggle beside the 3D 
     assert.equal(privateByDefault.privacyBtn.getAttribute('aria-pressed'), 'true');
 });
 
+test('transient managed windows can disable world placement', async (t) => {
+    const { manager } = createHarness(t);
+    const win = manager.create({
+        title: 'Review prompt',
+        placeable: false,
+        privatePlacement: true
+    });
+
+    assert.equal(win.placeable, false);
+    assert.equal(win.privatePlacement, false,
+        'non-placeable windows do not retain an inapplicable privacy state');
+    assert.equal(win.toggle3dBtn.hidden, true);
+    assert.equal(win.toggle3dBtn.disabled, true);
+    assert.equal(win.privacyBtn.hidden, true);
+    assert.equal(win.privacyBtn.disabled, true);
+    assert.equal(win.setPrivatePlacement(true), false);
+
+    await win.toggle3D();
+    assert.equal(win.entityId, null);
+});
+
 test('private placement serializes a generic anchor and its owner can retract it', async (t) => {
     const { grid, manager } = createHarness(t);
     const win = manager.create({

@@ -11,7 +11,9 @@ import { createTriggerComponentDefinition } from '../../../../src/modules/core/c
 import { WorldInteractions } from '../../../../src/modules/core/ui/WorldInteractions.js';
 
 import aiDev, {
+    AI_DEV_INVENTORY_FILE_MIME,
     AI_DEV_WORKSPACE_FILE_MIME,
+    AI_DEV_LOCAL_FILE_MIME,
     AI_DEV_LAUNCHER_COMPONENT_TYPE,
     MAX_REVIEW_SOURCE_BYTES,
     MAX_WORKSPACE_CACHE_BYTES,
@@ -27,6 +29,7 @@ import aiDev, {
     pendingApprovalEvents,
     projectTranscriptEvents,
     resolveAgentWebSocketURL,
+    snapshotAiDevAttachmentDrop,
     workspaceReadBytes
 } from '../index.js';
 
@@ -832,6 +835,100 @@ test('AI Dev Workspace tab exposes explicit review and file handoff controls', a
     assert.match(source, /button\('Place in space'/);
     assert.match(source, new RegExp(AI_DEV_WORKSPACE_FILE_MIME.replace(/[/.]/g, '\\$&')));
     assert.match(source, /requireCached: true/);
+});
+
+test('AI Dev resolves Inventory, local-library, and space files as private attachments', async () => {
+    const entities = new Map([[
+        'space-file',
+        {
+            id: 'space-file',
+            type: 'core:file',
+            data: {
+                hash: 'c'.repeat(64),
+                name: 'space-notes.txt',
+                mimeType: 'text/plain',
+                lastModified: 30
+            }
+        }
+    ]]);
+    const moduleMap = new Map([
+        ['core.inventory', {
+            api: {
+                async readFiles(records) {
+                    assert.deepEqual(records, [{ cid: 'inventory-file', path: [] }]);
+                    return [{
+                        meta: {
+                            name: 'inventory-notes.txt',
+                            mimeType: 'text/plain',
+                            lastModified: 10
+                        },
+                        blob: new Blob(['inventory'], { type: 'text/plain' })
+                    }];
+                }
+            }
+        }],
+        ['core.files', {
+            api: {
+                async ensureBlob(fileId, meta) {
+                    if (fileId === 'space-file') {
+                        assert.equal(meta, entities.get(fileId).data);
+                        return new Blob(['space'], { type: 'text/plain' });
+                    }
+                    assert.equal(fileId, null);
+                    assert.equal(meta.hash, 'b'.repeat(64));
+                    return new Blob(['local'], { type: 'text/plain' });
+                }
+            }
+        }],
+        ['core.entities', {
+            api: { get: (id) => entities.get(id) || null }
+        }]
+    ]);
+    const instance = Object.assign({}, aiDev, {
+        grid: { modules: { get: (id) => moduleMap.get(id) || null } }
+    });
+
+    const inventorySnapshot = snapshotAiDevAttachmentDrop({
+        types: [AI_DEV_INVENTORY_FILE_MIME],
+        getData: () => JSON.stringify({
+            records: [{ cid: 'inventory-file', path: [] }]
+        })
+    });
+    const [inventoryFile] = await instance._resolveGridAttachmentFiles(
+        inventorySnapshot
+    );
+    assert.equal(inventoryFile.name, 'inventory-notes.txt');
+    assert.equal(await inventoryFile.text(), 'inventory');
+
+    const localSnapshot = snapshotAiDevAttachmentDrop({
+        types: [AI_DEV_LOCAL_FILE_MIME],
+        getData: () => JSON.stringify({
+            file: {
+                hash: 'b'.repeat(64),
+                name: 'local-notes.txt',
+                mimeType: 'text/plain',
+                lastModified: 20
+            }
+        })
+    });
+    const [localFile] = await instance._resolveGridAttachmentFiles(localSnapshot);
+    assert.equal(localFile.name, 'local-notes.txt');
+    assert.equal(await localFile.text(), 'local');
+
+    const [spaceFile] = await instance._resolveGridAttachmentFiles({
+        kind: 'world',
+        entityIds: ['space-file']
+    });
+    assert.equal(spaceFile.name, 'space-notes.txt');
+    assert.equal(await spaceFile.text(), 'space');
+});
+
+test('AI Dev chat advertises and preserves internal file drops', async () => {
+    const source = await readFile(new URL('../index.js', import.meta.url), 'utf8');
+    assert.match(source, /root\.dataset\.gridEntityDrop = 'core:file'/);
+    assert.match(source, /preserveEntities\?\.\(entityIds\)/);
+    assert.match(source, /Drop files from the space, Inventory, or your computer/);
+    assert.ok(manifest.dependencies.includes('core.inventory'));
 });
 
 test('AI Dev disposes unsent attachments and waits for in-flight uploads', async () => {
