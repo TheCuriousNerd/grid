@@ -1,0 +1,186 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+
+import { sanitizeBrowserUrl } from '../electron/browser-urls.js';
+import webBrowser, {
+    DEFAULT_START_URL,
+    WEB_BROWSER_WINDOW_KIND,
+    buildBrowserPanelContent,
+    hasDesktopBrowserBridge,
+    manifest,
+    normalizeWebUrl
+} from '../public/modules/web-browser.js';
+
+function createStubDocument() {
+    const createElement = (tag) => ({
+        tag,
+        style: {},
+        children: [],
+        attributes: new Map(),
+        listeners: new Map(),
+        setAttribute(name, value) { this.attributes.set(name, value); },
+        appendChild(child) { this.children.push(child); return child; },
+        addEventListener(type, handler) { this.listeners.set(type, handler); }
+    });
+    return { createElement };
+}
+
+function createFakeGrid() {
+    const state = {
+        commands: new Map(),
+        windows: [],
+        helpPages: [],
+        kinds: new Map(),
+        logs: []
+    };
+    const ui = {
+        registerWindowKind(kind, builder) {
+            state.kinds.set(kind, builder);
+            return () => state.kinds.delete(kind);
+        },
+        registerHelpPage(page) {
+            state.helpPages.push(page);
+            return () => {};
+        },
+        createWindow(options) {
+            state.windows.push(options);
+            return { close() {} };
+        }
+    };
+    const consoleApi = {
+        registerCommand(name, callback, help, options) {
+            state.commands.set(name, { callback, help, options });
+        },
+        log(message, color) { state.logs.push({ message, color }); }
+    };
+    const ctx = {
+        previousState: undefined,
+        used: [],
+        use(disposable) { this.used.push(disposable); return disposable; },
+        hooks: { register() {} }
+    };
+    const grid = {
+        moduleId: 'ext.web-browser',
+        ctx,
+        hooks: ctx.hooks,
+        modules: {
+            get(id) {
+                if (id === 'core.ui') return { api: ui };
+                if (id === 'core.console') return { api: consoleApi };
+                return null;
+            },
+            on() {}
+        }
+    };
+    return { grid, ctx, state };
+}
+
+test('browser URL sanitizer accepts only web addresses', () => {
+    assert.equal(sanitizeBrowserUrl('example.com'), 'https://example.com/');
+    assert.equal(sanitizeBrowserUrl('  http://example.com/a?b=c  '), 'http://example.com/a?b=c');
+    assert.equal(sanitizeBrowserUrl('localhost:5173/page'), 'https://localhost:5173/page');
+    assert.equal(sanitizeBrowserUrl('HTTPS://Example.com'), 'https://example.com/');
+
+    assert.equal(sanitizeBrowserUrl('javascript:alert(1)'), null);
+    assert.equal(sanitizeBrowserUrl('file:///etc/passwd'), null);
+    assert.equal(sanitizeBrowserUrl('data:text/html,<b>x</b>'), null);
+    assert.equal(sanitizeBrowserUrl('ftp://example.com'), null);
+    assert.equal(sanitizeBrowserUrl('about:blank'), null);
+    assert.equal(sanitizeBrowserUrl('not a url'), null);
+    assert.equal(sanitizeBrowserUrl(''), null);
+    assert.equal(sanitizeBrowserUrl('   '), null);
+    assert.equal(sanitizeBrowserUrl(null), null);
+    assert.equal(sanitizeBrowserUrl(`https://example.com/${'a'.repeat(2100)}`), null);
+});
+
+test('module URL normalization matches the Electron sanitizer', () => {
+    for (const input of [
+        'example.com', 'localhost:5173/page', 'javascript:alert(1)', 'file:///x',
+        'http://example.com/a?b=c', 'not a url', 'about:blank', ''
+    ]) {
+        assert.equal(normalizeWebUrl(input), sanitizeBrowserUrl(input), input);
+    }
+});
+
+test('manifest declares a valid external module', () => {
+    assert.equal(manifest.id, 'ext.web-browser');
+    assert.deepEqual(manifest.dependencies, ['core.ui', 'core.console']);
+    assert.equal(WEB_BROWSER_WINDOW_KIND, 'ext.web-browser:browser');
+});
+
+test('panel content embeds a hardened iframe at the requested URL', () => {
+    const doc = createStubDocument();
+    const container = buildBrowserPanelContent({ url: 'example.com' }, doc);
+    const frameHost = container.children[1];
+    const iframe = frameHost.children[0];
+    assert.equal(iframe.tag, 'iframe');
+    assert.equal(iframe.src, 'https://example.com/');
+    assert.equal(iframe.referrerPolicy, 'no-referrer');
+    assert.equal(iframe.attributes.get('sandbox'), 'allow-scripts allow-forms');
+    assert.equal(iframe.attributes.get('credentialless'), '');
+
+    const fallback = buildBrowserPanelContent({ url: 'javascript:alert(1)' }, doc);
+    assert.equal(fallback.children[1].children[0].src, DEFAULT_START_URL);
+});
+
+test('module opens managed panels without the desktop bridge', async (t) => {
+    globalThis.document = createStubDocument();
+    t.after(() => { delete globalThis.document; });
+
+    const { grid, ctx, state } = createFakeGrid();
+    await webBrowser.onLoad(grid, ctx);
+    assert.equal(state.kinds.has(WEB_BROWSER_WINDOW_KIND), true);
+    assert.equal(state.helpPages.length, 1);
+    assert.equal(hasDesktopBrowserBridge(), false);
+
+    const browse = state.commands.get('browse');
+    assert.ok(browse);
+    await browse.callback(['example.com']);
+    assert.equal(state.windows.length, 1);
+    assert.equal(state.windows[0].kind, WEB_BROWSER_WINDOW_KIND);
+    assert.deepEqual(state.windows[0].params, { url: 'https://example.com/' });
+
+    await browse.callback(['javascript:alert(1)']);
+    assert.equal(state.windows.length, 1, 'rejected URL opens nothing');
+
+    webBrowser.onUnload(grid, {});
+});
+
+test('module spawns and tracks desktop windows through the bridge', async (t) => {
+    const opened = [];
+    const closed = [];
+    let nextId = 1;
+    globalThis.gridDesktop = {
+        async openBrowserWindow(url) {
+            opened.push(url);
+            return { id: nextId++, url };
+        },
+        async closeBrowserWindow(id) {
+            closed.push(id);
+            return { closed: true };
+        }
+    };
+    t.after(() => { delete globalThis.gridDesktop; });
+
+    const { grid, ctx } = createFakeGrid();
+    await webBrowser.onLoad(grid, ctx);
+    assert.equal(hasDesktopBrowserBridge(), true);
+
+    const first = await webBrowser.api.open('example.com');
+    assert.deepEqual(first, { desktop: true, url: 'https://example.com/', id: 1 });
+    await webBrowser.api.open('http://localhost:312/index.html');
+    assert.deepEqual(opened, ['https://example.com/', 'http://localhost:312/index.html']);
+
+    await assert.rejects(() => webBrowser.api.open('file:///etc/passwd'), /http\(s\)/);
+
+    // A hot reload keeps tracking the still-open desktop windows...
+    const carried = webBrowser.onUnload(grid, { reloading: true });
+    assert.deepEqual(carried.desktopWindowIds.sort(), [1, 2]);
+    const reload = createFakeGrid();
+    reload.ctx.previousState = carried;
+    await webBrowser.onLoad(reload.grid, reload.ctx);
+
+    // ...and a real unload closes them.
+    webBrowser.onUnload(reload.grid, {});
+    assert.deepEqual(closed.sort(), [1, 2]);
+});

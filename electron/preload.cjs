@@ -238,6 +238,17 @@ async function waitForLegacyGrant(file, referencePath = null, grantId = null, ca
 }
 
 contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
+    // Spawn a real desktop browser window (ext.web-browser module). The URL
+    // is validated in the main process; only http(s) pages can be opened and
+    // the content runs in an isolated session with no bridge of its own.
+    async openBrowserWindow(url) {
+        return await ipcRenderer.invoke('grid:browser-open', { url });
+    },
+
+    async closeBrowserWindow(id) {
+        return await ipcRenderer.invoke('grid:browser-close', { id });
+    },
+
     async startMissingFileSearch(targets) {
         if (Array.isArray(targets) && targets.length > 10_000) {
             throw new Error('Too many missing files were supplied');
