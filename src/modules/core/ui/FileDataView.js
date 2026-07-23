@@ -309,7 +309,12 @@ function normalizeLocalStorageStatus(raw, locallyAvailable = false) {
         label = 'Partial remote cache';
     }
 
-    return { referenced, broken, label };
+    const available = !broken && (
+        locallyAvailable || value.available === true || value.exists === true ||
+        ['blob', 'copy', 'stored', 'managed', 'owned', 'memory'].includes(kind) ||
+        (referenced && value.available !== false)
+    );
+    return { referenced, broken, available, label };
 }
 
 function transferLabel(snapshot) {
@@ -674,17 +679,20 @@ export function createFileDataView(grid, entityOrId) {
         const api = filesApi(grid);
         let raw = null;
         if (typeof api?.getTransferSnapshot === 'function') {
-            raw = await api.getTransferSnapshot(entityId);
+            raw = await api.getTransferSnapshot(entityId, manifest);
         }
         let rawStorageStatus = null;
         if (manifest.hash && typeof api?.getLocalStorageStatus === 'function') {
             rawStorageStatus = await api.getLocalStorageStatus(manifest.hash);
         }
         if (!root.isConnected || generation === undefined) return;
-        const snapshot = normalizeTransfer(raw || {}, manifest);
+        let snapshot = normalizeTransfer(raw || {}, manifest);
         const storageStatus = normalizeLocalStorageStatus(
             rawStorageStatus,
             isAvailable(snapshot));
+        if (!raw && storageStatus.available && !isAvailable(snapshot)) {
+            snapshot = normalizeTransfer({ state: 'local' }, manifest);
+        }
         state.textContent = transferLabel(snapshot);
         state.dataset.state = snapshot.state;
         setProgress(progress, isAvailable(snapshot) ? 1 : snapshot.progress);
