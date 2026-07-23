@@ -143,8 +143,8 @@ export default {
                                 : status.binary?.available
                                     ? `Code IDE ready (${status.binary.version}); run "ide" to open`
                                     : status.managed?.supported
-                                        ? `code-server ${status.managed.version} will be installed automatically (~${status.managed.sizeMb} MB) on first open`
-                                        : `code-server missing: ${status.binary?.error || 'unknown'}`,
+                                        ? `${status.managed.product} ${status.managed.version} will be installed automatically (~${status.managed.sizeMb} MB) on first open`
+                                        : `IDE backend missing: ${status.binary?.error || 'unknown'}`,
                         status.unavailable ? '#ff7272' : '#67d8ef',
                         status.unavailable ? 'error' : 'info'
                     );
@@ -521,10 +521,12 @@ export default {
         this.busy = true;
         this._renderAll();
         try {
-            const status = await this._request('ide/start', {}, 60_000);
+            // serve-web's first start downloads VS Code server components;
+            // the host enforces its own per-flavor timeout below this one.
+            const status = await this._request('ide/start', {}, 11 * 60_000);
             this.status = { ...this.status, connected: true, message: 'Connected', ...status };
             this.grid.modules.get('core.ui')?.api?.showNotification?.(
-                `code-server running on 127.0.0.1:${status.port}`, 3200
+                `IDE running on localhost:${status.port}`, 3200
             );
         } catch (error) {
             this.autoFlowFailed = true;
@@ -758,18 +760,19 @@ export default {
         view.statusDot.style.background = running
             ? '#39d98a'
             : status.connected ? '#e8c268' : '#5b6478';
+        const product = status.managed?.product || 'code-server';
         view.statusText.textContent = provisioning
-            ? 'Setting up code-server…'
+            ? `Setting up ${product}…`
             : this.busy
                 ? 'Working…'
                 : running
-                    ? `Running on 127.0.0.1:${status.port}`
+                    ? `Running on localhost:${status.port}`
                     : status.connected
                         ? status.binary?.available
                             ? `Ready — ${status.binary.version}`
                             : status.managed?.supported
-                                ? 'code-server will be installed automatically'
-                                : 'code-server is unavailable on this platform'
+                                ? `${product} will be installed automatically`
+                                : 'No IDE backend is available on this platform'
                         : status.message || 'Not connected';
 
         view.startButton.style.display = !running ? '' : 'none';
@@ -789,10 +792,10 @@ export default {
             const total = Number(this.provisioning?.totalBytes) || 0;
             const percent = total ? Math.min(100, Math.round(received / total * 100)) : 0;
             view.progressLabel.textContent = phase === 'download'
-                ? `Downloading code-server ${this.provisioning?.version || ''} — ${percent}%`
+                ? `Downloading ${product} ${this.provisioning?.version || ''} — ${percent}%`
                 : phase === 'verify'
                     ? 'Verifying the download against its pinned digest…'
-                    : 'Unpacking code-server…';
+                    : `Unpacking ${product}…`;
             view.progressBar.style.width = phase === 'download' ? `${percent}%` : '100%';
             view.progressCancel.style.display = phase === 'download' ? '' : 'none';
         }
@@ -837,8 +840,9 @@ export default {
                     ? 'Authorizing grants the IDE window — including its terminal — access to this computer as your OS user.'
                     : (status.message || '');
             } else if (provisioning) {
-                headline.textContent = 'Setting up code-server';
-                detail.textContent = 'Grid is downloading the pinned code-server release, verifying ' +
+                const product = status.managed?.product || 'code-server';
+                headline.textContent = `Setting up ${product}`;
+                detail.textContent = `Grid is downloading the pinned ${product} release, verifying ` +
                     'its digest, and installing it under the Grid data directory. The IDE starts ' +
                     'automatically when this finishes.';
             } else if (!status.binary?.available) {
@@ -848,18 +852,21 @@ export default {
                         : 'Preparing automatic setup…';
                     detail.textContent = this.autoFlowFailed
                         ? `${status.message || 'The install failed.'} Press "Install & start" to try again.`
-                        : `code-server ${status.managed.version} (~${status.managed.sizeMb} MB) will be ` +
-                            'downloaded from github.com/coder/code-server and verified against a pinned digest.';
+                        : `${status.managed.product} ${status.managed.version} (~${status.managed.sizeMb} MB) ` +
+                            `will be downloaded from ${status.managed.host || 'its pinned release host'} ` +
+                            'and verified against a pinned digest.';
                 } else {
-                    headline.textContent = 'code-server is unavailable on this platform';
-                    detail.textContent = 'code-server has no build for this OS/architecture. ' +
-                        (status.binary?.error || '');
+                    headline.textContent = 'No IDE backend is available on this platform';
+                    detail.textContent = status.binary?.error || '';
                 }
             } else {
                 headline.textContent = 'The IDE is not running';
                 detail.textContent = this.autoFlowFailed
                     ? `${status.message || 'Starting failed.'} Press Start IDE to try again.`
-                    : 'Starting code-server with your per-profile workspace…';
+                    : status.flavor === 'serve-web'
+                        ? 'Starting VS Code with your per-profile workspace. The very first start ' +
+                            'downloads VS Code server components from Microsoft and can take a few minutes.'
+                        : 'Starting code-server with your per-profile workspace…';
             }
             view.placeholder.append(headline, detail);
         }

@@ -16,9 +16,12 @@ import {
     CodeServerRuntime,
     IdeHost,
     MANAGED_CODE_SERVER,
+    MANAGED_RUNTIMES,
     MAX_TRANSFER_BYTES,
     TokenProxy,
     createServerAddon,
+    defaultIdeFlavor,
+    isWindowsPipePath,
     minimalChildEnvironment,
     resolveCodeServerBinary,
     safeImportFileName
@@ -257,14 +260,49 @@ test('import file names are sanitized', () => {
     assert.equal(safeImportFileName(''), 'file');
 });
 
-test('the pinned managed release table is complete', () => {
-    assert.match(MANAGED_CODE_SERVER.version, /^\d+\.\d+\.\d+$/);
-    assert.match(MANAGED_CODE_SERVER.baseUrl, /^https:\/\/github\.com\/coder\/code-server\/releases\/download\//);
-    for (const [platform, asset] of Object.entries(MANAGED_CODE_SERVER.assets)) {
-        assert.match(asset.sha256, /^[a-f0-9]{64}$/, `${platform} must carry a real sha256 pin`);
-        assert.ok(Number.isInteger(asset.size) && asset.size > 1024 * 1024, `${platform} size`);
-        assert.ok(asset.file.includes(MANAGED_CODE_SERVER.version), `${platform} filename version`);
+test('the pinned managed release tables are complete', () => {
+    assert.equal(MANAGED_RUNTIMES['code-server'], MANAGED_CODE_SERVER);
+    for (const [flavor, spec] of Object.entries(MANAGED_RUNTIMES)) {
+        assert.match(spec.version, /^\d+\.\d+\.\d+$/, `${flavor} version`);
+        assert.match(spec.baseUrl, /^https:\/\//, `${flavor} baseUrl`);
+        assert.ok(['dir', 'flat'].includes(spec.archiveLayout), `${flavor} layout`);
+        for (const [platform, asset] of Object.entries(spec.assets)) {
+            assert.match(asset.sha256, /^[a-f0-9]{64}$/, `${flavor}/${platform} must carry a real sha256 pin`);
+            assert.ok(Number.isInteger(asset.size) && asset.size > 1024 * 1024, `${flavor}/${platform} size`);
+            if (spec.archiveLayout === 'flat') {
+                assert.ok(asset.binary, `${flavor}/${platform} flat assets name their binary`);
+            }
+        }
     }
+    // The whole point of serve-web is Windows coverage.
+    assert.ok(MANAGED_RUNTIMES['serve-web'].assets['win32-x64']);
+    assert.ok(MANAGED_RUNTIMES['serve-web'].assets['win32-arm64']);
+    assert.equal(MANAGED_RUNTIMES['serve-web'].assets['win32-x64'].binary, 'code.exe');
+});
+
+test('flavor selection prefers serve-web on Windows and honors the env override', () => {
+    assert.equal(defaultIdeFlavor('win32', {}), 'serve-web');
+    assert.equal(defaultIdeFlavor('darwin', {}), 'code-server');
+    assert.equal(defaultIdeFlavor('linux', {}), 'code-server');
+    assert.equal(defaultIdeFlavor('darwin', { GRID_CODE_IDE_BACKEND: 'serve-web' }), 'serve-web');
+    assert.equal(defaultIdeFlavor('win32', { GRID_CODE_IDE_BACKEND: 'code-server' }), 'code-server');
+    assert.equal(defaultIdeFlavor('win32', { GRID_CODE_IDE_BACKEND: 'bogus' }), 'serve-web');
+});
+
+test('socket paths become named pipes on Windows', async () => {
+    await withTempDir('grid-code-ide-pipe-', async (dataDir) => {
+        const host = makeHost(dataDir);
+        try {
+            const pipePath = host._socketPathFor('a'.repeat(40), 'win32');
+            assert.match(pipePath, /^\\\\\.\\pipe\\grid-ide-[a-f0-9]{16}$/);
+            assert.ok(isWindowsPipePath(pipePath));
+            const posixPath = host._socketPathFor('a'.repeat(40), 'darwin');
+            assert.ok(!isWindowsPipePath(posixPath));
+            assert.ok(posixPath.startsWith(os.tmpdir()));
+        } finally {
+            await host.close();
+        }
+    });
 });
 
 test('a new profile pairs with an explicit confirmation and persists authorization', async () => {
@@ -607,7 +645,7 @@ test('a stub code-server binary runs on a unix socket behind the token proxy', {
         try {
             const started = await runtime.start();
             assert.ok(runtime.running);
-            assert.match(started.url, /^http:\/\/127\.0\.0\.1:\d+\/t\/[A-Za-z0-9_-]{32}$/);
+            assert.match(started.url, /^http:\/\/localhost:\d+\/t\/[A-Za-z0-9_-]{32}$/);
 
             const response = await fetch(`${started.url}/probe`);
             assert.equal(response.status, 200);
@@ -803,6 +841,102 @@ test('transfer limits are enforced', async () => {
             );
         } finally {
             await host.close();
+        }
+    });
+});
+
+const STUB_SERVE_WEB_SOURCE = `#!/usr/bin/env node
+const fsm = require('fs');
+const args = process.argv.slice(2);
+if (args.includes('--version')) { console.log('code 9.9.9-sw (stub commit)'); process.exit(0); }
+if (args[0] !== 'serve-web') { console.error('expected serve-web subcommand'); process.exit(2); }
+const value = (flag) => args[args.indexOf(flag) + 1];
+const workspace = value('--default-folder');
+fsm.writeFileSync(require('path').join(workspace, 'sw-env.json'), JSON.stringify({ args }));
+const socketPath = value('--socket-path');
+try { fsm.unlinkSync(socketPath); } catch { /* fresh socket */ }
+require('http').createServer((request, response) => {
+    response.statusCode = 200;
+    response.end('sw-ok:' + request.url);
+}).listen(socketPath);
+process.on('SIGTERM', () => process.exit(0));
+`;
+
+test('the serve-web flavor provisions a flat CLI archive and starts through the proxy', {
+    skip: POSIX_ONLY
+}, async () => {
+    await withTempDir('grid-code-ide-sw-', async (root) => {
+        // Miniature "CLI release": a tarball containing one flat binary.
+        const stagingDir = path.join(root, 'pkg');
+        await fs.mkdir(stagingDir, { recursive: true });
+        await fs.writeFile(path.join(stagingDir, 'code'), STUB_SERVE_WEB_SOURCE, { mode: 0o755 });
+        const tarball = path.join(root, 'cli.tar.gz');
+        const tarResult = spawnSync('tar', ['-czf', tarball, '-C', stagingDir, 'code']);
+        assert.equal(tarResult.status, 0, tarResult.stderr?.toString());
+        const bytes = await fs.readFile(tarball);
+        const releases = http.createServer((_request, response) => response.end(bytes));
+        await new Promise((resolve) => releases.listen(0, '127.0.0.1', resolve));
+
+        const managedRuntime = {
+            flavor: 'serve-web',
+            product: 'VS Code',
+            version: '9.9.9',
+            baseUrl: `http://127.0.0.1:${releases.address().port}/`,
+            archiveLayout: 'flat',
+            assets: {
+                [`${process.platform}-${process.arch}`]: {
+                    file: 'cli.tar.gz',
+                    binary: 'code',
+                    size: bytes.length,
+                    sha256: createHash('sha256').update(bytes).digest('hex')
+                }
+            }
+        };
+        const dataDir = path.join(root, 'data');
+        const identity = await createIdentity();
+        const host = makeHost(dataDir, { flavor: 'serve-web', managedRuntime });
+        try {
+            const { socket } = await pairSocket(host, identity);
+            const before = await requestOn(socket, 'status/read');
+            assert.equal(before.flavor, 'serve-web');
+            assert.equal(before.managed.product, 'VS Code');
+            assert.equal(before.binary.available, false);
+
+            const installed = await requestOn(socket, 'runtime/install');
+            assert.equal(installed.installed, true);
+            assert.ok(installed.binary.endsWith(path.join('serve-web-9.9.9', 'code')));
+            assert.match(installed.version, /9\.9\.9-sw/);
+
+            const started = await requestOn(socket, 'ide/start', {}, 'sw-start');
+            assert.equal(started.running, true);
+            assert.match(started.url, /^http:\/\/localhost:\d+\/t\/[A-Za-z0-9_-]{32}$/);
+
+            const response = await fetch(`${started.url}/probe`);
+            assert.equal(response.status, 200);
+            // serve-web mode forwards the token prefix so the backend's
+            // --server-base-path URLs resolve.
+            assert.match(await response.text(), /^sw-ok:\/t\/[A-Za-z0-9_-]{32}\/probe$/);
+
+            const workspaceDir = (await requestOn(socket, 'status/read')).workspaceFolder;
+            const swEnv = JSON.parse(await fs.readFile(path.join(workspaceDir, 'sw-env.json'), 'utf8'));
+            assert.equal(swEnv.args[0], 'serve-web');
+            assert.ok(swEnv.args.includes('--without-connection-token'));
+            assert.ok(swEnv.args.includes('--server-base-path'));
+            assert.match(
+                swEnv.args[swEnv.args.indexOf('--server-base-path') + 1],
+                /^\/t\/[A-Za-z0-9_-]{32}$/
+            );
+            assert.ok(swEnv.args.includes('--accept-server-license-terms'));
+            assert.ok(swEnv.args.includes('--disable-telemetry'));
+            assert.ok(swEnv.args.includes('--server-data-dir'));
+            assert.ok(swEnv.args.includes('--cli-data-dir'));
+            assert.equal(swEnv.args[swEnv.args.indexOf('--default-folder') + 1], workspaceDir);
+
+            const stopped = await requestOn(socket, 'ide/stop');
+            assert.equal(stopped.running, false);
+        } finally {
+            await host.close();
+            await new Promise((resolve) => releases.close(resolve));
         }
     });
 });

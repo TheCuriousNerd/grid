@@ -40,6 +40,10 @@ const MAX_SESSIONS = 8;
 const SESSION_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
 const RUNTIME_IDLE_STOP_MS = 10 * 60 * 1000;
 const RUNTIME_START_TIMEOUT_MS = 30_000;
+// serve-web's first start downloads the matching VS Code server component
+// from Microsoft before it begins serving; allow it far longer than a warm
+// start needs.
+const SERVE_WEB_START_TIMEOUT_MS = 10 * 60 * 1000;
 const RUNTIME_STOP_GRACE_MS = 3_000;
 const PROVISION_TIMEOUT_MS = 15 * 60 * 1000;
 
@@ -50,35 +54,98 @@ const MAX_WORKSPACE_FILES = 1_000;
 const MAX_WORKSPACE_ENTRIES = 8_000;
 const MAX_WORKSPACE_DEPTH = 16;
 
-// The managed code-server release. Version, per-platform asset names, sizes,
-// and SHA-256 digests are pinned at authoring time; the installer refuses
-// anything that does not match bit-for-bit. Update all fields together.
-export const MANAGED_CODE_SERVER = Object.freeze({
-    version: '4.117.0',
-    baseUrl: 'https://github.com/coder/code-server/releases/download/v4.117.0/',
-    assets: Object.freeze({
-        'darwin-arm64': Object.freeze({
-            file: 'code-server-4.117.0-macos-arm64.tar.gz',
-            size: 117517998,
-            sha256: '40d2a4a2e057c195dc84773891a49fec291f6cc400b0d54efaaac341a0219429'
-        }),
-        'darwin-x64': Object.freeze({
-            file: 'code-server-4.117.0-macos-amd64.tar.gz',
-            size: 119115098,
-            sha256: '4739f333988badcbccea905088a1890d514922e643d19494ad3081d5d5a026ca'
-        }),
-        'linux-x64': Object.freeze({
-            file: 'code-server-4.117.0-linux-amd64.tar.gz',
-            size: 125810993,
-            sha256: '5616650cc65a82046eb7ab24b794da6632a3292d07df06908800d75544962391'
-        }),
-        'linux-arm64': Object.freeze({
-            file: 'code-server-4.117.0-linux-arm64.tar.gz',
-            size: 125079995,
-            sha256: '70d376cd554403f45311de207f828f58ddd91f23df73afaf0eaa7e50987936a6'
+// Managed IDE backends. Two flavors:
+// - 'code-server' (Coder's fork; macOS/Linux — it publishes no Windows build)
+// - 'serve-web' (Microsoft's VS Code CLI running `code serve-web`; the only
+//   first-party VS Code web server with Windows builds; its CLI downloads the
+//   matching VS Code server component from Microsoft on first start)
+// Versions, per-platform asset names, byte sizes, and SHA-256 digests are
+// pinned at authoring time; the installer refuses anything that does not
+// match bit-for-bit. Update each flavor's fields together.
+export const MANAGED_RUNTIMES = Object.freeze({
+    'code-server': Object.freeze({
+        flavor: 'code-server',
+        product: 'code-server',
+        version: '4.117.0',
+        baseUrl: 'https://github.com/coder/code-server/releases/download/v4.117.0/',
+        archiveLayout: 'dir',
+        binaryPath: Object.freeze(['bin', 'code-server']),
+        assets: Object.freeze({
+            'darwin-arm64': Object.freeze({
+                file: 'code-server-4.117.0-macos-arm64.tar.gz',
+                size: 117517998,
+                sha256: '40d2a4a2e057c195dc84773891a49fec291f6cc400b0d54efaaac341a0219429'
+            }),
+            'darwin-x64': Object.freeze({
+                file: 'code-server-4.117.0-macos-amd64.tar.gz',
+                size: 119115098,
+                sha256: '4739f333988badcbccea905088a1890d514922e643d19494ad3081d5d5a026ca'
+            }),
+            'linux-x64': Object.freeze({
+                file: 'code-server-4.117.0-linux-amd64.tar.gz',
+                size: 125810993,
+                sha256: '5616650cc65a82046eb7ab24b794da6632a3292d07df06908800d75544962391'
+            }),
+            'linux-arm64': Object.freeze({
+                file: 'code-server-4.117.0-linux-arm64.tar.gz',
+                size: 125079995,
+                sha256: '70d376cd554403f45311de207f828f58ddd91f23df73afaf0eaa7e50987936a6'
+            })
+        })
+    }),
+    'serve-web': Object.freeze({
+        flavor: 'serve-web',
+        product: 'VS Code',
+        version: '1.130.0',
+        baseUrl: 'https://update.code.visualstudio.com/commit:1b6a188127eeaf9194f945eb6eb89a657e93c54c/',
+        archiveLayout: 'flat',
+        assets: Object.freeze({
+            'win32-x64': Object.freeze({
+                file: 'cli-win32-x64/stable',
+                binary: 'code.exe',
+                size: 9545002,
+                sha256: 'c814d25d1c3ba106266c2048f57c5107e9a0c05b69535efd9085e6420cb1ed8e'
+            }),
+            'win32-arm64': Object.freeze({
+                file: 'cli-win32-arm64/stable',
+                binary: 'code.exe',
+                size: 8571425,
+                sha256: 'a0e779096c7f7488b982af8919fee854c186553d47edac20a3c3430a8526c97b'
+            }),
+            'darwin-arm64': Object.freeze({
+                file: 'cli-darwin-arm64/stable',
+                binary: 'code',
+                size: 8318822,
+                sha256: '6a3dda80a310db0e449d37dcbb67922dc43095e97b5b2df4603bfea67b2cc054'
+            }),
+            'darwin-x64': Object.freeze({
+                file: 'cli-darwin-x64/stable',
+                binary: 'code',
+                size: 9097223,
+                sha256: '46ca80712f04810beaa20e9f518795c6460c37d6edd1a53f13ae9f3618856ee7'
+            }),
+            'linux-x64': Object.freeze({
+                file: 'cli-linux-x64/stable',
+                binary: 'code',
+                size: 12033806,
+                sha256: 'e673d01efc0fd6280013812f9404b7b1e270cbce6810f092cfabbdc3f8c7f549'
+            }),
+            'linux-arm64': Object.freeze({
+                file: 'cli-linux-arm64/stable',
+                binary: 'code',
+                size: 11241025,
+                sha256: 'ac553e7917f7e1a4a8b368d6f7710273b9eef9ddcfdb0a8276b13c2092c38a69'
+            })
         })
     })
 });
+export const MANAGED_CODE_SERVER = MANAGED_RUNTIMES['code-server'];
+
+export function defaultIdeFlavor(platform = process.platform, env = process.env) {
+    const configured = env.GRID_CODE_IDE_BACKEND;
+    if (configured && MANAGED_RUNTIMES[configured]) return configured;
+    return platform === 'win32' ? 'serve-web' : 'code-server';
+}
 
 const WORKSPACE_MIME_TYPES = new Map([
     ['.js', 'text/javascript'],
@@ -133,7 +200,8 @@ export function minimalChildEnvironment(source = process.env) {
     // and locale/temp basics. Everything else stays out of the child.
     const allowed = [
         'HOME', 'PATH', 'SHELL', 'USER', 'LANG', 'LC_ALL', 'LC_CTYPE',
-        'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'WINDIR', 'USERPROFILE'
+        'TMPDIR', 'TEMP', 'TMP', 'SystemRoot', 'WINDIR', 'USERPROFILE',
+        'APPDATA', 'LOCALAPPDATA', 'ComSpec'
     ];
     const env = {};
     for (const key of allowed) {
@@ -293,27 +361,33 @@ async function verifyBinary(candidate) {
     };
 }
 
-export async function resolveCodeServerBinary(
-    configuredBin = process.env.GRID_CODE_SERVER_BIN,
-    { managedPath = null } = {}
-) {
+export async function resolveIdeBinary({
+    flavor = 'code-server',
+    configured = null,
+    managedPath = null
+} = {}) {
     const candidates = [];
-    if (configuredBin) candidates.push(configuredBin);
+    if (configured) candidates.push(configured);
     if (managedPath) candidates.push(managedPath);
-    // Validate PATH lookups by running --version instead of trusting their
-    // existence; a Finder-launched packaged app has a minimal PATH, so probe
-    // the common Homebrew and npm prefixes explicitly as well.
-    candidates.push('code-server');
-    if (process.platform !== 'win32') {
-        candidates.push('/opt/homebrew/bin/code-server', '/usr/local/bin/code-server');
+    if (flavor === 'code-server') {
+        // Validate PATH lookups by running --version instead of trusting
+        // their existence; a Finder-launched packaged app has a minimal PATH,
+        // so probe the common Homebrew prefixes explicitly as well.
+        candidates.push('code-server');
+        if (process.platform !== 'win32') {
+            candidates.push('/opt/homebrew/bin/code-server', '/usr/local/bin/code-server');
+        }
     }
+    // serve-web deliberately probes only explicit and managed binaries: a
+    // PATH `code` is usually the desktop VS Code shim, whose version drifts
+    // from the pinned CLI this add-on expects.
 
     const seen = new Set();
     const failures = [];
     for (const candidate of candidates) {
         if (!candidate || seen.has(candidate)) continue;
         seen.add(candidate);
-        if (candidate.includes('/') && !fs.existsSync(candidate)) {
+        if ((candidate.includes('/') || candidate.includes('\\')) && !fs.existsSync(candidate)) {
             failures.push(`${candidate}: not found`);
             continue;
         }
@@ -322,10 +396,26 @@ export async function resolveCodeServerBinary(
         failures.push(checked.failure);
     }
     const error = new Error(
-        'No working code-server was found. ' + failures.join('; ')
+        `No working ${flavor === 'serve-web' ? 'VS Code CLI' : 'code-server'} was found. ` +
+        failures.join('; ')
     );
-    error.code = 'CODE_SERVER_MISSING';
+    error.code = 'IDE_BINARY_MISSING';
     throw error;
+}
+
+export async function resolveCodeServerBinary(
+    configuredBin = process.env.GRID_CODE_SERVER_BIN,
+    { managedPath = null } = {}
+) {
+    return await resolveIdeBinary({
+        flavor: 'code-server',
+        configured: configuredBin || null,
+        managedPath
+    });
+}
+
+export function isWindowsPipePath(value) {
+    return typeof value === 'string' && /^\\\\[.?]\\pipe\\/.test(value);
 }
 
 // --- Managed provisioning --------------------------------------------------
@@ -368,10 +458,13 @@ async function downloadToFileWithHash(url, destination, { expectedSize, signal, 
     return { sha256: hash.digest('hex'), size: received };
 }
 
-function extractTarGz(tarballPath, destinationDir) {
+function extractArchive(archivePath, destinationDir) {
+    // bsdtar (macOS, Windows 10+) auto-detects gzip tarballs and zip files
+    // with -xf; GNU tar auto-detects compression, and only ever sees the
+    // Linux .tar.gz assets.
     return new Promise((resolve, reject) => {
         fs.mkdirSync(destinationDir, { recursive: true, mode: 0o700 });
-        const child = spawn('tar', ['-xzf', tarballPath, '-C', destinationDir], {
+        const child = spawn('tar', ['-xf', archivePath, '-C', destinationDir], {
             shell: false,
             stdio: ['ignore', 'ignore', 'pipe'],
             env: minimalChildEnvironment()
@@ -383,7 +476,7 @@ function extractTarGz(tarballPath, destinationDir) {
         child.once('error', reject);
         child.once('exit', (code) => {
             if (code === 0) resolve();
-            else reject(new Error(`Extracting code-server failed: ${stderr.trim() || `tar exited ${code}`}`));
+            else reject(new Error(`Extracting the IDE archive failed: ${stderr.trim() || `tar exited ${code}`}`));
         });
     });
 }
@@ -424,10 +517,14 @@ function pollSocketReady(socketPath, deadline, isDead) {
 // reach code-server, and responses carry no-referrer so the token cannot leak
 // through Referer headers from embedded content.
 export class TokenProxy {
-    constructor({ socketPath, token, logger = console }) {
+    constructor({ socketPath, token, forwardPrefix = false, logger = console }) {
         this.socketPath = socketPath;
         this.token = token;
         this.prefix = `/t/${token}`;
+        // serve-web is spawned with --server-base-path equal to the token
+        // prefix so its absolute asset URLs stay tokenized; in that mode the
+        // proxy validates the prefix but forwards the URL unchanged.
+        this.forwardPrefix = forwardPrefix;
         this.logger = logger;
         this.server = null;
         this.port = null;
@@ -452,13 +549,19 @@ export class TokenProxy {
 
     _forwardHeaders(headers, { upgrade = false } = {}) {
         const forwarded = { ...headers };
+        delete forwarded.referer;
+        if (this.forwardPrefix) {
+            // serve-web sees the browser's own self-consistent Host/Origin
+            // pair (both localhost:<proxy port>); rewriting them breaks its
+            // remote-tunnel validation mid-stream.
+            return forwarded;
+        }
         // code-server validates Host/Origin agreement on websockets to block
         // cross-site socket hijacking; behind the trusted local proxy we pin
         // both to the same value.
         forwarded.host = 'localhost';
         if (upgrade) forwarded.origin = 'http://localhost';
         else delete forwarded.origin;
-        delete forwarded.referer;
         return forwarded;
     }
 
@@ -477,7 +580,7 @@ export class TokenProxy {
                     return;
                 }
                 const proxied = socketHttpRequest(this.socketPath, {
-                    path: target.path,
+                    path: this.forwardPrefix ? req.url : target.path,
                     method: req.method,
                     headers: this._forwardHeaders(req.headers)
                 });
@@ -503,7 +606,7 @@ export class TokenProxy {
                     return;
                 }
                 const proxied = socketHttpRequest(this.socketPath, {
-                    path: target.path,
+                    path: this.forwardPrefix ? req.url : target.path,
                     method: req.method,
                     headers: this._forwardHeaders(req.headers, { upgrade: true })
                 });
@@ -561,10 +664,13 @@ export class TokenProxy {
     }
 }
 
-// Owns one spawned code-server process bound to one workspace directory,
-// listening on a private unix socket behind a TokenProxy.
+// Owns one spawned IDE backend process bound to one workspace directory,
+// listening on a private unix socket (or Windows named pipe) behind a
+// TokenProxy. Flavors: 'code-server' spawns Coder's code-server; 'serve-web'
+// spawns Microsoft's VS Code CLI as `code serve-web`.
 export class CodeServerRuntime {
-    constructor({ binary, version, workspace, runtimeStateRoot, socketPath, logger = console }) {
+    constructor({ binary, version, workspace, runtimeStateRoot, socketPath, flavor = 'code-server', logger = console }) {
+        this.flavor = flavor === 'serve-web' ? 'serve-web' : 'code-server';
         this.binary = binary;
         this.version = version;
         this.workspace = workspace;
@@ -593,30 +699,59 @@ export class CodeServerRuntime {
     }
 
     async _start() {
-        fs.mkdirSync(path.join(this.runtimeStateRoot, 'data'), { recursive: true, mode: 0o700 });
-        fs.mkdirSync(path.join(this.runtimeStateRoot, 'config'), { recursive: true, mode: 0o700 });
-        const socketDir = path.dirname(this.socketPath);
-        fs.mkdirSync(socketDir, { recursive: true, mode: 0o700 });
-        try { fs.chmodSync(socketDir, 0o700); } catch { /* non-POSIX filesystem */ }
-        try { fs.unlinkSync(this.socketPath); } catch { /* no stale socket */ }
+        const pipe = isWindowsPipePath(this.socketPath);
+        if (!pipe) {
+            const socketDir = path.dirname(this.socketPath);
+            fs.mkdirSync(socketDir, { recursive: true, mode: 0o700 });
+            try { fs.chmodSync(socketDir, 0o700); } catch { /* non-POSIX filesystem */ }
+            try { fs.unlinkSync(this.socketPath); } catch { /* no stale socket */ }
+        }
         this.stopping = false;
         this.stderrTail = '';
         this.exitError = null;
 
+        // Keep the backend's own settings, extensions, and logs inside Grid's
+        // data directory instead of the user's global profile.
         const env = minimalChildEnvironment();
-        // Keep code-server's own settings, extensions, and logs inside Grid's
-        // data directory instead of the user's global code-server profile.
-        env.XDG_DATA_HOME = path.join(this.runtimeStateRoot, 'data');
-        env.XDG_CONFIG_HOME = path.join(this.runtimeStateRoot, 'config');
+        const token = crypto.randomBytes(24).toString('base64url');
+        let args;
+        if (this.flavor === 'serve-web') {
+            const serverData = path.join(this.runtimeStateRoot, 'server-data');
+            const cliData = path.join(this.runtimeStateRoot, 'cli-data');
+            fs.mkdirSync(serverData, { recursive: true, mode: 0o700 });
+            fs.mkdirSync(cliData, { recursive: true, mode: 0o700 });
+            args = [
+                'serve-web',
+                '--socket-path', this.socketPath,
+                // The socket/pipe sits in a private location and the token
+                // proxy is the only network entry, mirroring code-server's
+                // `--auth none` posture.
+                '--without-connection-token',
+                // The workbench emits absolute asset URLs; anchoring its base
+                // path at the token prefix keeps every request tokenized.
+                '--server-base-path', `/t/${token}`,
+                '--accept-server-license-terms',
+                '--disable-telemetry',
+                '--server-data-dir', serverData,
+                '--cli-data-dir', cliData,
+                '--default-folder', this.workspace
+            ];
+        } else {
+            env.XDG_DATA_HOME = path.join(this.runtimeStateRoot, 'data');
+            env.XDG_CONFIG_HOME = path.join(this.runtimeStateRoot, 'config');
+            fs.mkdirSync(env.XDG_DATA_HOME, { recursive: true, mode: 0o700 });
+            fs.mkdirSync(env.XDG_CONFIG_HOME, { recursive: true, mode: 0o700 });
+            args = [
+                '--auth', 'none',
+                '--socket', this.socketPath,
+                '--disable-telemetry',
+                '--disable-update-check',
+                '--disable-workspace-trust',
+                this.workspace
+            ];
+        }
 
-        const child = spawn(this.binary, [
-            '--auth', 'none',
-            '--socket', this.socketPath,
-            '--disable-telemetry',
-            '--disable-update-check',
-            '--disable-workspace-trust',
-            this.workspace
-        ], {
+        const child = spawn(this.binary, args, {
             shell: false,
             stdio: ['ignore', 'pipe', 'pipe'],
             env
@@ -633,8 +768,8 @@ export class CodeServerRuntime {
         child.once('exit', (code, signal) => {
             this.exitError = this.exitError || new Error(
                 this.stopping
-                    ? 'code-server stopped'
-                    : `code-server exited (${signal || code})` +
+                    ? 'The IDE backend stopped'
+                    : `The IDE backend exited (${signal || code})` +
                         (this.stderrTail ? `: ${this.stderrTail.split('\n').slice(-3).join(' ')}` : '')
             );
             this._clear(child);
@@ -643,20 +778,27 @@ export class CodeServerRuntime {
         try {
             await pollSocketReady(
                 this.socketPath,
-                Date.now() + RUNTIME_START_TIMEOUT_MS,
+                Date.now() + (this.flavor === 'serve-web'
+                    ? SERVE_WEB_START_TIMEOUT_MS
+                    : RUNTIME_START_TIMEOUT_MS),
                 () => this.exitError
             );
-            try { fs.chmodSync(this.socketPath, 0o600); } catch { /* dir mode already gates */ }
-            const token = crypto.randomBytes(24).toString('base64url');
+            if (!pipe) {
+                try { fs.chmodSync(this.socketPath, 0o600); } catch { /* dir mode already gates */ }
+            }
             this.proxy = new TokenProxy({
                 socketPath: this.socketPath,
                 token,
+                forwardPrefix: this.flavor === 'serve-web',
                 logger: this.logger
             });
             const port = await this.proxy.start();
-            if (this.child !== child) throw this.exitError || new Error('code-server stopped during startup');
+            if (this.child !== child) throw this.exitError || new Error('The IDE backend stopped during startup');
             this.port = port;
-            this.url = `http://127.0.0.1:${port}${this.proxy.prefix}`;
+            // localhost (not 127.0.0.1) keeps the embed same-site with the
+            // Grid renderer, so serve-web's SameSite=Strict secret cookies
+            // work inside the iframe.
+            this.url = `http://localhost:${port}${this.proxy.prefix}`;
         } catch (error) {
             await this.stop();
             throw error;
@@ -681,7 +823,7 @@ export class CodeServerRuntime {
         const child = this.child;
         if (!child || child.exitCode !== null) {
             this._clear(child);
-            try { fs.unlinkSync(this.socketPath); } catch { /* already gone */ }
+            this._removeSocketFile();
             return;
         }
         this.stopping = true;
@@ -703,6 +845,11 @@ export class CodeServerRuntime {
         });
         this._clear(child);
         this.stopping = false;
+        this._removeSocketFile();
+    }
+
+    _removeSocketFile() {
+        if (isWindowsPipePath(this.socketPath)) return;
         try { fs.unlinkSync(this.socketPath); } catch { /* already gone */ }
     }
 }
@@ -713,9 +860,10 @@ export class IdeHost {
         enabled = true,
         authorizedProfiles = null,
         pairingCode = process.env.GRID_CODE_IDE_PAIRING_CODE || null,
-        binary = process.env.GRID_CODE_SERVER_BIN || null,
+        flavor = defaultIdeFlavor(),
+        binary = null,
         runtimeFactory = null,
-        managedRuntime = MANAGED_CODE_SERVER,
+        managedRuntime = null,
         logger = console
     }) {
         this.enabled = enabled === true;
@@ -726,9 +874,12 @@ export class IdeHost {
         this.runtimeStateRoot = path.join(this.stateRoot, 'code-server');
         this.managedRoot = path.join(this.stateRoot, 'runtime');
         this.authorizedProfilesFile = path.join(this.stateRoot, 'authorized-profiles.json');
-        this.configuredBinary = binary;
+        this.flavor = MANAGED_RUNTIMES[flavor] ? flavor : 'code-server';
+        this.configuredBinary = binary || (this.flavor === 'serve-web'
+            ? process.env.GRID_VSCODE_CLI_BIN || null
+            : process.env.GRID_CODE_SERVER_BIN || null);
         this.runtimeFactory = runtimeFactory;
-        this.managedRuntime = managedRuntime;
+        this.managedRuntime = managedRuntime || MANAGED_RUNTIMES[this.flavor];
         this.binaryInfo = null;
         this.provisionPromise = null;
         this.provisionAbort = null;
@@ -1039,22 +1190,33 @@ export class IdeHost {
         return asset ? { key, ...asset } : null;
     }
 
-    _managedBinaryPath() {
+    _managedDir() {
+        const spec = this.managedRuntime || {};
         return path.join(
             this.managedRoot,
-            `code-server-${this.managedRuntime?.version || 'unknown'}`,
-            'bin',
-            'code-server'
+            `${spec.flavor || 'code-server'}-${spec.version || 'unknown'}`
         );
+    }
+
+    _managedBinaryPath() {
+        const spec = this.managedRuntime || {};
+        if ((spec.archiveLayout || 'dir') === 'flat') {
+            const asset = this._managedAsset();
+            return path.join(this._managedDir(), asset?.binary || 'code');
+        }
+        return path.join(this._managedDir(), ...(spec.binaryPath || ['bin', 'code-server']));
     }
 
     _managedSummary() {
         const asset = this._managedAsset();
+        const spec = this.managedRuntime || {};
         return {
             supported: !!asset,
-            version: this.managedRuntime?.version || null,
-            sizeMb: asset ? Math.round(asset.size / (1024 * 1024)) : null,
-            host: asset ? new URL(this.managedRuntime.baseUrl).host : null,
+            flavor: spec.flavor || this.flavor,
+            product: spec.product || 'code-server',
+            version: spec.version || null,
+            sizeMb: asset ? Math.max(1, Math.round(asset.size / (1024 * 1024))) : null,
+            host: asset ? new URL(spec.baseUrl).host : null,
             installed: fs.existsSync(this._managedBinaryPath())
         };
     }
@@ -1077,13 +1239,14 @@ export class IdeHost {
     async _installManagedRuntime() {
         if (this.provisionPromise) return await this.provisionPromise;
         const asset = this._managedAsset();
+        const product = this.managedRuntime?.product || 'code-server';
         if (!asset) {
             throw new Error(
-                'code-server has no build for this platform; set GRID_CODE_SERVER_BIN instead'
+                `${product} has no build for this platform`
             );
         }
         if (!/^[a-f0-9]{64}$/.test(asset.sha256 || '')) {
-            throw new Error('The managed code-server release has no valid pinned digest');
+            throw new Error(`The managed ${product} release has no valid pinned digest`);
         }
         this.provisionAbort = new AbortController();
         const abortTimer = setTimeout(() => this.provisionAbort?.abort(), PROVISION_TIMEOUT_MS);
@@ -1097,12 +1260,12 @@ export class IdeHost {
             }
             fs.mkdirSync(this.managedRoot, { recursive: true, mode: 0o700 });
             const url = `${this.managedRuntime.baseUrl}${asset.file}`;
-            const tarball = path.join(this.managedRoot, `.download-${crypto.randomUUID()}.tar.gz`);
+            const archive = path.join(this.managedRoot, `.download-${crypto.randomUUID()}.archive`);
             const extractDir = path.join(this.managedRoot, `.extract-${crypto.randomUUID()}`);
             try {
                 this._pushProvisionProgress('download', { receivedBytes: 0, totalBytes: asset.size });
                 let lastPushed = 0;
-                const downloaded = await downloadToFileWithHash(url, tarball, {
+                const downloaded = await downloadToFileWithHash(url, archive, {
                     expectedSize: asset.size,
                     signal: this.provisionAbort.signal,
                     onProgress: (receivedBytes) => {
@@ -1117,40 +1280,57 @@ export class IdeHost {
                 this._pushProvisionProgress('verify', { totalBytes: asset.size });
                 if (downloaded.size !== asset.size || downloaded.sha256 !== asset.sha256) {
                     throw new Error(
-                        'The downloaded code-server release did not match its pinned digest; refusing to install it'
+                        `The downloaded ${product} release did not match its pinned digest; refusing to install it`
                     );
                 }
                 this._pushProvisionProgress('extract', {});
-                await extractTarGz(tarball, extractDir);
-                const entries = fs.readdirSync(extractDir, { withFileTypes: true })
-                    .filter((entry) => entry.isDirectory());
-                const inner = entries.length === 1
-                    ? path.join(extractDir, entries[0].name)
-                    : null;
-                if (!inner || !fs.existsSync(path.join(inner, 'bin', 'code-server'))) {
-                    throw new Error('The code-server archive did not contain the expected layout');
+                await extractArchive(archive, extractDir);
+                const finalDir = this._managedDir();
+                if ((this.managedRuntime?.archiveLayout || 'dir') === 'flat') {
+                    // The archive holds a single flat binary (the VS Code CLI).
+                    const binaryName = asset.binary || 'code';
+                    const extracted = path.join(extractDir, binaryName);
+                    const extractedStat = fs.existsSync(extracted) ? fs.lstatSync(extracted) : null;
+                    if (!extractedStat?.isFile()) {
+                        throw new Error(`The ${product} archive did not contain the expected binary`);
+                    }
+                    fs.rmSync(finalDir, { recursive: true, force: true });
+                    fs.mkdirSync(finalDir, { recursive: true, mode: 0o700 });
+                    fs.renameSync(extracted, path.join(finalDir, binaryName));
+                    if (process.platform !== 'win32') {
+                        fs.chmodSync(path.join(finalDir, binaryName), 0o755);
+                    }
+                } else {
+                    const entries = fs.readdirSync(extractDir, { withFileTypes: true })
+                        .filter((entry) => entry.isDirectory());
+                    const inner = entries.length === 1
+                        ? path.join(extractDir, entries[0].name)
+                        : null;
+                    const binaryPath = this.managedRuntime?.binaryPath || ['bin', 'code-server'];
+                    if (!inner || !fs.existsSync(path.join(inner, ...binaryPath))) {
+                        throw new Error(`The ${product} archive did not contain the expected layout`);
+                    }
+                    fs.rmSync(finalDir, { recursive: true, force: true });
+                    fs.renameSync(inner, finalDir);
                 }
-                const finalDir = path.dirname(path.dirname(finalBinary));
-                fs.rmSync(finalDir, { recursive: true, force: true });
-                fs.renameSync(inner, finalDir);
                 const checked = await verifyBinary(finalBinary);
                 if (!checked.ok) {
                     fs.rmSync(finalDir, { recursive: true, force: true });
-                    throw new Error(`The installed code-server failed its version check: ${checked.failure}`);
+                    throw new Error(`The installed ${product} failed its version check: ${checked.failure}`);
                 }
                 this.binaryInfo = null;
                 this._pushProvisionProgress('done', { version: checked.version });
-                this.logger.log?.(`[Code IDE] Installed managed code-server ${checked.version}`);
+                this.logger.log?.(`[Code IDE] Installed managed ${product} ${checked.version}`);
                 return { installed: true, binary: finalBinary, version: checked.version };
             } catch (error) {
                 const reason = this.provisionAbort?.signal?.aborted
-                    ? 'The code-server download was cancelled'
-                    : boundedText(error?.message || 'Installing code-server failed', 2_000);
+                    ? `The ${product} download was cancelled`
+                    : boundedText(error?.message || `Installing ${product} failed`, 2_000);
                 this._pushProvisionProgress('error', { message: reason });
                 throw new Error(reason);
             } finally {
                 clearTimeout(abortTimer);
-                fs.rmSync(tarball, { force: true });
+                fs.rmSync(archive, { force: true });
                 fs.rmSync(extractDir, { recursive: true, force: true });
             }
         })();
@@ -1165,7 +1345,9 @@ export class IdeHost {
     async _binaryStatus() {
         if (this.binaryInfo) return { available: true, ...this.binaryInfo };
         try {
-            this.binaryInfo = await resolveCodeServerBinary(this.configuredBinary || undefined, {
+            this.binaryInfo = await resolveIdeBinary({
+                flavor: this.flavor,
+                configured: this.configuredBinary,
                 managedPath: this._managedBinaryPath()
             });
             return { available: true, ...this.binaryInfo };
@@ -1180,6 +1362,7 @@ export class IdeHost {
         const running = !!record?.runtime?.running;
         const binary = await this._binaryStatus();
         return {
+            flavor: this.flavor,
             binary: binary.available
                 ? { available: true, version: binary.version }
                 : { available: false, error: binary.error },
@@ -1194,14 +1377,16 @@ export class IdeHost {
         };
     }
 
-    _socketPathFor(workspaceKey) {
+    _socketPathFor(workspaceKey, platform = process.platform) {
         // sun_path is ~104 bytes on macOS, so sockets cannot live under the
         // (long) Grid data directory; use a private 0700 directory in tmp,
         // keyed by data dir + profile so parallel Grid servers never collide.
+        // Windows uses a named pipe, which the OS scopes per session.
         const digest = crypto.createHash('sha256')
             .update(`${this.stateRoot}:${workspaceKey}`)
             .digest('hex')
             .slice(0, 16);
+        if (platform === 'win32') return `\\\\.\\pipe\\grid-ide-${digest}`;
         return path.join(os.tmpdir(), `grid-ide-${digest}`, 'ide.sock');
     }
 
@@ -1223,7 +1408,7 @@ export class IdeHost {
                 if (!binary.available) {
                     const managed = this._managedSummary();
                     throw new Error(managed.supported
-                        ? 'code-server is not installed yet; run the automatic install first'
+                        ? `${managed.product} is not installed yet; run the automatic install first`
                         : binary.error);
                 }
                 record.runtime = new CodeServerRuntime({
@@ -1232,6 +1417,7 @@ export class IdeHost {
                     workspace,
                     runtimeStateRoot: path.join(this.runtimeStateRoot, session.workspaceKey),
                     socketPath,
+                    flavor: this.flavor,
                     logger: this.logger
                 });
             }
