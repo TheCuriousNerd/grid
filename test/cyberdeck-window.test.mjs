@@ -6,7 +6,17 @@ import {
     AVATAR_DISC_CENTER_HEIGHT,
     normalizeAvatarDisc
 } from '../src/core/avatarDisc.js';
-import { CyberdeckWindow, MODULE_MIME } from '../src/modules/core/ui/CyberdeckWindow.js';
+import {
+    CyberdeckWindow,
+    MODULE_MIME,
+    createGridModuleDescriptor,
+    extractExternalManifestId,
+    findUnsupportedModuleImport,
+    parseGridModuleDescriptor,
+    snapshotNativeModuleDrop
+} from '../src/modules/core/ui/CyberdeckWindow.js';
+import { ModuleEntity } from '../src/modules/core/ui/ModuleEntity.js';
+import { computeCodeIntegrity } from '../src/core/ModuleManager.js';
 import { MainMenu } from '../src/modules/core/ui/MainMenu.js';
 import { AvatarEntity } from '../src/modules/core/presence/entities/AvatarEntity.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
@@ -31,6 +41,506 @@ test('module chip drag-outs spawn three metres in front of the camera', () => {
         z: expected.z
     });
     assert.deepEqual(cyberdeck._dropPosition(9999, -9999), cyberdeck._dropPosition(0, 0));
+});
+
+test('Cyberdeck rebinds a module artifact before world placement', async () => {
+    const hash = 'f'.repeat(64);
+    const integrity = `sha256-${hash}`;
+    const oldCapability = {
+        version: 1,
+        data: {
+            type: 'grid-file-share-v1',
+            hash,
+            owner: 'local-key',
+            space: { type: 'personal', ownerPublicKey: 'old-owner', layerId: 4 }
+        },
+        signature: 'old-space-signature',
+        signer: 'local-key'
+    };
+    const destinationCapability = {
+        version: 1,
+        data: {
+            type: 'grid-file-share-v1',
+            hash,
+            owner: 'local-key',
+            space: { type: 'personal', ownerPublicKey: 'local-key', layerId: 0 }
+        },
+        signature: 'destination-signature',
+        signer: 'local-key'
+    };
+    const artifact = {
+        name: 'ext.rebound.js',
+        size: 80,
+        mimeType: 'text/javascript',
+        hash,
+        integrity,
+        owner: 'local-key',
+        shareCapability: oldCapability
+    };
+    const payload = {
+        moduleId: 'ext.rebound',
+        moduleType: 'user',
+        integrity,
+        artifact
+    };
+    let preparedInput = null;
+    let spawnedData = null;
+    let commits = 0;
+    const modules = new Map([
+        ['core.files', { api: {
+            hasBlobFor: async (candidate) => candidate === hash,
+            async prepareManifestForCurrentSpace(candidate) {
+                preparedInput = structuredClone(candidate);
+                return {
+                    ...candidate,
+                    shareCapability: structuredClone(destinationCapability)
+                };
+            }
+        } }],
+        ['core.spaces', { api: {
+            getContext: () => ({ type: 'personal', owner: 'local-key', targetLayer: 0 }),
+            getActiveLayer: () => 0,
+            commitEntityTransform() { commits++; }
+        } }],
+        ['core.entities', { api: {
+            async spawn(type, data) {
+                assert.equal(type, 'core:module');
+                spawnedData = structuredClone(data);
+                return { id: 'placed-chip' };
+            }
+        } }],
+        ['core.ui', { api: { showNotification() {} } }]
+    ]);
+    const cyberdeck = Object.assign(Object.create(CyberdeckWindow.prototype), {
+        grid: { modules: { get: (id) => modules.get(id) || null } },
+        _moduleRows: () => [{
+            id: payload.moduleId,
+            installKind: null,
+            integrity,
+            artifact
+        }],
+        _dropPosition: () => ({ x: 1, y: 2, z: 3 })
+    });
+
+    await cyberdeck._dropModuleIntoWorld({
+        clientX: 10,
+        clientY: 20,
+        dataTransfer: {
+            getData(type) {
+                return type === MODULE_MIME ? JSON.stringify(payload) : '';
+            }
+        }
+    });
+
+    assert.deepEqual(preparedInput.shareCapability, oldCapability);
+    assert.deepEqual(spawnedData.artifact.shareCapability, destinationCapability);
+    assert.notDeepEqual(spawnedData.artifact.shareCapability, oldCapability);
+    assert.deepEqual(artifact.shareCapability, oldCapability,
+        'placement does not mutate the source row or its previous grant');
+    assert.equal(commits, 1);
+});
+
+test('Cyberdeck cancels artifact placement when file sharing is unavailable', async () => {
+    const hash = 'e'.repeat(64);
+    const integrity = `sha256-${hash}`;
+    const cyberdeck = Object.assign(Object.create(CyberdeckWindow.prototype), {
+        grid: {
+            modules: {
+                get: (id) => id === 'core.files' ? { api: {
+                    hasBlobFor: async () => true
+                } } : null
+            }
+        },
+        _moduleRows: () => [{
+            id: 'ext.no-files',
+            installKind: null,
+            integrity
+        }]
+    });
+
+    await assert.rejects(cyberdeck._prepareModuleArtifactForCurrentSpace({
+        moduleId: 'ext.no-files',
+        integrity,
+        artifact: { hash, integrity }
+    }), /File sharing is unavailable/);
+});
+
+test('Cyberdeck restores missing pinned artifacts before rebinding them', async () => {
+    const source =
+        `export const manifest = { id: 'ext.restored-artifact' }; export default {};`;
+    const integrity = await computeCodeIntegrity(source);
+    const hash = integrity.slice('sha256-'.length);
+    let stored = null;
+    let prepared = null;
+    const cyberdeck = Object.assign(Object.create(CyberdeckWindow.prototype), {
+        grid: {
+            modules: {
+                get: (id) => id === 'core.files' ? { api: {
+                    hasBlobFor: async () => false,
+                    async prepareManifestForCurrentSpace(candidate) {
+                        prepared = structuredClone(candidate);
+                        return { ...candidate, shareCapability: { version: 1 } };
+                    }
+                } } : null
+            }
+        },
+        _moduleRows: () => [{
+            id: 'ext.restored-artifact',
+            installKind: 'code',
+            code: source,
+            integrity
+        }],
+        async _storeImportedModuleArtifact(input) {
+            stored = structuredClone(input);
+            return {
+                name: 'ext.restored-artifact.js',
+                size: source.length,
+                mimeType: 'text/javascript',
+                hash,
+                integrity
+            };
+        }
+    });
+
+    const result = await cyberdeck._prepareModuleArtifactForCurrentSpace({
+        moduleId: 'ext.restored-artifact',
+        integrity,
+        artifact: {
+            name: 'ext.restored-artifact.js',
+            hash,
+            integrity,
+            shareCapability: { version: 1, signature: 'stale' }
+        }
+    });
+
+    assert.deepEqual(stored, {
+        moduleId: 'ext.restored-artifact',
+        source,
+        integrity,
+        origin: 'installed'
+    });
+    assert.equal(prepared.hash, hash);
+    assert.equal(prepared.shareCapability, undefined,
+        'the stale grant is discarded when exact bytes are restored');
+    assert.deepEqual(result.shareCapability, { version: 1 });
+});
+
+test('module chips expose exact pinned source without substituting a different local pin', () => {
+    const source = `export const manifest = { id: 'ext.inside' };`;
+    const matching = Object.assign(Object.create(ModuleEntity.prototype), {
+        data: {
+            moduleId: 'ext.inside',
+            integrity: 'sha256-matching'
+        },
+        grid: {
+            modules: {
+                getInstalled: () => [{
+                    id: 'ext.inside',
+                    kind: 'code',
+                    code: source,
+                    integrity: 'sha256-matching'
+                }]
+            }
+        }
+    });
+    assert.deepEqual(matching._buildSourceDoc(), {
+        name: 'ext.inside.js',
+        mime: 'text/javascript',
+        text: source
+    });
+
+    matching.data.integrity = 'sha256-other-client-version';
+    assert.equal(matching._buildSourceDoc(), null);
+
+    matching.grid.modules.getInstalled = () => [{
+        id: 'ext.inside',
+        kind: 'code',
+        code: source
+    }];
+    assert.equal(matching._buildSourceDoc(), null);
+});
+
+test('module chips expose portable source artifacts through normal file metadata', async () => {
+    const hash = 'a'.repeat(64);
+    const artifact = {
+        name: '../portable.js',
+        size: 42,
+        mimeType: 'text/javascript',
+        hash,
+        owner: 'owner-key',
+        storageKind: 'copy',
+        shareCapability: { version: 1 }
+    };
+    const spawned = [];
+    const records = new Map();
+    const entity = Object.assign(Object.create(ModuleEntity.prototype), {
+        id: 'module-chip',
+        data: {
+            moduleId: 'ext.portable',
+            artifact,
+            owner: 'chip-owner'
+        },
+        position: { x: 1, y: 2, z: 3 },
+        childEntities: [],
+        _buildDocs: () => [{
+            name: 'info.md',
+            mime: 'text/markdown',
+            text: '# Portable'
+        }],
+        grid: {
+            modules: {
+                get(id) {
+                    if (id === 'core.files') {
+                        return {
+                            manager: { files: records },
+                            api: { hasBlobFor: async (candidate) => candidate === hash }
+                        };
+                    }
+                    if (id === 'core.entities') {
+                        return {
+                            api: {
+                                remove() {},
+                                async spawn(type, data) {
+                                    spawned.push({ type, data });
+                                    return { id: data.id };
+                                }
+                            }
+                        };
+                    }
+                    return null;
+                },
+                getInstalled: () => []
+            }
+        }
+    });
+
+    await entity._spawnInfoChildren();
+
+    assert.equal(spawned.length, 2);
+    assert.equal(spawned[0].data.name, 'info.md');
+    assert.equal(spawned[0].data.hash, null);
+    assert.equal(spawned[0].data.state, 'local');
+    assert.equal(records.get(spawned[0].data.id).blob instanceof Blob, true);
+    assert.deepEqual(spawned[1].data, {
+        id: spawned[1].data.id,
+        position: { x: 1.55, y: 2.25, z: 3.9 },
+        name: 'portable.js',
+        size: 42,
+        mimeType: 'text/javascript',
+        hash,
+        lastModified: spawned[1].data.lastModified,
+        state: 'local',
+        storageKind: 'copy',
+        shareCapability: { version: 1 },
+        transient: true,
+        generated: true,
+        moduleDoc: 'module-chip',
+        owner: 'owner-key'
+    });
+});
+
+test('module chips fall back to matching pinned source when artifact bytes are missing', async () => {
+    const hash = 'd'.repeat(64);
+    const integrity = `sha256-${hash}`;
+    const source =
+        `export const manifest = { id: 'ext.local-fallback' }; export default {};`;
+    const spawned = [];
+    const records = new Map();
+    const entity = Object.assign(Object.create(ModuleEntity.prototype), {
+        id: 'fallback-chip',
+        data: {
+            moduleId: 'ext.local-fallback',
+            integrity,
+            artifact: {
+                name: 'ext.local-fallback.js',
+                size: source.length,
+                mimeType: 'text/javascript',
+                hash,
+                integrity
+            }
+        },
+        position: { x: 0, y: 0, z: 0 },
+        childEntities: [],
+        _buildDocs: () => [],
+        grid: {
+            modules: {
+                get(id) {
+                    if (id === 'core.files') {
+                        return {
+                            manager: { files: records },
+                            api: { hasBlobFor: async () => false }
+                        };
+                    }
+                    if (id === 'core.entities') {
+                        return {
+                            api: {
+                                remove() {},
+                                async spawn(type, data) {
+                                    spawned.push({ type, data });
+                                    return { id: data.id };
+                                }
+                            }
+                        };
+                    }
+                    return null;
+                },
+                getInstalled: () => [{
+                    id: 'ext.local-fallback',
+                    kind: 'code',
+                    code: source,
+                    integrity
+                }]
+            }
+        }
+    });
+
+    await entity._spawnInfoChildren();
+
+    assert.equal(spawned.length, 1);
+    assert.equal(spawned[0].data.name, 'ext.local-fallback.js');
+    assert.equal(spawned[0].data.hash, null);
+    assert.equal(spawned[0].data.state, 'local');
+    assert.equal(
+        await records.get(spawned[0].data.id).blob.text(),
+        source
+    );
+});
+
+test('module chip collapse cancels expansion while source availability is pending', async () => {
+    const hash = 'c'.repeat(64);
+    let resolveAvailability;
+    const availability = new Promise((resolve) => {
+        resolveAvailability = resolve;
+    });
+    let availabilityChecks = 0;
+    let spawnCalls = 0;
+    const records = new Map();
+    const entity = Object.assign(Object.create(ModuleEntity.prototype), {
+        id: 'pending-availability-chip',
+        data: {
+            moduleId: 'ext.pending-availability',
+            artifact: {
+                name: 'ext.pending-availability.js',
+                size: 12,
+                mimeType: 'text/javascript',
+                hash
+            }
+        },
+        position: { x: 0, y: 0, z: 0 },
+        childContainer: { visible: true, remove() {} },
+        childEntities: [],
+        platform: null,
+        platformGrid: null,
+        _buildDocs: () => [],
+        grid: {
+            modules: {
+                get(id) {
+                    if (id === 'core.files') {
+                        return {
+                            manager: { files: records },
+                            api: {
+                                hasBlobFor() {
+                                    availabilityChecks++;
+                                    return availability;
+                                }
+                            }
+                        };
+                    }
+                    if (id === 'core.entities') {
+                        return {
+                            api: {
+                                remove() {},
+                                async spawn() {
+                                    spawnCalls++;
+                                    return { id: 'should-not-spawn' };
+                                }
+                            }
+                        };
+                    }
+                    return null;
+                },
+                getInstalled: () => [],
+                emit() {}
+            }
+        }
+    });
+
+    const expansion = entity._spawnInfoChildren();
+    assert.equal(availabilityChecks, 1);
+
+    entity.collapse();
+    resolveAvailability(true);
+
+    assert.equal(await expansion, false);
+    assert.equal(spawnCalls, 0);
+    assert.equal(records.size, 0);
+    assert.deepEqual(entity.childEntities, []);
+});
+
+test('module chip collapse removes a generated file that finishes spawning late', async () => {
+    let resolveSpawn;
+    const spawnResult = new Promise((resolve) => {
+        resolveSpawn = resolve;
+    });
+    const records = new Map();
+    const removed = [];
+    let spawnedFileId = null;
+    const entity = Object.assign(Object.create(ModuleEntity.prototype), {
+        id: 'pending-spawn-chip',
+        data: { moduleId: 'ext.pending-spawn' },
+        position: { x: 0, y: 0, z: 0 },
+        childContainer: { visible: true, remove() {} },
+        childEntities: [],
+        platform: null,
+        platformGrid: null,
+        _buildDocs: () => [{
+            name: 'info.md',
+            mime: 'text/markdown',
+            text: '# Pending'
+        }],
+        _buildSourceDoc: () => null,
+        grid: {
+            modules: {
+                get(id) {
+                    if (id === 'core.files') {
+                        return { manager: { files: records }, api: {} };
+                    }
+                    if (id === 'core.entities') {
+                        return {
+                            api: {
+                                remove(entityId) {
+                                    removed.push(entityId);
+                                },
+                                async spawn(type, data) {
+                                    assert.equal(type, 'core:file');
+                                    spawnedFileId = data.id;
+                                    return await spawnResult;
+                                }
+                            }
+                        };
+                    }
+                    return null;
+                },
+                emit() {}
+            }
+        }
+    });
+
+    const expansion = entity._spawnInfoChildren();
+    assert.ok(spawnedFileId);
+    assert.equal(records.has(spawnedFileId), true);
+
+    entity.collapse();
+    assert.equal(records.size, 0,
+        'collapse immediately discards bytes seeded for a pending spawn');
+
+    resolveSpawn({ id: spawnedFileId });
+
+    assert.equal(await expansion, false);
+    assert.deepEqual(removed, [spawnedFileId],
+        'the entity created after collapse is removed as soon as its await settles');
+    assert.equal(records.size, 0);
+    assert.deepEqual(entity.childEntities, []);
 });
 
 class FakeClassList {
@@ -200,6 +710,11 @@ class FakeElement {
     }
 
     focus() {}
+
+    click() {
+        const event = this.dispatch('click');
+        this.onclick?.(event);
+    }
 
     blur() {
         this.dispatch('blur');
@@ -447,6 +962,544 @@ test('Cyberdeck reloads pinned source through the integrity-aware code path', as
         source: code,
         options: { id: 'ext.pinned', integrity, externalOnly: true }
     });
+});
+
+function makeTextFile(name, source, webkitRelativePath = '') {
+    return {
+        name,
+        size: Buffer.byteLength(source),
+        webkitRelativePath,
+        async text() {
+            return source;
+        }
+    };
+}
+
+function makeFileEntry(file) {
+    return {
+        name: file.name,
+        isFile: true,
+        isDirectory: false,
+        file(resolve) {
+            resolve(file);
+        }
+    };
+}
+
+function makeDirectoryEntry(name, children) {
+    return {
+        name,
+        isFile: false,
+        isDirectory: true,
+        createReader() {
+            let delivered = false;
+            return {
+                readEntries(resolve) {
+                    if (delivered) resolve([]);
+                    else {
+                        delivered = true;
+                        resolve(children);
+                    }
+                }
+            };
+        }
+    };
+}
+
+test('module import inspection extracts only a literal external manifest id and rejects imports', () => {
+    const source = `
+        // export const manifest = { id: 'core.fake' };
+        export const manifest = {
+            description: "id: 'ext.not-this'",
+            nested: { id: 'ext.nested' },
+            id: 'ext.literal'
+        };
+        export default {};
+    `;
+    assert.equal(extractExternalManifestId(source), 'ext.literal');
+    assert.throws(
+        () => extractExternalManifestId(
+            `export const manifest = { id: 'core.scene' }; export default {};`
+        ),
+        /cannot target a core module/
+    );
+    assert.deepEqual(
+        findUnsupportedModuleImport(
+            `import thing from './thing.js'; export default thing;`
+        ),
+        { kind: 'import', specifier: './thing.js' }
+    );
+    assert.deepEqual(
+        findUnsupportedModuleImport(
+            `export const manifest = { id: 'ext.ok' }; export default { onLoad() { return import("./late.js"); } };`
+        ),
+        { kind: 'dynamic-import', specifier: './late.js' }
+    );
+    assert.equal(
+        findUnsupportedModuleImport(
+            `export const manifest = { id: 'ext.meta' }; export default { url: import.meta.url };`
+        ),
+        null
+    );
+    assert.equal(
+        findUnsupportedModuleImport(
+            `const looksLikeCode = /import\\(['"]remote['"]\\)/; export const manifest = { id: 'ext.regex' }; export default {};`
+        ),
+        null
+    );
+});
+
+test('portable module descriptors round-trip reviewed source and integrity', async () => {
+    const source =
+        `export const manifest = { id: 'ext.portable' }; export default {};`;
+    const integrity = await computeCodeIntegrity(source);
+    const descriptor = createGridModuleDescriptor({
+        id: 'ext.portable',
+        name: 'Portable',
+        source,
+        integrity,
+        sourceUrl: 'https://example.test/portable.js'
+    });
+    assert.deepEqual(parseGridModuleDescriptor(JSON.stringify(descriptor)), descriptor);
+    assert.throws(
+        () => parseGridModuleDescriptor(JSON.stringify({
+            ...descriptor,
+            integrity: `sha256-${'Z'.repeat(64)}`
+        })),
+        /invalid SHA-256/
+    );
+});
+
+test('native module drops snapshot protected entries synchronously', () => {
+    const file = makeTextFile('module.js', 'export default {};');
+    const entry = makeFileEntry(file);
+    let eventActive = true;
+    const snapshot = snapshotNativeModuleDrop({
+        items: [{
+            kind: 'file',
+            webkitGetAsEntry() {
+                assert.equal(eventActive, true);
+                return entry;
+            },
+            getAsFile() {
+                assert.equal(eventActive, true);
+                return file;
+            }
+        }]
+    });
+    eventActive = false;
+
+    assert.equal(snapshot.kind, 'entries');
+    assert.equal(snapshot.items[0].entry, entry);
+    assert.equal(snapshot.items[0].file, file);
+});
+
+test('dropping source only stages exact bytes; explicit review Install evaluates them', async (t) => {
+    const harness = createHarness(t);
+    const source =
+        `export const manifest = { id: 'ext.dropped' }; export default {};`;
+    const file = makeTextFile('dropped.js', source);
+    const calls = [];
+    const storedFiles = [];
+    const originalGet = harness.grid.modules.get.bind(harness.grid.modules);
+    harness.grid.modules.get = (id) => id === 'core.files'
+        ? {
+            api: {
+                async storeFile(storedFile) {
+                    storedFiles.push(storedFile);
+                    return {
+                        name: storedFile.name,
+                        size: storedFile.size,
+                        mimeType: storedFile.type,
+                        hash: (await computeCodeIntegrity(await storedFile.text()))
+                            .slice('sha256-'.length),
+                        owner: 'owner-key',
+                        lastModified: storedFile.lastModified,
+                        storageKind: 'copy',
+                        shareCapability: { version: 1 }
+                    };
+                }
+            }
+        }
+        : originalGet(id);
+    harness.grid.modules.installFromCode = async (code, options) => {
+        calls.push({ code, options });
+        return {};
+    };
+    harness.cyberdeck._notify = () => {};
+
+    const candidate = await harness.cyberdeck._stageNativeModuleImport({
+        kind: 'files',
+        files: [file]
+    });
+    assert.equal(calls.length, 0, 'staging must never evaluate dropped source');
+    assert.equal(candidate.moduleId, 'ext.dropped');
+    assert.equal(candidate.source, source);
+    assert.equal(candidate.integrity, await computeCodeIntegrity(source));
+
+    const pane = renderModulesPane(harness);
+    assert.equal(
+        pane.querySelector('.cyb-mod-import-zone').querySelector('strong').textContent,
+        'Drop a module file or folder'
+    );
+    assert.deepEqual(
+        pane.querySelector('.cyb-mod-import-buttons').querySelectorAll('.cyb-btn')
+            .map((button) => button.textContent),
+        ['Import file…', 'Import folder…']
+    );
+    const review = pane.querySelector('.cyb-mod-review');
+    assert.match(review.querySelector('.cyb-mod-review-warning').textContent,
+        /renderer\/module authority/);
+    assert.equal(review.querySelector('.cyb-mod-review-source').textContent, source);
+
+    const install = review.querySelector('.cyb-mod-review-install');
+    await install.onclick();
+    const integrity = await computeCodeIntegrity(source);
+    const artifactHash = integrity.slice('sha256-'.length);
+    assert.deepEqual(calls, [{
+        code: source,
+        options: {
+            id: 'ext.dropped',
+            integrity,
+            artifact: {
+                name: 'ext.dropped.js',
+                size: storedFiles[0].size,
+                mimeType: 'text/javascript',
+                hash: artifactHash,
+                owner: 'owner-key',
+                lastModified: storedFiles[0].lastModified,
+                storageKind: 'copy',
+                shareCapability: { version: 1 },
+                fileId: `module-artifact-${artifactHash}`,
+                integrity,
+                origin: 'dropped.js'
+            }
+        }
+    }]);
+    assert.equal(storedFiles.length, 1);
+    assert.equal(await storedFiles[0].text(), source);
+    assert.equal(harness.cyberdeck._moduleReview, null);
+});
+
+test('folder import follows addon.json client.entry and discloses ignored server files', async (t) => {
+    const harness = createHarness(t);
+    harness.cyberdeck._notify = () => {};
+    const source =
+        `export const manifest = { id: 'ext.folder' }; export default {};`;
+    const root = makeDirectoryEntry('folder-module', [
+        makeFileEntry(makeTextFile('addon.json', JSON.stringify({
+            id: 'ext.folder',
+            name: 'Folder Module',
+            client: { entry: 'client/index.js' },
+            server: { entry: 'server/index.js' }
+        }))),
+        makeDirectoryEntry('client', [
+            makeFileEntry(makeTextFile('index.js', source))
+        ]),
+        makeDirectoryEntry('server', [
+            makeFileEntry(makeTextFile('index.js', 'export default {};'))
+        ])
+    ]);
+
+    const candidate = await harness.cyberdeck._stageNativeModuleImport({
+        kind: 'entries',
+        items: [{ entry: root, file: null }]
+    });
+
+    assert.equal(candidate.moduleId, 'ext.folder');
+    assert.equal(candidate.source, source);
+    assert.equal(candidate.origin, 'folder-module/client/index.js');
+    assert.match(candidate.note, /Server-side addon files are not installed/);
+});
+
+test('folder import rejects ambiguous entries and warns about unbundled imports without evaluation', async (t) => {
+    const harness = createHarness(t);
+    const notifications = [];
+    let installs = 0;
+    harness.cyberdeck._notify = (message) => notifications.push(message);
+    harness.grid.modules.installFromCode = async () => { installs++; };
+    const source =
+        `export const manifest = { id: 'ext.ambiguous' }; export default {};`;
+
+    const ambiguous = makeDirectoryEntry('ambiguous', [
+        makeFileEntry(makeTextFile('module.js', source)),
+        makeFileEntry(makeTextFile('index.js', source))
+    ]);
+    assert.equal(await harness.cyberdeck._stageNativeModuleImport({
+        kind: 'entries',
+        items: [{ entry: ambiguous, file: null }]
+    }), null);
+    assert.match(notifications.pop(), /ambiguous.*multiple entry files/i);
+
+    const importing = makeDirectoryEntry('importing', [
+        makeFileEntry(makeTextFile(
+            'module.js',
+            `import './dependency.js'; ${source}`
+        ))
+    ]);
+    const candidate = await harness.cyberdeck._stageNativeModuleImport({
+        kind: 'entries',
+        items: [{ entry: importing, file: null }]
+    });
+    assert.equal(candidate.moduleId, 'ext.ambiguous');
+    assert.equal(candidate.importWarning, true);
+    assert.match(candidate.note, /appears to use relative imports '.\/dependency\.js'/);
+    assert.equal(installs, 0);
+});
+
+test('module row exports exact pinned bytes and a portable descriptor', async (t) => {
+    const harness = createHarness(t);
+    const source =
+        `export const manifest = { id: 'ext.exported' }; export default {};`;
+    const integrity = await computeCodeIntegrity(source);
+    const downloads = [];
+    harness.cyberdeck._downloadText = (text, filename, type) => {
+        downloads.push({ text, filename, type });
+    };
+    const row = {
+        id: 'ext.exported',
+        installKind: 'code',
+        code: source,
+        integrity,
+        manifest: { name: 'Exported' }
+    };
+    assert.equal(harness.cyberdeck._canExportModuleRow(row), true);
+    assert.equal(harness.cyberdeck._canExportModuleRow({
+        id: 'ext.session-only',
+        source: null,
+        installKind: null
+    }), false);
+
+    await harness.cyberdeck._exportModuleRow(row);
+    await harness.cyberdeck._exportModuleRow(row, { descriptor: true });
+
+    assert.deepEqual(downloads[0], {
+        text: source,
+        filename: 'ext.exported.js',
+        type: 'text/javascript'
+    });
+    assert.equal(downloads[1].filename, 'ext.exported.grid-module.json');
+    assert.deepEqual(parseGridModuleDescriptor(downloads[1].text), {
+        format: 'grid-module',
+        version: 1,
+        id: 'ext.exported',
+        name: 'Exported',
+        source,
+        integrity
+    });
+});
+
+test('session module rows export exact portable artifact bytes without executing them', async (t) => {
+    const harness = createHarness(t);
+    const source =
+        `export const manifest = { id: 'ext.session-portable' }; export default {};`;
+    const integrity = await computeCodeIntegrity(source);
+    const hash = integrity.slice('sha256-'.length);
+    const artifact = {
+        name: 'ext.session-portable.js',
+        size: new TextEncoder().encode(source).byteLength,
+        mimeType: 'text/javascript',
+        hash,
+        integrity
+    };
+    const originalGet = harness.grid.modules.get.bind(harness.grid.modules);
+    harness.grid.modules.get = (id) => id === 'core.files'
+        ? { api: { ensureBlob: async (_id, received) => {
+            assert.equal(received, artifact);
+            return new Blob([source], { type: 'text/javascript' });
+        } } }
+        : originalGet(id);
+    let downloaded = null;
+    harness.cyberdeck._downloadText = (text, filename, type) => {
+        downloaded = { text, filename, type };
+    };
+    const row = {
+        id: 'ext.session-portable',
+        installKind: null,
+        code: null,
+        integrity,
+        artifact,
+        source: `pinned:${integrity}`,
+        manifest: { name: 'Session Portable' }
+    };
+
+    assert.equal(harness.cyberdeck._canExportModuleRow(row), true);
+    await harness.cyberdeck._exportModuleRow(row);
+
+    assert.deepEqual(downloaded, {
+        text: source,
+        filename: 'ext.session-portable.js',
+        type: 'text/javascript'
+    });
+});
+
+test('URL-backed module export fetches current source and reports HTTP failures', async (t) => {
+    const harness = createHarness(t);
+    const previousFetch = globalThis.fetch;
+    const source =
+        `export const manifest = { id: 'ext.remote' }; export default {};`;
+    const requests = [];
+    globalThis.fetch = async (url, options) => {
+        requests.push({ url, options });
+        return new Response(source, {
+            status: 200,
+            headers: { 'content-length': String(new TextEncoder().encode(source).byteLength) }
+        });
+    };
+    t.after(() => {
+        if (previousFetch === undefined) delete globalThis.fetch;
+        else globalThis.fetch = previousFetch;
+    });
+    let downloaded;
+    harness.cyberdeck._downloadText = (text, filename, type) => {
+        downloaded = { text, filename, type };
+    };
+    const row = {
+        id: 'ext.remote',
+        installKind: 'url',
+        source: 'https://example.test/remote.js',
+        manifest: { name: 'Remote' }
+    };
+
+    await harness.cyberdeck._exportModuleRow(row);
+    assert.deepEqual(requests, [{
+        url: 'https://example.test/remote.js',
+        options: { cache: 'no-store' }
+    }]);
+    assert.deepEqual(downloaded, {
+        text: source,
+        filename: 'ext.remote.js',
+        type: 'text/javascript'
+    });
+
+    globalThis.fetch = async () => ({ ok: false, status: 503 });
+    await assert.rejects(
+        harness.cyberdeck._exportModuleRow(row),
+        /Could not fetch current source for ext\.remote: HTTP 503/
+    );
+});
+
+test('portable URL descriptor round-trips source whose id was derived from its filename', async (t) => {
+    const harness = createHarness(t);
+    const previousFetch = globalThis.fetch;
+    const source = `export const manifest = { name: 'Derived' }; export default {};`;
+    globalThis.fetch = async () => new Response(source, {
+        status: 200,
+        headers: { 'content-length': String(new TextEncoder().encode(source).byteLength) }
+    });
+    t.after(() => {
+        if (previousFetch === undefined) delete globalThis.fetch;
+        else globalThis.fetch = previousFetch;
+    });
+
+    let descriptorText = '';
+    harness.cyberdeck._downloadText = (text) => {
+        descriptorText = text;
+    };
+    harness.cyberdeck._notify = () => {};
+    await harness.cyberdeck._exportModuleRow({
+        id: 'ext.derived',
+        installKind: 'url',
+        source: 'https://example.test/ext.derived.js',
+        manifest: {}
+    }, { descriptor: true });
+
+    const candidate = await harness.cyberdeck._stageNativeModuleImport({
+        kind: 'files',
+        files: [makeTextFile('ext.derived.grid-module.json', descriptorText)]
+    });
+    assert.equal(candidate.moduleId, 'ext.derived');
+    assert.equal(candidate.source, source);
+});
+
+test('URL-backed module export rejects a declared oversized response before reading it', async (t) => {
+    const harness = createHarness(t);
+    const previousFetch = globalThis.fetch;
+    let reads = 0;
+    let cancelled = 0;
+    globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: {
+            get(name) {
+                return name.toLowerCase() === 'content-length'
+                    ? String((1024 * 1024) + 1)
+                    : null;
+            }
+        },
+        body: {
+            async cancel() { cancelled++; },
+            getReader() {
+                return {
+                    async read() {
+                        reads++;
+                        return { done: true };
+                    },
+                    releaseLock() {}
+                };
+            }
+        }
+    });
+    t.after(() => {
+        if (previousFetch === undefined) delete globalThis.fetch;
+        else globalThis.fetch = previousFetch;
+    });
+
+    await assert.rejects(
+        harness.cyberdeck._resolveModuleExport({
+            id: 'ext.declared-large',
+            installKind: 'url',
+            source: 'https://example.test/declared-large.js'
+        }),
+        /too large to export \(maximum 1 MiB\)/
+    );
+    assert.equal(reads, 0);
+    assert.equal(cancelled, 1);
+});
+
+test('URL-backed module export cancels a stream when actual bytes exceed the limit', async (t) => {
+    const harness = createHarness(t);
+    const previousFetch = globalThis.fetch;
+    const first = new TextEncoder().encode(
+        `export const manifest = { id: 'ext.streaming-large' };`
+    );
+    const chunks = [first, new Uint8Array(1024 * 1024)];
+    let reads = 0;
+    let cancelled = 0;
+    let released = 0;
+    globalThis.fetch = async () => ({
+        ok: true,
+        status: 200,
+        headers: { get: () => null },
+        body: {
+            getReader() {
+                return {
+                    async read() {
+                        const value = chunks[reads++];
+                        return value ? { done: false, value } : { done: true };
+                    },
+                    async cancel() { cancelled++; },
+                    releaseLock() { released++; }
+                };
+            }
+        }
+    });
+    t.after(() => {
+        if (previousFetch === undefined) delete globalThis.fetch;
+        else globalThis.fetch = previousFetch;
+    });
+
+    await assert.rejects(
+        harness.cyberdeck._resolveModuleExport({
+            id: 'ext.streaming-large',
+            installKind: 'url',
+            source: 'https://example.test/streaming-large.js'
+        }),
+        /too large to export \(maximum 1 MiB\)/
+    );
+    assert.equal(reads, 2);
+    assert.equal(cancelled, 1);
+    assert.equal(released, 1);
 });
 
 // --- Modules pane: sections, drag lifecycle, reorder, safe mode ---

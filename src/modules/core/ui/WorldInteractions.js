@@ -4679,7 +4679,15 @@ export class WorldInteractions {
         if (entityId && (!entity || entity.type !== 'core:file')) return null;
 
         const data = entity?.data || localFile;
-        if (!data?.hash) return null;
+        // Module chips expand into transient documentation files whose bytes
+        // live only in core.files' in-memory map. Those generated files have
+        // no durable content hash by design, but they are still safe local
+        // viewer targets. Detached catalog records remain hash-gated because
+        // there is no entity id through which to resolve private memory bytes.
+        const initialLocalBlob = entityId
+            ? getFiles()?.api?.getFileBlob?.(entityId) || null
+            : null;
+        if (!data?.hash && !initialLocalBlob) return null;
         const mime = (data.mimeType || '').toLowerCase();
         const isModel = entity
             ? is3DModelFileEntity(entity)
@@ -4743,11 +4751,16 @@ export class WorldInteractions {
                     mimeType: currentData.mimeType
                 }) || null;
             }
-            const available = !!localBlob || await files?.api?.hasBlobFor?.(currentData.hash);
+            const available = !!localBlob || (
+                !!currentData.hash && await files?.api?.hasBlobFor?.(currentData.hash)
+            );
 
             if (!available) {
                 if (!currentEntity) {
                     throw new Error('file is no longer available in local storage');
+                }
+                if (!currentData.hash) {
+                    throw new Error('generated file bytes are no longer available');
                 }
                 // Bytes live on a peer: start the download and refresh this
                 // window when it lands.

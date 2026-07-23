@@ -11,15 +11,23 @@ import { createTriggerComponentDefinition } from '../../../../src/modules/core/c
 import { WorldInteractions } from '../../../../src/modules/core/ui/WorldInteractions.js';
 
 import aiDev, {
+    AI_DEV_WORKSPACE_FILE_MIME,
     AI_DEV_LAUNCHER_COMPONENT_TYPE,
+    MAX_REVIEW_SOURCE_BYTES,
+    MAX_WORKSPACE_CACHE_BYTES,
+    MAX_WORKSPACE_FILE_BYTES,
     createAiDevEmbodimentComponents,
     createAiDevLauncherComponentDefinition,
+    downloadBrowserFile,
     ensureAiDevEmbodimentComponents,
     manifest,
+    materializeWorkspaceFile,
     parseMessageBlocks,
+    parseReviewedManifestId,
     pendingApprovalEvents,
     projectTranscriptEvents,
-    resolveAgentWebSocketURL
+    resolveAgentWebSocketURL,
+    workspaceReadBytes
 } from '../index.js';
 
 test('AI Dev package declares runtime on-demand server activation', async () => {
@@ -47,11 +55,126 @@ test('AI Dev endpoint resolution stays on localhost and follows the backend port
     }), 'ws://localhost:4123/api/addons/ai-dev');
 });
 
+test('AI Dev parses only explicit non-core manifest ids from reviewed source', () => {
+    assert.equal(parseReviewedManifestId(`
+        export const manifest = {
+            name: 'Clock',
+            id: 'ext.clock',
+            version: '1.0.0'
+        };
+    `), 'ext.clock');
+    assert.equal(parseReviewedManifestId(
+        `export const manifest = { id: 'core.ui' };`
+    ), null);
+    assert.equal(parseReviewedManifestId(
+        `const manifest = { id: 'ext.hidden' };`
+    ), null);
+    assert.equal(parseReviewedManifestId(
+        `export const manifest = { id: '../escape' };`
+    ), null);
+});
+
+test('AI Dev materializes bounded workspace bytes from either base64 field or text source', async () => {
+    const binary = materializeWorkspaceFile({
+        path: 'assets/pixel.bin',
+        name: 'pixel.bin',
+        size: 4,
+        mimeType: 'application/octet-stream',
+        modifiedAt: 42
+    }, {
+        path: 'assets/pixel.bin',
+        dataBase64: Buffer.from([0, 1, 2, 255]).toString('base64'),
+        size: 4
+    });
+    assert.equal(binary.name, 'pixel.bin');
+    assert.equal(binary.size, 4);
+    assert.deepEqual([...new Uint8Array(await binary.arrayBuffer())], [0, 1, 2, 255]);
+
+    const text = materializeWorkspaceFile({
+        path: 'notes/readme.md',
+        size: 5,
+        mimeType: 'text/markdown'
+    }, {
+        path: 'notes/readme.md',
+        source: 'hello',
+        size: 5
+    });
+    assert.equal(await text.text(), 'hello');
+
+    assert.deepEqual(
+        [...workspaceReadBytes({ data: Buffer.from('data').toString('base64') })],
+        [...new TextEncoder().encode('data')]
+    );
+    assert.equal(MAX_WORKSPACE_FILE_BYTES, 10 * 1024 * 1024);
+    assert.equal(MAX_REVIEW_SOURCE_BYTES, 1024 * 1024);
+    assert.throws(
+        () => workspaceReadBytes({ size: MAX_WORKSPACE_FILE_BYTES + 1, source: 'x' }),
+        /exceeds/i
+    );
+    assert.throws(
+        () => materializeWorkspaceFile({ path: '../private' }, { source: 'x' }),
+        /invalid file path/i
+    );
+});
+
+test('AI Dev bounds cached workspace bytes and evicts the least-recent file', () => {
+    const instance = Object.assign({}, aiDev, {
+        workspaceFileCache: new Map(),
+        workspaceFileCacheBytes: 0
+    });
+    const halfPlus = Math.floor(MAX_WORKSPACE_CACHE_BYTES / 2) + 1;
+    instance._cacheWorkspacePreview('first.bin', { file: { size: halfPlus } });
+    instance._cacheWorkspacePreview('second.bin', { file: { size: halfPlus } });
+    assert.equal(instance.workspaceFileCache.has('first.bin'), false);
+    assert.equal(instance.workspaceFileCache.has('second.bin'), true);
+    assert.equal(instance.workspaceFileCacheBytes, halfPlus);
+});
+
+test('AI Dev browser download uses the workspace filename and releases its object URL', async () => {
+    const calls = [];
+    const anchor = {
+        href: '',
+        download: '',
+        click: () => calls.push('click'),
+        remove: () => calls.push('remove')
+    };
+    const documentLike = {
+        body: { appendChild: (value) => calls.push(['append', value]) },
+        createElement: (tag) => {
+            assert.equal(tag, 'a');
+            return anchor;
+        }
+    };
+    const urlApi = {
+        createObjectURL: (file) => {
+            calls.push(['url', file.name]);
+            return 'blob:workspace';
+        },
+        revokeObjectURL: (href) => calls.push(['revoke', href])
+    };
+
+    assert.equal(downloadBrowserFile(
+        new File(['hello'], 'hello.txt', { type: 'text/plain' }),
+        documentLike,
+        urlApi
+    ), true);
+    await new Promise((resolve) => queueMicrotask(resolve));
+    assert.equal(anchor.download, 'hello.txt');
+    assert.equal(anchor.href, 'blob:workspace');
+    assert.deepEqual(calls, [
+        ['url', 'hello.txt'],
+        ['append', anchor],
+        'click',
+        'remove',
+        ['revoke', 'blob:workspace']
+    ]);
+});
+
 test('AI Dev declares the core surfaces required by its in-world workflow', () => {
     assert.equal(manifest.id, 'ext.ai-dev');
     for (const dependency of [
         'core.console', 'core.ui', 'core.entities', 'core.scene',
-        'core.spaces', 'core.storage', 'core.users', 'core.crypto',
+        'core.spaces', 'core.files', 'core.storage', 'core.users', 'core.crypto',
         'core.components'
     ]) {
         assert.ok(manifest.dependencies.includes(dependency), dependency);
@@ -327,6 +450,7 @@ test('AI Dev sends a confirmation token only with a fresh signature and clears i
 
 test('AI Dev registers an owned command and rejects foreign private-window adoption', async () => {
     const instance = Object.assign({}, aiDev);
+    const reviewedArtifacts = [];
     let registeredBuilder = null;
     let registeredCommand = null;
     let registeredComponent = null;
@@ -386,6 +510,7 @@ test('AI Dev registers an owned command and rejects foreign private-window adopt
     };
     instance._connect = async () => true;
     instance._buildWindowOptions = () => ({ marker: 'private-owner-view' });
+    instance.reviewSharedModule = async (entityId) => reviewedArtifacts.push(entityId);
     await instance.onLoad(grid, ctx);
 
     assert.equal(registeredCommand.name, 'ai_dev');
@@ -402,7 +527,13 @@ test('AI Dev registers an owned command and rejects foreign private-window adopt
         entity: { data: { owner: 'owner-key', private: true } }
     }), { marker: 'private-owner-view' });
     assert.ok(listeners.some((entry) => entry.event === 'entity:removed'));
-    assert.equal(listeners.some((entry) => entry.event === 'module-artifact:review-requested'), false);
+    const artifactListener = listeners.find(
+        (entry) => entry.event === 'module-artifact:review-requested'
+    );
+    assert.ok(artifactListener);
+    artifactListener.handler({ entityId: 'module-chip-1' });
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.deepEqual(reviewedArtifacts, ['module-chip-1']);
     assert.ok(disposables.length >= 4);
 });
 
@@ -419,6 +550,288 @@ test('AI Dev managed windows request private 3D placement and dispose their view
     options.onDispose();
     await new Promise((resolve) => setImmediate(resolve));
     assert.equal(disposedView.root, options.content);
+});
+
+test('AI Dev syntax checks the reviewed workspace path and installs the exact hash pin', async () => {
+    const calls = [];
+    const notifications = [];
+    const source = `
+        export const manifest = { id: 'ext.reviewed-clock', version: '1.0.0' };
+        export default { onLoad() {} };
+    `;
+    const integrity = `sha256-${'a'.repeat(64)}`;
+    const storedArtifacts = [];
+    const storedManifest = {
+        name: 'module.js',
+        size: new TextEncoder().encode(source).byteLength,
+        mimeType: 'text/javascript',
+        hash: 'a'.repeat(64),
+        owner: 'owner-key',
+        lastModified: 123,
+        storageKind: 'copy',
+        shareCapability: { version: 1 }
+    };
+    const moduleMap = new Map([
+        ['core.files', {
+            api: {
+                async storeFile(file) {
+                    storedArtifacts.push(file);
+                    return storedManifest;
+                }
+            }
+        }]
+    ]);
+    const modules = {
+        async loadOrReloadFromCode(code, options) {
+            calls.push(['load', code, options]);
+            return { id: options.id };
+        },
+        async installFromCode(code, options) {
+            calls.push(['install', code, options]);
+            return { id: options.id };
+        }
+    };
+    const instance = Object.assign({}, aiDev, {
+        review: {
+            origin: 'workspace',
+            path: 'module.js',
+            name: 'module.js',
+            source,
+            integrity,
+            moduleId: 'ext.reviewed-clock',
+            testOk: false,
+            testOutput: 'Not checked',
+            checking: false,
+            applying: false
+        },
+        grid: {
+            moduleId: 'ext.ai-dev',
+            modules: {
+                ...modules,
+                get: (id) => moduleMap.get(id) || null
+            }
+        },
+        _renderAll() {},
+        _notify(message) { notifications.push(message); },
+        async _request(type, payload) {
+            calls.push([type, payload]);
+            assert.equal(type, 'workspace/test');
+            assert.deepEqual(payload, { path: 'module.js' });
+            return { ok: true, output: '', integrity };
+        }
+    });
+
+    assert.equal((await instance._syntaxTestReview()).ok, true);
+    assert.equal(instance.review.testOk, true);
+
+    const previousWindow = globalThis.window;
+    globalThis.window = { confirm: () => true };
+    try {
+        await instance._applyReview(false);
+        await instance._applyReview(true);
+    } finally {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    }
+
+    const sessionLoad = calls.find((call) => call[0] === 'load');
+    assert.equal(sessionLoad[1], source);
+    assert.deepEqual(sessionLoad[2], {
+        id: 'ext.reviewed-clock',
+        integrity,
+        artifact: {
+            ...storedManifest,
+            fileId: `module-artifact-${'a'.repeat(64)}`,
+            integrity,
+            origin: 'workspace',
+            path: 'module.js'
+        },
+        externalOnly: true
+    });
+    const install = calls.find((call) => call[0] === 'install');
+    assert.equal(install[1], source);
+    assert.equal(install[2].integrity, integrity);
+    assert.deepEqual(install[2].artifact, {
+        ...storedManifest,
+        fileId: `module-artifact-${'a'.repeat(64)}`,
+        integrity,
+        origin: 'workspace',
+        path: 'module.js'
+    });
+    assert.equal(storedArtifacts.length, 2);
+    assert.equal(storedArtifacts[0].name, 'module.js');
+    assert.equal(await storedArtifacts[0].text(), source);
+    assert.equal(await storedArtifacts[1].text(), source);
+    assert.ok(notifications.some((message) => /loaded and installed/i.test(message)));
+});
+
+test('AI Dev reports module:load vetoes without claiming a reviewed module loaded', async () => {
+    const source = `export const manifest = { id: 'ext.vetoed' }; export default {};`;
+    const hash = 'c'.repeat(64);
+    const integrity = `sha256-${hash}`;
+    const notifications = [];
+    const calls = [];
+    const review = {
+        origin: 'workspace',
+        path: 'vetoed.js',
+        name: 'vetoed.js',
+        source,
+        integrity,
+        moduleId: 'ext.vetoed',
+        testOk: true,
+        testOutput: 'Syntax is valid',
+        checking: false,
+        applying: false
+    };
+    const modules = {
+        get(id) {
+            if (id !== 'core.files') return null;
+            return {
+                api: {
+                    async storeFile() {
+                        return {
+                            name: 'vetoed.js',
+                            size: new TextEncoder().encode(source).byteLength,
+                            mimeType: 'text/javascript',
+                            hash
+                        };
+                    }
+                }
+            };
+        },
+        async loadOrReloadFromCode() {
+            calls.push('load');
+            return null;
+        },
+        async installFromCode() {
+            calls.push('install');
+            return null;
+        }
+    };
+    const instance = Object.assign({}, aiDev, {
+        review,
+        grid: { moduleId: 'ext.ai-dev', modules },
+        _renderAll() {},
+        _notify(message) { notifications.push(message); }
+    });
+    const previousWindow = globalThis.window;
+    globalThis.window = { confirm: () => true };
+    try {
+        assert.equal(await instance._applyReview(false), null);
+        assert.equal(await instance._applyReview(true), null);
+    } finally {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    }
+
+    assert.deepEqual(calls, ['load', 'install']);
+    assert.equal(review.applying, false);
+    assert.equal(review.testOk, true);
+    assert.equal(review.source, source);
+    assert.equal(
+        notifications.some((message) =>
+            /ext\.vetoed loaded for this session|ext\.vetoed loaded and installed/i.test(message)
+        ),
+        false
+    );
+    assert.equal(
+        notifications.filter((message) => /module:load hook blocked ext\.vetoed/i.test(message)).length,
+        2
+    );
+    assert.ok(notifications.some((message) => /it was not loaded or installed/i.test(message)));
+});
+
+test('AI Dev rejects a workspace syntax result when the file changed after review', async () => {
+    const notifications = [];
+    const instance = Object.assign({}, aiDev, {
+        review: {
+            origin: 'workspace',
+            path: 'module.js',
+            source: `export const manifest = { id: 'ext.clock' };`,
+            integrity: `sha256-${'a'.repeat(64)}`,
+            moduleId: 'ext.clock',
+            testOk: false,
+            checking: false
+        },
+        _renderAll() {},
+        _notify(message) { notifications.push(message); },
+        async _request() {
+            return { ok: true, integrity: `sha256-${'b'.repeat(64)}` };
+        }
+    });
+
+    assert.equal(await instance._syntaxTestReview(), null);
+    assert.equal(instance.review.testOk, false);
+    assert.match(instance.review.testOutput, /changed after Review/i);
+    assert.ok(notifications.some((message) => /changed after Review/i.test(message)));
+});
+
+test('AI Dev places only cached drag bytes through core.files and registers undo and redo', async () => {
+    const sourceFile = new File(['workspace'], 'notes.txt', { type: 'text/plain' });
+    const spawns = [];
+    const removed = [];
+    let undoEntry = null;
+    const modules = new Map([
+        ['core.files', {
+            api: {
+                async spawnFileEntity(file, position) {
+                    spawns.push({ file, position });
+                    return { id: `file-${spawns.length}` };
+                }
+            }
+        }],
+        ['core.ui', {
+            api: { registerUndo(entry) { undoEntry = entry; return true; } }
+        }],
+        ['core.entities', {
+            api: { remove: (id) => removed.push(id) }
+        }]
+    ]);
+    const instance = Object.assign({}, aiDev, {
+        workspaceFileCache: new Map([[
+            'notes.txt',
+            { file: sourceFile, record: { path: 'notes.txt', name: 'notes.txt' } }
+        ]]),
+        grid: { modules: { get: (id) => modules.get(id) || null } },
+        _notify() {}
+    });
+    const position = { x: 2, y: 1, z: -3 };
+
+    const entity = await instance._placeWorkspaceFile(
+        'notes.txt',
+        position,
+        { requireCached: true }
+    );
+    assert.equal(entity.id, 'file-1');
+    assert.equal(spawns[0].file, sourceFile);
+    assert.deepEqual(spawns[0].position, position);
+    assert.equal(undoEntry.label, 'place notes.txt');
+    undoEntry.undo();
+    assert.deepEqual(removed, ['file-1']);
+    await undoEntry.redo();
+    assert.equal(spawns.length, 2);
+    assert.equal(spawns[1].file, sourceFile);
+
+    assert.equal(await instance._placeWorkspaceFile(
+        'uncached.txt',
+        position,
+        { requireCached: true }
+    ), null);
+});
+
+test('AI Dev Workspace tab exposes explicit review and file handoff controls', async () => {
+    const source = await readFile(new URL('../index.js', import.meta.url), 'utf8');
+    assert.match(source, /setAttribute\('role', 'tablist'\)/);
+    assert.match(source, /button\('Chat'\)/);
+    assert.match(source, /button\('Workspace'\)/);
+    assert.match(source, /button\('Review'/);
+    assert.match(source, /button\('Syntax test'/);
+    assert.match(source, /button\('Load for session'/);
+    assert.match(source, /button\('Load & install'/);
+    assert.match(source, /button\('Download'/);
+    assert.match(source, /button\('Place in space'/);
+    assert.match(source, new RegExp(AI_DEV_WORKSPACE_FILE_MIME.replace(/[/.]/g, '\\$&')));
+    assert.match(source, /requireCached: true/);
 });
 
 test('AI Dev disposes unsent attachments and waits for in-flight uploads', async () => {

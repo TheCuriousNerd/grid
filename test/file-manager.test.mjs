@@ -35,6 +35,7 @@ test('OS file drop handling ignores every GRID-internal drag type', () => {
         'application/x-grid-local-file',
         'application/x-grid-world-save',
         'application/x-grid-module',
+        'application/x-grid-ai-dev-workspace-file',
         'application/x-grid-component',
         'application/x-grid-component-template',
         'application/x-grid-object-hierarchy'
@@ -666,6 +667,18 @@ function makeStorage() {
     };
 }
 
+function makeLocalStorage(initial = {}) {
+    const values = new Map(Object.entries(initial));
+    return {
+        get length() { return values.size; },
+        key(index) { return [...values.keys()][index] ?? null; },
+        getItem(key) { return values.has(key) ? values.get(key) : null; },
+        setItem(key, value) { values.set(key, String(value)); },
+        removeItem(key) { values.delete(key); },
+        clear() { values.clear(); }
+    };
+}
+
 class NetworkHub {
     constructor() {
         this.nodesById = new Map();
@@ -765,7 +778,8 @@ function makeGrid({ network, storage, entity = null, entities: entityList = null
     userKey, blockedUsers = [], activeEntityIds = null, context = null,
     persistedLayers = {}, canUserVisitLayer = () => true, plazaEntities = [],
     plazaComponents = null, componentReferences = [], layerComponents = {},
-    cryptoApi = null, notifications = [] }) {
+    cryptoApi = null, notifications = [], installedEntries = [],
+    liveModuleManifests = [] }) {
     const initialEntities = entityList || (entity ? [entity] : []);
     const entities = new Map(initialEntities.map((item) => [item.id, item]));
     const activeIds = activeEntityIds || [...entities.keys()];
@@ -828,7 +842,15 @@ function makeGrid({ network, storage, entity = null, entities: entityList = null
         } }]
     ]);
     return {
-        modules: { get: (id) => modules.get(id) || null },
+        modules: {
+            get: (id) => modules.get(id) || null,
+            getInstalled: () => structuredClone(installedEntries),
+            list: () => liveModuleManifests.map((manifest) => ({
+                id: manifest.id,
+                state: 'active',
+                manifest: structuredClone(manifest)
+            }))
+        },
         hooks: null
     };
 }
@@ -2230,6 +2252,53 @@ test('component assets require a signed destination-bound capability', async (t)
     }), false);
 });
 
+test('current module artifacts require a signed destination-bound capability', async (t) => {
+    const hash = '8'.repeat(64);
+    const binding = { type: 'personal', ownerPublicKey: 'local-key', layerId: 0 };
+    const chip = {
+        id: 'portable-chip',
+        type: 'core:module',
+        data: {
+            owner: 'local-key',
+            artifact: {
+                hash,
+                name: 'portable.js',
+                mimeType: 'text/javascript'
+            }
+        }
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage: makeStorage(),
+        userKey: 'local-key',
+        entity: chip,
+        cryptoApi: { async verify() { return true; } }
+    }));
+    t.after(() => manager.destroy());
+
+    const manifest = manager._collectCurrentSpaceFileManifests()
+        .find((candidate) => candidate.hash === hash);
+    assert.equal(manifest.id, 'portable-chip:artifact');
+    assert.equal(manifest.owner, 'local-key');
+    assert.equal(manifest.assetReference, true);
+    assert.equal(await manager._authorizeUploadHash(
+        hash, 'visitor-key', binding
+    ), false);
+
+    chip.data.artifact.shareCapability = {
+        version: 1,
+        data: { type: 'grid-file-share-v1', hash, owner: 'local-key', space: binding },
+        signature: 'signed-for-layer-zero',
+        signer: 'local-key'
+    };
+    assert.equal(await manager._authorizeUploadHash(
+        hash, 'visitor-key', binding
+    ), true);
+    assert.equal(await manager._authorizeUploadHash(hash, 'visitor-key', {
+        ...binding, layerId: 1
+    }), false);
+});
+
 test('persisted inactive object and space component assets remain authorizable', async (t) => {
     const objectHash = 'd'.repeat(64);
     const spaceHash = 'e'.repeat(64);
@@ -2269,6 +2338,55 @@ test('persisted inactive object and space component assets remain authorizable',
 
     assert.equal(await manager._authorizeUploadHash(objectHash, 'visitor-key', binding), true);
     assert.equal(await manager._authorizeUploadHash(spaceHash, 'visitor-key', binding), true);
+});
+
+test('persisted inactive module artifacts require a signed destination-bound capability', async (t) => {
+    const hash = '9'.repeat(64);
+    const binding = { type: 'personal', ownerPublicKey: 'local-key', layerId: 7 };
+    const artifact = {
+        hash,
+        name: 'inactive.js',
+        mimeType: 'text/javascript'
+    };
+    const definition = {
+        type: 'core:module',
+        data: { owner: 'local-key', artifact }
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage: makeStorage(),
+        userKey: 'local-key',
+        persistedLayers: {
+            7: {
+                layerInfo: { owner: 'local-key' },
+                entities: [definition]
+            }
+        },
+        cryptoApi: { async verify() { return true; } }
+    }));
+    t.after(() => manager.destroy());
+
+    const manifest = manager._findEntityDefinitionManifests(
+        [definition], hash
+    )[0];
+    assert.equal(manifest.owner, 'local-key');
+    assert.equal(manifest.assetReference, true);
+    assert.equal(await manager._authorizeUploadHash(
+        hash, 'visitor-key', binding
+    ), false);
+
+    artifact.shareCapability = {
+        version: 1,
+        data: { type: 'grid-file-share-v1', hash, owner: 'local-key', space: binding },
+        signature: 'signed-for-inactive-layer',
+        signer: 'local-key'
+    };
+    assert.equal(await manager._authorizeUploadHash(
+        hash, 'visitor-key', binding
+    ), true);
+    assert.equal(await manager._authorizeUploadHash(hash, 'visitor-key', {
+        ...binding, layerId: 8
+    }), false);
 });
 
 test('a later valid component manifest is not masked by an invalid same-hash manifest', async (t) => {
@@ -2346,6 +2464,144 @@ test('blob GC preserves hashes referenced only by persisted Plaza components', a
     t.after(() => manager.destroy());
     await manager._runBlobGC();
     assert.equal(kept.includes(hash), true);
+});
+
+test('blob GC preserves portable source artifacts on module chips and installed modules', async (t) => {
+    const liveHash = '4'.repeat(64);
+    const persistedHash = '5'.repeat(64);
+    const installedHash = '6'.repeat(64);
+    const sessionHash = '7'.repeat(64);
+    const storage = makeStorage();
+    storage.api.readFile = async (name) => {
+        if (name === 'space_state.json') {
+            return {
+                layers: {
+                    0: {
+                        entities: [{
+                            type: 'core:module',
+                            data: { artifact: { hash: persistedHash } }
+                        }]
+                    }
+                }
+            };
+        }
+        if (name === 'plaza_state.json') return { entities: [] };
+        return null;
+    };
+    storage.api.listFiles = async () => [];
+    let kept = [];
+    storage.api.gcBlobs = async (hashes) => {
+        kept = [...hashes];
+        return { deleted: 0, freedBytes: 0 };
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key',
+        entities: [{
+            id: 'live-module-chip',
+            type: 'core:module',
+            data: { artifact: { hash: liveHash } }
+        }],
+        installedEntries: [{
+            id: 'ext.portable',
+            kind: 'code',
+            artifact: { hash: installedHash }
+        }],
+        liveModuleManifests: [{
+            id: 'ext.session-portable',
+            artifact: { hash: sessionHash }
+        }]
+    }));
+    t.after(() => manager.destroy());
+
+    await manager._runBlobGC();
+
+    assert.equal(kept.includes(liveHash), true);
+    assert.equal(kept.includes(persistedHash), true);
+    assert.equal(kept.includes(installedHash), true);
+    assert.equal(kept.includes(sessionHash), true);
+});
+
+test('blob GC preserves installed module artifacts from inactive and legacy profiles', async (t) => {
+    const inactiveHash = 'a'.repeat(64);
+    const legacyHash = 'b'.repeat(64);
+    const defaultHash = 'c'.repeat(64);
+    const previousStorage = globalThis.localStorage;
+    globalThis.localStorage = makeLocalStorage({
+        'grid-profile-inactiveprofile:installedModules': JSON.stringify([{
+            id: 'ext.inactive',
+            artifact: { hash: inactiveHash }
+        }, {
+            id: 'ext.duplicate',
+            artifact: { hash: inactiveHash }
+        }]),
+        'grid-dev-profile:installedModules': JSON.stringify([{
+            id: 'ext.legacy',
+            artifact: { nested: { hash: legacyHash } }
+        }]),
+        'grid:installedModules': JSON.stringify([{
+            id: 'ext.default',
+            artifact: { hash: defaultHash }
+        }]),
+        'grid-profile-inactiveprofile:theme': '{not-json',
+        'unrelated:installedModules': '{not-json'
+    });
+    t.after(() => {
+        if (previousStorage === undefined) delete globalThis.localStorage;
+        else globalThis.localStorage = previousStorage;
+    });
+
+    const storage = makeStorage();
+    storage.api.readFile = async (name) => name === 'space_state.json'
+        ? { layers: {} }
+        : (name === 'plaza_state.json' ? { entities: [] } : null);
+    storage.api.listFiles = async () => [];
+    let kept = [];
+    storage.api.gcBlobs = async (hashes) => {
+        kept = [...hashes];
+        return { deleted: 0, freedBytes: 0 };
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+
+    await manager._runBlobGC();
+
+    assert.equal(kept.filter((hash) => hash === inactiveHash).length, 1);
+    assert.equal(kept.includes(legacyHash), true);
+    assert.equal(kept.includes(defaultHash), true);
+});
+
+test('blob GC fails closed when a profile install record is malformed', async (t) => {
+    const previousStorage = globalThis.localStorage;
+    globalThis.localStorage = makeLocalStorage({
+        'grid-profile-broken:installedModules': '{not-json'
+    });
+    t.after(() => {
+        if (previousStorage === undefined) delete globalThis.localStorage;
+        else globalThis.localStorage = previousStorage;
+    });
+
+    const storage = makeStorage();
+    let gcCalls = 0;
+    storage.api.gcBlobs = async () => {
+        gcCalls++;
+        return { deleted: 0, freedBytes: 0 };
+    };
+    const manager = new FileManager(makeGrid({
+        network: new NetworkHub().add('local-peer', 'local-key'),
+        storage,
+        userKey: 'local-key'
+    }));
+    t.after(() => manager.destroy());
+
+    await manager._runBlobGC();
+
+    assert.equal(gcCalls, 0);
 });
 
 test('blob GC preserves hashes referenced only by persisted object templates', async (t) => {
