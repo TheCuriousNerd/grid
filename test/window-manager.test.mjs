@@ -12,6 +12,7 @@ import {
 } from '../src/modules/core/inventory/InventoryWindow.js';
 import { InventoryManager } from '../src/modules/core/inventory/InventoryManager.js';
 import { PrefabPane } from '../src/modules/core/inventory/ObjectTemplatePane.js';
+import { StoredItemProperties } from '../src/modules/core/inventory/StoredItemProperties.js';
 import { HelpMenu } from '../src/modules/core/ui/HelpMenu.js';
 import { NetworkPanel } from '../src/modules/core/ui/NetworkPanel.js';
 import { ObjectsMenu } from '../src/modules/core/ui/ObjectsMenu.js';
@@ -1295,6 +1296,151 @@ test('Inventory files and Prefabs expose their stored Properties window from rig
     assert.equal(opened[1].template, prefab);
     assert.equal(opened[1].x, 30);
     assert.equal(opened[1].y, 40);
+});
+
+test('stored file and Prefab Properties windows share Info and Data tabs with source metadata', (t) => {
+    const { grid } = createHarness(t);
+    grid.modules.get = (id) => id === 'core.users' ? {
+        api: {
+            getCurrentUser: () => ({
+                publicKey: 'owner-public-key',
+                name: 'Alex'
+            })
+        }
+    } : null;
+
+    const textTree = (node) => [
+        node?.textContent || '',
+        ...(node?.children || []).map(textTree)
+    ].join(' ');
+    const tabNames = (options) => options.content.children[1].children
+        .map((button) => button.textContent);
+
+    const fileInspector = new StoredItemProperties(grid, {
+        source: 'inventory',
+        key: '[]:file-1',
+        libraryOwner: 'owner-public-key',
+        getLocation: () => 'Inventory › Shared files',
+        getDescriptor: () => ({
+            id: 'file-1',
+            name: 'poster.png',
+            type: 'core:file',
+            data: {
+                name: 'poster.png',
+                size: 2048,
+                mimeType: 'image/png',
+                hash: 'a'.repeat(64),
+                owner: 'owner-public-key',
+                storageKind: 'copy',
+                addedAt: 1000
+            },
+            transform: {
+                rotation: { x: 0, y: 0, z: 0 },
+                scale: { x: 1, y: 1, z: 1 }
+            }
+        }),
+        setSpawnDefaults: async () => true,
+        rename: async () => true
+    });
+    const fileOptions = fileInspector.buildOptions({ tab: 'Info' });
+    assert.deepEqual(tabNames(fileOptions), [
+        'Properties', 'Access', 'Components', 'Info', 'Data'
+    ]);
+    const fileInfoText = textTree(fileOptions.content.children[2]);
+    assert.match(fileInfoText, /Inventory › Shared files/);
+    assert.match(fileInfoText, /You \(Alex\)/);
+    assert.match(fileInfoText, /Owner is stored attribution\/provider metadata/);
+
+    const prefabInspector = new StoredItemProperties(grid, {
+        source: 'prefab',
+        key: 'prefab-1',
+        libraryOwner: 'owner-public-key',
+        getLocation: () => 'Prefabs',
+        getDescriptor: () => ({
+            id: 'prefab-1',
+            name: 'Desk setup',
+            type: 'core:cube',
+            data: { name: 'Desk setup' },
+            transform: {
+                rotation: { x: 0, y: 0, z: 0 },
+                scale: { x: 1, y: 1, z: 1 }
+            },
+            metadata: {
+                authorPublicKey: 'owner-public-key',
+                objectCount: 3,
+                dependencyCount: 1,
+                revision: 4,
+                createdAt: 1000,
+                updatedAt: 2000
+            }
+        }),
+        getStoredData: () => ({ version: 2, id: 'prefab-1', nodes: [] }),
+        setSpawnDefaults: async () => true,
+        rename: async () => true
+    });
+    const prefabOptions = prefabInspector.buildOptions({ tab: 'Info' });
+    assert.deepEqual(tabNames(prefabOptions), [
+        'Properties', 'Access', 'Components', 'Info', 'Data'
+    ]);
+    const prefabInfoText = textTree(prefabOptions.content.children[2]);
+    assert.match(prefabInfoText, /Prefab · Cube object root/);
+    assert.match(prefabInfoText, /3 objects/);
+    assert.match(prefabInfoText, /r4/);
+    assert.match(prefabInfoText, /Prefabs/);
+});
+
+test('stored file Data defers availability to live storage status', async (t) => {
+    const { grid } = createHarness(t);
+    const hash = 'b'.repeat(64);
+    let transferManifest = null;
+    let requestedStatusHash = null;
+    grid.ctx = { setTimeout: () => 0 };
+    grid.modules.get = (id) => id === 'core.files' ? {
+        api: {
+            getTransferSnapshot(_entityId, manifest) {
+                transferManifest = manifest;
+                return null;
+            },
+            getLocalStorageStatus(requestedHash) {
+                requestedStatusHash = requestedHash;
+                return {
+                    storageKind: 'reference',
+                    referenced: true,
+                    available: false,
+                    broken: true
+                };
+            }
+        }
+    } : null;
+
+    const inspector = new StoredItemProperties(grid, {
+        source: 'inventory',
+        key: '[]:file-1',
+        getDescriptor: () => ({
+            id: 'file-1',
+            name: 'missing.png',
+            type: 'core:file',
+            data: {
+                name: 'missing.png',
+                size: 2048,
+                mimeType: 'image/png',
+                hash,
+                storageKind: 'reference'
+            },
+            transform: {
+                rotation: { x: 0, y: 0, z: 0 },
+                scale: { x: 1, y: 1, z: 1 }
+            }
+        }),
+        setSpawnDefaults: async () => true
+    });
+    const options = inspector.buildOptions({ tab: 'Data' });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(requestedStatusHash, hash);
+    assert.equal(transferManifest?.state, 'remote',
+        'stored metadata must not pre-label a missing reference as locally available');
+    options.content.querySelector('.file-data-view')?._disposeFileDataView?.();
 });
 
 test('inventory local-file tags distinguish references from managed copies', () => {
