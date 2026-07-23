@@ -71,6 +71,60 @@ test('chat tabs normalize layer, party, and whisper targets and persist unique t
     assert.equal(panel.tabs.length, 3, 'the same DM and whisper share one tab');
     assert.equal(panel.activeTabId, 'dm:peer-key');
     assert.equal(persisted.get('chatWindow:v1').tabs.length, 3);
+
+    assert.equal(panel._moveTabNextTo('dm:peer-key', 'layer:layer-owner-key-3', false), true);
+    assert.deepEqual(panel.tabs.map((tab) => tab.id), [
+        'dm:peer-key',
+        'layer:layer-owner-key-3',
+        'party:party-1'
+    ]);
+    assert.deepEqual(persisted.get('chatWindow:v1').tabs.map((tab) => tab.id),
+        panel.tabs.map((tab) => tab.id), 'drag order is persisted');
+    assert.equal(panel.activeTabId, 'dm:peer-key', 'reordering preserves the active tab');
+    assert.equal(panel._moveTabNextTo('missing', 'party:party-1', true), false);
+});
+
+test('chat message authors expose standard user context menus', () => {
+    const shownMenus = [];
+    const peer = { id: 'peer-1', publicKey: 'peer-key', name: 'Peer' };
+    const ui = { api: {
+        showContextMenu: (x, y, items, context) => shownMenus.push({ x, y, items, context }),
+        showUserProfile() {}
+    } };
+    const network = { api: {
+        getPeerByPublicKey: (publicKey) => publicKey === peer.publicKey ? peer : null,
+        buildPeerContextMenu: (target) => ({
+            menuItems: [{ header: target.name }, { label: 'Send Message' }]
+        })
+    } };
+    const users = { api: {
+        getCurrentUser: () => ({ publicKey: 'own-key', name: 'Own User' })
+    } };
+    const directChat = { api: {
+        getThread: () => [
+            { id: 'out', text: 'hello', timestamp: 1, direction: 'out', verified: true },
+            { id: 'in', text: 'hi', timestamp: 2, direction: 'in', verified: true }
+        ]
+    } };
+    const modules = new Map([
+        ['core.ui', ui],
+        ['core.network', network],
+        ['core.users', users],
+        ['core.chat', directChat]
+    ]);
+    const panel = new ChatPanel({ modules: { get: (id) => modules.get(id) } });
+
+    const messages = panel._messagesFor({ type: 'dm', publicKey: peer.publicKey });
+    assert.deepEqual(messages.map((message) => message.publicKey), ['own-key', 'peer-key']);
+
+    panel._showUserContextMenu(24, 48, { publicKey: peer.publicKey, name: peer.name });
+    assert.deepEqual(shownMenus[0].items.map((item) => item.header || item.label),
+        ['Peer', 'Send Message']);
+    assert.deepEqual(shownMenus[0].context, { publicKey: peer.publicKey, source: 'chat' });
+
+    panel._showUserContextMenu(12, 18, { publicKey: 'own-key', name: 'Own User' });
+    assert.deepEqual(shownMenus[1].items.filter((item) => item.label).map((item) => item.label),
+        ['View Profile', 'Customize Avatar']);
 });
 
 test('chat toggle is hidden only while the chat window is on the desktop', () => {
