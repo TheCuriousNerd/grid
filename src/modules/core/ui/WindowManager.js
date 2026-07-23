@@ -3,16 +3,27 @@ import { CSS3DRenderer, CSS3DObject } from 'three/addons/renderers/CSS3DRenderer
 import { WINDOW_WORLD_SCALE } from '../entities/default/WindowEntity.js';
 
 export const PRIVATE_WINDOW_ANCHOR_KIND = 'core:private-window';
+// Punch meshes render only on this layer, enabled solely on the main render
+// camera each frame (core.scene renderFrame). Offscreen renders that reuse
+// the shared scene — reflection probes, minimap, world-save previews — never
+// enable it, so they keep real pixels instead of alpha-0 window holes.
+export const PLACED_WINDOW_PUNCH_LAYER = 30;
 const PRIVATE_WINDOW_RECORDS_KEY = 'privateWindowPlacements:v1';
 const MIN_WINDOW_PLACEMENT_DISTANCE = 3.5;
 const WINDOW_PLACEMENT_MARGIN = 1.15;
 const DESKTOP_WINDOW_MARGIN = 20;
 const PLACED_WINDOW_HEADER_GAP = 8;
-const PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS = 0.1;
+const PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS = 0.25;
 const PLACED_WINDOW_OCCLUSION_EPSILON = 0.001;
-const PLACED_WINDOW_OCCLUSION_COLUMNS = 9;
-const PLACED_WINDOW_OCCLUSION_ROWS = 5;
 const PLACED_WINDOW_OCCLUSION_ALPHA_EPSILON = 0.01;
+const PLACED_WINDOW_PARTICLE_ALPHA_EPSILON = 0.001;
+const GRID_PARTICLE_SIZE_SCALE = 300;
+const GRID_PARTICLE_NAME_PREFIX = 'grid-particle-effect:';
+const WORLD_SURFACE_COMPOSITING_OVERLAY = 'overlay';
+const WORLD_SURFACE_COMPOSITING_OPAQUE_PUNCH = 'opaque-punch';
+// Matches the .grid-window chrome's border-radius so the punch-through
+// silhouette follows the frame's rounded corners.
+const PLACED_WINDOW_CORNER_RADIUS_PIXELS = 6;
 
 function finiteDimension(...values) {
     for (const value of values) {
@@ -41,22 +52,51 @@ function placedWindowPixelSize(win, entity) {
     };
 }
 
-function createPlacedWindowOcclusionState() {
+// A world surface's element is authored with explicit pixel dimensions
+// (Media Screen frames, World UI documents), but layout may not have run
+// before the CSS3D renderer first adopts it — fall back to the inline style.
+function worldSurfacePixelSize(surface) {
+    const element = surface?.element;
     return {
-        signature: null,
-        fullyOccluded: false,
-        mask: Array(PLACED_WINDOW_OCCLUSION_COLUMNS * PLACED_WINDOW_OCCLUSION_ROWS)
-            .fill(false),
-        samples: Array.from(
-            { length: PLACED_WINDOW_OCCLUSION_COLUMNS * PLACED_WINDOW_OCCLUSION_ROWS },
-            () => ({
-                worldPosition: new THREE.Vector3(),
-                direction: new THREE.Vector3(),
-                distance: 0,
-                occluded: false
-            })
+        width: finiteDimension(
+            element?.offsetWidth,
+            element?.clientWidth,
+            Number.parseFloat(element?.style?.width)
+        ),
+        height: finiteDimension(
+            element?.offsetHeight,
+            element?.clientHeight,
+            Number.parseFloat(element?.style?.height)
         )
     };
+}
+
+function normalizeWorldSurfaceCompositingMode(mode) {
+    return mode === WORLD_SURFACE_COMPOSITING_OPAQUE_PUNCH
+        ? WORLD_SURFACE_COMPOSITING_OPAQUE_PUNCH
+        : WORLD_SURFACE_COMPOSITING_OVERLAY;
+}
+
+// Rounded-rectangle silhouette for a placed window's punch-through mesh,
+// authored in CSS pixel units in the window's local plane (the CSS3DObject
+// maps one geometry unit to one element pixel before world scaling).
+function createPlacedWindowPunchGeometry(width, height, radius = PLACED_WINDOW_CORNER_RADIUS_PIXELS) {
+    const w = Math.max(1, Number(width) || 1);
+    const h = Math.max(1, Number(height) || 1);
+    const r = THREE.MathUtils.clamp(Number(radius) || 0, 0, Math.min(w, h) / 2);
+    const shape = new THREE.Shape();
+    const x = -w / 2;
+    const y = -h / 2;
+    shape.moveTo(x + r, y);
+    shape.lineTo(x + w - r, y);
+    if (r > 0) shape.absarc(x + w - r, y + r, r, -Math.PI / 2, 0, false);
+    shape.lineTo(x + w, y + h - r);
+    if (r > 0) shape.absarc(x + w - r, y + h - r, r, 0, Math.PI / 2, false);
+    shape.lineTo(x + r, y + h);
+    if (r > 0) shape.absarc(x + r, y + h - r, r, Math.PI / 2, Math.PI, false);
+    shape.lineTo(x, y + r);
+    if (r > 0) shape.absarc(x + r, y + r, r, Math.PI, Math.PI * 1.5, false);
+    return new THREE.ShapeGeometry(shape, 8);
 }
 
 export function clampDesktopWindowPosition({
@@ -181,19 +221,36 @@ export class WindowManager {
         this.privatePlacementRecords = new Map();
         this._placing = false; // suppress self-adoption during _toggle3D
 
-        // CSS3D overlay (created lazily on first place-in-world)
+        // CSS3D layers (created lazily on first place-in-world or world
+        // surface). Placed windows and explicitly opaque world surfaces live
+        // behind the transparent WebGL canvas and reveal themselves through
+        // matching depth-tested punch meshes. Arbitrary DOM defaults to a
+        // separate overlay so translucent pixels blend with the real scene
+        // instead of exposing the page background through a rectangular hole.
+        this.cssUnderlayRenderer = null;
+        this.cssUnderlayScene = null;
+        // Lightweight harnesses may inject only one scene; the scene helpers
+        // retain a fallback for those partial fakes.
         this.cssRenderer = null;
         this.cssScene = null;
-        // Lightweight DOM surfaces (for example a Media Screen iframe) share
-        // the managed CSS3D renderer without pretending to be windows.  Each
-        // surface follows a Three.js anchor owned by its component runtime.
         this.worldSurfaces = new Set();
 
-        // CSS3D cannot share WebGL's depth buffer. A lightweight sampled
-        // visibility mask supplies the missing scene occlusion, while the
-        // fallback ray keeps transformed windows reachable when Chromium's
-        // DOM hit test becomes unstable close to or nearly edge-on to them.
-        this.placedWindowOcclusionElapsed = PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS;
+        // 'behind' composites windows under the punched canvas. 'overlay'
+        // stacks the window layer above the canvas again whenever the frame
+        // goes through the post-process composer (which may not preserve
+        // destination alpha) or WebXR presents the scene.
+        this.windowLayerMode = 'behind';
+        // Punch materials keyed by THREE side constant: windows and
+        // double-sided surfaces share the DoubleSide material; single-sided
+        // surfaces need FrontSide so no hole opens behind their hidden
+        // backface (the scene must keep its real pixels there).
+        this.placedWindowPunchMaterials = new Map();
+
+        // Input routing: while the pointer rests on a visible (unoccluded)
+        // window pixel the canvas drops pointer-events so the browser
+        // delivers fully native events to the DOM under it; everywhere else
+        // the canvas keeps world input. The forwarding path below remains as
+        // a backstop when Chromium's transformed-DOM hit test misses.
         this.placedWindowRaycaster = new THREE.Raycaster();
         this.placedWindowCameraPosition = new THREE.Vector3();
         this.placedWindowInverseMatrix = new THREE.Matrix4();
@@ -202,6 +259,15 @@ export class WindowManager {
         this.placedWindowLocalPoint = new THREE.Vector3();
         this.placedWindowWorldPoint = new THREE.Vector3();
         this.placedWindowTextureSampleUv = new THREE.Vector2();
+        this.placedWindowPointViewportSize = new THREE.Vector2();
+        this.placedWindowPointLocalPosition = new THREE.Vector3();
+        this.placedWindowPointWorldPosition = new THREE.Vector3();
+        this.placedWindowPointViewPosition = new THREE.Vector3();
+        this.placedWindowPointProjectedPosition = new THREE.Vector3();
+        this.placedWindowOcclusionElapsed = PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS;
+        this.placedWindowOcclusionDirty = true;
+        this.placedWindowOcclusionScene = null;
+        this.placedWindowOcclusionLayerMask = null;
         this.placedWindowOcclusionCandidates = [];
         this.placedWindowOcclusionHits = [];
         this.placedWindowTraversalStack = [];
@@ -209,9 +275,13 @@ export class WindowManager {
         this.placedWindowOcclusionSampleContext = null;
         this.placedWindowUnsampleableTextureSources = new WeakSet();
         this.fallbackCanvas = null;
-        this.fallbackCanvasListeners = null;
+        this.fallbackWindowListeners = null;
         this.forwardingPlacedWindowEvent = false;
         this.activeFallbackTarget = null;
+        this.placedWindowPointer = { x: null, y: null };
+        this.canvasPointerEventsSuppressed = false;
+        this.canvasPointerEventsPrevious = '';
+        this.canvasStackingPrevious = null;
 
         // Invisible flex layout for minimized-window boxes. It is created
         // lazily and removed again when the final box is restored or closed,
@@ -231,6 +301,7 @@ export class WindowManager {
         }
 
         this.grid.modules.on('entity:removed', ({ id, reason }) => {
+            this.placedWindowOcclusionDirty = true;
             for (const win of this.windows) {
                 if (win.entityId !== id) continue;
                 // A layer unload or world replacement removes an anchor only
@@ -255,11 +326,21 @@ export class WindowManager {
         });
 
         this.grid.modules.on('entity:spawned', ({ entity }) => {
+            this.placedWindowOcclusionDirty = true;
             if (entity?.type === 'core:window') this._maybeAdopt(entity);
+        });
+
+        this.grid.modules.on('component:changed', () => {
+            this.placedWindowOcclusionDirty = true;
+        });
+
+        this.grid.modules.on('scene:before-render', ({ camera, deltaTime } = {}) => {
+            this._syncWorldDomFrame(camera, deltaTime);
         });
 
         this._onResize = () => {
             this.cssRenderer?.setSize(window.innerWidth, window.innerHeight);
+            this.cssUnderlayRenderer?.setSize(window.innerWidth, window.innerHeight);
             for (const win of this.windows) this._clampDesktopWindow(win);
         };
         window.addEventListener('resize', this._onResize);
@@ -268,6 +349,15 @@ export class WindowManager {
         // sees wheel input aimed at a placed window.
         this._onGlobalWheel = this._onGlobalWheel.bind(this);
         window.addEventListener('wheel', this._onGlobalWheel, { passive: false, capture: true });
+
+        this._onWindowBlur = () => this._clearPlacedWindowInputRoutes();
+        this._onVisibilityChange = () => {
+            if (document.hidden === true || document.visibilityState === 'hidden') {
+                this._clearPlacedWindowInputRoutes();
+            }
+        };
+        window.addEventListener('blur', this._onWindowBlur);
+        document.addEventListener?.('visibilitychange', this._onVisibilityChange);
 
     }
 
@@ -305,12 +395,25 @@ export class WindowManager {
             window.removeEventListener('wheel', this._onGlobalWheel, { passive: false, capture: true });
             this._onGlobalWheel = null;
         }
+        if (this._onWindowBlur) {
+            window.removeEventListener('blur', this._onWindowBlur);
+            this._onWindowBlur = null;
+        }
+        if (this._onVisibilityChange) {
+            document.removeEventListener?.('visibilitychange', this._onVisibilityChange);
+            this._onVisibilityChange = null;
+        }
         this.cssRenderer?.domElement?.remove();
         this.cssRenderer = null;
         this.cssScene = null;
+        this.cssUnderlayRenderer?.domElement?.remove();
+        this.cssUnderlayRenderer = null;
+        this.cssUnderlayScene = null;
         this.placedWindowOcclusionCandidates.length = 0;
         this.placedWindowOcclusionHits.length = 0;
         this.placedWindowTraversalStack.length = 0;
+        for (const material of this.placedWindowPunchMaterials.values()) material.dispose?.();
+        this.placedWindowPunchMaterials.clear();
         this.placedWindowOcclusionSampleCanvas = null;
         this.placedWindowOcclusionSampleContext = null;
         this.placedWindowUnsampleableTextureSources = new WeakSet();
@@ -465,56 +568,170 @@ export class WindowManager {
     }
 
     onUpdate(deltaTime) {
-        if (!this.cssRenderer) return;
+        if (!this.cssRenderer && !this.cssUnderlayRenderer) return;
+
+        const scene = this.grid.modules.get('core.scene');
+        this._bindPlacedWindowFallbackCanvas(scene?.renderer?.domElement || null);
+        // Production synchronizes at core.scene's final pre-render seam,
+        // after components and every other ordinary module have updated.
+        // Lightweight test harnesses without that API keep this fallback.
+        if (scene?.api?.usesPlacedDomRenderSeam?.() === true) return;
+        const camera = scene?.api?.getRenderCamera?.() || scene?.renderCamera || scene?.camera;
+        this._syncWorldDomFrame(camera, deltaTime);
+    }
+
+    _syncWorldDomFrame(camera, deltaTime = 0) {
+        if ((!this.cssRenderer && !this.cssUnderlayRenderer) || !camera) return;
 
         const scene = this.grid.modules.get('core.scene');
         const entities = this.grid.modules.get('core.entities');
         const activeEntityIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
-        const camera = scene?.api?.getRenderCamera?.() || scene?.renderCamera || scene?.camera;
         this._bindPlacedWindowFallbackCanvas(scene?.renderer?.domElement || null);
-        if (!camera) return;
 
-        // Anchor live windows to their world entities.
+        this._syncPlacedWindowLayerMode(scene);
+
+        // Anchor live windows and their punch meshes to their world entities.
+        let anyPlaced = false;
         for (const win of this.windows) {
             if (!win.cssObj || !win.entityId) continue;
+            anyPlaced = true;
             const entity = entities?.api?.get?.(win.entityId);
             if (!entity) continue;
             win.cssObj.position.copy(entity.position);
             win.cssObj.rotation.copy(entity.rotation);
             win.cssObj.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
             this._syncPlacedWindowVisibility(win, entity, activeEntityIds);
+            this._syncPlacedWindowPunch(win, entity, scene, camera);
         }
 
-        for (const surface of this.worldSurfaces) this._syncWorldSurface(surface);
+        for (const surface of this.worldSurfaces) this._syncWorldSurface(surface, scene, camera);
 
-        // Resolve transforms before sampling the window planes. CSS3DRenderer
-        // would update the same matrices below, but doing it here keeps the
-        // occlusion and interaction geometry on the exact frame being drawn.
-        this.cssScene.updateMatrixWorld?.(true);
-        const elapsed = Number(deltaTime);
-        this.placedWindowOcclusionElapsed += Number.isFinite(elapsed) && elapsed >= 0
-            ? elapsed
-            : PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS;
-        if (this.placedWindowOcclusionElapsed >= PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS) {
-            this.placedWindowOcclusionElapsed = 0;
-            this._collectPlacedWindowOcclusionCandidates(scene?.scene, camera);
-            for (const win of this.windows) {
-                if (!win.cssObj || !win.entityId) continue;
-                const entity = entities?.api?.get?.(win.entityId);
-                if (entity) this._syncPlacedWindowOcclusion(win, entity, camera);
-            }
+        // Resolve transforms before hit-testing the window planes so the
+        // interaction geometry matches the exact frame being drawn.
+        this.cssScene?.updateMatrixWorld?.(true);
+        this.cssUnderlayScene?.updateMatrixWorld?.(true);
+
+        this._refreshPlacedWindowOcclusionCandidates(scene, camera, deltaTime, {
+            hasInputTargets: anyPlaced || this._anyInteractivePunchedWorldSurface()
+        });
+
+        // Re-evaluate hover every frame: the camera or world can move under
+        // a stationary pointer and flip which layer should receive input.
+        this._syncPlacedWindowHover();
+
+        if (this.cssUnderlayRenderer) {
+            this.cssUnderlayRenderer.render(this.cssUnderlayScene, camera);
         }
+        if (this.cssRenderer) {
+            this.cssRenderer.render(this.cssScene, camera);
+        }
+    }
 
-        this.cssRenderer.render(
-            this.cssScene,
-            camera
-        );
+    // Placed windows composite behind the WebGL canvas and rely on the
+    // renderer clearing punched pixels to alpha 0. The post-process composer
+    // and WebXR redraw the canvas through paths that may not preserve that
+    // alpha, so while either is active the window layer stacks above the
+    // canvas again and simply loses scene occlusion (pre-punch behavior).
+    _syncPlacedWindowLayerMode(scene) {
+        const compositing = scene?.postProcessManager?.isCompositing?.() === true;
+        const presenting = scene?.renderer?.xr?.isPresenting === true;
+        const mode = compositing || presenting ? 'overlay' : 'behind';
+        if (mode === this.windowLayerMode) return;
+        this.windowLayerMode = mode;
+        if (this.cssUnderlayRenderer?.domElement?.style) {
+            // Overlay mode raises the underlay's placed windows and explicitly
+            // opaque surfaces above the canvas. Translucent DOM remains in the
+            // independent z-index 5 overlay in either mode.
+            this.cssUnderlayRenderer.domElement.style.zIndex = mode === 'behind' ? '1' : '4';
+        }
+        this._syncPlacedWindowHover();
+    }
+
+    _syncPlacedWindowPunch(win, entity, scene, camera = null) {
+        const sceneRoot = scene?.scene;
+        if (!sceneRoot?.add) return;
+        const size = placedWindowPixelSize(win, entity);
+        let mesh = win.punchMesh;
+        if (!mesh) {
+            mesh = new THREE.Mesh(
+                createPlacedWindowPunchGeometry(size.width, size.height),
+                this._getPlacedWindowPunchMaterial()
+            );
+            mesh.name = 'grid-placed-window-punch';
+            // The punch exists purely to clear canvas pixels: never picked,
+            // never shadowed, never treated as an input occluder, and only
+            // rendered by the main camera (offscreen captures skip it).
+            mesh.raycast = () => {};
+            mesh.castShadow = false;
+            mesh.receiveShadow = false;
+            mesh.layers.set(PLACED_WINDOW_PUNCH_LAYER);
+            mesh.userData.gridPlacedWindowPunch = true;
+            win.punchMesh = mesh;
+            win.punchSize = { width: size.width, height: size.height };
+        } else if (win.punchSize?.width !== size.width
+            || win.punchSize?.height !== size.height) {
+            mesh.geometry?.dispose?.();
+            mesh.geometry = createPlacedWindowPunchGeometry(size.width, size.height);
+            win.punchSize = { width: size.width, height: size.height };
+        }
+        // A core.scene reload replaces the scene graph; re-adopt the mesh.
+        if (mesh.parent !== sceneRoot) sceneRoot.add(mesh);
+        mesh.position.copy(entity.position);
+        mesh.rotation.copy(entity.rotation);
+        mesh.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
+        const cssVisibleToCamera = !camera?.layers || !win.cssObj?.layers
+            || win.cssObj.layers.test(camera.layers);
+        if (!cssVisibleToCamera) this._clearActiveFallbackTarget({ win });
+        mesh.visible = this.windowLayerMode === 'behind'
+            && win.cssObj?.visible !== false
+            // CSS3DRenderer applies the camera layer mask to the paired DOM
+            // object. Never leave a layer-30 hole when that DOM is culled.
+            && cssVisibleToCamera;
+    }
+
+    _getPlacedWindowPunchMaterial(side = THREE.DoubleSide) {
+        const cached = this.placedWindowPunchMaterials.get(side);
+        if (cached) return cached;
+        const material = new THREE.MeshBasicMaterial({
+            color: 0x000000,
+            opacity: 0,
+            transparent: false,
+            side,
+            fog: false,
+            toneMapped: false
+        });
+        // NoBlending replaces the framebuffer pixel with (0,0,0,0) wherever
+        // the punch is the nearest surface, letting the DOM window show
+        // through the alpha:true canvas; anything closer overdraws the hole.
+        material.blending = THREE.NoBlending;
+        material.depthWrite = true;
+        material.depthTest = true;
+        // Prefer the window when it sits flush against world geometry (a
+        // surface's own backing/bezel mesh is the common coplanar case).
+        material.polygonOffset = true;
+        material.polygonOffsetFactor = -1;
+        material.polygonOffsetUnits = -1;
+        material.name = 'grid-placed-window-punch';
+        this.placedWindowPunchMaterials.set(side, material);
+        return material;
+    }
+
+    _removePlacedWindowPunch(win) {
+        const mesh = win?.punchMesh;
+        if (!mesh) return;
+        win.punchMesh = null;
+        win.punchSize = null;
+        mesh.removeFromParent?.();
+        mesh.geometry?.dispose?.();
     }
 
     _collectPlacedWindowOcclusionCandidates(sceneRoot, camera) {
         this.placedWindowOcclusionCandidates.length = 0;
         this.placedWindowTraversalStack.length = 0;
-        if (!sceneRoot || !camera) return;
+        if (!sceneRoot || !camera) {
+            this.placedWindowOcclusionDirty = true;
+            return false;
+        }
         camera.updateWorldMatrix?.(true, false);
         camera.getWorldPosition?.(this.placedWindowCameraPosition);
         if (!camera.getWorldPosition) this.placedWindowCameraPosition.copy(camera.position);
@@ -528,72 +745,250 @@ export class WindowManager {
             if (!object || object.visible === false) continue;
             if (object.children?.length) this.placedWindowTraversalStack.push(...object.children);
             // Thin helpers/selection outlines use generous ray thresholds and
-            // would erase an entire mask cell for a one-pixel line. Limit
-            // occlusion to rendered surfaces and sprites; point effects keep
-            // their existing component-specific projection path.
-            if ((!object.isMesh && !object.isSprite)
-                || !object.material || typeof object.raycast !== 'function') continue;
+            // would steal pointer input for a one-pixel line. Limit input
+            // occluders to rendered surfaces, sprites, and point renderers,
+            // and never let a window's own punch mesh count as cover for the
+            // window.
+            if (object.isLine || object.isLine2 || object.isLineSegments2
+                || object.type === 'SelectionBoxHelper'
+                || object.userData?.selectionEntityId
+                || object.userData?.gridPlacedWindowPunch
+                || ((!object.isMesh && !object.isSprite && !object.isPoints)
+                || !object.material
+                || (object.isPoints
+                    ? !object.geometry?.getAttribute?.('position')
+                    : typeof object.raycast !== 'function'))) continue;
             if (object.layers && !object.layers.test(this.placedWindowRaycaster.layers)) continue;
             this.placedWindowOcclusionCandidates.push(object);
         }
+        this.placedWindowOcclusionDirty = false;
+        this.placedWindowOcclusionScene = sceneRoot;
+        this.placedWindowOcclusionLayerMask = camera.layers?.mask ?? null;
+        return true;
     }
 
-    _syncPlacedWindowOcclusion(win, entity, camera) {
-        if (!win?.cssObj || !win?.el || !entity || !camera) return false;
-        const state = win.placedWindowOcclusion ||= createPlacedWindowOcclusionState();
-        const { width, height } = placedWindowPixelSize(win, entity);
-        const matrix = win.cssObj.matrixWorld;
-        let index = 0;
-        for (let row = 0; row < PLACED_WINDOW_OCCLUSION_ROWS; row++) {
-            const localY = height * (0.5 - (row + 0.5) / PLACED_WINDOW_OCCLUSION_ROWS);
-            for (let column = 0; column < PLACED_WINDOW_OCCLUSION_COLUMNS; column++) {
-                const localX = width * (
-                    (column + 0.5) / PLACED_WINDOW_OCCLUSION_COLUMNS - 0.5
-                );
-                const sample = state.samples[index++];
-                sample.worldPosition.set(localX, localY, 0).applyMatrix4(matrix);
-                sample.direction.subVectors(
-                    sample.worldPosition,
-                    this.placedWindowCameraPosition
-                );
-                sample.distance = sample.direction.length();
-                sample.occluded = false;
-                if (!(sample.distance > PLACED_WINDOW_OCCLUSION_EPSILON)) continue;
-                sample.direction.multiplyScalar(1 / sample.distance);
-                this.placedWindowRaycaster.set(
-                    this.placedWindowCameraPosition,
-                    sample.direction
-                );
-                this.placedWindowRaycaster.near = Math.max(0, Number(camera.near) || 0);
-                this.placedWindowRaycaster.far = Math.max(
-                    0,
-                    sample.distance - PLACED_WINDOW_OCCLUSION_EPSILON
-                );
-                sample.occluded = this._raycastPlacedWindowOcclusion();
-            }
-        }
-
-        const mask = state.samples.map((sample) => sample.occluded);
-        this._applyPlacedWindowOcclusionMask(win, mask, width, height);
-        return mask.some(Boolean);
-    }
-
-    _raycastPlacedWindowOcclusion() {
-        this.placedWindowOcclusionHits.length = 0;
-        try {
-            this.placedWindowRaycaster.intersectObjects(
-                this.placedWindowOcclusionCandidates,
-                false,
-                this.placedWindowOcclusionHits
-            );
-        } catch {
+    _refreshPlacedWindowOcclusionCandidates(
+        scene,
+        camera,
+        deltaTime = 0,
+        { hasInputTargets = null } = {}
+    ) {
+        const targets = hasInputTargets === null
+            ? this._anyPlacedWindowVisible() || this._anyInteractivePunchedWorldSurface()
+            : hasInputTargets === true;
+        const sceneRoot = scene?.scene;
+        const layerMask = camera?.layers?.mask ?? null;
+        if (!targets) {
+            this.placedWindowOcclusionCandidates.length = 0;
+            this.placedWindowOcclusionDirty = false;
+            this.placedWindowOcclusionScene = sceneRoot || null;
+            this.placedWindowOcclusionLayerMask = layerMask;
+            this.placedWindowOcclusionElapsed = 0;
             return false;
         }
-        for (const hit of this.placedWindowOcclusionHits) {
-            if (!Number.isFinite(hit?.distance)
-                || hit.distance < this.placedWindowRaycaster.near
-                || hit.distance > this.placedWindowRaycaster.far) continue;
-            if (this._isPlacedWindowOccludingHit(hit)) return true;
+
+        const elapsed = Number(deltaTime);
+        this.placedWindowOcclusionElapsed += Number.isFinite(elapsed) && elapsed >= 0
+            ? elapsed
+            : PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS;
+        const stale = this.placedWindowOcclusionDirty
+            || this.placedWindowOcclusionScene !== sceneRoot
+            || this.placedWindowOcclusionLayerMask !== layerMask
+            || this.placedWindowOcclusionElapsed >= PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS;
+        if (!stale) return false;
+        this.placedWindowOcclusionElapsed = 0;
+        return this._collectPlacedWindowOcclusionCandidates(sceneRoot, camera);
+    }
+
+    _raycastPlacedWindowOcclusion(candidates = null) {
+        // Test candidates individually so the first qualifying foreground hit
+        // can stop the pointer ray early. intersectObjects() gathers and
+        // sorts every hit, which is wasted work for a boolean answer.
+        for (const object of candidates || this.placedWindowOcclusionCandidates) {
+            // Point renderers use screen-space shader sizes that Three's
+            // world-threshold raycast cannot reproduce. They are projected
+            // once below after the regular surface raycasts finish.
+            if (object?.isPoints) continue;
+            this.placedWindowOcclusionHits.length = 0;
+            try {
+                object.raycast(this.placedWindowRaycaster, this.placedWindowOcclusionHits);
+            } catch {
+                continue;
+            }
+            for (const hit of this.placedWindowOcclusionHits) {
+                if (!Number.isFinite(hit?.distance)
+                    || hit.distance < this.placedWindowRaycaster.near
+                    || hit.distance > this.placedWindowRaycaster.far) continue;
+                if (this._isPlacedWindowOccludingHit(hit)) return true;
+            }
+        }
+        return false;
+    }
+
+    _getPlacedWindowDrawingBufferSize(
+        sceneModule,
+        camera,
+        fallbackWidth,
+        fallbackHeight
+    ) {
+        const renderer = sceneModule?.renderer;
+        const size = this.placedWindowPointViewportSize;
+        size.set(0, 0);
+        if (renderer?.getDrawingBufferSize) {
+            try {
+                const resolved = renderer.getDrawingBufferSize(size);
+                if (resolved && resolved !== size) size.copy(resolved);
+            } catch { /* renderer can be between contexts during reload */ }
+        }
+        let width = Number(size.x || renderer?.domElement?.width);
+        let height = Number(size.y || renderer?.domElement?.height);
+        if (!Number.isFinite(width) || width <= 0) width = Number(fallbackWidth);
+        if (!Number.isFinite(height) || height <= 0) height = Number(fallbackHeight);
+        if ((!Number.isFinite(width) || width <= 0) && height > 0 && camera?.aspect > 0) {
+            width = height * camera.aspect;
+        }
+        size.set(
+            Number.isFinite(width) && width > 0 ? width : 0,
+            Number.isFinite(height) && height > 0 ? height : 0
+        );
+        return size;
+    }
+
+    _hasPlacedWindowPointOcclusion({
+        sceneModule,
+        camera,
+        ndcX,
+        ndcY,
+        targetDistance,
+        viewportWidth,
+        viewportHeight,
+        candidates = null
+    } = {}) {
+        if (!camera?.projectionMatrix || !Number.isFinite(targetDistance)) return false;
+        const drawingBufferSize = this._getPlacedWindowDrawingBufferSize(
+            sceneModule,
+            camera,
+            viewportWidth,
+            viewportHeight
+        );
+        if (drawingBufferSize.x <= 0 || drawingBufferSize.y <= 0) return false;
+
+        const targetWorldPosition = this.placedWindowWorldPoint
+            .copy(this.placedWindowRaycaster.ray.direction)
+            .multiplyScalar(targetDistance)
+            .add(this.placedWindowRaycaster.ray.origin);
+        const targetViewDepth = -this.placedWindowPointViewPosition
+            .copy(targetWorldPosition)
+            .applyMatrix4(camera.matrixWorldInverse).z;
+        if (!Number.isFinite(targetViewDepth)) return false;
+
+        const pixelX = (Number(ndcX) * 0.5 + 0.5) * drawingBufferSize.x;
+        const pixelY = (0.5 - Number(ndcY) * 0.5) * drawingBufferSize.y;
+        const pixelRatio = drawingBufferSize.y / Math.max(1, Number(viewportHeight) || 1);
+
+        for (const object of candidates || this.placedWindowOcclusionCandidates) {
+            if (!object?.isPoints) continue;
+            let hidden = false;
+            for (let current = object; current; current = current.parent) {
+                if (current.visible === false) {
+                    hidden = true;
+                    break;
+                }
+            }
+            if (hidden) continue;
+
+            const material = Array.isArray(object.material)
+                ? object.material[0]
+                : object.material;
+            if (!material || material.visible === false || material.colorWrite === false) continue;
+            const opacity = THREE.MathUtils.clamp(
+                Number.isFinite(Number(material.opacity)) ? Number(material.opacity) : 1,
+                0,
+                1
+            );
+            if (material.transparent === true
+                && opacity <= PLACED_WINDOW_OCCLUSION_ALPHA_EPSILON) continue;
+            const alphaTest = THREE.MathUtils.clamp(
+                Number.isFinite(Number(material.alphaTest)) ? Number(material.alphaTest) : 0,
+                0,
+                1
+            );
+            if (alphaTest > 0 && opacity < alphaTest) continue;
+
+            const geometry = object.geometry;
+            const position = geometry?.getAttribute?.('position');
+            if (!position) continue;
+            const sizes = geometry.getAttribute('aSize');
+            const alphas = geometry.getAttribute('aAlpha');
+            const isGridParticle = String(object.name || '').startsWith(
+                GRID_PARTICLE_NAME_PREFIX
+            ) && sizes && alphas;
+            const index = geometry.index;
+            const available = index?.count ?? position.count;
+            const start = Math.max(0, Math.floor(Number(geometry.drawRange?.start) || 0));
+            const requestedCount = Number(geometry.drawRange?.count);
+            const count = Number.isFinite(requestedCount)
+                ? Math.max(0, Math.floor(requestedCount))
+                : available - start;
+            const end = Math.min(available, start + count);
+
+            for (let cursor = start; cursor < end; cursor++) {
+                const pointIndex = index ? index.getX(cursor) : cursor;
+                if (!Number.isInteger(pointIndex) || pointIndex < 0
+                    || pointIndex >= position.count) continue;
+                if (isGridParticle) {
+                    if (pointIndex >= sizes.count || pointIndex >= alphas.count) continue;
+                    const alpha = Number(alphas.getX(pointIndex));
+                    if (!Number.isFinite(alpha)
+                        || alpha < PLACED_WINDOW_PARTICLE_ALPHA_EPSILON) continue;
+                }
+
+                this.placedWindowPointLocalPosition.fromBufferAttribute(position, pointIndex);
+                this.placedWindowPointWorldPosition.copy(this.placedWindowPointLocalPosition)
+                    .applyMatrix4(object.matrixWorld);
+                this.placedWindowPointViewPosition.copy(this.placedWindowPointWorldPosition)
+                    .applyMatrix4(camera.matrixWorldInverse);
+                const viewDepth = -this.placedWindowPointViewPosition.z;
+                if (!Number.isFinite(viewDepth) || viewDepth < camera.near
+                    || viewDepth > camera.far
+                    || viewDepth >= targetViewDepth - PLACED_WINDOW_OCCLUSION_EPSILON) {
+                    continue;
+                }
+
+                this.placedWindowPointProjectedPosition.copy(this.placedWindowPointViewPosition)
+                    .applyMatrix4(camera.projectionMatrix);
+                if (this.placedWindowPointProjectedPosition.z < -1
+                    || this.placedWindowPointProjectedPosition.z > 1) continue;
+                const pointPixelX = (this.placedWindowPointProjectedPosition.x * 0.5 + 0.5)
+                    * drawingBufferSize.x;
+                const pointPixelY = (0.5 - this.placedWindowPointProjectedPosition.y * 0.5)
+                    * drawingBufferSize.y;
+
+                let diameter;
+                if (isGridParticle) {
+                    const size = Number(sizes.getX(pointIndex));
+                    if (!Number.isFinite(size)) continue;
+                    diameter = Math.max(
+                        1,
+                        Math.max(0, size) * GRID_PARTICLE_SIZE_SCALE / Math.max(0.1, viewDepth)
+                    );
+                } else {
+                    const size = Number(material.size);
+                    if (Number.isFinite(size) && size <= 0) continue;
+                    const resolvedSize = Number.isFinite(size) ? size : 1;
+                    diameter = camera.isPerspectiveCamera && material.sizeAttenuation !== false
+                        ? resolvedSize * drawingBufferSize.y * 0.5 / Math.max(0.1, viewDepth)
+                        : resolvedSize * pixelRatio;
+                    diameter = Math.max(1, diameter);
+                }
+                const radius = diameter * 0.5;
+                const dx = pointPixelX - pixelX;
+                const dy = pointPixelY - pixelY;
+                const coversPixel = isGridParticle
+                    ? dx * dx + dy * dy <= radius * radius
+                    : Math.abs(dx) <= radius && Math.abs(dy) <= radius;
+                if (coversPixel) return true;
+            }
         }
         return false;
     }
@@ -753,101 +1148,190 @@ export class WindowManager {
         }
     }
 
-    _applyPlacedWindowOcclusionMask(win, mask, width, height) {
-        if (!win?.el?.style) return;
-        const state = win.placedWindowOcclusion ||= createPlacedWindowOcclusionState();
-        const signature = Array.isArray(mask)
-            ? `${width}x${height}:` + mask.map((occluded) => occluded ? '1' : '0').join('')
-            : '';
-        if (signature === state.signature) return;
-        state.signature = signature;
-        state.mask = Array.isArray(mask) ? [...mask] : state.mask.fill(false);
-        state.fullyOccluded = !!mask?.length && mask.every(Boolean);
-        const style = win.el.style;
-        const clearClip = () => {
-            style.clipPath = '';
-            style.webkitClipPath = '';
-            style.maskImage = '';
-            style.webkitMaskImage = '';
-            style.maskSize = '';
-            style.webkitMaskSize = '';
-            style.maskRepeat = '';
-            style.webkitMaskRepeat = '';
-        };
-        if (!mask?.some(Boolean)) {
-            style.visibility = '';
-            clearClip();
-            this._syncPlacedWindowPointerEvents(win);
-            return;
-        }
-        if (state.fullyOccluded) {
-            style.visibility = 'hidden';
-            clearClip();
-            this._syncPlacedWindowPointerEvents(win);
-            return;
-        }
-
-        const cellWidth = width / PLACED_WINDOW_OCCLUSION_COLUMNS;
-        const cellHeight = height / PLACED_WINDOW_OCCLUSION_ROWS;
-        const path = [];
-        mask.forEach((occluded, cellIndex) => {
-            if (occluded) return;
-            const column = cellIndex % PLACED_WINDOW_OCCLUSION_COLUMNS;
-            const row = Math.floor(cellIndex / PLACED_WINDOW_OCCLUSION_COLUMNS);
-            const left = Math.max(0, column * cellWidth - 0.5);
-            const top = Math.max(0, row * cellHeight - 0.5);
-            const right = Math.min(width, (column + 1) * cellWidth + 0.5);
-            const bottom = Math.min(height, (row + 1) * cellHeight + 0.5);
-            path.push(`M${left} ${top}H${right}V${bottom}H${left}Z`);
-        });
-        const clip = `path("${path.join('')}")`;
-        style.visibility = '';
-        // clip-path participates in Chromium hit testing, so hidden cells no
-        // longer steal clicks from the WebGL object that actually covers them.
-        style.clipPath = clip;
-        style.webkitClipPath = clip;
-        style.maskImage = '';
-        style.webkitMaskImage = '';
-        style.maskSize = '';
-        style.webkitMaskSize = '';
-        style.maskRepeat = '';
-        style.webkitMaskRepeat = '';
-        this._syncPlacedWindowPointerEvents(win);
-    }
-
-    _clearPlacedWindowOcclusion(win) {
-        if (!win?.placedWindowOcclusion) return;
-        this._applyPlacedWindowOcclusionMask(win, null, 1, 1);
-    }
-
     _syncPlacedWindowPointerEvents(win) {
         if (!win?.el?.style) return;
-        const interactive = win.placedWindowBaseVisible !== false
-            && win.placedWindowOcclusion?.fullyOccluded !== true;
+        const interactive = win.placedWindowBaseVisible !== false;
         win.el.style.pointerEvents = interactive ? 'auto' : 'none';
     }
 
+    // Track the WebGL canvas and route input around it. Listeners live on
+    // window in the capture phase so they observe canvas-targeted events
+    // before core.scene's own canvas handlers can act on them, and hover
+    // updates see every pointer position regardless of target.
     _bindPlacedWindowFallbackCanvas(canvas) {
         if (canvas === this.fallbackCanvas) return;
-        if (this.fallbackCanvas && this.fallbackCanvasListeners) {
-            for (const [type, listener] of this.fallbackCanvasListeners) {
-                this.fallbackCanvas.removeEventListener?.(type, listener, true);
-            }
-        }
+        this._setCanvasPointerEventsSuppressed(false);
+        this._restoreCanvasStacking();
         this.fallbackCanvas = canvas || null;
-        this.fallbackCanvasListeners = null;
         this.activeFallbackTarget = null;
-        if (!this.fallbackCanvas?.addEventListener) return;
+        if (!this.fallbackCanvas) {
+            this._unbindPlacedWindowFallbackListeners();
+            return;
+        }
+        this._applyCanvasStacking();
+        if (this.fallbackWindowListeners || typeof window?.addEventListener !== 'function') return;
 
         const eventTypes = [
             'pointerdown', 'pointermove', 'pointerup', 'pointercancel',
-            'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu'
+            'mousedown', 'mouseup', 'click', 'dblclick', 'contextmenu',
+            'dragover'
         ];
-        this.fallbackCanvasListeners = eventTypes.map((type) => {
-            const listener = (event) => this._forwardPlacedWindowCanvasEvent(event);
-            this.fallbackCanvas.addEventListener(type, listener, true);
+        this.fallbackWindowListeners = eventTypes.map((type) => {
+            const listener = (event) => this._handlePlacedWindowGlobalEvent(type, event);
+            window.addEventListener(type, listener, true);
             return [type, listener];
         });
+    }
+
+    _handlePlacedWindowGlobalEvent(type, event) {
+        // Native pointer events pause during HTML5 drags; dragover keeps the
+        // hover state current so a drop over a visible window pixel reaches
+        // the window's own DOM drop targets. pointerdown refreshes it too so
+        // a press without a preceding move (touch, tests) routes correctly.
+        if (type === 'pointermove' || type === 'dragover' || type === 'pointerdown') {
+            this._updatePlacedWindowHover(event.clientX, event.clientY);
+        }
+        // While the canvas is suppressed, a Chromium transformed-DOM hit-test
+        // miss drops the event through the pointer-events:none underlay onto
+        // the page itself. Treat those fall-through targets as forwardable so
+        // the math hit test can still deliver the event to the window.
+        const fallThrough = this.canvasPointerEventsSuppressed
+            && (event.target === document.body
+                || event.target === document.documentElement
+                || event.target === this.cssUnderlayRenderer?.domElement);
+        if (type !== 'dragover'
+            && (event.target === this.fallbackCanvas || fallThrough)) {
+            this._forwardPlacedWindowCanvasEvent(event);
+        }
+        if (type === 'pointerup' || type === 'pointercancel') {
+            // The forwarded-pointerup path clears this too, but pointer
+            // capture or a release over unrelated DOM can retarget the real
+            // pointerup away from the canvas; never let a stale press record
+            // reroute the next world click into a window.
+            this.activeFallbackTarget = null;
+            // Touch pointers cease to exist on release; keeping their last
+            // coordinate would freeze the canvas at pointer-events:none and
+            // blackhole every subsequent world tap.
+            if (event.pointerType && event.pointerType !== 'mouse') {
+                this._clearPlacedWindowHoverPointer();
+            }
+        }
+    }
+
+    _clearPlacedWindowHoverPointer() {
+        this.placedWindowPointer.x = null;
+        this.placedWindowPointer.y = null;
+        this._syncPlacedWindowHover();
+    }
+
+    _clearActiveFallbackTarget({ win = null, surface = null } = {}) {
+        const active = this.activeFallbackTarget;
+        if (!active || (win && active.win !== win) || (surface && active.surface !== surface)) {
+            return false;
+        }
+        if (!win && !surface) return false;
+        this.activeFallbackTarget = null;
+        return true;
+    }
+
+    _clearPlacedWindowInputRoutes() {
+        this.activeFallbackTarget = null;
+        this._clearPlacedWindowHoverPointer();
+    }
+
+    _unbindPlacedWindowFallbackListeners() {
+        if (!this.fallbackWindowListeners) return;
+        for (const [type, listener] of this.fallbackWindowListeners) {
+            window.removeEventListener?.(type, listener, true);
+        }
+        this.fallbackWindowListeners = null;
+    }
+
+    // The in-flow canvas needs an explicit positive stacking level so the
+    // window underlay (z-index 1) slides beneath it while remaining
+    // hit-testable. Stored styles are restored whenever the canvas unbinds
+    // (scene reload, UI teardown) so the patch is never irreversible.
+    _applyCanvasStacking() {
+        const style = this.fallbackCanvas?.style;
+        if (!style) return;
+        this.canvasStackingPrevious = { position: style.position || '', zIndex: style.zIndex || '' };
+        if (!style.position) style.position = 'relative';
+        if (!style.zIndex) style.zIndex = '2';
+    }
+
+    _restoreCanvasStacking() {
+        const style = this.fallbackCanvas?.style;
+        if (!style || !this.canvasStackingPrevious) {
+            this.canvasStackingPrevious = null;
+            return;
+        }
+        style.position = this.canvasStackingPrevious.position;
+        style.zIndex = this.canvasStackingPrevious.zIndex;
+        this.canvasStackingPrevious = null;
+    }
+
+    _updatePlacedWindowHover(clientX, clientY) {
+        const x = Number(clientX);
+        const y = Number(clientY);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) return;
+        this.placedWindowPointer.x = x;
+        this.placedWindowPointer.y = y;
+        this._syncPlacedWindowHover();
+    }
+
+    // While the pointer rests on a visible window or interactive-surface
+    // pixel, the canvas drops pointer-events so Chromium delivers fully
+    // native input (hover styles, focus, text selection, iframes, native
+    // resize) to the DOM stacked beneath it. Everywhere else the canvas owns
+    // input for the world.
+    _syncPlacedWindowHover() {
+        const canvas = this.fallbackCanvas;
+        if (!canvas?.style) return;
+        let overWindow = false;
+        if (this.windowLayerMode === 'behind'
+            && this.placedWindowPointer.x !== null
+            && !this._destroyed
+            && (this._anyPlacedWindowVisible() || this._anyInteractivePunchedWorldSurface())) {
+            overWindow = !!this._hitTestPlacedWindowAtScreen(
+                this.placedWindowPointer.x,
+                this.placedWindowPointer.y
+            );
+        }
+        this._setCanvasPointerEventsSuppressed(overWindow);
+    }
+
+    _anyPlacedWindowVisible() {
+        for (const win of this.windows) {
+            if (win.cssObj && win.entityId && win.placedWindowBaseVisible !== false) return true;
+        }
+        return false;
+    }
+
+    // Overlay surfaces already receive native DOM input above the canvas.
+    // Only punch-through surfaces need the canvas-yielding input path.
+    _anyInteractivePunchedWorldSurface() {
+        for (const surface of this.worldSurfaces) {
+            if (!surface.destroyed && surface.interactive
+                && surface.compositingMode === WORLD_SURFACE_COMPOSITING_OPAQUE_PUNCH
+                && surface.cssObj?.visible !== false) return true;
+        }
+        return false;
+    }
+
+    _setCanvasPointerEventsSuppressed(suppressed) {
+        const canvas = this.fallbackCanvas;
+        if (!canvas?.style) {
+            this.canvasPointerEventsSuppressed = false;
+            return;
+        }
+        if (suppressed === this.canvasPointerEventsSuppressed) return;
+        this.canvasPointerEventsSuppressed = suppressed;
+        if (suppressed) {
+            this.canvasPointerEventsPrevious = canvas.style.pointerEvents || '';
+            canvas.style.pointerEvents = 'none';
+        } else {
+            canvas.style.pointerEvents = this.canvasPointerEventsPrevious || '';
+        }
     }
 
     _forwardPlacedWindowCanvasEvent(event) {
@@ -856,13 +1340,15 @@ export class WindowManager {
         const active = this.activeFallbackTarget;
         if (isMove && !active) return false;
 
-        const hit = this._hitTestPlacedWindowAtScreen(event.clientX, event.clientY)
+        const hit = this._hitTestPlacedWindowAtScreen(event.clientX, event.clientY, {
+            includeOverlaySurfaces: true
+        })
             || (active ? { ...active, localX: active.localX, localY: active.localY } : null);
-        if (!hit?.win) return false;
+        if (!hit?.element) return false;
         const target = active?.target && isMove
             ? active.target
             : this._elementAtPlacedWindowPoint(
-                hit.win,
+                hit.element,
                 hit.localX,
                 hit.localY,
                 event.clientX,
@@ -876,7 +1362,9 @@ export class WindowManager {
 
         if (event.type === 'pointerdown') {
             this.activeFallbackTarget = {
-                win: hit.win,
+                win: hit.win || null,
+                surface: hit.surface || null,
+                element: hit.element,
                 target,
                 localX: hit.localX,
                 localY: hit.localY,
@@ -929,7 +1417,11 @@ export class WindowManager {
         return true;
     }
 
-    _hitTestPlacedWindowAtScreen(clientX, clientY) {
+    _hitTestPlacedWindowAtScreen(
+        clientX,
+        clientY,
+        { includeOverlaySurfaces = false } = {}
+    ) {
         const scene = this.grid.modules.get('core.scene');
         const camera = scene?.api?.getRenderCamera?.() || scene?.renderCamera || scene?.camera;
         if (!camera) return null;
@@ -949,54 +1441,125 @@ export class WindowManager {
 
         const entities = this.grid.modules.get('core.entities');
         let nearest = null;
-        for (const win of this.windows) {
-            if (!win.cssObj || !win.entityId || win.placedWindowBaseVisible === false
-                || win.placedWindowOcclusion?.fullyOccluded === true) continue;
-            const entity = entities?.api?.get?.(win.entityId);
-            if (!entity) continue;
-            win.cssObj.updateMatrixWorld?.(true);
-            const matrix = win.cssObj.matrixWorld;
-            if (!matrix || Math.abs(matrix.determinant?.() ?? 0) < 1e-12) continue;
+        let nearestOverlay = null;
+
+        // Windows and interactive world surfaces share one plane-intersection
+        // test in element pixel space; the nearest hit along the ray wins, so
+        // a surface in front of a window (or vice versa) takes the input.
+        const testPlane = (matrix, size, result, frontSideOnly = false, overlay = false) => {
+            if (!matrix || Math.abs(matrix.determinant?.() ?? 0) < 1e-12) return;
             this.placedWindowInverseMatrix.copy(matrix).invert();
             this.placedWindowLocalOrigin.copy(this.placedWindowRaycaster.ray.origin)
                 .applyMatrix4(this.placedWindowInverseMatrix);
+            // CSS3D backface visibility and THREE.FrontSide are defined in
+            // the surface's local plane. Testing local camera z remains
+            // correct when a rotated child inherits non-uniform scale and
+            // its matrixWorld contains shear; a world-space matrix column is
+            // not the transformed plane normal in that case.
+            if (frontSideOnly && this.placedWindowLocalOrigin.z <= 0) return;
             this.placedWindowLocalDirection.copy(this.placedWindowRaycaster.ray.direction)
                 .transformDirection(this.placedWindowInverseMatrix);
             const denominator = this.placedWindowLocalDirection.z;
-            if (Math.abs(denominator) < 1e-9) continue;
+            if (Math.abs(denominator) < 1e-9) return;
             const distanceAlongLocalRay = -this.placedWindowLocalOrigin.z / denominator;
-            if (distanceAlongLocalRay < 0) continue;
+            if (distanceAlongLocalRay < 0) return;
             this.placedWindowLocalPoint.copy(this.placedWindowLocalDirection)
                 .multiplyScalar(distanceAlongLocalRay)
                 .add(this.placedWindowLocalOrigin);
-            const size = placedWindowPixelSize(win, entity);
             const localX = this.placedWindowLocalPoint.x + size.width / 2;
             const localY = size.height / 2 - this.placedWindowLocalPoint.y;
-            if (localX < 0 || localX > size.width || localY < 0 || localY > size.height) continue;
-            const column = THREE.MathUtils.clamp(
-                Math.floor(localX / size.width * PLACED_WINDOW_OCCLUSION_COLUMNS),
-                0,
-                PLACED_WINDOW_OCCLUSION_COLUMNS - 1
-            );
-            const row = THREE.MathUtils.clamp(
-                Math.floor(localY / size.height * PLACED_WINDOW_OCCLUSION_ROWS),
-                0,
-                PLACED_WINDOW_OCCLUSION_ROWS - 1
-            );
-            const cellIndex = row * PLACED_WINDOW_OCCLUSION_COLUMNS + column;
-            if (win.placedWindowOcclusion?.mask?.[cellIndex]) continue;
+            if (localX < 0 || localX > size.width || localY < 0 || localY > size.height) return;
             this.placedWindowWorldPoint.copy(this.placedWindowLocalPoint).applyMatrix4(matrix);
             const distance = this.placedWindowRaycaster.ray.origin
                 .distanceTo(this.placedWindowWorldPoint);
-            if (!nearest || distance < nearest.distance) {
-                nearest = { win, entity, localX, localY, distance, cellIndex };
+            const previous = overlay ? nearestOverlay : nearest;
+            if (!previous || distance < previous.distance) {
+                const hit = { ...result, localX, localY, distance };
+                if (overlay) nearestOverlay = hit;
+                else nearest = hit;
             }
+        };
+
+        for (const win of this.windows) {
+            if (!win.cssObj || !win.entityId || win.placedWindowBaseVisible === false) continue;
+            if (camera.layers && win.cssObj.layers
+                && !win.cssObj.layers.test(camera.layers)) continue;
+            const entity = entities?.api?.get?.(win.entityId);
+            if (!entity) continue;
+            win.cssObj.updateMatrixWorld?.(true);
+            testPlane(
+                win.cssObj.matrixWorld,
+                placedWindowPixelSize(win, entity),
+                { win, entity, element: win.el }
+            );
+        }
+
+        for (const surface of this.worldSurfaces) {
+            if (surface.destroyed || !surface.interactive
+                || surface.cssObj?.visible === false || !surface.element) continue;
+            if (camera.layers && surface.cssObj?.layers
+                && !surface.cssObj.layers.test(camera.layers)) continue;
+            const overlay = surface.compositingMode !== WORLD_SURFACE_COMPOSITING_OPAQUE_PUNCH;
+            if (overlay && !includeOverlaySurfaces) continue;
+            surface.anchor?.updateWorldMatrix?.(true, false);
+            const matrix = surface.anchor?.matrixWorld;
+            testPlane(
+                matrix,
+                worldSurfacePixelSize(surface),
+                { surface, element: surface.element },
+                !surface.doubleSided,
+                overlay
+            );
+        }
+
+        // Overlay DOM sits above the entire WebGL/underlay stack regardless
+        // of world distance. When Chromium misses transformed-DOM hit testing,
+        // its nearest overlay surface must therefore win before any punched
+        // window or WebGL occlusion check.
+        if (nearestOverlay) return nearestOverlay;
+
+        // Punch-through occlusion is per pixel on the GPU; mirror it for
+        // input with one alpha-aware ray toward the nearest window point.
+        // Anything qualifying in front of the nearest window also covers
+        // every farther window along the same ray, so one test suffices.
+        // In overlay mode (post-processing/XR) windows draw unoccluded above
+        // the canvas, so the ray gate is skipped to match what is visible.
+        if (nearest && this.windowLayerMode === 'behind') {
+            // Entity/component changes invalidate membership immediately; an
+            // input event can arrive before the next scheduled render seam.
+            this._refreshPlacedWindowOcclusionCandidates(scene, camera, 0);
+            const raycaster = this.placedWindowRaycaster;
+            const previousNear = raycaster.near;
+            const previousFar = raycaster.far;
+            raycaster.near = 0;
+            raycaster.far = Math.max(
+                0,
+                nearest.distance - PLACED_WINDOW_OCCLUSION_EPSILON
+            );
+            let covered = false;
+            try {
+                covered = this._raycastPlacedWindowOcclusion()
+                    || this._hasPlacedWindowPointOcclusion({
+                        sceneModule: scene,
+                        camera,
+                        ndcX: x,
+                        ndcY: y,
+                        targetDistance: nearest.distance,
+                        viewportWidth,
+                        viewportHeight
+                    });
+            } finally {
+                raycaster.near = previousNear;
+                raycaster.far = previousFar;
+            }
+            if (covered) return null;
         }
         return nearest;
     }
 
-    _elementAtPlacedWindowPoint(win, localX, localY, clientX, clientY) {
-        const element = win?.el;
+    // `element` is the hit plane's DOM root: a placed window's el or a world
+    // surface's element.
+    _elementAtPlacedWindowPoint(element, localX, localY, clientX, clientY) {
         if (!element) return null;
         if (typeof document.elementFromPoint !== 'function') return element;
         const cameraElement = element.parentElement || element.parentNode;
@@ -1008,7 +1571,11 @@ export class WindowManager {
             saved.push([node, property, node.style[property]]);
             node.style[property] = value;
         };
+        // The underlay container stacks beneath the raised canvas and forms
+        // a stacking context, so the element's own z lift cannot escape it —
+        // raise the container itself for the duration of the probe.
         setStyle(viewElement, 'transform', 'none');
+        setStyle(viewElement, 'zIndex', '2147483647');
         setStyle(cameraElement, 'transform', 'none');
         setStyle(element, 'transform', `translate(${clientX - localX}px,${clientY - localY}px)`);
         setStyle(element, 'left', '0px');
@@ -1016,10 +1583,6 @@ export class WindowManager {
         setStyle(element, 'zIndex', '2147483647');
         setStyle(element, 'visibility', 'visible');
         setStyle(element, 'pointerEvents', 'auto');
-        setStyle(element, 'clipPath', 'none');
-        setStyle(element, 'webkitClipPath', 'none');
-        setStyle(element, 'maskImage', 'none');
-        setStyle(element, 'webkitMaskImage', 'none');
         let target = null;
         try {
             target = document.elementFromPoint(clientX, clientY);
@@ -1033,12 +1596,20 @@ export class WindowManager {
     }
 
     /**
-     * Add a DOM element to the shared CSS3D layer and make it follow a
-     * Three.js Object3D.  The caller owns the anchor and must dispose the
-     * returned handle with its runtime.  Keeping this in WindowManager gives
-     * UI hot reload one authoritative place to tear down every DOM surface.
+     * Add a DOM element that follows a Three.js Object3D. Arbitrary DOM uses
+     * the overlay by default so its own alpha composites over scene pixels.
+     * Callers may opt a fully opaque rectangular surface into
+     * `opaque-punch`, which places it behind the canvas and gives it a
+     * depth-tested punch mesh. The caller owns the anchor and must dispose
+     * the returned handle with its runtime.
      */
-    createWorldSurface({ element, anchor, interactive = true, doubleSided = false } = {}) {
+    createWorldSurface({
+        element,
+        anchor,
+        interactive = true,
+        doubleSided = false,
+        compositingMode = WORLD_SURFACE_COMPOSITING_OVERLAY
+    } = {}) {
         if (!element || !anchor?.matrixWorld) {
             throw new Error('World surfaces require a DOM element and a Three.js anchor');
         }
@@ -1058,6 +1629,10 @@ export class WindowManager {
             anchor,
             cssObj,
             interactive: initiallyInteractive,
+            doubleSided: doubleSided === true,
+            compositingMode: null,
+            punchMesh: null,
+            punchSize: null,
             destroyed: false,
             _syncInteraction: () => {
                 const active = !surface.destroyed && surface.interactive
@@ -1070,9 +1645,13 @@ export class WindowManager {
                 if (surface.destroyed) return false;
                 surface.interactive = Boolean(enabled);
                 surface._syncInteraction();
-                if (!surface.interactive && element.contains?.(document.activeElement)) {
-                    document.activeElement?.blur?.();
+                if (!surface.interactive) {
+                    this._clearActiveFallbackTarget({ surface });
+                    if (element.contains?.(document.activeElement)) {
+                        document.activeElement?.blur?.();
+                    }
                 }
+                this._syncPlacedWindowHover();
                 return true;
             },
             focus: (node = element) => {
@@ -1085,7 +1664,20 @@ export class WindowManager {
             },
             setDoubleSided: (enabled) => {
                 if (surface.destroyed) return false;
+                surface.doubleSided = enabled === true;
                 element.style.backfaceVisibility = enabled ? 'visible' : 'hidden';
+                if (surface.punchMesh) {
+                    surface.punchMesh.material = this._getPlacedWindowPunchMaterial(
+                        surface.doubleSided ? THREE.DoubleSide : THREE.FrontSide
+                    );
+                }
+                this._clearActiveFallbackTarget({ surface });
+                this._syncPlacedWindowHover();
+                return true;
+            },
+            setCompositingMode: (mode) => {
+                if (surface.destroyed) return false;
+                this._setWorldSurfaceCompositingMode(surface, mode);
                 return true;
             },
             destroy: () => {
@@ -1093,19 +1685,49 @@ export class WindowManager {
                 surface.destroyed = true;
                 surface._syncInteraction();
                 if (element.contains?.(document.activeElement)) document.activeElement?.blur?.();
+                this._clearActiveFallbackTarget({ surface });
                 this.worldSurfaces.delete(surface);
+                this.placedWindowOcclusionDirty = true;
+                this._removeWorldSurfacePunch(surface);
                 cssObj.removeFromParent?.();
                 element.remove?.();
+                this._syncPlacedWindowHover();
                 return true;
             }
         };
         this.worldSurfaces.add(surface);
-        this.cssScene.add(cssObj);
-        this._syncWorldSurface(surface);
+        this._setWorldSurfaceCompositingMode(surface, compositingMode);
+        this._syncWorldSurface(surface, this.grid.modules.get('core.scene'));
         return surface;
     }
 
-    _syncWorldSurface(surface) {
+    _worldSurfaceSceneForCompositingMode(mode) {
+        return normalizeWorldSurfaceCompositingMode(mode)
+            === WORLD_SURFACE_COMPOSITING_OPAQUE_PUNCH
+            ? (this.cssUnderlayScene || this.cssScene)
+            : (this.cssScene || this.cssUnderlayScene);
+    }
+
+    _setWorldSurfaceCompositingMode(surface, mode) {
+        if (!surface || surface.destroyed) return false;
+        const normalized = normalizeWorldSurfaceCompositingMode(mode);
+        surface.compositingMode = normalized;
+        this.placedWindowOcclusionDirty = true;
+        const targetScene = this._worldSurfaceSceneForCompositingMode(normalized);
+        if (targetScene && surface.cssObj?.parent !== targetScene) {
+            targetScene.add(surface.cssObj);
+        }
+        if (normalized === WORLD_SURFACE_COMPOSITING_OPAQUE_PUNCH) {
+            this._syncWorldSurfacePunch(surface, this.grid.modules.get('core.scene'));
+        } else {
+            this._removeWorldSurfacePunch(surface);
+        }
+        this._clearActiveFallbackTarget({ surface });
+        this._syncPlacedWindowHover();
+        return true;
+    }
+
+    _syncWorldSurface(surface, scene = null, camera = null) {
         if (surface.destroyed || !surface.anchor) return;
         surface.anchor.updateWorldMatrix?.(true, false);
         // Preserve the complete transform, including shear introduced by a
@@ -1117,6 +1739,67 @@ export class WindowManager {
         const visible = this._isObjectHierarchyVisible(surface.anchor);
         surface.cssObj.visible = visible;
         surface._syncInteraction?.();
+        const cssVisibleToCamera = !camera?.layers || !surface.cssObj?.layers
+            || surface.cssObj.layers.test(camera.layers);
+        if (!visible || !cssVisibleToCamera) this._clearActiveFallbackTarget({ surface });
+        this._syncWorldSurfacePunch(surface, scene, camera);
+    }
+
+    // World surfaces punch the canvas exactly like placed windows: the mesh
+    // is authored in element pixel units (the anchor's scale maps px to
+    // world, mirroring what CSS3DRenderer does with the copied matrix) and
+    // adopts the anchor's full world matrix, shear included.
+    _syncWorldSurfacePunch(surface, scene, camera = null) {
+        if (surface?.compositingMode !== WORLD_SURFACE_COMPOSITING_OPAQUE_PUNCH) {
+            this._removeWorldSurfacePunch(surface);
+            return;
+        }
+        const sceneRoot = scene?.scene;
+        if (!sceneRoot?.add) return;
+        const size = worldSurfacePixelSize(surface);
+        let mesh = surface.punchMesh;
+        if (!mesh) {
+            mesh = new THREE.Mesh(
+                new THREE.PlaneGeometry(size.width, size.height),
+                this._getPlacedWindowPunchMaterial(
+                    surface.doubleSided ? THREE.DoubleSide : THREE.FrontSide
+                )
+            );
+            mesh.name = 'grid-world-surface-punch';
+            // Same contract as window punches: never picked, never shadowed,
+            // never an input occluder, main render camera only.
+            mesh.raycast = () => {};
+            mesh.castShadow = false;
+            mesh.receiveShadow = false;
+            mesh.layers.set(PLACED_WINDOW_PUNCH_LAYER);
+            mesh.userData.gridPlacedWindowPunch = true;
+            mesh.matrixAutoUpdate = false;
+            surface.punchMesh = mesh;
+            surface.punchSize = { width: size.width, height: size.height };
+        } else if (surface.punchSize?.width !== size.width
+            || surface.punchSize?.height !== size.height) {
+            mesh.geometry?.dispose?.();
+            mesh.geometry = new THREE.PlaneGeometry(size.width, size.height);
+            surface.punchSize = { width: size.width, height: size.height };
+        }
+        // A core.scene reload replaces the scene graph; re-adopt the mesh.
+        if (mesh.parent !== sceneRoot) sceneRoot.add(mesh);
+        mesh.matrix.copy(surface.anchor.matrixWorld);
+        mesh.matrixWorldNeedsUpdate = true;
+        const cssVisibleToCamera = !camera?.layers || !surface.cssObj?.layers
+            || surface.cssObj.layers.test(camera.layers);
+        mesh.visible = this.windowLayerMode === 'behind'
+            && surface.cssObj?.visible !== false
+            && cssVisibleToCamera;
+    }
+
+    _removeWorldSurfacePunch(surface) {
+        const mesh = surface?.punchMesh;
+        if (!mesh) return;
+        surface.punchMesh = null;
+        surface.punchSize = null;
+        mesh.removeFromParent?.();
+        mesh.geometry?.dispose?.();
     }
 
     _isObjectHierarchyVisible(object) {
@@ -1133,6 +1816,7 @@ export class WindowManager {
         win.placedWindowBaseVisible = visible;
         win.cssObj.visible = visible;
         this._syncPlacedWindowPointerEvents(win);
+        if (!visible) this._clearActiveFallbackTarget({ win });
 
         // A live CSS view replaces the core:window placeholder. Keep that
         // placeholder suppressed independently of authored/layer visibility;
@@ -1166,7 +1850,10 @@ export class WindowManager {
         });
         el.style.cssText =
             'position:fixed;' +
-            'background:rgba(20,20,30,0.95);border:1px solid #444;border-radius:6px;' +
+            // Placed windows use the opaque-punch underlay. Keep their root
+            // fully opaque so transparent child pixels reveal this surface,
+            // never the page background through an alpha-0 canvas hole.
+            'background:rgb(20,20,30);border:1px solid #444;border-radius:6px;' +
             'color:#eee;font:13px system-ui,sans-serif;box-shadow:0 4px 16px rgba(0,0,0,0.5);' +
             'box-sizing:border-box;' +
             `width:${width}px;${height ? `height:${height}px;` : ''}` +
@@ -1711,6 +2398,8 @@ export class WindowManager {
         // cannot re-enter teardown. Every terminal path funnels through this
         // method; minimize and 2D/3D transitions deliberately do not.
         if (!this.windows.delete(win)) return;
+        this.placedWindowOcclusionDirty = true;
+        this._clearActiveFallbackTarget({ win });
         this._removeMinimizedEntry(win);
         const onDispose = win.onDispose;
         win.onDispose = null;
@@ -1720,14 +2409,14 @@ export class WindowManager {
             console.warn('[WindowManager] Window disposal failed:', error);
         }
         if (win.cssObj) {
-            this.cssScene.remove(win.cssObj);
+            win.cssObj.removeFromParent?.();
             win.cssObj = null;
         }
-        this._clearPlacedWindowOcclusion(win);
-        win.placedWindowOcclusion = null;
+        this._removePlacedWindowPunch(win);
         win.placedWindowBaseVisible = null;
         win.entityId = null;
         win.el.remove();
+        this._syncPlacedWindowHover();
     }
 
     // Stop showing the live view of a (foreign) window entity and reveal
@@ -1745,16 +2434,43 @@ export class WindowManager {
         this._discard(win);
     }
 
+    // Placed windows belong on the behind-canvas underlay. Lightweight
+    // harnesses may inject a single scene through _ensureCss3d; fall back to
+    // it so partial fakes keep working.
+    _placedWindowScene() {
+        return this.cssUnderlayScene || this.cssScene;
+    }
+
     _ensureCss3d() {
-        if (this.cssRenderer) return;
+        if (!this.cssRenderer) {
+            // Arbitrary DOM stays above the canvas. This is the only layering
+            // path that can preserve scene pixels beneath translucent CSS,
+            // iframe content, masks, rounded corners, and other internal
+            // alpha that WindowManager cannot inspect safely.
+            this.cssRenderer = new CSS3DRenderer();
+            this.cssRenderer.setSize(window.innerWidth, window.innerHeight);
+            const overlayDom = this.cssRenderer.domElement;
+            overlayDom.style.cssText =
+                'position:fixed;top:0;left:0;z-index:5;pointer-events:none;';
+            document.body.appendChild(overlayDom);
+            this.cssScene = new THREE.Scene();
+        }
 
-        this.cssRenderer = new CSS3DRenderer();
-        this.cssRenderer.setSize(window.innerWidth, window.innerHeight);
-        const dom = this.cssRenderer.domElement;
-        dom.style.cssText = 'position:fixed;top:0;left:0;z-index:5;pointer-events:none;';
-        document.body.appendChild(dom);
+        if (this.cssUnderlayRenderer) return;
 
-        this.cssScene = new THREE.Scene();
+        // The underlay hosts placed windows and only world surfaces whose
+        // callers guarantee a fully opaque rectangle. Each shows through its
+        // alpha-0 punch. The canvas uses a positive stacking level because
+        // Chromium will not hit-test transformed DOM in a negative-z context.
+        this.cssUnderlayRenderer = new CSS3DRenderer();
+        this.cssUnderlayRenderer.setSize(window.innerWidth, window.innerHeight);
+        const underlayDom = this.cssUnderlayRenderer.domElement;
+        underlayDom.style.cssText =
+            `position:fixed;top:0;left:0;z-index:${this.windowLayerMode === 'behind' ? 1 : 4};`
+            + 'pointer-events:none;';
+        document.body.appendChild(underlayDom);
+
+        this.cssUnderlayScene = new THREE.Scene();
     }
 
     _cascadePlacedWindowPosition(position, rect, camera) {
@@ -1976,17 +2692,18 @@ export class WindowManager {
         win.minimizeBtn.hidden = true;
 
         win.cssObj = new CSS3DObject(win.el);
-        win.placedWindowOcclusion = createPlacedWindowOcclusionState();
+        this.placedWindowOcclusionDirty = true;
         win.placedWindowBaseVisible = true;
         win.cssObj.position.copy(entity.position);
         win.cssObj.rotation.copy(entity.rotation);
         win.cssObj.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
-        this.cssScene.add(win.cssObj);
+        this._placedWindowScene().add(win.cssObj);
         this._syncPlacedWindowVisibility(
             win,
             entity,
             this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.()
         );
+        this._syncPlacedWindowPunch(win, entity, this.grid.modules.get('core.scene'));
         win.onPlacementChange?.('world', win);
     }
 
@@ -2022,13 +2739,26 @@ export class WindowManager {
             return;
         }
 
+        // Overlay surfaces are intentionally absent from the underlay's math
+        // hit test. Honor the browser's actual topmost DOM target before a
+        // fallback ray can select a punched window or surface behind it.
+        for (const surface of this.worldSurfaces) {
+            if (surface.destroyed || !surface.interactive || surface.cssObj?.visible === false
+                || !surface.element?.contains?.(hit)) continue;
+            e.preventDefault();
+            e.stopPropagation();
+            return;
+        }
+
         // elementFromPoint is the Chromium path that becomes unreliable near
         // the CSS perspective plane and at grazing angles. Fall back to the
         // same world-plane intersection used by pointer forwarding.
-        const fallbackHit = this._hitTestPlacedWindowAtScreen(e.clientX, e.clientY);
+        const fallbackHit = this._hitTestPlacedWindowAtScreen(e.clientX, e.clientY, {
+            includeOverlaySurfaces: true
+        });
         if (fallbackHit?.win) {
             const target = this._elementAtPlacedWindowPoint(
-                fallbackHit.win,
+                fallbackHit.element,
                 fallbackHit.localX,
                 fallbackHit.localY,
                 e.clientX,
@@ -2037,17 +2767,16 @@ export class WindowManager {
             this._consumePlacedWindowWheel(e, fallbackHit.win, target, true);
             return;
         }
-
-        for (const surface of this.worldSurfaces) {
-            if (surface.destroyed || !surface.interactive || surface.cssObj?.visible === false
-                || !surface.element?.contains?.(hit)) continue;
-            // A world surface owns input only while explicitly interactive.
-            // Consume the Chromium-misdirected wheel event so it cannot reach
-            // the WebGL camera or an in-progress entity drag underneath.
+        if (fallbackHit?.surface) {
+            // Same contract as the elementFromPoint surface branch below: an
+            // interactive surface owns the wheel gesture so it can never
+            // zoom/drag the world underneath (iframes consume their own
+            // wheel events natively and never reach this handler).
             e.preventDefault();
             e.stopPropagation();
             return;
         }
+
     }
 
     _consumePlacedWindowWheel(event, win, target, forwarded) {
@@ -2101,12 +2830,14 @@ export class WindowManager {
     _restoreTo2D(win) {
         if (!win.entityId) return;
 
+        this.placedWindowOcclusionDirty = true;
+        this._clearActiveFallbackTarget({ win });
+
         if (win.cssObj) {
-            this.cssScene.remove(win.cssObj);
+            win.cssObj.removeFromParent?.();
             win.cssObj = null;
         }
-        this._clearPlacedWindowOcclusion(win);
-        win.placedWindowOcclusion = null;
+        this._removePlacedWindowPunch(win);
         win.placedWindowBaseVisible = null;
         win.entityId = null;
 
@@ -2132,6 +2863,7 @@ export class WindowManager {
         win.privacyBtn.disabled = false;
         win.minimizeBtn.hidden = false;
         this._clampDesktopWindow(win);
+        this._syncPlacedWindowHover();
         win.onPlacementChange?.('desktop', win);
     }
 }

@@ -1,12 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import * as THREE from 'three';
 
+import CoreScene from '../src/modules/core/scene/index.js';
 import {
     buildCameraEffectFragmentShader,
     normalizeCameraEffectConfig,
     PostProcessManager,
     ResolutionScaledShaderPass
 } from '../src/modules/core/scene/PostProcessManager.js';
+import { PLACED_WINDOW_PUNCH_LAYER } from '../src/modules/core/ui/WindowManager.js';
 
 class FakeComposer {
     static instances = [];
@@ -399,4 +402,96 @@ test('explicit color-pass fusion reduces draw calls without requiring custom-sha
     assert.deepEqual(manager.stackConfigs[0].fusedIds, ['gray', 'vignette']);
     assert.equal(manager.getStatus().blocked, false);
     manager.destroy();
+});
+
+test('camera capture restores the punched visible frame before returning', (t) => {
+    const previousDocument = globalThis.document;
+    const draws = [];
+    globalThis.document = {
+        createElement(tagName) {
+            assert.equal(tagName, 'canvas');
+            return {
+                width: 0,
+                height: 0,
+                getContext(type, options) {
+                    assert.equal(type, '2d');
+                    assert.deepEqual(options, { alpha: false });
+                    return {
+                        fillStyle: '',
+                        imageSmoothingEnabled: false,
+                        imageSmoothingQuality: '',
+                        fillRect() {},
+                        drawImage(...args) { draws.push(args); }
+                    };
+                }
+            };
+        }
+    };
+    t.after(() => {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+    });
+
+    const camera = new THREE.PerspectiveCamera();
+    camera.layers.enable(PLACED_WINDOW_PUNCH_LAYER);
+    const layerStates = [];
+    const seamStates = [];
+    const source = { width: 1280, height: 720 };
+    const harness = {
+        scene: new THREE.Scene(),
+        camera,
+        renderer: {
+            domElement: source,
+            render() {
+                layerStates.push(camera.layers.isEnabled(PLACED_WINDOW_PUNCH_LAYER));
+            }
+        },
+        grid: { modules: { emit(event) {
+            if (event === 'scene:before-render') {
+                seamStates.push(camera.layers.isEnabled(PLACED_WINDOW_PUNCH_LAYER));
+            }
+        } } }
+    };
+
+    const output = CoreScene.api.captureCameraFrame.call(harness, {
+        width: 320,
+        height: 180
+    });
+    assert.deepEqual([output.width, output.height], [320, 180]);
+    assert.deepEqual(layerStates, [false, true],
+        'capture skips punches, then redraws the ordinary composite synchronously');
+    assert.deepEqual(seamStates, [true]);
+    assert.equal(draws.length, 1);
+
+    source.width = 0;
+    assert.equal(CoreScene.api.captureCameraFrame.call(harness), null);
+    assert.deepEqual(layerStates, [false, true, false, true],
+        'an early return still restores the visible punched frame');
+});
+
+test('camera capture restores the punch layer after a render failure', () => {
+    const camera = new THREE.PerspectiveCamera();
+    camera.layers.enable(PLACED_WINDOW_PUNCH_LAYER);
+    const layerStates = [];
+    let renders = 0;
+    const harness = {
+        scene: new THREE.Scene(),
+        camera,
+        renderer: {
+            domElement: { width: 1280, height: 720 },
+            render() {
+                renders++;
+                layerStates.push(camera.layers.isEnabled(PLACED_WINDOW_PUNCH_LAYER));
+                if (renders === 1) throw new Error('capture render failed');
+            }
+        },
+        grid: { modules: { emit() {} } }
+    };
+
+    assert.throws(
+        () => CoreScene.api.captureCameraFrame.call(harness),
+        /capture render failed/
+    );
+    assert.deepEqual(layerStates, [false, true]);
+    assert.equal(camera.layers.isEnabled(PLACED_WINDOW_PUNCH_LAYER), true);
 });

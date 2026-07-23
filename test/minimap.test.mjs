@@ -906,10 +906,12 @@ test('Settings persists custom shader consent and flat image/PDF placement', asy
     menu.contentArea = document.createElement('div');
 
     await menu.renderSettingsContent();
-    const toggles = findAllByTag(menu.contentArea, 'input');
+    const inputs = findAllByTag(menu.contentArea, 'input');
+    const toggles = inputs.filter((input) => input.type === 'checkbox');
     const settingText = findAllByTag(menu.contentArea, 'div')
         .map((element) => element.textContent);
     assert.equal(toggles.length, 6);
+    assert.equal(inputs.filter((input) => input.type === 'color').length, 2);
     assert.ok(settingText.includes('Authored cameras'));
     assert.ok(settingText.includes('Custom shaders'));
     assert.ok(settingText.some((value) => value.includes('authored material and camera GLSL')));
