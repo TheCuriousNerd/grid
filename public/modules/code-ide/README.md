@@ -61,8 +61,8 @@ all.
 - The managed install lives in `grid_data/.addons/code-ide/runtime/`. The
   release version, per-platform asset names, byte sizes, and SHA-256 digests
   are pinned in `server/index.js`; a download that does not match bit-for-bit
-  is deleted, never executed. Supported platforms: macOS and Linux
-  (code-server publishes no Windows build).
+  is deleted, never executed. Flavors: code-server on macOS/Linux, serve-web
+  on Windows (see the Windows section).
 - code-server runs with a minimal environment, `--auth none`, and a **unix
   socket** in a 0700 temp directory — it never listens on a TCP port. The only
   way in is the add-on's reverse proxy on `127.0.0.1:<random port>`, which
