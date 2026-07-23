@@ -27,6 +27,8 @@ import {
 export const MODULE_MIME = 'application/x-grid-module';
 export const GRID_MODULE_DESCRIPTOR_FORMAT = 'grid-module';
 export const GRID_MODULE_DESCRIPTOR_VERSION = 1;
+export const INVENTORY_FILE_MIME = 'application/x-grid-inventory';
+export const LOCAL_FILE_MIME = 'application/x-grid-local-file';
 
 const MAX_MODULE_SOURCE_BYTES = 1024 * 1024;
 const MAX_MODULE_DESCRIPTOR_BYTES = 3 * 1024 * 1024;
@@ -38,6 +40,56 @@ const VALID_INTEGRITY = /^sha256-[a-f0-9]{64}$/;
 
 function sourceBytes(text) {
     return new TextEncoder().encode(text).byteLength;
+}
+
+function transferTypes(dataTransfer) {
+    return Array.from(dataTransfer?.types || []);
+}
+
+function gridFileFromBlob(meta, blob) {
+    if (!blob) throw new Error(`No local bytes are available for ${meta?.name || 'that file'}`);
+    const name = typeof meta?.name === 'string' && meta.name.trim()
+        ? meta.name.trim()
+        : 'module.js';
+    return new File([blob], name, {
+        type: meta?.mimeType || blob.type || '',
+        lastModified: Number.isFinite(Number(meta?.lastModified))
+            ? Number(meta.lastModified)
+            : Date.now()
+    });
+}
+
+export function snapshotGridModuleDrop(dataTransfer) {
+    const types = transferTypes(dataTransfer);
+    if (types.includes(INVENTORY_FILE_MIME)) {
+        let payload = null;
+        try {
+            payload = JSON.parse(dataTransfer.getData(INVENTORY_FILE_MIME));
+        } catch {
+            throw new Error('The Inventory drag payload is invalid');
+        }
+        return {
+            kind: 'inventory',
+            records: Array.isArray(payload?.records)
+                ? structuredClone(payload.records)
+                : []
+        };
+    }
+    if (types.includes(LOCAL_FILE_MIME)) {
+        let payload = null;
+        try {
+            payload = JSON.parse(dataTransfer.getData(LOCAL_FILE_MIME));
+        } catch {
+            throw new Error('The local file drag payload is invalid');
+        }
+        return {
+            kind: 'local',
+            file: payload?.file && typeof payload.file === 'object'
+                ? structuredClone(payload.file)
+                : null
+        };
+    }
+    return null;
 }
 
 function responseContentLength(response) {
@@ -789,6 +841,7 @@ export class CyberdeckWindow {
         // A native file/folder drop is inert until this exact source snapshot
         // is shown in review and the user explicitly installs it.
         this._moduleReview = null;
+        this._moduleReviewWindow = null;
         this._moduleImportBusy = false;
     }
 
@@ -925,6 +978,9 @@ export class CyberdeckWindow {
         document.removeEventListener('dragover', this._onDocDragOver);
         document.removeEventListener('drop', this._onDocDrop);
         document.removeEventListener('dragend', this._onDocDragEnd);
+        this._moduleReviewWindow?.close?.();
+        this._moduleReviewWindow = null;
+        this._moduleReview = null;
         document.getElementById('cyberdeck-styles')?.remove();
         removeFileDataStyles();
     }
@@ -2233,6 +2289,7 @@ export class CyberdeckWindow {
                 `${candidate.moduleId} is ready for review — no code has run`,
                 3500
             );
+            this._openModuleReviewPopup(candidate);
             return candidate;
         } catch (error) {
             this._notify(`Module import rejected: ${error.message}`, 5000);
@@ -2240,6 +2297,50 @@ export class CyberdeckWindow {
         } finally {
             this._moduleImportBusy = false;
             this._refreshAll();
+        }
+    }
+
+    async _resolveGridModuleDrop(snapshot) {
+        if (snapshot?.kind === 'inventory') {
+            const sources = await this.grid.modules.get('core.inventory')?.api
+                ?.readFiles?.(snapshot.records || []) || [];
+            if (!sources.length) {
+                throw new Error('No readable file was found in that Inventory drop');
+            }
+            return sources.map(({ meta, blob }) => gridFileFromBlob(meta, blob));
+        }
+        if (snapshot?.kind === 'local') {
+            const meta = snapshot.file;
+            if (!meta?.hash) throw new Error('The local file drag payload is incomplete');
+            const blob = await this.grid.modules.get('core.files')?.api
+                ?.ensureBlob?.(null, meta);
+            return [gridFileFromBlob(meta, blob)];
+        }
+        if (snapshot?.kind === 'world') {
+            const entities = this.grid.modules.get('core.entities');
+            const files = this.grid.modules.get('core.files')?.api;
+            const resolved = [];
+            for (const id of snapshot.entityIds || []) {
+                const entity = entities?.api?.get?.(id);
+                if (entity?.type !== 'core:file') continue;
+                const blob = await files?.ensureBlob?.(id, entity.data);
+                resolved.push(gridFileFromBlob(entity.data, blob));
+            }
+            if (!resolved.length) {
+                throw new Error('No readable file was found in that space drop');
+            }
+            return resolved;
+        }
+        throw new Error('That Grid file drop is not supported');
+    }
+
+    async _stageGridModuleImport(snapshot) {
+        try {
+            const files = await this._resolveGridModuleDrop(snapshot);
+            return await this._stageNativeModuleImport({ kind: 'files', files });
+        } catch (error) {
+            this._notify(`Module import rejected: ${error.message}`, 5000);
+            return null;
         }
     }
 
@@ -2287,8 +2388,10 @@ export class CyberdeckWindow {
             '.js/.mjs · folder with module.js, index.js, or addon.json · .grid-module.json';
         const safety = document.createElement('span');
         safety.className = 'cyb-mod-import-safety';
-        safety.textContent = 'Dropping only opens review. Nothing runs until you choose Install.';
+        safety.textContent =
+            'Drop from the space, Inventory, or your computer. Nothing runs until you choose Install.';
         dropZone.append(title, detail, safety);
+        dropZone.dataset.gridEntityDrop = 'core:file';
 
         const fileInput = document.createElement('input');
         fileInput.type = 'file';
@@ -2330,10 +2433,14 @@ export class CyberdeckWindow {
         folderInput.addEventListener('change', () => stageInput(folderInput));
 
         const isNativeFileDrag = (event) =>
-            Array.from(event.dataTransfer?.types || []).includes('Files');
+            transferTypes(event.dataTransfer).includes('Files');
+        const isGridFileDrag = (event) => {
+            const types = transferTypes(event.dataTransfer);
+            return types.includes(INVENTORY_FILE_MIME) || types.includes(LOCAL_FILE_MIME);
+        };
         for (const type of ['dragenter', 'dragover']) {
             dropZone.addEventListener(type, (event) => {
-                if (!isNativeFileDrag(event)) return;
+                if (!isNativeFileDrag(event) && !isGridFileDrag(event)) return;
                 event.preventDefault();
                 event.stopPropagation();
                 event.dataTransfer.dropEffect = 'copy';
@@ -2345,14 +2452,36 @@ export class CyberdeckWindow {
             dropZone.classList.remove('cyb-mod-import-hover');
         });
         dropZone.addEventListener('drop', (event) => {
-            if (!isNativeFileDrag(event)) return;
-            // Keep this call synchronous and before any promise is created:
-            // Chromium protects DataTransferItem entries after this dispatch.
-            const snapshot = snapshotNativeModuleDrop(event.dataTransfer);
+            if (!isNativeFileDrag(event) && !isGridFileDrag(event)) return;
+            // Keep snapshots synchronous and before any promise is created:
+            // Chromium protects native entries and custom drag payloads after
+            // this dispatch.
+            let snapshot;
+            try {
+                snapshot = isGridFileDrag(event)
+                    ? snapshotGridModuleDrop(event.dataTransfer)
+                    : snapshotNativeModuleDrop(event.dataTransfer);
+            } catch (error) {
+                this._notify(`Module import rejected: ${error.message}`, 5000);
+                return;
+            }
             event.preventDefault();
             event.stopPropagation();
             dropZone.classList.remove('cyb-mod-import-hover');
-            void this._stageNativeModuleImport(snapshot);
+            if (snapshot?.kind === 'inventory' || snapshot?.kind === 'local') {
+                void this._stageGridModuleImport(snapshot);
+            } else {
+                void this._stageNativeModuleImport(snapshot);
+            }
+        });
+        dropZone.addEventListener('grid:entity-drop', (event) => {
+            const entityIds = Array.from(event.detail?.entityIds || []);
+            if (!entityIds.length) return;
+            event.preventDefault();
+            event.detail.preserveEntities?.(entityIds);
+            event.detail.respondWith?.(
+                this._stageGridModuleImport({ kind: 'world', entityIds })
+            );
         });
         dropZone.addEventListener('keydown', (event) => {
             if (!['Enter', ' '].includes(event.key)) return;
@@ -2365,12 +2494,11 @@ export class CyberdeckWindow {
         pane.appendChild(importBox);
     }
 
-    _renderModuleReview(pane) {
-        const candidate = this._moduleReview;
-        if (!candidate) return;
-
+    _buildModuleReviewPrompt(candidate, close) {
         const review = document.createElement('section');
         review.className = 'cyb-mod-review';
+        review.setAttribute('role', 'alertdialog');
+        review.setAttribute('aria-modal', 'true');
         review.setAttribute('aria-label', `Review module ${candidate.moduleId}`);
 
         const heading = document.createElement('div');
@@ -2419,8 +2547,7 @@ export class CyberdeckWindow {
         cancel.textContent = 'Cancel';
         cancel.onclick = () => {
             if (this._moduleImportBusy) return;
-            this._moduleReview = null;
-            this._refreshAll();
+            close();
         };
 
         const install = document.createElement('button');
@@ -2450,18 +2577,49 @@ export class CyberdeckWindow {
                 if (module === null) {
                     throw new Error('Module load was vetoed');
                 }
-                if (this._moduleReview === candidate) this._moduleReview = null;
                 this._notify(`${candidate.moduleId} installed from reviewed source`, 3500);
+                close();
             } catch (error) {
                 this._notify(`Install failed: ${error.message}`, 5000);
             } finally {
                 this._moduleImportBusy = false;
+                install.disabled = false;
+                cancel.disabled = false;
                 this._refreshAll();
             }
         };
         actions.append(cancel, install);
         review.appendChild(actions);
-        pane.appendChild(review);
+        return { review, install, cancel };
+    }
+
+    _openModuleReviewPopup(candidate) {
+        if (!candidate || typeof this.windowManager?.create !== 'function') return null;
+        this._moduleReviewWindow?.close?.();
+
+        let win = null;
+        const close = () => win?.close?.();
+        const prompt = this._buildModuleReviewPrompt(candidate, close);
+        const viewportWidth = globalThis.window?.innerWidth || 1024;
+        const viewportHeight = globalThis.window?.innerHeight || 768;
+        win = this.windowManager.create({
+            title: `Review module — ${candidate.moduleId}`,
+            content: prompt.review,
+            width: Math.min(700, Math.max(360, viewportWidth - 48)),
+            height: Math.min(620, Math.max(420, viewportHeight - 96)),
+            minWidth: 340,
+            minHeight: 360,
+            resizable: true,
+            privatePlacement: true,
+            onDispose: () => {
+                if (this._moduleReviewWindow === win) this._moduleReviewWindow = null;
+                if (this._moduleReview === candidate) this._moduleReview = null;
+                this._refreshAll();
+            }
+        });
+        this._moduleReviewWindow = win;
+        queueMicrotask(() => prompt.install.focus());
+        return win;
     }
 
     _renderModulesPane(pane) {
@@ -2504,7 +2662,6 @@ export class CyberdeckWindow {
         bar.append(urlInput, installBtn);
         pane.appendChild(bar);
         this._renderModuleImportControls(pane);
-        this._renderModuleReview(pane);
 
         const rows = this._moduleRows();
         const violations = this.grid.modules.checkInstalledOrder?.() || [];
@@ -3978,15 +4135,13 @@ export class CyberdeckWindow {
                 display: flex;
                 flex-direction: column;
                 gap: 7px;
-                min-height: 132px;
-                max-height: 46%;
-                flex: 1 1 230px;
-                padding: 9px;
-                margin-bottom: 8px;
+                box-sizing: border-box;
+                width: 100%;
+                height: 100%;
+                min-height: 0;
+                padding: 4px;
                 overflow: hidden;
-                border: 1px solid rgba(245,158,11,0.55);
-                border-radius: 8px;
-                background: rgba(15,18,28,0.96);
+                background: transparent;
             }
             .cyb-mod-review-heading {
                 color: #fef3c7;
@@ -4027,7 +4182,7 @@ export class CyberdeckWindow {
             }
             .cyb-mod-review-source {
                 flex: 1 1 auto;
-                min-height: 54px;
+                min-height: 120px;
                 margin: 0;
                 padding: 7px;
                 overflow: auto;

@@ -860,9 +860,10 @@ const BUILT_IN_HELP_PAGES = [
             before installing it.</p>
             <h3>Managing live modules</h3>
             <p>Open <strong>Cyberdeck → Modules</strong> to inspect state, enable/disable, reload, install, or
-            uninstall external modules. Developers can also use <code>mod list</code>, <code>mod install</code>,
-            <code>mod reload</code>, <code>mod disable</code>, <code>mod enable</code>, and
-            <code>mod unload</code> in the console.</p>
+            uninstall external modules. Drop a module file from the space, Inventory, or your computer to open
+            a separate, scrollable review prompt; Grid does not execute it until you confirm Install. Developers
+            can also use <code>mod list</code>, <code>mod install</code>, <code>mod reload</code>,
+            <code>mod disable</code>, <code>mod enable</code>, and <code>mod unload</code> in the console.</p>
             <p>Module reload preserves supported live state and cleans up owned listeners, hooks, timers,
             registrations, and UI before the replacement activates. A failing reload rolls back to the
             previous module when possible.</p>
