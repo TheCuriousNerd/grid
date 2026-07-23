@@ -1389,6 +1389,60 @@ test('stored file and Prefab Properties windows share Info and Data tabs with so
     assert.match(prefabInfoText, /Prefabs/);
 });
 
+test('stored file Data defers availability to live storage status', async (t) => {
+    const { grid } = createHarness(t);
+    const hash = 'b'.repeat(64);
+    let transferManifest = null;
+    let requestedStatusHash = null;
+    grid.ctx = { setTimeout: () => 0 };
+    grid.modules.get = (id) => id === 'core.files' ? {
+        api: {
+            getTransferSnapshot(_entityId, manifest) {
+                transferManifest = manifest;
+                return null;
+            },
+            getLocalStorageStatus(requestedHash) {
+                requestedStatusHash = requestedHash;
+                return {
+                    storageKind: 'reference',
+                    referenced: true,
+                    available: false,
+                    broken: true
+                };
+            }
+        }
+    } : null;
+
+    const inspector = new StoredItemProperties(grid, {
+        source: 'inventory',
+        key: '[]:file-1',
+        getDescriptor: () => ({
+            id: 'file-1',
+            name: 'missing.png',
+            type: 'core:file',
+            data: {
+                name: 'missing.png',
+                size: 2048,
+                mimeType: 'image/png',
+                hash,
+                storageKind: 'reference'
+            },
+            transform: {
+                rotation: { x: 0, y: 0, z: 0 },
+                scale: { x: 1, y: 1, z: 1 }
+            }
+        }),
+        setSpawnDefaults: async () => true
+    });
+    const options = inspector.buildOptions({ tab: 'Data' });
+    await new Promise((resolve) => setImmediate(resolve));
+
+    assert.equal(requestedStatusHash, hash);
+    assert.equal(transferManifest?.state, 'remote',
+        'stored metadata must not pre-label a missing reference as locally available');
+    options.content.querySelector('.file-data-view')?._disposeFileDataView?.();
+});
+
 test('inventory local-file tags distinguish references from managed copies', () => {
     assert.deepEqual(localStorageTag({
         storageKind: 'reference',

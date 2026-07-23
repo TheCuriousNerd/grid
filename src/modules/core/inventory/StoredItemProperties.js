@@ -694,9 +694,6 @@ export class StoredItemProperties {
             const data = cloneJSON(descriptor.data, {}) || {};
             data.name = descriptor.name || data.name || 'File';
             data.owner ||= descriptor.metadata?.authorPublicKey || this.libraryOwner;
-            if (!data.state && ['copy', 'memory', 'reference'].includes(data.storageKind)) {
-                data.state = data.available === false ? 'unavailable' : 'local';
-            }
             const view = createFileDataView(this.grid, {
                 id: `stored:${this.source}:${descriptor.id}`,
                 data
