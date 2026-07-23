@@ -48,11 +48,13 @@ Then type normally. Enter sends; Shift+Enter adds a line. Transport events such
 as turn start/completion are not shown as messages. Commands and file activity
 stay in an optional collapsed Activity row.
 
-Drop files anywhere on the DEV window or use **+ File** beside the composer.
-Grid copies each bounded attachment into the paired profile's private AI Dev
-workspace. Source/doc files are passed to Codex as workspace mentions and
-images use the app-server's local-image input; raw local paths never enter the
-renderer or shared world state.
+Drop files from the space, Inventory, or your computer anywhere on the DEV
+window, or use **+ File** beside the composer for computer files. Grid reads
+internal drops with copy semantics, so the source entity or Inventory item
+stays in place, then copies each bounded attachment into the paired profile's
+private AI Dev workspace. Source/doc files are passed to Codex as workspace
+mentions and images use the app-server's local-image input; raw local paths
+never enter the renderer or shared world state.
 
 Examples of things you can ask:
 
