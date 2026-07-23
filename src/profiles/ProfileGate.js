@@ -276,7 +276,7 @@ export class ProfileGate {
         button.disabled = true;
         if (busyLabel) button.textContent = busyLabel;
         status.textContent = '';
-        await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+        await this._nextPaint();
         try {
             await work();
         } catch (error) {
@@ -290,6 +290,23 @@ export class ProfileGate {
                 if (busyLabel) button.textContent = original;
             }
         }
+    }
+
+    // Yields so the busy label can paint before key derivation blocks the
+    // thread. Hidden tabs never fire requestAnimationFrame, so the timeout
+    // fallback keeps profile actions from parking forever in background tabs.
+    _nextPaint(timeoutMs = 100) {
+        return new Promise((resolve) => {
+            let settled = false;
+            const settle = () => {
+                if (settled) return;
+                settled = true;
+                clearTimeout(timer);
+                resolve();
+            };
+            const timer = setTimeout(settle, timeoutMs);
+            globalThis.requestAnimationFrame?.(settle);
+        });
     }
 
     _finish(session) {
