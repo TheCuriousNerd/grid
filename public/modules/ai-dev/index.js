@@ -323,6 +323,114 @@ function formatBytes(value) {
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+export function workspaceFileType(file) {
+    const path = String(file?.path || file?.name || '');
+    const extension = path.includes('.') ? path.split('.').pop().toLowerCase() : '';
+    const extensionLabels = {
+        cjs: 'JavaScript',
+        css: 'CSS',
+        csv: 'CSV',
+        htm: 'HTML',
+        html: 'HTML',
+        ini: 'Config',
+        js: 'JavaScript',
+        json: 'JSON',
+        md: 'Markdown',
+        mjs: 'JavaScript',
+        svg: 'SVG',
+        toml: 'TOML',
+        txt: 'Text',
+        xml: 'XML',
+        yaml: 'YAML',
+        yml: 'YAML'
+    };
+    if (extensionLabels[extension]) return extensionLabels[extension];
+    const mimeType = String(file?.mimeType || '').toLowerCase();
+    if (mimeType.startsWith('image/')) return 'Image';
+    if (mimeType.startsWith('audio/')) return 'Audio';
+    if (mimeType.startsWith('video/')) return 'Video';
+    if (mimeType.startsWith('text/')) return 'Text';
+    if (mimeType === 'application/pdf') return 'PDF';
+    if (mimeType.startsWith('model/')) return '3D model';
+    if (extension) return extension.toUpperCase();
+    return 'File';
+}
+
+export function filterAndSortWorkspaceFiles(files, {
+    query = '',
+    sortBy = 'name',
+    sortDir = 'asc'
+} = {}) {
+    const terms = String(query).trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+    const filtered = Array.from(files || []).filter((file) => {
+        if (!terms.length) return true;
+        const haystack = [
+            file?.name,
+            file?.path,
+            file?.mimeType,
+            file?.category,
+            workspaceFileType(file)
+        ].map((value) => String(value || '').toLocaleLowerCase()).join('\n');
+        return terms.every((term) => haystack.includes(term));
+    });
+    const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+    const field = ['name', 'type', 'size', 'modified'].includes(sortBy) ? sortBy : 'name';
+    const direction = sortDir === 'desc' ? -1 : 1;
+    return filtered.sort((left, right) => {
+        let comparison = 0;
+        if (field === 'type') {
+            comparison = collator.compare(workspaceFileType(left), workspaceFileType(right));
+        } else if (field === 'size') {
+            comparison = (Number(left?.size) || 0) - (Number(right?.size) || 0);
+        } else if (field === 'modified') {
+            comparison = (Number(left?.modifiedAt) || 0) - (Number(right?.modifiedAt) || 0);
+        }
+        if (!comparison) {
+            comparison = collator.compare(
+                String(left?.path || left?.name || ''),
+                String(right?.path || right?.name || '')
+            );
+        }
+        return comparison * direction;
+    });
+}
+
+function formatWorkspaceModifiedAt(value) {
+    const date = new Date(Number(value));
+    if (!Number(value) || Number.isNaN(date.getTime())) {
+        return { date: '—', time: '', full: 'Modification date unavailable' };
+    }
+    const includeYear = date.getFullYear() !== new Date().getFullYear();
+    return {
+        date: new Intl.DateTimeFormat(undefined, {
+            month: 'short',
+            day: 'numeric',
+            ...(includeYear ? { year: 'numeric' } : {})
+        }).format(date),
+        time: new Intl.DateTimeFormat(undefined, {
+            hour: 'numeric',
+            minute: '2-digit'
+        }).format(date),
+        full: new Intl.DateTimeFormat(undefined, {
+            dateStyle: 'medium',
+            timeStyle: 'short'
+        }).format(date)
+    };
+}
+
+function workspaceFileBadge(file) {
+    const type = workspaceFileType(file);
+    if (type === 'JavaScript') return { label: 'JS', color: '#e8cf65' };
+    if (type === 'JSON') return { label: '{}', color: '#d5b46a' };
+    if (type === 'Markdown') return { label: 'M↓', color: '#78baf5' };
+    if (type === 'CSS') return { label: '#', color: '#9d8cff' };
+    if (type === 'HTML') return { label: '<>', color: '#ef8a61' };
+    if (type === 'Image') return { label: 'IMG', color: '#70d6a4' };
+    if (type === 'PDF') return { label: 'PDF', color: '#ef777f' };
+    if (type === 'Text') return { label: 'TXT', color: '#aab4c7' };
+    return { label: type.slice(0, 3).toUpperCase(), color: '#91a2bd' };
+}
+
 function shortIntegrity(value) {
     if (typeof value !== 'string') return '';
     return value.length > 28 ? `${value.slice(0, 20)}…${value.slice(-8)}` : value;
@@ -1186,7 +1294,7 @@ const aiDev = {
         const workspaceSidebar = makeElement(
             'section',
             '',
-            'display:flex;flex-direction:column;min-width:170px;min-height:0;width:34%;' +
+            'display:flex;flex-direction:column;min-width:290px;min-height:0;width:44%;max-width:430px;' +
             'border-right:1px solid #292e3d;background:#131722;'
         );
         const workspaceToolbar = makeElement(
@@ -1196,21 +1304,76 @@ const aiDev = {
         );
         const workspaceHeading = makeElement('strong', '', 'min-width:0;flex:1;color:#dce5f5;');
         workspaceHeading.textContent = 'Workspace files';
-        const refreshWorkspace = button('Refresh', 'Reload the private workspace file list');
+        const refreshWorkspace = button('↻', 'Reload the private workspace file list');
+        refreshWorkspace.setAttribute('aria-label', 'Refresh workspace files');
         workspaceToolbar.append(workspaceHeading, refreshWorkspace);
+        const workspaceControls = makeElement(
+            'div',
+            '',
+            'display:grid;grid-template-columns:minmax(100px,1fr) 94px 30px;gap:5px;' +
+            'padding:7px 8px;border-bottom:1px solid #292e3d;background:#11151f;'
+        );
+        const workspaceSearch = makeElement(
+            'input',
+            '',
+            'min-width:0;width:100%;box-sizing:border-box;background:#0d1018;color:#edf2fa;' +
+            'border:1px solid #343b4d;border-radius:5px;padding:5px 7px;font:11px system-ui;'
+        );
+        workspaceSearch.type = 'search';
+        workspaceSearch.placeholder = 'Search files…';
+        workspaceSearch.setAttribute('aria-label', 'Search workspace files');
+        workspaceSearch.spellcheck = false;
+        const workspaceSort = makeElement(
+            'select',
+            '',
+            'min-width:0;background:#171b27;color:#dce5f5;border:1px solid #343b4d;' +
+            'border-radius:5px;padding:5px 4px;font:10px system-ui;'
+        );
+        workspaceSort.title = 'Sort workspace files';
+        for (const [value, label] of [
+            ['name', 'Name'],
+            ['modified', 'Modified'],
+            ['size', 'Size'],
+            ['type', 'Type']
+        ]) {
+            workspaceSort.append(new Option(label, value));
+        }
+        const workspaceSortDirection = button('↑', 'Sort ascending');
+        workspaceSortDirection.setAttribute('aria-label', 'Sort ascending');
+        workspaceSortDirection.style.padding = '4px 7px';
+        workspaceControls.append(workspaceSearch, workspaceSort, workspaceSortDirection);
         const workspaceStatus = makeElement(
             'div',
             '',
             'padding:7px 9px;color:#7f899f;font-size:10px;border-bottom:1px solid #232838;'
         );
+        const workspaceColumns = makeElement(
+            'div',
+            '',
+            'display:grid;grid-template-columns:minmax(0,1fr) 74px 50px 24px;gap:6px;' +
+            'align-items:center;padding:5px 8px;border-bottom:1px solid #292e3d;' +
+            'color:#78849a;background:#10141d;font:9px system-ui;text-transform:uppercase;' +
+            'letter-spacing:.04em;user-select:none;'
+        );
+        for (const label of ['Name', 'Modified', 'Size', '']) {
+            const column = makeElement('span');
+            column.textContent = label;
+            workspaceColumns.append(column);
+        }
         const workspaceList = makeElement(
             'div',
             '',
-            'min-height:0;flex:1;overflow:auto;padding:5px;'
+            'min-height:0;flex:1;overflow:auto;'
         );
         workspaceList.setAttribute('role', 'listbox');
         workspaceList.setAttribute('aria-label', 'Private workspace files');
-        workspaceSidebar.append(workspaceToolbar, workspaceStatus, workspaceList);
+        workspaceSidebar.append(
+            workspaceToolbar,
+            workspaceControls,
+            workspaceStatus,
+            workspaceColumns,
+            workspaceList
+        );
 
         const workspacePreviewPane = makeElement(
             'section',
@@ -1301,6 +1464,8 @@ const aiDev = {
             pairingInfo, pairingLabel, pairingInput, pair,
             chatTab, workspaceTab, conversation, workspace, activeTab: 'chat',
             workspaceList, workspaceStatus, refreshWorkspace,
+            workspaceSearch, workspaceSort, workspaceSortDirection,
+            workspaceQuery: '', workspaceSortBy: 'name', workspaceSortDir: 'asc',
             workspacePreviewName, workspacePreviewMeta, workspacePreview, reviewMeta,
             reviewFile, syntaxTest, loadSession, installReview,
             downloadWorkspace, placeWorkspace
@@ -1343,6 +1508,25 @@ const aiDev = {
         chatTab.onclick = () => this._setViewTab(view, 'chat');
         workspaceTab.onclick = () => this._setViewTab(view, 'workspace');
         refreshWorkspace.onclick = () => void this._refreshWorkspaceFiles();
+        workspaceSearch.oninput = () => {
+            view.workspaceQuery = workspaceSearch.value;
+            this._renderWorkspace(view, this.status.connected === true);
+        };
+        workspaceSearch.onkeydown = (event) => {
+            event.stopPropagation();
+            if (event.key !== 'Escape' || !workspaceSearch.value) return;
+            workspaceSearch.value = '';
+            view.workspaceQuery = '';
+            this._renderWorkspace(view, this.status.connected === true);
+        };
+        workspaceSort.onchange = () => {
+            view.workspaceSortBy = workspaceSort.value;
+            this._renderWorkspace(view, this.status.connected === true);
+        };
+        workspaceSortDirection.onclick = () => {
+            view.workspaceSortDir = view.workspaceSortDir === 'asc' ? 'desc' : 'asc';
+            this._renderWorkspace(view, this.status.connected === true);
+        };
         reviewFile.onclick = () => void this._reviewSelectedWorkspaceFile();
         syntaxTest.onclick = () => void this._syntaxTestReview();
         loadSession.onclick = () => void this._applyReview(false);
@@ -2254,6 +2438,73 @@ const aiDev = {
         }
     },
 
+    _showWorkspaceFileMenu(file, x, y) {
+        if (!file?.path) return false;
+        this.workspaceSelectedPath = file.path;
+        const cached = this.workspaceFileCache.get(file.path);
+        if (cached) this.workspacePreview = cached;
+        else void this._selectWorkspaceFile(file.path, { quiet: true });
+        this._renderAll();
+        const ui = this.grid.modules.get('core.ui')?.api;
+        if (typeof ui?.showContextMenu !== 'function') return false;
+        const reviewable = isJavaScriptWorkspaceFile(file)
+            && file.size <= MAX_REVIEW_SOURCE_BYTES;
+        const bounded = file.size <= MAX_WORKSPACE_FILE_BYTES;
+        ui.showContextMenu(x, y, [
+            { header: file.path },
+            {
+                label: 'Open Preview',
+                icon: '↗',
+                disabled: !bounded,
+                action: () => void this._selectWorkspaceFile(file.path, { fresh: true })
+            },
+            {
+                label: 'Review Module Source',
+                icon: '⌕',
+                disabled: !reviewable,
+                action: () => {
+                    this.workspaceSelectedPath = file.path;
+                    void this._reviewSelectedWorkspaceFile();
+                }
+            },
+            { separator: true },
+            {
+                label: 'Download',
+                icon: '⇩',
+                disabled: !bounded,
+                action: () => void this._downloadWorkspaceFile(file.path)
+            },
+            {
+                label: 'Place in Space',
+                icon: '✥',
+                disabled: !bounded,
+                action: () => void this._placeWorkspaceFile(file.path)
+            },
+            {
+                label: 'Copy Relative Path',
+                icon: '⧉',
+                action: () => void this._copyWorkspacePath(file.path)
+            }
+        ], { source: 'ai-dev-workspace', path: file.path });
+        return true;
+    },
+
+    async _copyWorkspacePath(path) {
+        const safePath = safeWorkspacePath(path);
+        if (!safePath) return false;
+        try {
+            if (typeof globalThis.navigator?.clipboard?.writeText !== 'function') {
+                throw new Error('Clipboard access is unavailable');
+            }
+            await globalThis.navigator.clipboard.writeText(safePath);
+            this._notify(`Copied ${safePath}`);
+            return true;
+        } catch (error) {
+            this._notify(`Could not copy the file path: ${error.message}`);
+            return false;
+        }
+    },
+
     async _reviewSelectedWorkspaceFile() {
         const path = this.workspaceSelectedPath;
         const record = this.workspaceFiles.find((file) => file.path === path);
@@ -2699,46 +2950,89 @@ const aiDev = {
         this._setViewTab(view, view.activeTab);
         setButtonEnabled(view.refreshWorkspace, connected && !this.workspaceRefreshing);
         const count = this.workspaceFiles.length;
+        const visibleFiles = filterAndSortWorkspaceFiles(this.workspaceFiles, {
+            query: view.workspaceQuery,
+            sortBy: view.workspaceSortBy,
+            sortDir: view.workspaceSortDir
+        });
+        const visibleBytes = visibleFiles.reduce((sum, file) => sum + file.size, 0);
+        view.workspaceSearch.value = view.workspaceQuery;
+        view.workspaceSort.value = view.workspaceSortBy;
+        view.workspaceSort.disabled = count < 2;
+        view.workspaceSort.style.opacity = count < 2 ? '0.5' : '1';
+        view.workspaceSortDirection.textContent = view.workspaceSortDir === 'asc' ? '↑' : '↓';
+        view.workspaceSortDirection.title = view.workspaceSortDir === 'asc'
+            ? 'Sort descending'
+            : 'Sort ascending';
+        view.workspaceSortDirection.setAttribute(
+            'aria-label',
+            view.workspaceSortDirection.title
+        );
+        setButtonEnabled(view.workspaceSortDirection, count > 1);
+        const summaryCount = view.workspaceQuery ? count : visibleFiles.length;
         view.workspaceStatus.textContent = this.workspaceRefreshing
             ? 'Refreshing…'
-            : `${count} file${count === 1 ? '' : 's'}` +
+            : `${visibleFiles.length}${view.workspaceQuery ? ` of ${count}` : ''} ` +
+                `file${summaryCount === 1 ? '' : 's'} · ${formatBytes(visibleBytes)}` +
                 (this.workspaceFilesTruncated ? ' · bounded list truncated' : '') +
-                ' · select a file to cache it for drag';
+                (view.workspaceQuery && !visibleFiles.length ? ' · no matches' : '');
 
         view.workspaceList.replaceChildren();
-        if (!count && !this.workspaceRefreshing) {
+        if (!visibleFiles.length && !this.workspaceRefreshing) {
             const empty = makeElement(
                 'div',
                 '',
                 'padding:20px 10px;color:#7f899f;text-align:center;font-size:11px;'
             );
-            empty.textContent = connected
-                ? 'No workspace files are available.'
-                : 'Connect AI Dev to browse its private workspace.';
+            empty.textContent = view.workspaceQuery
+                ? `No files match “${view.workspaceQuery}”.`
+                : connected
+                    ? 'No workspace files are available.'
+                    : 'Connect AI Dev to browse its private workspace.';
             view.workspaceList.append(empty);
         }
-        for (const file of this.workspaceFiles) {
+        for (const file of visibleFiles) {
             const selected = file.path === this.workspaceSelectedPath;
             const cached = this.workspaceFileCache.get(file.path);
+            const badge = workspaceFileBadge(file);
+            const modified = formatWorkspaceModifiedAt(file.modifiedAt);
             const row = makeElement(
                 'div',
                 '',
-                `display:flex;align-items:center;gap:7px;padding:7px 8px;margin-bottom:3px;` +
-                `border:1px solid ${selected ? '#4d719f' : '#2b3140'};border-radius:6px;` +
-                `background:${selected ? '#1c2b42' : '#171b27'};cursor:pointer;`
+                'display:grid;grid-template-columns:minmax(0,1fr) 74px 50px 24px;gap:6px;' +
+                `align-items:center;padding:6px 8px;border-bottom:1px solid #232838;` +
+                `box-shadow:${selected ? 'inset 2px 0 #72a7e8' : 'none'};` +
+                `background:${selected ? '#1a2940' : '#131722'};cursor:pointer;`
             );
             row.setAttribute('role', 'option');
             row.setAttribute('aria-selected', selected ? 'true' : 'false');
+            row.setAttribute(
+                'aria-label',
+                `${file.path}, ${workspaceFileType(file)}, ${formatBytes(file.size)}, ${modified.full}`
+            );
             row.tabIndex = 0;
             row.draggable = !!cached?.file;
             row.title = cached?.file
-                ? `${file.path}\nDrag into the space to create a Grid file entity`
-                : `${file.path}\nSelect this file to load it before dragging`;
-            const identity = makeElement('div', '', 'min-width:0;flex:1;');
+                ? `${file.path}\n${workspaceFileType(file)} · ${formatBytes(file.size)} · ${modified.full}\nDrag into the space to create a Grid file entity`
+                : `${file.path}\n${workspaceFileType(file)} · ${formatBytes(file.size)} · ${modified.full}\nSelect this file to load it before dragging`;
+            const identity = makeElement(
+                'div',
+                '',
+                'display:grid;grid-template-columns:27px minmax(0,1fr);gap:6px;align-items:center;min-width:0;'
+            );
+            const icon = makeElement(
+                'span',
+                '',
+                `display:flex;align-items:center;justify-content:center;width:25px;height:25px;` +
+                `border:1px solid ${badge.color}55;border-radius:4px;background:${badge.color}12;` +
+                `color:${badge.color};font:700 8px ui-monospace,monospace;`
+            );
+            icon.textContent = badge.label;
+            const labels = makeElement('div', '', 'min-width:0;');
             const name = makeElement(
                 'div',
                 '',
-                'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#dce5f5;'
+                'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#dce5f5;font-size:11px;'
             );
             name.textContent = file.name;
             const metadata = makeElement(
@@ -2746,26 +3040,77 @@ const aiDev = {
                 '',
                 'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#768198;font-size:9px;'
             );
+            const parentPath = file.path.includes('/')
+                ? file.path.slice(0, file.path.lastIndexOf('/'))
+                : '';
             const categoryLabel = file.category === 'import'
-                ? 'Imported'
+                ? 'imported'
                 : file.category === 'reference'
-                    ? 'Reference'
-                    : file.path !== file.name
-                        ? file.path
-                        : '';
+                    ? 'reference'
+                    : '';
             metadata.textContent = [
+                parentPath,
+                workspaceFileType(file),
                 categoryLabel,
-                formatBytes(file.size),
-                cached?.file ? 'ready to drag' : ''
+                cached?.file ? 'cached' : ''
             ].filter(Boolean).join(' · ');
-            identity.append(name, metadata);
-            row.append(identity);
+            labels.append(name, metadata);
+            identity.append(icon, labels);
+            const modifiedCell = makeElement(
+                'div',
+                '',
+                'min-width:0;color:#9aa5b8;font-size:9px;line-height:1.35;'
+            );
+            const modifiedDate = makeElement(
+                'div',
+                '',
+                'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;'
+            );
+            modifiedDate.textContent = modified.date;
+            const modifiedTime = makeElement(
+                'div',
+                '',
+                'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#657188;'
+            );
+            modifiedTime.textContent = modified.time;
+            modifiedCell.title = modified.full;
+            modifiedCell.append(modifiedDate, modifiedTime);
+            const size = makeElement(
+                'div',
+                '',
+                'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right;' +
+                'color:#8c98ad;font-size:9px;'
+            );
+            size.textContent = formatBytes(file.size);
+            const fileMenu = button('⋯', `Actions for ${file.name}`);
+            fileMenu.setAttribute('aria-label', `Actions for ${file.name}`);
+            fileMenu.style.padding = '1px 5px';
+            fileMenu.style.borderColor = 'transparent';
+            fileMenu.style.background = 'transparent';
+            row.append(identity, modifiedCell, size, fileMenu);
             const select = () => void this._selectWorkspaceFile(file.path);
             row.onclick = select;
             row.onkeydown = (event) => {
+                if (event.key === 'ContextMenu' || (event.shiftKey && event.key === 'F10')) {
+                    event.preventDefault();
+                    const rect = row.getBoundingClientRect();
+                    this._showWorkspaceFileMenu(file, rect.right - 8, rect.top + 8);
+                    return;
+                }
                 if (event.key !== 'Enter' && event.key !== ' ') return;
                 event.preventDefault();
                 select();
+            };
+            row.oncontextmenu = (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                this._showWorkspaceFileMenu(file, event.clientX, event.clientY);
+            };
+            fileMenu.onclick = (event) => {
+                event.preventDefault();
+                event.stopPropagation();
+                const rect = fileMenu.getBoundingClientRect();
+                this._showWorkspaceFileMenu(file, rect.right, rect.bottom + 2);
             };
             row.ondragstart = (event) => {
                 const ready = this.workspaceFileCache.get(file.path);
@@ -2799,10 +3144,12 @@ const aiDev = {
                 : preview.record.category === 'reference'
                     ? 'Reference'
                     : preview.record.path;
+            const modified = formatWorkspaceModifiedAt(preview.record.modifiedAt);
             view.workspacePreviewMeta.textContent = [
                 previewLocation,
                 formatBytes(preview.file?.size ?? preview.record.size),
-                preview.record.mimeType || ''
+                workspaceFileType(preview.record),
+                modified.full
             ].filter(Boolean).join(' · ');
             view.workspacePreview.textContent = preview.text !== null
                 ? `${preview.text}${preview.previewTruncated ? '\n\n… preview truncated' : ''}`

@@ -89,9 +89,17 @@ stays visible until it is answered or expires.
 
 The top-level **Chat** and **Workspace** tabs keep development output separate
 from the conversation. Workspace lists the bounded files in the paired
-profile's private sandbox. Selecting a file loads a preview and caches its exact
-bytes locally; binary files remain downloadable and placeable even when they do
-not have a text preview.
+profile's private sandbox in an IDE-style file list. Search matches names,
+paths, types, and workspace categories; sort controls cover name, modified
+date, size, and type. Rows show the containing path, file type, modified date,
+size, category, and local cache state. Selecting a file loads a preview and
+caches its exact bytes locally; binary files remain downloadable and placeable
+even when they do not have a text preview.
+
+Right-click a row (or use its actions button) to preview, review JavaScript
+module source, download, place the file in the space, or copy its relative
+workspace path. The keyboard context-menu key and Shift+F10 expose the same
+actions.
 
 Each selected bounded file can be:
 
