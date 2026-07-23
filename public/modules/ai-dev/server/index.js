@@ -1330,17 +1330,21 @@ export class AgentHost {
         const attachment = session.attachments?.get(id);
         if (!attachment) return { removed: false };
         try {
-            const current = this._resolveWorkspacePath(
+            const current = this._readWorkspaceBytes(
                 session,
                 attachment.relativePath || path.relative(
                     this._ensureWorkspace(session),
                     attachment.path
-                ).split(path.sep).join('/')
+                ).split(path.sep).join('/'),
+                MAX_ATTACHMENT_BYTES_HARD,
+                'Dropped file exceeds the server attachment limit'
             );
             if (current.resolved !== attachment.path ||
                 current.stat.dev !== attachment.dev ||
-                current.stat.ino !== attachment.ino) {
-                throw new Error('AI Dev attachment path changed before removal');
+                current.stat.ino !== attachment.ino ||
+                current.bytes.length !== attachment.size ||
+                workspaceIntegrity(current.bytes) !== attachment.integrity) {
+                throw new Error('AI Dev attachment changed before removal');
             }
             fs.unlinkSync(current.resolved);
         } catch (error) {
