@@ -1973,6 +1973,85 @@ test('placed windows punch a depth-tested hole instead of CSS clip masks', (t) =
     });
 });
 
+test('point renderers in front of punched DOM keep input with the world', (t) => {
+    const { grid, manager } = createHarness(t);
+    const parts = createPunchHarnessScene();
+    parts.scene.remove(parts.occluder);
+    installPunchHarness(grid, manager, parts);
+
+    const particleGeometry = new THREE.BufferGeometry();
+    // The inherited scale places this shader-sized particle at world
+    // (0.01, 0, 2). THREE.Points.raycast does not account for that inherited
+    // scale or for the live aSize shader footprint.
+    particleGeometry.setAttribute(
+        'position',
+        new THREE.Float32BufferAttribute([1, 0, 200], 3)
+    );
+    particleGeometry.setAttribute('aSize', new THREE.Float32BufferAttribute([0.08], 1));
+    particleGeometry.setAttribute('aAlpha', new THREE.Float32BufferAttribute([1], 1));
+    particleGeometry.setDrawRange(0, 1);
+    const particleMaterial = new THREE.ShaderMaterial({ transparent: true });
+    const particles = new THREE.Points(particleGeometry, particleMaterial);
+    particles.name = 'grid-particle-effect:placed-dom-input-test';
+    let particleRaycasts = 0;
+    const originalParticleRaycast = particles.raycast.bind(particles);
+    particles.raycast = (...args) => {
+        particleRaycasts++;
+        return originalParticleRaycast(...args);
+    };
+    const scaledParent = new THREE.Group();
+    scaledParent.scale.setScalar(0.01);
+    scaledParent.add(particles);
+    parts.scene.add(scaledParent);
+
+    const pointGeometry = new THREE.BufferGeometry();
+    pointGeometry.setAttribute(
+        'position',
+        new THREE.Float32BufferAttribute([-0.4, 0, 2], 3)
+    );
+    const pointMaterial = new THREE.PointsMaterial({ size: 0.05 });
+    const points = new THREE.Points(pointGeometry, pointMaterial);
+    parts.scene.add(points);
+
+    const win = manager.create({ title: 'Point-backed input' });
+    manager._attachTo3D(win, parts.entity);
+    manager.onUpdate(0.3);
+
+    assert.ok(manager.placedWindowOcclusionCandidates.includes(particles));
+    assert.ok(manager.placedWindowOcclusionCandidates.includes(points));
+    const particlePixel = parts.project(new THREE.Vector3(0.01, 0, 2));
+    assert.equal(
+        manager._hitTestPlacedWindowAtScreen(particlePixel.x, particlePixel.y),
+        null,
+        'a visible VFX particle routes clicks and wheel input back to the world'
+    );
+    assert.equal(particleRaycasts, 0,
+        'shader-sized particles use screen projection instead of a world-threshold raycast');
+
+    const pointPixel = parts.project(new THREE.Vector3(-0.4, 0, 2));
+    assert.equal(
+        manager._hitTestPlacedWindowAtScreen(pointPixel.x, pointPixel.y),
+        null,
+        'ordinary THREE.Points output also occludes punched DOM input'
+    );
+
+    particleGeometry.getAttribute('aAlpha').setX(0, 0);
+    assert.equal(
+        manager._hitTestPlacedWindowAtScreen(particlePixel.x, particlePixel.y)?.win,
+        win,
+        'a particle discarded by live aAlpha leaves the DOM interactive'
+    );
+
+    t.after(() => {
+        particleGeometry.dispose();
+        particleMaterial.dispose();
+        pointGeometry.dispose();
+        pointMaterial.dispose();
+        parts.occluder.geometry.dispose();
+        parts.occluderMaterial.dispose();
+    });
+});
+
 test('the canvas yields native pointer events over visible window pixels only', (t) => {
     const { grid, manager } = createHarness(t);
     const parts = createPunchHarnessScene();

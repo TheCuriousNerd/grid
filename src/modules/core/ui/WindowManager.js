@@ -16,6 +16,9 @@ const PLACED_WINDOW_HEADER_GAP = 8;
 const PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS = 0.25;
 const PLACED_WINDOW_OCCLUSION_EPSILON = 0.001;
 const PLACED_WINDOW_OCCLUSION_ALPHA_EPSILON = 0.01;
+const PLACED_WINDOW_PARTICLE_ALPHA_EPSILON = 0.001;
+const GRID_PARTICLE_SIZE_SCALE = 300;
+const GRID_PARTICLE_NAME_PREFIX = 'grid-particle-effect:';
 const WORLD_SURFACE_COMPOSITING_OVERLAY = 'overlay';
 const WORLD_SURFACE_COMPOSITING_OPAQUE_PUNCH = 'opaque-punch';
 // Matches the .grid-window chrome's border-radius so the punch-through
@@ -256,6 +259,11 @@ export class WindowManager {
         this.placedWindowLocalPoint = new THREE.Vector3();
         this.placedWindowWorldPoint = new THREE.Vector3();
         this.placedWindowTextureSampleUv = new THREE.Vector2();
+        this.placedWindowPointViewportSize = new THREE.Vector2();
+        this.placedWindowPointLocalPosition = new THREE.Vector3();
+        this.placedWindowPointWorldPosition = new THREE.Vector3();
+        this.placedWindowPointViewPosition = new THREE.Vector3();
+        this.placedWindowPointProjectedPosition = new THREE.Vector3();
         this.placedWindowOcclusionElapsed = PLACED_WINDOW_OCCLUSION_INTERVAL_SECONDS;
         this.placedWindowOcclusionDirty = true;
         this.placedWindowOcclusionScene = null;
@@ -738,14 +746,18 @@ export class WindowManager {
             if (object.children?.length) this.placedWindowTraversalStack.push(...object.children);
             // Thin helpers/selection outlines use generous ray thresholds and
             // would steal pointer input for a one-pixel line. Limit input
-            // occluders to rendered surfaces and sprites, and never let a
-            // window's own punch mesh count as cover for the window.
+            // occluders to rendered surfaces, sprites, and point renderers,
+            // and never let a window's own punch mesh count as cover for the
+            // window.
             if (object.isLine || object.isLine2 || object.isLineSegments2
                 || object.type === 'SelectionBoxHelper'
                 || object.userData?.selectionEntityId
                 || object.userData?.gridPlacedWindowPunch
-                || ((!object.isMesh && !object.isSprite)
-                || !object.material || typeof object.raycast !== 'function')) continue;
+                || ((!object.isMesh && !object.isSprite && !object.isPoints)
+                || !object.material
+                || (object.isPoints
+                    ? !object.geometry?.getAttribute?.('position')
+                    : typeof object.raycast !== 'function'))) continue;
             if (object.layers && !object.layers.test(this.placedWindowRaycaster.layers)) continue;
             this.placedWindowOcclusionCandidates.push(object);
         }
@@ -793,6 +805,10 @@ export class WindowManager {
         // can stop the pointer ray early. intersectObjects() gathers and
         // sorts every hit, which is wasted work for a boolean answer.
         for (const object of candidates || this.placedWindowOcclusionCandidates) {
+            // Point renderers use screen-space shader sizes that Three's
+            // world-threshold raycast cannot reproduce. They are projected
+            // once below after the regular surface raycasts finish.
+            if (object?.isPoints) continue;
             this.placedWindowOcclusionHits.length = 0;
             try {
                 object.raycast(this.placedWindowRaycaster, this.placedWindowOcclusionHits);
@@ -804,6 +820,174 @@ export class WindowManager {
                     || hit.distance < this.placedWindowRaycaster.near
                     || hit.distance > this.placedWindowRaycaster.far) continue;
                 if (this._isPlacedWindowOccludingHit(hit)) return true;
+            }
+        }
+        return false;
+    }
+
+    _getPlacedWindowDrawingBufferSize(
+        sceneModule,
+        camera,
+        fallbackWidth,
+        fallbackHeight
+    ) {
+        const renderer = sceneModule?.renderer;
+        const size = this.placedWindowPointViewportSize;
+        size.set(0, 0);
+        if (renderer?.getDrawingBufferSize) {
+            try {
+                const resolved = renderer.getDrawingBufferSize(size);
+                if (resolved && resolved !== size) size.copy(resolved);
+            } catch { /* renderer can be between contexts during reload */ }
+        }
+        let width = Number(size.x || renderer?.domElement?.width);
+        let height = Number(size.y || renderer?.domElement?.height);
+        if (!Number.isFinite(width) || width <= 0) width = Number(fallbackWidth);
+        if (!Number.isFinite(height) || height <= 0) height = Number(fallbackHeight);
+        if ((!Number.isFinite(width) || width <= 0) && height > 0 && camera?.aspect > 0) {
+            width = height * camera.aspect;
+        }
+        size.set(
+            Number.isFinite(width) && width > 0 ? width : 0,
+            Number.isFinite(height) && height > 0 ? height : 0
+        );
+        return size;
+    }
+
+    _hasPlacedWindowPointOcclusion({
+        sceneModule,
+        camera,
+        ndcX,
+        ndcY,
+        targetDistance,
+        viewportWidth,
+        viewportHeight,
+        candidates = null
+    } = {}) {
+        if (!camera?.projectionMatrix || !Number.isFinite(targetDistance)) return false;
+        const drawingBufferSize = this._getPlacedWindowDrawingBufferSize(
+            sceneModule,
+            camera,
+            viewportWidth,
+            viewportHeight
+        );
+        if (drawingBufferSize.x <= 0 || drawingBufferSize.y <= 0) return false;
+
+        const targetWorldPosition = this.placedWindowWorldPoint
+            .copy(this.placedWindowRaycaster.ray.direction)
+            .multiplyScalar(targetDistance)
+            .add(this.placedWindowRaycaster.ray.origin);
+        const targetViewDepth = -this.placedWindowPointViewPosition
+            .copy(targetWorldPosition)
+            .applyMatrix4(camera.matrixWorldInverse).z;
+        if (!Number.isFinite(targetViewDepth)) return false;
+
+        const pixelX = (Number(ndcX) * 0.5 + 0.5) * drawingBufferSize.x;
+        const pixelY = (0.5 - Number(ndcY) * 0.5) * drawingBufferSize.y;
+        const pixelRatio = drawingBufferSize.y / Math.max(1, Number(viewportHeight) || 1);
+
+        for (const object of candidates || this.placedWindowOcclusionCandidates) {
+            if (!object?.isPoints) continue;
+            let hidden = false;
+            for (let current = object; current; current = current.parent) {
+                if (current.visible === false) {
+                    hidden = true;
+                    break;
+                }
+            }
+            if (hidden) continue;
+
+            const material = Array.isArray(object.material)
+                ? object.material[0]
+                : object.material;
+            if (!material || material.visible === false || material.colorWrite === false) continue;
+            const opacity = THREE.MathUtils.clamp(
+                Number.isFinite(Number(material.opacity)) ? Number(material.opacity) : 1,
+                0,
+                1
+            );
+            if (material.transparent === true
+                && opacity <= PLACED_WINDOW_OCCLUSION_ALPHA_EPSILON) continue;
+            const alphaTest = THREE.MathUtils.clamp(
+                Number.isFinite(Number(material.alphaTest)) ? Number(material.alphaTest) : 0,
+                0,
+                1
+            );
+            if (alphaTest > 0 && opacity < alphaTest) continue;
+
+            const geometry = object.geometry;
+            const position = geometry?.getAttribute?.('position');
+            if (!position) continue;
+            const sizes = geometry.getAttribute('aSize');
+            const alphas = geometry.getAttribute('aAlpha');
+            const isGridParticle = String(object.name || '').startsWith(
+                GRID_PARTICLE_NAME_PREFIX
+            ) && sizes && alphas;
+            const index = geometry.index;
+            const available = index?.count ?? position.count;
+            const start = Math.max(0, Math.floor(Number(geometry.drawRange?.start) || 0));
+            const requestedCount = Number(geometry.drawRange?.count);
+            const count = Number.isFinite(requestedCount)
+                ? Math.max(0, Math.floor(requestedCount))
+                : available - start;
+            const end = Math.min(available, start + count);
+
+            for (let cursor = start; cursor < end; cursor++) {
+                const pointIndex = index ? index.getX(cursor) : cursor;
+                if (!Number.isInteger(pointIndex) || pointIndex < 0
+                    || pointIndex >= position.count) continue;
+                if (isGridParticle) {
+                    if (pointIndex >= sizes.count || pointIndex >= alphas.count) continue;
+                    const alpha = Number(alphas.getX(pointIndex));
+                    if (!Number.isFinite(alpha)
+                        || alpha < PLACED_WINDOW_PARTICLE_ALPHA_EPSILON) continue;
+                }
+
+                this.placedWindowPointLocalPosition.fromBufferAttribute(position, pointIndex);
+                this.placedWindowPointWorldPosition.copy(this.placedWindowPointLocalPosition)
+                    .applyMatrix4(object.matrixWorld);
+                this.placedWindowPointViewPosition.copy(this.placedWindowPointWorldPosition)
+                    .applyMatrix4(camera.matrixWorldInverse);
+                const viewDepth = -this.placedWindowPointViewPosition.z;
+                if (!Number.isFinite(viewDepth) || viewDepth < camera.near
+                    || viewDepth > camera.far
+                    || viewDepth >= targetViewDepth - PLACED_WINDOW_OCCLUSION_EPSILON) {
+                    continue;
+                }
+
+                this.placedWindowPointProjectedPosition.copy(this.placedWindowPointViewPosition)
+                    .applyMatrix4(camera.projectionMatrix);
+                if (this.placedWindowPointProjectedPosition.z < -1
+                    || this.placedWindowPointProjectedPosition.z > 1) continue;
+                const pointPixelX = (this.placedWindowPointProjectedPosition.x * 0.5 + 0.5)
+                    * drawingBufferSize.x;
+                const pointPixelY = (0.5 - this.placedWindowPointProjectedPosition.y * 0.5)
+                    * drawingBufferSize.y;
+
+                let diameter;
+                if (isGridParticle) {
+                    const size = Number(sizes.getX(pointIndex));
+                    if (!Number.isFinite(size)) continue;
+                    diameter = Math.max(
+                        1,
+                        Math.max(0, size) * GRID_PARTICLE_SIZE_SCALE / Math.max(0.1, viewDepth)
+                    );
+                } else {
+                    const size = Number(material.size);
+                    if (Number.isFinite(size) && size <= 0) continue;
+                    const resolvedSize = Number.isFinite(size) ? size : 1;
+                    diameter = camera.isPerspectiveCamera && material.sizeAttenuation !== false
+                        ? resolvedSize * drawingBufferSize.y * 0.5 / Math.max(0.1, viewDepth)
+                        : resolvedSize * pixelRatio;
+                    diameter = Math.max(1, diameter);
+                }
+                const radius = diameter * 0.5;
+                const dx = pointPixelX - pixelX;
+                const dy = pointPixelY - pixelY;
+                const coversPixel = isGridParticle
+                    ? dx * dx + dy * dy <= radius * radius
+                    : Math.abs(dx) <= radius && Math.abs(dy) <= radius;
+                if (coversPixel) return true;
             }
         }
         return false;
@@ -1354,7 +1538,16 @@ export class WindowManager {
             );
             let covered = false;
             try {
-                covered = this._raycastPlacedWindowOcclusion();
+                covered = this._raycastPlacedWindowOcclusion()
+                    || this._hasPlacedWindowPointOcclusion({
+                        sceneModule: scene,
+                        camera,
+                        ndcX: x,
+                        ndcY: y,
+                        targetDistance: nearest.distance,
+                        viewportWidth,
+                        viewportHeight
+                    });
             } finally {
                 raycaster.near = previousNear;
                 raycaster.far = previousFar;
