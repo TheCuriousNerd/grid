@@ -222,12 +222,18 @@ export class InventoryWindow {
         if (params?.source === 'prefab') {
             const inspector = new StoredItemProperties(this.grid, {
                 source: 'prefab',
-                owner: params.key,
+                key: params.key,
+                libraryOwner: params.owner,
                 getDescriptor: () => this.grid.modules.get('core.inventory')
                     ?.templateManager?.getSpawnDescriptor?.(params.prefabId),
+                getStoredData: () => this.grid.modules.get('core.inventory')
+                    ?.templateManager?.get?.(params.prefabId),
+                getLocation: () => 'Prefabs',
                 setSpawnDefaults: (defaults) => this.grid.modules.get('core.inventory')
                     ?.templateManager
-                    ?.setSpawnDefaults?.(params.prefabId, defaults)
+                    ?.setSpawnDefaults?.(params.prefabId, defaults),
+                rename: (name) => this.grid.modules.get('core.inventory')
+                    ?.templateManager?.rename?.(params.prefabId, name)
             });
             return inspector.buildOptions(params);
         }
@@ -235,12 +241,24 @@ export class InventoryWindow {
         const path = Array.isArray(params.path) ? params.path : [];
         const inspector = new StoredItemProperties(this.grid, {
             source: 'inventory',
-            owner: params.key,
+            key: params.key,
+            libraryOwner: params.owner,
             getDescriptor: () => this.grid.modules.get('core.inventory')
                 ?.manager?.getSpawnDescriptor?.(params.cid, path),
+            getStoredData: () => this.grid.modules.get('core.inventory')
+                ?.manager?.resolveFolder?.(path)?.children
+                ?.find?.((item) => item.cid === params.cid),
+            getLocation: () => {
+                const crumbs = this.grid.modules.get('core.inventory')
+                    ?.manager?.listPath?.(path) || [];
+                return crumbs.map((crumb) => crumb.name).filter(Boolean).join(' › ')
+                    || 'Inventory';
+            },
             setSpawnDefaults: (defaults) => this.grid.modules.get('core.inventory')
                 ?.manager
-                ?.setSpawnDefaults?.(params.cid, path, defaults)
+                ?.setSpawnDefaults?.(params.cid, path, defaults),
+            rename: (name) => this.grid.modules.get('core.inventory')
+                ?.manager?.renameItem?.(params.cid, path, name)
         });
         return inspector.buildOptions(params);
     }

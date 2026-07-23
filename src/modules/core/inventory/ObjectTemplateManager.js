@@ -734,6 +734,14 @@ export class ObjectTemplateManager {
                     rotation: vectorRecord(template.data?.rotation, { x: 0, y: 0, z: 0 }),
                     scale: vectorRecord(template.data?.scale, { x: 1, y: 1, z: 1 })
                 },
+                metadata: {
+                    createdAt: template.createdAt,
+                    updatedAt: template.updatedAt,
+                    revision: template.revision || 1,
+                    authorPublicKey: template.authorPublicKey || null,
+                    objectCount: 1,
+                    dependencyCount: 0
+                },
                 spawnDefaults: normalizeSpawnDefaults(template.spawnDefaults)
             };
         }
@@ -748,6 +756,15 @@ export class ObjectTemplateManager {
             transform: {
                 rotation: vectorRecord(root.transform?.rotation, { x: 0, y: 0, z: 0 }),
                 scale: vectorRecord(root.transform?.scale, { x: 1, y: 1, z: 1 })
+            },
+            metadata: {
+                createdAt: template.createdAt,
+                updatedAt: template.updatedAt,
+                revision: template.revision || 1,
+                authorPublicKey: template.authorPublicKey || null,
+                objectCount: Number(expanded.preview?.objectCount) || expanded.nodes?.length || 1,
+                dependencyCount: Number(expanded.preview?.dependencyCount)
+                    || expanded.nestedPrefabs?.length || 0
             },
             spawnDefaults: normalizeSpawnDefaults(expanded.spawnDefaults)
         };
