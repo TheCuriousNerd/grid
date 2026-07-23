@@ -88,7 +88,7 @@ function trackOpener(opener, shell) {
     set.add(shell);
 }
 
-export function openExternalBrowser(rawUrl, opener) {
+export function openExternalBrowser(rawUrl, opener, originId = null) {
     const url = sanitizeBrowserUrl(rawUrl);
     if (!url) throw new Error('Only http(s) web addresses can be opened');
     if (typeof resolveShellUrl !== 'function') throw new Error('External browser windows are unavailable');
@@ -126,6 +126,11 @@ export function openExternalBrowser(rawUrl, opener) {
         lastError: null,
         contentFullscreen: false
     };
+    // Popups (window.open/target=_blank) never surface an id to the renderer
+    // module, so they inherit the module-opened ancestor's id. Closing that
+    // id closes the whole popup tree — a real module unload leaves nothing
+    // unmanaged behind.
+    shell.originId = originId ?? shell.id;
     shells.set(shell.id, shell);
     shellsByWebContentsId.set(win.webContents.id, shell);
     trackOpener(opener, shell);
@@ -143,7 +148,7 @@ export function openExternalBrowser(rawUrl, opener) {
     });
     view.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
         try {
-            if (!opener.isDestroyed()) openExternalBrowser(targetUrl, opener);
+            if (!opener.isDestroyed()) openExternalBrowser(targetUrl, opener, shell.originId);
         } catch { /* rejected URL or window cap */ }
         return { action: 'deny' };
     });
@@ -183,15 +188,34 @@ export function openExternalBrowser(rawUrl, opener) {
         try { shell.view.webContents.destroy?.(); } catch { /* already gone */ }
     });
 
-    win.loadURL(resolveShellUrl());
-    view.webContents.loadURL(url);
+    win.loadURL(resolveShellUrl()).catch((error) => {
+        console.error('[Browser] Could not load the toolbar shell page:', error);
+    });
+    loadContentUrl(shell, url);
     return { id: shell.id, url };
+}
+
+// loadURL rejects on ordinary browsing failures (bad DNS, refused
+// connections). Route those into the shared error/state path instead of
+// leaving an unhandled rejection in the main process; did-fail-load usually
+// records the detailed error first, so don't overwrite it.
+function loadContentUrl(shell, url) {
+    shell.view.webContents.loadURL(url).catch((error) => {
+        if (!shell.lastError) {
+            shell.lastError = `Could not load ${url} (${error?.message || error})`;
+        }
+        sendState(shell);
+    });
 }
 
 export function closeExternalBrowser(id, opener) {
     const shell = shells.get(id);
     if (!shell || shell.opener !== opener) return false;
-    if (shell.win && !shell.win.isDestroyed()) shell.win.close();
+    // Close the shell and every popup it (transitively) spawned.
+    for (const record of shells.values()) {
+        if (record.originId !== shell.originId) continue;
+        if (record.win && !record.win.isDestroyed()) record.win.close();
+    }
     return true;
 }
 
@@ -232,7 +256,7 @@ export function setupExternalBrowserWindows({ resolveShellUrl: resolver, authori
                 const url = sanitizeBrowserUrl(payload.url);
                 if (url) {
                     shell.lastError = null;
-                    contents.loadURL(url);
+                    loadContentUrl(shell, url);
                 }
                 break;
             }
