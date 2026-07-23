@@ -745,7 +745,8 @@ const BUILT_IN_HELP_PAGES = [
             <h3>Chat</h3>
             <p>Chat opens as a managed, movable window. Use separate tabs for any available layer, your
             current party, or a direct message (whisper). Click <strong>+</strong> to add a conversation,
-            type in the message box, and press <kbd>ENTER</kbd>. Your open tabs and drafts are saved to
+            drag tabs to reorder them, and right-click a message author for user actions. Type in the
+            message box and press <kbd>ENTER</kbd>. Your open tabs, their order, and drafts are saved to
             the current profile.</p>
             <h3>Friends (<kbd>F</kbd>) and parties (<kbd>P</kbd>)</h3>
             <p>The friends list shows people you have connected with. Form a party to stick together as a
