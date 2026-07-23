@@ -17,6 +17,18 @@ const AI_DEV_PERMISSION_CONFIG =
     'filesystem={":minimal"="read",":workspace_roots"={"."="write"}},' +
     'network={enabled=false}' +
     '}';
+const MODULE_HANDOFF_INSTRUCTIONS =
+    ' Work only in this dedicated Grid coding sandbox. Keep code self-contained and hot-reload safe.' +
+    ' When handing off generated module code, direct the user to Workspace -> Review -> Syntax test' +
+    ' -> Load for session for a temporary run, or Load & install after the syntax test to persist the' +
+    ' exact reviewed module. Review and syntax testing do not run the module; Grid runs or persists' +
+    ' it only after the user clicks the final action. Never claim that a module is loaded, reloaded,' +
+    ' or installed until Grid reports that result after the explicit click. Never invent invisible' +
+    ' controls or direct the user to a DEV window; if the Workspace tab or an action is unavailable,' +
+    ' tell the user this Grid build needs to be updated or restarted.';
+const EMBODIED_DEV_INSTRUCTIONS =
+    ' You are also embodied as DEV in the user\'s active Grid space: use the grid_* tools naturally' +
+    ' when the user asks you to look around, move, create, change, name, or interact with world objects.';
 
 const VECTOR_SCHEMA = {
     type: 'object',
@@ -517,8 +529,13 @@ export class CodexAppServerAdapter extends EventEmitter {
             ephemeral: true,
             dynamicTools: GRID_SPACE_DYNAMIC_TOOLS,
             developerInstructions: mode === 'module'
-                ? 'Work only in this dedicated Grid coding sandbox. Keep code self-contained and hot-reload safe. You are also embodied as DEV in the user\'s active Grid space: use the grid_* tools naturally when the user asks you to look around, move, create, change, name, or interact with world objects.'
-                : 'Work only inside this Grid checkout. Prefer focused tests and preserve local-first, hot-reload, persistence, permission, and renderer-isolation boundaries. You are also embodied as DEV in the user\'s active Grid space: use the grid_* tools naturally when the user asks you to act there.'
+                ? `${MODULE_HANDOFF_INSTRUCTIONS}${EMBODIED_DEV_INSTRUCTIONS}`.trim()
+                : ('Work only inside this Grid checkout. Prefer focused tests and preserve local-first,' +
+                    ' hot-reload, persistence, permission, and renderer-isolation boundaries. The AI Dev' +
+                    ' Workspace -> Review -> Syntax test -> Load for session or Load & install workflow' +
+                    ' applies only to sandbox module candidates, not arbitrary repository files. Never' +
+                    ' claim repository changes are loaded or installed and never invent invisible controls.' +
+                    EMBODIED_DEV_INSTRUCTIONS).trim()
         };
         if (model) params.model = model;
         const result = await this.request('thread/start', params);

@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { webcrypto } from 'node:crypto';
+import syncFs from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,7 @@ import {
     AgentHost,
     DEFAULT_AI_DEV_LIMITS,
     SPACE_TOOL_METHOD,
+    moduleSyntaxEnvironment,
     normalizeAiDevLimits,
     normalizeNotification
 } from '../server/index.js';
@@ -268,8 +270,31 @@ test('Codex adapter uses a process-local restricted-read permission profile', as
         ]
     );
     assert.match(threadStart.developerInstructions, /embodied as DEV/i);
+    assert.match(
+        threadStart.developerInstructions,
+        /Workspace -> Review -> Syntax test -> Load for session/
+    );
+    assert.match(threadStart.developerInstructions, /Load & install/);
+    assert.match(threadStart.developerInstructions, /Never claim.*loaded.*installed/i);
+    assert.match(threadStart.developerInstructions, /Never invent invisible controls/i);
+    assert.doesNotMatch(threadStart.developerInstructions, /DEV window is open/i);
     assert.ok(requests.some((entry) => entry.method === 'thread/backgroundTerminals/clean'));
     assert.ok(requests.some((entry) => entry.method === 'thread/unsubscribe'));
+});
+
+test('packaged Electron syntax checks run the child executable in Node mode', () => {
+    const electronEnv = moduleSyntaxEnvironment(
+        { HOME: '/tmp/grid-test-home', PATH: '/usr/bin' },
+        '28.3.3'
+    );
+    assert.equal(electronEnv.ELECTRON_RUN_AS_NODE, '1');
+    assert.equal(electronEnv.HOME, '/tmp/grid-test-home');
+
+    const nodeEnv = moduleSyntaxEnvironment(
+        { HOME: '/tmp/grid-test-home', PATH: '/usr/bin' },
+        undefined
+    );
+    assert.equal(nodeEnv.ELECTRON_RUN_AS_NODE, undefined);
 });
 
 test('AI Dev limits are adjustable only inside server hard ceilings', () => {
@@ -289,7 +314,7 @@ test('AI Dev limits are adjustable only inside server hard ceilings', () => {
     assert.deepEqual(normalizeAiDevLimits({}), DEFAULT_AI_DEV_LIMITS);
 });
 
-test('dropped files are copied into the private workspace and consumed by id', async () => {
+test('dropped files use the canonical workspace root and ignore replaceable imports links', async (t) => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-attachment-'));
     const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
     const session = createHostSession(host);
@@ -319,6 +344,77 @@ test('dropped files are copied into the private workspace and consumed by id', a
         assert.equal(session.attachments.has(uploaded.attachmentId), false);
         assert.equal(await fs.readFile(attachment.path, 'utf8'), 'safe attachment',
             'a sent attachment remains available to the Codex workspace');
+
+        const tampered = await host._uploadAttachment(session, {
+            name: 'tampered.txt',
+            mimeType: 'text/plain',
+            size: 6,
+            data: Buffer.from('before').toString('base64')
+        });
+        const tamperedAttachment = session.attachments.get(tampered.attachmentId);
+        await fs.writeFile(tamperedAttachment.path, 'after!', 'utf8');
+        assert.throws(
+            () => host._takeTurnAttachments(session, {
+                attachmentIds: [tampered.attachmentId]
+            }),
+            /changed before the turn started/i
+        );
+        await fs.unlink(tamperedAttachment.path);
+        await fs.writeFile(tamperedAttachment.path, 'after!', 'utf8');
+        await assert.rejects(
+            host._removeAttachment(session, {
+                attachmentId: tampered.attachmentId
+            }),
+            /path changed before removal/i
+        );
+        assert.equal(session.attachments.has(tampered.attachmentId), true);
+        session.attachments.delete(tampered.attachmentId);
+        await fs.unlink(tamperedAttachment.path);
+
+        const queued = await host._uploadAttachment(session, {
+            name: 'queued.txt',
+            mimeType: 'text/plain',
+            size: 6,
+            data: Buffer.from('queued').toString('base64')
+        });
+        const workspace = host._ensureWorkspace(session);
+        const imports = path.join(workspace, 'imports');
+        const outsideImports = path.join(dataDir, 'outside-imports');
+        await fs.mkdir(outsideImports);
+        try {
+            await fs.symlink(
+                outsideImports,
+                imports,
+                process.platform === 'win32' ? 'junction' : 'dir'
+            );
+            const queuedForTurn = host._takeTurnAttachments(session, {
+                attachmentIds: [queued.attachmentId]
+            });
+            assert.equal(queuedForTurn[0].path.startsWith(`${workspace}${path.sep}`), true);
+            const second = await host._uploadAttachment(session, {
+                name: 'escape.txt',
+                mimeType: 'text/plain',
+                size: 6,
+                data: Buffer.from('escape').toString('base64')
+            });
+            const secondAttachment = session.attachments.get(second.attachmentId);
+            assert.equal(path.dirname(secondAttachment.path), workspace);
+            assert.match(path.basename(secondAttachment.path), /^import-[a-f0-9-]+-escape\.txt$/);
+            assert.deepEqual(
+                await host._removeAttachment(session, {
+                    attachmentId: second.attachmentId
+                }),
+                { removed: true }
+            );
+            await assert.rejects(fs.stat(secondAttachment.path), { code: 'ENOENT' });
+            assert.deepEqual(await fs.readdir(outsideImports), []);
+        } catch (error) {
+            if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error?.code)) {
+                t.diagnostic('Skipping imports symlink assertion because Windows denied symlink creation');
+            } else {
+                throw error;
+            }
+        }
     } finally {
         await host.close();
         await fs.rm(dataDir, { recursive: true, force: true });
@@ -689,6 +785,290 @@ test('sandbox mode denies app-server permission expansion requests without promp
     }
 });
 
+test('workspace data APIs expose bounded regular files without following links', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-workspace-data-'));
+    const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
+    const session = createHostSession(host);
+    let symlinkCreated = false;
+    let directorySymlinkCreated = false;
+    try {
+        const workspace = host._ensureWorkspace(session);
+        await fs.mkdir(path.join(workspace, 'assets'), { recursive: true });
+        await fs.mkdir(path.join(workspace, 'imports'), { recursive: true });
+        await fs.writeFile(path.join(workspace, 'assets', 'pixel.png'), Buffer.from([0x89, 0x50, 0x00, 0xff]));
+        await fs.writeFile(path.join(workspace, 'imports', 'notes.txt'), 'safe notes', 'utf8');
+        await fs.writeFile(
+            path.join(workspace, 'assets', 'large.txt'),
+            Buffer.alloc(1024 * 1024 + 1, 0x61)
+        );
+        await fs.writeFile(
+            path.join(workspace, 'assets', 'too-large.bin'),
+            Buffer.alloc(10 * 1024 * 1024 + 1)
+        );
+        await fs.writeFile(path.join(workspace, '.hidden.txt'), 'hidden', 'utf8');
+
+        const outside = path.join(dataDir, 'outside.js');
+        const outsideDirectory = path.join(dataDir, 'outside-directory');
+        await fs.writeFile(outside, 'TOP_SECRET', 'utf8');
+        await fs.mkdir(outsideDirectory);
+        await fs.writeFile(path.join(outsideDirectory, 'nested-secret.js'), 'NESTED_SECRET', 'utf8');
+        try {
+            await fs.symlink(outside, path.join(workspace, 'leak.js'));
+            symlinkCreated = true;
+            await fs.symlink(
+                outsideDirectory,
+                path.join(workspace, 'linked-directory'),
+                process.platform === 'win32' ? 'junction' : 'dir'
+            );
+            directorySymlinkCreated = true;
+        } catch (error) {
+            if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error?.code)) {
+                t.diagnostic('Skipping symlink assertions because Windows denied symlink creation');
+            } else {
+                throw error;
+            }
+        }
+
+        const listing = await host._listWorkspace(session);
+        const image = listing.files.find((file) => file.path === 'assets/pixel.png');
+        assert.deepEqual(
+            {
+                name: image?.name,
+                size: image?.size,
+                mimeType: image?.mimeType,
+                category: image?.category
+            },
+            {
+                name: 'pixel.png',
+                size: 4,
+                mimeType: 'image/png',
+                category: 'workspace'
+            }
+        );
+        assert.equal(typeof image.modifiedAt, 'number');
+        assert.equal(
+            listing.files.find((file) => file.path === 'imports/notes.txt')?.category,
+            'import'
+        );
+        assert.equal(listing.files.some((file) => file.path === '.hidden.txt'), false);
+        assert.equal(listing.files.some((file) => file.path === 'leak.js'), false);
+        assert.equal(
+            listing.files.some((file) => file.path === 'linked-directory/nested-secret.js'),
+            false
+        );
+
+        const reviewed = await host._readWorkspaceFile(session, 'imports/notes.txt');
+        assert.equal(reviewed.source, 'safe notes');
+        assert.equal(Buffer.from(reviewed.data, 'base64').toString('utf8'), 'safe notes');
+        assert.equal(reviewed.mimeType, 'text/plain');
+        assert.match(reviewed.integrity, /^sha256-[a-f0-9]{64}$/);
+
+        const binary = await host._readWorkspaceFile(session, 'assets/pixel.png');
+        assert.equal('source' in binary, false);
+        assert.deepEqual(Buffer.from(binary.data, 'base64'), Buffer.from([0x89, 0x50, 0x00, 0xff]));
+
+        const largeText = await host._readWorkspaceFile(session, 'assets/large.txt');
+        assert.equal('source' in largeText, false, 'review source stays under 1 MiB');
+        assert.equal(Buffer.from(largeText.data, 'base64').length, 1024 * 1024 + 1);
+
+        await fs.writeFile(
+            path.join(workspace, 'module.js'),
+            Buffer.alloc(1024 * 1024 + 1, 0x61)
+        );
+        const oversizedModuleListing = await host._listWorkspace(session);
+        assert.ok(oversizedModuleListing.files.some((file) => file.path === 'module.js'));
+        const oversizedModule = await host._readWorkspaceFile(session, 'module.js');
+        assert.equal('source' in oversizedModule, false);
+        assert.equal(Buffer.from(oversizedModule.data, 'base64').length, 1024 * 1024 + 1);
+
+        await assert.rejects(
+            host._readWorkspaceFile(session, '../outside.js'),
+            /outside|choose/i
+        );
+        if (symlinkCreated) {
+            await assert.rejects(
+                host._readWorkspaceFile(session, 'leak.js'),
+                /symbolic link|outside/i
+            );
+        }
+        if (directorySymlinkCreated) {
+            await assert.rejects(
+                host._readWorkspaceFile(session, 'linked-directory/nested-secret.js'),
+                /symbolic link|outside/i
+            );
+        }
+        await assert.rejects(
+            host._readWorkspaceFile(session, 'assets/too-large.bin'),
+            /10 MiB/i
+        );
+
+        const racePath = path.join(workspace, 'assets', 'race.txt');
+        const replacementPath = path.join(workspace, 'assets', 'race-replacement.txt');
+        await fs.writeFile(racePath, 'original', 'utf8');
+        await fs.writeFile(replacementPath, 'replacement', 'utf8');
+        const originalOpenSync = syncFs.openSync;
+        let swapped = false;
+        syncFs.openSync = function(filename, ...args) {
+            if (!swapped && filename === racePath) {
+                syncFs.unlinkSync(racePath);
+                syncFs.renameSync(replacementPath, racePath);
+                swapped = true;
+            }
+            return originalOpenSync.call(this, filename, ...args);
+        };
+        try {
+            await assert.rejects(
+                host._readWorkspaceFile(session, 'assets/race.txt'),
+                /changed while it was being opened/i
+            );
+        } finally {
+            syncFs.openSync = originalOpenSync;
+        }
+
+        await Promise.all(Array.from({ length: 510 }, (_, index) =>
+            fs.writeFile(
+                path.join(workspace, `import-bulk-${String(index).padStart(4, '0')}.bin`),
+                ''
+            )
+        ));
+        const crowdedListing = await host._listWorkspace(session);
+        assert.equal(crowdedListing.files.length, 500);
+        assert.equal(crowdedListing.truncated, true);
+        assert.ok(crowdedListing.files.some((file) => file.path === 'module.js'));
+        assert.ok(crowdedListing.files.some((file) => file.path === 'README.md'));
+        assert.ok(crowdedListing.files.some((file) =>
+            file.path === 'references/MODULE_SYSTEM.md'));
+
+        if (symlinkCreated) {
+            await fs.unlink(path.join(workspace, 'leak.js'));
+            await fs.unlink(path.join(workspace, 'AGENTS.md'));
+            await fs.symlink(outside, path.join(workspace, 'AGENTS.md'));
+            await assert.rejects(
+                host._listWorkspace(session),
+                /regular workspace file|regular files/i
+            );
+            assert.equal(await fs.readFile(outside, 'utf8'), 'TOP_SECRET');
+        }
+    } finally {
+        await host.close();
+        await fs.rm(dataDir, { recursive: true, force: true });
+    }
+});
+
+test('module workspace requests review, syntax-check, and integrity-pin source without executing it', async () => {
+    const previousAdapter = process.env.GRID_AI_DEV_ADAPTER;
+    process.env.GRID_AI_DEV_ADAPTER = 'mock';
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-workspace-api-'));
+    const started = await startServer(44740, dataDir);
+    const client = new AgentClient(`ws://127.0.0.1:${started.port}/api/addons/ai-dev`);
+    try {
+        await client.open();
+        await client.connect();
+        const largeAttachmentBytes = Buffer.alloc(300 * 1024, 0x61);
+        const largeAttachment = await client.request('attachment/upload', {
+            name: 'large-reference.bin',
+            mimeType: 'application/octet-stream',
+            size: largeAttachmentBytes.length,
+            data: largeAttachmentBytes.toString('base64')
+        });
+        assert.equal(largeAttachment.ok, true);
+        const files = await client.request('workspace/list');
+        assert.equal(files.ok, true);
+        assert.ok(files.value.files.some((file) => file.path === 'module.js'));
+        assert.ok(files.value.files.some((file) =>
+            file.name === 'large-reference.bin' &&
+            file.size === largeAttachmentBytes.length &&
+            file.category === 'import'));
+        for (const reference of [
+            'references/hello-grid.js',
+            'references/MODULE_SYSTEM.md',
+            'references/HOT_RELOAD.md'
+        ]) {
+            assert.ok(files.value.files.some((file) => file.path === reference), reference);
+        }
+        const removedAttachment = await client.request('attachment/remove', {
+            attachmentId: largeAttachment.value.attachmentId
+        });
+        assert.equal(removedAttachment.ok, true);
+        assert.equal(removedAttachment.value.removed, true);
+
+        const reviewed = await client.request('workspace/read', { path: 'module.js' });
+        assert.equal(reviewed.ok, true);
+        assert.match(reviewed.value.source, /export default/);
+        assert.equal(
+            Buffer.from(reviewed.value.data, 'base64').toString('utf8'),
+            reviewed.value.source
+        );
+        assert.equal(reviewed.value.mimeType, 'text/javascript');
+        assert.match(reviewed.value.integrity, /^sha256-[a-f0-9]{64}$/);
+
+        const checked = await client.request('workspace/test', { path: 'module.js' });
+        assert.equal(checked.ok, true);
+        assert.equal(checked.value.ok, true, checked.value.output);
+        assert.equal(checked.value.size, reviewed.value.size);
+
+        const sideEffectPath = path.join(dataDir, 'syntax-check-executed.txt');
+        const source = [
+            "import fs from 'node:fs';",
+            `fs.writeFileSync(${JSON.stringify(sideEffectPath)}, 'executed');`,
+            'export default {};'
+        ].join('\n');
+        const directCheck = await client.request('module/check', { source });
+        assert.equal(directCheck.ok, true);
+        assert.equal(directCheck.value.ok, true, directCheck.value.output);
+        await assert.rejects(fs.stat(sideEffectPath), { code: 'ENOENT' });
+
+        const pinnedCheck = await client.request('module/check', {
+            source,
+            integrity: directCheck.value.integrity
+        });
+        assert.equal(pinnedCheck.ok, true);
+        assert.equal(pinnedCheck.value.ok, true, pinnedCheck.value.output);
+
+        const largeValidSource = `// ${'a'.repeat(300 * 1024)}\nexport default {};`;
+        const largeValidCheck = await client.request('module/check', {
+            source: largeValidSource
+        });
+        assert.equal(largeValidCheck.ok, true);
+        assert.equal(largeValidCheck.value.ok, true, largeValidCheck.value.output);
+
+        const oversizedCheck = await client.request('module/check', {
+            source: `// ${'a'.repeat(1024 * 1024)}\nexport default {};`
+        });
+        assert.equal(oversizedCheck.ok, false);
+        assert.match(oversizedCheck.error.message, /1 MiB/i);
+        assert.equal((await client.request('status/read')).ok, true,
+            'an over-limit module check must not close the socket');
+
+        const tamperedCheck = await client.request('module/check', {
+            source: `${source}\n// tampered`,
+            integrity: directCheck.value.integrity
+        });
+        assert.equal(tamperedCheck.ok, false);
+        assert.match(tamperedCheck.error.message, /integrity/i);
+
+        const invalid = await client.request('module/check', { source: 'export default {' });
+        assert.equal(invalid.ok, true);
+        assert.equal(invalid.value.ok, false);
+
+        const traversal = await client.request('workspace/read', { path: '../profile_vault.json' });
+        assert.equal(traversal.ok, false);
+        assert.match(traversal.error.message, /outside|choose/i);
+
+        const oversizedDefaultClosed = new Promise((resolve) => {
+            client.socket.once('close', (code) => resolve(code));
+        });
+        client.send('status/read', { padding: 'x'.repeat((256 * 1024) + 1) });
+        assert.equal(await oversizedDefaultClosed, 1009);
+    } finally {
+        await client.close();
+        await closeStarted(started);
+        await fs.rm(dataDir, { recursive: true, force: true });
+        if (previousAdapter === undefined) delete process.env.GRID_AI_DEV_ADAPTER;
+        else process.env.GRID_AI_DEV_ADAPTER = previousAdapter;
+    }
+});
+
 test('AI Dev route activates on first trusted use without a startup feature flag', async () => {
     const previousEnabled = process.env.GRID_AI_DEV;
     const previousAdapter = process.env.GRID_AI_DEV_ADAPTER;
@@ -863,7 +1243,7 @@ test('AI Dev isolates threads, events, and approvals between capability sessions
     }
 });
 
-test('AI Dev sandbox guidance migrates the removed review workflow without replacing user code', async () => {
+test('AI Dev refreshes bounded versioned Workspace guidance without following swaps', async (t) => {
     const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-workspace-'));
     const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
     const session = createHostSession(host);
@@ -879,20 +1259,149 @@ test('AI Dev sandbox guidance migrates the removed review workflow without repla
         ]) {
             assert.equal(await fs.stat(path.join(workspace, reference)).then(() => true), true);
         }
-        assert.doesNotMatch(await fs.readFile(agentsPath, 'utf8'), /review/i);
+        const initialAgents = await fs.readFile(agentsPath, 'utf8');
+        assert.match(initialAgents, /Managed guidance version: 2/);
+        assert.match(initialAgents, /Workspace -> Review -> Syntax test -> Load for session/);
+        assert.match(initialAgents, /Load & install/);
+        assert.match(initialAgents, /Never claim[\s\S]*loaded[\s\S]*installed/i);
+        assert.match(initialAgents, /Never invent or refer to invisible controls/i);
         assert.doesNotMatch(await fs.readFile(modulePath, 'utf8'), /review/i);
-        assert.doesNotMatch(await fs.readFile(readmePath, 'utf8'), /review/i);
+        assert.match(
+            await fs.readFile(readmePath, 'utf8'),
+            /Workspace -> Review -> Syntax test -> Load for session/
+        );
 
-        await fs.appendFile(modulePath, '\n// user-authored change\n', 'utf8');
         await fs.writeFile(
-            readmePath,
-            '# Grid AI Dev workspace\n\nReview and syntax-check `module.js` in Grid before loading it.\n',
+            agentsPath,
+            initialAgents
+                .replace(
+                    /<!-- grid-ai-dev-managed-guidance:start -->[\s\S]*?<!-- grid-ai-dev-managed-guidance:end -->/,
+                    '<!-- grid-ai-dev-managed-guidance:start -->\n' +
+                    'Managed guidance version: 1\n\n' +
+                    'The DEV window is open. Click its invisible Review button.\n' +
+                    '<!-- grid-ai-dev-managed-guidance:end -->'
+                ) +
+                '\nUser-authored AGENTS note.\n',
             'utf8'
         );
-        session.workspace = null;
+        await fs.writeFile(
+            modulePath,
+            (await fs.readFile(modulePath, 'utf8'))
+                .replace(
+                    "description: 'Starter code for the sandboxed AI Dev workspace.'",
+                    "description: 'Generated in Grid and loaded only after review.'"
+                ) +
+                '\n// user-authored change\n',
+            'utf8'
+        );
+        await fs.writeFile(
+            readmePath,
+            '# Grid AI Dev workspace\n\n' +
+            'Review and syntax-check `module.js` in Grid before loading it.\n\n' +
+            'User-authored README note.\n',
+            'utf8'
+        );
+        const cachedWorkspace = session.workspace;
         host._ensureWorkspace(session);
-        assert.doesNotMatch(await fs.readFile(readmePath, 'utf8'), /review/i);
-        assert.match(await fs.readFile(modulePath, 'utf8'), /user-authored change/);
+        assert.equal(session.workspace, cachedWorkspace);
+
+        const refreshedAgents = await fs.readFile(agentsPath, 'utf8');
+        assert.match(refreshedAgents, /Managed guidance version: 2/);
+        assert.match(refreshedAgents, /Workspace -> Review -> Syntax test -> Load for session/);
+        assert.match(refreshedAgents, /Load & install/);
+        assert.match(refreshedAgents, /User-authored AGENTS note/);
+        assert.doesNotMatch(refreshedAgents, /DEV window is open|invisible Review button/i);
+        assert.equal(
+            refreshedAgents.match(/<!-- grid-ai-dev-managed-guidance:start -->/g)?.length,
+            1
+        );
+
+        const refreshedReadme = await fs.readFile(readmePath, 'utf8');
+        assert.match(refreshedReadme, /Workspace -> Review -> Syntax test -> Load for session/);
+        assert.match(refreshedReadme, /Load & install/);
+        assert.match(refreshedReadme, /User-authored README note/);
+
+        const refreshedModule = await fs.readFile(modulePath, 'utf8');
+        assert.match(refreshedModule, /Starter code for the sandboxed AI Dev workspace/);
+        assert.match(refreshedModule, /user-authored change/);
+
+        await fs.writeFile(
+            agentsPath,
+            `# Grid external-module workspace
+
+This directory is a dedicated, sandboxed workspace for Grid's ai_dev module.
+
+- Build native-ESM external Grid modules. The primary candidate is \`module.js\`.
+- You may edit and syntax-check candidates here. Grid loads code only after the user reviews and explicitly approves it.
+
+User-authored legacy AGENTS note.
+`,
+            'utf8'
+        );
+        host._ensureWorkspace(session);
+        const migratedLegacyAgents = await fs.readFile(agentsPath, 'utf8');
+        assert.match(migratedLegacyAgents, /^# Grid AI Dev sandbox/);
+        assert.match(migratedLegacyAgents, /Workspace -> Review -> Syntax test -> Load for session/);
+        assert.match(migratedLegacyAgents, /User-authored legacy AGENTS note/);
+
+        await fs.writeFile(
+            agentsPath,
+            migratedLegacyAgents.replace(
+                /<!-- grid-ai-dev-managed-guidance:start -->[\s\S]*?<!-- grid-ai-dev-managed-guidance:end -->/,
+                '<!-- grid-ai-dev-managed-guidance:start -->\n' +
+                'Damaged managed block without an end marker.\n' +
+                'User-authored tail after damaged marker.\n'
+            ),
+            'utf8'
+        );
+        host._ensureWorkspace(session);
+        host._ensureWorkspace(session);
+        const repairedAgents = await fs.readFile(agentsPath, 'utf8');
+        assert.match(repairedAgents, /Damaged managed block without an end marker/);
+        assert.match(repairedAgents, /User-authored tail after damaged marker/);
+        assert.match(repairedAgents, /Workspace -> Review -> Syntax test -> Load for session/);
+        assert.equal(
+            repairedAgents.match(/<!-- grid-ai-dev-managed-guidance:start -->/g)?.length,
+            1
+        );
+
+        if (process.platform === 'win32') {
+            t.diagnostic('Skipping the guidance swap assertion on Windows');
+        } else {
+            const outsideGuidance = path.join(dataDir, 'outside-guidance.md');
+            await fs.writeFile(outsideGuidance, 'DO NOT CHANGE', 'utf8');
+            const originalOpenSync = syncFs.openSync;
+            let swapped = false;
+            syncFs.openSync = function(filename, ...args) {
+                if (!swapped && filename === agentsPath) {
+                    syncFs.unlinkSync(agentsPath);
+                    syncFs.symlinkSync(outsideGuidance, agentsPath);
+                    swapped = true;
+                }
+                return originalOpenSync.call(this, filename, ...args);
+            };
+            try {
+                assert.throws(
+                    () => host._ensureWorkspace(session),
+                    /symbolic|regular workspace file|workspace entries must be regular files|ELOOP/i
+                );
+            } finally {
+                syncFs.openSync = originalOpenSync;
+            }
+            assert.equal(await fs.readFile(outsideGuidance, 'utf8'), 'DO NOT CHANGE');
+            await fs.unlink(agentsPath);
+            await fs.writeFile(agentsPath, repairedAgents, 'utf8');
+            host._ensureWorkspace(session);
+        }
+
+        await fs.writeFile(
+            agentsPath,
+            Buffer.alloc((256 * 1024) + 1, 0x61)
+        );
+        assert.throws(
+            () => host._ensureWorkspace(session),
+            /256 KiB safety limit/i
+        );
     } finally {
         await host.close();
         await fs.rm(dataDir, { recursive: true, force: true });

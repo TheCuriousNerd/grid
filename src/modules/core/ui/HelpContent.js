@@ -302,8 +302,10 @@ const BUILT_IN_HELP_PAGES = [
                     part of your public presence, so other people in the space
                     see the same design.</li>
                 <li><strong>Modules</strong> — inspect live module state; enable, disable, reload, install, or
-                    uninstall external modules. Drag a module row into the world to make a module chip, and drag the
-                    chip back onto this tab to reclaim it.</li>
+                    uninstall external modules. Drag a file or folder onto this tab to review its client entry
+                    before install, and export portable source from external-module rows. Drag a module row into
+                    the world to make a module chip; double-click the chip to read its generated documentation
+                    and exact source artifact when available, or drag the chip back onto this tab to reclaim it.</li>
                 <li><strong>Data</strong> — review transfer/storage usage and current-space files, inspect
                     previews, set automatic download/cache rules, and configure large-file storage.</li>
             </ul>

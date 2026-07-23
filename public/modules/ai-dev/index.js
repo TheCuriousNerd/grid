@@ -13,10 +13,10 @@ export const manifest = {
     id: 'ext.ai-dev',
     name: 'AI Dev',
     version: '0.2.0',
-    description: 'Private Codex presence and development thread inside Grid',
+    description: 'Private Codex presence, workspace review, and development inside Grid',
     dependencies: [
         'core.console', 'core.ui', 'core.entities', 'core.scene',
-        'core.spaces', 'core.storage', 'core.users', 'core.crypto',
+        'core.spaces', 'core.files', 'core.storage', 'core.users', 'core.crypto',
         'core.components'
     ]
 };
@@ -28,6 +28,10 @@ const AI_DEV_LAUNCHER_PROMPT = 'Open DEV window';
 const SESSION_STORAGE_KEY = 'aiDevCapabilitySession:v1';
 const LIMITS_STORAGE_KEY = 'aiDevLimits:v1';
 const MAX_RENDERED_EVENTS = 250;
+export const MAX_WORKSPACE_FILE_BYTES = 10 * 1024 * 1024;
+export const MAX_REVIEW_SOURCE_BYTES = 1024 * 1024;
+export const MAX_WORKSPACE_CACHE_BYTES = 32 * 1024 * 1024;
+export const AI_DEV_WORKSPACE_FILE_MIME = 'application/x-grid-ai-dev-workspace-file';
 const ALLOWED_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'];
 const SPACE_PRIMITIVES = new Set([
     'cube', 'sphere', 'pyramid', 'cylinder', 'plane', 'capsule', 'torus'
@@ -262,6 +266,141 @@ function formatBytes(value) {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
     return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function shortIntegrity(value) {
+    if (typeof value !== 'string') return '';
+    return value.length > 28 ? `${value.slice(0, 20)}…${value.slice(-8)}` : value;
+}
+
+function safeWorkspacePath(value) {
+    if (typeof value !== 'string') return null;
+    const path = value.trim().replaceAll('\\', '/');
+    if (!path || path.startsWith('/') || path.includes('\0')) return null;
+    const parts = path.split('/');
+    return parts.some((part) => !part || part === '.' || part === '..') ? null : path;
+}
+
+function workspaceFileName(path, fallback = 'workspace-file') {
+    const part = String(path || '').split('/').filter(Boolean).at(-1);
+    return (part || fallback).replace(/[\r\n/\\]/g, '-').slice(0, 180) || fallback;
+}
+
+function isJavaScriptWorkspaceFile(file) {
+    return /\.(?:m?js)$/i.test(file?.path || file?.name || '');
+}
+
+function isTextWorkspaceFile(file) {
+    const mimeType = String(file?.mimeType || '').toLowerCase();
+    if (mimeType.startsWith('text/') || [
+        'application/json', 'application/javascript', 'application/xml',
+        'application/x-javascript'
+    ].includes(mimeType)) return true;
+    return /\.(?:c?js|mjs|json|md|txt|css|html?|xml|svg|ya?ml|toml|ini|csv)$/i
+        .test(file?.path || file?.name || '');
+}
+
+function normalizedWorkspaceFile(file) {
+    const path = safeWorkspacePath(file?.path);
+    if (!path) return null;
+    const size = Number(file?.size);
+    const category = ['workspace', 'import', 'reference'].includes(file?.category)
+        ? file.category
+        : 'workspace';
+    return {
+        path,
+        name: workspaceFileName(file?.name || path),
+        size: Number.isSafeInteger(size) && size >= 0 ? size : 0,
+        mimeType: typeof file?.mimeType === 'string' && file.mimeType
+            ? file.mimeType.slice(0, 160)
+            : 'application/octet-stream',
+        modifiedAt: Number.isFinite(Number(file?.modifiedAt))
+            ? Number(file.modifiedAt)
+            : 0,
+        category
+    };
+}
+
+export function parseReviewedManifestId(source) {
+    if (typeof source !== 'string') return null;
+    const manifestBlock = source.match(
+        /export\s+const\s+manifest\s*=\s*\{([\s\S]{0,6000}?)\}\s*;?/m
+    );
+    const id = manifestBlock?.[1]?.match(
+        /(?:^|[,\n])\s*id\s*:\s*['"]([^'"\r\n]{1,160})['"]/m
+    )?.[1];
+    return id && /^(?!core\.)[a-z0-9][a-z0-9._-]*$/i.test(id) ? id : null;
+}
+
+export function workspaceReadBytes(result, maxBytes = MAX_WORKSPACE_FILE_BYTES) {
+    const boundedMax = Number.isSafeInteger(maxBytes) && maxBytes >= 0
+        ? maxBytes
+        : MAX_WORKSPACE_FILE_BYTES;
+    const declaredSize = Number(result?.size);
+    if (Number.isFinite(declaredSize) && declaredSize > boundedMax) {
+        throw new Error(`Workspace file exceeds the ${formatBytes(boundedMax)} limit`);
+    }
+
+    const encoded = typeof result?.dataBase64 === 'string'
+        ? result.dataBase64
+        : typeof result?.data === 'string'
+            ? result.data
+            : null;
+    if (encoded !== null) {
+        const compact = encoded.replace(/\s/g, '');
+        if (compact.length > Math.ceil(boundedMax / 3) * 4 + 4) {
+            throw new Error(`Workspace file exceeds the ${formatBytes(boundedMax)} limit`);
+        }
+        if (compact && (!/^[a-z0-9+/]*={0,2}$/i.test(compact) || compact.length % 4 === 1)) {
+            throw new Error('Workspace file data is not valid base64');
+        }
+        let binary;
+        try {
+            binary = atob(compact);
+        } catch {
+            throw new Error('Workspace file data is not valid base64');
+        }
+        if (binary.length > boundedMax) {
+            throw new Error(`Workspace file exceeds the ${formatBytes(boundedMax)} limit`);
+        }
+        const bytes = new Uint8Array(binary.length);
+        for (let index = 0; index < binary.length; index++) {
+            bytes[index] = binary.charCodeAt(index);
+        }
+        return bytes;
+    }
+
+    if (typeof result?.source !== 'string') {
+        throw new Error('Workspace file response did not include file data');
+    }
+    const bytes = new TextEncoder().encode(result.source);
+    if (bytes.byteLength > boundedMax) {
+        throw new Error(`Workspace file exceeds the ${formatBytes(boundedMax)} limit`);
+    }
+    return bytes;
+}
+
+export function materializeWorkspaceFile(file, result, maxBytes = MAX_WORKSPACE_FILE_BYTES) {
+    const record = normalizedWorkspaceFile({ ...file, ...result });
+    if (!record) throw new Error('Workspace returned an invalid file path');
+    const bytes = workspaceReadBytes(result, maxBytes);
+    return new File([bytes], workspaceFileName(result?.name || record.path), {
+        type: result?.mimeType || record.mimeType || 'application/octet-stream',
+        lastModified: Number(result?.modifiedAt || record.modifiedAt) || Date.now()
+    });
+}
+
+export function downloadBrowserFile(file, documentLike = document, urlApi = URL) {
+    if (!(file instanceof Blob) || !documentLike?.body || !urlApi?.createObjectURL) return false;
+    const href = urlApi.createObjectURL(file);
+    const anchor = documentLike.createElement('a');
+    anchor.href = href;
+    anchor.download = file.name || 'workspace-file';
+    documentLike.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    queueMicrotask(() => urlApi.revokeObjectURL?.(href));
+    return true;
 }
 
 function finiteVector(value, { min = -10_000, max = 10_000 } = {}) {
@@ -658,6 +797,15 @@ const aiDev = {
         this.threads = new Map();
         this.currentThreadId = null;
         this.events = new Map();
+        this.workspaceFiles = [];
+        this.workspaceFilesTruncated = false;
+        this.workspaceSelectedPath = null;
+        this.workspacePreview = null;
+        this.workspaceFileCache = new Map();
+        this.workspaceFileCacheBytes = 0;
+        this.workspaceLoadingPath = null;
+        this.workspaceRefreshing = false;
+        this.review = null;
         this.loginInfo = null;
         this.limits = { ...DEFAULT_LIMITS };
         this.limitRanges = { ...DEFAULT_LIMIT_RANGES };
@@ -717,6 +865,30 @@ const aiDev = {
         grid.modules.on('entity:removed', ({ id }) => {
             if (id === this.embodimentId) this.embodimentId = null;
         });
+        grid.modules.on('module-artifact:review-requested', ({ entityId }) => {
+            void this.reviewSharedModule(entityId);
+        });
+
+        if (typeof document !== 'undefined' && typeof ctx.addDOMListener === 'function') {
+            ctx.addDOMListener(document, 'dragover', (event) => {
+                if (!event.dataTransfer?.types?.includes?.(AI_DEV_WORKSPACE_FILE_MIME)) return;
+                event.preventDefault();
+                event.dataTransfer.dropEffect = 'copy';
+            });
+            ctx.addDOMListener(document, 'drop', (event) => {
+                if (!event.dataTransfer?.types?.includes?.(AI_DEV_WORKSPACE_FILE_MIME)) return;
+                event.preventDefault();
+                if (event.target?.closest?.('.ai-dev-root')) return;
+                let payload = null;
+                try {
+                    payload = JSON.parse(
+                        event.dataTransfer.getData(AI_DEV_WORKSPACE_FILE_MIME)
+                    );
+                } catch { /* Ignore malformed or foreign drag payloads. */ }
+                if (!payload?.path) return;
+                void this._placeWorkspaceFile(payload.path, null, { requireCached: true });
+            });
+        }
 
         ctx.use(() => this._closeSocket());
         void this._connect().catch(() => {});
@@ -879,6 +1051,28 @@ const aiDev = {
         settings.append(settingsSummary, settingsPanel);
         top.append(status, threadSelect, newThread, login, settings);
 
+        const tabSuffix = createComponentId();
+        const tabList = makeElement(
+            'div',
+            '',
+            'display:flex;gap:4px;border-bottom:1px solid #292e3d;padding:0 2px;'
+        );
+        tabList.setAttribute('role', 'tablist');
+        tabList.setAttribute('aria-label', 'AI Dev views');
+        const chatTab = button('Chat');
+        const workspaceTab = button('Workspace');
+        chatTab.id = `${tabSuffix}-chat-tab`;
+        workspaceTab.id = `${tabSuffix}-workspace-tab`;
+        chatTab.setAttribute('role', 'tab');
+        workspaceTab.setAttribute('role', 'tab');
+        chatTab.setAttribute('aria-controls', `${tabSuffix}-chat-panel`);
+        workspaceTab.setAttribute('aria-controls', `${tabSuffix}-workspace-panel`);
+        chatTab.style.borderBottomLeftRadius = '0';
+        chatTab.style.borderBottomRightRadius = '0';
+        workspaceTab.style.borderBottomLeftRadius = '0';
+        workspaceTab.style.borderBottomRightRadius = '0';
+        tabList.append(chatTab, workspaceTab);
+
         const pairingInfo = makeElement(
             'div',
             '',
@@ -917,6 +1111,116 @@ const aiDev = {
         promptRow.append(attach, prompt, send, stop, fileInput);
         composer.append(attachmentTray, dropHint, promptRow);
         conversation.append(transcript, busyIndicator, composer);
+        conversation.id = `${tabSuffix}-chat-panel`;
+        conversation.setAttribute('role', 'tabpanel');
+        conversation.setAttribute('aria-labelledby', chatTab.id);
+
+        const workspace = makeElement(
+            'div',
+            '',
+            'display:none;min-width:0;min-height:0;flex:1;border:1px solid #292e3d;' +
+            'border-radius:10px;overflow:hidden;background:#0d0f16;'
+        );
+        workspace.id = `${tabSuffix}-workspace-panel`;
+        workspace.setAttribute('role', 'tabpanel');
+        workspace.setAttribute('aria-labelledby', workspaceTab.id);
+        const workspaceSidebar = makeElement(
+            'section',
+            '',
+            'display:flex;flex-direction:column;min-width:170px;min-height:0;width:34%;' +
+            'border-right:1px solid #292e3d;background:#131722;'
+        );
+        const workspaceToolbar = makeElement(
+            'div',
+            '',
+            'display:flex;align-items:center;gap:6px;padding:9px;border-bottom:1px solid #292e3d;'
+        );
+        const workspaceHeading = makeElement('strong', '', 'min-width:0;flex:1;color:#dce5f5;');
+        workspaceHeading.textContent = 'Workspace files';
+        const refreshWorkspace = button('Refresh', 'Reload the private workspace file list');
+        workspaceToolbar.append(workspaceHeading, refreshWorkspace);
+        const workspaceStatus = makeElement(
+            'div',
+            '',
+            'padding:7px 9px;color:#7f899f;font-size:10px;border-bottom:1px solid #232838;'
+        );
+        const workspaceList = makeElement(
+            'div',
+            '',
+            'min-height:0;flex:1;overflow:auto;padding:5px;'
+        );
+        workspaceList.setAttribute('role', 'listbox');
+        workspaceList.setAttribute('aria-label', 'Private workspace files');
+        workspaceSidebar.append(workspaceToolbar, workspaceStatus, workspaceList);
+
+        const workspacePreviewPane = makeElement(
+            'section',
+            '',
+            'display:flex;flex-direction:column;min-width:0;min-height:0;flex:1;'
+        );
+        const workspacePreviewHeader = makeElement(
+            'div',
+            '',
+            'display:flex;align-items:flex-start;gap:8px;padding:10px 12px;' +
+            'border-bottom:1px solid #292e3d;background:#11151f;'
+        );
+        const workspacePreviewIdentity = makeElement('div', '', 'min-width:0;flex:1;');
+        const workspacePreviewName = makeElement(
+            'strong',
+            '',
+            'display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#e7edf8;'
+        );
+        workspacePreviewName.textContent = 'Select a file';
+        const workspacePreviewMeta = makeElement(
+            'div',
+            '',
+            'color:#8792a8;font-size:10px;word-break:break-word;'
+        );
+        workspacePreviewMeta.textContent = 'Files are read only when selected.';
+        workspacePreviewIdentity.append(workspacePreviewName, workspacePreviewMeta);
+        workspacePreviewHeader.append(workspacePreviewIdentity);
+        const workspacePreview = makeElement(
+            'pre',
+            '',
+            'margin:0;min-height:0;flex:1;overflow:auto;padding:12px;white-space:pre-wrap;' +
+            'word-break:break-word;background:#0b0e14;color:#cad4e5;font:11px/1.5 ui-monospace,monospace;'
+        );
+        workspacePreview.textContent = 'Select a workspace file to preview it.';
+        const reviewMeta = makeElement(
+            'div',
+            '',
+            'min-height:20px;padding:7px 10px;border-top:1px solid #292e3d;' +
+            'background:#121620;color:#9fa8bf;font-size:10px;word-break:break-word;'
+        );
+        reviewMeta.textContent = 'No module source is under review.';
+        const workspaceActions = makeElement(
+            'div',
+            '',
+            'display:flex;align-items:center;gap:6px;flex-wrap:wrap;padding:9px 10px;' +
+            'border-top:1px solid #292e3d;background:#151924;'
+        );
+        const reviewFile = button('Review', 'Freeze the selected JavaScript source for explicit review');
+        const syntaxTest = button('Syntax test', 'Parse the exact reviewed source without loading it');
+        const loadSession = button('Load for session', 'Run the reviewed source until Grid closes');
+        const installReview = button('Load & install', 'Run and persist the exact hash-pinned source');
+        const downloadWorkspace = button('Download', 'Download the selected bounded workspace file');
+        const placeWorkspace = button('Place in space', 'Create an undoable Grid file entity');
+        workspaceActions.append(
+            reviewFile, syntaxTest, loadSession, installReview,
+            downloadWorkspace, placeWorkspace
+        );
+        const workspaceWarning = makeElement(
+            'small',
+            '',
+            'display:block;padding:0 10px 9px;background:#151924;color:#e9b86b;'
+        );
+        workspaceWarning.textContent =
+            'Reviewing and syntax testing do not execute code. Loading runs the exact reviewed hash.';
+        workspacePreviewPane.append(
+            workspacePreviewHeader, workspacePreview, reviewMeta,
+            workspaceActions, workspaceWarning
+        );
+        workspace.append(workspaceSidebar, workspacePreviewPane);
 
         const approvalPopup = makeElement(
             'div',
@@ -926,7 +1230,7 @@ const aiDev = {
         );
 
         const loginInfo = makeElement('div', '', 'display:none;padding:7px;border:1px solid #384568;border-radius:6px;background:#172036;');
-        root.append(top, pairingInfo, loginInfo, conversation, approvalPopup);
+        root.append(top, tabList, pairingInfo, loginInfo, conversation, workspace, approvalPopup);
 
         const view = {
             root, status, mode, model, effort, newThread, threadSelect, closeThread, login, stop,
@@ -935,7 +1239,12 @@ const aiDev = {
             disposed: false, disposePromise: null, fileTasks: new Set(),
             approvalTimeout, turnTimeout, maxSpaceActions, maxAttachments, maxAttachmentSize,
             saveLimits, limitsRevision: -1,
-            pairingInfo, pairingLabel, pairingInput, pair
+            pairingInfo, pairingLabel, pairingInput, pair,
+            chatTab, workspaceTab, conversation, workspace, activeTab: 'chat',
+            workspaceList, workspaceStatus, refreshWorkspace,
+            workspacePreviewName, workspacePreviewMeta, workspacePreview, reviewMeta,
+            reviewFile, syntaxTest, loadSession, installReview,
+            downloadWorkspace, placeWorkspace
         };
         this.views.add(view);
 
@@ -972,6 +1281,19 @@ const aiDev = {
         mode.onchange = () => this._renderView(view);
         model.onchange = () => this._syncEffortOptions(view);
         saveLimits.onclick = () => void this._saveLimits(view);
+        chatTab.onclick = () => this._setViewTab(view, 'chat');
+        workspaceTab.onclick = () => this._setViewTab(view, 'workspace');
+        refreshWorkspace.onclick = () => void this._refreshWorkspaceFiles();
+        reviewFile.onclick = () => void this._reviewSelectedWorkspaceFile();
+        syntaxTest.onclick = () => void this._syntaxTestReview();
+        loadSession.onclick = () => void this._applyReview(false);
+        installReview.onclick = () => void this._applyReview(true);
+        downloadWorkspace.onclick = () => void this._downloadWorkspaceFile(
+            this.workspaceSelectedPath
+        );
+        placeWorkspace.onclick = () => void this._placeWorkspaceFile(
+            this.workspaceSelectedPath
+        );
         root.ondragenter = (event) => {
             if (!event.dataTransfer?.types?.includes?.('Files')) return;
             event.preventDefault();
@@ -1005,6 +1327,7 @@ const aiDev = {
         this._renderView(view);
         void this._connect().then(() => {
             void this._loadModels();
+            void this._refreshWorkspaceFiles();
         }).catch(() => {});
         return view;
     },
@@ -1666,6 +1989,486 @@ const aiDev = {
         }
     },
 
+    _setViewTab(view, tab) {
+        if (!view) return;
+        view.activeTab = tab === 'workspace' ? 'workspace' : 'chat';
+        const workspaceActive = view.activeTab === 'workspace';
+        view.conversation.style.display = workspaceActive ? 'none' : 'flex';
+        view.workspace.style.display = workspaceActive ? 'flex' : 'none';
+        view.chatTab.setAttribute('aria-selected', workspaceActive ? 'false' : 'true');
+        view.workspaceTab.setAttribute('aria-selected', workspaceActive ? 'true' : 'false');
+        view.chatTab.tabIndex = workspaceActive ? -1 : 0;
+        view.workspaceTab.tabIndex = workspaceActive ? 0 : -1;
+        view.chatTab.style.background = workspaceActive ? '#171b27' : '#263149';
+        view.workspaceTab.style.background = workspaceActive ? '#263149' : '#171b27';
+    },
+
+    async _refreshWorkspaceFiles() {
+        if (this.workspaceRefreshing) return this.workspaceFiles;
+        this.workspaceRefreshing = true;
+        this._renderAll();
+        try {
+            const result = await this._request('workspace/list');
+            const files = [];
+            for (const candidate of result?.files || []) {
+                const normalized = normalizedWorkspaceFile(candidate);
+                if (normalized) files.push(normalized);
+            }
+            files.sort((left, right) => left.path.localeCompare(right.path));
+            const selectedPath = this.workspaceSelectedPath;
+            this.workspaceFiles = files;
+            this.workspaceFilesTruncated = result?.truncated === true;
+            this.workspaceFileCache.clear();
+            this.workspaceFileCacheBytes = 0;
+            this.workspacePreview = null;
+            this.workspaceSelectedPath = files.some((file) => file.path === selectedPath)
+                ? selectedPath
+                : files.find((file) => file.path === 'module.js')?.path
+                    || files[0]?.path
+                    || null;
+            if (this.workspaceSelectedPath) {
+                await this._selectWorkspaceFile(this.workspaceSelectedPath, { quiet: true });
+            }
+            return files;
+        } catch (error) {
+            this._notify(error.message);
+            return [];
+        } finally {
+            this.workspaceRefreshing = false;
+            this._renderAll();
+        }
+    },
+
+    async _selectWorkspaceFile(path, { quiet = false, fresh = false } = {}) {
+        const safePath = safeWorkspacePath(path);
+        const record = this.workspaceFiles.find((file) => file.path === safePath);
+        if (!record) {
+            if (!quiet) this._notify('Choose a file from the current AI Dev workspace');
+            return null;
+        }
+        this.workspaceSelectedPath = record.path;
+        if (!fresh && this.workspaceFileCache.has(record.path)) {
+            const cached = this.workspaceFileCache.get(record.path);
+            // Refresh insertion order so the cache behaves as a small LRU.
+            this.workspaceFileCache.delete(record.path);
+            this.workspaceFileCache.set(record.path, cached);
+            this.workspacePreview = cached;
+            this._renderAll();
+            return this.workspacePreview;
+        }
+        if (record.size > MAX_WORKSPACE_FILE_BYTES) {
+            this.workspacePreview = {
+                record,
+                error: `This file exceeds the ${formatBytes(MAX_WORKSPACE_FILE_BYTES)} download limit.`
+            };
+            this._renderAll();
+            return null;
+        }
+
+        this.workspaceLoadingPath = record.path;
+        this.workspacePreview = { record, loading: true };
+        this._renderAll();
+        try {
+            const result = await this._request('workspace/read', { path: record.path });
+            if (safeWorkspacePath(result?.path || record.path) !== record.path) {
+                throw new Error('Workspace returned a different file than the one selected');
+            }
+            const file = materializeWorkspaceFile(record, result);
+            const preview = {
+                record: normalizedWorkspaceFile({ ...record, ...result }) || record,
+                file,
+                integrity: typeof result?.integrity === 'string' ? result.integrity : null,
+                source: typeof result?.source === 'string' ? result.source : null,
+                text: null,
+                previewTruncated: false
+            };
+            if (isTextWorkspaceFile(preview.record) || typeof result?.source === 'string') {
+                const previewBytes = Math.min(file.size, 256 * 1024);
+                preview.text = await file.slice(0, previewBytes).text();
+                preview.previewTruncated = file.size > previewBytes;
+            }
+            this._cacheWorkspacePreview(record.path, preview);
+            if (this.workspaceSelectedPath === record.path) this.workspacePreview = preview;
+            this._renderAll();
+            return preview;
+        } catch (error) {
+            if (this.workspaceSelectedPath === record.path) {
+                this.workspacePreview = { record, error: error.message };
+            }
+            if (!quiet) this._notify(error.message);
+            this._renderAll();
+            return null;
+        } finally {
+            if (this.workspaceLoadingPath === record.path) this.workspaceLoadingPath = null;
+        }
+    },
+
+    _cacheWorkspacePreview(path, preview) {
+        const previous = this.workspaceFileCache.get(path);
+        if (previous) {
+            this.workspaceFileCacheBytes -= previous.file?.size || 0;
+            this.workspaceFileCache.delete(path);
+        }
+        this.workspaceFileCache.set(path, preview);
+        this.workspaceFileCacheBytes += preview.file?.size || 0;
+        while (this.workspaceFileCacheBytes > MAX_WORKSPACE_CACHE_BYTES &&
+            this.workspaceFileCache.size > 1) {
+            const oldestPath = this.workspaceFileCache.keys().next().value;
+            const oldest = this.workspaceFileCache.get(oldestPath);
+            this.workspaceFileCache.delete(oldestPath);
+            this.workspaceFileCacheBytes -= oldest?.file?.size || 0;
+        }
+    },
+
+    async _reviewSelectedWorkspaceFile() {
+        const path = this.workspaceSelectedPath;
+        const record = this.workspaceFiles.find((file) => file.path === path);
+        if (!record || !isJavaScriptWorkspaceFile(record)) {
+            this._notify('Select a JavaScript module file to review');
+            return null;
+        }
+        if (record.size > MAX_REVIEW_SOURCE_BYTES) {
+            this._notify('Module source exceeds the 1 MiB review limit');
+            return null;
+        }
+        const preview = await this._selectWorkspaceFile(path, { fresh: true });
+        if (!preview?.file) return null;
+        const source = typeof preview.source === 'string'
+            ? preview.source
+            : await preview.file.text();
+        if (new TextEncoder().encode(source).byteLength > MAX_REVIEW_SOURCE_BYTES) {
+            this._notify('Module source exceeds the 1 MiB review limit');
+            return null;
+        }
+        this.review = {
+            origin: 'workspace',
+            path,
+            name: preview.file.name,
+            source,
+            integrity: preview.integrity,
+            moduleId: parseReviewedManifestId(source),
+            testOk: false,
+            testOutput: 'Not syntax checked yet',
+            checking: false,
+            applying: false
+        };
+        this._renderAll();
+        this._notify('Source frozen for review; it has not been executed');
+        return this.review;
+    },
+
+    async _syntaxTestReview() {
+        const review = this.review;
+        if (!review?.source) {
+            this._notify('Review a module source first');
+            return null;
+        }
+        review.checking = true;
+        review.testOk = false;
+        this._renderAll();
+        try {
+            const result = (review.origin === 'workspace'
+                ? await this._request('workspace/test', { path: review.path })
+                : await this._request('module/check', {
+                    source: review.source,
+                    integrity: review.integrity
+                })) || {};
+            if (review.integrity && result?.integrity && review.integrity !== result.integrity) {
+                throw new Error('The workspace file changed after Review; review it again');
+            }
+            if (!result?.integrity) {
+                const exact = await this._request('module/check', {
+                    source: review.source,
+                    integrity: review.integrity
+                });
+                if (result?.ok !== false) result.ok = exact.ok;
+                result.integrity = exact.integrity;
+                result.output = result.output || exact.output;
+            }
+            review.integrity = result.integrity;
+            review.testOk = result.ok === true;
+            review.testOutput = result.output || (
+                review.testOk ? 'Syntax is valid' : 'Syntax check failed'
+            );
+            this._notify(review.testOk ? 'Module syntax is valid' : 'Module syntax check failed');
+            return result;
+        } catch (error) {
+            review.testOk = false;
+            review.testOutput = error.message;
+            this._notify(error.message);
+            return null;
+        } finally {
+            review.checking = false;
+            this._renderAll();
+        }
+    },
+
+    async _storeReviewArtifact(review) {
+        const files = this.grid.modules.get('core.files')?.api;
+        if (typeof files?.storeFile !== 'function') {
+            throw new Error('File storage is unavailable; the module cannot be made portable');
+        }
+        const name = workspaceFileName(
+            review.name || `${review.moduleId || 'module'}.js`
+        );
+        const file = new File([review.source], name, {
+            type: 'text/javascript',
+            lastModified: Number(review.modifiedAt) || Date.now()
+        });
+        const stored = await files.storeFile(file);
+        if (!stored?.hash) {
+            throw new Error('Could not store the reviewed source as a portable artifact');
+        }
+        if (`sha256-${stored.hash}` !== review.integrity) {
+            throw new Error('Stored module bytes do not match the reviewed hash');
+        }
+        return {
+            ...stored,
+            fileId: `module-artifact-${stored.hash}`,
+            integrity: review.integrity,
+            origin: review.origin,
+            ...(review.path ? { path: review.path } : {})
+        };
+    },
+
+    async _applyReview(persist) {
+        const review = this.review;
+        if (!review?.source) {
+            this._notify('Review a module source first');
+            return null;
+        }
+        if (!review.testOk || !review.integrity) {
+            this._notify('Run the syntax test before loading reviewed code');
+            return null;
+        }
+        if (!review.moduleId) {
+            this._notify('The reviewed source needs an exported non-core manifest id');
+            return null;
+        }
+        if (review.moduleId === this.grid.moduleId) {
+            this._notify('AI Dev cannot replace itself from its active review window');
+            return null;
+        }
+        const action = persist ? 'load and install' : 'load for this session';
+        if (!window.confirm(
+            `This will ${action} ${review.moduleId}. JavaScript can act with your Grid module permissions. Continue?`
+        )) return null;
+
+        review.applying = true;
+        this._renderAll();
+        try {
+            const artifact = await this._storeReviewArtifact(review);
+            const options = {
+                id: review.moduleId,
+                integrity: review.integrity,
+                artifact,
+                ...(persist ? {} : { externalOnly: true })
+            };
+            const loaded = persist
+                ? await this.grid.modules.installFromCode(review.source, options)
+                : await this.grid.modules.loadOrReloadFromCode(review.source, options);
+            if (loaded == null) {
+                throw new Error(
+                    `A module:load hook blocked ${review.moduleId}; it was not ` +
+                    (persist ? 'loaded or installed' : 'loaded')
+                );
+            }
+            this._notify(`${review.moduleId} ${persist ? 'loaded and installed' : 'loaded for this session'}`);
+            return loaded;
+        } catch (error) {
+            this._notify(`${persist ? 'Install' : 'Load'} failed: ${error.message}`);
+            return null;
+        } finally {
+            review.applying = false;
+            this._renderAll();
+        }
+    },
+
+    async _downloadWorkspaceFile(path) {
+        if (!path) {
+            this._notify('Select a workspace file to download');
+            return false;
+        }
+        const preview = this.workspaceFileCache.get(path)
+            || await this._selectWorkspaceFile(path);
+        if (!preview?.file) return false;
+        if (!downloadBrowserFile(preview.file)) {
+            this._notify('The browser could not start this download');
+            return false;
+        }
+        this._notify(`Downloading ${preview.file.name}`);
+        return true;
+    },
+
+    _workspacePlacementPosition() {
+        const camera = this.grid.modules.get('core.scene')?.camera;
+        if (!camera?.position?.clone || typeof camera.getWorldDirection !== 'function') {
+            return { x: 0, y: 1, z: -3 };
+        }
+        const direction = camera.position.clone().set(0, 0, 0);
+        camera.getWorldDirection(direction);
+        const position = camera.position.clone().addScaledVector(direction, 3);
+        return { x: position.x, y: Math.max(position.y, 0.5), z: position.z };
+    },
+
+    _registerWorkspacePlacementUndo(file, position, initialEntity) {
+        const ui = this.grid.modules.get('core.ui')?.api;
+        if (!initialEntity?.id || typeof ui?.registerUndo !== 'function') return false;
+        let entityId = initialEntity.id;
+        ui.registerUndo({
+            label: `place ${file.name}`,
+            undo: () => {
+                if (!entityId) return;
+                this.grid.modules.get('core.entities')?.api?.remove?.(entityId);
+                entityId = null;
+            },
+            redo: async () => {
+                const next = await this.grid.modules.get('core.files')?.api
+                    ?.spawnFileEntity?.(file, position);
+                entityId = next?.id || null;
+            }
+        });
+        return true;
+    },
+
+    async _placeWorkspaceFile(path, position = null, { requireCached = false } = {}) {
+        const safePath = safeWorkspacePath(path);
+        const cached = safePath && this.workspaceFileCache.get(safePath);
+        if (requireCached && !cached?.file) {
+            this._notify('Select the file to finish loading it before dragging into space');
+            return null;
+        }
+        const preview = cached || await this._selectWorkspaceFile(safePath);
+        if (!preview?.file) return null;
+        const files = this.grid.modules.get('core.files')?.api;
+        if (typeof files?.spawnFileEntity !== 'function') {
+            this._notify('Grid file placement is unavailable');
+            return null;
+        }
+        const placement = position || this._workspacePlacementPosition();
+        const entity = await files.spawnFileEntity(preview.file, placement);
+        if (!entity) {
+            this._notify(`Could not place ${preview.file.name}`);
+            return null;
+        }
+        this._registerWorkspacePlacementUndo(preview.file, placement, entity);
+        this._notify(`Placed ${preview.file.name} in the space`);
+        return entity;
+    },
+
+    _contextDelay(ms) {
+        return new Promise((resolve, reject) => {
+            const signal = this.ctx.signal;
+            if (signal.aborted) {
+                reject(new Error('AI Dev unloaded while downloading the module source'));
+                return;
+            }
+            let settled = false;
+            let timer = 0;
+            const finish = (error = null) => {
+                if (settled) return;
+                settled = true;
+                this.ctx.clearTimer(timer);
+                signal.removeEventListener('abort', onAbort);
+                if (error) reject(error);
+                else resolve();
+            };
+            const onAbort = () => finish(
+                new Error('AI Dev unloaded while downloading the module source')
+            );
+            signal.addEventListener('abort', onAbort, { once: true });
+            timer = this.ctx.setTimeout(() => finish(), ms);
+        });
+    },
+
+    async _ensureSharedArtifactBlob(artifact, timeoutMs = 30_000) {
+        if (!artifact || !/^[a-f0-9]{64}$/.test(artifact.hash || '')) {
+            throw new Error('The shared module artifact has an invalid SHA-256 hash');
+        }
+        const currentFiles = () => this.grid.modules.get('core.files')?.api;
+        let blob = await currentFiles()?.ensureBlob?.(null, artifact);
+        if (blob) return blob;
+
+        const transferFileId = artifact.fileId || `module-artifact-${artifact.hash}`;
+        const transfer = await currentFiles()?.requestTransfer?.(
+            transferFileId,
+            artifact.owner || null,
+            { manifest: artifact, userInitiated: true }
+        );
+        if (!transfer?.ok) {
+            throw new Error(`The module source could not be requested (${transfer?.reason || 'unavailable'})`);
+        }
+
+        const startedAt = Date.now();
+        while (!this.ctx.signal.aborted && Date.now() - startedAt < timeoutMs) {
+            if (await currentFiles()?.hasBlobFor?.(artifact.hash)) {
+                blob = await currentFiles()?.ensureBlob?.(null, artifact);
+                if (blob) return blob;
+            }
+            await this._contextDelay(100);
+        }
+        if (this.ctx.signal.aborted) {
+            throw new Error('AI Dev unloaded while downloading the module source');
+        }
+        throw new Error('Downloading the shared module source timed out');
+    },
+
+    async reviewSharedModule(entityId) {
+        this.open();
+        for (const view of this.views) this._setViewTab(view, 'workspace');
+        try {
+            const entity = this.grid.modules.get('core.entities')?.api?.get?.(entityId);
+            const artifact = entity?.data?.artifact;
+            const integrity = entity?.data?.integrity;
+            if (entity?.type !== 'core:module' || !artifact?.hash || !integrity) {
+                throw new Error('This chip does not contain a reviewable shared artifact');
+            }
+            const blob = await this._ensureSharedArtifactBlob(artifact);
+            if (blob.size > MAX_REVIEW_SOURCE_BYTES) {
+                throw new Error('Shared module exceeds the 1 MiB review limit');
+            }
+            const source = await blob.text();
+            const name = workspaceFileName(
+                artifact.name || `${entity.data.moduleId || 'shared-module'}.js`
+            );
+            this.workspaceSelectedPath = null;
+            this.workspacePreview = {
+                record: {
+                    path: `shared/${name}`,
+                    name,
+                    size: blob.size,
+                    mimeType: artifact.mimeType || 'text/javascript',
+                    modifiedAt: artifact.lastModified || 0
+                },
+                file: new File([blob], name, {
+                    type: artifact.mimeType || 'text/javascript',
+                    lastModified: artifact.lastModified || Date.now()
+                }),
+                text: source,
+                previewTruncated: false,
+                integrity
+            };
+            this.review = {
+                origin: 'shared-chip',
+                entityId,
+                name,
+                source,
+                integrity,
+                moduleId: parseReviewedManifestId(source),
+                testOk: false,
+                testOutput: 'Hash and syntax have not been verified yet',
+                checking: false,
+                applying: false
+            };
+            this._renderAll();
+            this._notify('Shared source downloaded for review; it has not been executed');
+            return this.review;
+        } catch (error) {
+            this._notify(error.message);
+            return null;
+        }
+    },
+
     async _ensureEmbodiment() {
         if (this.disposed) return null;
         const spaces = this.grid.modules.get('core.spaces')?.api;
@@ -1756,6 +2559,163 @@ const aiDev = {
 
     _renderAll() {
         for (const view of this.views) this._renderView(view);
+    },
+
+    _renderWorkspace(view, connected) {
+        this._setViewTab(view, view.activeTab);
+        setButtonEnabled(view.refreshWorkspace, connected && !this.workspaceRefreshing);
+        const count = this.workspaceFiles.length;
+        view.workspaceStatus.textContent = this.workspaceRefreshing
+            ? 'Refreshing…'
+            : `${count} file${count === 1 ? '' : 's'}` +
+                (this.workspaceFilesTruncated ? ' · bounded list truncated' : '') +
+                ' · select a file to cache it for drag';
+
+        view.workspaceList.replaceChildren();
+        if (!count && !this.workspaceRefreshing) {
+            const empty = makeElement(
+                'div',
+                '',
+                'padding:20px 10px;color:#7f899f;text-align:center;font-size:11px;'
+            );
+            empty.textContent = connected
+                ? 'No workspace files are available.'
+                : 'Connect AI Dev to browse its private workspace.';
+            view.workspaceList.append(empty);
+        }
+        for (const file of this.workspaceFiles) {
+            const selected = file.path === this.workspaceSelectedPath;
+            const cached = this.workspaceFileCache.get(file.path);
+            const row = makeElement(
+                'div',
+                '',
+                `display:flex;align-items:center;gap:7px;padding:7px 8px;margin-bottom:3px;` +
+                `border:1px solid ${selected ? '#4d719f' : '#2b3140'};border-radius:6px;` +
+                `background:${selected ? '#1c2b42' : '#171b27'};cursor:pointer;`
+            );
+            row.setAttribute('role', 'option');
+            row.setAttribute('aria-selected', selected ? 'true' : 'false');
+            row.tabIndex = 0;
+            row.draggable = !!cached?.file;
+            row.title = cached?.file
+                ? `${file.path}\nDrag into the space to create a Grid file entity`
+                : `${file.path}\nSelect this file to load it before dragging`;
+            const identity = makeElement('div', '', 'min-width:0;flex:1;');
+            const name = makeElement(
+                'div',
+                '',
+                'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#dce5f5;'
+            );
+            name.textContent = file.name;
+            const metadata = makeElement(
+                'div',
+                '',
+                'overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#768198;font-size:9px;'
+            );
+            const categoryLabel = file.category === 'import'
+                ? 'Imported'
+                : file.category === 'reference'
+                    ? 'Reference'
+                    : file.path !== file.name
+                        ? file.path
+                        : '';
+            metadata.textContent = [
+                categoryLabel,
+                formatBytes(file.size),
+                cached?.file ? 'ready to drag' : ''
+            ].filter(Boolean).join(' · ');
+            identity.append(name, metadata);
+            row.append(identity);
+            const select = () => void this._selectWorkspaceFile(file.path);
+            row.onclick = select;
+            row.onkeydown = (event) => {
+                if (event.key !== 'Enter' && event.key !== ' ') return;
+                event.preventDefault();
+                select();
+            };
+            row.ondragstart = (event) => {
+                const ready = this.workspaceFileCache.get(file.path);
+                if (!ready?.file || !event.dataTransfer) {
+                    event.preventDefault();
+                    this._notify('Select the file and wait for its preview before dragging');
+                    return;
+                }
+                event.dataTransfer.setData(
+                    AI_DEV_WORKSPACE_FILE_MIME,
+                    JSON.stringify({ path: file.path })
+                );
+                event.dataTransfer.effectAllowed = 'copy';
+            };
+            view.workspaceList.append(row);
+        }
+
+        const preview = this.workspacePreview;
+        if (preview?.loading) {
+            view.workspacePreviewName.textContent = preview.record.name;
+            view.workspacePreviewMeta.textContent = 'Loading bounded preview…';
+            view.workspacePreview.textContent = 'Loading…';
+        } else if (preview?.error) {
+            view.workspacePreviewName.textContent = preview.record?.name || 'Workspace file';
+            view.workspacePreviewMeta.textContent = preview.record?.path || '';
+            view.workspacePreview.textContent = preview.error;
+        } else if (preview?.record) {
+            view.workspacePreviewName.textContent = preview.record.name;
+            const previewLocation = preview.record.category === 'import'
+                ? 'Imported file'
+                : preview.record.category === 'reference'
+                    ? 'Reference'
+                    : preview.record.path;
+            view.workspacePreviewMeta.textContent = [
+                previewLocation,
+                formatBytes(preview.file?.size ?? preview.record.size),
+                preview.record.mimeType || ''
+            ].filter(Boolean).join(' · ');
+            view.workspacePreview.textContent = preview.text !== null
+                ? `${preview.text}${preview.previewTruncated ? '\n\n… preview truncated' : ''}`
+                : 'Binary preview is not rendered. Download, drag, or place the exact file bytes.';
+        } else {
+            view.workspacePreviewName.textContent = 'Select a file';
+            view.workspacePreviewMeta.textContent = 'Files are read only when selected.';
+            view.workspacePreview.textContent = 'Select a workspace file to preview it.';
+        }
+
+        const review = this.review;
+        view.reviewMeta.textContent = review
+            ? [
+                `Reviewed: ${review.name || review.path || 'shared source'}`,
+                review.moduleId || 'missing exported manifest id',
+                shortIntegrity(review.integrity) || 'integrity pending',
+                review.checking
+                    ? 'checking syntax…'
+                    : review.testOk
+                        ? 'syntax valid'
+                        : review.testOutput || 'not tested'
+            ].join(' · ')
+            : 'No module source is under review.';
+
+        const selectedRecord = this.workspaceFiles.find(
+            (file) => file.path === this.workspaceSelectedPath
+        );
+        const selectedReady = !!(
+            selectedRecord && this.workspaceFileCache.get(selectedRecord.path)?.file
+        );
+        const reviewable = selectedReady && isJavaScriptWorkspaceFile(selectedRecord)
+            && selectedRecord.size <= MAX_REVIEW_SOURCE_BYTES;
+        setButtonEnabled(view.reviewFile, reviewable && !review?.applying);
+        setButtonEnabled(
+            view.syntaxTest,
+            connected && !!review?.source && !review.checking && !review.applying
+        );
+        setButtonEnabled(
+            view.loadSession,
+            !!review?.source && review.testOk && !!review.moduleId && !review.applying
+        );
+        setButtonEnabled(
+            view.installReview,
+            !!review?.source && review.testOk && !!review.moduleId && !review.applying
+        );
+        setButtonEnabled(view.downloadWorkspace, selectedReady);
+        setButtonEnabled(view.placeWorkspace, selectedReady);
     },
 
     _renderView(view) {
@@ -1871,6 +2831,7 @@ const aiDev = {
         view.attachmentTray.style.display = view.attachments.length || view.uploadingFiles
             ? 'flex'
             : 'none';
+        this._renderWorkspace(view, connected);
 
         const nearBottom = view.transcript.scrollHeight - view.transcript.scrollTop - view.transcript.clientHeight < 90;
         view.transcript.replaceChildren();

@@ -1,5 +1,8 @@
 import { ModuleEntity } from './ModuleEntity.js';
-import { ESSENTIAL_MODULES } from '../../../core/ModuleManager.js';
+import {
+    ESSENTIAL_MODULES,
+    computeCodeIntegrity
+} from '../../../core/ModuleManager.js';
 import {
     AVATAR_DISC_STYLES,
     normalizeAvatarDisc
@@ -22,6 +25,710 @@ import {
 } from '../scene/index.js';
 
 export const MODULE_MIME = 'application/x-grid-module';
+export const GRID_MODULE_DESCRIPTOR_FORMAT = 'grid-module';
+export const GRID_MODULE_DESCRIPTOR_VERSION = 1;
+
+const MAX_MODULE_SOURCE_BYTES = 1024 * 1024;
+const MAX_MODULE_DESCRIPTOR_BYTES = 3 * 1024 * 1024;
+const MAX_MODULE_DROP_ENTRIES = 256;
+const MAX_MODULE_DROP_DEPTH = 8;
+const MAX_MODULE_DROP_PATH_LENGTH = 512;
+const MAX_ADDON_MANIFEST_BYTES = 64 * 1024;
+const VALID_INTEGRITY = /^sha256-[a-f0-9]{64}$/;
+
+function sourceBytes(text) {
+    return new TextEncoder().encode(text).byteLength;
+}
+
+function responseContentLength(response) {
+    const value = response?.headers?.get?.('content-length');
+    if (typeof value !== 'string' || !/^\s*\d+\s*$/.test(value)) return null;
+    try {
+        return BigInt(value.trim());
+    } catch {
+        return null;
+    }
+}
+
+function responseByteChunk(value) {
+    if (value instanceof Uint8Array) return value;
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (ArrayBuffer.isView(value)) {
+        return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    }
+    throw new Error('Module source response returned a non-byte stream');
+}
+
+async function readBoundedResponseText(response, maximum, tooLargeMessage) {
+    const body = response?.body;
+    const declaredLength = responseContentLength(response);
+    if (declaredLength !== null && declaredLength > BigInt(maximum)) {
+        try {
+            await body?.cancel?.('Module source exceeds the export limit');
+        } catch {
+            // The size error below is authoritative; cancellation is best-effort.
+        }
+        throw new Error(tooLargeMessage);
+    }
+
+    let reader = body?.getReader?.();
+    let release = () => reader?.releaseLock?.();
+    if (!reader && typeof body?.[Symbol.asyncIterator] === 'function') {
+        const iterator = body[Symbol.asyncIterator]();
+        reader = {
+            read: () => iterator.next(),
+            cancel: () => iterator.return?.()
+        };
+        release = () => {};
+    }
+    if (!reader || typeof reader.read !== 'function') {
+        throw new Error(
+            'Current module source cannot be safely exported because bounded response streaming is unavailable'
+        );
+    }
+
+    let cancelled = false;
+    const cancel = async () => {
+        if (cancelled) return;
+        cancelled = true;
+        try {
+            await reader.cancel?.('Module source exceeds the export limit');
+        } catch {
+            // Preserve the original size/read error.
+        }
+    };
+    const chunks = [];
+    let total = 0;
+    try {
+        while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            const chunk = responseByteChunk(value);
+            total += chunk.byteLength;
+            if (total > maximum) {
+                await cancel();
+                throw new Error(tooLargeMessage);
+            }
+            chunks.push(chunk);
+        }
+    } catch (error) {
+        await cancel();
+        throw error;
+    } finally {
+        release();
+    }
+
+    const bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        bytes.set(chunk, offset);
+        offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(bytes);
+}
+
+function assertExternalModuleId(id, label = 'Module id') {
+    if (typeof id !== 'string' || !id ||
+        id.length > 128 ||
+        !/^[A-Za-z0-9][A-Za-z0-9._:-]*$/.test(id)) {
+        throw new Error(`${label} must be a valid external module id`);
+    }
+    if (id.startsWith('core.')) {
+        throw new Error(`${label} cannot target a core module`);
+    }
+    return id;
+}
+
+// A deliberately small lexer for pre-install inspection. It does not execute
+// or transform source; it only recognizes identifiers, punctuation, and
+// quoted strings while skipping comments and template literals.
+function inspectModuleTokens(source) {
+    const tokens = [];
+    const isStart = (char) => /[A-Za-z_$]/.test(char);
+    const isPart = (char) => /[A-Za-z0-9_$]/.test(char);
+    let index = 0;
+    while (index < source.length) {
+        const char = source[index];
+        if (/\s/.test(char)) {
+            index++;
+            continue;
+        }
+        if (char === '/' && source[index + 1] === '/') {
+            index += 2;
+            while (index < source.length && source[index] !== '\n') index++;
+            continue;
+        }
+        if (char === '/' && source[index + 1] === '*') {
+            const end = source.indexOf('*/', index + 2);
+            if (end === -1) throw new Error('Module source contains an unterminated comment');
+            index = end + 2;
+            continue;
+        }
+        if (char === '/') {
+            const previous = tokens.at(-1);
+            const regexPrefix = !previous ||
+                (previous.type === 'punctuation' &&
+                    ['(', '[', '{', '=', ':', ',', ';', '!', '?', '+', '-', '*', '%', '&', '|', '^', '~', '<', '>']
+                        .includes(previous.value)) ||
+                (previous.type === 'identifier' &&
+                    ['return', 'throw', 'case', 'delete', 'void', 'typeof', 'instanceof', 'in', 'of', 'yield', 'await']
+                        .includes(previous.value));
+            if (regexPrefix) {
+                const start = index++;
+                let inCharacterClass = false;
+                let closed = false;
+                while (index < source.length) {
+                    const next = source[index++];
+                    if (next === '\\') {
+                        index++;
+                    } else if (next === '[') {
+                        inCharacterClass = true;
+                    } else if (next === ']' && inCharacterClass) {
+                        inCharacterClass = false;
+                    } else if (next === '/' && !inCharacterClass) {
+                        closed = true;
+                        break;
+                    } else if (next === '\n' || next === '\r') {
+                        break;
+                    }
+                }
+                if (!closed) throw new Error('Module source contains an unterminated regular expression');
+                while (/[A-Za-z]/.test(source[index] || '')) index++;
+                tokens.push({ type: 'regex', value: null, start, end: index });
+                continue;
+            }
+        }
+        if (char === '"' || char === "'") {
+            const quote = char;
+            const start = index++;
+            let value = '';
+            let closed = false;
+            while (index < source.length) {
+                const next = source[index++];
+                if (next === quote) {
+                    closed = true;
+                    break;
+                }
+                if (next === '\\') {
+                    if (index >= source.length) break;
+                    const escaped = source[index++];
+                    const simple = {
+                        n: '\n', r: '\r', t: '\t', b: '\b', f: '\f',
+                        v: '\v', 0: '\0'
+                    };
+                    value += Object.prototype.hasOwnProperty.call(simple, escaped)
+                        ? simple[escaped]
+                        : escaped;
+                } else {
+                    value += next;
+                }
+            }
+            if (!closed) throw new Error('Module source contains an unterminated string');
+            tokens.push({ type: 'string', value, start, end: index });
+            continue;
+        }
+        if (char === '`') {
+            const start = index++;
+            let closed = false;
+            while (index < source.length) {
+                const next = source[index++];
+                if (next === '\\') {
+                    index++;
+                } else if (next === '`') {
+                    closed = true;
+                    break;
+                }
+            }
+            if (!closed) throw new Error('Module source contains an unterminated template literal');
+            tokens.push({ type: 'template', value: null, start, end: index });
+            continue;
+        }
+        if (isStart(char)) {
+            const start = index++;
+            while (index < source.length && isPart(source[index])) index++;
+            tokens.push({
+                type: 'identifier',
+                value: source.slice(start, index),
+                start,
+                end: index
+            });
+            continue;
+        }
+        tokens.push({ type: 'punctuation', value: char, start: index, end: index + 1 });
+        index++;
+    }
+    return tokens;
+}
+
+/**
+ * Return the literal id from `export const manifest = { id: "…" }`.
+ * The conservative shape keeps a dropped file from choosing its install
+ * authority through executable getters, spreads, or computed properties.
+ */
+export function extractExternalManifestId(source) {
+    if (typeof source !== 'string') throw new TypeError('Module source must be a string');
+    const tokens = inspectModuleTokens(source);
+    for (let index = 0; index < tokens.length - 4; index++) {
+        if (tokens[index].value !== 'export' ||
+            !['const', 'let', 'var'].includes(tokens[index + 1]?.value) ||
+            tokens[index + 2]?.value !== 'manifest' ||
+            tokens[index + 3]?.value !== '=' ||
+            tokens[index + 4]?.value !== '{') {
+            continue;
+        }
+        let depth = 1;
+        for (let cursor = index + 5; cursor < tokens.length && depth > 0; cursor++) {
+            const token = tokens[cursor];
+            if (token.value === '{') {
+                depth++;
+                continue;
+            }
+            if (token.value === '}') {
+                depth--;
+                continue;
+            }
+            if (depth !== 1 || token.value !== 'id') continue;
+            if (tokens[cursor + 1]?.value !== ':' ||
+                tokens[cursor + 2]?.type !== 'string') {
+                throw new Error('Module manifest.id must be a literal string');
+            }
+            return assertExternalModuleId(
+                tokens[cursor + 2].value,
+                'Module manifest id'
+            );
+        }
+        throw new Error('Module manifest must declare a literal external id');
+    }
+    throw new Error(
+        'Module source must export a literal manifest with an external id'
+    );
+}
+
+/**
+ * Find the first module dependency syntax. Imported files cannot resolve from
+ * Grid's content-pinned blob URL, so native imports are rejected before review.
+ */
+export function findUnsupportedModuleImport(source) {
+    const tokens = inspectModuleTokens(source);
+    for (let index = 0; index < tokens.length; index++) {
+        const token = tokens[index];
+        const previous = tokens[index - 1];
+        if (token.value === 'import' && previous?.value !== '.') {
+            const next = tokens[index + 1];
+            if (next?.value === '.') continue; // import.meta is self-contained.
+            if (next?.value === '(') {
+                const specifier = tokens[index + 2]?.type === 'string'
+                    ? tokens[index + 2].value
+                    : null;
+                return { kind: 'dynamic-import', specifier };
+            }
+            if (next?.type === 'string') {
+                return { kind: 'import', specifier: next.value };
+            }
+            for (let cursor = index + 1; cursor < tokens.length; cursor++) {
+                if (tokens[cursor].value === ';') break;
+                if (tokens[cursor].value === 'from' &&
+                    tokens[cursor + 1]?.type === 'string') {
+                    return { kind: 'import', specifier: tokens[cursor + 1].value };
+                }
+            }
+            return { kind: 'import', specifier: null };
+        }
+        if (token.value === 'export' &&
+            ['*', '{'].includes(tokens[index + 1]?.value)) {
+            for (let cursor = index + 1; cursor < tokens.length; cursor++) {
+                if (tokens[cursor].value === ';') break;
+                if (tokens[cursor].value === 'from' &&
+                    tokens[cursor + 1]?.type === 'string') {
+                    return { kind: 're-export', specifier: tokens[cursor + 1].value };
+                }
+            }
+        }
+    }
+    return null;
+}
+
+export function parseGridModuleDescriptor(text) {
+    let descriptor;
+    try {
+        descriptor = JSON.parse(text);
+    } catch (error) {
+        throw new Error(`Invalid .grid-module.json: ${error.message}`);
+    }
+    if (!descriptor || typeof descriptor !== 'object' || Array.isArray(descriptor)) {
+        throw new Error('Invalid .grid-module.json: expected an object');
+    }
+    if (descriptor.format !== GRID_MODULE_DESCRIPTOR_FORMAT ||
+        descriptor.version !== GRID_MODULE_DESCRIPTOR_VERSION) {
+        throw new Error(
+            `Unsupported module descriptor (expected ${GRID_MODULE_DESCRIPTOR_FORMAT} v${GRID_MODULE_DESCRIPTOR_VERSION})`
+        );
+    }
+    assertExternalModuleId(descriptor.id, 'Descriptor id');
+    if (typeof descriptor.source !== 'string') {
+        throw new Error('Module descriptor must include source text');
+    }
+    if (descriptor.integrity !== undefined &&
+        !VALID_INTEGRITY.test(descriptor.integrity)) {
+        throw new Error('Module descriptor has an invalid SHA-256 integrity value');
+    }
+    return {
+        format: GRID_MODULE_DESCRIPTOR_FORMAT,
+        version: GRID_MODULE_DESCRIPTOR_VERSION,
+        id: descriptor.id,
+        source: descriptor.source,
+        ...(descriptor.integrity ? { integrity: descriptor.integrity } : {}),
+        ...(typeof descriptor.name === 'string' ? { name: descriptor.name } : {}),
+        ...(typeof descriptor.sourceUrl === 'string'
+            ? { sourceUrl: descriptor.sourceUrl }
+            : {})
+    };
+}
+
+export function createGridModuleDescriptor({
+    id, source, integrity, name = null, sourceUrl = null
+}) {
+    assertExternalModuleId(id, 'Descriptor id');
+    if (typeof source !== 'string') throw new TypeError('Module source must be a string');
+    if (!VALID_INTEGRITY.test(integrity || '')) {
+        throw new Error('A valid SHA-256 integrity value is required');
+    }
+    return {
+        format: GRID_MODULE_DESCRIPTOR_FORMAT,
+        version: GRID_MODULE_DESCRIPTOR_VERSION,
+        id,
+        ...(name ? { name } : {}),
+        source,
+        integrity,
+        ...(sourceUrl ? { sourceUrl } : {})
+    };
+}
+
+/**
+ * Snapshot the protected drag store synchronously. Chromium may invalidate
+ * DataTransferItem access as soon as the event handler yields.
+ */
+export function snapshotNativeModuleDrop(dataTransfer) {
+    const items = Array.from(dataTransfer?.items || [])
+        .filter((item) => item.kind === 'file')
+        .map((item) => ({
+            entry: item.webkitGetAsEntry?.() || null,
+            file: item.getAsFile?.() || null
+        }));
+    if (!items.length) {
+        const files = Array.from(dataTransfer?.files || []);
+        return { kind: 'files', files };
+    }
+    return { kind: 'entries', items };
+}
+
+function fileFromEntry(entry) {
+    return new Promise((resolve, reject) => {
+        entry.file(resolve, (error) =>
+            reject(error || new Error(`Could not read '${entry.name}'`)));
+    });
+}
+
+async function directoryEntries(entry) {
+    const reader = entry.createReader();
+    const entries = [];
+    while (true) {
+        const batch = await new Promise((resolve, reject) => {
+            reader.readEntries(resolve, (error) =>
+                reject(error || new Error(`Could not read folder '${entry.name}'`)));
+        });
+        if (!batch?.length) break;
+        entries.push(...batch);
+        if (entries.length > MAX_MODULE_DROP_ENTRIES) {
+            throw new Error(
+                `Module folder contains too many entries (maximum ${MAX_MODULE_DROP_ENTRIES})`
+            );
+        }
+    }
+    return entries;
+}
+
+function assertDropPath(path, depth) {
+    if (depth > MAX_MODULE_DROP_DEPTH) {
+        throw new Error(
+            `Module folder is nested too deeply (maximum ${MAX_MODULE_DROP_DEPTH} levels)`
+        );
+    }
+    if (path.length > MAX_MODULE_DROP_PATH_LENGTH) {
+        throw new Error(
+            `Module folder contains a path longer than ${MAX_MODULE_DROP_PATH_LENGTH} characters`
+        );
+    }
+}
+
+async function collectEntryFiles(entry, path, depth, state) {
+    assertDropPath(path, depth);
+    state.count++;
+    if (state.count > MAX_MODULE_DROP_ENTRIES) {
+        throw new Error(
+            `Module folder contains too many entries (maximum ${MAX_MODULE_DROP_ENTRIES})`
+        );
+    }
+    if (entry.isFile) {
+        state.files.push({ path, file: await fileFromEntry(entry) });
+        return;
+    }
+    if (!entry.isDirectory) {
+        throw new Error(`Unsupported dropped entry '${path}'`);
+    }
+    for (const child of await directoryEntries(entry)) {
+        await collectEntryFiles(
+            child,
+            `${path}/${child.name}`,
+            depth + 1,
+            state
+        );
+    }
+}
+
+async function collectModuleDropFiles(snapshot) {
+    if (snapshot?.kind === 'files') {
+        const files = Array.from(snapshot.files || []);
+        if (!files.length) throw new Error('No module file or folder was provided');
+        const records = files.map((file) => ({
+            path: file.webkitRelativePath || file.name,
+            file
+        }));
+        if (records.length > MAX_MODULE_DROP_ENTRIES) {
+            throw new Error(
+                `Module folder contains too many files (maximum ${MAX_MODULE_DROP_ENTRIES})`
+            );
+        }
+        for (const record of records) {
+            const depth = record.path.split('/').filter(Boolean).length - 1;
+            assertDropPath(record.path, depth);
+        }
+        const folderSelection = records.some((record) => record.path.includes('/'));
+        if (!folderSelection && records.length !== 1) {
+            throw new Error('Import one module file or one module folder at a time');
+        }
+        if (folderSelection) {
+            const roots = new Set(records.map((record) => record.path.split('/')[0]));
+            if (roots.size !== 1) {
+                throw new Error('Import one module folder at a time');
+            }
+        }
+        return {
+            kind: folderSelection ? 'folder' : 'file',
+            rootName: folderSelection
+                ? records[0].path.split('/')[0]
+                : records[0].file.name,
+            files: records
+        };
+    }
+
+    const items = Array.from(snapshot?.items || []);
+    if (items.length !== 1) {
+        throw new Error('Drop one module file or one module folder at a time');
+    }
+    const item = items[0];
+    if (!item.entry) {
+        if (!item.file) throw new Error('The dropped item could not be read');
+        return {
+            kind: 'file',
+            rootName: item.file.name,
+            files: [{ path: item.file.name, file: item.file }]
+        };
+    }
+    const state = { count: 0, files: [] };
+    await collectEntryFiles(item.entry, item.entry.name, 0, state);
+    if (!state.files.length) throw new Error('The dropped module folder is empty');
+    return {
+        kind: item.entry.isDirectory ? 'folder' : 'file',
+        rootName: item.entry.name,
+        files: state.files
+    };
+}
+
+function relativeDropPath(path, rootName, isFolder) {
+    if (!isFolder) return path;
+    const prefix = `${rootName}/`;
+    return path.startsWith(prefix) ? path.slice(prefix.length) : path;
+}
+
+function normalizeAddonEntry(entry) {
+    if (typeof entry !== 'string' || !/\.m?js$/i.test(entry)) {
+        throw new Error('addon.json client.entry must point to one .js or .mjs file');
+    }
+    const normalized = entry.replaceAll('\\', '/').replace(/^\.\//, '');
+    const segments = normalized.split('/');
+    if (!normalized || normalized.startsWith('/') ||
+        segments.some((segment) => !segment || segment === '.' || segment === '..')) {
+        throw new Error('addon.json client.entry must stay inside the dropped folder');
+    }
+    return normalized;
+}
+
+async function readImportFile(file, label, maximum = MAX_MODULE_SOURCE_BYTES) {
+    if (Number.isFinite(file?.size) && file.size > maximum) {
+        throw new Error(`${label} is too large (maximum ${Math.round(maximum / 1024)} KiB)`);
+    }
+    if (typeof file?.text !== 'function') {
+        throw new Error(`${label} cannot be read as text`);
+    }
+    const text = await file.text();
+    if (sourceBytes(text) > maximum) {
+        throw new Error(`${label} is too large (maximum ${Math.round(maximum / 1024)} KiB)`);
+    }
+    return text;
+}
+
+async function candidateFromModuleDrop(snapshot) {
+    const collected = await collectModuleDropFiles(snapshot);
+    const isFolder = collected.kind === 'folder';
+    const records = collected.files.map((record) => ({
+        ...record,
+        relativePath: relativeDropPath(record.path, collected.rootName, isFolder)
+    }));
+    const byPath = new Map(records.map((record) => [record.relativePath, record]));
+
+    let sourceRecord;
+    let expectedId = null;
+    let expectedIntegrity = null;
+    let displayName = null;
+    let origin;
+    let note = null;
+    let allowDeclaredIdWithoutManifest = false;
+
+    if (!isFolder) {
+        const record = records[0];
+        const lowerName = record.file.name.toLowerCase();
+        if (lowerName.endsWith('.grid-module.json')) {
+            const descriptor = parseGridModuleDescriptor(
+                await readImportFile(
+                    record.file,
+                    record.file.name,
+                    MAX_MODULE_DESCRIPTOR_BYTES
+                )
+            );
+            sourceRecord = {
+                file: {
+                    name: `${descriptor.id}.js`,
+                    size: sourceBytes(descriptor.source),
+                    text: async () => descriptor.source
+                },
+                relativePath: `${descriptor.id}.js`
+            };
+            expectedId = descriptor.id;
+            expectedIntegrity = descriptor.integrity || null;
+            displayName = descriptor.name || null;
+            origin = record.file.name;
+            allowDeclaredIdWithoutManifest = true;
+        } else if (/\.m?js$/i.test(record.file.name)) {
+            sourceRecord = record;
+            origin = record.file.name;
+        } else {
+            throw new Error(
+                'Import a .js/.mjs module, a .grid-module.json descriptor, or a module folder'
+            );
+        }
+    } else {
+        const addonRecord = byPath.get('addon.json');
+        if (addonRecord) {
+            const addonText = await readImportFile(
+                addonRecord.file,
+                'addon.json',
+                MAX_ADDON_MANIFEST_BYTES
+            );
+            let addon;
+            try {
+                addon = JSON.parse(addonText);
+            } catch (error) {
+                throw new Error(`Invalid addon.json: ${error.message}`);
+            }
+            if (!addon || typeof addon !== 'object' || Array.isArray(addon)) {
+                throw new Error('Invalid addon.json: expected an object');
+            }
+            expectedId = assertExternalModuleId(addon.id, 'addon.json id');
+            allowDeclaredIdWithoutManifest = true;
+            displayName = typeof addon.name === 'string' ? addon.name : null;
+            const clientEntry = normalizeAddonEntry(addon.client?.entry);
+            sourceRecord = byPath.get(clientEntry);
+            if (!sourceRecord) {
+                throw new Error(
+                    `addon.json client.entry '${clientEntry}' was not found in the dropped folder`
+                );
+            }
+            origin = `${collected.rootName}/${clientEntry}`;
+            if (addon.server) {
+                note =
+                    'This import installs only addon.json’s client entry. Server-side addon files are not installed from the Cyberdeck.';
+            }
+        } else {
+            const recognized = ['module.js', 'module.mjs', 'index.js', 'index.mjs']
+                .filter((path) => byPath.has(path));
+            if (recognized.length > 1) {
+                throw new Error(
+                    `Module folder is ambiguous: found multiple entry files (${recognized.join(', ')})`
+                );
+            }
+            if (!recognized.length) {
+                throw new Error(
+                    'Module folder needs module.js, module.mjs, index.js, index.mjs, or addon.json with client.entry'
+                );
+            }
+            sourceRecord = byPath.get(recognized[0]);
+            origin = `${collected.rootName}/${recognized[0]}`;
+        }
+    }
+
+    const source = await readImportFile(
+        sourceRecord.file,
+        sourceRecord.relativePath || sourceRecord.file.name
+    );
+    const unsupportedImport = findUnsupportedModuleImport(source);
+    if (unsupportedImport) {
+        const specifier = unsupportedImport.specifier
+            ? ` '${unsupportedImport.specifier}'`
+            : '';
+        const relative = unsupportedImport.specifier?.startsWith('.') ? ' relative' : '';
+        const importWarning =
+            `The selected entry appears to use${relative} imports${specifier}. ` +
+            'Grid persists only this reviewed file, so bundle dependencies first; ' +
+            'installing this single entry may fail or leave later dynamic imports unavailable.';
+        note = [note, importWarning].filter(Boolean).join(' ');
+    }
+    let moduleId;
+    try {
+        moduleId = extractExternalManifestId(source);
+    } catch (error) {
+        const mayUseDeclaredId = [
+            'Module source must export',
+            'Module manifest must declare',
+            'Module manifest.id must be'
+        ].some((prefix) => error.message.startsWith(prefix));
+        if (allowDeclaredIdWithoutManifest && expectedId && mayUseDeclaredId) {
+            moduleId = expectedId;
+        } else {
+            throw error;
+        }
+    }
+    if (expectedId && expectedId !== moduleId) {
+        throw new Error(
+            `Reviewed manifest id '${moduleId}' does not match declared id '${expectedId}'`
+        );
+    }
+    const integrity = await computeCodeIntegrity(source);
+    if (expectedIntegrity && integrity !== expectedIntegrity) {
+        throw new Error(
+            `Module descriptor integrity mismatch (expected ${expectedIntegrity}, got ${integrity})`
+        );
+    }
+    return {
+        moduleId,
+        source,
+        integrity,
+        name: displayName,
+        origin,
+        note,
+        importWarning: unsupportedImport ? true : false
+    };
+}
 
 /**
  * CyberdeckWindow - your deck (C key, rebindable as 'toggleCyberdeck').
@@ -79,6 +786,10 @@ export class CyberdeckWindow {
         this._modDrag = null;
         this._refreshDeferred = false; // refresh requested mid-drag
         this._focusHandle = null; // { id, root }: restore keyboard focus after reorder
+        // A native file/folder drop is inert until this exact source snapshot
+        // is shown in review and the user explicitly installs it.
+        this._moduleReview = null;
+        this._moduleImportBusy = false;
     }
 
     init() {
@@ -1472,15 +2183,26 @@ export class CyberdeckWindow {
         const rows = loaded.map(({ id, state, manifest }) => {
             const entry = installedById.get(id);
             const details = describeInstalled(entry);
+            const runtimeArtifact = manifest?.artifact &&
+                typeof manifest.artifact === 'object'
+                ? manifest.artifact
+                : null;
+            const integrity = details.integrity || manifest?.integrity || null;
             return {
                 id,
                 state,
                 manifest,
                 isCore: manifest?.type === 'core',
                 ...details,
+                integrity,
+                artifact: details.artifact || runtimeArtifact,
                 source: manifest?.source && manifest.source !== 'inline'
                     ? manifest.source
-                    : details.source,
+                    : details.source || (
+                        manifest?.sourceType === 'code' && integrity
+                            ? `pinned:${integrity}`
+                            : null
+                    ),
                 installed: !!entry,
                 orderIndex: orderIndex.has(id) ? orderIndex.get(id) : null,
                 disabledPersistent: disabledIds.has(id)
@@ -1496,6 +2218,250 @@ export class CyberdeckWindow {
             });
         }
         return rows;
+    }
+
+    async _stageNativeModuleImport(snapshot) {
+        if (this._moduleImportBusy) {
+            this._notify('A module import is already being inspected');
+            return null;
+        }
+        this._moduleImportBusy = true;
+        try {
+            const candidate = await candidateFromModuleDrop(snapshot);
+            this._moduleReview = Object.freeze(candidate);
+            this._notify(
+                `${candidate.moduleId} is ready for review — no code has run`,
+                3500
+            );
+            return candidate;
+        } catch (error) {
+            this._notify(`Module import rejected: ${error.message}`, 5000);
+            return null;
+        } finally {
+            this._moduleImportBusy = false;
+            this._refreshAll();
+        }
+    }
+
+    async _storeImportedModuleArtifact(candidate) {
+        const files = this.grid.modules.get('core.files')?.api;
+        if (typeof files?.storeFile !== 'function') {
+            throw new Error('File storage is unavailable; the module cannot be made portable');
+        }
+        const name = this._moduleExportFilename(candidate.moduleId, '.js');
+        const file = new File([candidate.source], name, {
+            type: 'text/javascript',
+            lastModified: Date.now()
+        });
+        const stored = await files.storeFile(file);
+        if (!stored?.hash) {
+            throw new Error('Could not store the reviewed source as a portable artifact');
+        }
+        if (`sha256-${stored.hash}` !== candidate.integrity) {
+            throw new Error('Stored module bytes do not match the reviewed hash');
+        }
+        return {
+            ...stored,
+            fileId: `module-artifact-${stored.hash}`,
+            integrity: candidate.integrity,
+            origin: candidate.origin
+        };
+    }
+
+    _renderModuleImportControls(pane) {
+        const importBox = document.createElement('section');
+        importBox.className = 'cyb-mod-import';
+        importBox.setAttribute('aria-label', 'Import a module file or folder');
+
+        const dropZone = document.createElement('div');
+        dropZone.className = 'cyb-mod-import-zone';
+        dropZone.tabIndex = 0;
+        dropZone.setAttribute('role', 'button');
+        dropZone.setAttribute('aria-label',
+            'Drop a self-contained Grid module file or folder');
+
+        const title = document.createElement('strong');
+        title.textContent = 'Drop a module file or folder';
+        const detail = document.createElement('span');
+        detail.textContent =
+            '.js/.mjs · folder with module.js, index.js, or addon.json · .grid-module.json';
+        const safety = document.createElement('span');
+        safety.className = 'cyb-mod-import-safety';
+        safety.textContent = 'Dropping only opens review. Nothing runs until you choose Install.';
+        dropZone.append(title, detail, safety);
+
+        const fileInput = document.createElement('input');
+        fileInput.type = 'file';
+        fileInput.accept = '.js,.mjs,.grid-module.json,application/json,text/javascript';
+        fileInput.className = 'cyb-mod-import-input';
+        fileInput.hidden = true;
+
+        const folderInput = document.createElement('input');
+        folderInput.type = 'file';
+        folderInput.className = 'cyb-mod-import-input';
+        folderInput.hidden = true;
+        folderInput.setAttribute('webkitdirectory', '');
+        folderInput.setAttribute('directory', '');
+
+        const controls = document.createElement('div');
+        controls.className = 'cyb-mod-import-buttons';
+        const fileButton = document.createElement('button');
+        fileButton.type = 'button';
+        fileButton.className = 'cyb-btn';
+        fileButton.textContent = 'Import file…';
+        fileButton.title = 'Choose a .js/.mjs module or .grid-module.json descriptor';
+        fileButton.onclick = () => fileInput.click();
+
+        const folderButton = document.createElement('button');
+        folderButton.type = 'button';
+        folderButton.className = 'cyb-btn';
+        folderButton.textContent = 'Import folder…';
+        folderButton.title = 'Choose a folder with one self-contained Grid module entry';
+        folderButton.onclick = () => folderInput.click();
+        controls.append(fileButton, folderButton);
+
+        const stageInput = (input) => {
+            const files = Array.from(input.files || []);
+            input.value = '';
+            if (!files.length) return;
+            void this._stageNativeModuleImport({ kind: 'files', files });
+        };
+        fileInput.addEventListener('change', () => stageInput(fileInput));
+        folderInput.addEventListener('change', () => stageInput(folderInput));
+
+        const isNativeFileDrag = (event) =>
+            Array.from(event.dataTransfer?.types || []).includes('Files');
+        for (const type of ['dragenter', 'dragover']) {
+            dropZone.addEventListener(type, (event) => {
+                if (!isNativeFileDrag(event)) return;
+                event.preventDefault();
+                event.stopPropagation();
+                event.dataTransfer.dropEffect = 'copy';
+                dropZone.classList.add('cyb-mod-import-hover');
+            });
+        }
+        dropZone.addEventListener('dragleave', (event) => {
+            if (event.relatedTarget && dropZone.contains(event.relatedTarget)) return;
+            dropZone.classList.remove('cyb-mod-import-hover');
+        });
+        dropZone.addEventListener('drop', (event) => {
+            if (!isNativeFileDrag(event)) return;
+            // Keep this call synchronous and before any promise is created:
+            // Chromium protects DataTransferItem entries after this dispatch.
+            const snapshot = snapshotNativeModuleDrop(event.dataTransfer);
+            event.preventDefault();
+            event.stopPropagation();
+            dropZone.classList.remove('cyb-mod-import-hover');
+            void this._stageNativeModuleImport(snapshot);
+        });
+        dropZone.addEventListener('keydown', (event) => {
+            if (!['Enter', ' '].includes(event.key)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            fileInput.click();
+        });
+
+        importBox.append(dropZone, controls, fileInput, folderInput);
+        pane.appendChild(importBox);
+    }
+
+    _renderModuleReview(pane) {
+        const candidate = this._moduleReview;
+        if (!candidate) return;
+
+        const review = document.createElement('section');
+        review.className = 'cyb-mod-review';
+        review.setAttribute('aria-label', `Review module ${candidate.moduleId}`);
+
+        const heading = document.createElement('div');
+        heading.className = 'cyb-mod-review-heading';
+        heading.textContent = 'Review module before install';
+
+        const metadata = document.createElement('dl');
+        metadata.className = 'cyb-mod-review-meta';
+        const addMetadata = (label, value) => {
+            const term = document.createElement('dt');
+            term.textContent = label;
+            const detail = document.createElement('dd');
+            detail.textContent = value;
+            metadata.append(term, detail);
+        };
+        addMetadata('External id', candidate.moduleId);
+        addMetadata('Source', candidate.origin);
+        addMetadata('SHA-256', candidate.integrity);
+
+        if (candidate.note) {
+            const note = document.createElement('div');
+            note.className = 'cyb-mod-review-note';
+            note.textContent = candidate.note;
+            review.append(heading, metadata, note);
+        } else {
+            review.append(heading, metadata);
+        }
+
+        const warning = document.createElement('div');
+        warning.className = 'cyb-mod-review-warning';
+        warning.textContent =
+            'Installing executes this JavaScript with Grid renderer/module authority. Review the exact bytes below. The file/folder drop itself has not run any code.';
+        review.appendChild(warning);
+
+        const source = document.createElement('pre');
+        source.className = 'cyb-mod-review-source';
+        source.textContent = candidate.source;
+        source.tabIndex = 0;
+        review.appendChild(source);
+
+        const actions = document.createElement('div');
+        actions.className = 'cyb-mod-review-actions';
+        const cancel = document.createElement('button');
+        cancel.type = 'button';
+        cancel.className = 'cyb-btn';
+        cancel.textContent = 'Cancel';
+        cancel.onclick = () => {
+            if (this._moduleImportBusy) return;
+            this._moduleReview = null;
+            this._refreshAll();
+        };
+
+        const install = document.createElement('button');
+        install.type = 'button';
+        install.className = 'cyb-btn cyb-mod-review-install';
+        install.textContent = `Install ${candidate.moduleId}`;
+        install.title = 'Evaluate and persist the exact reviewed source';
+        install.onclick = async () => {
+            if (this._moduleImportBusy || this._moduleReview !== candidate) return;
+            this._moduleImportBusy = true;
+            install.disabled = true;
+            cancel.disabled = true;
+            try {
+                const integrity = await computeCodeIntegrity(candidate.source);
+                if (integrity !== candidate.integrity) {
+                    throw new Error('Reviewed module bytes changed before installation');
+                }
+                const artifact = await this._storeImportedModuleArtifact(candidate);
+                const module = await this.grid.modules.installFromCode(
+                    candidate.source,
+                    {
+                        id: candidate.moduleId,
+                        integrity: candidate.integrity,
+                        artifact
+                    }
+                );
+                if (module === null) {
+                    throw new Error('Module load was vetoed');
+                }
+                if (this._moduleReview === candidate) this._moduleReview = null;
+                this._notify(`${candidate.moduleId} installed from reviewed source`, 3500);
+            } catch (error) {
+                this._notify(`Install failed: ${error.message}`, 5000);
+            } finally {
+                this._moduleImportBusy = false;
+                this._refreshAll();
+            }
+        };
+        actions.append(cancel, install);
+        review.appendChild(actions);
+        pane.appendChild(review);
     }
 
     _renderModulesPane(pane) {
@@ -1537,6 +2503,8 @@ export class CyberdeckWindow {
 
         bar.append(urlInput, installBtn);
         pane.appendChild(bar);
+        this._renderModuleImportControls(pane);
+        this._renderModuleReview(pane);
 
         const rows = this._moduleRows();
         const violations = this.grid.modules.checkInstalledOrder?.() || [];
@@ -2046,6 +3014,17 @@ export class CyberdeckWindow {
                     }
                 ]);
             }));
+            if (this._canExportModuleRow(row)) {
+                const exact = row.installKind === 'code' ||
+                    /^[a-f0-9]{64}$/.test(row.artifact?.hash || '');
+                actions.appendChild(actionBtn(
+                    '⇩',
+                    exact
+                        ? 'Export exact pinned module source'
+                        : 'Fetch and export the module URL’s current source',
+                    (btn) => this._showModuleExportMenu(row, btn)
+                ));
+            }
         }
 
         if (options.orderable) {
@@ -2086,6 +3065,188 @@ export class CyberdeckWindow {
         return el;
     }
 
+    async _resolveModuleExport(row) {
+        let source;
+        let sourceUrl = null;
+        if (row.installKind === 'code' && typeof row.code === 'string') {
+            source = row.code;
+            const integrity = await computeCodeIntegrity(source);
+            if (row.integrity && integrity !== row.integrity) {
+                throw new Error(
+                    `Pinned source integrity mismatch for ${row.id}; export was cancelled`
+                );
+            }
+            return {
+                id: row.id,
+                source,
+                integrity,
+                name: row.manifest?.name || null,
+                sourceUrl
+            };
+        }
+
+        if (/^[a-f0-9]{64}$/.test(row.artifact?.hash || '')) {
+            const blob = await this.grid.modules.get('core.files')?.api
+                ?.ensureBlob?.(null, row.artifact);
+            if (!blob) {
+                throw new Error(`Portable source bytes are unavailable for ${row.id}`);
+            }
+            if (blob.size > MAX_MODULE_SOURCE_BYTES) {
+                throw new Error(
+                    `Pinned source for ${row.id} is too large to export (maximum 1 MiB)`
+                );
+            }
+            source = await blob.text();
+            const integrity = await computeCodeIntegrity(source);
+            const expected = row.integrity || row.artifact.integrity ||
+                `sha256-${row.artifact.hash}`;
+            if (expected && integrity !== expected) {
+                throw new Error(
+                    `Portable source integrity mismatch for ${row.id}; export was cancelled`
+                );
+            }
+            return {
+                id: row.id,
+                source,
+                integrity,
+                name: row.manifest?.name || null,
+                sourceUrl
+            };
+        }
+
+        if (typeof row.source !== 'string' || !row.source ||
+            row.source.startsWith('pinned:')) {
+            throw new Error(`No exportable source is available for ${row.id}`);
+        }
+        sourceUrl = row.source;
+        let response;
+        try {
+            response = await fetch(sourceUrl, { cache: 'no-store' });
+        } catch (error) {
+            throw new Error(`Could not fetch current source for ${row.id}: ${error.message}`);
+        }
+        if (!response.ok) {
+            throw new Error(
+                `Could not fetch current source for ${row.id}: HTTP ${response.status}`
+            );
+        }
+        source = await readBoundedResponseText(
+            response,
+            MAX_MODULE_SOURCE_BYTES,
+            `Current source for ${row.id} is too large to export (maximum 1 MiB)`
+        );
+        // URL installs may derive their id from a filename and omit a
+        // manifest. If they do declare one, do not label different current
+        // bytes as the installed row.
+        try {
+            const declaredId = extractExternalManifestId(source);
+            if (declaredId !== row.id) {
+                throw new Error(
+                    `Fetched source declares '${declaredId}', not '${row.id}'`
+                );
+            }
+        } catch (error) {
+            // URL installs are allowed to derive their id from the filename,
+            // so an absent or non-literal authored id is not an export error.
+            // A literal-but-invalid/core id still fails closed.
+            const mayDeriveFromUrl = [
+                'Module source must export',
+                'Module manifest must declare',
+                'Module manifest.id must be'
+            ].some((prefix) => error.message.startsWith(prefix));
+            if (!mayDeriveFromUrl) throw error;
+        }
+        return {
+            id: row.id,
+            source,
+            integrity: await computeCodeIntegrity(source),
+            name: row.manifest?.name || null,
+            sourceUrl
+        };
+    }
+
+    _canExportModuleRow(row) {
+        if (row?.installKind === 'code') return typeof row.code === 'string';
+        if (/^[a-f0-9]{64}$/.test(row?.artifact?.hash || '')) return true;
+        return typeof row?.source === 'string' && !!row.source &&
+            !row.source.startsWith('pinned:');
+    }
+
+    _moduleExportFilename(id, suffix) {
+        const safe = String(id || 'grid-module')
+            .replace(/[^A-Za-z0-9._-]+/g, '-')
+            .replace(/^-+|-+$/g, '') || 'grid-module';
+        return `${safe}${suffix}`;
+    }
+
+    _downloadText(text, filename, type) {
+        const blob = new Blob([text], { type });
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = filename;
+        anchor.hidden = true;
+        document.body.appendChild(anchor);
+        try {
+            anchor.click();
+        } finally {
+            anchor.remove();
+            URL.revokeObjectURL(url);
+        }
+    }
+
+    async _exportModuleRow(row, { descriptor = false } = {}) {
+        const resolved = await this._resolveModuleExport(row);
+        if (descriptor) {
+            const portable = createGridModuleDescriptor(resolved);
+            const text = `${JSON.stringify(portable, null, 2)}\n`;
+            const filename = this._moduleExportFilename(
+                resolved.id,
+                '.grid-module.json'
+            );
+            this._downloadText(text, filename, 'application/json');
+            return { filename, text, resolved };
+        }
+        const filename = this._moduleExportFilename(resolved.id, '.js');
+        this._downloadText(resolved.source, filename, 'text/javascript');
+        return { filename, text: resolved.source, resolved };
+    }
+
+    _downloadModuleRow(row, options) {
+        void this._exportModuleRow(row, options).then(({ filename }) => {
+            this._notify(`Downloaded ${filename}`, 3000);
+        }).catch((error) => {
+            this._notify(`Export failed: ${error.message}`, 5000);
+        });
+    }
+
+    _showModuleExportMenu(row, button) {
+        const ui = this.grid.modules.get('core.ui')?.api;
+        const rect = button.getBoundingClientRect();
+        if (!ui?.showContextMenu) {
+            this._downloadModuleRow(row, { descriptor: false });
+            return;
+        }
+        const pinned = row.installKind === 'code' ||
+            /^[a-f0-9]{64}$/.test(row.artifact?.hash || '');
+        ui.showContextMenu(rect.left, rect.bottom + 4, [
+            {
+                label: pinned
+                    ? 'Download exact pinned JavaScript'
+                    : 'Fetch and download current JavaScript',
+                icon: 'JS',
+                action: () => this._downloadModuleRow(row, { descriptor: false })
+            },
+            {
+                label: pinned
+                    ? 'Download portable pinned descriptor'
+                    : 'Fetch current source into a portable descriptor',
+                icon: '{}',
+                action: () => this._downloadModuleRow(row, { descriptor: true })
+            }
+        ]);
+    }
+
     // Run a module lifecycle op; errors (dependents, fetch failures) go to
     // a notification. Bus events refresh the rows either way.
     async _moduleOp(fn) {
@@ -2116,6 +3277,66 @@ export class CyberdeckWindow {
         return { x: 0, y: 0.6, z: -3 };
     }
 
+    async _prepareModuleArtifactForCurrentSpace(payload) {
+        const files = this.grid.modules.get('core.files')?.api;
+        let artifact = payload?.artifact && typeof payload.artifact === 'object'
+            ? JSON.parse(JSON.stringify(payload.artifact))
+            : null;
+        const row = this._moduleRows().find((candidate) =>
+            candidate.id === payload?.moduleId);
+        const declaredPins = [
+            payload?.integrity,
+            row?.integrity,
+            artifact?.integrity
+        ].filter((value) => typeof value === 'string' && value);
+        if (new Set(declaredPins).size > 1) {
+            throw new Error(
+                `Pinned source metadata disagrees for ${payload.moduleId}; placement was cancelled`
+            );
+        }
+        const expected = declaredPins[0] || null;
+        const artifactMatchesPin = artifact?.hash &&
+            /^[a-f0-9]{64}$/.test(artifact.hash) &&
+            (!expected || `sha256-${artifact.hash}` === expected);
+
+        // Inactive profiles can leave a source artifact outside the active
+        // profile's GC view. A pinned install still has the exact reviewed
+        // bytes, so restore the content-addressed artifact before sharing the
+        // chip instead of emitting a permanently remote placeholder.
+        if (row?.installKind === 'code' && typeof row.code === 'string') {
+            const integrity = await computeCodeIntegrity(row.code);
+            if (expected && integrity !== expected) {
+                throw new Error(
+                    `Pinned source integrity mismatch for ${payload.moduleId}; placement was cancelled`
+                );
+            }
+            const available = artifactMatchesPin &&
+                await files?.hasBlobFor?.(artifact.hash);
+            if (!available) {
+                artifact = await this._storeImportedModuleArtifact({
+                    moduleId: payload.moduleId,
+                    source: row.code,
+                    integrity,
+                    origin: artifact?.origin || 'installed'
+                });
+            }
+        } else if (artifact && !artifactMatchesPin) {
+            throw new Error(
+                `Portable source integrity mismatch for ${payload.moduleId}; placement was cancelled`
+            );
+        }
+
+        if (artifact) {
+            if (typeof files?.prepareManifestForCurrentSpace !== 'function') {
+                throw new Error(
+                    `File sharing is unavailable; ${payload.moduleId} was not placed`
+                );
+            }
+            artifact = await files.prepareManifestForCurrentSpace(artifact);
+        }
+        return artifact;
+    }
+
     async _dropModuleIntoWorld(e) {
         let payload = null;
         try {
@@ -2132,6 +3353,14 @@ export class CyberdeckWindow {
             return;
         }
 
+        let artifact = null;
+        try {
+            artifact = await this._prepareModuleArtifactForCurrentSpace(payload);
+        } catch (error) {
+            this._notify(error.message || 'Could not prepare module source for this space', 5000);
+            return;
+        }
+
         const entities = this.grid.modules.get('core.entities');
         const entity = await entities?.api?.spawn?.('core:module', {
             position: this._dropPosition(e.clientX, e.clientY),
@@ -2141,7 +3370,7 @@ export class CyberdeckWindow {
             source: payload.source || null,
             version: payload.version || null,
             ...(payload.integrity ? { integrity: payload.integrity } : {}),
-            ...(payload.artifact ? { artifact: payload.artifact } : {})
+            ...(artifact ? { artifact } : {})
         });
         if (entity) {
             spaces?.api?.commitEntityTransform?.(entity.id);
@@ -2702,6 +3931,125 @@ export class CyberdeckWindow {
                 margin-bottom: 8px;
             }
             .cyb-mod-url { flex: 1; min-width: 0; }
+            .cyb-mod-import {
+                display: grid;
+                grid-template-columns: minmax(0, 1fr) auto;
+                align-items: stretch;
+                gap: 6px;
+                flex-shrink: 0;
+                margin-bottom: 8px;
+            }
+            .cyb-mod-import-zone {
+                display: flex;
+                flex-direction: column;
+                justify-content: center;
+                gap: 2px;
+                min-width: 0;
+                padding: 7px 9px;
+                border: 1px dashed rgba(129,140,248,0.5);
+                border-radius: 7px;
+                background: rgba(99,102,241,0.06);
+                color: rgba(255,255,255,0.62);
+                font-size: 10px;
+                line-height: 1.35;
+                cursor: copy;
+            }
+            .cyb-mod-import-zone strong {
+                color: #e0e7ff;
+                font-size: 11px;
+            }
+            .cyb-mod-import-zone:focus-visible,
+            .cyb-mod-import-hover {
+                outline: 2px solid #818cf8;
+                outline-offset: 1px;
+                background: rgba(99,102,241,0.16);
+            }
+            .cyb-mod-import-safety { color: #a7f3d0; }
+            .cyb-mod-import-buttons {
+                display: flex;
+                flex-direction: column;
+                gap: 5px;
+            }
+            .cyb-mod-import-buttons .cyb-btn {
+                flex: 1;
+                white-space: nowrap;
+            }
+            .cyb-mod-review {
+                display: flex;
+                flex-direction: column;
+                gap: 7px;
+                min-height: 132px;
+                max-height: 46%;
+                flex: 1 1 230px;
+                padding: 9px;
+                margin-bottom: 8px;
+                overflow: hidden;
+                border: 1px solid rgba(245,158,11,0.55);
+                border-radius: 8px;
+                background: rgba(15,18,28,0.96);
+            }
+            .cyb-mod-review-heading {
+                color: #fef3c7;
+                font-size: 13px;
+                font-weight: 700;
+            }
+            .cyb-mod-review-meta {
+                display: grid;
+                grid-template-columns: auto minmax(0, 1fr);
+                gap: 2px 8px;
+                margin: 0;
+                font-size: 10px;
+            }
+            .cyb-mod-review-meta dt { color: rgba(255,255,255,0.42); }
+            .cyb-mod-review-meta dd {
+                min-width: 0;
+                margin: 0;
+                color: rgba(255,255,255,0.76);
+                font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+                overflow: hidden;
+                text-overflow: ellipsis;
+                white-space: nowrap;
+            }
+            .cyb-mod-review-warning,
+            .cyb-mod-review-note {
+                padding: 6px 7px;
+                border-radius: 5px;
+                font-size: 10px;
+                line-height: 1.4;
+            }
+            .cyb-mod-review-warning {
+                color: #fde68a;
+                background: rgba(245,158,11,0.12);
+            }
+            .cyb-mod-review-note {
+                color: #bae6fd;
+                background: rgba(14,165,233,0.1);
+            }
+            .cyb-mod-review-source {
+                flex: 1 1 auto;
+                min-height: 54px;
+                margin: 0;
+                padding: 7px;
+                overflow: auto;
+                border: 1px solid rgba(255,255,255,0.1);
+                border-radius: 5px;
+                background: #090b12;
+                color: #d1d5db;
+                font: 10px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+                white-space: pre;
+            }
+            .cyb-mod-review-actions {
+                display: flex;
+                justify-content: flex-end;
+                gap: 6px;
+                flex-shrink: 0;
+            }
+            .cyb-mod-review-install {
+                border-color: rgba(245,158,11,0.65);
+                background: rgba(245,158,11,0.16);
+                color: #fef3c7;
+                font-weight: 700;
+            }
             .cyb-mod-list {
                 flex: 1 1 auto;
                 min-height: 0;
