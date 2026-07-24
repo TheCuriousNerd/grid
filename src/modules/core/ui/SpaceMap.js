@@ -1,10 +1,10 @@
 /**
  * SpaceMap - a window (M key) for navigating spaces and managing layers.
  *
- * Four tabs:
- *  - Map: current context, Plaza/home navigation, switching between layers,
- *    and loading space definitions into a layer.
- *  - Layers: layer management — add new layers, delete existing ones.
+ * Five tabs:
+ *  - Map: current context, Plaza/home navigation, loaded-layer composition,
+ *    active-layer switching, overlays, and visual priority.
+ *  - Layers: layer loading and management — load/unload, add, rename, delete.
  *  - Access: per-layer visibility and explicit Viewer/Editor/Admin grants.
  *  - Saves: per-user world snapshots; everyone can save, only an owner can
  *    replace the objects in the active space from a snapshot.
@@ -92,6 +92,8 @@ export class SpaceMap {
         this.grid.modules.on('layer:runtime-loaded', refresh);
         this.grid.modules.on('layer:runtime-released', refresh);
         this.grid.modules.on('layer:runtime-backgrounded', refresh);
+        this.grid.modules.on('layer:overlay-changed', refresh);
+        this.grid.modules.on('layer:reordered', refresh);
         this.grid.modules.on('context:changed', refresh);
         this.grid.modules.on('permissions:changed', refresh);
         this.grid.modules.on('space:loaded', refresh);
@@ -420,20 +422,37 @@ export class SpaceMap {
             return;
         }
 
-        // Own layers: switch / clear
+        // Personal map composition: only active or explicitly loaded runtimes
+        // belong here. The Layers tab remains the inventory of every layer.
+        const layers = (spacesModule.api.listLayers?.() || [])
+            .filter((layer) => layer.running);
+        root.appendChild(this._buildLayerViewControls(root, 'map'));
+
         const layerList = document.createElement('div');
-        layerList.className = 'sm-list';
-        const layers = spacesModule.api.listLayers?.() || [];
+        const view = this._getLayerView(root, 'map');
+        layerList.className = `sm-list sm-layer-list ${view}`;
+        layerList.dataset.layerList = 'map';
+
+        if (!layers.length) {
+            layerList.appendChild(this._buildNotice(
+                'No personal layers are loaded. Load one from the Layers tab.'
+            ));
+        }
 
         for (const layer of layers) {
             const row = document.createElement('div');
-            row.className = `sm-layer-item ${layer.active && !inPlaza ? 'active' : ''}`;
+            row.className = `sm-layer-item ${layer.active && !inPlaza ? 'active' : ''} ${layer.overlay ? 'overlay' : ''}`;
+            row.draggable = true;
+            row.dataset.layerId = String(layer.id);
+            row.setAttribute('aria-label', `${layer.name}, priority ${layer.priority}`);
+            this._installLayerReorderHandlers(row, layers, spacesModule);
 
             const info = document.createElement('div');
             info.className = 'sm-layer-info';
             info.innerHTML = `
+                <span class="sm-layer-grip" aria-hidden="true">⠿</span>
                 <span class="sm-layer-num">${layer.id}</span>
-                <span class="sm-layer-space">${layer.name}${layer.spaceId ? ` · ${layer.spaceId}` : ''}</span>
+                <span class="sm-layer-space">${layer.name}<span class="sm-layer-sub">${layer.spaceId || 'Empty'}</span></span>
             `;
 
             const actions = document.createElement('div');
@@ -457,24 +476,132 @@ export class SpaceMap {
                     this._refreshAll();
                 };
                 actions.appendChild(switchBtn);
-            }
 
-            if (layer.spaceId) {
-                const clearBtn = document.createElement('button');
-                clearBtn.className = 'sm-btn danger';
-                clearBtn.textContent = 'Clear';
-                clearBtn.onclick = async () => {
-                    await spacesModule.api.unloadLayer(layer.id);
+                const overlayBtn = document.createElement('button');
+                overlayBtn.className = `sm-btn sm-overlay-btn ${layer.overlay ? 'active' : ''}`;
+                overlayBtn.textContent = layer.overlay ? 'Overlay On' : 'Overlay';
+                overlayBtn.title = layer.overlay
+                    ? 'Hide this layer overlay but keep its runtime loaded'
+                    : 'Show this loaded layer over the active layer';
+                overlayBtn.setAttribute('aria-pressed', layer.overlay ? 'true' : 'false');
+                overlayBtn.onclick = async () => {
+                    overlayBtn.disabled = true;
+                    const ok = await spacesModule.api.setLayerOverlay?.(
+                        layer.id,
+                        !layer.overlay
+                    );
+                    if (!ok) this._notify('Could not change this layer overlay');
                     this._refreshAll();
                 };
-                actions.appendChild(clearBtn);
+                actions.appendChild(overlayBtn);
             }
 
             row.append(info, actions);
             layerList.appendChild(row);
         }
-        root.appendChild(this._buildSection('Layers', layerList));
+        const composition = document.createElement('div');
+        const hint = document.createElement('p');
+        hint.className = 'sm-layer-hint';
+        hint.textContent = 'Drag to reorder. Layers nearer the top draw with higher priority.';
+        composition.append(hint, layerList);
+        root.appendChild(this._buildSection('Loaded Layers', composition));
 
+    }
+
+    _getLayerView(root, tab) {
+        const key = tab === 'layers' ? 'layersView' : 'mapView';
+        const requested = root.dataset[key];
+        const view = ['cards', 'compact', 'grid'].includes(requested)
+            ? requested
+            : 'cards';
+        root.dataset[key] = view;
+        return view;
+    }
+
+    _buildLayerViewControls(root, tab) {
+        const controls = document.createElement('div');
+        controls.className = 'sm-layer-view-controls';
+
+        const label = document.createElement('span');
+        label.className = 'sm-layer-view-label';
+        label.textContent = 'View';
+        controls.appendChild(label);
+
+        const group = document.createElement('div');
+        group.className = 'sm-save-view-group';
+        group.setAttribute('aria-label', `${tab === 'layers' ? 'Layer library' : 'Loaded layers'} view`);
+        const current = this._getLayerView(root, tab);
+        const datasetKey = tab === 'layers' ? 'layersView' : 'mapView';
+        for (const [view, glyph, title] of [
+            ['cards', '▤', 'Cards'],
+            ['compact', '☷', 'Compact list'],
+            ['grid', '▦', 'Grid']
+        ]) {
+            const button = document.createElement('button');
+            button.className = `sm-btn sm-save-view ${current === view ? 'active' : ''}`;
+            button.type = 'button';
+            button.textContent = glyph;
+            button.title = title;
+            button.setAttribute('aria-label', `${title} view`);
+            button.setAttribute('aria-pressed', current === view ? 'true' : 'false');
+            button.onclick = () => {
+                root.dataset[datasetKey] = view;
+                this._renderBody(root);
+            };
+            group.appendChild(button);
+        }
+        controls.appendChild(group);
+        return controls;
+    }
+
+    _installLayerReorderHandlers(row, layers, spacesModule) {
+        row.addEventListener('dragstart', (event) => {
+            this._draggedLayerId = Number(row.dataset.layerId);
+            row.className += ' dragging';
+            if (event.dataTransfer) {
+                event.dataTransfer.effectAllowed = 'move';
+                event.dataTransfer.setData(
+                    'application/x-grid-layer-order',
+                    row.dataset.layerId
+                );
+            }
+        });
+        row.addEventListener('dragover', (event) => {
+            if (!Number.isSafeInteger(this._draggedLayerId)
+                || this._draggedLayerId === Number(row.dataset.layerId)) return;
+            event.preventDefault();
+            if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+            if (!row.className.includes(' drag-over')) row.className += ' drag-over';
+        });
+        row.addEventListener('dragleave', () => {
+            row.className = row.className.replace(/\s+drag-over\b/g, '');
+        });
+        row.addEventListener('drop', async (event) => {
+            event.preventDefault();
+            const targetId = Number(row.dataset.layerId);
+            const draggedId = Number.isSafeInteger(this._draggedLayerId)
+                ? this._draggedLayerId
+                : Number(event.dataTransfer?.getData?.('application/x-grid-layer-order'));
+            row.className = row.className.replace(/\s+drag-over\b/g, '');
+            if (!Number.isSafeInteger(draggedId) || draggedId === targetId) return;
+
+            const orderedIds = layers.map((layer) => layer.id);
+            const from = orderedIds.indexOf(draggedId);
+            const to = orderedIds.indexOf(targetId);
+            if (from < 0 || to < 0) return;
+            orderedIds.splice(from, 1);
+            orderedIds.splice(to, 0, draggedId);
+            const ok = spacesModule.api.reorderLayers?.(orderedIds);
+            if (!ok) this._notify('Could not reorder these layers');
+            this._draggedLayerId = null;
+            this._refreshAll();
+        });
+        row.addEventListener('dragend', () => {
+            row.className = row.className
+                .replace(/\s+dragging\b/g, '')
+                .replace(/\s+drag-over\b/g, '');
+            this._draggedLayerId = null;
+        });
     }
 
     _buildVisitingLayerList(spacesModule, context) {
@@ -527,8 +654,10 @@ export class SpaceMap {
 
     // --- Layers tab (management) ---
     _renderLayersTab(root, spacesModule) {
+        root.appendChild(this._buildLayerViewControls(root, 'layers'));
         const list = document.createElement('div');
-        list.className = 'sm-list';
+        list.className = `sm-list sm-layer-list ${this._getLayerView(root, 'layers')}`;
+        list.dataset.layerList = 'layers';
         const layers = spacesModule.api.listLayers?.() || [];
 
         for (const layer of layers) {
@@ -558,10 +687,10 @@ export class SpaceMap {
             if (!layer.active) {
                 const runtimeBtn = document.createElement('button');
                 runtimeBtn.className = 'sm-btn';
-                runtimeBtn.textContent = layer.retained ? 'Stop' : 'Load';
+                runtimeBtn.textContent = layer.retained ? 'Unload' : 'Load';
                 runtimeBtn.title = layer.retained
-                    ? 'Stop this hidden layer runtime after saving its current state'
-                    : 'Load this layer in the background so compatible components keep running';
+                    ? 'Unload this layer runtime after saving its current state'
+                    : 'Load this layer so it can run in the background or be shown as an overlay';
                 runtimeBtn.onclick = async () => {
                     runtimeBtn.disabled = true;
                     try {
@@ -571,7 +700,7 @@ export class SpaceMap {
                         );
                         if (!ok) {
                             this._notify(layer.retained
-                                ? 'Could not stop this layer runtime'
+                                ? 'Could not unload this layer runtime'
                                 : 'Could not load this layer runtime');
                         }
                     } catch (error) {
@@ -592,7 +721,7 @@ export class SpaceMap {
             } else if (layer.retained) {
                 const badge = document.createElement('span');
                 badge.className = 'sm-running-badge';
-                badge.textContent = layer.running ? 'Running' : 'Selected';
+                badge.textContent = layer.overlay ? 'Overlay' : 'Loaded';
                 actions.appendChild(badge);
             } else {
                 const deleteBtn = document.createElement('button');
@@ -631,7 +760,7 @@ export class SpaceMap {
         };
         list.appendChild(addBtn);
 
-        root.appendChild(this._buildSection('Manage Layers', list));
+        root.appendChild(this._buildSection('All Layers', list));
     }
 
     // --- Access tab (owner-managed layer visibility and per-user roles) ---
@@ -1778,6 +1907,25 @@ export class SpaceMap {
                 flex-direction: column;
                 gap: 6px;
             }
+            .sm-layer-view-controls {
+                display: flex;
+                justify-content: flex-end;
+                align-items: center;
+                gap: 8px;
+                margin-bottom: -4px;
+            }
+            .sm-layer-view-label {
+                color: rgba(255,255,255,0.42);
+                font-size: 11px;
+                text-transform: uppercase;
+                letter-spacing: 0.7px;
+            }
+            .sm-layer-hint {
+                margin: -2px 0 8px;
+                color: rgba(255,255,255,0.42);
+                font-size: 11px;
+                line-height: 1.35;
+            }
 
             .sm-layer-item {
                 display: flex;
@@ -1787,10 +1935,20 @@ export class SpaceMap {
                 background: rgba(255,255,255,0.03);
                 border-radius: 8px;
                 border: 1px solid transparent;
+                transition: border-color 120ms ease, background 120ms ease, opacity 120ms ease;
             }
             .sm-layer-item.active {
                 border-color: #6366f1;
                 background: rgba(99, 102, 241, 0.1);
+            }
+            .sm-layer-item.overlay {
+                border-color: rgba(34,197,94,0.55);
+                background: rgba(34,197,94,0.08);
+            }
+            .sm-layer-item.dragging { opacity: 0.45; }
+            .sm-layer-item.drag-over {
+                border-color: #a5b4fc;
+                background: rgba(99,102,241,0.16);
             }
             .sm-layer-item.locked { opacity: 0.6; }
 
@@ -1800,6 +1958,14 @@ export class SpaceMap {
                 gap: 10px;
                 min-width: 0;
             }
+            .sm-layer-grip {
+                color: rgba(255,255,255,0.32);
+                cursor: grab;
+                font-size: 16px;
+                line-height: 1;
+                user-select: none;
+            }
+            .sm-layer-item:active .sm-layer-grip { cursor: grabbing; }
             .sm-layer-num {
                 width: 24px;
                 height: 24px;
@@ -1858,6 +2024,42 @@ export class SpaceMap {
                 border-radius: 20px;
                 font-size: 10px;
                 font-weight: 600;
+            }
+            .sm-overlay-btn.active {
+                color: #bbf7d0;
+                border-color: rgba(34,197,94,0.48);
+                background: rgba(34,197,94,0.18);
+            }
+            .sm-layer-list.compact .sm-layer-item {
+                padding-block: 5px;
+            }
+            .sm-layer-list.compact .sm-layer-sub,
+            .sm-layer-list.compact .sm-layer-grip {
+                display: none;
+            }
+            .sm-layer-list.compact .sm-btn {
+                padding: 4px 7px;
+                font-size: 11px;
+            }
+            .sm-layer-list.grid {
+                display: grid;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
+                align-items: stretch;
+            }
+            .sm-layer-list.grid .sm-layer-item {
+                min-width: 0;
+                flex-direction: column;
+                align-items: stretch;
+                justify-content: space-between;
+                gap: 10px;
+            }
+            .sm-layer-list.grid .sm-layer-actions {
+                flex-wrap: wrap;
+                justify-content: flex-end;
+            }
+            .sm-layer-list.grid .sm-layer-sub {
+                display: block;
+                margin: 2px 0 0;
             }
             .sm-locked-badge {
                 background: rgba(255,255,255,0.05);

@@ -44,6 +44,7 @@ const GRID_INTERNAL_DRAG_TYPES = Object.freeze([
     'application/x-grid-component',
     'application/x-grid-component-template',
     'application/x-grid-object-hierarchy',
+    'application/x-grid-layer-order',
     'application/x-grid-chat-tab'
 ]);
 

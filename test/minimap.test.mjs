@@ -485,6 +485,101 @@ test('Space Map can jump to the active layer spawn component', async (t) => {
     assert.equal(disabledButton.disabled, true);
 });
 
+test('Space Map separates loaded composition from layer loading controls', async (t) => {
+    const { document } = installFakeDOM(t);
+    const overlays = [];
+    const reordered = [];
+    const runtimeChanges = [];
+    const layers = [
+        {
+            id: 0, name: 'Home', spaceId: 'home', active: true,
+            running: true, retained: false, overlay: false, priority: 3
+        },
+        {
+            id: 2, name: 'Studio', spaceId: 'studio', active: false,
+            running: true, retained: true, overlay: false, priority: 2
+        },
+        {
+            id: 4, name: 'Archive', spaceId: null, active: false,
+            running: false, retained: false, overlay: false, priority: 1
+        }
+    ];
+    const spaces = {
+        api: {
+            getActiveLayer: () => 0,
+            getContext: () => ({ type: 'personal' }),
+            getSpaceComponents: () => [],
+            listLayers: () => layers,
+            async setLayerOverlay(layerId, enabled) {
+                overlays.push({ layerId, enabled });
+                return true;
+            },
+            reorderLayers(ids) {
+                reordered.push(ids);
+                return true;
+            },
+            async setLayerRuntimeLoaded(layerId, loaded) {
+                runtimeChanges.push({ layerId, loaded });
+                return true;
+            }
+        }
+    };
+    const modules = new Map([
+        ['core.spaces', spaces],
+        ['core.ui', { api: {
+            getWidget: () => null,
+            showNotification() {}
+        } }]
+    ]);
+    const grid = { modules: { get: (id) => modules.get(id) || null } };
+    const spaceMap = new SpaceMap(grid, { registerKind() {} });
+    spaceMap._refreshAll = () => {};
+
+    const mapRoot = document.createElement('div');
+    spaceMap._renderMapTab(mapRoot, spaces);
+    const mapRows = [];
+    const collectRows = (node) => {
+        if (node.dataset?.layerId !== undefined) mapRows.push(node);
+        for (const child of node.children || []) collectRows(child);
+    };
+    collectRows(mapRoot);
+    assert.deepEqual(mapRows.map((row) => Number(row.dataset.layerId)), [0, 2],
+        'the Map omits unloaded layers');
+    const mapButtons = findAllByTag(mapRoot, 'button');
+    assert.equal(mapButtons.some(({ textContent }) => textContent === 'Clear'), false);
+    const overlayButton = mapButtons.find(({ textContent }) => textContent === 'Overlay');
+    assert.ok(overlayButton);
+    await overlayButton.onclick();
+    assert.deepEqual(overlays, [{ layerId: 2, enabled: true }]);
+
+    const dragData = new Map();
+    mapRows[1].listeners.get('dragstart')[0]({
+        dataTransfer: {
+            effectAllowed: 'none',
+            setData(type, value) { dragData.set(type, value); }
+        }
+    });
+    await mapRows[0].listeners.get('drop')[0]({
+        preventDefault() {},
+        dataTransfer: { getData: (type) => dragData.get(type) }
+    });
+    assert.deepEqual(reordered, [[2, 0]]);
+
+    const layerRoot = document.createElement('div');
+    spaceMap._renderLayersTab(layerRoot, spaces);
+    const layerButtons = findAllByTag(layerRoot, 'button');
+    assert.ok(layerButtons.some(({ textContent }) => textContent === 'Unload'));
+    assert.ok(layerButtons.some(({ textContent }) => textContent === 'Load'));
+    assert.equal(layerButtons.some(({ textContent }) => textContent === 'Clear'), false);
+    await layerButtons.find(({ textContent }) => textContent === 'Unload').onclick();
+    assert.deepEqual(runtimeChanges, [{ layerId: 2, loaded: false }]);
+
+    const viewTitles = layerButtons
+        .map(({ title }) => title)
+        .filter((title) => ['Cards', 'Compact list', 'Grid'].includes(title));
+    assert.deepEqual(viewTitles, ['Cards', 'Compact list', 'Grid']);
+});
+
 test('each Space Map save row can overwrite that save with the current world', async (t) => {
     const { document } = installFakeDOM(t);
     const overwrites = [];
