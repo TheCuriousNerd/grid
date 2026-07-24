@@ -101,6 +101,13 @@ export class SpaceManager {
         // background-safe components continue to advance. This is local
         // runtime preference, not part of portable world snapshots.
         this.backgroundLoadedLayers = new Set();
+        // Loaded personal layers can also be shown alongside the active layer.
+        // Overlay membership is local presentation state: objects remain owned
+        // by their original layer and ordinary editing stays active-layer-only.
+        this.overlayLayers = new Set();
+        // Personal layer order drives both Space Map presentation and the
+        // renderer priority applied to overlapping layer objects.
+        this.layerOrder = [];
         // Safe boot suppresses persisted background selections without erasing
         // them. A user can still explicitly start an individual layer during
         // that recovery session.
@@ -206,6 +213,12 @@ export class SpaceManager {
             this.backgroundLoadedLayers = previousState.backgroundLoadedLayers instanceof Set
                 ? new Set(previousState.backgroundLoadedLayers)
                 : new Set();
+            this.overlayLayers = previousState.overlayLayers instanceof Set
+                ? new Set(previousState.overlayLayers)
+                : new Set();
+            this.layerOrder = Array.isArray(previousState.layerOrder)
+                ? [...previousState.layerOrder]
+                : [];
             this._backgroundRuntimeSuppressed = previousState.backgroundRuntimeSuppressed === true;
             this._sessionBackgroundLayers = previousState.sessionBackgroundLayers instanceof Set
                 ? new Set(previousState.sessionBackgroundLayers)
@@ -255,9 +268,13 @@ export class SpaceManager {
             await this._loadWorldSaves();
             this._ensureDefaultLayers();
         }
+        this._reconcileLayerOrder();
+        this._reconcileOverlayLayers();
         this._setupSpaceRegistrationLifecycle();
         this._setupEntityTracking();
         this._setupNetworkListeners();
+        this._applyAllLayerRenderOrder();
+        this._refreshAllLayerVisibility();
         const retriedPendingVisitorSpawn = this._refreshPendingEntityVisibility();
         if (previousState && this.context.type === 'visiting' && !retriedPendingVisitorSpawn) {
             queueMicrotask(() => this._resyncVisitingLayer());
@@ -271,6 +288,8 @@ export class SpaceManager {
             layerEntities: this.layerEntities,
             layerComponents: this.layerComponents,
             backgroundLoadedLayers: this.backgroundLoadedLayers,
+            overlayLayers: this.overlayLayers,
+            layerOrder: this.layerOrder,
             backgroundRuntimeSuppressed: this._backgroundRuntimeSuppressed,
             sessionBackgroundLayers: this._sessionBackgroundLayers,
             pendingLocalEntities: this.pendingLocalEntities,
@@ -366,6 +385,7 @@ export class SpaceManager {
                 created: Date.now()
             });
         }
+        this._reconcileLayerOrder();
         this._schedulePersist();
     }
 
@@ -377,7 +397,107 @@ export class SpaceManager {
                 || this._sessionBackgroundLayers.has(layerId));
     }
 
+    _reconcileLayerOrder() {
+        const existing = [...this.layerInfo.keys()]
+            .filter((id) => Number.isSafeInteger(id) && id >= 0)
+            .sort((a, b) => a - b);
+        const existingSet = new Set(existing);
+        const normalized = [];
+        for (const rawId of this.layerOrder || []) {
+            const id = Number(rawId);
+            if (!existingSet.has(id) || normalized.includes(id)) continue;
+            normalized.push(id);
+        }
+        for (const id of existing) {
+            if (!normalized.includes(id)) normalized.push(id);
+        }
+        this.layerOrder = normalized;
+        return normalized;
+    }
+
+    _reconcileOverlayLayers() {
+        const knownLayers = new Set(
+            [...this.layerInfo.keys()].filter((id) => id >= 0)
+        );
+        this.overlayLayers = new Set(
+            [...this.overlayLayers]
+                .map(Number)
+                .filter((id) => Number.isSafeInteger(id)
+                    && id >= 0
+                    && knownLayers.has(id)
+                    && this.backgroundLoadedLayers.has(id))
+        );
+        return this.overlayLayers;
+    }
+
+    _isLayerVisible(layerId) {
+        return layerId === this.activeLayer
+            || (this.context.type === 'personal' && this.overlayLayers.has(layerId));
+    }
+
+    _getLayerPriority(layerId) {
+        const order = this._reconcileLayerOrder();
+        const index = order.indexOf(Number(layerId));
+        return index < 0 ? 0 : order.length - index;
+    }
+
+    _applyEntityLayerRenderOrder(entity, layerId) {
+        const root = entity?.mesh;
+        if (!root) return false;
+        const priority = this._getLayerPriority(layerId);
+        const offset = priority * 10000;
+        const apply = (node) => {
+            if (node !== root
+                && !node?.isMesh
+                && !node?.isLine
+                && !node?.isPoints
+                && !node?.isSprite) return;
+            if (!node.userData || typeof node.userData !== 'object') node.userData = {};
+            const state = node.userData.gridLayerRenderOrder;
+            const current = Number.isFinite(Number(node.renderOrder))
+                ? Number(node.renderOrder)
+                : 0;
+            const base = state && current === state.expected
+                ? state.base
+                : current;
+            node.renderOrder = base + offset;
+            node.userData.gridLayerRenderOrder = {
+                base,
+                offset,
+                expected: node.renderOrder,
+                layerId,
+                priority
+            };
+        };
+        if (typeof root.traverse === 'function') root.traverse(apply);
+        else apply(root);
+        return true;
+    }
+
+    _applyLayerRenderOrder(layerId) {
+        const entities = this.grid.modules.get('core.entities');
+        if (!entities?.api?.get) return false;
+        for (const id of this.layerEntities.get(layerId) || []) {
+            this._applyEntityLayerRenderOrder(entities.api.get(id), layerId);
+        }
+        return true;
+    }
+
+    _applyAllLayerRenderOrder() {
+        for (const layerId of this.layerEntities.keys()) {
+            if (layerId >= 0) this._applyLayerRenderOrder(layerId);
+        }
+    }
+
+    _refreshAllLayerVisibility() {
+        for (const layerId of this.layerEntities.keys()) {
+            this._setLayerVisibility(layerId, this._isLayerVisible(layerId));
+        }
+    }
+
     listLayers() {
+        const order = this._reconcileLayerOrder();
+        const priorities = new Map(order.map((id, index) => [id, order.length - index]));
         return [...this.layerInfo.entries()]
             .filter(([id]) => id >= 0)
             .map(([id, info]) => ({
@@ -389,9 +509,32 @@ export class SpaceManager {
                     || (this._isBackgroundLayerEnabled(id) && this.layers.has(id)),
                 retained: this._isBackgroundLayerEnabled(id),
                 selected: this.backgroundLoadedLayers.has(id),
+                overlay: this.overlayLayers.has(id),
+                priority: priorities.get(id) || 0,
                 active: id === this.activeLayer
             }))
-            .sort((a, b) => a.id - b.id);
+            .sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
+    }
+
+    reorderLayers(orderedLayerIds) {
+        if (!Array.isArray(orderedLayerIds)) return false;
+        const current = this._reconcileLayerOrder();
+        const known = new Set(current);
+        const requested = [];
+        for (const rawId of orderedLayerIds) {
+            const id = Number(rawId);
+            if (!known.has(id) || requested.includes(id)) continue;
+            requested.push(id);
+        }
+        if (!requested.length) return false;
+        this.layerOrder = [
+            ...requested,
+            ...current.filter((id) => !requested.includes(id))
+        ];
+        this._applyAllLayerRenderOrder();
+        this.grid.modules.emit('layer:reordered', { layerOrder: [...this.layerOrder] });
+        this._schedulePersist();
+        return true;
     }
 
     register(id, definition, {
@@ -531,8 +674,23 @@ export class SpaceManager {
         return active;
     }
 
-    // Runtime consumers use this broader set. UI, picking, minimap, and
-    // ordinary object queries intentionally continue using getActiveEntityIds.
+    // Presentation consumers that have their own render path (notably CSS3D
+    // windows) need active plus overlaid objects. Editing, picking, physics,
+    // and navigation deliberately continue using getActiveEntityIds().
+    getVisibleEntityIds() {
+        const visible = this.getActiveEntityIds();
+        for (const layerId of this.overlayLayers) {
+            if (!this._isLayerVisible(layerId)) continue;
+            for (const id of this.layerEntities.get(layerId) || []) visible.add(id);
+        }
+        for (const [id, pending] of this.pendingLocalEntities) {
+            if (this._pendingContextIsVisible(pending)) visible.add(id);
+        }
+        return visible;
+    }
+
+    // Runtime consumers use this broader set. Picking, minimap, and ordinary
+    // object queries intentionally continue using getActiveEntityIds.
     getLoadedEntityIds() {
         const loaded = new Set();
         for (const layerId of this.getLoadedLayerIds()) {
@@ -644,7 +802,8 @@ export class SpaceManager {
         let layerVisible = true;
         for (const [layerId, entityIds] of this.layerEntities) {
             if (!entityIds.has(entityId)) continue;
-            layerVisible = layerId === this.activeLayer;
+            layerVisible = this._isLayerVisible(layerId);
+            this._applyEntityLayerRenderOrder(entity, layerId);
             break;
         }
         return this._setEntityLayerVisibility(entity, layerVisible);
@@ -662,7 +821,7 @@ export class SpaceManager {
             ready: false
         };
         this.pendingLocalEntities.set(entityId, pending);
-        this._setEntityLayerVisibility(entity, this._pendingContextIsActive(pending));
+        this._setEntityLayerVisibility(entity, this._pendingContextIsVisible(pending));
         this.grid.modules.emit('entity:changed', {
             id: entityId,
             entity,
@@ -759,7 +918,8 @@ export class SpaceManager {
             this.layerEntities.set(pending.layerId, new Set());
         }
         this.layerEntities.get(pending.layerId).add(entityId);
-        this._setEntityLayerVisibility(entity, this._pendingContextIsActive(pending));
+        this._setEntityLayerVisibility(entity, this._pendingContextIsVisible(pending));
+        this._applyEntityLayerRenderOrder(entity, pending.layerId);
         this.grid.modules.emit('entity:changed', {
             id: entityId,
             entity,
@@ -807,11 +967,19 @@ export class SpaceManager {
         return true;
     }
 
+    _pendingContextIsVisible(pending) {
+        if (this._pendingContextIsActive(pending)) return true;
+        return this.context.type === 'personal'
+            && pending?.context?.type === 'personal'
+            && pending.layerId >= 0
+            && this.overlayLayers.has(pending.layerId);
+    }
+
     _refreshPendingEntityVisibility() {
         const entities = this.grid.modules.get('core.entities');
         const ready = [];
         for (const [id, pending] of this.pendingLocalEntities) {
-            const matches = this._pendingContextIsActive(pending);
+            const matches = this._pendingContextIsVisible(pending);
             const entity = entities?.api?.get?.(id);
             this._setEntityLayerVisibility(entity, matches);
             if (matches && pending.ready) ready.push(id);
@@ -1368,6 +1536,7 @@ export class SpaceManager {
             owner: layerOwner
         });
 
+        this._reconcileLayerOrder();
         this._schedulePersist();
         return layerId;
     }
@@ -1412,9 +1581,11 @@ export class SpaceManager {
         }
 
         this.backgroundLoadedLayers.delete(layerId);
+        this.overlayLayers.delete(layerId);
         this._sessionBackgroundLayers.delete(layerId);
         await this.unloadLayer(layerId, { clearPersisted: true });
         this.layerInfo.delete(layerId);
+        this.layerOrder = this.layerOrder.filter((id) => id !== layerId);
 
         this.grid.modules.emit('layer:deleted', { layerId });
         this._schedulePersist();
@@ -1541,7 +1712,8 @@ export class SpaceManager {
                         this.layerEntities.get(layer).add(entity.id);
 
                         // Set visibility based on active layer
-                        this._setEntityLayerVisibility(entity, isLayerActive);
+                        this._setEntityLayerVisibility(entity, this._isLayerVisible(layer));
+                        this._applyEntityLayerRenderOrder(entity, layer);
                     }
                 }
             } finally {
@@ -1582,6 +1754,7 @@ export class SpaceManager {
     async unloadLayer(layer, { clearPersisted = false } = {}) {
         if (clearPersisted) {
             this.backgroundLoadedLayers.delete(layer);
+            this.overlayLayers.delete(layer);
             this._sessionBackgroundLayers.delete(layer);
         }
         if (clearPersisted) {
@@ -1674,12 +1847,14 @@ export class SpaceManager {
             } else {
                 await this.load('home', id, { notifyLifecycle: false });
             }
-            this._setLayerVisibility(id, false);
+            this._setLayerVisibility(id, this._isLayerVisible(id));
+            this._applyLayerRenderOrder(id);
             this.grid.modules.emit('layer:runtime-loaded', { layerId: id });
             this._schedulePersist();
             return true;
         } catch (error) {
             this.backgroundLoadedLayers.delete(id);
+            this.overlayLayers.delete(id);
             this._sessionBackgroundLayers.delete(id);
             try { await this.unloadLayer(id); } catch { /* best-effort rollback */ }
             console.warn(`[Spaces] Could not load layer ${id} in the background:`, error);
@@ -1691,6 +1866,7 @@ export class SpaceManager {
         const id = Number(layerId);
         if (!Number.isSafeInteger(id) || id < 0 || id === this.activeLayer) return false;
         const wasRetained = this.backgroundLoadedLayers.delete(id);
+        const wasOverlay = this.overlayLayers.delete(id);
         const wasSessionEnabled = this._sessionBackgroundLayers.delete(id);
         try {
             if (this.layerEntities.has(id)) {
@@ -1698,12 +1874,19 @@ export class SpaceManager {
             }
         } catch (error) {
             if (wasRetained) this.backgroundLoadedLayers.add(id);
+            if (wasOverlay) this.overlayLayers.add(id);
             if (wasSessionEnabled) this._sessionBackgroundLayers.add(id);
-            console.warn(`[Spaces] Could not stop background layer ${id}:`, error);
+            console.warn(`[Spaces] Could not unload background layer ${id}:`, error);
             return false;
         }
         if (wasRetained) {
             this.grid.modules.emit('layer:runtime-released', { layerId: id });
+            if (wasOverlay) {
+                this.grid.modules.emit('layer:overlay-changed', {
+                    layerId: id,
+                    overlay: false
+                });
+            }
             this._schedulePersist();
         }
         return wasRetained;
@@ -1715,24 +1898,50 @@ export class SpaceManager {
             : this.releaseLayerRuntime(layerId);
     }
 
+    async setLayerOverlay(layerId, enabled) {
+        const id = Number(layerId);
+        if (!Number.isSafeInteger(id)
+            || id < 0
+            || !this.layerInfo.has(id)
+            || id === this.activeLayer) return false;
+
+        if (enabled) {
+            if (!await this.loadLayerRuntime(id)) return false;
+            this.overlayLayers.add(id);
+            this._setLayerVisibility(id, true);
+            this._applyLayerRenderOrder(id);
+        } else {
+            if (!this.overlayLayers.delete(id)) return true;
+            this._setLayerVisibility(id, false);
+        }
+        this.grid.modules.emit('layer:overlay-changed', {
+            layerId: id,
+            overlay: enabled === true
+        });
+        this._schedulePersist();
+        return true;
+    }
+
     async restoreBackgroundLayers({ enabled = true } = {}) {
         this._backgroundRuntimeSuppressed = !enabled;
         this._sessionBackgroundLayers.clear();
         if (!enabled) return [];
         const restored = [];
+        const order = this._reconcileLayerOrder();
         const candidates = [...this.backgroundLoadedLayers]
             .filter((id) => id >= 0 && id !== this.activeLayer && this.layerInfo.has(id))
-            .sort((a, b) => a - b);
+            .sort((a, b) => order.indexOf(a) - order.indexOf(b));
         for (const layerId of candidates) {
             if (await this.loadLayerRuntime(layerId)) restored.push(layerId);
         }
+        this._refreshAllLayerVisibility();
         return restored;
     }
 
     async _deactivatePersonalLayer(layerId, { notifyLifecycle = true } = {}) {
         if (notifyLifecycle) await this._notifySpaceLeave(layerId, this.context);
         if (this._isBackgroundLayerEnabled(layerId)) {
-            this._setLayerVisibility(layerId, false);
+            this._setLayerVisibility(layerId, this.overlayLayers.has(layerId));
             this._stagePersistedLayerSnapshot(layerId);
             this._schedulePersist();
             this.grid.modules.emit('layer:runtime-backgrounded', { layerId });
@@ -1746,6 +1955,7 @@ export class SpaceManager {
 
         console.log(`Switching to layer ${layerId}`);
         const previousLayer = this.activeLayer;
+        const wasOverlay = this.overlayLayers.delete(layerId);
 
         if (previousLayer >= 0) {
             await this._deactivatePersonalLayer(previousLayer);
@@ -1782,6 +1992,12 @@ export class SpaceManager {
             to: this.activeLayer,
             spaceId: this.layers.get(this.activeLayer)
         });
+        if (wasOverlay) {
+            this.grid.modules.emit('layer:overlay-changed', {
+                layerId,
+                overlay: false
+            });
+        }
 
         await this._notifySpaceEnter(layerId, this.context);
 
@@ -1798,13 +2014,14 @@ export class SpaceManager {
         for (const id of entityIds) {
             const entity = entitiesModule.api.get(id);
             this._setEntityLayerVisibility(entity, visible);
+            if (visible) this._applyEntityLayerRenderOrder(entity, layerId);
         }
         for (const [id, pending] of this.pendingLocalEntities) {
             if (pending.layerId !== layerId) continue;
             const entity = entitiesModule.api.get(id);
             this._setEntityLayerVisibility(
                 entity,
-                visible && this._pendingContextIsActive(pending)
+                visible && this._pendingContextIsVisible(pending)
             );
         }
     }
@@ -1871,6 +2088,7 @@ export class SpaceManager {
             owner: null,
             targetLayer: PLAZA_LAYER
         };
+        this._refreshAllLayerVisibility();
         this._refreshPendingEntityVisibility();
 
         this.grid.modules.emit('context:changed', this.context);
@@ -2072,6 +2290,7 @@ export class SpaceManager {
                     owner: publicKey,
                     targetLayer: layerId
                 };
+                this._refreshAllLayerVisibility();
                 // The owner's signed response is the authority for visibility-
                 // based access (public/friends) that has no durable grant.
                 const accessLevel = Number.isInteger(response.accessLevel)
@@ -2121,6 +2340,7 @@ export class SpaceManager {
         console.log(`[Spaces] Loading personal layer ${layerId}...`);
 
         const previousActiveLayer = this.activeLayer;
+        const wasOverlay = this.overlayLayers.delete(layerId);
         if (previousActiveLayer === layerId && this.layerEntities.has(layerId)) {
             this._setLayerVisibility(layerId, true);
             return true;
@@ -2159,9 +2379,16 @@ export class SpaceManager {
             owner: currentUser?.publicKey || null,
             targetLayer: layerId
         };
+        this._refreshAllLayerVisibility();
         this._refreshPendingEntityVisibility();
 
         this.grid.modules.emit('context:changed', this.context);
+        if (wasOverlay) {
+            this.grid.modules.emit('layer:overlay-changed', {
+                layerId,
+                overlay: false
+            });
+        }
         await this._notifySpaceEnter(layerId, this.context);
         this._markPersistedStateMutation();
         this._schedulePersist();
@@ -2893,7 +3120,8 @@ export class SpaceManager {
                             this.layerEntities.set(layerId, new Set());
                         }
                         this.layerEntities.get(layerId).add(entity.id);
-                        this._setEntityLayerVisibility(entity, layerId === this.activeLayer);
+                        this._setEntityLayerVisibility(entity, this._isLayerVisible(layerId));
+                        this._applyEntityLayerRenderOrder(entity, layerId);
                         this.grid.modules.emit('entity:changed', {
                             id: entity.id,
                             entity,
@@ -3926,7 +4154,8 @@ export class SpaceManager {
                     throw new Error(`Could not restore entity '${entityDef.id}' (${entityDef.type})`);
                 }
                 tracked.add(entity.id);
-                this._setEntityLayerVisibility(entity, layerId === this.activeLayer);
+                this._setEntityLayerVisibility(entity, this._isLayerVisible(layerId));
+                this._applyEntityLayerRenderOrder(entity, layerId);
             }
         } finally {
             this._syncSuspendDepth--;
@@ -4005,6 +4234,12 @@ export class SpaceManager {
             backgroundLoadedLayers: [...this.backgroundLoadedLayers]
                 .filter((id) => Number.isSafeInteger(id) && id >= 0)
                 .sort((a, b) => a - b),
+            overlayLayers: [...this.overlayLayers]
+                .filter((id) => Number.isSafeInteger(id)
+                    && id >= 0
+                    && this.backgroundLoadedLayers.has(id))
+                .sort((a, b) => a - b),
+            layerOrder: [...this._reconcileLayerOrder()],
             layers
         };
 
@@ -4076,6 +4311,19 @@ export class SpaceManager {
                         && id >= 0
                         && Object.hasOwn(normalizedLayers, id))
             );
+            this.overlayLayers = new Set(
+                (Array.isArray(data.overlayLayers) ? data.overlayLayers : [])
+                    .map(Number)
+                    .filter((id) => Number.isSafeInteger(id)
+                        && id >= 0
+                        && this.backgroundLoadedLayers.has(id)
+                        && Object.hasOwn(normalizedLayers, id))
+            );
+            this.layerOrder = Array.isArray(data.layerOrder)
+                ? data.layerOrder.map(Number)
+                : [];
+            this._reconcileLayerOrder();
+            this._reconcileOverlayLayers();
 
             console.log(`[Spaces] Loaded persisted state with ${Object.keys(normalizedLayers).length} layers`);
         } catch (e) {
@@ -4117,7 +4365,6 @@ export class SpaceManager {
         }
 
         const entitiesModule = this.grid.modules.get('core.entities');
-        const isLayerActive = layerId === this.activeLayer;
 
         this._syncSuspendDepth++;
         try {
@@ -4126,7 +4373,8 @@ export class SpaceManager {
                 if (!entity) continue;
 
                 this.layerEntities.get(layerId).add(entity.id);
-                this._setEntityLayerVisibility(entity, isLayerActive);
+                this._setEntityLayerVisibility(entity, this._isLayerVisible(layerId));
+                this._applyEntityLayerRenderOrder(entity, layerId);
             }
         } finally {
             this._syncSuspendDepth--;
