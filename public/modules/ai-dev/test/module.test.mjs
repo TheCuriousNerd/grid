@@ -968,7 +968,11 @@ test('AI Dev workspace reset clears cached bytes, review, and pending attachment
     const requests = [];
     const notifications = [];
     let refreshes = 0;
-    const view = { attachments: [{ attachmentId: 'pending-1' }] };
+    const view = {
+        attachments: [{ attachmentId: 'pending-1' }],
+        uploadingFiles: 0,
+        fileTasks: new Set()
+    };
     const instance = Object.assign({}, aiDev, {
         views: new Set([view]),
         workspaceFiles: [{ path: 'module.js', name: 'module.js', size: 4 }],
@@ -1012,6 +1016,89 @@ test('AI Dev workspace reset clears cached bytes, review, and pending attachment
     assert.deepEqual(view.attachments, [], 'trays holding removed workspace copies are cleared');
     assert.ok(notifications.some((message) => /Workspace reset to default/.test(message)));
     assert.ok(notifications.some((message) => /removed 3 top-level entries/.test(message)));
+});
+
+test('AI Dev drops the composer chip of a deleted pending import', async () => {
+    const notifications = [];
+    const renders = [];
+    const view = {
+        attachments: [{ attachmentId: 'pending-1' }, { attachmentId: 'pending-2' }],
+        uploadingFiles: 0,
+        fileTasks: new Set()
+    };
+    const instance = Object.assign({}, aiDev, {
+        views: new Set([view]),
+        workspaceFiles: [{ path: 'import-pending-1-notes.txt', name: 'notes.txt', size: 7 }],
+        workspaceFileCache: new Map(),
+        workspaceFileCacheBytes: 0,
+        workspaceSelectedPath: null,
+        workspacePreview: null,
+        review: null,
+        _renderAll() {},
+        _renderView(target) { renders.push(target); },
+        _notify(message) { notifications.push(message); },
+        async _request(type, payload) {
+            return { path: payload.path, deleted: true, droppedAttachmentIds: ['pending-1'] };
+        },
+        async _refreshWorkspaceFiles() { return []; }
+    });
+
+    const previousWindow = globalThis.window;
+    globalThis.window = { confirm: () => true };
+    try {
+        assert.equal(await instance._deleteWorkspaceFile('import-pending-1-notes.txt'), true);
+    } finally {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    }
+
+    // The server dropped the attachment with the file; a chip left behind
+    // would send an attachmentId the session no longer has.
+    assert.deepEqual(view.attachments, [{ attachmentId: 'pending-2' }]);
+    assert.deepEqual(renders, [view]);
+    assert.ok(notifications.some((message) => /removed it from the unsent attachments/.test(message)));
+});
+
+test('AI Dev refuses to reset the workspace while a file transfer is in flight', async () => {
+    const requests = [];
+    const notifications = [];
+    const uploading = { attachments: [], uploadingFiles: 1, fileTasks: new Set() };
+    const reading = { attachments: [], uploadingFiles: 0, fileTasks: new Set([Promise.resolve()]) };
+    const instance = Object.assign({}, aiDev, {
+        views: new Set([uploading]),
+        workspaceFileCache: new Map([['module.js', { file: { size: 4 } }]]),
+        workspaceFileCacheBytes: 4,
+        review: null,
+        _renderAll() {},
+        _notify(message) { notifications.push(message); },
+        async _request(type) {
+            requests.push(type);
+            return { reset: true, removed: 0 };
+        },
+        async _refreshWorkspaceFiles() { return []; }
+    });
+
+    const previousWindow = globalThis.window;
+    globalThis.window = { confirm: () => true };
+    try {
+        // An upload that completes after the reset would write a fresh import
+        // into the rebuilt sandbox and re-arm its tray.
+        assert.equal(await instance._resetWorkspace(), false);
+        instance.views = new Set([reading]);
+        assert.equal(await instance._resetWorkspace(), false);
+        instance.views = new Set([{ attachments: [], uploadingFiles: 0, fileTasks: new Set() }]);
+        assert.equal(await instance._resetWorkspace(), true);
+    } finally {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    }
+
+    assert.deepEqual(requests, ['workspace/reset'], 'a pending transfer never reaches the server');
+    assert.equal(instance.workspaceFileCache.size, 0);
+    assert.equal(
+        notifications.filter((message) => /Wait for the pending file uploads/.test(message)).length,
+        2
+    );
 });
 
 test('AI Dev surfaces a failed workspace reset without discarding local state', async () => {

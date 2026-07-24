@@ -976,7 +976,7 @@ test('workspace delete removes one sandbox file and reset restores the default s
 
         assert.deepEqual(
             await host._deleteWorkspaceFile(session, 'assets/notes.txt'),
-            { path: 'assets/notes.txt', deleted: true }
+            { path: 'assets/notes.txt', deleted: true, droppedAttachmentIds: [] }
         );
         await assert.rejects(
             fs.stat(path.join(workspace, 'assets', 'notes.txt')),
@@ -1012,9 +1012,14 @@ test('workspace delete removes one sandbox file and reset restores the default s
             data: Buffer.from('dropped', 'utf8').toString('base64')
         });
         assert.equal(session.attachments.size, 1);
-        await host._deleteWorkspaceFile(session, `import-${attachment.attachmentId}-dropped.txt`);
+        const deletedImport = await host._deleteWorkspaceFile(
+            session,
+            `import-${attachment.attachmentId}-dropped.txt`
+        );
         assert.equal(session.attachments.size, 0,
             'a deleted import no longer counts as a pending attachment');
+        assert.deepEqual(deletedImport.droppedAttachmentIds, [attachment.attachmentId],
+            'the client is told which composer chips the delete invalidated');
 
         const outside = path.join(dataDir, 'outside-reset.txt');
         await fs.writeFile(outside, 'KEEP_ME', 'utf8');
@@ -1069,13 +1074,26 @@ test('workspace delete removes one sandbox file and reset restores the default s
             'reset restores the starter module rather than the edited source'
         );
 
-        host.threads.set('thread-reset', {
+        const resetThread = {
             id: 'thread-reset',
             sessionId: session.id,
-            activeTurnId: 'turn-reset',
+            activeTurnId: null,
+            // _startTurn sets this before awaiting the adapter and only learns
+            // the turn id when that await returns; a reset arriving in that
+            // window must not clear the cwd under a starting turn.
+            turnStarting: true,
             events: []
-        });
+        };
+        host.threads.set('thread-reset', resetThread);
         session.threads.add('thread-reset');
+        await assert.rejects(
+            host._resetWorkspace(session),
+            /Stop the active Codex turn/i,
+            'a turn that has not yet returned its id still blocks reset'
+        );
+
+        resetThread.turnStarting = false;
+        resetThread.activeTurnId = 'turn-reset';
         await assert.rejects(
             host._resetWorkspace(session),
             /Stop the active Codex turn/i
@@ -1194,7 +1212,11 @@ test('module workspace requests review, syntax-check, and integrity-pin source w
             path: 'references/HOT_RELOAD.md'
         });
         assert.equal(deleted.ok, true);
-        assert.deepEqual(deleted.value, { path: 'references/HOT_RELOAD.md', deleted: true });
+        assert.deepEqual(deleted.value, {
+            path: 'references/HOT_RELOAD.md',
+            deleted: true,
+            droppedAttachmentIds: []
+        });
         const afterDelete = await client.request('workspace/list');
         assert.equal(
             afterDelete.value.files.some((file) => file.path === 'references/HOT_RELOAD.md'),
