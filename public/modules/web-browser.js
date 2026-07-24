@@ -5,17 +5,18 @@
 // Remove it again with:
 //   mod uninstall ext.web-browser
 //
-// In the Electron desktop app this module spawns real browser windows: a
-// formal window with back/forward/reload chrome, its own isolated cookie
-// session, and full web content, managed by the Electron main process via
-// the narrow window.gridDesktop bridge. In a plain web browser (no bridge)
-// it falls back to a managed Grid window embedding a sandboxed iframe.
+// `browse <url>` opens a managed 2D Grid window embedding a sandboxed
+// iframe, which can be placed into the 3D world. In the Electron desktop
+// app `browse window <url>` instead spawns a real browser window: a formal
+// window with back/forward/reload chrome, its own isolated cookie session,
+// and full web content, managed by the Electron main process via the
+// narrow window.gridDesktop bridge.
 
 export const manifest = {
     id: 'ext.web-browser',
     name: 'Web Browser',
     version: '1.0.0',
-    description: 'Browse the web in real desktop browser windows (Electron) or an embedded panel',
+    description: 'Browse the web in embedded Grid windows or real desktop browser windows (Electron)',
     dependencies: ['core.ui', 'core.console'],
 };
 
@@ -141,28 +142,35 @@ export default {
                 <p>Run <code>browse &lt;url&gt;</code> in the Console to open a web page.
                 Only <code>http(s)</code> addresses are accepted; a bare host like
                 <code>example.com</code> is opened over https.</p>
-                <p>In the desktop app this spawns a real browser window with
-                back/forward/reload controls and an isolated cookie session,
-                separate from Grid itself. Links that open new tabs spawn
-                additional browser windows.</p>
-                <p>In a plain web browser, <code>browse panel &lt;url&gt;</code>
-                behavior applies automatically: the page opens in a managed Grid
-                window inside a sandboxed frame. Some sites refuse to be embedded
-                in frames and will stay blank there — use the desktop app for
-                those.</p>
+                <p>The page opens inside Grid: a managed 2D window with a
+                sandboxed frame that can be placed into the 3D world like any
+                other Grid window. Some sites refuse to be embedded in frames
+                and will stay blank there.</p>
+                <p>In the desktop app, <code>browse window &lt;url&gt;</code>
+                instead spawns a real browser window with back/forward/reload
+                controls and an isolated cookie session, separate from Grid
+                itself. It renders frame-refusing sites too, and links that open
+                new tabs spawn additional browser windows.</p>
             `
         }, { owner: grid.moduleId }));
 
         const consoleApi = grid.modules.get('core.console')?.api;
         consoleApi?.registerCommand?.('browse', async (args = []) => {
-            const requested = args.join(' ').trim();
+            const rest = [...args];
+            let mode = 'auto';
+            const first = (rest[0] || '').toLowerCase();
+            if (first === 'panel' || first === 'window') {
+                mode = first;
+                rest.shift();
+            }
+            const requested = rest.join(' ').trim();
             const url = requested ? normalizeWebUrl(requested) : DEFAULT_START_URL;
             if (!url) {
                 consoleApi.log(`Not a web address: ${requested}`, '#f66');
                 return;
             }
             try {
-                const opened = await this.api.open(url);
+                const opened = await this.api.open(url, { mode });
                 consoleApi.log(
                     opened.desktop
                         ? `Opened browser window for ${opened.url}`
@@ -172,23 +180,36 @@ export default {
             } catch (error) {
                 consoleApi.log(`Could not open ${url}: ${error?.message || error}`, '#f66');
             }
-        }, 'Open a web page in a browser window (desktop) or panel', { owner: grid.moduleId });
+        }, 'browse [window] <url> — open a page in a 2D Grid window, or a desktop browser window', { owner: grid.moduleId });
 
-        // Public surface for other modules: open(url) resolves to
-        // { desktop, url, id? }. Resolve core.ui live per call — it may
-        // hot-swap underneath us.
+        // Public surface for other modules: open(url, { mode }) resolves to
+        // { desktop, url, id? }. mode 'auto' (default) opens a managed 2D
+        // Grid window, falling back to a desktop browser window only when
+        // core.ui cannot build one; 'panel' requires the Grid window and
+        // 'window' requires the Electron desktop bridge. Resolve core.ui
+        // live per call — it may hot-swap underneath us.
         const self = this;
         this.api = {
-            async open(rawUrl) {
+            async open(rawUrl, { mode = 'auto' } = {}) {
                 const url = normalizeWebUrl(rawUrl);
                 if (!url) throw new Error('Only http(s) web addresses can be opened');
-                if (hasDesktopBrowserBridge()) {
+                const openDesktopWindow = async () => {
                     const opened = await globalThis.gridDesktop.openBrowserWindow(url);
                     if (opened?.id != null) self.desktopWindowIds.add(opened.id);
                     return { desktop: true, url: opened?.url || url, id: opened?.id };
+                };
+                if (mode === 'window') {
+                    if (!hasDesktopBrowserBridge()) {
+                        throw new Error('Desktop browser windows need the Grid desktop app');
+                    }
+                    return openDesktopWindow();
                 }
                 const uiApi = self.grid.modules.get('core.ui')?.api;
-                uiApi?.createWindow?.({
+                if (typeof uiApi?.createWindow !== 'function') {
+                    if (mode === 'auto' && hasDesktopBrowserBridge()) return openDesktopWindow();
+                    throw new Error('Grid windows are unavailable (core.ui is not ready)');
+                }
+                uiApi.createWindow({
                     kind: WEB_BROWSER_WINDOW_KIND,
                     params: { url },
                     title: 'Web Browser',
