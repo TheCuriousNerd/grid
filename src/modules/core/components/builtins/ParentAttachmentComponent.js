@@ -251,6 +251,21 @@ function restoreObjectMeshTransform(object) {
     object.mesh.updateMatrixWorld?.(true);
 }
 
+function getRuntimeLayerEntityIds(context) {
+    const spaces = context.grid.modules.get('core.spaces')?.api;
+    const visibleIds = spaces?.getVisibleEntityIds?.()
+        || spaces?.getLoadedEntityIds?.()
+        || spaces?.getActiveEntityIds?.();
+    const layerId = Number(context.host?.layerId);
+    if (!(visibleIds instanceof Set)
+        || !Number.isSafeInteger(layerId)
+        || typeof spaces?.getEntityLayerId !== 'function') {
+        return visibleIds;
+    }
+    return new Set([...visibleIds].filter((entityId) =>
+        Number(spaces.getEntityLayerId(entityId)) === layerId));
+}
+
 export class ParentAttachmentComponentRuntime {
     constructor(context) {
         this.context = context;
@@ -277,7 +292,7 @@ export class ParentAttachmentComponentRuntime {
         // with the last committed local transform before the gesture ends.
         if (this.object._suspendParentAttachment === true) return;
         const entitiesApi = this.context.grid.modules.get('core.entities')?.api;
-        const activeIds = this.context.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+        const activeIds = getRuntimeLayerEntityIds(this.context);
         const result = resolveAttachmentWorldMatrix(this.object, entitiesApi, { activeIds });
         if (result.error) {
             restoreObjectMeshTransform(this.object);
@@ -304,6 +319,7 @@ export function createParentAttachmentComponentDefinition() {
         description: 'Visually follows another object using a serializable local transform.',
         category: 'Structure',
         targets: ['object'],
+        runtimeScope: 'visible',
         allowMultiple: false,
         defaultProperties: {
             parentObjectId: '',

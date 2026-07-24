@@ -901,6 +901,8 @@ test('object patches normalize commit payloads and rollback exact presence plus 
     const spaces = Object.create(SpaceManager.prototype);
     spaces.pendingLocalEntities = new Map();
     spaces.layerEntities = new Map([[0, new Set([entity.id])]]);
+    spaces.layerInfo = new Map([[0, { id: 0, name: 'Test Layer' }]]);
+    spaces.layerOrder = [0];
     spaces.activeLayer = 0;
     spaces.grid = { modules: { get(id) {
         if (id === 'core.entities') return { api: { get: () => entity } };

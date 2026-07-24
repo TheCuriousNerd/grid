@@ -124,7 +124,9 @@ export class ComponentRegistry {
             ...definition,
             type,
             targets,
-            runtimeScope: definition.runtimeScope === 'background' ? 'background' : 'active',
+            runtimeScope: ['active', 'visible', 'background'].includes(definition.runtimeScope)
+                ? definition.runtimeScope
+                : 'active',
             defaultProperties,
             propertySchema,
             propertyTreeSchema,

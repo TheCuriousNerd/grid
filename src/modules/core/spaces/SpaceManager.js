@@ -495,6 +495,14 @@ export class SpaceManager {
         }
     }
 
+    _reassertHiddenLayerVisibility() {
+        for (const layerId of this.layerEntities.keys()) {
+            if (!this._isLayerVisible(layerId)) {
+                this._setLayerVisibility(layerId, false);
+            }
+        }
+    }
+
     listLayers() {
         const order = this._reconcileLayerOrder();
         const priorities = new Map(order.map((id, index) => [id, order.length - index]));
@@ -687,6 +695,24 @@ export class SpaceManager {
             if (this._pendingContextIsVisible(pending)) visible.add(id);
         }
         return visible;
+    }
+
+    // Component presentation runtimes need the layer-level equivalent of
+    // getVisibleEntityIds(): the active layer plus personal layers explicitly
+    // shown as overlays. This remains narrower than getLoadedLayerIds(), so a
+    // retained-but-hidden layer only runs components that opt into background
+    // execution.
+    getVisibleLayerIds() {
+        const visible = new Set();
+        if (Number.isSafeInteger(this.activeLayer)) visible.add(this.activeLayer);
+        if (this.context.type === 'personal') {
+            for (const layerId of this.overlayLayers) {
+                if (this._isLayerVisible(layerId) && this.layerEntities.has(layerId)) {
+                    visible.add(layerId);
+                }
+            }
+        }
+        return [...visible];
     }
 
     // Runtime consumers use this broader set. Picking, minimap, and ordinary
@@ -1893,9 +1919,38 @@ export class SpaceManager {
     }
 
     async setLayerRuntimeLoaded(layerId, loaded) {
-        return loaded
-            ? this.loadLayerRuntime(layerId)
-            : this.releaseLayerRuntime(layerId);
+        const id = Number(layerId);
+        if (!Number.isSafeInteger(id) || id < 0 || !this.layerInfo.has(id)) return false;
+        const retain = loaded === true;
+
+        // The active runtime cannot be loaded or released again, but its future
+        // deactivation policy can still be changed in place. Recording it here
+        // makes "Keep Loaded" durable without forcing the user to leave the
+        // layer first. An explicit choice also overrides safe-boot suppression
+        // for this session, matching loadLayerRuntime() for inactive layers.
+        if (id === this.activeLayer) {
+            const wasSelected = this.backgroundLoadedLayers.has(id);
+            const wasSessionEnabled = this._sessionBackgroundLayers.has(id);
+            if (retain) {
+                this.backgroundLoadedLayers.add(id);
+                this._sessionBackgroundLayers.add(id);
+            } else {
+                this.backgroundLoadedLayers.delete(id);
+                this._sessionBackgroundLayers.delete(id);
+            }
+            if (wasSelected !== retain || wasSessionEnabled !== retain) {
+                this.grid.modules.emit('layer:runtime-retention-changed', {
+                    layerId: id,
+                    retained: retain
+                });
+                this._schedulePersist();
+            }
+            return true;
+        }
+
+        return retain
+            ? this.loadLayerRuntime(id)
+            : this.releaseLayerRuntime(id);
     }
 
     async setLayerOverlay(layerId, enabled) {
@@ -1918,6 +1973,11 @@ export class SpaceManager {
             layerId: id,
             overlay: enabled === true
         });
+        // Visible-scoped renderer runtimes tear down synchronously in response
+        // to the event above. Some restore the mesh visibility they captured
+        // while the layer was shown, so reassert the layer-owned visibility
+        // after every listener has reconciled.
+        this._reassertHiddenLayerVisibility();
         this._schedulePersist();
         return true;
     }
@@ -1998,6 +2058,10 @@ export class SpaceManager {
                 overlay: false
             });
         }
+        // Context/layer listeners can destroy presentation runtimes whose
+        // cleanup restores root mesh state. Layer visibility remains the final
+        // authority after those synchronous listeners finish.
+        this._reassertHiddenLayerVisibility();
 
         await this._notifySpaceEnter(layerId, this.context);
 
@@ -2092,6 +2156,7 @@ export class SpaceManager {
         this._refreshPendingEntityVisibility();
 
         this.grid.modules.emit('context:changed', this.context);
+        this._reassertHiddenLayerVisibility();
         await this._notifySpaceEnter(PLAZA_LAYER, this.context);
         if (previousActiveLayer >= 0) this._schedulePersist();
         return true;
@@ -2318,6 +2383,7 @@ export class SpaceManager {
                 }
 
                 this.grid.modules.emit('context:changed', this.context);
+                this._reassertHiddenLayerVisibility();
                 await this._notifySpaceEnter(VISITING_LAYER, this.context);
                 this.grid.modules.emit('layer:visiting', {
                     owner: publicKey,
@@ -2389,6 +2455,7 @@ export class SpaceManager {
                 overlay: false
             });
         }
+        this._reassertHiddenLayerVisibility();
         await this._notifySpaceEnter(layerId, this.context);
         this._markPersistedStateMutation();
         this._schedulePersist();

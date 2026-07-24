@@ -327,6 +327,7 @@ export function createModelComponentDefinition() {
         description: 'Displays a content-addressed 3D model on this object.',
         category: 'Appearance',
         targets: ['object'],
+        runtimeScope: 'visible',
         allowMultiple: false,
         defaultProperties: {
             asset: null,

@@ -670,6 +670,7 @@ export function createTransformAnimatorComponentDefinition() {
         description: 'Animates an object between its authored base transform and a target transform.',
         category: 'Animation',
         targets: ['object'],
+        runtimeScope: 'visible',
         // Multiple instances would each overwrite the entire transform every
         // frame. Keep semantics deterministic until channel/blend support
         // exists.

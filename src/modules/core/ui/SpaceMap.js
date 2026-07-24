@@ -92,6 +92,7 @@ export class SpaceMap {
         this.grid.modules.on('layer:runtime-loaded', refresh);
         this.grid.modules.on('layer:runtime-released', refresh);
         this.grid.modules.on('layer:runtime-backgrounded', refresh);
+        this.grid.modules.on('layer:runtime-retention-changed', refresh);
         this.grid.modules.on('layer:overlay-changed', refresh);
         this.grid.modules.on('layer:reordered', refresh);
         this.grid.modules.on('context:changed', refresh);
@@ -684,34 +685,39 @@ export class SpaceMap {
                 actions.appendChild(renameBtn);
             }
 
-            if (!layer.active) {
-                const runtimeBtn = document.createElement('button');
-                runtimeBtn.className = 'sm-btn';
-                runtimeBtn.textContent = layer.retained ? 'Unload' : 'Load';
-                runtimeBtn.title = layer.retained
+            const runtimeBtn = document.createElement('button');
+            runtimeBtn.className = 'sm-btn';
+            runtimeBtn.textContent = layer.active
+                ? (layer.retained ? 'Unload on Leave' : 'Keep Loaded')
+                : (layer.retained ? 'Unload' : 'Load');
+            runtimeBtn.title = layer.active
+                ? (layer.retained
+                    ? 'Let this layer runtime unload after you leave'
+                    : 'Keep this layer runtime loaded after you leave')
+                : (layer.retained
                     ? 'Unload this layer runtime after saving its current state'
-                    : 'Load this layer so it can run in the background or be shown as an overlay';
-                runtimeBtn.onclick = async () => {
-                    runtimeBtn.disabled = true;
-                    try {
-                        const ok = await spacesModule.api.setLayerRuntimeLoaded?.(
-                            layer.id,
-                            !layer.retained
-                        );
-                        if (!ok) {
-                            this._notify(layer.retained
-                                ? 'Could not unload this layer runtime'
-                                : 'Could not load this layer runtime');
-                        }
-                    } catch (error) {
-                        console.warn('[SpaceMap] Could not change layer runtime state:', error);
-                        this._notify('Could not change this layer runtime');
-                    } finally {
-                        this._refreshAll();
+                    : 'Load this layer so it can run in the background or be shown as an overlay');
+            runtimeBtn.setAttribute('aria-pressed', layer.retained ? 'true' : 'false');
+            runtimeBtn.onclick = async () => {
+                runtimeBtn.disabled = true;
+                try {
+                    const ok = await spacesModule.api.setLayerRuntimeLoaded?.(
+                        layer.id,
+                        !layer.retained
+                    );
+                    if (!ok) {
+                        this._notify(layer.retained
+                            ? 'Could not unload this layer runtime'
+                            : 'Could not load this layer runtime');
                     }
-                };
-                actions.appendChild(runtimeBtn);
-            }
+                } catch (error) {
+                    console.warn('[SpaceMap] Could not change layer runtime state:', error);
+                    this._notify('Could not change this layer runtime');
+                } finally {
+                    this._refreshAll();
+                }
+            };
+            actions.appendChild(runtimeBtn);
 
             if (layer.active) {
                 const badge = document.createElement('span');

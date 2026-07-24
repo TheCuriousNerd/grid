@@ -104,8 +104,19 @@ provide:
 - optional named `actions`
 - optional `runtimeControls` that render transient inspector controls backed by
   named actions
+- optional `runtimeScope`: `active` (the default), `visible`, or `background`
 - optional declarative `schedule` tasks and transaction-preparation hooks
 - optional `createRuntime(context)` lifecycle factory
+
+Runtime scope follows the layer lifecycle. `active` components run only in the
+layer the user currently occupies. Presentation components that opt into
+`visible` also run while their retained layer is shown as a Space Map overlay,
+without making that layer editable, pickable, or part of active physics and
+navigation queries. `background` components continue running whenever their
+layer runtime is retained, even when it is hidden. Global environment,
+interaction, physics, and navigation components remain active-only so
+overlaid layers cannot compete for singleton renderer state or affect the
+current layer's simulation.
 
 The schema supports text, numbers with ranges, linked slider/number controls,
 booleans, alpha-aware colors, choices, assets, three-dimensional direction

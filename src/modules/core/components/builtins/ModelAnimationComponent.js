@@ -748,6 +748,7 @@ export function createModelAnimationComponentDefinition() {
         description: 'Plays animation clips from an attached Model component or model file object.',
         category: 'Animation',
         targets: ['object'],
+        runtimeScope: 'visible',
         allowMultiple: false,
         defaultProperties: {
             clip: '',

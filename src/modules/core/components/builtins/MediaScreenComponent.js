@@ -948,6 +948,7 @@ export function createMediaScreenComponentDefinition() {
         description: 'Places an image, animated GIF, video, PDF page, or managed web surface on an object.',
         category: 'Media',
         targets: ['object'],
+        runtimeScope: 'visible',
         allowMultiple: true,
         defaultProperties: {
             sourceMode: 'asset',

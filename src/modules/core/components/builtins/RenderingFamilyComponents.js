@@ -1063,7 +1063,8 @@ export function createMeshRendererComponentDefinition() {
     return {
         type: 'mesh-renderer', version: 1, displayName: 'Mesh Renderer', category: 'Rendering',
         description: 'Controls stable material slots, render layers, shadows, ordering, and bounded presentation without replacing shared renderer state.',
-        targets: ['object'], allowMultiple: false, replication: RENDER_REPLICATION,
+        targets: ['object'], runtimeScope: 'visible',
+        allowMultiple: false, replication: RENDER_REPLICATION,
         defaultProperties: {
             visible: true, castShadow: true, receiveShadow: true, frustumCulled: true,
             layerMask: 1, renderOrder: 0, priority: 0, materialSlots: [],
@@ -1087,7 +1088,8 @@ export function createLODGroupComponentDefinition() {
     return {
         type: 'lod-group', version: 1, displayName: 'LOD Group', category: 'Rendering',
         description: 'Selects an authored child representation from stable distance or screen-size thresholds.',
-        targets: ['object'], allowMultiple: false, replication: RENDER_REPLICATION,
+        targets: ['object'], runtimeScope: 'visible',
+        allowMultiple: false, replication: RENDER_REPLICATION,
         defaultProperties: { levels: [] },
         propertySchema: { levels: { type: 'any', label: 'LOD levels (JSON)' } },
         createRuntime: (context) => new LODGroupComponentRuntime(context)
@@ -1098,7 +1100,8 @@ export function createDecalComponentDefinition() {
     return {
         type: 'decal', version: 1, displayName: 'Decal', category: 'Rendering',
         description: 'Adds a bounded projected-surface proxy owned and budgeted by this component.',
-        targets: ['object'], allowMultiple: true, replication: RENDER_REPLICATION,
+        targets: ['object'], runtimeScope: 'visible',
+        allowMultiple: true, replication: RENDER_REPLICATION,
         defaultProperties: {
             width: 1, height: 1, depth: 1, offset: { x: 0, y: 0, z: 0.01 },
             rotation: { x: 0, y: 0, z: 0 }, color: '#ffffff', opacity: 1,
@@ -1120,7 +1123,8 @@ export function createReflectionProbeComponentDefinition() {
     return {
         type: 'reflection-probe', version: 1, displayName: 'Reflection / Light Probe', category: 'Rendering',
         description: 'Captures a bounded local cubemap on demand or at a throttled rate; capture data is transient.',
-        targets: ['object'], allowMultiple: true, replication: RENDER_REPLICATION,
+        targets: ['object'], runtimeScope: 'visible',
+        allowMultiple: true, replication: RENDER_REPLICATION,
         defaultProperties: {
             resolution: 128, near: 0.1, far: 100, mode: 'interval',
             updateRate: 0.25, intensity: 1, materialSlots: [], priority: 0
@@ -1144,7 +1148,8 @@ export function createRenderVisibilityComponentDefinition() {
     return {
         type: 'render-visibility', version: 1, displayName: 'Render Layer / Visibility', category: 'Rendering',
         description: 'Applies render layers, distance visibility, and frustum policy at a bounded update rate.',
-        targets: ['object'], allowMultiple: false, replication: RENDER_REPLICATION,
+        targets: ['object'], runtimeScope: 'visible',
+        allowMultiple: false, replication: RENDER_REPLICATION,
         defaultProperties: {
             visible: true, layerMask: 1, minDistance: 0,
             maxDistance: 1000000, frustumCulled: true, occlusion: false
@@ -1200,7 +1205,7 @@ export function createVFXGraphComponentDefinition() {
     return {
         type: 'vfx-graph', version: 1, displayName: 'VFX Graph', category: 'Effects',
         description: 'Runs a reusable bounded multi-emitter/module VFX asset with CPU fallback, events, sub-emitters, collision, LOD, and renderer budgets.',
-        targets: ['object'], allowMultiple: true,
+        targets: ['object'], runtimeScope: 'visible', allowMultiple: true,
         replication: {
             runtime: 'local-only', fields: { '*': 'authored-configuration' },
             commands: {

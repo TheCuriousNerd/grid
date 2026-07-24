@@ -107,21 +107,23 @@ test('network adapter accepts only verified peer-bound signed messages and has n
     assert.equal(listeners.has('component-runtime-v1'), false);
 });
 
-test('replication interest follows verified presence activity for one owned layer only', () => {
+test('replication interest includes verified visitors of owned visible overlay layers', () => {
     const owner = { id: 'owner-peer', publicKey: 'owner-key' };
-    const visitor = { id: 'visitor-peer', publicKey: 'visitor-key' };
-    const other = { id: 'other-peer', publicKey: 'other-key' };
-    const peers = [owner, visitor, other];
+    const visitorA = { id: 'visitor-a-peer', publicKey: 'visitor-a-key' };
+    const visitorB = { id: 'visitor-b-peer', publicKey: 'visitor-b-key' };
+    const peers = [owner, visitorA, visitorB];
     const verified = new Set(peers.map((peer) => peer.publicKey));
+    const allowedVisitors = new Set(['visitor-a-key', 'visitor-b-key']);
     let context = { type: 'personal', owner: 'local-key', targetLayer: 2 };
+    let visibleLayerIds = [2, 1];
     let blocked = [];
     const presences = [
         {
-            publicKey: 'visitor-key',
+            publicKey: 'visitor-a-key',
             activity: { context: 'visiting', owner: 'local-key', layerId: 2 }
         },
         {
-            publicKey: 'other-key',
+            publicKey: 'visitor-b-key',
             activity: { context: 'visiting', owner: 'local-key', layerId: 1 }
         },
         {
@@ -141,7 +143,11 @@ test('replication interest follows verified presence activity for one owned laye
         } }],
         ['core.spaces', { api: {
             getContext: () => context,
-            getActiveLayer: () => context.targetLayer
+            getActiveLayer: () => context.targetLayer,
+            getVisibleLayerIds: () => [...visibleLayerIds]
+        } }],
+        ['core.permissions', { api: {
+            canUserVisitLayer: (publicKey) => allowedVisitors.has(publicKey)
         } }],
         ['core.presence', { api: { getRemotePresences: () => presences } }]
     ]);
@@ -151,14 +157,28 @@ test('replication interest follows verified presence activity for one owned laye
 
     assert.deepEqual(adapter.listInterestedPeers({
         layerOwner: 'local-key', layerId: 2
-    }), [{ peerId: 'visitor-peer', publicKey: 'visitor-key' }]);
+    }), [{ peerId: 'visitor-a-peer', publicKey: 'visitor-a-key' }]);
+    assert.deepEqual(adapter.listInterestedPeers({
+        layerOwner: 'local-key', layerId: 1
+    }), [{ peerId: 'visitor-b-peer', publicKey: 'visitor-b-key' }]);
 
-    verified.delete('visitor-key');
+    allowedVisitors.delete('visitor-b-key');
+    assert.deepEqual(adapter.listInterestedPeers({
+        layerOwner: 'local-key', layerId: 1
+    }), [], 'a visible private layer does not trust self-asserted visitor activity');
+    allowedVisitors.add('visitor-b-key');
+
+    visibleLayerIds = [2];
+    assert.deepEqual(adapter.listInterestedPeers({
+        layerOwner: 'local-key', layerId: 1
+    }), [], 'a retained visitor is not interested once its layer is no longer visible');
+
+    verified.delete('visitor-a-key');
     assert.deepEqual(adapter.listInterestedPeers({
         layerOwner: 'local-key', layerId: 2
     }), []);
-    verified.add('visitor-key');
-    blocked = [{ publicKey: 'visitor-key' }];
+    verified.add('visitor-a-key');
+    blocked = [{ publicKey: 'visitor-a-key' }];
     assert.deepEqual(adapter.listInterestedPeers({
         layerOwner: 'local-key', layerId: 2
     }), []);
