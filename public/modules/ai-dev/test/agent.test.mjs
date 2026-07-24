@@ -964,6 +964,146 @@ test('workspace data APIs expose bounded regular files without following links',
     }
 });
 
+test('workspace delete removes one sandbox file and reset restores the default scaffold', async (t) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'grid-ai-dev-workspace-reset-'));
+    const host = new AgentHost({ dataDir, enabled: true, adapterName: 'mock' });
+    const session = createHostSession(host);
+    try {
+        const workspace = host._ensureWorkspace(session);
+        await fs.mkdir(path.join(workspace, 'assets'), { recursive: true });
+        await fs.writeFile(path.join(workspace, 'assets', 'notes.txt'), 'scratch', 'utf8');
+        await fs.writeFile(path.join(workspace, 'module.js'), 'export default { edited: true };', 'utf8');
+
+        assert.deepEqual(
+            await host._deleteWorkspaceFile(session, 'assets/notes.txt'),
+            { path: 'assets/notes.txt', deleted: true, droppedAttachmentIds: [] }
+        );
+        await assert.rejects(
+            fs.stat(path.join(workspace, 'assets', 'notes.txt')),
+            { code: 'ENOENT' }
+        );
+        assert.equal((await fs.stat(path.join(workspace, 'assets'))).isDirectory(), true,
+            'deleting a file leaves its containing workspace directory in place');
+
+        for (const managed of ['AGENTS.md', 'README.md']) {
+            await assert.rejects(
+                host._deleteWorkspaceFile(session, managed),
+                /managed AI Dev guidance/i
+            );
+            assert.equal((await fs.stat(path.join(workspace, managed))).isFile(), true);
+        }
+        await assert.rejects(
+            host._deleteWorkspaceFile(session, '../authorized-profiles.json'),
+            /outside|choose/i
+        );
+        await assert.rejects(
+            host._deleteWorkspaceFile(session, 'assets'),
+            /not a regular file/i
+        );
+        await assert.rejects(
+            host._deleteWorkspaceFile(session, 'assets/notes.txt'),
+            /does not exist/i
+        );
+
+        const attachment = await host._uploadAttachment(session, {
+            name: 'dropped.txt',
+            mimeType: 'text/plain',
+            size: 7,
+            data: Buffer.from('dropped', 'utf8').toString('base64')
+        });
+        assert.equal(session.attachments.size, 1);
+        const deletedImport = await host._deleteWorkspaceFile(
+            session,
+            `import-${attachment.attachmentId}-dropped.txt`
+        );
+        assert.equal(session.attachments.size, 0,
+            'a deleted import no longer counts as a pending attachment');
+        assert.deepEqual(deletedImport.droppedAttachmentIds, [attachment.attachmentId],
+            'the client is told which composer chips the delete invalidated');
+
+        const outside = path.join(dataDir, 'outside-reset.txt');
+        await fs.writeFile(outside, 'KEEP_ME', 'utf8');
+        let symlinkCreated = false;
+        try {
+            await fs.symlink(outside, path.join(workspace, 'leak.txt'));
+            symlinkCreated = true;
+        } catch (error) {
+            if (process.platform === 'win32' && ['EPERM', 'EACCES'].includes(error?.code)) {
+                t.diagnostic('Skipping symlink assertions because Windows denied symlink creation');
+            } else {
+                throw error;
+            }
+        }
+        await fs.mkdir(path.join(workspace, 'generated', 'nested'), { recursive: true });
+        await fs.writeFile(path.join(workspace, 'generated', 'nested', 'deep.js'), 'export default {};', 'utf8');
+        await host._uploadAttachment(session, {
+            name: 'still-pending.txt',
+            mimeType: 'text/plain',
+            size: 7,
+            data: Buffer.from('pending', 'utf8').toString('base64')
+        });
+
+        const reset = await host._resetWorkspace(session);
+        assert.equal(reset.reset, true);
+        assert.ok(reset.removed >= 4, `removed ${reset.removed} top-level entries`);
+        assert.equal(session.attachments.size, 0);
+        assert.equal(session.workspace, workspace, 'the workspace keeps its canonical path');
+        await assert.rejects(fs.stat(path.join(workspace, 'generated')), { code: 'ENOENT' });
+        await assert.rejects(fs.stat(path.join(workspace, 'assets')), { code: 'ENOENT' });
+        if (symlinkCreated) {
+            await assert.rejects(fs.lstat(path.join(workspace, 'leak.txt')), { code: 'ENOENT' });
+            assert.equal(await fs.readFile(outside, 'utf8'), 'KEEP_ME',
+                'reset unlinks a planted symlink instead of following it');
+        }
+
+        const restored = await host._listWorkspace(session);
+        for (const expected of [
+            'AGENTS.md',
+            'README.md',
+            'module.js',
+            'references/hello-grid.js',
+            'references/MODULE_SYSTEM.md',
+            'references/HOT_RELOAD.md'
+        ]) {
+            assert.ok(restored.files.some((file) => file.path === expected), expected);
+        }
+        assert.equal(restored.files.length, 6, 'reset leaves only the default scaffold');
+        assert.match(
+            await fs.readFile(path.join(workspace, 'module.js'), 'utf8'),
+            /ext\.ai-dev-workspace/,
+            'reset restores the starter module rather than the edited source'
+        );
+
+        const resetThread = {
+            id: 'thread-reset',
+            sessionId: session.id,
+            activeTurnId: null,
+            // _startTurn sets this before awaiting the adapter and only learns
+            // the turn id when that await returns; a reset arriving in that
+            // window must not clear the cwd under a starting turn.
+            turnStarting: true,
+            events: []
+        };
+        host.threads.set('thread-reset', resetThread);
+        session.threads.add('thread-reset');
+        await assert.rejects(
+            host._resetWorkspace(session),
+            /Stop the active Codex turn/i,
+            'a turn that has not yet returned its id still blocks reset'
+        );
+
+        resetThread.turnStarting = false;
+        resetThread.activeTurnId = 'turn-reset';
+        await assert.rejects(
+            host._resetWorkspace(session),
+            /Stop the active Codex turn/i
+        );
+    } finally {
+        await host.close();
+        await fs.rm(dataDir, { recursive: true, force: true });
+    }
+});
+
 test('module workspace requests review, syntax-check, and integrity-pin source without executing it', async () => {
     const previousAdapter = process.env.GRID_AI_DEV_ADAPTER;
     process.env.GRID_AI_DEV_ADAPTER = 'mock';
@@ -1063,6 +1203,32 @@ test('module workspace requests review, syntax-check, and integrity-pin source w
         const traversal = await client.request('workspace/read', { path: '../profile_vault.json' });
         assert.equal(traversal.ok, false);
         assert.match(traversal.error.message, /outside|choose/i);
+
+        const deletedManaged = await client.request('workspace/delete', { path: 'AGENTS.md' });
+        assert.equal(deletedManaged.ok, false);
+        assert.match(deletedManaged.error.message, /managed AI Dev guidance/i);
+
+        const deleted = await client.request('workspace/delete', {
+            path: 'references/HOT_RELOAD.md'
+        });
+        assert.equal(deleted.ok, true);
+        assert.deepEqual(deleted.value, {
+            path: 'references/HOT_RELOAD.md',
+            deleted: true,
+            droppedAttachmentIds: []
+        });
+        const afterDelete = await client.request('workspace/list');
+        assert.equal(
+            afterDelete.value.files.some((file) => file.path === 'references/HOT_RELOAD.md'),
+            false
+        );
+
+        const reset = await client.request('workspace/reset');
+        assert.equal(reset.ok, true);
+        assert.equal(reset.value.reset, true);
+        const afterReset = await client.request('workspace/list');
+        assert.ok(afterReset.value.files.some((file) => file.path === 'references/HOT_RELOAD.md'));
+        assert.ok(afterReset.value.files.some((file) => file.path === 'module.js'));
 
         const oversizedDefaultClosed = new Promise((resolve) => {
             client.socket.once('close', (code) => resolve(code));

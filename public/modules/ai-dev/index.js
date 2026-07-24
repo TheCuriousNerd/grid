@@ -444,6 +444,12 @@ function safeWorkspacePath(value) {
     return parts.some((part) => !part || part === '.' || part === '..') ? null : path;
 }
 
+// The server rewrites the managed guidance block in these files on every
+// workspace request, so deleting one alone cannot stick. Reset rebuilds them.
+export function isManagedWorkspaceFile(path) {
+    return ['AGENTS.md', 'README.md'].includes(safeWorkspacePath(path) || '');
+}
+
 function workspaceFileName(path, fallback = 'workspace-file') {
     const part = String(path || '').split('/').filter(Boolean).at(-1);
     return (part || fallback).replace(/[\r\n/\\]/g, '-').slice(0, 180) || fallback;
@@ -1306,7 +1312,14 @@ const aiDev = {
         workspaceHeading.textContent = 'Workspace files';
         const refreshWorkspace = button('↻', 'Reload the private workspace file list');
         refreshWorkspace.setAttribute('aria-label', 'Refresh workspace files');
-        workspaceToolbar.append(workspaceHeading, refreshWorkspace);
+        const resetWorkspace = button(
+            'Reset',
+            'Delete every workspace file and restore the default sandbox'
+        );
+        resetWorkspace.setAttribute('aria-label', 'Reset workspace to default');
+        resetWorkspace.style.padding = '4px 8px';
+        resetWorkspace.style.font = '11px system-ui';
+        workspaceToolbar.append(workspaceHeading, resetWorkspace, refreshWorkspace);
         const workspaceControls = makeElement(
             'div',
             '',
@@ -1427,9 +1440,15 @@ const aiDev = {
         const installReview = button('Load & install', 'Run and persist the exact hash-pinned source');
         const downloadWorkspace = button('Download', 'Download the selected bounded workspace file');
         const placeWorkspace = button('Place in space', 'Create an undoable Grid file entity');
+        const deleteWorkspace = button(
+            'Delete',
+            'Permanently delete the selected file from the private workspace'
+        );
+        deleteWorkspace.style.borderColor = '#5d3038';
+        deleteWorkspace.style.color = '#f0b8b8';
         workspaceActions.append(
             reviewFile, syntaxTest, loadSession, installReview,
-            downloadWorkspace, placeWorkspace
+            downloadWorkspace, placeWorkspace, deleteWorkspace
         );
         const workspaceWarning = makeElement(
             'small',
@@ -1463,12 +1482,12 @@ const aiDev = {
             saveLimits, limitsRevision: -1,
             pairingInfo, pairingLabel, pairingInput, pair,
             chatTab, workspaceTab, conversation, workspace, activeTab: 'chat',
-            workspaceList, workspaceStatus, refreshWorkspace,
+            workspaceList, workspaceStatus, refreshWorkspace, resetWorkspace,
             workspaceSearch, workspaceSort, workspaceSortDirection,
             workspaceQuery: '', workspaceSortBy: 'name', workspaceSortDir: 'asc',
             workspacePreviewName, workspacePreviewMeta, workspacePreview, reviewMeta,
             reviewFile, syntaxTest, loadSession, installReview,
-            downloadWorkspace, placeWorkspace
+            downloadWorkspace, placeWorkspace, deleteWorkspace
         };
         this.views.add(view);
 
@@ -1508,6 +1527,7 @@ const aiDev = {
         chatTab.onclick = () => this._setViewTab(view, 'chat');
         workspaceTab.onclick = () => this._setViewTab(view, 'workspace');
         refreshWorkspace.onclick = () => void this._refreshWorkspaceFiles();
+        resetWorkspace.onclick = () => void this._resetWorkspace();
         workspaceSearch.oninput = () => {
             view.workspaceQuery = workspaceSearch.value;
             this._renderWorkspace(view, this.status.connected === true);
@@ -1535,6 +1555,9 @@ const aiDev = {
             this.workspaceSelectedPath
         );
         placeWorkspace.onclick = () => void this._placeWorkspaceFile(
+            this.workspaceSelectedPath
+        );
+        deleteWorkspace.onclick = () => void this._deleteWorkspaceFile(
             this.workspaceSelectedPath
         );
         const isAttachmentDrag = (event) => {
@@ -2484,6 +2507,19 @@ const aiDev = {
                 label: 'Copy Relative Path',
                 icon: '⧉',
                 action: () => void this._copyWorkspacePath(file.path)
+            },
+            { separator: true },
+            {
+                label: 'Delete File',
+                icon: '␡',
+                disabled: isManagedWorkspaceFile(file.path),
+                action: () => void this._deleteWorkspaceFile(file.path)
+            },
+            {
+                label: 'Reset Workspace to Default',
+                icon: '⟲',
+                disabled: this.busy || this._hasPendingFileTransfers(),
+                action: () => void this._resetWorkspace()
             }
         ], { source: 'ai-dev-workspace', path: file.path });
         return true;
@@ -2682,6 +2718,126 @@ const aiDev = {
             return false;
         }
         this._notify(`Downloading ${preview.file.name}`);
+        return true;
+    },
+
+    _forgetWorkspaceFile(path) {
+        const cached = this.workspaceFileCache.get(path);
+        if (cached) {
+            this.workspaceFileCache.delete(path);
+            this.workspaceFileCacheBytes = Math.max(
+                0,
+                this.workspaceFileCacheBytes - (cached.file?.size || 0)
+            );
+        }
+        if (this.workspaceSelectedPath === path) this.workspaceSelectedPath = null;
+        if (this.workspacePreview?.record?.path === path) this.workspacePreview = null;
+        // A frozen review of a removed file could still be loaded from memory,
+        // but its syntax test and integrity pin no longer have a source of
+        // truth on disk. Drop it instead of leaving stale Load buttons armed.
+        if (this.review?.origin === 'workspace' && this.review.path === path) this.review = null;
+    },
+
+    // A dropped file is uploaded into the workspace and held as a pending
+    // attachment until the next turn sends it. Deleting or resetting removes
+    // the server's copy, so a composer chip left behind would only fail at the
+    // next Send with an attachmentId the session no longer has.
+    _dropAttachments(ids) {
+        const dropped = new Set(
+            (Array.isArray(ids) ? ids : []).filter((id) => typeof id === 'string' && id)
+        );
+        if (!dropped.size) return 0;
+        let removed = 0;
+        for (const view of this.views) {
+            const kept = view.attachments.filter(
+                (attachment) => !dropped.has(attachment.attachmentId)
+            );
+            if (kept.length === view.attachments.length) continue;
+            removed += view.attachments.length - kept.length;
+            view.attachments = kept;
+            this._renderView(view);
+        }
+        return removed;
+    },
+
+    // Bytes still on their way into the workspace. _addFiles counts an upload
+    // from the moment it starts sending; fileTasks additionally covers reading
+    // a Grid-side blob before that. An upload that lands after a reset would
+    // write a fresh import into the rebuilt sandbox and re-arm its tray, so
+    // reset waits for both to drain.
+    _hasPendingFileTransfers() {
+        for (const view of this.views) {
+            if (view.uploadingFiles > 0 || (view.fileTasks?.size || 0) > 0) return true;
+        }
+        return false;
+    },
+
+    async _deleteWorkspaceFile(path) {
+        const safePath = safeWorkspacePath(path);
+        if (!safePath) {
+            this._notify('Select a workspace file to delete');
+            return false;
+        }
+        if (isManagedWorkspaceFile(safePath)) {
+            this._notify(
+                `${safePath} is Grid's managed guidance; reset the workspace to rebuild it`
+            );
+            return false;
+        }
+        if (!window.confirm(
+            `Permanently delete ${safePath} from the private AI Dev workspace? ` +
+            'This cannot be undone.'
+        )) return false;
+        let result;
+        try {
+            result = await this._request('workspace/delete', { path: safePath });
+        } catch (error) {
+            this._notify(`Delete failed: ${error.message}`);
+            return false;
+        }
+        this._forgetWorkspaceFile(safePath);
+        const unattached = this._dropAttachments(result?.droppedAttachmentIds);
+        await this._refreshWorkspaceFiles();
+        this._notify(
+            `Deleted ${safePath}` +
+            (unattached ? ' · removed it from the unsent attachments' : '')
+        );
+        return true;
+    },
+
+    async _resetWorkspace() {
+        // Checked before the modal: confirm() blocks this thread, so no upload
+        // can start or finish between this check and the request going out.
+        if (this._hasPendingFileTransfers()) {
+            this._notify('Wait for the pending file uploads to finish before resetting');
+            return false;
+        }
+        if (!window.confirm(
+            'Reset the private AI Dev workspace to its default sandbox? Every file Codex ' +
+            'created, and every file you dropped into this window, is deleted. ' +
+            'This cannot be undone.'
+        )) return false;
+        let result;
+        try {
+            result = await this._request('workspace/reset');
+        } catch (error) {
+            this._notify(`Reset failed: ${error.message}`);
+            return false;
+        }
+        this.workspaceFileCache.clear();
+        this.workspaceFileCacheBytes = 0;
+        this.workspaceSelectedPath = null;
+        this.workspacePreview = null;
+        if (this.review?.origin === 'workspace') this.review = null;
+        // The server dropped every pending attachment copy with the workspace,
+        // so unsent trays would only fail at the next turn.
+        for (const view of this.views) view.attachments = [];
+        await this._refreshWorkspaceFiles();
+        const removed = Number(result?.removed) || 0;
+        this._notify(
+            'Workspace reset to default' +
+            (removed ? ` · removed ${removed} top-level entr${removed === 1 ? 'y' : 'ies'}` : '')
+        );
         return true;
     },
 
@@ -3197,6 +3353,24 @@ const aiDev = {
         );
         setButtonEnabled(view.downloadWorkspace, selectedReady);
         setButtonEnabled(view.placeWorkspace, selectedReady);
+        // Removal needs only a listed path, never loaded bytes.
+        setButtonEnabled(
+            view.deleteWorkspace,
+            connected && !this.workspaceRefreshing && !!selectedRecord &&
+                !isManagedWorkspaceFile(selectedRecord.path)
+        );
+        // The server refuses to clear the sandbox under a running Codex turn,
+        // and an in-flight upload would land in the rebuilt one.
+        const uploading = this._hasPendingFileTransfers();
+        setButtonEnabled(
+            view.resetWorkspace,
+            connected && !this.workspaceRefreshing && !this.busy && !uploading
+        );
+        view.resetWorkspace.title = this.busy
+            ? 'Stop the active Codex turn before resetting the workspace'
+            : uploading
+                ? 'Wait for the pending file uploads to finish before resetting'
+                : 'Delete every workspace file and restore the default sandbox';
     },
 
     _renderView(view) {
