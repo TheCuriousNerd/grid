@@ -141,6 +141,23 @@ function wireGuest(record, guest) {
         return { action: 'deny' };
     });
 
+    // While a guest has focus the host window receives literally nothing —
+    // Escape, F5, arrows and "/" all go to the guest's own process, so every
+    // Grid shortcut is dead until the user clicks back out with the mouse.
+    // Escape is Grid's universal cancel, so it doubles as the way out.
+    //
+    // Deliberately not preventDefault: the page still gets its Escape and can
+    // close its own menu or dialog. Focus returns to Grid either way, which
+    // means one Escape both dismisses in-page UI and gives the keyboard back.
+    guest.on('before-input-event', (_event, input) => {
+        if (input.type !== 'keyDown' || input.key !== 'Escape') return;
+        const owner = record.ownerKey;
+        if (!owner || owner.isDestroyed?.() || owner.webContents?.isDestroyed?.()) return;
+        owner.webContents.send('grid:browser-surface-release-focus', {
+            surfaceId: record.surfaceId
+        });
+    });
+
     guest.on('render-process-gone', () => {
         record.lastError = 'The page crashed';
         pushState(record);

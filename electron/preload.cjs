@@ -252,6 +252,21 @@ async function waitForLegacyGrant(file, referencePath = null, grantId = null, ca
 const panelSurfaces = new Map();   // surfaceId -> { partition, element, host }
 const panelStateListeners = new Map(); // surfaceId -> Set<callback>
 
+// Escape inside a guest asks for the keyboard back. This has to happen in the
+// renderer: focusing and blurring the ELEMENT is what actually moves keyboard
+// focus between the embedder and a guest, while webContents.focus() from the
+// main process does not.
+ipcRenderer.on('grid:browser-surface-release-focus', (_event, payload = {}) => {
+    const surface = panelSurfaces.get(payload.surfaceId);
+    if (!surface?.element) return;
+    try {
+        surface.element.blur();
+        // Blurring the guest leaves focus on the document, which is where
+        // Grid's own key handling expects it.
+        if (document.activeElement === surface.element) document.body?.focus?.();
+    } catch { /* the panel may be mid-teardown */ }
+});
+
 ipcRenderer.on('grid:browser-surface-state', (_event, payload = {}) => {
     const listeners = panelStateListeners.get(payload.surfaceId);
     if (!listeners) return;
