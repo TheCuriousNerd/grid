@@ -585,7 +585,9 @@ export class WindowManager {
 
         const scene = this.grid.modules.get('core.scene');
         const entities = this.grid.modules.get('core.entities');
-        const activeEntityIds = this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.();
+        const spaces = this.grid.modules.get('core.spaces')?.api;
+        const visibleEntityIds = spaces?.getVisibleEntityIds?.()
+            || spaces?.getActiveEntityIds?.();
         this._bindPlacedWindowFallbackCanvas(scene?.renderer?.domElement || null);
 
         this._syncPlacedWindowLayerMode(scene);
@@ -600,7 +602,7 @@ export class WindowManager {
             win.cssObj.position.copy(entity.position);
             win.cssObj.rotation.copy(entity.rotation);
             win.cssObj.scale.setScalar(WINDOW_WORLD_SCALE * entity.scale.x);
-            this._syncPlacedWindowVisibility(win, entity, activeEntityIds);
+            this._syncPlacedWindowVisibility(win, entity, visibleEntityIds);
             this._syncPlacedWindowPunch(win, entity, scene, camera);
         }
 
@@ -1809,9 +1811,9 @@ export class WindowManager {
         return true;
     }
 
-    _syncPlacedWindowVisibility(win, entity, activeEntityIds = null) {
+    _syncPlacedWindowVisibility(win, entity, visibleEntityIds = null) {
         if (!win?.cssObj || !entity) return false;
-        const layerVisible = !(activeEntityIds instanceof Set) || activeEntityIds.has(entity.id);
+        const layerVisible = !(visibleEntityIds instanceof Set) || visibleEntityIds.has(entity.id);
         const visible = layerVisible && entity.data?.visible !== false;
         win.placedWindowBaseVisible = visible;
         win.cssObj.visible = visible;
@@ -2707,7 +2709,8 @@ export class WindowManager {
         this._syncPlacedWindowVisibility(
             win,
             entity,
-            this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.()
+            this.grid.modules.get('core.spaces')?.api?.getVisibleEntityIds?.()
+                || this.grid.modules.get('core.spaces')?.api?.getActiveEntityIds?.()
         );
         this._syncPlacedWindowPunch(win, entity, this.grid.modules.get('core.scene'));
         win.onPlacementChange?.('world', win);
