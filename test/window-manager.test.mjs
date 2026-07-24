@@ -1079,6 +1079,38 @@ test('deleting a private anchor clears its local reconstruction record', (t) => 
     assert.equal(manager.privatePlacementRecords.has('private-anchor'), false);
 });
 
+test('window content is told when it stops being on screen', (t) => {
+    const { manager } = createHarness(t);
+    const flips = [];
+    const win = manager.create({
+        title: 'Browser',
+        onVisibilityChange: (visible) => flips.push(visible)
+    });
+
+    // Hiding a window only stops it being drawn — content holding a live
+    // resource (a browser guest, a media element) keeps running otherwise.
+    manager._minimize(win);
+    assert.deepEqual(flips, [false]);
+    manager._restoreMinimized(win, { focus: false });
+    assert.deepEqual(flips, [false, true]);
+
+    // Only genuine flips notify; repeated syncs at the same visibility do not.
+    manager._restoreMinimized(win, { focus: false });
+    assert.deepEqual(flips, [false, true]);
+
+    // A placed window follows its layer and authored visibility.
+    const entity = { id: 'anchor-vis', data: {}, position: { x: 0, y: 0, z: 0 } };
+    win.cssObj = { visible: true };
+    manager._syncPlacedWindowVisibility(win, entity, new Set());
+    assert.deepEqual(flips, [false, true, false], 'hidden by an inactive layer');
+    manager._syncPlacedWindowVisibility(win, entity, new Set(['anchor-vis']));
+    assert.deepEqual(flips, [false, true, false, true]);
+
+    entity.data.visible = false;
+    manager._syncPlacedWindowVisibility(win, entity, new Set(['anchor-vis']));
+    assert.deepEqual(flips, [false, true, false, true, false], 'hidden by authored visibility');
+});
+
 test('a private placement fails instead of becoming unrecoverable without storage', (t) => {
     const { grid, manager } = createHarness(t);
 

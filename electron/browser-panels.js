@@ -69,6 +69,8 @@ function pushState(record, extra = {}) {
             canGoBack: live ? guest.canGoBack() : false,
             canGoForward: live ? guest.canGoForward() : false,
             attached: !!live,
+            // Reported so a hidden panel can be seen to have gone quiet.
+            muted: live ? guest.isAudioMuted() : false,
             error: record.lastError || null,
             ...extra
         }
