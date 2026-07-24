@@ -18,6 +18,7 @@ import {
     createSurfaceRegistry,
     guestWebPreferences,
     parseSurfaceToken,
+    recordHistory,
     scrubAttachParams,
     surfacePartitionAttribute
 } from '../electron/browser-panel-policy.js';
@@ -282,6 +283,47 @@ test('a detached surface is reaped only after it fails to come back', () => {
     tick(15_001);
     assert.deepEqual(registry.sweepExpired().map((r) => r.surfaceId), [surface.surfaceId]);
     assert.equal(registry.size, 0);
+});
+
+test('panel history is kept by Grid, because the guest loses its own on placement', () => {
+    const { registry } = makeRegistry();
+    const record = registry.mint({ window: 'a' }, 0, 'https://start.example/');
+    assert.deepEqual(record.history, ['https://start.example/']);
+    assert.equal(record.historyIndex, 0);
+
+    recordHistory(record, 'https://second.example/');
+    recordHistory(record, 'https://third.example/');
+    assert.equal(record.historyIndex, 2);
+
+    // Re-parenting a placed window destroys the guest; its replacement reloads
+    // the URL it was already showing. That is a re-attach, not a new visit.
+    recordHistory(record, 'https://third.example/');
+    assert.equal(record.history.length, 3, 'no duplicate entry for a re-attach');
+
+    // Walking back is Grid driving the guest, so it must not append either.
+    record.replayingHistory = true;
+    record.historyIndex = 1;
+    recordHistory(record, 'https://second.example/');
+    assert.equal(record.history.length, 3);
+    assert.equal(record.historyIndex, 1);
+    assert.equal(record.replayingHistory, false, 'the flag is one-shot');
+
+    // Navigating from the middle truncates what was ahead, as a browser does.
+    recordHistory(record, 'https://branch.example/');
+    assert.deepEqual(record.history, [
+        'https://start.example/', 'https://second.example/', 'https://branch.example/'
+    ]);
+    assert.equal(record.historyIndex, 2);
+
+    // about:blank is the sentinel a guest starts on, never a visit.
+    recordHistory(record, 'about:blank');
+    assert.equal(record.history.length, 3);
+
+    // Bounded, and the index follows the shift.
+    for (let i = 0; i < 60; i++) recordHistory(record, `https://n${i}.example/`);
+    assert.equal(record.history.length, 50);
+    assert.equal(record.historyIndex, 49);
+    assert.equal(record.history.at(-1), 'https://n59.example/');
 });
 
 test('guest preferences and attach params are forced, not merely defaulted', () => {
