@@ -23,6 +23,7 @@ import aiDev, {
     downloadBrowserFile,
     ensureAiDevEmbodimentComponents,
     filterAndSortWorkspaceFiles,
+    isManagedWorkspaceFile,
     manifest,
     materializeWorkspaceFile,
     parseMessageBlocks,
@@ -891,12 +892,250 @@ test('AI Dev Workspace tab exposes explicit review and file handoff controls', a
     assert.match(source, /button\('Load & install'/);
     assert.match(source, /button\('Download'/);
     assert.match(source, /button\('Place in space'/);
+    assert.match(source, /button\(\s*'Delete',/);
+    assert.match(source, /button\(\s*'Reset',/);
     assert.match(source, /workspaceSearch\.type = 'search'/);
     assert.match(source, /workspaceSortDirection/);
     assert.match(source, /row\.oncontextmenu/);
     assert.match(source, /label: 'Copy Relative Path'/);
+    assert.match(source, /label: 'Delete File'/);
+    assert.match(source, /label: 'Reset Workspace to Default'/);
     assert.match(source, new RegExp(AI_DEV_WORKSPACE_FILE_MIME.replace(/[/.]/g, '\\$&')));
     assert.match(source, /requireCached: true/);
+});
+
+test('AI Dev deletes one confirmed workspace file and protects managed guidance', async () => {
+    const requests = [];
+    const notifications = [];
+    let refreshes = 0;
+    const instance = Object.assign({}, aiDev, {
+        workspaceFiles: [
+            { path: 'assets/notes.txt', name: 'notes.txt', size: 7, category: 'workspace' },
+            { path: 'AGENTS.md', name: 'AGENTS.md', size: 9, category: 'workspace' }
+        ],
+        workspaceFileCache: new Map([[
+            'assets/notes.txt',
+            { file: { size: 7 }, record: { path: 'assets/notes.txt' } }
+        ]]),
+        workspaceFileCacheBytes: 7,
+        workspaceSelectedPath: 'assets/notes.txt',
+        workspacePreview: { record: { path: 'assets/notes.txt' } },
+        review: { origin: 'workspace', path: 'assets/notes.txt', source: 'export default {};' },
+        _renderAll() {},
+        _notify(message) { notifications.push(message); },
+        async _request(type, payload) {
+            requests.push([type, payload]);
+            return { path: payload.path, deleted: true };
+        },
+        async _refreshWorkspaceFiles() {
+            refreshes += 1;
+            return [];
+        }
+    });
+
+    const previousWindow = globalThis.window;
+    try {
+        globalThis.window = { confirm: () => false };
+        assert.equal(await instance._deleteWorkspaceFile('assets/notes.txt'), false);
+        assert.deepEqual(requests, [], 'a declined confirmation deletes nothing');
+        assert.equal(refreshes, 0);
+
+        globalThis.window = { confirm: () => true };
+        assert.equal(await instance._deleteWorkspaceFile('AGENTS.md'), false);
+        assert.equal(await instance._deleteWorkspaceFile('../authorized-profiles.json'), false);
+        assert.deepEqual(requests, [], 'managed and out-of-sandbox paths never reach the server');
+
+        assert.equal(await instance._deleteWorkspaceFile('assets/notes.txt'), true);
+        assert.deepEqual(requests, [['workspace/delete', { path: 'assets/notes.txt' }]]);
+    } finally {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    }
+
+    assert.equal(refreshes, 1);
+    assert.equal(instance.workspaceFileCache.size, 0);
+    assert.equal(instance.workspaceFileCacheBytes, 0);
+    assert.equal(instance.workspaceSelectedPath, null);
+    assert.equal(instance.workspacePreview, null);
+    assert.equal(instance.review, null, 'a review of the deleted file is dropped');
+    assert.ok(notifications.some((message) => /Deleted assets\/notes\.txt/.test(message)));
+    assert.ok(notifications.some((message) => /managed guidance/i.test(message)));
+    assert.equal(isManagedWorkspaceFile('README.md'), true);
+    assert.equal(isManagedWorkspaceFile('references/HOT_RELOAD.md'), false);
+});
+
+test('AI Dev workspace reset clears cached bytes, review, and pending attachments', async () => {
+    const requests = [];
+    const notifications = [];
+    let refreshes = 0;
+    const view = {
+        attachments: [{ attachmentId: 'pending-1' }],
+        uploadingFiles: 0,
+        fileTasks: new Set()
+    };
+    const instance = Object.assign({}, aiDev, {
+        views: new Set([view]),
+        workspaceFiles: [{ path: 'module.js', name: 'module.js', size: 4 }],
+        workspaceFileCache: new Map([['module.js', { file: { size: 4 } }]]),
+        workspaceFileCacheBytes: 4,
+        workspaceSelectedPath: 'module.js',
+        workspacePreview: { record: { path: 'module.js' } },
+        review: { origin: 'workspace', path: 'module.js', source: 'export default {};' },
+        _renderAll() {},
+        _notify(message) { notifications.push(message); },
+        async _request(type, payload) {
+            requests.push([type, payload]);
+            return { reset: true, removed: 3 };
+        },
+        async _refreshWorkspaceFiles() {
+            refreshes += 1;
+            return [];
+        }
+    });
+
+    const previousWindow = globalThis.window;
+    try {
+        globalThis.window = { confirm: () => false };
+        assert.equal(await instance._resetWorkspace(), false);
+        assert.deepEqual(requests, [], 'a declined confirmation resets nothing');
+
+        globalThis.window = { confirm: () => true };
+        assert.equal(await instance._resetWorkspace(), true);
+    } finally {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    }
+
+    assert.deepEqual(requests, [['workspace/reset', undefined]]);
+    assert.equal(refreshes, 1);
+    assert.equal(instance.workspaceFileCache.size, 0);
+    assert.equal(instance.workspaceFileCacheBytes, 0);
+    assert.equal(instance.workspaceSelectedPath, null);
+    assert.equal(instance.workspacePreview, null);
+    assert.equal(instance.review, null);
+    assert.deepEqual(view.attachments, [], 'trays holding removed workspace copies are cleared');
+    assert.ok(notifications.some((message) => /Workspace reset to default/.test(message)));
+    assert.ok(notifications.some((message) => /removed 3 top-level entries/.test(message)));
+});
+
+test('AI Dev drops the composer chip of a deleted pending import', async () => {
+    const notifications = [];
+    const renders = [];
+    const view = {
+        attachments: [{ attachmentId: 'pending-1' }, { attachmentId: 'pending-2' }],
+        uploadingFiles: 0,
+        fileTasks: new Set()
+    };
+    const instance = Object.assign({}, aiDev, {
+        views: new Set([view]),
+        workspaceFiles: [{ path: 'import-pending-1-notes.txt', name: 'notes.txt', size: 7 }],
+        workspaceFileCache: new Map(),
+        workspaceFileCacheBytes: 0,
+        workspaceSelectedPath: null,
+        workspacePreview: null,
+        review: null,
+        _renderAll() {},
+        _renderView(target) { renders.push(target); },
+        _notify(message) { notifications.push(message); },
+        async _request(type, payload) {
+            return { path: payload.path, deleted: true, droppedAttachmentIds: ['pending-1'] };
+        },
+        async _refreshWorkspaceFiles() { return []; }
+    });
+
+    const previousWindow = globalThis.window;
+    globalThis.window = { confirm: () => true };
+    try {
+        assert.equal(await instance._deleteWorkspaceFile('import-pending-1-notes.txt'), true);
+    } finally {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    }
+
+    // The server dropped the attachment with the file; a chip left behind
+    // would send an attachmentId the session no longer has.
+    assert.deepEqual(view.attachments, [{ attachmentId: 'pending-2' }]);
+    assert.deepEqual(renders, [view]);
+    assert.ok(notifications.some((message) => /removed it from the unsent attachments/.test(message)));
+});
+
+test('AI Dev refuses to reset the workspace while a file transfer is in flight', async () => {
+    const requests = [];
+    const notifications = [];
+    const uploading = { attachments: [], uploadingFiles: 1, fileTasks: new Set() };
+    const reading = { attachments: [], uploadingFiles: 0, fileTasks: new Set([Promise.resolve()]) };
+    const instance = Object.assign({}, aiDev, {
+        views: new Set([uploading]),
+        workspaceFileCache: new Map([['module.js', { file: { size: 4 } }]]),
+        workspaceFileCacheBytes: 4,
+        review: null,
+        _renderAll() {},
+        _notify(message) { notifications.push(message); },
+        async _request(type) {
+            requests.push(type);
+            return { reset: true, removed: 0 };
+        },
+        async _refreshWorkspaceFiles() { return []; }
+    });
+
+    const previousWindow = globalThis.window;
+    globalThis.window = { confirm: () => true };
+    try {
+        // An upload that completes after the reset would write a fresh import
+        // into the rebuilt sandbox and re-arm its tray.
+        assert.equal(await instance._resetWorkspace(), false);
+        instance.views = new Set([reading]);
+        assert.equal(await instance._resetWorkspace(), false);
+        instance.views = new Set([{ attachments: [], uploadingFiles: 0, fileTasks: new Set() }]);
+        assert.equal(await instance._resetWorkspace(), true);
+    } finally {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    }
+
+    assert.deepEqual(requests, ['workspace/reset'], 'a pending transfer never reaches the server');
+    assert.equal(instance.workspaceFileCache.size, 0);
+    assert.equal(
+        notifications.filter((message) => /Wait for the pending file uploads/.test(message)).length,
+        2
+    );
+});
+
+test('AI Dev surfaces a failed workspace reset without discarding local state', async () => {
+    const notifications = [];
+    let refreshes = 0;
+    const instance = Object.assign({}, aiDev, {
+        views: new Set(),
+        workspaceFileCache: new Map([['module.js', { file: { size: 4 } }]]),
+        workspaceFileCacheBytes: 4,
+        workspaceSelectedPath: 'module.js',
+        review: { origin: 'workspace', path: 'module.js', source: 'export default {};' },
+        _renderAll() {},
+        _notify(message) { notifications.push(message); },
+        async _request() {
+            throw new Error('Stop the active Codex turn before resetting the workspace');
+        },
+        async _refreshWorkspaceFiles() {
+            refreshes += 1;
+            return [];
+        }
+    });
+
+    const previousWindow = globalThis.window;
+    globalThis.window = { confirm: () => true };
+    try {
+        assert.equal(await instance._resetWorkspace(), false);
+    } finally {
+        if (previousWindow === undefined) delete globalThis.window;
+        else globalThis.window = previousWindow;
+    }
+
+    assert.equal(refreshes, 0);
+    assert.equal(instance.workspaceFileCache.size, 1);
+    assert.equal(instance.workspaceSelectedPath, 'module.js');
+    assert.ok(instance.review);
+    assert.ok(notifications.some((message) =>
+        /Reset failed: Stop the active Codex turn/.test(message)));
 });
 
 test('AI Dev resolves Inventory, local-library, and space files as private attachments', async () => {

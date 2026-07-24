@@ -20,6 +20,7 @@ import {
 const OWNER_KEY = 'owner-public-key';
 const VISITOR_KEY = 'visitor-public-key';
 const PERSONAL_LAYER = 2;
+const PLAZA_LAYER = -1;
 const VISITING_LAYER = -2;
 
 function clone(value) {
@@ -1846,11 +1847,124 @@ test('cold startup restores every personal layer marked loaded before any user s
             running: true,
             retained: true,
             selected: true,
+            overlay: false,
+            priority: 1,
             active: false
         }
     );
     assert.ok(harness.events.some(({ event, payload }) =>
         event === 'layer:runtime-loaded' && payload.layerId === backgroundLayer));
+});
+
+test('loaded layer overlays stay visually ordered without joining the active edit scope', async () => {
+    const harness = createHarness();
+    const overlayLayer = PERSONAL_LAYER + 1;
+    const lowerLayer = PERSONAL_LAYER + 2;
+    const activeEntity = harness.addEntity(makeEntity('active-cube'));
+    const layerInfo = (id, name) => ({
+        id,
+        name,
+        owner: OWNER_KEY,
+        spaceId: 'home',
+        created: 12345 + id
+    });
+    harness.manager.layerInfo.set(overlayLayer, layerInfo(overlayLayer, 'Overlay'));
+    harness.manager.layerInfo.set(lowerLayer, layerInfo(lowerLayer, 'Lower'));
+    harness.manager.layerOrder = [PERSONAL_LAYER, overlayLayer, lowerLayer];
+    harness.manager.persistedState = {
+        version: 1,
+        savedAt: 1,
+        activeLayer: PERSONAL_LAYER,
+        backgroundLoadedLayers: [],
+        overlayLayers: [],
+        layerOrder: [...harness.manager.layerOrder],
+        layers: {
+            [overlayLayer]: {
+                spaceId: 'home',
+                layerInfo: layerInfo(overlayLayer, 'Overlay'),
+                components: [],
+                entities: [makeSavedEntity('overlay-cube')]
+            },
+            [lowerLayer]: {
+                spaceId: 'home',
+                layerInfo: layerInfo(lowerLayer, 'Lower'),
+                components: [],
+                entities: [makeSavedEntity('lower-cube')]
+            }
+        }
+    };
+
+    assert.equal(await harness.manager.loadLayerRuntime(overlayLayer), true);
+    assert.equal(await harness.manager.loadLayerRuntime(lowerLayer), true);
+    assert.equal(harness.entities.get('overlay-cube').mesh.visible, false);
+    assert.equal(await harness.manager.setLayerOverlay(overlayLayer, true), true);
+    assert.equal(harness.entities.get('overlay-cube').mesh.visible, true);
+    assert.equal(harness.manager.getActiveEntityIds().has('overlay-cube'), false,
+        'overlay objects stay outside active-layer picking and editing');
+    assert.equal(harness.manager.getVisibleEntityIds().has('overlay-cube'), true,
+        'separate renderers can include overlay objects without widening edit scope');
+
+    harness.manager.activeLayer = PLAZA_LAYER;
+    harness.manager.context = { type: 'plaza', owner: null, targetLayer: PLAZA_LAYER };
+    harness.manager._refreshAllLayerVisibility();
+    assert.equal(harness.entities.get('overlay-cube').mesh.visible, false,
+        'personal overlays are hidden while the user is in Plaza');
+    assert.equal(harness.manager.getVisibleEntityIds().has('overlay-cube'), false,
+        'alternate renderers also exclude personal overlays in Plaza');
+
+    harness.manager.activeLayer = VISITING_LAYER;
+    harness.manager.context = {
+        type: 'visiting',
+        owner: VISITOR_KEY,
+        targetLayer: 7
+    };
+    harness.manager._refreshAllLayerVisibility();
+    assert.equal(harness.entities.get('overlay-cube').mesh.visible, false,
+        'personal overlays stay hidden while visiting another user');
+
+    harness.manager.activeLayer = PERSONAL_LAYER;
+    harness.manager.context = {
+        type: 'personal',
+        owner: OWNER_KEY,
+        targetLayer: PERSONAL_LAYER
+    };
+    harness.manager._refreshAllLayerVisibility();
+    assert.equal(harness.entities.get('overlay-cube').mesh.visible, true,
+        'the saved overlay composition returns with the personal context');
+
+    assert.equal(harness.manager.reorderLayers([
+        overlayLayer,
+        PERSONAL_LAYER,
+        lowerLayer
+    ]), true);
+    assert.deepEqual(
+        harness.manager.listLayers().map(({ id }) => id),
+        [overlayLayer, PERSONAL_LAYER, lowerLayer]
+    );
+    assert.ok(
+        harness.entities.get('overlay-cube').mesh.renderOrder > activeEntity.mesh.renderOrder,
+        'the first listed layer receives the highest renderer priority'
+    );
+    assert.ok(
+        activeEntity.mesh.renderOrder > harness.entities.get('lower-cube').mesh.renderOrder
+    );
+
+    await harness.manager._persistState();
+    const persisted = harness.storageWrites.at(-1).content;
+    assert.deepEqual(persisted.overlayLayers, [overlayLayer]);
+    assert.deepEqual(persisted.layerOrder, [
+        overlayLayer,
+        PERSONAL_LAYER,
+        lowerLayer
+    ]);
+
+    assert.equal(await harness.manager.setLayerOverlay(overlayLayer, false), true);
+    assert.equal(harness.entities.get('overlay-cube').mesh.visible, false);
+    assert.equal(harness.manager.listLayers().find(
+        ({ id }) => id === overlayLayer
+    ).retained, true, 'hiding an overlay keeps its loaded runtime alive');
+    assert.equal(await harness.manager.releaseLayerRuntime(overlayLayer), true);
+    assert.equal(harness.entities.has('overlay-cube'), false);
 });
 
 test('engine startup restores marked background layers after the active layer is stable', async () => {

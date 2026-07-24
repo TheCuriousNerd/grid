@@ -4,9 +4,10 @@ An optional, self-contained Grid add-on that embeds
 [code-server](https://github.com/coder/code-server) (VS Code in the browser)
 inside a private Grid window, opened on a private per-profile workspace
 directory. Setup is automatic and there is no login screen. Files move between
-the Grid inventory and the workspace only through explicit **Import** /
-**Send to inventory** actions — nothing syncs automatically, and inventory
-blobs remain the content-addressed source of truth.
+the Grid inventory and the workspace only through explicit user actions —
+**drag items from the Inventory window onto the IDE**, **Import from
+inventory…**, or **Send to inventory** — nothing syncs automatically, and
+inventory blobs remain the content-addressed source of truth.
 
 The whole feature is this removable folder: a renderer module (`index.js`)
 plus a server add-on (`server/index.js`) discovered through `addon.json`.
@@ -79,6 +80,15 @@ all.
   its `inventory/` subfolder. Transfers are capped at 25 MB per file, listing
   is bounded, and the bridge rejects absolute paths, `..`, dotfiles, and
   symlinks.
+- Dragging from the Inventory window imports copies: the drop overlay covers
+  the whole IDE window (the code-server iframe would otherwise swallow the
+  drag), and both inventory records and Local Files rows are accepted. A
+  dropped folder is expanded client-side and recreated under `inventory/`;
+  folder segments are sanitized per level, capped at 8 levels and 64 files per
+  drop, and a directory that resolves outside the workspace is refused.
+  Module chips carry no file bytes and are skipped. An entry listed over the
+  25 MB cap is refused before its bytes are read, so a large dropped file is
+  never materialized just to be rejected.
 
 ## Security model — read this
 
