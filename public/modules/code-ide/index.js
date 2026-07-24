@@ -9,11 +9,19 @@
 // the loopback add-on WebSocket, proves the active profile's identity against
 // a signed challenge, and embeds the spawned code-server in an iframe inside
 // a private managed window. Files move between the Grid inventory and the
-// IDE workspace only through explicit Import/Export actions in this window.
+// IDE workspace only through explicit user actions in this window: the
+// Import picker, a drag from the Inventory window, or Send to inventory.
 
 const WINDOW_KIND = 'code-ide';
 const SESSION_STORAGE_KEY = 'codeIde:session:v1';
 const MAX_TRANSFER_BYTES = 25 * 1024 * 1024;
+
+// core.inventory's drag payloads: stored inventory records, and durable
+// content-addressed rows from the window's Local Files tab.
+const INVENTORY_DRAG_MIME = 'application/x-grid-inventory';
+const LOCAL_FILE_DRAG_MIME = 'application/x-grid-local-file';
+const MAX_DROP_FILES = 64;
+const MAX_DROP_DEPTH = 8;
 
 export const manifest = {
     id: 'ext.code-ide',
@@ -60,6 +68,104 @@ export function base64ToBytes(encoded) {
         bytes[index] = binary.charCodeAt(index);
     }
     return bytes;
+}
+
+export function dragCarriesInventoryFiles(types) {
+    const list = Array.from(types || []);
+    return list.includes(INVENTORY_DRAG_MIME) || list.includes(LOCAL_FILE_DRAG_MIME);
+}
+
+// Read core.inventory's drag payload without trusting its shape. A Local
+// Files row carries durable bytes by hash; an inventory drag carries stored
+// records that still have to be resolved against the live item tree.
+export function readInventoryDragPayload(dataTransfer) {
+    const parse = (mime) => {
+        try {
+            const raw = dataTransfer?.getData?.(mime) || '';
+            return raw ? JSON.parse(raw) : null;
+        } catch {
+            return null;
+        }
+    };
+    const localFile = parse(LOCAL_FILE_DRAG_MIME)?.file;
+    if (localFile && /^[a-f0-9]{64}$/i.test(String(localFile.hash || ''))) {
+        return {
+            records: [],
+            localFiles: [{
+                hash: String(localFile.hash).toLowerCase(),
+                name: typeof localFile.name === 'string' ? localFile.name : 'file',
+                mimeType: typeof localFile.mimeType === 'string' ? localFile.mimeType : '',
+                size: Number(localFile.size) || 0
+            }]
+        };
+    }
+    const records = parse(INVENTORY_DRAG_MIME)?.records;
+    return {
+        records: (Array.isArray(records) ? records : [])
+            .filter((record) => typeof record?.cid === 'string' && record.cid)
+            .map((record) => ({
+                cid: record.cid,
+                path: Array.isArray(record.path)
+                    ? record.path.filter((cid) => typeof cid === 'string')
+                    : []
+            })),
+        localFiles: []
+    };
+}
+
+// Expand dragged records into a flat, bounded import plan. Dropped folders
+// keep their shape as `directory` segments; module chips are inert handles
+// with no importable bytes, so they are skipped as in the Import picker.
+export function planWorkspaceImports(records = [], {
+    listItems = () => [],
+    maxFiles = MAX_DROP_FILES,
+    maxDepth = MAX_DROP_DEPTH
+} = {}) {
+    const entries = [];
+    const skipped = { modules: 0, folders: 0 };
+    const seen = new Set();
+    let truncated = false;
+
+    const visit = (meta, parentPath, directory, depth) => {
+        if (!meta) return;
+        if (meta.isDirectory) {
+            if (depth >= maxDepth) {
+                skipped.folders += 1;
+                return;
+            }
+            const childPath = [...parentPath, meta.cid];
+            const childDirectory = [...directory, meta.name || 'folder'];
+            for (const child of listItems(childPath) || []) {
+                visit(child, childPath, childDirectory, depth + 1);
+            }
+            return;
+        }
+        if (meta.itemType === 'module') {
+            skipped.modules += 1;
+            return;
+        }
+        const key = `${parentPath.join('/')}:${meta.cid}`;
+        if (seen.has(key)) return;
+        if (entries.length >= maxFiles) {
+            truncated = true;
+            return;
+        }
+        seen.add(key);
+        entries.push({
+            cid: meta.cid,
+            path: [...parentPath],
+            name: meta.name || 'file',
+            directory: [...directory],
+            size: Number(meta.size) || 0
+        });
+    };
+
+    for (const record of records) {
+        const parentPath = Array.isArray(record?.path) ? record.path : [];
+        const meta = (listItems(parentPath) || []).find((item) => item?.cid === record?.cid);
+        visit(meta, parentPath, [], 0);
+    }
+    return { entries, truncated, skipped };
 }
 
 function formatBytes(size) {
@@ -118,6 +224,19 @@ export default {
         this.provisioning = null;
         this.installing = false;
         this.autoFlowFailed = false;
+        this.dropActive = false;
+        this.importProgress = null;
+
+        // The Inventory window lives outside this module's DOM, so the drop
+        // overlay is armed from the drag's own start: once the pointer is over
+        // the code-server iframe the parent document stops seeing drag events,
+        // and an overlay raised on dragover would never appear.
+        const onDragStart = (event) => this._setDropActive(
+            dragCarriesInventoryFiles(event.dataTransfer?.types));
+        const onDragFinished = () => this._setDropActive(false);
+        ctx.addDOMListener(document, 'dragstart', onDragStart);
+        ctx.addDOMListener(document, 'dragend', onDragFinished);
+        ctx.addDOMListener(document, 'drop', onDragFinished);
 
         const ui = grid.modules.get('core.ui')?.api;
         ctx.use(ui?.registerWindowKind?.(WINDOW_KIND, (params, context) => {
@@ -188,9 +307,12 @@ export default {
                 terminal steps and no login screen; the window signs in through a private
                 capability URL.</p>
                 <p>The IDE opens a private per-profile workspace directory. Files move between
-                your Grid inventory and that workspace only through the explicit
-                <em>Import</em> and <em>Send to inventory</em> actions in the window footer;
-                nothing syncs automatically.</p>
+                your Grid inventory and that workspace only when you ask for it: drag items
+                from the Inventory window (I) onto the IDE window, use <em>Import from
+                inventory…</em>, or press <em>Send to inventory</em> on a workspace file.
+                Nothing syncs automatically. Dropped files land in the workspace's
+                <code>inventory/</code> folder — a dropped folder keeps its shape — and your
+                inventory keeps its own copy.</p>
                 <p><strong>Authorization is host access.</strong> The first use asks you to
                 authorize the IDE for your profile. code-server includes an integrated
                 terminal that runs as your OS user on the machine hosting the Grid backend,
@@ -576,6 +698,18 @@ export default {
         }
     },
 
+    async _importBlob(name, blob, directory = []) {
+        if (blob.size > MAX_TRANSFER_BYTES) {
+            throw new Error('Files over 25 MB cannot be imported into the workspace');
+        }
+        const buffer = new Uint8Array(await blob.arrayBuffer());
+        return await this._request('workspace/import', {
+            name,
+            ...(directory.length ? { directory } : {}),
+            data: bytesToBase64(buffer)
+        }, 90_000);
+    },
+
     async _importFromInventory(record, view) {
         const ui = this.grid.modules.get('core.ui')?.api;
         try {
@@ -583,20 +717,100 @@ export default {
                 ?.readFiles?.([{ path: record.path, cid: record.cid }]) || [];
             const entry = files[0];
             if (!entry?.blob) throw new Error('The inventory file bytes are unavailable');
-            if (entry.blob.size > MAX_TRANSFER_BYTES) {
-                throw new Error('Files over 25 MB cannot be imported into the workspace');
-            }
-            const buffer = new Uint8Array(await entry.blob.arrayBuffer());
-            const result = await this._request('workspace/import', {
-                name: entry.meta?.name || record.name || 'file',
-                data: bytesToBase64(buffer)
-            }, 90_000);
+            const result = await this._importBlob(
+                entry.meta?.name || record.name || 'file', entry.blob);
             ui?.showNotification?.(`Imported ${result.name} into the IDE workspace`, 3200);
             this._hideImportOverlay(view);
             await this._refreshWorkspaceFiles();
         } catch (error) {
             ui?.showNotification?.(`Import failed: ${error.message}`, 5200);
         }
+    },
+
+    // A drop from the Inventory window. Copy semantics in both directions:
+    // the inventory keeps every record, and the workspace gets fresh bytes
+    // under inventory/, folders included.
+    async _importDrop(payload, view) {
+        const ui = this.grid.modules.get('core.ui')?.api;
+        const inventory = this.grid.modules.get('core.inventory')?.api;
+        const files = this.grid.modules.get('core.files')?.api;
+        const plan = payload.records.length && inventory?.getItems
+            ? planWorkspaceImports(payload.records, {
+                listItems: (path) => inventory.getItems(path)
+            })
+            : { entries: [], truncated: false, skipped: { modules: 0, folders: 0 } };
+
+        const jobs = [
+            ...plan.entries.map((entry) => ({
+                name: entry.name,
+                directory: entry.directory,
+                read: async () => {
+                    const [stored] = await inventory
+                        ?.readFiles?.([{ cid: entry.cid, path: entry.path }]) || [];
+                    if (!stored?.blob) throw new Error('The stored bytes are unavailable');
+                    return { name: stored.meta?.name || entry.name, blob: stored.blob };
+                }
+            })),
+            ...payload.localFiles.map((file) => ({
+                name: file.name,
+                directory: [],
+                read: async () => {
+                    const blob = await files?.ensureBlob?.(
+                        null, { hash: file.hash, mimeType: file.mimeType });
+                    if (!blob) throw new Error('The local bytes are unavailable');
+                    return { name: file.name, blob };
+                }
+            }))
+        ];
+
+        if (!jobs.length) {
+            ui?.showNotification?.(
+                plan.skipped.modules
+                    ? 'Module chips have no file bytes to import'
+                    : 'Nothing in that drop could be imported',
+                3600
+            );
+            return;
+        }
+
+        const failures = [];
+        let imported = 0;
+        let lastResult = null;
+        this.importProgress = { done: 0, total: jobs.length };
+        this._renderAll();
+        try {
+            for (const job of jobs) {
+                try {
+                    const { name, blob } = await job.read();
+                    lastResult = await this._importBlob(name, blob, job.directory);
+                    imported += 1;
+                } catch (error) {
+                    failures.push(`${job.name} — ${error.message}`);
+                }
+                if (this.disposed) return;
+                this.importProgress = { done: imported + failures.length, total: jobs.length };
+                this._renderAll();
+            }
+        } finally {
+            this.importProgress = null;
+            this._renderAll();
+        }
+
+        if (imported) await this._refreshWorkspaceFiles().catch(() => {});
+        this._hideImportOverlay(view);
+
+        const parts = [];
+        if (imported === 1 && !failures.length) {
+            parts.push(`Imported ${lastResult?.path || jobs[0].name} into the IDE workspace`);
+        } else if (imported) {
+            parts.push(`Imported ${imported} files into the IDE workspace`);
+        }
+        if (failures.length === 1) parts.push(`1 failed: ${failures[0]}`);
+        else if (failures.length) parts.push(`${failures.length} failed: ${failures[0]}`);
+        if (plan.truncated) parts.push(`only the first ${MAX_DROP_FILES} files were taken`);
+        if (plan.skipped.modules) parts.push(`${plan.skipped.modules} module chip(s) skipped`);
+        if (plan.skipped.folders) parts.push('some folders were nested too deeply');
+        ui?.showNotification?.(parts.join(' · '), failures.length ? 5200 : 3200);
     },
 
     // --- View -------------------------------------------------------------
@@ -677,7 +891,21 @@ export default {
             'flex:1;min-height:0;overflow:auto;display:flex;flex-direction:column;gap:2px;');
         overlay.append(overlayHeader, overlayList);
 
-        root.append(header, progressRow, pairingRow, frameWrap, bridge, overlay);
+        // Raised for the whole window — including over the iframe, which would
+        // otherwise swallow the drag — while an inventory drag is in flight.
+        const dropZone = makeElement('div', 'code-ide-dropzone',
+            'position:absolute;inset:0;display:none;flex-direction:column;align-items:center;' +
+            'justify-content:center;gap:6px;z-index:7;padding:18px;text-align:center;' +
+            'border-radius:8px;background:rgba(10,14,22,0.86);border:2px dashed #37415c;');
+        const dropTitle = makeElement('div', '', 'font-size:15px;color:#dfe6ff;');
+        dropTitle.textContent = 'Drop to import into the IDE workspace';
+        const dropHint = makeElement('div', '', 'max-width:420px;font-size:12px;color:#8f99b4;');
+        dropHint.textContent =
+            'Files land in the workspace inventory/ folder; folders keep their shape. ' +
+            'Your inventory keeps its copy.';
+        dropZone.append(dropTitle, dropHint);
+
+        root.append(header, progressRow, pairingRow, frameWrap, bridge, overlay, dropZone);
 
         const view = {
             root, statusDot, statusText, startButton, stopButton, reloadButton, openButton,
@@ -686,6 +914,7 @@ export default {
             frameWrap, placeholder, iframe: null, currentFrameUrl: null,
             filesList, refreshButton, importButton,
             overlay, overlayList, expandedFolders: new Set(),
+            dropZone,
             disposed: false
         };
 
@@ -717,7 +946,33 @@ export default {
         importButton.addEventListener('click', () => this._showImportOverlay(view));
         overlayClose.addEventListener('click', () => this._hideImportOverlay(view));
 
+        for (const type of ['dragenter', 'dragover']) {
+            dropZone.addEventListener(type, (event) => {
+                if (!dragCarriesInventoryFiles(event.dataTransfer?.types)) return;
+                // core.inventory places anything dropped outside its own window
+                // into the world; consuming the event keeps this drop an import.
+                event.preventDefault();
+                event.stopPropagation();
+                event.dataTransfer.dropEffect = 'copy';
+                this._setDropHover(view, true);
+            });
+        }
+        dropZone.addEventListener('dragleave', (event) => {
+            if (event.relatedTarget && dropZone.contains(event.relatedTarget)) return;
+            this._setDropHover(view, false);
+        });
+        dropZone.addEventListener('drop', (event) => {
+            if (!dragCarriesInventoryFiles(event.dataTransfer?.types)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            // dataTransfer is only readable inside the event, so parse now.
+            const payload = readInventoryDragPayload(event.dataTransfer);
+            this._setDropActive(false);
+            void this._importDrop(payload, view);
+        });
+
         this.views.add(view);
+        this._syncDropZones();
         this._renderView(view);
         void this._connect().then(() => this._refreshStatus()).catch(() => this._renderAll());
         return view;
@@ -745,6 +1000,29 @@ export default {
         return `${this.status.url}${folder}`;
     },
 
+    _setDropActive(active) {
+        const next = !!active;
+        if (this.dropActive === next) return;
+        this.dropActive = next;
+        this._syncDropZones();
+    },
+
+    _setDropHover(view, hovering) {
+        if (view.disposed) return;
+        view.dropZone.style.borderColor = hovering ? '#4f7bff' : '#37415c';
+        view.dropZone.style.background = hovering
+            ? 'rgba(18,28,52,0.9)'
+            : 'rgba(10,14,22,0.86)';
+    },
+
+    _syncDropZones() {
+        for (const view of this.views) {
+            if (view.disposed) continue;
+            view.dropZone.style.display = this.dropActive ? 'flex' : 'none';
+            if (!this.dropActive) this._setDropHover(view, false);
+        }
+    },
+
     _renderAll() {
         for (const view of this.views) this._renderView(view);
     },
@@ -761,9 +1039,12 @@ export default {
             ? '#39d98a'
             : status.connected ? '#e8c268' : '#5b6478';
         const product = status.managed?.product || 'code-server';
-        view.statusText.textContent = provisioning
-            ? `Setting up ${product}…`
-            : this.busy
+        view.statusText.textContent = this.importProgress
+            ? `Importing ${Math.min(this.importProgress.done + 1, this.importProgress.total)} ` +
+                `of ${this.importProgress.total} file(s)…`
+            : provisioning
+                ? `Setting up ${product}…`
+                : this.busy
                 ? 'Working…'
                 : running
                     ? `Running on localhost:${status.port}`
@@ -875,7 +1156,8 @@ export default {
         if (!this.workspaceFiles.length) {
             const empty = makeElement('div', '', 'color:#5f6880;font-size:12px;padding:2px 4px;');
             empty.textContent = status.connected
-                ? 'No workspace files yet — import one from your inventory or create files in the IDE.'
+                ? 'No workspace files yet — drag files here from your inventory, ' +
+                    'use Import, or create files in the IDE.'
                 : 'Connect to list workspace files.';
             view.filesList.append(empty);
         }
