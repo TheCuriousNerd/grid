@@ -61,10 +61,22 @@ export function hasPanelBrowserBridge(target = globalThis) {
 
 let nextHostId = 1;
 
+function navButton(doc, label, title) {
+    const button = doc.createElement('button');
+    button.type = 'button';
+    button.textContent = label;
+    button.title = title;
+    button.setAttribute('aria-label', title);
+    button.style.cssText = 'flex:none;width:26px;padding:5px 0;border:1px solid #2a3138;' +
+        'border-radius:6px;background:#1f252d;color:#cfd8e3;cursor:pointer;line-height:1;';
+    return button;
+}
+
 // Panel body backed by a real browser guest. The guest element itself is built
 // by the Electron preload inside a closed shadow root on this host div, so
 // nothing here — and nothing else in the renderer — ever holds a reference to
-// it. This function only produces the box it will live in.
+// it. This function only produces the box it will live in, plus chrome driven
+// entirely by main-process state.
 export function buildBrowserGuestContent(params = {}, doc = globalThis.document, bridge = globalThis.gridDesktop) {
     const { container, bar, address, go } = buildPanelShell(doc);
 
@@ -76,28 +88,57 @@ export function buildBrowserGuestContent(params = {}, doc = globalThis.document,
     // because with a closed shadow root elementFromPoint resolves to the host.
     host.setAttribute('data-grid-window-wheel-control', 'true');
     host.style.cssText = 'flex:1;min-height:0;background:#fff;';
+    const back = navButton(doc, '‹', 'Back');
+    const forward = navButton(doc, '›', 'Forward');
+    const reload = navButton(doc, '⟳', 'Reload');
+    bar.prepend(back, forward, reload);
+    back.disabled = true;
+    forward.disabled = true;
+
+    const status = doc.createElement('div');
+    status.style.cssText = 'flex:none;padding:0 8px 6px;background:#181d24;color:#f88;' +
+        'font-size:11px;display:none;';
+
     container.appendChild(bar);
+    container.appendChild(status);
     container.appendChild(host);
 
     let surfaceId = null;
-    const navigate = (value) => {
-        const url = normalizeWebUrl(value);
-        if (!url || !surfaceId) return;
-        address.value = url;
-        bridge.browserPanel.command(surfaceId, 'navigate', { url }).catch(() => {
+    let loading = false;
+    const send = (action, payload) => {
+        if (!surfaceId) return;
+        bridge.browserPanel.command(surfaceId, action, payload).catch(() => {
             // Main reports the failure through the state channel.
         });
     };
+    const navigate = (value) => {
+        const url = normalizeWebUrl(value);
+        if (url) send('navigate', { url });
+    };
     wirePanelBar(address, go, navigate);
+    back.addEventListener('click', () => send('back'));
+    forward.addEventListener('click', () => send('forward'));
+    reload.addEventListener('click', () => send(loading ? 'stop' : 'reload'));
 
     const ready = bridge.browserPanel.create({ url: normalizeWebUrl(params.url) || null })
         .then(async (surface) => {
             surfaceId = surface.surfaceId;
             if (surface.url) address.value = surface.url;
             bridge.browserPanel.onState(surface.surfaceId, (state) => {
-                // Main sends origin + pathname computed from the live guest,
-                // never the last address typed here.
-                if (state?.url) address.value = state.url;
+                if (!state) return;
+                // Every value here is computed in the main process from the
+                // live guest. The address in particular must never echo what
+                // was typed: a panel shares a window — and when placed, a
+                // compositing surface — with Grid's own chrome, so a stale
+                // address left on screen is a spoofing surface.
+                if (state.url && doc.activeElement !== address) address.value = state.url;
+                back.disabled = !state.canGoBack;
+                forward.disabled = !state.canGoForward;
+                loading = !!state.loading;
+                reload.textContent = loading ? '✕' : '⟳';
+                reload.title = loading ? 'Stop' : 'Reload';
+                status.textContent = state.error || '';
+                status.style.display = state.error ? 'block' : 'none';
             });
             await bridge.browserPanel.mount(surface.surfaceId, hostId);
             return surface;

@@ -26,6 +26,7 @@ import {
     createSurfaceRegistry,
     guestWebPreferences,
     parseSurfaceToken,
+    recordHistory,
     scrubAttachParams,
     surfacePartitionAttribute
 } from './browser-panel-policy.js';
@@ -66,15 +67,31 @@ function pushState(record, extra = {}) {
             url,
             title: live ? guest.getTitle() || '' : '',
             loading: live ? guest.isLoading() : false,
-            canGoBack: live ? guest.canGoBack() : false,
-            canGoForward: live ? guest.canGoForward() : false,
+            // From our own history, not the guest's. Every place/retract
+            // destroys the guest and a fresh one starts with an empty history,
+            // so guest.canGoBack() drops to false the moment a panel is placed.
+            canGoBack: record.historyIndex > 0,
+            canGoForward: record.historyIndex < record.history.length - 1,
             attached: !!live,
             // Reported so a hidden panel can be seen to have gone quiet.
             muted: live ? guest.isAudioMuted() : false,
+            findMatches: record.findMatches || 0,
+            findActive: record.findActive || 0,
             error: record.lastError || null,
             ...extra
         }
     });
+}
+
+function replayHistory(record, index) {
+    const guest = record.guest;
+    const url = record.history[index];
+    if (!url || !guest || guest.isDestroyed()) return false;
+    record.historyIndex = index;
+    record.replayingHistory = true;
+    record.currentUrl = url;
+    guest.loadURL(url).catch(() => { /* did-fail-load reports it */ });
+    return true;
 }
 
 function refuseNavigation(record, details) {
@@ -112,6 +129,9 @@ function wireGuest(record, guest) {
         guest.on(event, () => {
             if (event === 'did-navigate') record.lastError = null;
             if (!guest.isDestroyed()) record.currentUrl = guest.getURL() || record.currentUrl;
+            if (event === 'did-navigate' || event === 'did-navigate-in-page') {
+                recordHistory(record, record.currentUrl);
+            }
             pushState(record);
         });
     }
@@ -158,6 +178,12 @@ function wireGuest(record, guest) {
         owner.webContents.send('grid:browser-surface-release-focus', {
             surfaceId: record.surfaceId
         });
+    });
+
+    guest.on('found-in-page', (_event, result) => {
+        record.findMatches = result?.matches ?? 0;
+        record.findActive = result?.activeMatchOrdinal ?? 0;
+        pushState(record);
     });
 
     guest.on('render-process-gone', () => {
@@ -283,11 +309,31 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
                 guest.loadURL(url).catch(() => { /* did-fail-load reports it */ });
                 break;
             }
-            case 'back': if (guest.canGoBack()) guest.goBack(); break;
-            case 'forward': if (guest.canGoForward()) guest.goForward(); break;
+            case 'back':
+                if (record.historyIndex > 0) replayHistory(record, record.historyIndex - 1);
+                break;
+            case 'forward':
+                if (record.historyIndex < record.history.length - 1) {
+                    replayHistory(record, record.historyIndex + 1);
+                }
+                break;
             case 'reload': record.lastError = null; guest.reload(); break;
             case 'stop': guest.stop(); break;
             case 'set-visible': guest.setAudioMuted(payload.visible === false); break;
+            case 'find': {
+                const query = typeof payload.query === 'string' ? payload.query.slice(0, 200) : '';
+                if (!query) { guest.stopFindInPage('clearSelection'); break; }
+                guest.findInPage(query, { forward: payload.forward !== false, findNext: !!payload.findNext });
+                break;
+            }
+            case 'stop-find': guest.stopFindInPage('clearSelection'); break;
+            case 'set-zoom': {
+                // Chromium's own range; anything wider makes a placed panel
+                // unreadable or unusable rather than merely zoomed.
+                const level = Number(payload.level);
+                if (Number.isFinite(level)) guest.setZoomLevel(Math.max(-3, Math.min(4, level)));
+                break;
+            }
             default: break;
         }
         pushState(record);

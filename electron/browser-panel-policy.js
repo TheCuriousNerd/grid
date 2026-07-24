@@ -80,6 +80,31 @@ export function scrubAttachParams(params) {
     return params;
 }
 
+const MAX_HISTORY = 50;
+
+// Grid keeps the history a panel's back button walks, because the guest's own
+// history does not survive placement: re-parenting the window destroys the
+// guest, and its replacement starts empty — measured as canGoBack flipping
+// true to false the moment a panel is placed. Entries are appended only for
+// navigations Grid did not itself drive.
+export function recordHistory(record, url) {
+    if (!record || !url || url === 'about:blank') return record;
+    if (record.replayingHistory) {
+        // This navigation IS the back/forward step; it must not become a new
+        // entry or the stack would grow every time the user walked it.
+        record.replayingHistory = false;
+        return record;
+    }
+    // A fresh guest re-loading the URL it was already showing is a re-attach,
+    // not a new visit — and that happens twice per place/retract cycle.
+    if (record.history[record.historyIndex] === url) return record;
+    record.history = record.history.slice(0, record.historyIndex + 1);
+    record.history.push(url);
+    if (record.history.length > MAX_HISTORY) record.history.shift();
+    record.historyIndex = record.history.length - 1;
+    return record;
+}
+
 export function createSurfaceRegistry({
     maxGlobal = 8,
     maxPerOwner = 4,
@@ -135,6 +160,12 @@ export function createSurfaceRegistry({
                 ownerKey,
                 generation,
                 currentUrl: url,
+                // Grid's own back/forward stack. The guest's history cannot be
+                // used: re-parenting the window on placement destroys the
+                // guest, and its replacement starts empty.
+                history: url ? [url] : [],
+                historyIndex: url ? 0 : -1,
+                replayingHistory: false,
                 guest: null,
                 attachCount: 0,
                 detachedAt: null
