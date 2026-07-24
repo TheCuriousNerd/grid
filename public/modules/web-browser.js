@@ -96,7 +96,8 @@ export function buildBrowserGuestContent(params = {}, doc = globalThis.document,
     forward.disabled = true;
 
     const popOut = navButton(doc, '⇱', 'Open in a desktop browser window');
-    bar.appendChild(popOut);
+    const staySignedIn = navButton(doc, '🔒', 'Stay signed in on this panel');
+    bar.append(staySignedIn, popOut);
 
     const status = doc.createElement('div');
     status.style.cssText = 'flex:none;padding:0 8px 6px;background:#181d24;color:#f88;' +
@@ -152,26 +153,67 @@ export function buildBrowserGuestContent(params = {}, doc = globalThis.document,
             'That window has its own separate sign-in.';
     });
 
-    const ready = bridge.browserPanel.create({ url: normalizeWebUrl(params.url) || null })
+    let unsubscribe = null;
+    const subscribe = (id) => {
+        unsubscribe?.();
+        unsubscribe = bridge.browserPanel.onState(id, (state) => {
+            if (!state) return;
+            // Every value here is computed in the main process from the live
+            // guest. The address in particular must never echo what was typed:
+            // a panel shares a window — and when placed, a compositing surface
+            // — with Grid's own chrome, so a stale address left on screen is a
+            // spoofing surface.
+            if (state.url && doc.activeElement !== address) address.value = state.url;
+            back.disabled = !state.canGoBack;
+            forward.disabled = !state.canGoForward;
+            loading = !!state.loading;
+            reload.textContent = loading ? '✕' : '⟳';
+            reload.title = loading ? 'Stop' : 'Reload';
+            status.textContent = state.error || '';
+            status.style.display = state.error ? 'block' : 'none';
+        });
+    };
+
+    let persist = params.persist === true;
+    const syncPersistChrome = () => {
+        staySignedIn.style.color = persist ? '#a78bfa' : '#cfd8e3';
+        staySignedIn.title = persist
+            ? 'Staying signed in on this panel — click to forget on exit'
+            : 'Stay signed in on this panel';
+        staySignedIn.setAttribute('aria-label', staySignedIn.title);
+        staySignedIn.setAttribute('aria-pressed', String(persist));
+    };
+    syncPersistChrome();
+
+    // A surface's session is fixed when its guest attaches, so changing this
+    // means a new surface. The page reloads, which is the same cost placement
+    // already has, and the address is carried across.
+    staySignedIn.addEventListener('click', async () => {
+        staySignedIn.disabled = true;
+        const current = address.value;
+        const previous = surfaceId;
+        surfaceId = null;
+        persist = !persist;
+        syncPersistChrome();
+        try {
+            if (previous) await bridge.browserPanel.destroy(previous);
+            const next = await bridge.browserPanel.create({ url: current || null, persist });
+            surfaceId = next.surfaceId;
+            subscribe(next.surfaceId);
+            await bridge.browserPanel.mount(next.surfaceId, hostId);
+            container._gridBrowserSurface = Promise.resolve(next);
+        } catch {
+            persist = !persist;
+            syncPersistChrome();
+        }
+        staySignedIn.disabled = false;
+    });
+
+    const ready = bridge.browserPanel.create({ url: normalizeWebUrl(params.url) || null, persist })
         .then(async (surface) => {
             surfaceId = surface.surfaceId;
             if (surface.url) address.value = surface.url;
-            bridge.browserPanel.onState(surface.surfaceId, (state) => {
-                if (!state) return;
-                // Every value here is computed in the main process from the
-                // live guest. The address in particular must never echo what
-                // was typed: a panel shares a window — and when placed, a
-                // compositing surface — with Grid's own chrome, so a stale
-                // address left on screen is a spoofing surface.
-                if (state.url && doc.activeElement !== address) address.value = state.url;
-                back.disabled = !state.canGoBack;
-                forward.disabled = !state.canGoForward;
-                loading = !!state.loading;
-                reload.textContent = loading ? '✕' : '⟳';
-                reload.title = loading ? 'Stop' : 'Reload';
-                status.textContent = state.error || '';
-                status.style.display = state.error ? 'block' : 'none';
-            });
+            subscribe(surface.surfaceId);
             await bridge.browserPanel.mount(surface.surfaceId, hostId);
             return surface;
         });

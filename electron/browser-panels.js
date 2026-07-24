@@ -38,6 +38,15 @@ import { sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 // credentials turns any navigation signal into a read oracle. The two
 // partitions are deliberately never unified.
 const PANEL_PARTITION = 'grid-panel-browser';
+// Opt-in, per panel. Signing in to something and losing it on every restart is
+// a poor browser, but a partition holding live credentials turns any
+// navigation signal a module can observe into a read oracle — so persistence
+// is a deliberate act, never the default. Still never the pop-out's jar.
+const PERSISTENT_PANEL_PARTITION = 'persist:grid-panel-browser';
+
+const partitionFor = (record) => (
+    record?.persist ? PERSISTENT_PANEL_PARTITION : PANEL_PARTITION
+);
 
 let registry = null;
 let deps = null;
@@ -226,12 +235,14 @@ export function setupBrowserPanels({
     deps = { gridWindowForContents, openExternalBrowser };
     registry = createSurfaceRegistry({ createToken });
 
-    hardenBrowsedSession(PANEL_PARTITION, {
-        allowFullscreen: false,
-        blockLoopback: true,
-        onDownload,
-        restrictSchemes: true
-    });
+    for (const partition of [PANEL_PARTITION, PERSISTENT_PANEL_PARTITION]) {
+        hardenBrowsedSession(partition, {
+            allowFullscreen: false,
+            blockLoopback: true,
+            onDownload,
+            restrictSchemes: true
+        });
+    }
 
     const sweep = setInterval(() => {
         for (const record of registry.sweepExpired()) {
@@ -255,12 +266,13 @@ export function setupBrowserPanels({
             const record = token && registry.resolveAttach(token, owner);
             if (!record) return event.preventDefault();
 
-            Object.assign(webPreferences, guestWebPreferences(PANEL_PARTITION));
+            const partition = partitionFor(record);
+            Object.assign(webPreferences, guestWebPreferences(partition));
             delete webPreferences.preload;
             scrubAttachParams(params);
             // The attribute is identity only; the line above is what decides
             // the actual session. Verified in Electron 28 that the rewrite wins.
-            params.partition = PANEL_PARTITION;
+            params.partition = partition;
 
             const queue = pendingAttach.get(contents.id) || [];
             queue.push(record);
@@ -310,9 +322,11 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
         if (payload.url && !url) throw new Error('Only http(s) web addresses can be opened');
         const record = registry.mint(owner, gridWindowGeneration(owner), url);
         if (!record) throw new Error('Too many browser panels are open');
+        record.persist = payload.persist === true;
         return {
             surfaceId: record.surfaceId,
             partition: surfacePartitionAttribute(record.token),
+            persist: record.persist,
             url
         };
     });
