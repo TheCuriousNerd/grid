@@ -1813,6 +1813,20 @@ export class WindowManager {
         return true;
     }
 
+    // Content that owns a live resource — a browser guest, a media element —
+    // needs to know when it stops being on screen. Hiding a window only stops
+    // it being drawn; anything it is playing keeps playing.
+    _notifyVisibilityChange(win, visible) {
+        if (!win?.onVisibilityChange) return;
+        if (win.lastNotifiedVisible === visible) return;
+        win.lastNotifiedVisible = visible;
+        try {
+            win.onVisibilityChange(visible, win);
+        } catch (error) {
+            console.warn('[WindowManager] onVisibilityChange failed:', error);
+        }
+    }
+
     _syncPlacedWindowVisibility(win, entity, activeEntityIds = null) {
         if (!win?.cssObj || !entity) return false;
         const layerVisible = !(activeEntityIds instanceof Set) || activeEntityIds.has(entity.id);
@@ -1820,6 +1834,7 @@ export class WindowManager {
         win.placedWindowBaseVisible = visible;
         win.cssObj.visible = visible;
         this._syncPlacedWindowPointerEvents(win);
+        this._notifyVisibilityChange(win, visible);
         if (!visible) this._clearActiveFallbackTarget({ win });
 
         // A live CSS view replaces the core:window placeholder. Keep that
@@ -1833,7 +1848,8 @@ export class WindowManager {
         title = 'Window', content = null, x = 120, y = 120, width = 260,
         height = null, resizable = true, minWidth = 180, minHeight = 80,
         kind = null, params = null, placeable = true, privatePlacement = false,
-        onDispose = null, onPlacementChange = null, refresh = null, setTab = null
+        onDispose = null, onPlacementChange = null, onVisibilityChange = null,
+        refresh = null, setTab = null
     } = {}) {
         // Flex column so the body is the part that gives when the window is
         // resized smaller than its content — it scrolls instead of clipping.
@@ -1971,6 +1987,11 @@ export class WindowManager {
             onPlacementChange: typeof onPlacementChange === 'function'
                 ? onPlacementChange
                 : null,
+            onVisibilityChange: typeof onVisibilityChange === 'function'
+                ? onVisibilityChange
+                : null,
+            // Windows start visible, so only a flip to hidden notifies.
+            lastNotifiedVisible: true,
             setTitle: (nextTitle) => {
                 if (!this.windows.has(win)) return false;
                 const next = String(nextTitle || 'Window');
@@ -2355,6 +2376,7 @@ export class WindowManager {
         win.minimized = true;
         win.minimizedEl = item;
         win.el.hidden = true;
+        this._notifyVisibilityChange(win, false);
         restoreBtn.focus();
     }
 
@@ -2365,6 +2387,7 @@ export class WindowManager {
         win.el.hidden = false;
         this._clampDesktopWindow(win);
         win.el.style.zIndex = `${++this.zCounter}`;
+        this._notifyVisibilityChange(win, true);
         if (focus) win.minimizeBtn?.focus();
     }
 

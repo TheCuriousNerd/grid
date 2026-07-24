@@ -206,6 +206,21 @@ export async function releaseBrowserGuest(content, bridge = globalThis.gridDeskt
     }
 }
 
+// Send a command to the guest behind a panel body, once its surface exists.
+// A no-op for the iframe path.
+export async function commandBrowserGuest(content, action, payload = {}, bridge = globalThis.gridDesktop) {
+    const pending = content?._gridBrowserSurface;
+    if (!pending || !bridge?.browserPanel?.command) return null;
+    try {
+        const surface = await pending;
+        if (!surface?.surfaceId) return null;
+        return await bridge.browserPanel.command(surface.surfaceId, action, payload);
+    } catch {
+        // The surface may have gone with its window or renderer generation.
+        return null;
+    }
+}
+
 export default {
     // Shared window options for both producers: the `browse` command and the
     // kind builder that rebuilds a placed panel after a reload.
@@ -228,6 +243,13 @@ export default {
             onDispose: () => {
                 this.panelContents.delete(content);
                 void releaseBrowserGuest(content);
+            },
+            // Hiding a window only stops it being drawn. A browsed page keeps
+            // running, and anything it is playing keeps playing — so a
+            // minimized panel, or one on a layer the user has switched away
+            // from, would keep making noise from nowhere.
+            onVisibilityChange: (visible) => {
+                void commandBrowserGuest(content, 'set-visible', { visible });
             }
         };
     },
