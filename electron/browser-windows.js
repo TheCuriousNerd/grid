@@ -7,41 +7,85 @@
 // session partition, so browsed pages never share cookies, storage, or any
 // bridge surface with the Grid renderer.
 
-import { BrowserView, BrowserWindow, ipcMain, session } from 'electron';
+import { BrowserView, BrowserWindow, ipcMain } from 'electron';
 import path from 'path';
 import { fileURLToPath } from 'url';
 
-import { sanitizeBrowserUrl } from './browser-urls.js';
+import { sanitizeBrowserUrl, sanitizeGuestUrl } from './browser-urls.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const TOOLBAR_HEIGHT = 44;
-const BROWSER_PARTITION = 'persist:grid-external-browser';
+export const BROWSER_PARTITION = 'persist:grid-external-browser';
 const MAX_BROWSER_WINDOWS = 24;
+// A page that calls window.open() in a loop would otherwise spawn desktop
+// windows up to MAX_BROWSER_WINDOWS and refill every slot the user closes.
+// The cap counts the whole popup tree, including the window the user opened.
+const MAX_WINDOWS_PER_ORIGIN = 5;
+const POPUP_BURST = 3;
+const POPUP_REFILL_MS = 1500;
+// Dispositions a user-meaningful popup can have. 'save-to-disk' and 'other'
+// are not windows we should be materializing.
+const POPUP_DISPOSITIONS = new Set(['new-window', 'foreground-tab', 'background-tab']);
 
 const shells = new Map(); // shellId -> shell record
 const shellsByWebContentsId = new Map(); // shell webContents.id -> shell record
 const shellsByOpener = new Map(); // opener BrowserWindow -> Set<shell record>
 let nextShellId = 1;
-let browserSessionPrepared = false;
 let resolveShellUrl = null;
+let hardenSession = null;
 
 function prepareBrowserSession() {
-    if (browserSessionPrepared) return;
-    browserSessionPrepared = true;
-    const ses = session.fromPartition(BROWSER_PARTITION);
-    // Browsed pages are arbitrary; grant only low-risk capabilities and deny
-    // everything that reaches devices, location, or notifications.
-    const allowed = new Set(['fullscreen', 'pointerLock', 'clipboard-sanitized-write']);
-    ses.setPermissionRequestHandler((_webContents, permission, callback) => {
-        callback(allowed.has(permission));
+    if (typeof hardenSession !== 'function') return;
+    // The pop-out deliberately keeps `blockLoopback` and `restrictSchemes` off.
+    // It is the surface a user reaches through an explicit `browse window
+    // <url>`, and browsing a local dev server is a supported use of it (see
+    // sanitizeBrowserUrl's contract in browser-urls.js). Guest-*initiated*
+    // navigation is still refused loopback below, and the backend's own
+    // origin/Host guards cover cross-origin fetches. `plugins: true` on the
+    // content view (Chromium's PDF viewer) is also why the scheme allowlist
+    // stays off here.
+    hardenSession(BROWSER_PARTITION, {
+        allowFullscreen: true,
+        blockLoopback: false,
+        denyDownloads: false,
+        restrictSchemes: false
     });
+}
+
+// Token bucket per content view, so a synchronous window.open() loop cannot
+// outrun the concurrent cap by reusing slots the user frees.
+function takePopupToken(shell) {
+    const now = Date.now();
+    const elapsed = now - (shell.popupRefilledAt ?? now);
+    const refill = Math.floor(elapsed / POPUP_REFILL_MS);
+    if (refill > 0) {
+        shell.popupTokens = Math.min(POPUP_BURST, (shell.popupTokens ?? POPUP_BURST) + refill);
+        shell.popupRefilledAt = now;
+    } else if (shell.popupTokens === undefined) {
+        shell.popupTokens = POPUP_BURST;
+        shell.popupRefilledAt = now;
+    }
+    if (shell.popupTokens <= 0) return false;
+    shell.popupTokens -= 1;
+    return true;
+}
+
+function popupsForOrigin(originId) {
+    let count = 0;
+    for (const record of shells.values()) {
+        if (record.originId === originId) count++;
+    }
+    return count;
 }
 
 function shellState(shell) {
     const contents = shell.view?.webContents;
     if (!contents || contents.isDestroyed()) {
-        return { url: '', title: '', loading: false, canGoBack: false, canGoForward: false, error: shell.lastError };
+        return {
+            url: '', title: '', loading: false, canGoBack: false, canGoForward: false,
+            error: shell.lastError, blockedPopups: shell.blockedPopups || 0
+        };
     }
     return {
         url: contents.getURL() || shell.pendingUrl || '',
@@ -49,7 +93,10 @@ function shellState(shell) {
         loading: contents.isLoading(),
         canGoBack: contents.canGoBack(),
         canGoForward: contents.canGoForward(),
-        error: shell.lastError
+        error: shell.lastError,
+        // Surfaced rather than swallowed: a page whose popups were refused
+        // should be able to say so instead of appearing simply broken.
+        blockedPopups: shell.blockedPopups || 0
     };
 }
 
@@ -124,7 +171,8 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
         opener,
         pendingUrl: url,
         lastError: null,
-        contentFullscreen: false
+        contentFullscreen: false,
+        blockedPopups: 0
     };
     // Popups (window.open/target=_blank) never surface an id to the renderer
     // module, so they inherit the module-opened ancestor's id. Closing that
@@ -141,15 +189,41 @@ export function openExternalBrowser(rawUrl, opener, originId = null) {
     win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
     win.webContents.on('did-finish-load', () => sendState(shell));
 
-    // Browsed content stays on the web. Middle/ctrl-clicked links and
-    // window.open spawn another managed browser window for the same opener.
-    view.webContents.on('will-navigate', (event, targetUrl) => {
-        if (!sanitizeBrowserUrl(targetUrl)) event.preventDefault();
-    });
-    view.webContents.setWindowOpenHandler(({ url: targetUrl }) => {
+    // Browsed content stays on the web, and never reaches the local machine:
+    // Grid's backend, its WebSocket router, and Grid's own app all live on
+    // loopback, so guest-initiated navigation uses sanitizeGuestUrl while the
+    // module-initiated open above keeps sanitizeBrowserUrl.
+    //
+    // `will-navigate` alone is not enough. It does not fire for server-side
+    // redirects, so a public URL that 302s to http://localhost:312 would
+    // otherwise commit unchecked.
+    // All three take a `details` event object carrying `.url`; the positional
+    // url argument is deprecated in Electron 28, and 'will-frame-navigate'
+    // never had one. Subframes are checked too — an iframe pointed at Grid's
+    // backend is exactly the case worth refusing.
+    for (const event of ['will-navigate', 'will-redirect', 'will-frame-navigate']) {
+        view.webContents.on(event, (details) => {
+            if (!sanitizeGuestUrl(details?.url)) details.preventDefault();
+        });
+    }
+    // Middle/ctrl-clicked links and window.open spawn another managed browser
+    // window for the same opener, subject to a per-origin cap and a token
+    // bucket so a `for(;;) window.open()` cannot carpet the desktop.
+    view.webContents.setWindowOpenHandler(({ url: targetUrl, disposition }) => {
+        const refuse = () => {
+            shell.blockedPopups++;
+            sendState(shell);
+            return { action: 'deny' };
+        };
+        if (disposition && !POPUP_DISPOSITIONS.has(disposition)) return refuse();
+        if (!sanitizeGuestUrl(targetUrl)) return refuse();
+        if (popupsForOrigin(shell.originId) >= MAX_WINDOWS_PER_ORIGIN) return refuse();
+        if (!takePopupToken(shell)) return refuse();
         try {
             if (!opener.isDestroyed()) openExternalBrowser(targetUrl, opener, shell.originId);
-        } catch { /* rejected URL or window cap */ }
+        } catch {
+            return refuse(); // rejected URL or window cap
+        }
         return { action: 'deny' };
     });
 
@@ -228,8 +302,13 @@ function authorizedShell(event) {
     return shell;
 }
 
-export function setupExternalBrowserWindows({ resolveShellUrl: resolver, authorizedGridWindow }) {
+export function setupExternalBrowserWindows({
+    resolveShellUrl: resolver,
+    authorizedGridWindow,
+    hardenBrowsedSession
+}) {
     resolveShellUrl = resolver;
+    hardenSession = hardenBrowsedSession;
 
     // The Grid renderer's narrow bridge: open/close a browser window. URLs
     // are re-validated here; the renderer's own normalization is only UX.

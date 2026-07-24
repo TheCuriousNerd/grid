@@ -201,7 +201,7 @@ const rejectUpgrade = (socket, status = 404, reason = 'Not Found') => {
     socket?.destroy?.();
 };
 
-const isExpectedGridBrowserRequest = (request, isTrustedBrowserOrigin) => {
+export const isExpectedGridBrowserRequest = (request, isTrustedBrowserOrigin) => {
     const origin = request?.headers?.origin || '';
     if (!isTrustedBrowserOrigin(origin)) return false;
     try {

@@ -10,7 +10,7 @@ import os from 'os'; // Added for os.tmpdir()
 import crypto from 'crypto';
 import { Transform } from 'stream';
 import { pipeline } from 'stream/promises';
-import { createAddonHost } from './addons.js';
+import { createAddonHost, isExpectedGridBrowserRequest } from './addons.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DATA_DIR_LOCK_FILE = '.grid-server.lock';
@@ -216,10 +216,63 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
             return false;
         }
     };
+    // The Host header of a request that already arrived over loopback. During
+    // DNS rebinding this is the one header still carrying the attacker's
+    // hostname, because the browser resolved that name to 127.0.0.1. An absent
+    // Host is treated as local: HTTP/1.1 requires it and browsers both always
+    // send it and forbid scripts from setting it, so only a native tool can
+    // produce a request without one.
+    const isLoopbackHostHeader = (host) => {
+        if (!host) return true;
+        try {
+            return ['localhost', '127.0.0.1', '[::1]'].includes(new URL(`http://${host}`).hostname);
+        } catch {
+            return false;
+        }
+    };
+    // Renderer WebSocket upgrades. `wss` carries the room roster, chat,
+    // direct messages, and voice signaling, and anything that upgrades here is
+    // fanned out to every local client and into the LAN mesh — so the socket
+    // must belong to this machine's own Grid renderer.
+    //
+    // Two independent conditions, because they stop different attackers:
+    //   * a loopback peer address stops the LAN and the public internet
+    //     (`server.listen(port)` binds every interface);
+    //   * a trusted, port-matched Origin stops a page from some *other* origin
+    //     in a browser on this machine, which connects from loopback and so
+    //     passes the first test. Absent Origin means a native local tool (the
+    //     smoke suite, a script), for which loopback is the whole story.
+    // Mesh links are gated separately by the `x-grid-p2p` header, which no
+    // browser can set, and never reach this function.
+    const isAuthorizedRendererUpgrade = (request) => {
+        if (!isLoopbackAddress(request?.socket?.remoteAddress)) return false;
+        if (!request?.headers?.origin) return true;
+        return isExpectedGridBrowserRequest(request, isTrustedBrowserOrigin);
+    };
+
     // Storage contains private local bytes. Browser access is limited to the
     // local Grid renderer; server-to-server mesh traffic uses WebSockets and
     // does not need these HTTP routes. This also makes CORS preflights stop an
     // arbitrary web page from filling or deleting localhost storage.
+    // Baseline response headers. `frame-ancestors 'self'` keeps an arbitrary
+    // page — including one browsed inside Grid itself — from framing Grid's
+    // own app or its storage responses, without touching anything else about
+    // how the page loads.
+    //
+    // It must stay `'self'` and not `'none'`: the PDF plugin fallback frames a
+    // `blob:` URL created by the Grid document (WorldInteractions.js:5413), and
+    // a `blob:` document inherits its creator's CSP, so `'none'` would blank
+    // the documented fallback that the verification matrix covers.
+    //
+    // Note what this does NOT do: `frame-ancestors` constrains framing only. It
+    // is no defense against a browsed page *navigating* to Grid's origin —
+    // that is what sanitizeGuestUrl and the navigation handlers in
+    // electron/browser-windows.js are for.
+    app.use((_req, res, next) => {
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Security-Policy', "frame-ancestors 'self'");
+        next();
+    });
     app.use(cors({
         origin(origin, callback) {
             callback(null, !origin || isTrustedBrowserOrigin(origin));
@@ -237,8 +290,16 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
         // Never trust Origin merely because it matches Host: both values use
         // the attacker's hostname during a DNS-rebinding request to loopback.
         const trustedBrowser = origin && isTrustedBrowserOrigin(origin);
+        // The no-Origin branch exists for native local tools, but browsers also
+        // omit Origin on same-origin GETs — so a page on a rebound hostname
+        // (evil.test resolving to 127.0.0.1) arrives here with no Origin,
+        // `Sec-Fetch-Site: same-origin`, and a loopback peer address, and would
+        // otherwise read storage. The Host header is the one value that still
+        // carries the attacker's name in that request, so require it to be
+        // loopback too.
         const trustedLocalTool = !origin &&
-            (!fetchSite || ['same-origin', 'same-site', 'none'].includes(fetchSite));
+            (!fetchSite || ['same-origin', 'same-site', 'none'].includes(fetchSite)) &&
+            isLoopbackHostHeader(req.get('host'));
         if (trustedBrowser || trustedLocalTool) return next();
         return res.status(403).json({ error: 'Local Grid storage access only' });
     });
@@ -2846,6 +2907,17 @@ async function startServerLocked(preferredPort, DATA_DIR, staticDir, releaseData
                 }
                 if (addonHost.handleUpgrade(request, socket, head)) return;
                 const isP2P = request.headers['x-grid-p2p'] === 'true';
+
+                // Mesh links come from LAN peers and carry a header no browser
+                // can set, so they are gated by that header alone and keep
+                // their existing reach. Everything else is a renderer socket
+                // and belongs to this machine: a page on the public web (or on
+                // the LAN) must not be able to upgrade here, get a welcome
+                // frame, and then ride `broadcast` and `broadcastToMesh`.
+                if (!isP2P && !isAuthorizedRendererUpgrade(request)) {
+                    socket.destroy();
+                    return;
+                }
 
                 wss.handleUpgrade(request, socket, head, (ws) => {
                     if (isP2P && p2pManager) {

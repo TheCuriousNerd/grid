@@ -1,5 +1,24 @@
 // Address-bar URL normalization shared by the external browser windows and
 // tests. Pure: no Electron imports, so Node test suites can exercise it.
+//
+// There are deliberately TWO policies here, and the split is the contract:
+//
+//   sanitizeBrowserUrl  module-initiated opens (`browse <url>`). The caller
+//                       already holds renderer authority, and browsing a local
+//                       dev server is a supported use — loopback is allowed.
+//   sanitizeGuestUrl    every guest-initiated path (will-navigate,
+//                       will-redirect, will-frame-navigate, did-start-
+//                       navigation, setWindowOpenHandler). Loopback is
+//                       refused, so a browsed page cannot reach Grid's own
+//                       backend or re-open Grid's own app at Grid's origin.
+//
+// isLoopbackHostname is a *name* filter against an *address* reachability
+// problem. It cannot see through `*.nip.io`, `localtest.me`, or classic DNS
+// rebinding, because those resolve to a loopback address at connect time
+// while carrying an ordinary public hostname. The backend's own guards
+// (loopback-`Host` requirement on /api/storage, origin-checked WebSocket
+// upgrade in server/server.js) are the primary defense; this is defence in
+// depth for the cases a name can actually catch.
 
 const MAX_URL_LENGTH = 2048;
 
@@ -31,4 +50,120 @@ export function sanitizeBrowserUrl(input) {
     if (url.protocol !== 'http:' && url.protocol !== 'https:') return null;
     if (!url.hostname) return null;
     return url.toString();
+}
+
+// Parse an IPv4 literal the way inet_aton (and therefore Chromium) does:
+// 1-4 dot-separated parts, each decimal, octal (leading 0) or hex (0x), with
+// the final part absorbing the remaining bytes ("127.1" is 127.0.0.1).
+// Returns a 32-bit host-order number, or null when the input is not an IPv4
+// literal at all. WHATWG `new URL()` already normalizes these to dotted-quad,
+// so this only matters for hostnames that did not come through URL parsing.
+function parseIPv4(hostname) {
+    const parts = hostname.split('.');
+    if (parts.length > 4) return null;
+    const values = [];
+    for (const part of parts) {
+        if (part === '') return null;
+        let value;
+        if (/^0[xX][0-9a-fA-F]+$/.test(part)) value = Number.parseInt(part.slice(2), 16);
+        else if (/^0[0-7]+$/.test(part)) value = Number.parseInt(part.slice(1), 8);
+        else if (/^\d+$/.test(part)) value = Number.parseInt(part, 10);
+        else return null;
+        if (!Number.isSafeInteger(value) || value < 0) return null;
+        values.push(value);
+    }
+    const last = values.pop();
+    // Every leading part is one byte; the last absorbs whatever is left.
+    if (values.some((value) => value > 0xff)) return null;
+    if (last > 2 ** (32 - 8 * values.length) - 1) return null;
+    let address = last;
+    for (let index = 0; index < values.length; index++) {
+        address += values[index] * 2 ** (32 - 8 * (index + 1));
+    }
+    return address >>> 0;
+}
+
+// Expand an IPv6 literal (brackets already stripped) into eight 16-bit groups,
+// including the IPv4-in-IPv6 tail forms `::ffff:127.0.0.1` and `::127.0.0.1`.
+// Returns null when the input is not an IPv6 literal.
+function parseIPv6(hostname) {
+    let text = hostname;
+    const tail = [];
+    const dotted = text.lastIndexOf(':') + 1;
+    if (text.slice(dotted).includes('.')) {
+        const address = parseIPv4(text.slice(dotted));
+        if (address === null) return null;
+        tail.push((address >>> 16) & 0xffff, address & 0xffff);
+        text = text.slice(0, dotted);
+        if (!text.endsWith(':')) return null;
+        text = text.slice(0, -1);
+        // A trailing "::" collapses to nothing here; keep the marker intact.
+        if (text.endsWith(':')) text += ':';
+    }
+    const halves = text.split('::');
+    if (halves.length > 2) return null;
+    const toGroups = (segment) => {
+        if (segment === '') return [];
+        const groups = [];
+        for (const part of segment.split(':')) {
+            if (!/^[0-9a-fA-F]{1,4}$/.test(part)) return null;
+            groups.push(Number.parseInt(part, 16));
+        }
+        return groups;
+    };
+    const head = toGroups(halves[0]);
+    const rest = halves.length === 2 ? toGroups(halves[1]) : [];
+    if (head === null || rest === null) return null;
+    const groups = halves.length === 2
+        ? [...head, ...new Array(8 - tail.length - head.length - rest.length).fill(0), ...rest, ...tail]
+        : [...head, ...tail];
+    if (groups.length !== 8 || groups.some((group) => !Number.isInteger(group))) return null;
+    return groups;
+}
+
+// True for any hostname that names the local machine: `localhost` and its
+// subdomains (reserved for loopback by RFC 6761), 127.0.0.0/8 in any of the
+// inet_aton spellings, the unspecified addresses 0.0.0.0 and ::, ::1, and the
+// IPv4-mapped/compatible IPv6 forms of all of those.
+export function isLoopbackHostname(hostname) {
+    if (typeof hostname !== 'string' || hostname === '') return false;
+    const name = hostname.toLowerCase();
+
+    if (name.startsWith('[') && name.endsWith(']')) {
+        const groups = parseIPv6(name.slice(1, -1));
+        if (!groups) return false;
+        const leadingZero = groups.slice(0, 5).every((group) => group === 0);
+        if (!leadingZero) return false;
+        // ::ffff:a.b.c.d (mapped) and ::a.b.c.d (compatible) both carry a v4
+        // address in the last two groups; anything else must be ::1 or ::.
+        if (groups[5] === 0xffff || groups[5] === 0) {
+            const address = ((groups[6] << 16) | groups[7]) >>> 0;
+            if (groups[5] === 0 && address === 1) return true;      // ::1
+            if (groups[5] === 0 && groups[6] === 0 && groups[7] === 0) return true; // ::
+            return address >>> 24 === 127 || address === 0;
+        }
+        return false;
+    }
+
+    if (name === 'localhost' || name.endsWith('.localhost')) return true;
+
+    const address = parseIPv4(name);
+    if (address === null) return false;
+    return address >>> 24 === 127 || address === 0;
+}
+
+// Guest-initiated navigation policy: a browsed page may go anywhere on the
+// public web, but never to the local machine. Grid's backend, its WebSocket
+// router, and Grid's own app all live on loopback, and a page that could
+// navigate or window.open() there would be reaching inside the app that hosts
+// it. Module-initiated opens keep using sanitizeBrowserUrl.
+export function sanitizeGuestUrl(input) {
+    const url = sanitizeBrowserUrl(input);
+    if (!url) return null;
+    try {
+        if (isLoopbackHostname(new URL(url).hostname)) return null;
+    } catch {
+        return null;
+    }
+    return url;
 }
