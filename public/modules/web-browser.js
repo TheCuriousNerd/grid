@@ -124,13 +124,27 @@ export default {
 
         // Window kind for the fallback panel so placed/persisted browser
         // windows rebuild after reloads. Builders must return fresh DOM.
-        ctx.use(ui?.registerWindowKind?.(WEB_BROWSER_WINDOW_KIND, (params = {}) => ({
-            title: 'Web Browser',
-            content: buildBrowserPanelContent(params),
-            width: 720,
-            height: 540,
-            resizable: true
-        })));
+        //
+        // The owner gate is a boundary, not a nicety. Adoption reads `kind`
+        // and `params` straight off a public anchor entity, and anchors
+        // replicate between peers and persist into saved spaces — so without
+        // this check, any peer (or any downloaded world) could make every
+        // client that has this module installed build a browser panel at an
+        // address of the sender's choosing. Resolve core.users live; it may
+        // hot-swap underneath us.
+        ctx.use(ui?.registerWindowKind?.(WEB_BROWSER_WINDOW_KIND, (params = {}, context) => {
+            const me = grid.modules.get('core.users')?.api?.getCurrentUser?.()?.publicKey;
+            // Fail closed: no identity means no adoption of a foreign anchor.
+            if (context?.entity && (!me || context.entity.data?.owner !== me)) return null;
+            return {
+                title: 'Web Browser',
+                content: buildBrowserPanelContent(params),
+                width: 720,
+                height: 540,
+                resizable: true,
+                privatePlacement: true
+            };
+        }));
 
         ctx.use(ui?.registerHelpPage?.({
             id: `${grid.moduleId}:manual`,
@@ -229,7 +243,13 @@ export default {
                     content: buildBrowserPanelContent(params),
                     width: 720,
                     height: 540,
-                    resizable: true
+                    resizable: true,
+                    // Placing a window publicly serializes its `params` onto a
+                    // replicated, persisted anchor — for this kind that is the
+                    // address being browsed. A private placement keeps the kind
+                    // and params in owner-local storage and gives peers only a
+                    // generic "Private window" anchor.
+                    privatePlacement: true
                 });
                 return { desktop: false, url };
             }

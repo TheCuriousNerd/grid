@@ -1079,6 +1079,33 @@ test('deleting a private anchor clears its local reconstruction record', (t) => 
     assert.equal(manager.privatePlacementRecords.has('private-anchor'), false);
 });
 
+test('a private placement fails instead of becoming unrecoverable without storage', (t) => {
+    const { grid, manager } = createHarness(t);
+
+    // No storage backend: the kind/params would live only in this session's
+    // memory, leaving a blank placeholder anchor after any reload. The caller
+    // unwinds the anchor on false, so failing here is what keeps the world
+    // free of orphaned private windows.
+    grid.modules.get = () => null;
+    assert.equal(manager._rememberPrivatePlacement('anchor-1', 'private-panel', { a: 1 }), false);
+    assert.equal(manager.privatePlacementRecords.has('anchor-1'), false);
+
+    // A backend that refuses the write is the same failure.
+    grid.modules.get = (id) => id === 'core.storage'
+        ? { api: { get: () => ({}), set: () => false } }
+        : null;
+    assert.equal(manager._rememberPrivatePlacement('anchor-2', 'private-panel', null), false);
+    assert.equal(manager.privatePlacementRecords.has('anchor-2'), false);
+
+    // The working path is unchanged.
+    let records = {};
+    grid.modules.get = (id) => id === 'core.storage'
+        ? { api: { get: () => records, set: (_key, value) => { records = value; return true; } } }
+        : null;
+    assert.equal(manager._rememberPrivatePlacement('anchor-3', 'private-panel', { a: 1 }), true);
+    assert.deepEqual(records['anchor-3'], { kind: 'private-panel', params: { a: 1 } });
+});
+
 test('private adoption is centrally limited to the authoritative entity owner', (t) => {
     const { document, grid, manager } = createHarness(t);
     let currentKey = 'visitor-key';

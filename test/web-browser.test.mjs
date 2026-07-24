@@ -128,6 +128,46 @@ test('panel content embeds a hardened iframe at the requested URL', () => {
     }
 });
 
+test('placed browser panels are owner-only and never publish the browsed address', async (t) => {
+    globalThis.document = createStubDocument();
+    t.after(() => { delete globalThis.document; });
+
+    const { grid, ctx, state } = createFakeGrid();
+    let currentKey = 'me-key';
+    const realGet = grid.modules.get;
+    grid.modules.get = (id) => (id === 'core.users'
+        ? { api: { getCurrentUser: () => (currentKey ? { publicKey: currentKey } : null) } }
+        : realGet(id));
+
+    await webBrowser.onLoad(grid, ctx);
+    const builder = state.kinds.get(WEB_BROWSER_WINDOW_KIND);
+
+    // Placing serializes `params` onto the anchor unless the placement is
+    // private, and for this kind `params` is the address being browsed.
+    await webBrowser.api.open('example.com');
+    assert.equal(state.windows.at(-1).privatePlacement, true);
+
+    // A window with no anchor yet (a fresh desktop panel) always builds.
+    assert.ok(builder({ url: 'https://example.com/' }, {}));
+
+    const mine = builder({ url: 'https://example.com/' }, { entity: { data: { owner: 'me-key' } } });
+    assert.ok(mine, 'our own anchor is adopted');
+    assert.equal(mine.privatePlacement, true);
+
+    // A peer's anchor is refused. Anchors replicate and persist into saved
+    // spaces, so without this any peer could point our browser at their URL.
+    assert.equal(
+        builder({ url: 'https://evil.example/' }, { entity: { data: { owner: 'peer-key' } } }),
+        null
+    );
+
+    // Fail closed when there is no identity to compare against.
+    currentKey = null;
+    assert.equal(builder({}, { entity: { data: { owner: 'me-key' } } }), null);
+
+    webBrowser.onUnload(grid, {});
+});
+
 test('module opens managed panels without the desktop bridge', async (t) => {
     globalThis.document = createStubDocument();
     t.after(() => { delete globalThis.document; });
