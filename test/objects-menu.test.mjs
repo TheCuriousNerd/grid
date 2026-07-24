@@ -24,6 +24,11 @@ import {
     getGoToPose,
     normalizeFileViewerTarget
 } from '../src/modules/core/ui/WorldInteractions.js';
+import {
+    hydrateMarkdownView,
+    isMarkdownFile,
+    renderMarkdown
+} from '../src/modules/core/ui/MarkdownRenderer.js';
 import CoreUI from '../src/modules/core/ui/index.js';
 import { intersectEntityPickupTarget } from '../src/modules/core/scene/index.js';
 import { PresenceManager } from '../src/modules/core/presence/PresenceManager.js';
@@ -303,6 +308,16 @@ class FakeElement {
 
     remove() {
         this.parentNode?.removeChild(this);
+    }
+
+    replaceWith(node) {
+        const parent = this.parentNode;
+        if (!parent) return;
+        const index = parent.children.indexOf(this);
+        if (node.parentNode) node.parentNode.removeChild(node);
+        parent.children.splice(index, 1, node);
+        node.parentNode = parent;
+        this.parentNode = null;
     }
 
     contains(node) {
@@ -4839,8 +4854,74 @@ test('local storage files open through serializable managed viewer targets', (t)
     assert.equal('sourcePath' in harness.windowManager.created.params.localFile, false);
 });
 
-test('hashless generated module docs open from their in-memory file bytes', async (t) => {
-    const source = '# ext.generated\n\nReadable module documentation.';
+test('Markdown rendering recognizes extensions and blocks active embedded content', () => {
+    assert.equal(isMarkdownFile({ name: 'README.md', mimeType: 'text/plain' }), true);
+    assert.equal(isMarkdownFile({ name: 'guide.bin', mimeType: 'text/markdown; charset=utf-8' }), true);
+    assert.equal(isMarkdownFile({ name: 'notes.txt', mimeType: 'text/plain' }), false);
+
+    const html = renderMarkdown(
+        '# Heading\n\n**Strong** and [safe](https://example.com).' +
+        '\n\n<script>alert("no")</script>\n\n[bad](javascript:alert(1))'
+    );
+    assert.match(html, /<h1>Heading<\/h1>/);
+    assert.match(html, /<strong>Strong<\/strong>/);
+    assert.match(html, /data-markdown-href="https:\/\/example\.com\/"/);
+    assert.doesNotMatch(html, /<script>/);
+    assert.doesNotMatch(html, /javascript:/);
+    // A previewed file never navigates Grid's own window, and never reaches
+    // Electron's default popup path, which would spawn an unmanaged window.
+    assert.doesNotMatch(html, /\shref="/);
+    assert.doesNotMatch(html, /target="_blank"/);
+});
+
+test('previewed Markdown loads no remote image until the reader asks for it', () => {
+    const html = renderMarkdown(
+        '![tracker](https://cdn.example.com/beacon.png)\n\n' +
+        '![lan](http://192.168.1.1/status.png "Router")\n\n' +
+        '![inline](data:image/png;base64,AAAA)\n\n' +
+        '![relative](./diagram.png)'
+    );
+    // Nothing in the document may issue a request on render.
+    assert.doesNotMatch(html, /<img[^>]+src="https?:/);
+    assert.match(html, /data-markdown-image="https:\/\/cdn\.example\.com\/beacon\.png"/);
+    assert.match(html, /data-markdown-image="http:\/\/192\.168\.1\.1\/status\.png"/);
+    // Bytes Grid already holds still render immediately.
+    assert.match(html, /<img src="data:image\/png;base64,AAAA" alt="inline">/);
+    assert.match(html, /<span class="file-markdown-image-alt">relative<\/span>/);
+});
+
+test('hydrated Markdown routes link clicks out and loads a remote image on demand', () => {
+    const document = new FakeDocument();
+    const root = document.createElement('article');
+    document.body.appendChild(root);
+
+    const link = document.createElement('a');
+    link.classList.add('file-markdown-link');
+    link.setAttribute('data-markdown-href', 'https://example.com/docs');
+    const placeholder = document.createElement('button');
+    placeholder.classList.add('file-markdown-remote-image');
+    placeholder.setAttribute('data-markdown-image', 'https://cdn.example.com/beacon.png');
+    placeholder.setAttribute('data-markdown-alt', 'beacon');
+    root.append(link, placeholder);
+
+    const opened = [];
+    hydrateMarkdownView(root, { openUrl: (url) => opened.push(url) });
+
+    let defaultPrevented = false;
+    link.dispatch('click', { preventDefault() { defaultPrevented = true; } });
+    assert.deepEqual(opened, ['https://example.com/docs']);
+    assert.equal(defaultPrevented, true);
+
+    placeholder.dispatch('click');
+    const image = root.querySelector('IMG');
+    assert.ok(image);
+    assert.equal(image.src, 'https://cdn.example.com/beacon.png');
+    assert.equal(image.alt, 'beacon');
+    assert.equal(root.children.includes(placeholder), false);
+});
+
+test('hashless generated module docs render Markdown from their in-memory file bytes', async (t) => {
+    const source = '# ext.generated\n\nReadable **module** documentation.';
     const blob = new Blob([source], { type: 'text/markdown' });
     const file = {
         id: 'module-info-file',
@@ -4879,7 +4960,10 @@ test('hashless generated module docs open from their in-memory file bytes', asyn
     harness.document.body.appendChild(options.content);
     await new Promise((resolve) => setTimeout(resolve, 0));
 
-    assert.equal(options.content.querySelector('pre')?.textContent, source);
+    const rendered = options.content.querySelector('.file-markdown-viewer');
+    assert.ok(rendered);
+    assert.match(rendered.innerHTML, /<h1>ext\.generated<\/h1>/);
+    assert.match(rendered.innerHTML, /Readable <strong>module<\/strong> documentation\./);
 });
 
 test('a vanished hashless module doc fails locally without requesting a peer transfer', async (t) => {
