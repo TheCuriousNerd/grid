@@ -122,6 +122,11 @@ const WORKSPACE_MIME_TYPES = new Map([
     ['.webm', 'video/webm']
 ]);
 
+// Grid owns these two files: every workspace request rewrites their managed
+// guidance block, so a piecemeal delete would silently reappear. Reset rebuilds
+// the whole sandbox instead.
+const WORKSPACE_MANAGED_FILES = new Set(['AGENTS.md', 'README.md']);
+
 const WORKSPACE_GUIDANCE_VERSION = 2;
 const WORKSPACE_GUIDANCE_START = '<!-- grid-ai-dev-managed-guidance:start -->';
 const WORKSPACE_GUIDANCE_END = '<!-- grid-ai-dev-managed-guidance:end -->';
@@ -1168,6 +1173,17 @@ export class AgentHost {
                     await this._testWorkspaceFile(session, payload.path)
                 );
                 break;
+            case 'workspace/delete':
+                this._result(
+                    ws,
+                    message.requestId,
+                    true,
+                    await this._deleteWorkspaceFile(session, payload.path)
+                );
+                break;
+            case 'workspace/reset':
+                this._result(ws, message.requestId, true, await this._resetWorkspace(session));
+                break;
             case 'module/check':
                 this._result(ws, message.requestId, true, await this._checkModuleSource(payload));
                 break;
@@ -1955,6 +1971,85 @@ export class AgentHost {
             integrity: reviewed.integrity,
             size: reviewed.size
         };
+    }
+
+    // `turnStarting` counts: _startTurn sets it before awaiting the adapter and
+    // only learns activeTurnId when that await returns. Websocket requests are
+    // handled concurrently, so a reset arriving in that window would otherwise
+    // pass this check and delete the cwd out from under a starting Codex turn.
+    _hasActiveTurn(session) {
+        for (const threadId of session.threads) {
+            const thread = this.threads.get(threadId);
+            if (thread?.activeTurnId || thread?.turnStarting) return true;
+        }
+        return false;
+    }
+
+    _dropAttachmentsUnder(session, predicate) {
+        if (!(session.attachments instanceof Map)) return [];
+        const dropped = [];
+        for (const [id, attachment] of [...session.attachments]) {
+            if (!predicate(attachment)) continue;
+            session.attachments.delete(id);
+            dropped.push(id);
+        }
+        return dropped;
+    }
+
+    async _deleteWorkspaceFile(session, relativePath) {
+        const { resolved, relative, stat } = this._resolveWorkspacePath(session, relativePath);
+        if (WORKSPACE_MANAGED_FILES.has(relative)) {
+            throw new Error(
+                `${relative} is Grid's managed AI Dev guidance and is rewritten on every ` +
+                'workspace request. Reset the workspace to rebuild the sandbox.'
+            );
+        }
+        // Re-confirm the exact inode that was validated before unlinking it, so
+        // a file swapped in after the sandbox walk is never the one removed.
+        const current = fs.lstatSync(resolved);
+        if (current.isSymbolicLink() || !current.isFile() ||
+            current.dev !== stat.dev || current.ino !== stat.ino) {
+            throw new Error('Workspace file changed before it could be deleted');
+        }
+        fs.unlinkSync(resolved);
+        // Report the pending imports that went with the file so the client can
+        // drop their composer chips; a tray that kept one would send an
+        // attachmentId this session no longer has.
+        const droppedAttachmentIds = this._dropAttachmentsUnder(
+            session,
+            (attachment) => attachment.path === resolved
+        );
+        return { path: relative, deleted: true, droppedAttachmentIds };
+    }
+
+    async _resetWorkspace(session) {
+        if (this._hasActiveTurn(session)) {
+            throw new Error('Stop the active Codex turn before resetting the workspace');
+        }
+        const workspace = this._ensureWorkspace(session);
+        const root = fs.realpathSync(this.workspaceRoot);
+        if (!workspace.startsWith(`${root}${path.sep}`)) {
+            throw new Error('AI Dev workspace is outside its private root');
+        }
+        let removed = 0;
+        for (const entry of fs.readdirSync(workspace, { withFileTypes: true })) {
+            // Recursive removal never follows a link: a planted symlink entry is
+            // unlinked in place and can never delete anything outside the
+            // sandbox. The workspace directory itself is kept so its canonical
+            // path stays stable for the running Codex thread.
+            fs.rmSync(path.join(workspace, entry.name), {
+                recursive: true,
+                force: true,
+                maxRetries: 2
+            });
+            removed += 1;
+        }
+        this._dropAttachmentsUnder(session, () => true);
+        // Clearing the cache forces the full scaffold path, so module.js and the
+        // bundled references come back rather than only the managed guidance.
+        session.workspace = null;
+        this._ensureWorkspace(session);
+        return { reset: true, removed };
     }
 
     async _checkModuleSource(payload) {

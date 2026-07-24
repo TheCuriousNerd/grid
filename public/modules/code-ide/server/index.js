@@ -53,6 +53,9 @@ const MAX_TRANSFER_MESSAGE_BYTES = Math.ceil(MAX_TRANSFER_BYTES * 4 / 3) + (64 *
 const MAX_WORKSPACE_FILES = 1_000;
 const MAX_WORKSPACE_ENTRIES = 8_000;
 const MAX_WORKSPACE_DEPTH = 16;
+// Dropped inventory folders may recreate their shape under `inventory/`, but
+// only this far down; the renderer applies the same bound before sending.
+const MAX_IMPORT_DIRECTORY_DEPTH = 8;
 
 // Managed IDE backends. Two flavors:
 // - 'code-server' (Coder's fork; macOS/Linux — it publishes no Windows build)
@@ -295,6 +298,25 @@ export function safeImportFileName(value) {
         return 'file';
     }
     return basename;
+}
+
+// A dropped inventory folder keeps its shape under `inventory/`. Segments are
+// sanitized like file names, except that a segment that does not survive
+// sanitization is dropped instead of becoming a placeholder folder.
+export function safeImportDirectory(value, { maxDepth = MAX_IMPORT_DIRECTORY_DEPTH } = {}) {
+    const raw = Array.isArray(value) ? value : String(value ?? '').split(/[/\\]/);
+    const segments = [];
+    for (const entry of raw) {
+        if (segments.length >= maxDepth) break;
+        const cleaned = String(entry ?? '')
+            .replace(/[\u0000-\u001f\u007f]/g, '')
+            .replace(/[^a-zA-Z0-9._() -]/g, '_')
+            .trim()
+            .slice(0, 80);
+        if (!cleaned || cleaned === '.' || cleaned === '..' || cleaned.startsWith('.')) continue;
+        segments.push(cleaned);
+    }
+    return segments;
 }
 
 function workspaceMimeType(filename) {
@@ -1657,6 +1679,39 @@ export class IdeHost {
         }
     }
 
+    // Walk `inventory/` and each dropped folder segment one level at a time,
+    // creating what is missing. A recursive mkdir would resolve the components
+    // that already exist, so a symlink planted anywhere along the path — the
+    // IDE's own terminal can create one — would have it build, and then write
+    // into, a directory outside the sandbox before any realpath check could
+    // refuse the import. A missing level is created with a non-recursive
+    // mkdir, which fails outright if the name has meanwhile appeared as a
+    // symlink, and every level that already exists must be a real directory.
+    _openImportDirectory(workspace, segments) {
+        let current = workspace;
+        for (const segment of ['inventory', ...segments]) {
+            current = path.join(current, segment);
+            try {
+                fs.mkdirSync(current, { mode: 0o700 });
+            } catch (error) {
+                if (error?.code !== 'EEXIST') throw error;
+            }
+            const stat = fs.lstatSync(current);
+            if (stat.isSymbolicLink() || !stat.isDirectory()) {
+                throw new Error('The import folder resolves outside the workspace');
+            }
+        }
+        // Confirms the whole walk in one step, including a workspace root that
+        // is itself reached through a link.
+        const resolvedRoot = fs.realpathSync(path.join(workspace, 'inventory'));
+        const resolvedTarget = fs.realpathSync(current);
+        if (resolvedTarget !== resolvedRoot &&
+            !resolvedTarget.startsWith(resolvedRoot + path.sep)) {
+            throw new Error('The import folder resolves outside the workspace');
+        }
+        return current;
+    }
+
     _importWorkspaceFile(session, payload) {
         const workspace = this._ensureWorkspace(session);
         const encoded = typeof payload.data === 'string' ? payload.data : null;
@@ -1674,15 +1729,16 @@ export class IdeHost {
                 `Files over ${Math.floor(MAX_TRANSFER_BYTES / (1024 * 1024))} MB cannot be imported`
             );
         }
-        const inventoryDir = path.join(workspace, 'inventory');
-        fs.mkdirSync(inventoryDir, { recursive: true, mode: 0o700 });
+        const segments = safeImportDirectory(payload.directory);
+        const targetDir = this._openImportDirectory(workspace, segments);
+        const relativeDir = segments.length ? `${segments.join('/')}/` : '';
         const safeName = safeImportFileName(payload.name);
         const extension = path.extname(safeName);
         const stem = safeName.slice(0, safeName.length - extension.length) || 'file';
         const noFollow = process.platform === 'win32' ? 0 : (fs.constants.O_NOFOLLOW || 0);
         for (let attempt = 0; attempt < 200; attempt++) {
             const candidateName = attempt === 0 ? safeName : `${stem} (${attempt + 1})${extension}`;
-            const target = path.join(inventoryDir, candidateName);
+            const target = path.join(targetDir, candidateName);
             let descriptor;
             try {
                 descriptor = fs.openSync(
@@ -1695,6 +1751,15 @@ export class IdeHost {
                 throw error;
             }
             try {
+                // The directory walk validated every level, but nothing pins
+                // them between that walk and this open. Confirm the file that
+                // was actually created is inside the workspace before any bytes
+                // reach it, and take it back out if it is not.
+                const written = fs.realpathSync(target);
+                if (!written.startsWith(fs.realpathSync(workspace) + path.sep)) {
+                    fs.unlinkSync(target);
+                    throw new Error('The import folder resolves outside the workspace');
+                }
                 let offset = 0;
                 while (offset < bytes.length) {
                     offset += fs.writeSync(descriptor, bytes, offset, bytes.length - offset, offset);
@@ -1703,7 +1768,7 @@ export class IdeHost {
                 fs.closeSync(descriptor);
             }
             return {
-                path: `inventory/${candidateName}`,
+                path: `inventory/${relativeDir}${candidateName}`,
                 name: candidateName,
                 size: bytes.length
             };

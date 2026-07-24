@@ -97,16 +97,17 @@ caches its exact bytes locally; binary files remain downloadable and placeable
 even when they do not have a text preview.
 
 Right-click a row (or use its actions button) to preview, review JavaScript
-module source, download, place the file in the space, or copy its relative
-workspace path. The keyboard context-menu key and Shift+F10 expose the same
-actions.
+module source, download, place the file in the space, copy its relative
+workspace path, delete it, or reset the whole workspace. The keyboard
+context-menu key and Shift+F10 expose the same actions.
 
 Each selected bounded file can be:
 
 - downloaded with its workspace filename;
 - placed in front of the camera as a normal `core:file` entity through
   `core.files`, with undo and redo;
-- dragged into the space after its preview has finished loading.
+- dragged into the space after its preview has finished loading;
+- deleted from the sandbox with **Delete**, after a confirmation.
 
 JavaScript modules use a deliberately explicit execution sequence:
 
@@ -137,6 +138,25 @@ directory under:
     ├── MODULE_SYSTEM.md
     └── HOT_RELOAD.md
 ```
+
+### Cleaning up the workspace
+
+Both removal paths are confirmed in the renderer, resolve the target through
+the same no-symlink sandbox walk the review path uses, and are not undoable.
+
+- **Delete** removes one selected file, from the actions row or the row's
+  context menu. The containing directory stays in place, and a deleted import
+  also leaves the pending-attachment tray. `AGENTS.md` and `README.md` are
+  rejected: the server rewrites their managed guidance block on every workspace
+  request, so a piecemeal delete could not stick. Reset rebuilds them instead.
+- **Reset**, beside the file-list refresh control, deletes every file and
+  directory in the private workspace and restores exactly the scaffold above,
+  including a fresh starter `module.js` and the bundled references. It also
+  clears unsent attachment copies and any frozen review of a workspace file. A
+  planted symbolic link is unlinked in place, never followed. The server
+  refuses to reset while a Codex turn is running or starting, so stop the turn
+  first; the window also holds Reset back while a dropped file is still being
+  read or uploaded, since that copy would land in the rebuilt sandbox.
 
 The injected `grid_ai_dev_restricted` permission profile exposes only that
 directory as a read/write workspace, plus Codex's minimal runtime files, with

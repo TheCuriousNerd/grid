@@ -24,13 +24,18 @@ import {
     isWindowsPipePath,
     minimalChildEnvironment,
     resolveCodeServerBinary,
+    safeImportDirectory,
     safeImportFileName
 } from '../server/index.js';
 import { discoverAddons } from '../../../../server/addons.js';
 import clientDefinition, {
     base64ToBytes,
     bytesToBase64,
+    dragCarriesInventoryFiles,
     manifest as clientManifest,
+    partitionOversizedImports,
+    planWorkspaceImports,
+    readInventoryDragPayload,
     resolveIdeWebSocketURL
 } from '../index.js';
 
@@ -260,6 +265,184 @@ test('import file names are sanitized', () => {
     assert.equal(safeImportFileName(''), 'file');
 });
 
+test('import folder segments are sanitized and bounded', () => {
+    assert.deepEqual(safeImportDirectory(['Notes', 'Drafts']), ['Notes', 'Drafts']);
+    assert.deepEqual(safeImportDirectory('Notes/Drafts'), ['Notes', 'Drafts']);
+    assert.deepEqual(safeImportDirectory(['..', '.git', '', 'ok']), ['ok']);
+    assert.deepEqual(safeImportDirectory(['a/b', 'c\\d']), ['a_b', 'c_d']);
+    assert.deepEqual(safeImportDirectory('../../etc'), ['etc']);
+    assert.deepEqual(safeImportDirectory(null), []);
+    assert.deepEqual(safeImportDirectory(['x\u0001y']), ['xy']);
+    assert.equal(safeImportDirectory(Array(20).fill('deep')).length, 8);
+    assert.equal(safeImportDirectory(['x'.repeat(300)])[0].length, 80);
+});
+
+test('inventory drag payloads are parsed defensively', () => {
+    const transfer = (data) => ({ getData: (mime) => data[mime] || '' });
+    assert.equal(dragCarriesInventoryFiles(['application/x-grid-inventory']), true);
+    assert.equal(dragCarriesInventoryFiles(['application/x-grid-local-file']), true);
+    assert.equal(dragCarriesInventoryFiles(['text/plain']), false);
+    assert.equal(dragCarriesInventoryFiles(undefined), false);
+
+    const records = readInventoryDragPayload(transfer({
+        'application/x-grid-inventory': JSON.stringify({
+            records: [
+                { cid: 'a', path: [] },
+                { cid: 'b', path: ['folder', 7] },
+                { cid: 42, path: [] },
+                { path: ['x'] }
+            ]
+        })
+    }));
+    assert.deepEqual(records, {
+        records: [{ cid: 'a', path: [] }, { cid: 'b', path: ['folder'] }],
+        localFiles: []
+    });
+
+    const hash = 'a'.repeat(64);
+    const local = readInventoryDragPayload(transfer({
+        'application/x-grid-local-file': JSON.stringify({
+            file: { hash: hash.toUpperCase(), name: 'notes.md', mimeType: 'text/markdown', size: 12 }
+        })
+    }));
+    assert.deepEqual(local.localFiles, [
+        { hash, name: 'notes.md', mimeType: 'text/markdown', size: 12 }
+    ]);
+    assert.deepEqual(local.records, []);
+
+    assert.deepEqual(
+        readInventoryDragPayload(transfer({ 'application/x-grid-inventory': '{oops' })),
+        { records: [], localFiles: [] }
+    );
+    assert.deepEqual(
+        readInventoryDragPayload(transfer({ 'application/x-grid-local-file': JSON.stringify({ file: { hash: 'nope' } }) })),
+        { records: [], localFiles: [] }
+    );
+});
+
+test('a dropped selection expands into a bounded import plan', () => {
+    // Inventory tree: root has a file, a module chip, and a folder that holds
+    // a file plus a nested folder with one more file.
+    const tree = {
+        '': [
+            { cid: 'f1', name: 'main.js', size: 10 },
+            { cid: 'm1', name: 'hello-grid', itemType: 'module' },
+            { cid: 'd1', name: 'notes', isDirectory: true }
+        ],
+        d1: [
+            { cid: 'f2', name: 'todo.md', size: 20 },
+            { cid: 'd2', name: 'drafts', isDirectory: true }
+        ],
+        'd1/d2': [{ cid: 'f3', name: 'draft.md', size: 30 }]
+    };
+    const listItems = (path) => tree[path.join('/')] || [];
+
+    const plan = planWorkspaceImports(
+        [{ cid: 'f1', path: [] }, { cid: 'm1', path: [] }, { cid: 'd1', path: [] }],
+        { listItems }
+    );
+    assert.deepEqual(plan.entries, [
+        { cid: 'f1', path: [], name: 'main.js', directory: [], size: 10 },
+        { cid: 'f2', path: ['d1'], name: 'todo.md', directory: ['notes'], size: 20 },
+        { cid: 'f3', path: ['d1', 'd2'], name: 'draft.md', directory: ['notes', 'drafts'], size: 30 }
+    ]);
+    assert.equal(plan.skipped.modules, 1);
+    assert.equal(plan.truncated, false);
+
+    // Duplicates in the selection are imported once; unknown records vanish.
+    const deduped = planWorkspaceImports(
+        [{ cid: 'f1', path: [] }, { cid: 'f1', path: [] }, { cid: 'gone', path: [] }],
+        { listItems }
+    );
+    assert.equal(deduped.entries.length, 1);
+
+    const capped = planWorkspaceImports([{ cid: 'd1', path: [] }], { listItems, maxFiles: 1 });
+    assert.equal(capped.entries.length, 1);
+    assert.equal(capped.truncated, true);
+
+    const shallow = planWorkspaceImports([{ cid: 'd1', path: [] }], { listItems, maxDepth: 1 });
+    assert.deepEqual(shallow.entries.map((entry) => entry.name), ['todo.md']);
+    assert.equal(shallow.skipped.folders, 1);
+});
+
+test('an oversized drop is refused before its bytes are read', async () => {
+    const OVER_CAP = 26 * 1024 * 1024;
+    const tree = {
+        '': [
+            { cid: 'big', name: 'huge.bin', size: OVER_CAP },
+            { cid: 'small', name: 'notes.md', size: 12 }
+        ]
+    };
+    const reads = [];
+    const ensured = [];
+    const notifications = [];
+    const imports = [];
+    const modules = new Map([
+        ['core.ui', { api: { showNotification: (text) => notifications.push(text) } }],
+        ['core.inventory', {
+            api: {
+                getItems: (path) => tree[path.join('/')] || [],
+                readFiles: async (records) => {
+                    reads.push(...records);
+                    return records.map((record) => ({
+                        meta: { name: 'notes.md' },
+                        blob: new Blob(['hello grid'])
+                    }));
+                }
+            }
+        }],
+        ['core.files', {
+            api: {
+                ensureBlob: async (id, meta) => {
+                    ensured.push(meta);
+                    return new Blob(['local']);
+                }
+            }
+        }]
+    ]);
+
+    const instance = Object.assign({}, clientDefinition, {
+        grid: { modules },
+        views: new Set(),
+        importProgress: null,
+        disposed: false,
+        _renderAll() {},
+        _hideImportOverlay() {},
+        async _refreshWorkspaceFiles() { return []; },
+        async _request(type, payload) {
+            imports.push([type, payload.name, payload.directory]);
+            return { path: `inventory/${payload.name}`, name: payload.name };
+        }
+    });
+
+    await instance._importDrop({
+        records: [{ cid: 'big', path: [] }, { cid: 'small', path: [] }],
+        localFiles: [{ hash: 'b'.repeat(64), name: 'huge-local.bin', mimeType: '', size: OVER_CAP }]
+    }, {});
+
+    // readFiles/ensureBlob materialize the blob, which can pull a referenced or
+    // peer-held file in full; the cap has to bite before that happens.
+    assert.deepEqual(reads, [{ cid: 'small', path: [] }]);
+    assert.deepEqual(ensured, []);
+    assert.deepEqual(imports, [['workspace/import', 'notes.md', undefined]]);
+    assert.equal(instance.importProgress, null);
+    const summary = notifications.join(' ');
+    assert.match(summary, /Imported 1 files into the IDE workspace/);
+    assert.match(summary, /2 failed: huge\.bin — Files over 25 MB/);
+});
+
+test('oversized entries are split out of a drop plan by their listed size', () => {
+    const jobs = [
+        { name: 'ok.txt', size: 10 },
+        { name: 'big.bin', size: 26 * 1024 * 1024 },
+        { name: 'unknown.bin', size: 0 }
+    ];
+    const { ready, oversized } = partitionOversizedImports(jobs);
+    // A missing size cannot be preflighted; _importBlob still checks the blob.
+    assert.deepEqual(ready.map((job) => job.name), ['ok.txt', 'unknown.bin']);
+    assert.deepEqual(oversized.map((job) => job.name), ['big.bin']);
+});
+
 test('the pinned managed release tables are complete', () => {
     assert.equal(MANAGED_RUNTIMES['code-server'], MANAGED_CODE_SERVER);
     for (const [flavor, spec] of Object.entries(MANAGED_RUNTIMES)) {
@@ -455,6 +638,79 @@ test('the workspace bridge seeds, imports, exports, and rejects unsafe paths', a
             );
 
             await assert.rejects(() => requestOn(socket, 'nonsense/type'), /Unsupported/);
+        } finally {
+            await host.close();
+        }
+    });
+});
+
+test('dropped folders import under inventory/ and cannot escape it', async () => {
+    await withTempDir('grid-code-ide-drop-', async (dataDir) => {
+        const identity = await createIdentity();
+        const host = makeHost(dataDir);
+        try {
+            const { socket, ready } = await pairSocket(host, identity);
+            const workspace = path.join(
+                dataDir, '.addons', 'code-ide', 'workspaces', ready.workspaceKey
+            );
+            const data = Buffer.from('# todo\n').toString('base64');
+
+            const nested = await requestOn(socket, 'workspace/import', {
+                name: 'todo.md', directory: ['notes', 'drafts'], data
+            });
+            assert.equal(nested.path, 'inventory/notes/drafts/todo.md');
+            assert.ok(syncFs.existsSync(path.join(workspace, 'inventory', 'notes', 'drafts', 'todo.md')));
+
+            // Collisions are resolved inside the dropped folder, not the root.
+            const again = await requestOn(socket, 'workspace/import', {
+                name: 'todo.md', directory: ['notes', 'drafts'], data
+            });
+            assert.equal(again.path, 'inventory/notes/drafts/todo (2).md');
+
+            const escaped = await requestOn(socket, 'workspace/import', {
+                name: 'todo.md', directory: ['..', '..', 'etc'], data
+            });
+            assert.equal(escaped.path, 'inventory/etc/todo.md');
+            assert.ok(!syncFs.existsSync(path.join(dataDir, 'etc')));
+
+            const listing = await requestOn(socket, 'workspace/list');
+            assert.ok(listing.files.some((file) => file.path === 'inventory/notes/drafts/todo.md'));
+            const read = await requestOn(socket, 'workspace/read', {
+                path: 'inventory/notes/drafts/todo.md'
+            });
+            assert.equal(Buffer.from(read.data, 'base64').toString('utf8'), '# todo\n');
+
+            // A symlink planted in the workspace must not redirect an import,
+            // and a path descending through one must not create anything
+            // behind it on the way to being refused.
+            await fs.symlink(dataDir, path.join(workspace, 'inventory', 'sneaky'));
+            await assert.rejects(
+                () => requestOn(socket, 'workspace/import', {
+                    name: 'todo.md', directory: ['sneaky'], data
+                }),
+                /outside the workspace/
+            );
+            await assert.rejects(
+                () => requestOn(socket, 'workspace/import', {
+                    name: 'todo.md', directory: ['sneaky', 'child'], data
+                }),
+                /outside the workspace/
+            );
+            assert.ok(!syncFs.existsSync(path.join(dataDir, 'child')),
+                'a refused import creates no directory behind the link');
+            assert.ok(!syncFs.existsSync(path.join(dataDir, 'todo.md')));
+
+            // The inventory root is walked the same way as the dropped folders.
+            await fs.rename(
+                path.join(workspace, 'inventory'),
+                path.join(workspace, 'inventory-moved')
+            );
+            await fs.symlink(dataDir, path.join(workspace, 'inventory'));
+            await assert.rejects(
+                () => requestOn(socket, 'workspace/import', { name: 'todo.md', data }),
+                /outside the workspace/
+            );
+            assert.ok(!syncFs.existsSync(path.join(dataDir, 'todo.md')));
         } finally {
             await host.close();
         }
