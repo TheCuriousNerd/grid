@@ -86,7 +86,9 @@ all.
   dropped folder is expanded client-side and recreated under `inventory/`;
   folder segments are sanitized per level, capped at 8 levels and 64 files per
   drop, and a directory that resolves outside the workspace is refused.
-  Module chips carry no file bytes and are skipped.
+  Module chips carry no file bytes and are skipped. An entry listed over the
+  25 MB cap is refused before its bytes are read, so a large dropped file is
+  never materialized just to be rejected.
 
 ## Security model — read this
 
