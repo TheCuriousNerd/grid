@@ -1857,13 +1857,130 @@ test('inventory local files share the in-space and external object open flows', 
     inventory._showLocalFileMenu({ clientX: 12, clientY: 34 }, image);
     assert.deepEqual(
         menus[0].items.filter((item) => item.label).map((item) => item.label),
-        ['Open in Space', 'Open External', 'Save to Disk']
+        ['Open in Space', 'Open External', 'Save to Disk', 'Properties']
     );
     await menus[0].items.find((item) => item.label === 'Open External').action();
     assert.deepEqual(externallyOpened, ['reference.png']);
 
     await inventory._openLocalFile(archive);
     assert.deepEqual(externallyOpened, ['reference.png', 'backup.zip']);
+});
+
+test('local file Properties opens one live catalog window per content hash', async (t) => {
+    const { grid } = createHarness(t);
+    const hash = 'e'.repeat(64);
+    const menus = [];
+    const created = [];
+    const windows = new Set();
+    const saved = [];
+    let listings = 0;
+    const row = {
+        hash,
+        name: 'poster.png',
+        aliases: ['poster-final.png'],
+        size: 2048,
+        mimeType: 'image/png',
+        storageKind: 'reference',
+        referenced: true,
+        available: true,
+        broken: false,
+        inCurrentSpace: true,
+        currentSpaceCount: 2,
+        origin: 'import',
+        createdAt: 1000,
+        lastAccessAt: 2000
+    };
+    grid.ctx = { setTimeout: () => 0 };
+    grid.modules.get = (id) => {
+        if (id === 'core.ui') {
+            return {
+                windowManager: { windows },
+                api: {
+                    showContextMenu(x, y, items) { menus.push({ x, y, items }); },
+                    createWindow(options) {
+                        const win = { ...options, activate() { win.activated = true; } };
+                        created.push(win);
+                        windows.add(win);
+                        return win;
+                    }
+                }
+            };
+        }
+        if (id === 'core.users') {
+            return { api: { getCurrentUser: () => ({ publicKey: 'me' }) } };
+        }
+        if (id === 'core.files') {
+            return { api: {
+                async listLocalStorageFiles() {
+                    listings++;
+                    return [row];
+                }
+            } };
+        }
+        return null;
+    };
+    const inventory = new InventoryWindow(grid, {
+        saveToDisk(file) { saved.push(file.name); return true; }
+    });
+
+    inventory._showLocalFileMenu({ clientX: 12, clientY: 34 }, row);
+    menus[0].items.find((item) => item.label === 'Properties').action();
+
+    assert.equal(created.length, 1);
+    assert.equal(created[0].kind, 'local-file-properties');
+    assert.deepEqual(created[0].params, {
+        owner: 'me',
+        hash,
+        name: 'poster.png',
+        tab: 'Info'
+    });
+    assert.equal(created[0].title, 'Properties — poster.png');
+    assert.deepEqual(created[0].x, 12);
+    assert.deepEqual(created[0].y, 34);
+
+    const textTree = (node) => [
+        node?.textContent || '',
+        ...(node?.children || []).map(textTree)
+    ].join(' ');
+    const [tools, tabs, pane] = created[0].content.children;
+    assert.deepEqual(tabs.children.map((button) => button.textContent), ['Info', 'Data']);
+    assert.deepEqual(
+        tools.children.map((button) => button.textContent),
+        ['Open in Space', 'Open External', 'Save to Disk']
+    );
+    const infoText = textTree(pane);
+    assert.match(infoText, /poster\.png/);
+    assert.match(infoText, /poster-final\.png/);
+    assert.match(infoText, /PNG image/);
+    assert.match(infoText, /Referenced original/);
+    assert.match(infoText, /2 objects use these bytes/);
+    assert.match(infoText, new RegExp(hash));
+
+    tools.children.find((button) => button.textContent === 'Save to Disk').dispatch('click');
+    assert.deepEqual(saved, ['poster.png']);
+
+    // Re-opening the same hash activates the existing window instead of
+    // stacking duplicates.
+    inventory._showLocalFileMenu({ clientX: 12, clientY: 34 }, row);
+    menus[1].items.find((item) => item.label === 'Properties').action();
+    assert.equal(created.length, 1);
+    assert.equal(created[0].activated, true);
+
+    // A window rebuilt from serialized params alone re-reads the catalog.
+    const rebuilt = inventory._buildLocalFilePropertiesOptions({
+        owner: 'me',
+        hash,
+        tab: 'Info'
+    });
+    assert.match(textTree(rebuilt.content), /Reading local storage…/);
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.match(textTree(rebuilt.content), /Referenced original/);
+    assert.ok(listings > 0, 'the rebuilt window must resolve its row from core.files');
+
+    assert.equal(inventory._buildLocalFilePropertiesOptions({ owner: 'other', hash }), null);
+    assert.equal(inventory._buildLocalFilePropertiesOptions({ owner: 'me', hash: 'nope' }), null);
+    rebuilt.onDispose();
+    created[0].onDispose?.();
 });
 
 test('world-placed windows cannot create desktop minimize boxes', (t) => {
