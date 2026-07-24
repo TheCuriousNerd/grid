@@ -251,6 +251,13 @@ async function waitForLegacyGrant(file, referencePath = null, grantId = null, ca
 //     receiving a proxy of it.
 const panelSurfaces = new Map();   // surfaceId -> { partition, element, host }
 const panelStateListeners = new Map(); // surfaceId -> Set<callback>
+// A closed shadow root is unreachable by design — `host.shadowRoot` is always
+// null, even to the code that created it — so a host can never be asked
+// whether it already has one. attachShadow() throws on a second call, which
+// would blank the panel whenever a surface is replaced on a host that already
+// mounted one (toggling "stay signed in" does exactly that). Keep our own
+// reference. Weak, so a discarded host does not pin its tree.
+const panelShadowRoots = new WeakMap(); // host element -> ShadowRoot
 
 // Escape inside a guest asks for the keyboard back. This has to happen in the
 // renderer: focusing and blurring the ELEMENT is what actually moves keyboard
@@ -337,7 +344,11 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
             if (!host) throw new Error('Browser panel host never appeared');
             if (surface.element && surface.host === host) return { mounted: true };
 
-            const root = host.shadowRoot || host.attachShadow({ mode: 'closed' });
+            let root = panelShadowRoots.get(host);
+            if (!root) {
+                root = host.attachShadow({ mode: 'closed' });
+                panelShadowRoots.set(host, root);
+            }
             const view = document.createElement('webview');
             view.setAttribute('partition', surface.partition);
             view.setAttribute('src', surface.url || 'about:blank');
@@ -371,16 +382,26 @@ contextBridge.exposeInMainWorld('gridDesktop', Object.freeze({
         },
 
         async destroy(surfaceId) {
-            const surface = panelSurfaces.get(surfaceId);
-            panelSurfaces.delete(surfaceId);
-            panelStateListeners.delete(surfaceId);
-            if (surface?.element) surface.element.remove();
+            this.forget(surfaceId);
             try {
                 return await ipcRenderer.invoke('grid:browser-surface-destroy', { surfaceId });
             } catch {
                 // The surface may already be gone with its renderer generation.
                 return { destroyed: false };
             }
+        },
+
+        // Drop this side's references without telling main, for surfaces main
+        // has already released — popping out is the case that matters. Without
+        // it the maps keep the detached <webview>, its host and the state
+        // callbacks alive, so opening and popping out panels repeatedly grows
+        // the renderer's memory without bound.
+        forget(surfaceId) {
+            const surface = panelSurfaces.get(surfaceId);
+            panelSurfaces.delete(surfaceId);
+            panelStateListeners.delete(surfaceId);
+            if (surface?.element) surface.element.remove();
+            return { forgotten: !!surface };
         },
 
         onState(surfaceId, callback) {

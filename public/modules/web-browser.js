@@ -52,6 +52,31 @@ export function hasDesktopBrowserBridge(target = globalThis) {
     return typeof target?.gridDesktop?.openBrowserWindow === 'function';
 }
 
+// Does this address name the local machine? A browser panel refuses those —
+// its session cancels every loopback request — while a desktop browser window
+// opens them, which is how `browse window localhost:5173` reaches a dev
+// server. Like normalizeWebUrl above this mirrors logic the Electron main
+// process owns authoritatively (isLoopbackHostname in electron/browser-urls.js);
+// here it only decides which surface to offer, never whether to allow.
+export function isLoopbackWebUrl(input) {
+    const url = normalizeWebUrl(input);
+    if (!url) return false;
+    let hostname;
+    try {
+        hostname = new URL(url).hostname.toLowerCase();
+    } catch {
+        return false;
+    }
+    if (hostname === 'localhost' || hostname.endsWith('.localhost')) return true;
+    if (hostname === '[::1]' || hostname === '[::]') return true;
+    const octets = hostname.split('.');
+    if (octets.length === 4 && octets.every((part) => /^\d{1,3}$/.test(part))) {
+        const first = Number(octets[0]);
+        return first === 127 || hostname === '0.0.0.0';
+    }
+    return false;
+}
+
 // The in-Grid panel can host a real browsing session only in the desktop app.
 // In a plain browser there is no such thing, and the sandboxed iframe below
 // stays exactly as it was.
@@ -135,6 +160,13 @@ export function buildBrowserGuestContent(params = {}, doc = globalThis.document,
         // The surface is gone, so this panel has nothing left to show. Close
         // the window when we own its handle; otherwise say what happened
         // rather than leaving an empty white box.
+        //
+        // Main released its record as part of the pop-out, so tell the bridge
+        // to drop its side too. Clearing _gridBrowserSurface below stops the
+        // window's disposal path from ever reaching destroy(), and without
+        // this the detached guest element and its host would be retained for
+        // the life of the renderer.
+        bridge.browserPanel.forget?.(surfaceId);
         surfaceId = null;
         container._gridBrowserSurface = null;
         if (typeof container._gridWindowHandle?.close === 'function') {
@@ -418,6 +450,11 @@ export default {
                 other Grid window. Running <code>browse</code> with no address
                 opens the panel on its empty address bar. Some sites refuse to
                 be embedded in frames and will stay blank there.</p>
+                <p>Addresses on this machine — <code>localhost</code>,
+                <code>127.0.0.1</code> and the like — open in a desktop browser
+                window instead of a panel. A panel browses in a session that is
+                deliberately cut off from the local machine, so your dev server
+                would not load in one.</p>
                 <p>In the desktop app, <code>browse window &lt;url&gt;</code>
                 instead spawns a real browser window with back/forward/reload
                 controls and an isolated cookie session, separate from Grid
@@ -455,11 +492,13 @@ export default {
             try {
                 const opened = await this.api.open(requested || null, { mode });
                 consoleApi.log(
-                    opened.desktop
-                        ? `Opened browser window for ${opened.url}`
-                        : opened.url
-                            ? `Opened browser panel for ${opened.url}`
-                            : 'Opened an empty browser panel',
+                    opened.redirectedFromPanel
+                        ? `Opened a browser window for ${opened.url} — local addresses cannot open in a panel`
+                        : opened.desktop
+                            ? `Opened browser window for ${opened.url}`
+                            : opened.url
+                                ? `Opened browser panel for ${opened.url}`
+                                : 'Opened an empty browser panel',
                     '#0f8'
                 );
             } catch (error) {
@@ -495,6 +534,20 @@ export default {
                         throw new Error('Desktop browser windows need the Grid desktop app');
                     }
                     return openDesktopWindow();
+                }
+                // A panel backed by a real browsing session cannot open the
+                // local machine: its partition cancels every loopback request,
+                // so a local address would produce a blank panel. A desktop
+                // browser window can, and is where a dev server belongs. This
+                // only applies with the panel bridge — the plain-browser iframe
+                // has no such restriction and keeps loading localhost fine.
+                if (url && hasPanelBrowserBridge() && isLoopbackWebUrl(url)) {
+                    if (mode === 'panel') {
+                        throw new Error(
+                            'Local addresses open in a desktop browser window: try browse window ' + url
+                        );
+                    }
+                    return { ...await openDesktopWindow(), redirectedFromPanel: true };
                 }
                 const uiApi = self.grid.modules.get('core.ui')?.api;
                 if (typeof uiApi?.createWindow !== 'function') {

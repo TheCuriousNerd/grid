@@ -315,11 +315,20 @@ export function registerBrowserPanelIpc({ authorizedGridWindow, gridWindowGenera
     ipcMain.handle('grid:browser-surface-create', (event, payload = {}) => {
         const owner = authorizedGridWindow(event);
         if (!owner) throw new Error('Browser panel request is not authorized');
-        // Module-initiated, so the caller already holds renderer authority and
-        // the looser policy applies — a local dev server is a valid thing to
-        // ask a panel to open.
-        const url = payload.url ? sanitizeBrowserUrl(payload.url) : null;
-        if (payload.url && !url) throw new Error('Only http(s) web addresses can be opened');
+        // A panel's URL policy has to match its session policy. The panel
+        // partition cancels every loopback request, so accepting a loopback
+        // URL here would mint a surface whose first navigation is then killed
+        // by the request filter, leaving a blank panel and no explanation.
+        // Refuse it up front instead; `browse window <url>` is the surface that
+        // can open a local dev server, and its session permits loopback.
+        const url = payload.url ? sanitizeGuestUrl(payload.url) : null;
+        if (payload.url && !url) {
+            throw new Error(
+                sanitizeBrowserUrl(payload.url)
+                    ? 'Local addresses open in a desktop browser window, not a panel'
+                    : 'Only http(s) web addresses can be opened'
+            );
+        }
         const record = registry.mint(owner, gridWindowGeneration(owner), url);
         if (!record) throw new Error('Too many browser panels are open');
         record.persist = payload.persist === true;
